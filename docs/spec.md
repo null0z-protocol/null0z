@@ -18,16 +18,18 @@ user's own device. There is no delegated or third-party proving.
 
 ## Monetary policy
 
-- 600-second block target, 50-coin initial subsidy, halving every 210,000 blocks, 10^-8 smallest unit, 100-block
-  coinbase maturity.
+- 120-second block target (the owner's choice, for faster confirmation). Bitcoin's schedule is kept in time, not
+  in blocks: everything per block is scaled by 1/5. 10-coin initial subsidy, halving every 1,050,000 blocks
+  (about 4 years), 10^-8 smallest unit, 500-block coinbase maturity (about 16.7 hours, as Bitcoin's 100 blocks).
+  Total supply curve, eras and dates are Bitcoin's.
 - No pre-mine.
 - Difficulty recalculated every block (weighted moving average), so a small new chain cannot stall. Timestamps
   must be later than the median of the previous 11 blocks and no further ahead of a node's clock than a future
   limit; the averaging window and the limit are set together by simulating timestamp attacks before testnet.
 - Coinbase amounts are public, so miner issuance can be audited. Coins forged inside the shielded pool are caught
   by turnstiles (see Proof versions).
-- Tail emission (the owner's decision): the subsidy never falls below 0.6 coin per block. That floor takes over at
-  block 1,470,000 (era 8, about 28 years after launch, when supply is 20,835,937.5) and adds 31,536 coins a year
+- Tail emission (the owner's decision): the subsidy never falls below 0.12 coin per block. That floor takes over at
+  block 7,350,000 (era 8, about 28 years after launch, when supply is 20,835,937.5) and adds 31,536 coins a year
   (~0.15% and falling). Chosen over a strict cap because fee-only security is unproven and fees cannot be seen on
   a privacy chain.
 
@@ -121,13 +123,16 @@ than went in, and it shows. This costs some privacy at migration, accepted for i
 
 ## Blocks
 
-- 4,000,000 bytes per block, proofs included.
+- 800,000 bytes per block, proofs included: Bitcoin's 4,000,000 bytes per 10 minutes, so node bandwidth and storage
+  per day stay the same as at a 600-second target.
+- A block must verify (every proof in it) in a small fraction of the 120 seconds, or slow verification raises the
+  orphan rate and favours large miners. Block size is lowered if measured verification time requires it.
 - At launch every transaction keeps its own proof in the block and nodes verify each one. There is no recursive
   aggregation: it would add a recursion circuit to audit (threat 1) and put a proving race on the mining path.
   Throughput is set by the measured proof size; aggregation can come later as its own audited proof version.
 - Nodes check nullifiers against the spent set and append commitments.
-- Without proofs a 2-input, 2-output transaction is about 4,730 B; with its proof it is larger, so fewer than 840
-  fit a block. The number is known once proofs are measured.
+- Without proofs a 2-input, 2-output transaction is about 4,730 B; with its proof it is larger, so fewer than 169
+  fit a block (840 per 10 minutes). The number is known once proofs are measured.
 - The nullifier set grows at most ~5.6 GB per year and is never pruned.
 - Validating nodes keep the tree frontier, nullifier set and headers. Archive nodes keep ciphertexts for scanning.
 
@@ -157,7 +162,7 @@ than went in, and it shows. This costs some privacy at migration, accepted for i
   commitment, so a hostile host cannot send coins to an owner tag with a ciphertext its owner cannot open. It shows
   amount, fee and recipient fingerprint, signs, and returns the outputs and signature. The host proves.
 - Slow local proving: wipe secrets after proving, lock prover memory or require encrypted swap, accept anchors from
-  the last ~100 blocks and retry after a reorg, audit the prover, test that proving time does not depend on secrets,
+  the last ~500 blocks (about 16.7 hours) and retry after a reorg, audit the prover, test that proving time does not depend on secrets,
   show progress so users do not turn to custodial shortcuts.
 
 ## Threat model priorities
@@ -206,7 +211,8 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Per-transaction proofs, no aggregation at launch | Less circuit to audit, no proving race in mining |
 | 2026-12-06 | Relay: fee floor first, verification budget, ban on bad proof | Proof verification is a cheap attack otherwise |
 | 2026-12-06 | Timestamp rules with the difficulty algorithm | Per-block difficulty is open to timestamp games |
-| 2026-12-06 | Block limit 4,000,000 bytes, proofs included | There is no witness discount, so weight was bytes |
+| 2026-12-06 | Block limit in bytes, proofs included | There is no witness discount, so weight was bytes |
 | 2026-12-06 | Encrypted links always; pinned identities optional | Identities link nodes; offered where wanted |
 | 2026-12-06 | One AES-GCM key per note, nonce derived | GCM breaks if a key and nonce repeat |
-| 2026-12-06 | Tail emission: 0.6 coin floor from block 1,470,000 | Owner; fee-only security is unproven |
+| 2026-12-06 | Tail emission: 0.6 coin per 10 minutes, from about year 28 | Owner; fee-only security is unproven |
+| 2026-12-06 | 120-second blocks; per-block values scaled 1/5 | Owner: faster confirmation; Bitcoin's curve kept in time |

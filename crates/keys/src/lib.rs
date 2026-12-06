@@ -101,6 +101,66 @@ mod tests {
         assert_eq!(mlkem1024::decapsulate(view(&SEED, 3).private_key(), &ciphertext), sent);
     }
 
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// Long keys are compared by `hash(key, key bytes)`, worked out with pycryptodome from NIST's values.
+    fn fingerprint(bytes: &[u8]) -> Vec<u8> {
+        hash(Tag::Key, &[bytes]).to_vec()
+    }
+
+    /// NIST ACVP key generation vectors (ACVP-Server, gen-val/json-files, first test of each set), fed in the way
+    /// this crate feeds its derived seeds.
+    #[test]
+    fn nist_acvp_key_generation() {
+        let ml_kem = mlkem1024::generate_key_pair(std::array::from_fn(|i| {
+            unhex(concat!(
+                "7c8871d318c2c067887104c7e51c86d10f91ce1ebbfdc1c05584468e878d1114",
+                "ef0634e59c78932b723a17fd4053a08b61ceaa9abef3b2b16e0d4babee33a2a0"
+            ))[i]
+        }));
+        assert_eq!(
+            fingerprint(ml_kem.pk()),
+            unhex(concat!(
+                "cc9ae67e248caa6b65b6d31cdff62f0fe1746988abc6d6651266139f3599199e",
+                "afdc4773fc64cacf8ecc718eda34e5332f6623b29659dc66d6428b9465ef7dde"
+            ))
+        );
+        assert_eq!(
+            fingerprint(ml_kem.sk()),
+            unhex(concat!(
+                "b2bd90832bf01f9edf805796ea5090f61b601755a6ce5be94473311adeffb004",
+                "5ce9e6e599ca70237d1b77c82813a7a4617c6542decc48f39c8c94fb74d6ad7f"
+            ))
+        );
+
+        let ml_dsa = ml_dsa_87::generate_key_pair(std::array::from_fn(|i| {
+            unhex("8998d24ac3c5bc14f7a882db264ad148bda19ca0245b5ff3619c23886eaae8e8")[i]
+        }));
+        assert_eq!(
+            fingerprint(ml_dsa.verification_key.as_ref()),
+            unhex(concat!(
+                "afa2317aacf4600534dfa07b42b244f67a40bb65f0dd333caae8c9f5ec9f4f85",
+                "1cfac90dfc0dc45f486aa0e99b0616d391701c8257d141c47c3d351c653264bd"
+            ))
+        );
+
+        let slh_dsa = SigningKey::<Shake256s>::slh_keygen_internal(
+            &unhex("ff5f8fb96649e664d83377719c089390af3372b8ce8fb1cdb5bc309ffa4c5b9c"),
+            &unhex("3efb56e7b995742825b3e54f49c262beea0e448d0acd9c583895a7d43f73d755"),
+            &unhex("0251db115f174d2470af15cc57a75ed71f4a28a9d544cffee9dbf3ffe1788f52"),
+        );
+        let public: &VerifyingKey<Shake256s> = slh_dsa.as_ref();
+        assert_eq!(
+            public.to_bytes().as_slice(),
+            unhex(concat!(
+                "0251db115f174d2470af15cc57a75ed71f4a28a9d544cffee9dbf3ffe1788f52",
+                "343f3c942f389822cb5db8c5fc21e4e7fb7b5becd5b1f1655c8db8755af5b4d6"
+            ))
+        );
+    }
+
     #[test]
     fn spend_keys_sign() {
         let keys = spend(&SEED);

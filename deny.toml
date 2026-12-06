@@ -4,7 +4,7 @@
 yanked = "deny"
 
 [licenses]
-allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]  # the last three: build-time tools under libcrux
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "CC0-1.0"]  # BSD/ISC/Unicode: build tools under libcrux; CC0: bip39
 
 [bans]
 multiple-versions = "deny"

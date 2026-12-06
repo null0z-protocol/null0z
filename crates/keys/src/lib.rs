@@ -56,12 +56,18 @@ pub fn view(seed: &Seed, index: u32) -> MlKem1024KeyPair {
 /// Address `index`, ready to hand to a payer.
 #[must_use]
 pub fn address(seed: &Seed, index: u32) -> Address {
-    let spend = spend(seed);
+    addresses(seed, [index]).remove(0)
+}
+
+/// Several addresses at once. Making the spend keys is slow (SLH-DSA), so they are made once for all of them.
+#[must_use]
+pub fn addresses(seed: &Seed, indices: impl IntoIterator<Item = u32>) -> Vec<Address> {
+    let (spend, nk) = (spend(seed), nk(seed));
     let slh_dsa: &VerifyingKey<Shake256s> = spend.slh_dsa.as_ref();
-    Address {
-        kem: view(seed, index).public_key().clone(),
-        owner: owner_tag(spend.ml_dsa.verification_key.as_ref(), &slh_dsa.to_bytes(), &nk(seed), index),
-    }
+    let (ml_dsa, slh_dsa) = (spend.ml_dsa.verification_key.as_ref(), slh_dsa.to_bytes());
+    let address =
+        |index| Address { kem: view(seed, index).public_key().clone(), owner: owner_tag(ml_dsa, &slh_dsa, &nk, index) };
+    indices.into_iter().map(address).collect()
 }
 
 /// `hash(owner, ML-DSA key, SLH-DSA key, nk, index)`. The index gives each address its own tag, so tags do not link

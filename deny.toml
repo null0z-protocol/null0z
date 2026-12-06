@@ -1,0 +1,15 @@
+# cargo deny check: known vulnerabilities, licences, banned crates, and where crates may come from.
+
+[advisories]
+yanked = "deny"
+
+[licenses]
+allow = ["MIT", "Apache-2.0"]
+
+[bans]
+multiple-versions = "deny"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

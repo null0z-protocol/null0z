@@ -1,0 +1,126 @@
+//! The coin's one hash: TupleHash256 (NIST SP 800-185) with a 512-bit output.
+//!
+//! Commitments, nullifiers, owner tags, tree nodes and block IDs are all `hash(tag, parts)` (spec: "Cryptographic
+//! stack"). The tag is the cSHAKE customization string, so no two uses can stand in for each other ("Domain
+//! separation"), and each part is length-encoded, so `("a", "bc")` and `("ab", "c")` hash apart.
+
+use cshake::CShake256;
+use cshake::digest::{ExtendableOutput, Update};
+
+/// A 512-bit digest: only 512-bit outputs give category 5 collision resistance (spec: "Why 512-bit digests").
+pub type Digest = [u8; 64];
+
+/// What a hash is for. Every use has its own tag.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tag {
+    /// Note commitment `cm`.
+    Cm,
+    /// Nullifier `nf`.
+    Nf,
+    /// Owner tag, binding both spend keys and `nk`.
+    Owner,
+    /// Merkle tree node.
+    Node,
+    /// Note encryption key and randomness, from the ML-KEM shared secret.
+    Enc,
+    /// Block ID.
+    Block,
+}
+
+/// Hashes `parts` under `tag`.
+#[must_use]
+pub fn hash(tag: Tag, parts: &[&[u8]]) -> Digest {
+    let name: &[u8] = match tag {
+        Tag::Cm => b"cm",
+        Tag::Nf => b"nf",
+        Tag::Owner => b"owner",
+        Tag::Node => b"node",
+        Tag::Enc => b"enc",
+        Tag::Block => b"block",
+    };
+    tuple_hash(name, parts)
+}
+
+/// TupleHash256 with a 512-bit output and customization string `s`.
+fn tuple_hash(s: &[u8], parts: &[&[u8]]) -> Digest {
+    let mut sponge = CShake256::new_with_function_name(b"TupleHash", s);
+    for part in parts {
+        sponge.update(&left_encode(part.len() as u64 * 8));
+        sponge.update(part);
+    }
+    sponge.update(&right_encode(512));
+    let mut out = [0; 64];
+    sponge.finalize_xof_into(&mut out);
+    out
+}
+
+/// `x` as its shortest big-endian bytes (at least one), followed by their count.
+fn right_encode(x: u64) -> Vec<u8> {
+    let bytes = x.to_be_bytes();
+    let zeros = bytes[..7].iter().take_while(|&&b| b == 0).count();
+    let mut out = bytes[zeros..].to_vec();
+    out.extend(u8::try_from(8 - zeros));
+    out
+}
+
+/// The same with the count in front.
+fn left_encode(x: u64) -> Vec<u8> {
+    let mut out = right_encode(x);
+    out.rotate_right(1);
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[allow(clippy::format_collect, reason = "test output only, speed does not matter")]
+    fn hex(d: Digest) -> String {
+        d.iter().map(|b| format!("{b:02x}")).collect()
+    }
+
+    const A: &[u8] = &[0x00, 0x01, 0x02];
+    const B: &[u8] = &[0x10, 0x11, 0x12, 0x13, 0x14, 0x15];
+    const C: &[u8] = &[0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28];
+
+    /// NIST SP 800-185 TupleHash256 samples #4 to #6 (values from pycryptodome 4.7.0, which tests against them).
+    #[test]
+    fn nist_samples() {
+        assert_eq!(
+            hex(tuple_hash(b"", &[A, B])),
+            "cfb7058caca5e668f81a12a20a2195ce97a925f1dba3e7449a56f82201ec6073\
+             11ac2696b1ab5ea2352df1423bde7bd4bb78c9aed1a853c78672f9eb23bbe194"
+        );
+        assert_eq!(
+            hex(tuple_hash(b"My Tuple App", &[A, B])),
+            "147c2191d5ed7efd98dbd96d7ab5a11692576f5fe2a5065f3e33de6bba9f3aa1\
+             c4e9a068a289c61c95aab30aee1e410b0b607de3620e24a4e3bf9852a1d4367e"
+        );
+        assert_eq!(
+            hex(tuple_hash(b"My Tuple App", &[A, B, C])),
+            "45000be63f9b6bfd89f54717670f69a9bc763591a4f05c50d68891a744bcc6e7\
+             d6d5b5e82c018da999ed35b0bb49c9678e526abd8e85c13ed254021db9e790ce"
+        );
+    }
+
+    #[test]
+    fn tag_is_the_customization() {
+        assert_eq!(
+            hex(hash(Tag::Cm, &[b"a", b"bc"])),
+            "499b03c19513147b2843154e197235ea38d0df91e2e568286068ea2ca11cd7af\
+             eb9dd5bb0a66ff9b6011f983e8936e2e373403a6c0427f638ebc05fb470fdc9e"
+        );
+    }
+
+    #[test]
+    fn parts_and_tags_never_run_together() {
+        assert_ne!(hash(Tag::Cm, &[b"a", b"bc"]), hash(Tag::Cm, &[b"ab", b"c"]));
+        assert_ne!(hash(Tag::Cm, &[b"x"]), hash(Tag::Nf, &[b"x"]));
+    }
+
+    #[test]
+    fn encodings() {
+        assert_eq!(right_encode(0), [0, 1]);
+        assert_eq!(left_encode(512), [2, 2, 0]);
+    }
+}

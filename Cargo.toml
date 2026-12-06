@@ -7,6 +7,10 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 publish = false
 
+# Optimized even in debug builds (overflow checks stay on): unoptimized SLH-DSA key generation takes seconds.
+[profile.dev]
+opt-level = 3
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"

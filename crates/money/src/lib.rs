@@ -1,0 +1,64 @@
+//! The coin's supply: Bitcoin's curve at 120-second blocks, with a tail (spec: "Monetary policy").
+//!
+//! Every per-block number is Bitcoin's divided by five, so halvings, maturity and the total fall on Bitcoin's dates.
+
+/// Smallest units in one coin.
+pub const COIN: u64 = 100_000_000;
+/// Blocks between halvings: about four years of 120-second blocks.
+pub const HALVING: u64 = 1_050_000;
+/// Blocks before a coinbase may be spent: about 16.7 hours.
+pub const MATURITY: u64 = 500;
+
+/// The first subsidy.
+const START: u64 = 10 * COIN;
+/// The subsidy never falls below this; it takes over at block 7,350,000.
+const TAIL: u64 = 12 * COIN / 100;
+
+/// The new coins in block `height`. Genesis pays nothing, so nobody starts with coins.
+#[must_use]
+pub fn subsidy(height: u64) -> u64 {
+    if height == 0 {
+        return 0;
+    }
+    let halved = u32::try_from(height / HALVING).ok().and_then(|n| START.checked_shr(n));
+    halved.unwrap_or(0).max(TAIL)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// All coins paid up to, not including, block `end`, a halving era at a time.
+    fn supply(end: u64) -> u64 {
+        (0..=end / HALVING)
+            .map(|era| {
+                let first = (era * HALVING).max(1);
+                let last = ((era + 1) * HALVING).min(end);
+                last.saturating_sub(first) * subsidy(first)
+            })
+            .sum()
+    }
+
+    #[test]
+    fn halvings() {
+        assert_eq!(subsidy(0), 0);
+        assert_eq!(subsidy(1), 10 * COIN);
+        assert_eq!(subsidy(HALVING - 1), 10 * COIN);
+        assert_eq!(subsidy(HALVING), 5 * COIN);
+        assert_eq!(subsidy(6 * HALVING), 15_625_000);
+    }
+
+    #[test]
+    fn tail_takes_over_in_era_eight() {
+        assert_eq!(subsidy(7 * HALVING - 1), 15_625_000);
+        assert_eq!(subsidy(7 * HALVING), TAIL);
+        assert_eq!(subsidy(u64::MAX), TAIL);
+    }
+
+    /// 21,000,000 x (1 - 2^-7) less the 10 coins genesis does not pay; then 31,536 coins a year.
+    #[test]
+    fn totals() {
+        assert_eq!(supply(7 * HALVING), 20_835_927 * COIN + COIN / 2);
+        assert_eq!(supply(7 * HALVING + 262_800) - supply(7 * HALVING), 31_536 * COIN);
+    }
+}

@@ -4,11 +4,17 @@
 yanked = "deny"
 
 [licenses]
-allow = ["MIT", "Apache-2.0"]
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]  # the last three: build-time tools under libcrux
 
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
+skip = [  # libcrux's ML-KEM and ML-DSA crates use two versions of their verification helper; both from Cryspen
+    { crate = "hax-lib@0.3.7", reason = "libcrux-ml-kem" },
+    { crate = "hax-lib-macros@0.3.7", reason = "libcrux-ml-kem" },
+    { crate = "hax-lib-macros-types@0.3.7", reason = "libcrux-ml-kem" },
+    { crate = "syn@2", reason = "hax-lib 0.3.7 builds with syn 2; the rest with syn 3" },
+]
 
 [sources]
 unknown-registry = "deny"

@@ -27,6 +27,8 @@ pub enum Tag {
     Enc,
     /// Block ID.
     Block,
+    /// A key derived from the wallet seed.
+    Key,
 }
 
 /// Hashes `parts` under `tag`.
@@ -41,6 +43,7 @@ pub fn hash(tag: Tag, parts: &[&[u8]]) -> Digest {
         Tag::Node  => b"node",
         Tag::Enc   => b"enc",
         Tag::Block => b"block",
+        Tag::Key   => b"key",
     };
     tuple_hash(name, parts)
 }

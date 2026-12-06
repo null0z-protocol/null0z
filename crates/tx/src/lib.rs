@@ -8,12 +8,10 @@
 
 use hash::{Digest, Tag, hash};
 use libcrux_ml_kem::mlkem1024::MlKem1024Ciphertext;
-use note::Output;
+use note::{Output, SEALED};
 
 /// The proof format this build understands.
 pub const VERSION: u16 = 1;
-/// Bytes of a sealed note: value, rho, memo, lock and the GCM tag.
-pub const SEALED: usize = 8 + 64 + note::MEMO + note::LOCK + 16;
 /// The largest proof that still lets the largest transaction fit a block (spec: "Blocks").
 pub const MAX_PROOF: usize = BLOCK - (2 + 64 + 8 + 32 + 1 + 16 * 64 + 1 + 16 * (64 + KEM + SEALED) + 8 + 4);
 /// The network: in every transaction ID, so a transaction from one chain is invalid on any other (a fork, testnet).

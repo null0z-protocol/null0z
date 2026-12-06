@@ -19,6 +19,8 @@ use zeroize::{Zeroize, Zeroizing};
 pub const MEMO: usize = 512;
 /// Bytes of a lock in a note: SHA-256 hash, height, refund owner tag. All zero when the note has none.
 pub const LOCK: usize = 32 + 8 + 64;
+/// Bytes of a sealed note: value, rho, memo, lock and the GCM tag.
+pub const SEALED: usize = 8 + 64 + MEMO + LOCK + 16;
 
 /// A coin: its amount, its `rho` (which fixes its nullifier), a memo and perhaps a swap lock.
 #[derive(Clone, PartialEq, Eq)]
@@ -56,16 +58,23 @@ pub struct Output {
 
 /// Seals `note` to `to`. `randomness` should be fresh and secret; even if it repeats, binding it to the note's unique
 /// `rho` keeps every ML-KEM secret, and so every GCM key, used once.
+#[must_use]
+pub fn send(note: &Note, to: &Address, randomness: [u8; 32]) -> Output {
+    seal(note, to, randomness).0
+}
+
+/// [`send`], also returning the note's `inner`: what a coinbase publishes so anyone can check its value.
 ///
 /// # Panics
 /// Never: AES-GCM refuses only plaintexts over 64 GB.
 #[must_use]
-pub fn send(note: &Note, to: &Address, randomness: [u8; 32]) -> Output {
+pub fn seal(note: &Note, to: &Address, randomness: [u8; 32]) -> (Output, Digest) {
     let seed = Zeroizing::new(hash(Tag::Enc, &[b"kem", &randomness, &note.rho]));
     let (kem, secret) = mlkem1024::encapsulate(&to.kem, std::array::from_fn(|i| seed[i]));
     let (cipher, nonce, r) = derive(&Zeroizing::new(secret));
     let sealed = cipher.encrypt(&nonce, plain(note).as_slice()).expect("a note is far below the GCM limit");
-    Output { cm: commit(note, &to.owner, &r), kem, sealed }
+    let inner = inner(&to.owner, &r, note.lock.as_ref());
+    (Output { cm: commitment(note.value, &note.rho, &inner), kem, sealed }, inner)
 }
 
 /// Opens `output` with the view key of the address whose owner tag is `owner`. `None` if the note is not ours.
@@ -104,10 +113,23 @@ pub fn rho(first_nullifier: &Digest, index: u32) -> Digest {
     hash(Tag::Rho, &[first_nullifier, &index.to_le_bytes()])
 }
 
-/// `cm = hash(cm, value, owner tag, rho, r, lock)`, the lock as `LOCK` bytes, zero when there is none.
+/// The commitment of `note` to `owner` with randomness `r`.
 #[must_use]
 pub fn commit(note: &Note, owner: &Digest, r: &Digest) -> Digest {
-    hash(Tag::Cm, &[&note.value.to_le_bytes(), owner, &note.rho, r, &lock_bytes(note.lock.as_ref())])
+    commitment(note.value, &note.rho, &inner(owner, r, note.lock.as_ref()))
+}
+
+/// `cm = hash(cm, value, rho, inner)`. Value and `rho` stay hidden because `inner` holds the secret `r`; a coinbase
+/// publishes all three, so anyone can check its value without learning its owner (spec: "Coinbase").
+#[must_use]
+pub fn commitment(value: u64, rho: &Digest, inner: &Digest) -> Digest {
+    hash(Tag::Cm, &[&value.to_le_bytes(), rho, inner])
+}
+
+/// `inner = hash(inner, owner tag, r, lock)`, the lock as `LOCK` bytes, zero when there is none.
+#[must_use]
+pub fn inner(owner: &Digest, r: &Digest, lock: Option<&Lock>) -> Digest {
+    hash(Tag::Inner, &[owner, r, &lock_bytes(lock)])
 }
 
 impl std::fmt::Debug for Note {

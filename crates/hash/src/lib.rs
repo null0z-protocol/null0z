@@ -31,6 +31,8 @@ pub enum Tag {
     Key,
     /// Transaction ID: what the spend keys sign and the proof binds.
     Tx,
+    /// The hidden half of a commitment: owner tag, `r` and lock.
+    Inner,
 }
 
 /// Hashes `parts` under `tag`.
@@ -66,6 +68,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Block => b"block",
         Tag::Key   => b"key",
         Tag::Tx    => b"tx",
+        Tag::Inner => b"inner",
     }
 }
 

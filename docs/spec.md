@@ -107,7 +107,7 @@ The STARK proves, for each input:
 
 1. The commitment is a leaf under the anchor (binary Merkle tree, depth 40: 2^40 leaves, room for thousands of
    years of full blocks).
-2. The commitment opening is correct.
+2. The commitment opening is correct: `cm = hash(cm, value, rho, inner)`, `inner = hash(inner, owner tag, r, lock)`.
 3. The owner tag is correct.
 4. A valid ML-DSA-87 signature over the transaction ID.
 5. `nf = pair(nf, nk, rho)` for a plain note, `pair(nf, r, rho)` for a locked one (see Swaps).
@@ -153,8 +153,8 @@ Plonky3, Binius and Stwo; choose the fastest that meets the soundness target.
 
 - A coinbase output publishes its value, its `rho` and `inner = hash(inner, owner tag, r, lock)`, and its
   commitment is `cm = hash(cm, value, rho, inner)`. Every note commits the same way, so coinbase notes are like
-  any other once in the tree, and anyone can check that a coinbase pays exactly the subsidy plus the fees.
-  (Implementation pending in `crates/note`, which still commits in one hash.)
+  any other once in the tree, and anyone can check that a coinbase pays exactly the subsidy plus the fees, no more
+  and no less, in at most 16 outputs (so a pool can pay several miners). Implemented in `crates/coinbase`.
 - `rho = hash(rho, "coinbase", height, index)`: fixed by the chain, so a miner cannot choose a `rho` that
   collides with someone else's note.
 - Coinbase commitments enter the tree only at height + 500, which enforces maturity even though spends are private.

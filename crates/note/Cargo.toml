@@ -1,0 +1,16 @@
+[package]
+name = "note"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm = "=0.11.1"
+hash = { version = "0.1.0", path = "../hash" }
+keys = { version = "0.1.0", path = "../keys" }
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
+zeroize = "=1.9.2"

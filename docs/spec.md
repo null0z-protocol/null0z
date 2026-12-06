@@ -58,6 +58,9 @@ user's own device. There is no delegated or third-party proving.
   Grover being the best attack, which the external cryptographers must confirm.
 - Domain separation: every hash is TupleHash256 with a fixed tag (cm, nf, rho, owner, node, enc, block) as its
   customization string; parts are length-encoded so they cannot run together. Implemented in `crates/hash`.
+  Tree nodes and nullifiers hash two 64-byte digests: they use `pair`, plain cSHAKE256 with the tag and no length
+  encoding (fixed length needs none), because TupleHash's encoding pushes 128 bytes past one permutation's 136-byte
+  rate and the spend proof hashes 41 of these per input.
 - AES-256-GCM key rule: each note's key and nonce come from that output's own ML-KEM shared secret, and a key
   encrypts exactly one note. No code may encrypt twice under one key.
 
@@ -69,8 +72,10 @@ user's own device. There is no delegated or third-party proving.
   - View keys: one ML-KEM-1024 key pair per address (the main address and each subaddress), so subaddresses
     cannot be linked to each other. Each active address costs one decapsulation per output when scanning; wallets
     show that cost and set a limit on active subaddresses once decapsulation speed is measured.
-- Owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk). Committing to both keys from genesis lets
-  a later proof version switch authorization to SLH-DSA without migrating coins.
+- Owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk, address index). Committing to both keys from
+  genesis lets a later proof version switch authorization to SLH-DSA without migrating coins. The index gives each
+  address its own tag; without it every subaddress would carry the same tag and be linkable. The SLH-DSA set is
+  SLH-DSA-SHAKE-256s (smaller signatures than 256f, for the circuit).
 - Spend public keys never appear on chain, only inside hashes.
 - Address = ML-KEM encapsulation key (1,568 B) + owner tag (64 B) + checksum, about 1.6 KB, exchanged by QR code
   or payment link, with a 32-byte fingerprint shown for confirmation.
@@ -98,7 +103,7 @@ The STARK proves, for each input:
 2. The commitment opening is correct.
 3. The owner tag is correct.
 4. A valid ML-DSA-87 signature over the transaction hash.
-5. `nf = hash(nf, nk, rho)`.
+5. `nf = pair(nf, nk, rho)`.
 
 And for the whole transaction:
 
@@ -216,3 +221,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | One AES-GCM key per note, nonce derived | GCM breaks if a key and nonce repeat |
 | 2026-12-06 | Tail emission: 0.6 coin per 10 minutes, from about year 28 | Owner; fee-only security is unproven |
 | 2026-12-06 | 120-second blocks; per-block values scaled 1/5 | Owner: faster confirmation; Bitcoin's curve kept in time |
+| 2026-12-06 | Genesis pays no subsidy | No coins for anyone at launch, the launcher included |
+| 2026-12-06 | Owner tag includes the address index | One shared tag would link every subaddress |
+| 2026-12-06 | Tree nodes and nullifiers use one-permutation `pair` | TupleHash would double their cost in the proof |
+| 2026-12-06 | libcrux for ML-KEM and ML-DSA; RustCrypto for SLH-DSA, AES-GCM | Formally verified where available |

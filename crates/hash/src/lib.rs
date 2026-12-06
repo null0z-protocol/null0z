@@ -34,8 +34,27 @@ pub enum Tag {
 /// Hashes `parts` under `tag`.
 #[must_use]
 pub fn hash(tag: Tag, parts: &[&[u8]]) -> Digest {
-    #[rustfmt::skip]
-    let name: &[u8] = match tag {
+    tuple_hash(name(tag), parts)
+}
+
+/// Hashes two digests under `tag` in one Keccak permutation: cSHAKE256 of `a || b`, no length encoding.
+///
+/// Fixed-length input needs no encoding to be unambiguous, and skipping it keeps the 128 bytes inside one
+/// permutation's 136-byte rate. That matters in the spend proof, which hashes 40 tree nodes and a nullifier per input.
+#[must_use]
+pub fn pair(tag: Tag, a: &Digest, b: &Digest) -> Digest {
+    let mut sponge = CShake256::new_with_function_name(b"", name(tag));
+    sponge.update(a);
+    sponge.update(b);
+    let mut out = [0; 64];
+    sponge.finalize_xof_into(&mut out);
+    out
+}
+
+/// The tag as the customization string. `hash` and `pair` also differ in cSHAKE's function name, so they never meet.
+#[rustfmt::skip]
+fn name(tag: Tag) -> &'static [u8] {
+    match tag {
         Tag::Cm    => b"cm",
         Tag::Nf    => b"nf",
         Tag::Rho   => b"rho",
@@ -44,8 +63,7 @@ pub fn hash(tag: Tag, parts: &[&[u8]]) -> Digest {
         Tag::Enc   => b"enc",
         Tag::Block => b"block",
         Tag::Key   => b"key",
-    };
-    tuple_hash(name, parts)
+    }
 }
 
 /// TupleHash256 with a 512-bit output and customization string `s`.
@@ -117,6 +135,17 @@ mod tests {
             "499b03c19513147b2843154e197235ea38d0df91e2e568286068ea2ca11cd7af\
              eb9dd5bb0a66ff9b6011f983e8936e2e373403a6c0427f638ebc05fb470fdc9e"
         );
+    }
+
+    /// cSHAKE256 with customization "node", from pycryptodome 4.7.0.
+    #[test]
+    fn pair_is_plain_cshake() {
+        assert_eq!(
+            hex(pair(Tag::Node, &[1; 64], &[2; 64])),
+            "ea7e0bd46429c15b1d934d9daabd34d3bd07bd2adfbfcef84812ad6fef4f253e\
+             54b3a61b3dba3769fa860d086b62f46d56ba1604dd08cc2563bcfe01a400dc5c"
+        );
+        assert_ne!(pair(Tag::Node, &[1; 64], &[2; 64]), hash(Tag::Node, &[&[1; 64], &[2; 64]]));
     }
 
     #[test]

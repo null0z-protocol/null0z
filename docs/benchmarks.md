@@ -78,3 +78,41 @@ Scaling at degree 5, blowup 8, 161 queries:
 
 Not measured yet: ML-DSA-87 verification inside a circuit, SHA-256 at the target, WHIR (Plonky3's other
 commitment scheme, built for smaller proofs), zero-knowledge mode, recursion.
+
+## WHIR (added the same day)
+
+`bench/plonky3/coin_whir.rs`: Plonky3's WHIR commitment scheme at the coin's settings: Goldilocks with a degree-5
+extension, Keccak Merkle trees at SHAKE256's rate with 512-bit digests, 16 bits of grinding, 256-bit target. WHIR's
+configuration takes the field size into account and refuses a target the field cannot reach; `JohnsonBound` is its
+proven regime (no conjectures), `UniqueDecoding` the most conservative, `CapacityBound` conjectured. It commits one
+polynomial of 2^VARS values and opens it at one point. This is the commitment scheme alone, not a whole proof: a
+STARK built on it adds the circuit's own checks (sumcheck rounds) on top. Single runs.
+
+| Values | Regime | Starting rate | Fold | Prove | Verify | Proof |
+|---|---|---|---|---|---|---|
+| 2^19 | Johnson (proven) | 1/2 | 4 | 0.18 s | 1.9 ms | 615 KB |
+| 2^19 | Johnson (proven) | 1/4 | 4 | 0.25 s | 1.5 ms | 457 KB |
+| 2^19 | Johnson (proven) | 1/8 | 4 | 0.43 s | 1.3 ms | 390 KB |
+| 2^19 | Johnson (proven) | 1/16 | 4 | 0.78 s | 1.3 ms | 351 KB |
+| 2^19 | Johnson (proven) | 1/8 | 5 | 0.35 s | 1.3 ms | 384 KB |
+| 2^19 | unique decoding (proven) | 1/8 | 4 | 0.42 s | 3.6 ms | 1,101 KB |
+| 2^19 | capacity (conjectured) | 1/8 | 4 | 0.40 s | 0.7 ms | 209 KB |
+| 2^23 | Johnson (proven) | 1/8 | 4 | 8.7 s | 2.1 ms | 547 KB |
+| 2^26 | Johnson (proven) | 1/8 | 4 | 107 s | 164 ms | 640 KB |
+
+2^19 values is about the size of the 8-column test circuit; 2^26 is about the size of the 1,365-permutation Keccak
+trace.
+
+**What it means.** At the same 256 proven bits, WHIR's commitment is about 0.35 to 0.65 MB where FRI's whole proof
+was 3.6 to 4.8 MB: roughly seven times smaller. Proving the largest size took 107 s against FRI's 13 s, but the
+two are not like for like (FRI's run proves a whole Keccak circuit, WHIR's commits one long column), so speed needs
+a real comparison. Still unmeasured: a whole proof over WHIR (Plonky3's multilinear STARK side), zero-knowledge
+WHIR (HVZK-WHIR), the real spend circuit.
+
+**For block size.** If a whole spend proof lands near 0.5 to 0.8 MB proven, 5-minute blocks give roughly:
+
+| Data budget | Block | Payments a block | Payments a day |
+|---|---|---|---|
+| Bitcoin's | 2 MB | 2 to 4 | 600 to 1,150 |
+| 5x Bitcoin | 10 MB | 12 to 20 | 3,500 to 5,800 |
+| 10x Bitcoin | 20 MB | 25 to 40 | 7,200 to 11,500 |

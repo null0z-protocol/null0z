@@ -9,4 +9,7 @@ Programs behind `docs/benchmarks.md`. They live inside a Plonky3 checkout to use
 
 - `coin_narrow.rs` -> `Plonky3/keccak-air/examples/` (same dev-dependency); env `COLS ROWS BLOWUP QUERIES ARITY CAP POW`.
 
+- `coin_whir.rs` -> `Plonky3/whir/examples/`; add `p3-goldilocks`, `p3-symmetric`, `p3-merkle-tree` (paths) to `whir`'s
+  dev-dependencies; env `VARS LEVEL SEC RATE FOLD POW`.
+
 Measured at Plonky3 commit 0d803737b681774186cd283b1fd2d8e493655c82 (checkout in `C:\coin-bench`, not in this repo).

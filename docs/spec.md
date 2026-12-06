@@ -26,10 +26,10 @@ user's own device. There is no delegated or third-party proving.
   limit; the averaging window and the limit are set together by simulating timestamp attacks before testnet.
 - Coinbase amounts are public, so miner issuance can be audited. Coins forged inside the shielded pool are caught
   by turnstiles (see Proof versions).
-- Open decision (the owner's): a strict ~21M cap, or a tail emission of 0.6 coin per block from block 1,470,000
-  (era 8, about 28 years after launch, when supply is 20,835,937.5), adding 31,536 coins a year (~0.15% and
-  falling). Recommended: tail emission, because fee-only security is unproven and fees cannot be seen on a
-  privacy chain.
+- Tail emission (the owner's decision): the subsidy never falls below 0.6 coin per block. That floor takes over at
+  block 1,470,000 (era 8, about 28 years after launch, when supply is 20,835,937.5) and adds 31,536 coins a year
+  (~0.15% and falling). Chosen over a strict cap because fee-only security is unproven and fees cannot be seen on
+  a privacy chain.
 
 ## Cryptographic stack
 
@@ -209,3 +209,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Block limit 4,000,000 bytes, proofs included | There is no witness discount, so weight was bytes |
 | 2026-12-06 | Encrypted links always; pinned identities optional | Identities link nodes; offered where wanted |
 | 2026-12-06 | One AES-GCM key per note, nonce derived | GCM breaks if a key and nonce repeat |
+| 2026-12-06 | Tail emission: 0.6 coin floor from block 1,470,000 | Owner; fee-only security is unproven |

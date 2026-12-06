@@ -18,9 +18,10 @@ user's own device. There is no delegated or third-party proving.
 
 ## Monetary policy
 
-- 120-second block target (the owner's choice, for faster confirmation). Bitcoin's schedule is kept in time, not
-  in blocks: everything per block is scaled by 1/5. 10-coin initial subsidy, halving every 1,050,000 blocks
-  (about 4 years), 10^-8 smallest unit, 500-block coinbase maturity (about 16.7 hours, as Bitcoin's 100 blocks).
+- 300-second block target (provisional: chosen so blocks can carry proofs of about 0.5 MB; see Capacity).
+  Bitcoin's schedule is kept in time, not in blocks: everything per block is Bitcoin's halved. 25-coin initial
+  subsidy, halving every 420,000 blocks (about 4 years), 10^-8 smallest unit, 200-block coinbase maturity (about
+  16.7 hours, as Bitcoin's 100 blocks).
   Total supply curve, eras and dates are Bitcoin's.
 - No pre-mine.
 - Difficulty recalculated every block (weighted moving average), so a small new chain cannot stall. Timestamps
@@ -28,8 +29,9 @@ user's own device. There is no delegated or third-party proving.
   limit; the averaging window and the limit are set together by simulating timestamp attacks before testnet.
 - Coinbase amounts are public, so miner issuance can be audited. Coins forged inside the shielded pool are caught
   by turnstiles (see Proof versions).
-- Tail emission (the owner's decision): the subsidy never falls below 0.12 coin per block. That floor takes over at
-  block 7,350,000 (era 8, about 28 years after launch, when supply is 20,835,927.5, the 10 coins genesis does not pay left out) and adds 31,536 coins a year
+- Tail emission (the owner's decision): the subsidy never falls below 0.3 coin per block. That floor takes over at
+  block 2,940,000 (era 8, about 28 years after launch, when supply is 20,835,912.5, the 25 coins genesis does not
+  pay left out) and adds 31,536 coins a year
   (~0.15% and falling). Chosen over a strict cap because fee-only security is unproven and fees cannot be seen on
   a privacy chain.
 
@@ -94,12 +96,12 @@ already needs the shared secret. Cost: one decapsulation per output per active a
 ## Transaction and spend circuit
 
 Public fields: version (2 B), anchor (64 B), `not_before` (8 B, see Swaps), reveal (32 B, see Swaps), nullifiers
-(64 B each), output commitments (64 B each), output ciphertexts (2,272 B each: ML-KEM 1,568 + sealed note 704),
+(64 B each), output commitments (64 B each), output ciphertexts (2,273 B each: ML-KEM 1,568 + sealed note 705),
 fee (8 B, public), proof. The signature is a private witness and is never published. The transaction ID hashes every
 field but the proof, together with the network name, so a transaction is valid on one chain only. ML-DSA signs the
 ID with the fixed context string "coin-tx", so a spend key's signature can never be taken for anything else.
 
-The anchor must be the tree root (`Header.tree`) at the end of one of the last 500 blocks of the active chain: a
+The anchor must be the tree root (`Header.tree`) at the end of one of the last 200 blocks of the active chain (about 16.7 hours): a
 consensus rule. Wallets pick the newest such height divisible by 10, so the anchor does not reveal when the wallet
 last synced or how slow its computer proves.
 
@@ -111,7 +113,8 @@ The STARK proves, for each input:
 3. The owner tag is correct.
 4. A valid ML-DSA-87 signature over the transaction ID.
 5. `nf = pair(nf, nk, rho)` for a plain note, `pair(nf, r, rho)` for a locked one (see Swaps).
-6. The lock, if any: either the owner spends and SHA-256(reveal) is the lock's hash, or the refund owner spends
+6. The lock, if any: either the owner spends and the lock's hash function (SHA-256 or Keccak-256) of `reveal` is
+   the lock's hash, or the refund owner spends
    (steps 3 and 4 against the refund owner tag) and `not_before` is at least the lock's height.
 
 A dummy input of value 0 skips the membership check, as in Zcash's Sapling, so wallets can pad to a standard shape.
@@ -157,44 +160,50 @@ Plonky3, Binius and Stwo; choose the fastest that meets the soundness target.
   and no less, in at most 16 outputs (so a pool can pay several miners). Implemented in `crates/coinbase`.
 - `rho = hash(rho, "coinbase", height, index)`: fixed by the chain, so a miner cannot choose a `rho` that
   collides with someone else's note.
-- Coinbase commitments enter the tree only at height + 500, which enforces maturity even though spends are private.
+- Coinbase commitments enter the tree only at height + 200, which enforces maturity even though spends are private.
 
 ## Blocks
 
 - `Header.txs` commits to the full wire bytes of every transaction, proofs included, so a block with a corrupted
   proof has a different ID from the honest one and cannot get the honest block refused.
-- 800,000 bytes per block, proofs included: Bitcoin's 4,000,000 bytes per 10 minutes, so node bandwidth and storage
-  per day stay the same as at a 600-second target.
-- A block must verify (every proof in it) in a small fraction of the 120 seconds, or slow verification raises the
+- 20,000,000 bytes per block, proofs included (provisional): 10 times Bitcoin's data rate, about 67 KB/s per peer,
+  2.1 TB a year with every proof kept. Set again once a whole proof is measured.
+- A block must verify (every proof in it) in a small fraction of the 300 seconds, or slow verification raises the
   orphan rate and favours large miners. Block size is lowered if measured verification time requires it.
 - At launch every transaction keeps its own proof in the block and nodes verify each one. There is no recursive
   aggregation: it would add a recursion circuit to audit (threat 1) and put a proving race on the mining path.
   Throughput is set by the measured proof size; aggregation can come later as its own audited proof version.
 - Nodes check nullifiers against the spent set and append commitments.
-- Without its proof a 2-input, 2-output transaction is 4,920 B, so at most 162 fit a block; proofs make it fewer. The number is known once proofs are measured.
+- Without its proof a 2-input, 2-output transaction is 4,918 B; with a proof of about 0.5 MB (WHIR, `benchmarks.md`),
+  a block holds about 35 to 40 transactions. The number is known once proofs are measured.
 - The nullifier set grows at most ~5.6 GB per year and is never pruned.
 - Validating nodes keep the tree frontier, nullifier set and headers. Archive nodes keep ciphertexts for scanning.
 
 ## Swaps (hash lock and time lock)
 
-Atomic swaps with chains whose scripts check SHA-256, Bitcoin first: either both sides of a trade happen or neither.
+Atomic swaps with other chains: either both sides of a trade happen or neither.
 
-- A note may carry a lock: a SHA-256 hash, a block height, and a refund owner tag. The lock is in the note's
+- A note may carry a lock: a hash, which hash function it is (SHA-256 or Keccak-256), a block height, and a refund
+  owner tag. The lock is in the note's
   commitment and travels encrypted with it, so a locked note looks like any other on chain.
 - The owner spends it by publishing the secret as the transaction's `reveal`. After the lock's height, the refund
   owner may spend it instead. A locked note's nullifier comes from its `r`, which both parties know, so the claim
   and the refund have the same nullifier and only one of them can ever be spent.
 - Every transaction carries `not_before` (no block below that height may include it; wallets set the current height)
   and `reveal` (32 bytes, random unless claiming), so claims and refunds look like ordinary payments.
-- SHA-256 because Bitcoin's scripts check it (OP_SHA256). Finding a SHA-256 preimage is a 2^256 search, the size
-  of AES-256 key search, and the lock only has to hold for the hours a swap lasts. Monero has no scripts; its swaps
+- SHA-256 for Bitcoin and Litecoin, whose scripts check it (`OP_SHA256`). Keccak-256 (Ethereum's, not SHA3-256) for
+  Ethereum and every EVM chain, where it is the native hash, and for QRL 2.0 (Zond), an EVM fork whose signatures are
+  ML-DSA-87: the one partner where both sides of a swap stay post-quantum. QRL 2.0 is on testnet with no mainnet date
+  (December 2026), and which hash operations it keeps must be checked in its code before building swap tooling.
+  Finding either preimage is a 2^256 search, the size of AES-256 key search, and the lock only has to hold for the
+  hours a swap lasts. Monero has no scripts; its swaps
   use elliptic-curve adaptor signatures, so swaps with Monero itself are not possible without elliptic curves.
-- The circuit checks SHA-256 for every input, locked or not, so that which inputs are locked stays hidden. This
+- The circuit checks both hash functions for every input, locked or not, so that which inputs are locked stays hidden. This
   adds to proving time: benchmark it.
 
 A swap, Alice selling coins to Bob for bitcoin:
 
-1. Alice picks a secret `x` and sends Bob a note locked to `SHA-256(x)`, refundable to her at a height about 48
+1. Alice picks a secret `x` and sends Bob a note locked to `SHA-256(x)` (for a Bitcoin swap), refundable to her at a height about 48
    hours ahead.
 2. Bob's wallet finds and opens the note, and waits until its commitment is deep in the tree.
 3. Bob locks bitcoin to Alice in a Bitcoin hash-time-locked contract with the same hash and a shorter timeout
@@ -206,6 +215,29 @@ If either stalls, each takes their refund after their timeout. The rule that kee
 with the longer timeout. What it does not hide: `x` is public on Bitcoin, so anyone who sees the Bitcoin claim can
 find the matching `reveal` here and link the two halves of the swap. Swaps that avoid this use adaptor signatures,
 which rely on elliptic curves.
+
+## Capacity
+
+Each proof costs about the same whether its transaction pays one person or fifteen, so capacity is counted in
+payments, not transactions.
+
+- Wallets batch: an exchange, pool or merchant paying many people uses one 16-output transaction. At about 0.5 MB a
+  proof and 20 MB blocks, five payments per transaction on average would mean roughly 50,000 payments a day.
+- Payment channels (later, its own design): two parties lock coins once with the existing hash and time locks, pay
+  each other off chain as often as they like, and settle once.
+- The proof-version upgrade path lets a smaller proof system replace this one later without a reset.
+
+## Governance and funding
+
+- Rules change the way Bitcoin's and Monero's do: people choose to run new software. Miners signal readiness for an
+  upgrade in block headers (version bits), so an activation height is set only once most hashrate is ready.
+- Holder polls, later, as a wallet feature: private and non-binding. A voter proves ownership of unspent value at a
+  snapshot anchor without revealing which notes, with a nullifier per poll so each note votes once; ballots stay
+  encrypted until the poll closes.
+- No development fund in consensus: no share of the subsidy goes to anyone but miners, which keeps Bitcoin's economics
+  and the no-pre-mine promise. Audits, bounties and wallets are funded by donations and grants.
+- No on-chain governance: votes never change the rules by themselves. It would put more code where a bug means
+  inflation, and let whoever holds or buys the most coins change the supply.
 
 ## Consensus
 
@@ -235,7 +267,7 @@ which rely on elliptic curves.
   commitment, so a hostile host cannot send coins to an owner tag with a ciphertext its owner cannot open. It shows
   amount, fee and recipient fingerprint, signs, and returns the outputs and signature. The host proves.
 - Slow local proving: wipe secrets after proving, lock prover memory or require encrypted swap, accept anchors from
-  the last 500 blocks (about 16.7 hours) and retry after a reorg, audit the prover, test that proving time does not
+  the last 200 blocks (about 16.7 hours) and retry after a reorg, audit the prover, test that proving time does not
   depend on secrets,
   show progress so users do not turn to custodial shortcuts.
 
@@ -307,6 +339,12 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Relay defence: PoW stamp and budgets, not the fee | Audit: an invalid transaction's fee costs nothing |
 | 2026-12-06 | Anchors: block-end roots of the last 500 blocks, wallets round to 10 | Audit: was wallet advice only, and leaked |
 | 2026-12-06 | Overflow checks in release builds | Audit: nodes could wrap differently and split |
+| 2026-12-07 | 300-second blocks, 20 MB, per-block values Bitcoin's halved (provisional) | Proofs of about 0.5 MB need room; owner chose |
+| 2026-12-07 | Anchors and coinbase maturity both 200 blocks (16.7 hours) | Same time as before at the new block time |
+| 2026-12-07 | Locks name their hash: SHA-256 or Keccak-256 | Swaps with Ethereum-style chains and QRL 2.0 |
+| 2026-12-07 | Capacity by batching and later payment channels | One proof pays up to 15 people |
+| 2026-12-07 | Governance off chain; miner signaling; private non-binding polls later | Safest for a coin whose top threat is inflation |
+| 2026-12-07 | No development fund in consensus; donations and grants | Keeps Bitcoin's economics and no pre-mine |
 | 2026-12-06 | Proof system: Plonky3, Goldilocks degree-5 extension (provisional) | Only one of three that can reach 256 proven bits (`docs/benchmarks.md`) |
 | 2026-12-06 | OPEN: per-transaction proofs are about 4 MB at the target; blocks are 800 KB | Owner to choose: recursion, bigger blocks, conjectured soundness, narrower circuit |
 | 2026-12-06 | Recursion studied: does not fit the rules today (`docs/recursion.md`) | Tools lack SHAKE and 256-bit fields; narrow proofs still about 0.6 MB; in-proof Keccak too slow |

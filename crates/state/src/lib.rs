@@ -15,7 +15,7 @@ use tx::Tx;
 /// Consensus rules version a header must carry.
 pub const VERSION: u16 = 1;
 /// How many recent block-end roots a transaction may name as its anchor (about 16.7 hours).
-pub const ANCHORS: usize = 500;
+pub const ANCHORS: usize = 200;
 
 /// A block: its header, its coinbase and its transactions.
 pub struct Block {
@@ -206,7 +206,7 @@ mod tests {
     use note::{Note, send};
 
     const MINER: keys::Seed = [9; 32];
-    /// Deriving an address makes an SLH-DSA key, which is slow; 500-block tests derive it once.
+    /// Deriving an address makes an SLH-DSA key, which is slow; tests that run a maturity's worth of blocks derive it once.
     static MINER_ADDRESS: std::sync::LazyLock<keys::Address> = std::sync::LazyLock::new(|| keys::address(&MINER, 0));
     const WORK: [u8; 32] = [0; 32]; // meets any difficulty above zero
 
@@ -321,12 +321,12 @@ mod tests {
     fn rewards_enter_the_tree_after_maturity() {
         let mut state = State::default();
         grow(&mut state, money::MATURITY);
-        assert_eq!(state.tree().size(), 0, "500 blocks of rewards, none in the tree yet");
+        assert_eq!(state.tree().size(), 0, "a maturity's worth of rewards, none in the tree yet");
         grow(&mut state, 1);
-        assert_eq!(state.tree().size(), 1, "block 500 brings in genesis's (zero-value) reward");
+        assert_eq!(state.tree().size(), 1, "block 200 brings in genesis's (zero-value) reward");
         grow(&mut state, 1);
-        assert_eq!(state.tree().size(), 2, "block 501 brings in block 1's");
-        assert_eq!(state.maturing.len(), 500);
+        assert_eq!(state.tree().size(), 2, "block 201 brings in block 1's");
+        assert_eq!(state.maturing.len(), usize::try_from(money::MATURITY).unwrap());
     }
 
     #[test]

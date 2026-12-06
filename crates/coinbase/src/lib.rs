@@ -110,7 +110,7 @@ pub fn matures_at(height: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use money::{COIN, subsidy};
+    use money::subsidy;
 
     const MINER: keys::Seed = [9; 32];
     const HEIGHT: u64 = 1_000;
@@ -123,7 +123,8 @@ mod tests {
     fn exact_pay_is_valid() {
         let fees = 3_000;
         assert!(valid(&pay(HEIGHT, &[(miner(), subsidy(HEIGHT) + fees)], [1; 32]), fees));
-        let split = [(miner(), 4 * COIN), (keys::address(&MINER, 1), 6 * COIN + fees)];
+        let half = subsidy(HEIGHT) / 2;
+        let split = [(miner(), half), (keys::address(&MINER, 1), subsidy(HEIGHT) - half + fees)];
         assert!(valid(&pay(HEIGHT, &split, [1; 32]), fees));
     }
 
@@ -184,6 +185,6 @@ mod tests {
     fn coinbase_and_transaction_rho_never_meet() {
         assert_ne!(rho(HEIGHT, 0), note::rho(&[0; 64], 0));
         assert_ne!(rho(HEIGHT, 0), rho(HEIGHT, 1));
-        assert_eq!(matures_at(HEIGHT), HEIGHT + 500);
+        assert_eq!(matures_at(HEIGHT), HEIGHT + money::MATURITY);
     }
 }

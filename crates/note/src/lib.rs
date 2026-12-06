@@ -13,12 +13,13 @@ use hash::{Digest, Tag, hash, pair};
 use keys::Address;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024KeyPair};
 use sha2::{Digest as _, Sha256};
+use sha3::Keccak256;
 use zeroize::{Zeroize, Zeroizing};
 
 /// Memo bytes in every note, used or not, so all notes look alike.
 pub const MEMO: usize = 512;
-/// Bytes of a lock in a note: SHA-256 hash, height, refund owner tag. All zero when the note has none.
-pub const LOCK: usize = 32 + 8 + 64;
+/// Bytes of a lock in a note: hash, height, refund owner tag, which hash. All zero when the note has none.
+pub const LOCK: usize = 32 + 8 + 64 + 1;
 /// Bytes of a sealed note: value, rho, memo, lock and the GCM tag.
 pub const SEALED: usize = 8 + 64 + MEMO + LOCK + 16;
 
@@ -38,12 +39,23 @@ pub struct Note {
 /// A hash lock and a time lock (spec: "Swaps").
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Lock {
-    /// SHA-256 of the swap secret. The owner spends by revealing the secret.
+    /// The hash of the swap secret. The owner spends by revealing the secret.
     pub hash: [u8; 32],
     /// From this block height on, the refund owner may spend instead.
     pub height: u64,
     /// The owner tag that receives the refund.
     pub refund: Digest,
+    /// Which hash the other chain checks.
+    pub with: LockHash,
+}
+
+/// The hash a lock uses: whichever the chain on the other side of the swap can check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LockHash {
+    /// SHA-256: Bitcoin and Litecoin scripts (`OP_SHA256`), and Ethereum's SHA-256 precompile.
+    Sha256 = 0,
+    /// Keccak-256 as Ethereum defines it (not SHA3-256): the EVM's own hash, and QRL 2.0's.
+    Keccak256 = 1,
 }
 
 /// One output as it goes on chain.
@@ -98,7 +110,10 @@ pub fn nullifier(note: &Note, nk: &Digest, r: &Digest) -> Digest {
 /// Whether `secret` opens the hash lock: what the proof checks against the transaction's public `reveal`.
 #[must_use]
 pub fn unlocks(lock: &Lock, secret: &[u8; 32]) -> bool {
-    Sha256::digest(secret).as_slice() == lock.hash
+    match lock.with {
+        LockHash::Sha256 => Sha256::digest(secret).as_slice() == lock.hash,
+        LockHash::Keccak256 => Keccak256::digest(secret).as_slice() == lock.hash,
+    }
 }
 
 /// Whether the refund owner may spend: the transaction's public `not_before` has reached the lock's height.
@@ -155,7 +170,9 @@ fn derive(secret: &[u8; 32]) -> (Aes256Gcm, Nonce<Aes256Gcm>, Zeroizing<Digest>)
 }
 
 fn lock_bytes(lock: Option<&Lock>) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(lock.map_or(vec![0; LOCK], |l| [&l.hash[..], &l.height.to_le_bytes(), &l.refund].concat()))
+    Zeroizing::new(
+        lock.map_or(vec![0; LOCK], |l| [&l.hash[..], &l.height.to_le_bytes(), &l.refund, &[l.with as u8]].concat()),
+    )
 }
 
 fn plain(note: &Note) -> Zeroizing<Vec<u8>> {
@@ -169,8 +186,13 @@ fn read(bytes: &[u8]) -> Option<Note> {
     let (memo, rest) = rest.split_first_chunk::<MEMO>()?;
     let (hash, rest) = rest.split_first_chunk::<32>()?;
     let (height, rest) = rest.split_first_chunk::<8>()?;
-    let refund: Digest = rest.try_into().ok()?;
-    let lock = Lock { hash: *hash, height: u64::from_le_bytes(*height), refund };
+    let (refund, with) = rest.split_first_chunk::<64>()?;
+    let with = match with {
+        [0] => LockHash::Sha256,
+        [1] => LockHash::Keccak256,
+        _ => return None,
+    };
+    let lock = Lock { hash: *hash, height: u64::from_le_bytes(*height), refund: *refund, with };
     let lock = (lock_bytes(Some(&lock)).iter().any(|&b| b != 0)).then_some(lock);
     Some(Note { value: u64::from_le_bytes(*value), rho: *rho, memo: *memo, lock })
 }
@@ -187,8 +209,12 @@ mod tests {
     }
 
     fn locked() -> Note {
-        let lock =
-            Lock { hash: Sha256::digest([42; 32]).into(), height: 1_000, refund: keys::address(&ALICE, 0).owner };
+        let lock = Lock {
+            hash: Sha256::digest([42; 32]).into(),
+            height: 1_000,
+            refund: keys::address(&ALICE, 0).owner,
+            with: LockHash::Sha256,
+        };
         let mut n = note();
         n.lock = Some(lock);
         n
@@ -255,6 +281,33 @@ mod tests {
         assert!(!unlocks(&lock, &[43; 32]));
         assert!(!refundable(&lock, 999));
         assert!(refundable(&lock, 1_000));
+    }
+
+    /// Keccak-256 of the empty string, as Ethereum defines it (not SHA3-256, which differs).
+    #[test]
+    fn keccak_lock_is_ethereums() {
+        let empty = Lock { hash: [0; 32], height: 0, refund: [0; 64], with: LockHash::Keccak256 };
+        assert_eq!(
+            Keccak256::digest(b"").as_slice(),
+            [
+                0xc5, 0xd2, 0x46, 0x01, 0x86, 0xf7, 0x23, 0x3c, 0x92, 0x7e, 0x7d, 0xb2, 0xdc, 0xc7, 0x03, 0xc0, 0xe5,
+                0x00, 0xb6, 0x53, 0xca, 0x82, 0x27, 0x3b, 0x7b, 0xfa, 0xd8, 0x04, 0x5d, 0x85, 0xa4, 0x70
+            ]
+        );
+        let lock = Lock { hash: Keccak256::digest([42; 32]).into(), ..empty };
+        assert!(unlocks(&lock, &[42; 32]));
+        assert!(!unlocks(&Lock { with: LockHash::Sha256, ..lock }, &[42; 32]), "the hash kind is part of the lock");
+    }
+
+    #[test]
+    fn a_keccak_locked_note_round_trips() {
+        let to = keys::address(&BOB, 0);
+        let mut n = locked();
+        if let Some(lock) = n.lock.as_mut() {
+            lock.with = LockHash::Keccak256;
+        }
+        let (opened, _) = receive(&send(&n, &to, [4; 32]), &keys::view(&BOB, 0), &to.owner).unwrap();
+        assert_eq!(opened.lock.as_ref().map(|l| l.with), Some(LockHash::Keccak256));
     }
 
     #[test]

@@ -1,18 +1,18 @@
-//! The coin's supply: Bitcoin's curve at 120-second blocks, with a tail (spec: "Monetary policy").
+//! The coin's supply: Bitcoin's curve at 300-second blocks, with a tail (spec: "Monetary policy").
 //!
-//! Every per-block number is Bitcoin's divided by five, so halvings, maturity and the total fall on Bitcoin's dates.
+//! Every per-block number is Bitcoin's divided by two, so halvings, maturity and the total fall on Bitcoin's dates.
 
 /// Smallest units in one coin.
 pub const COIN: u64 = 100_000_000;
-/// Blocks between halvings: about four years of 120-second blocks.
-pub const HALVING: u64 = 1_050_000;
+/// Blocks between halvings: about four years of 300-second blocks.
+pub const HALVING: u64 = 420_000;
 /// Blocks before a coinbase may be spent: about 16.7 hours.
-pub const MATURITY: u64 = 500;
+pub const MATURITY: u64 = 200;
 
 /// The first subsidy.
-const START: u64 = 10 * COIN;
-/// The subsidy never falls below this; it takes over at block 7,350,000.
-const TAIL: u64 = 12 * COIN / 100;
+const START: u64 = 25 * COIN;
+/// The subsidy never falls below this; it takes over at block 2,940,000.
+const TAIL: u64 = 30 * COIN / 100;
 
 /// The new coins in block `height`. Genesis pays nothing, so nobody starts with coins.
 #[must_use]
@@ -42,23 +42,23 @@ mod tests {
     #[test]
     fn halvings() {
         assert_eq!(subsidy(0), 0);
-        assert_eq!(subsidy(1), 10 * COIN);
-        assert_eq!(subsidy(HALVING - 1), 10 * COIN);
-        assert_eq!(subsidy(HALVING), 5 * COIN);
-        assert_eq!(subsidy(6 * HALVING), 15_625_000);
+        assert_eq!(subsidy(1), 25 * COIN);
+        assert_eq!(subsidy(HALVING - 1), 25 * COIN);
+        assert_eq!(subsidy(HALVING), 25 * COIN / 2);
+        assert_eq!(subsidy(6 * HALVING), 39_062_500);
     }
 
     #[test]
     fn tail_takes_over_in_era_eight() {
-        assert_eq!(subsidy(7 * HALVING - 1), 15_625_000);
+        assert_eq!(subsidy(7 * HALVING - 1), 39_062_500);
         assert_eq!(subsidy(7 * HALVING), TAIL);
         assert_eq!(subsidy(u64::MAX), TAIL);
     }
 
-    /// 21,000,000 x (1 - 2^-7) less the 10 coins genesis does not pay; then 31,536 coins a year.
+    /// 21,000,000 x (1 - 2^-7) less the 25 coins genesis does not pay; then 31,536 coins a year.
     #[test]
     fn totals() {
-        assert_eq!(supply(7 * HALVING), 20_835_927 * COIN + COIN / 2);
-        assert_eq!(supply(7 * HALVING + 262_800) - supply(7 * HALVING), 31_536 * COIN);
+        assert_eq!(supply(7 * HALVING), 20_835_912 * COIN + COIN / 2);
+        assert_eq!(supply(7 * HALVING + 105_120) - supply(7 * HALVING), 31_536 * COIN);
     }
 }

@@ -663,6 +663,7 @@ dependencies = [
  "keys",
  "libcrux-ml-kem",
  "sha2",
+ "sha3",
  "zeroize",
 ]
 
@@ -900,6 +901,17 @@ dependencies = [
  "cfg-if",
  "cpufeatures",
  "digest",
+]
+
+[[package]]
+name = "sha3"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bc9bad02c26382724b2d2692c6f179285e4b54eeecd7968f52a50059c3c11759"
+dependencies = [
+ "digest",
+ "keccak",
+ "sponge-cursor",
 ]
 
 [[package]]

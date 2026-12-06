@@ -1,17 +1,17 @@
 //! Block headers, proof-of-work difficulty and timestamp rules (spec: "Monetary policy" and "Consensus").
 //!
 //! Difficulty is retargeted every block with LWMA-1, Zawy's linearly weighted moving average, which Monero-family
-//! chains with 120-second blocks run. The window and the future time limit are provisional until the timestamp-attack
+//! chains run. The window and the future time limit are provisional until the timestamp-attack
 //! simulations the spec asks for set them.
 
 use hash::{Digest, Tag, hash};
 
 /// Seconds between blocks.
-pub const TARGET: u64 = 120;
+pub const TARGET: u64 = 300;
 /// Blocks the difficulty averages over. Provisional.
 pub const WINDOW: usize = 60;
 /// How far ahead of a node's clock a block's time may be: `WINDOW * TARGET / 20`, Zawy's advice for LWMA. Provisional.
-pub const FUTURE_LIMIT: u64 = 360;
+pub const FUTURE_LIMIT: u64 = 900;
 /// Blocks whose median time the next block must pass.
 pub const MEDIAN_OF: usize = 11;
 /// Difficulty until there are blocks to average.

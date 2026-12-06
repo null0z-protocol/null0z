@@ -47,9 +47,13 @@ user's own device. There is no delegated or third-party proving.
 
 - Why 512-bit digests: STARK soundness rests on collision resistance. NIST rates collisions on a 256-bit hash at
   category 2 and on a 384-bit hash at category 4, so only 512-bit outputs match category 5.
-- Proof soundness target: at least 256 bits against classical provers and at least 128 bits against quantum
-  provers, both from proven (not conjectured) FRI bounds and a proven Fiat-Shamir bound in the quantum random
-  oracle model. This is the AES-256 level, so the proof meets category 5 like everything else.
+- Proof soundness target: a cheating prover succeeds with probability at most 2^-256 per hash query (256-bit
+  soundness), from proven (not conjectured) FRI bounds. Forging a proof is then a search of the same size as
+  AES-256 key search, so NIST's category 5 accounting applies to it as to AES-256: quantum cost counted in gates
+  under a limit on circuit depth (about 2^298 / MAXDEPTH gates in NIST's call for proposals), not the naive 2^128
+  Grover steps. Proven quantum bounds for Fiat-Shamir (quantum random oracle model) currently lose a square
+  root, so the proven floor is 128-bit query security; that the depth-limited cost matches AES-256 rests on
+  Grover being the best attack, which the external cryptographers must confirm.
 - Domain separation: every hash is TupleHash256 with a fixed tag (cm, nf, rho, owner, node, enc, block) as its
   customization string; parts are length-encoded so they cannot run together. Implemented in `crates/hash`.
 - AES-256-GCM key rule: each note's key and nonce come from that output's own ML-KEM shared secret, and a key
@@ -191,7 +195,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 |---|---|---|
 | 2026-12-06 | Rust, pinned, with cargo-deny and cargo-vet | Owner; the proof systems are Rust, C++ is less safe |
 | 2026-12-06 | Hash = TupleHash256-512 with a tag per use | NIST-standard domain separation and length encoding |
-| 2026-12-06 | Soundness: 256 bits classical, 128 quantum, proven | Category 5 is the AES-256 level |
+| 2026-12-06 | Soundness 2^-256 per query, proven FRI bounds | Matches AES-256 key search, NIST's category 5 |
 | 2026-12-06 | New Rust node; RandomX via one wrapper crate | Monero's code is elliptic-curve throughout |
 | 2026-12-06 | Exact RandomX with merge mining | A changed RandomX keeps Monero's help away, not its miners |
 | 2026-12-06 | Tree depth 40 | Depth 32 fills in about 49 years |

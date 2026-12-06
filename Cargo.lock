@@ -942,6 +942,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tx"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "keys",
+ "libcrux-ml-kem",
+ "note",
+]
+
+[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

@@ -29,6 +29,8 @@ pub enum Tag {
     Block,
     /// A key derived from the wallet seed.
     Key,
+    /// Transaction ID: what the spend keys sign and the proof binds.
+    Tx,
 }
 
 /// Hashes `parts` under `tag`.
@@ -63,6 +65,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Enc   => b"enc",
         Tag::Block => b"block",
         Tag::Key   => b"key",
+        Tag::Tx    => b"tx",
     }
 }
 

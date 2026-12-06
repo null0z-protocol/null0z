@@ -13,3 +13,4 @@ hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 money = { version = "0.1.0", path = "../money" }
 note = { version = "0.1.0", path = "../note" }
+tx = { version = "0.1.0", path = "../tx" }

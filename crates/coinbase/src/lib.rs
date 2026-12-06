@@ -4,6 +4,9 @@
 //! value and its `inner`, and its `rho` is fixed by the block height, so anyone can check the amount while the miner
 //! stays hidden, and no miner can pick a `rho` that collides with someone else's note. Its commitment enters the tree
 //! only `money::MATURITY` blocks later: the only way to enforce maturity when spends are private.
+//!
+//! Wire format, little-endian: height u64 | outputs u8 | (value u64 | inner 64 | cm 64 | ML-KEM ciphertext 1,568 |
+//! sealed note 704) each.
 
 use hash::{Digest, Tag, hash};
 use keys::Address;
@@ -28,6 +31,37 @@ pub struct Coinbase {
     pub height: u64,
     /// Its outputs, in order: output `i` has `rho(height, i)`.
     pub rewards: Vec<Reward>,
+}
+
+impl Coinbase {
+    /// The wire bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let mut b = self.height.to_le_bytes().to_vec();
+        b.push(u8::try_from(self.rewards.len()).unwrap_or(u8::MAX));
+        for r in &self.rewards {
+            b.extend(
+                [&r.value.to_le_bytes()[..], &r.inner, &r.output.cm, r.output.kem.as_slice(), &r.output.sealed]
+                    .concat(),
+            );
+        }
+        b
+    }
+
+    /// A coinbase from wire bytes, or `None` unless every byte is used and there are at most `OUTPUTS` outputs.
+    /// Whether it pays the right amount is for [`valid`] to judge.
+    #[must_use]
+    pub fn decode(mut b: &[u8]) -> Option<Coinbase> {
+        let height = u64::from_le_bytes(*tx::take(&mut b)?);
+        let count = tx::take::<1>(&mut b)?[0];
+        let reward = |b: &mut &[u8]| {
+            let value = u64::from_le_bytes(*tx::take(b)?);
+            let inner = *tx::take(b)?;
+            Some(Reward { value, inner, output: tx::output(b)? })
+        };
+        let rewards: Vec<Reward> = (0..count).map(|_| reward(&mut b)).collect::<Option<_>>()?;
+        (b.is_empty() && rewards.len() <= OUTPUTS).then_some(Coinbase { height, rewards })
+    }
 }
 
 /// The coinbase of block `height`, paying each `(address, value)` in `to`. `randomness` should be fresh; each
@@ -134,6 +168,16 @@ mod tests {
         let (note, r) = note::receive(&coinbase.rewards[0].output, &keys::view(&MINER, 0), &miner().owner).unwrap();
         assert_eq!((note.value, note.rho), (subsidy(HEIGHT), rho(HEIGHT, 0)));
         assert_eq!(note::inner(&miner().owner, &r, None), coinbase.rewards[0].inner);
+    }
+
+    #[test]
+    fn bytes_round_trip() {
+        let coinbase = pay(HEIGHT, &[(miner(), 1), (miner(), subsidy(HEIGHT) - 1)], [1; 32]);
+        let back = Coinbase::decode(&coinbase.encode()).unwrap();
+        assert_eq!(back.encode(), coinbase.encode());
+        assert!(valid(&back, 0));
+        assert!(Coinbase::decode(&coinbase.encode()[1..]).is_none());
+        assert!(Coinbase::decode(&[&coinbase.encode()[..], &[0]].concat()).is_none());
     }
 
     #[test]

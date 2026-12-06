@@ -33,6 +33,8 @@ pub enum Tag {
     Tx,
     /// The hidden half of a commitment: owner tag, `r` and lock.
     Inner,
+    /// Commitment to a block's coinbase and transactions, proofs included.
+    Txs,
 }
 
 /// Hashes `parts` under `tag`.
@@ -69,6 +71,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Key   => b"key",
         Tag::Tx    => b"tx",
         Tag::Inner => b"inner",
+        Tag::Txs   => b"txs",
     }
 }
 

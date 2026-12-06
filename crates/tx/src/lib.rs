@@ -104,13 +104,15 @@ impl Tx {
     }
 }
 
-fn output(b: &mut &[u8]) -> Option<Output> {
+/// Reads one output (cm, ML-KEM ciphertext, sealed note) from the front of `b`.
+pub fn output(b: &mut &[u8]) -> Option<Output> {
     let cm = *take(b)?;
     let kem = MlKem1024Ciphertext::from(*take::<KEM>(b)?);
     Some(Output { cm, kem, sealed: take::<SEALED>(b)?.to_vec() })
 }
 
-fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Option<&'a [u8; N]> {
+/// Takes `N` bytes from the front of `b`, or `None` if there are fewer.
+pub fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Option<&'a [u8; N]> {
     let (head, rest) = b.split_first_chunk::<N>()?;
     *b = rest;
     Some(head)

@@ -3,8 +3,8 @@
 //! A transaction is only ever built by `decode` from bytes that pass every shape rule, so a `Tx` in hand is well
 //! formed. Whether it is valid (proof, anchor, unspent nullifiers) is for the chain to judge.
 //!
-//! Wire format, little-endian: version u16 | anchor 64 | inputs u8 | nullifiers 64 each | outputs u8 |
-//! (cm 64 | ML-KEM ciphertext 1,568 | sealed note 600) each | fee u64 | proof length u32 | proof.
+//! Wire format, little-endian: version u16 | anchor 64 | `not_before` u64 | reveal 32 | inputs u8 | nullifiers 64
+//! each | outputs u8 | (cm 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | fee u64 | proof length u32 | proof.
 
 use hash::{Digest, Tag, hash};
 use libcrux_ml_kem::mlkem1024::MlKem1024Ciphertext;
@@ -12,17 +12,17 @@ use note::Output;
 
 /// The proof format this build understands.
 pub const VERSION: u16 = 1;
-/// Bytes of a sealed note: value, rho, memo and the GCM tag.
-pub const SEALED: usize = 8 + 64 + note::MEMO + 16;
-/// The proof can never be larger than a block (spec: "Blocks").
-pub const MAX_PROOF: usize = 800_000;
+/// Bytes of a sealed note: value, rho, memo, lock and the GCM tag.
+pub const SEALED: usize = 8 + 64 + note::MEMO + note::LOCK + 16;
+/// The largest proof that still lets the largest transaction fit a block (spec: "Blocks").
+pub const MAX_PROOF: usize = BLOCK - (2 + 64 + 8 + 32 + 1 + 16 * 64 + 1 + 16 * (64 + KEM + SEALED) + 8 + 4);
+/// The network: in every transaction ID, so a transaction from one chain is invalid on any other (a fork, testnet).
+pub const NETWORK: &[u8] = b"coin testnet 0";
 
-/// Inputs and outputs a transaction may have. Provisional: set with the proof benchmarks.
-#[rustfmt::skip]
-const INPUTS:  std::ops::RangeInclusive<usize> = 1..=16;
-#[rustfmt::skip]
-const OUTPUTS: std::ops::RangeInclusive<usize> = 2..=16;
+/// The only (inputs, outputs) shapes allowed, padded with dummies, so a shape says little. Provisional: benchmarks.
+const SHAPES: [(usize, usize); 3] = [(2, 2), (4, 4), (16, 16)];
 const KEM: usize = 1_568;
+const BLOCK: usize = 800_000;
 
 /// A private transaction.
 pub struct Tx {
@@ -30,6 +30,10 @@ pub struct Tx {
     pub version: u16,
     /// A recent tree root the inputs are proven under.
     pub anchor: Digest,
+    /// No block below this height may include it: the time lock of a swap refund. Wallets set the current height.
+    pub not_before: u64,
+    /// A swap secret whose SHA-256 opens a hash lock, or random bytes; the two look alike (spec: "Swaps").
+    pub reveal: [u8; 32],
     /// One per input; each may appear on chain once.
     pub nullifiers: Vec<Digest>,
     /// The new notes.
@@ -41,12 +45,13 @@ pub struct Tx {
 }
 
 impl Tx {
-    /// Every field but the proof: what the spend keys sign and the proof is bound to.
+    /// Every field but the proof, and the network: what the spend keys sign and the proof is bound to.
     #[must_use]
     pub fn id(&self) -> Digest {
-        let (version, fee) = (self.version.to_le_bytes(), self.fee.to_le_bytes());
+        let (version, fee, not_before) =
+            (self.version.to_le_bytes(), self.fee.to_le_bytes(), self.not_before.to_le_bytes());
         let counts = [count(self.nullifiers.len()), count(self.outputs.len())];
-        let mut parts: Vec<&[u8]> = vec![&version, &self.anchor, &counts];
+        let mut parts: Vec<&[u8]> = vec![NETWORK, &version, &self.anchor, &not_before, &self.reveal, &counts];
         parts.extend(self.nullifiers.iter().map(|nf| &nf[..]));
         for out in &self.outputs {
             parts.extend([&out.cm[..], out.kem.as_slice(), &out.sealed]);
@@ -58,7 +63,8 @@ impl Tx {
     /// The wire bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let mut b = [&self.version.to_le_bytes()[..], &self.anchor, &[count(self.nullifiers.len())]].concat();
+        let head = [&self.version.to_le_bytes()[..], &self.anchor, &self.not_before.to_le_bytes(), &self.reveal];
+        let mut b = [&head.concat()[..], &[count(self.nullifiers.len())]].concat();
         self.nullifiers.iter().for_each(|nf| b.extend(nf));
         b.push(count(self.outputs.len()));
         for out in &self.outputs {
@@ -75,6 +81,8 @@ impl Tx {
     pub fn decode(mut b: &[u8]) -> Option<Tx> {
         let version = u16::from_le_bytes(*take(&mut b)?);
         let anchor = *take(&mut b)?;
+        let not_before = u64::from_le_bytes(*take(&mut b)?);
+        let reveal = *take(&mut b)?;
         let inputs = take::<1>(&mut b)?[0];
         let nullifiers = (0..inputs).map(|_| take(&mut b).copied()).collect::<Option<_>>()?;
         let outputs = take::<1>(&mut b)?[0];
@@ -82,16 +90,17 @@ impl Tx {
         let fee = u64::from_le_bytes(*take(&mut b)?);
         let len = usize::try_from(u32::from_le_bytes(*take(&mut b)?)).ok()?;
         let proof = b.get(..len)?.to_vec();
-        let tx = Tx { version, anchor, nullifiers, outputs, fee, proof };
+        let tx = Tx { version, anchor, not_before, reveal, nullifiers, outputs, fee, proof };
         (b.len() == len && tx.well_formed()).then_some(tx)
     }
 
     fn well_formed(&self) -> bool {
-        let unique = self.nullifiers.iter().enumerate().all(|(i, nf)| !self.nullifiers[..i].contains(nf));
+        let unique = |list: &[&Digest]| list.iter().enumerate().all(|(i, x)| !list[..i].contains(x));
+        let cms: Vec<&Digest> = self.outputs.iter().map(|out| &out.cm).collect();
         self.version == VERSION
-            && INPUTS.contains(&self.nullifiers.len())
-            && OUTPUTS.contains(&self.outputs.len())
-            && unique
+            && SHAPES.contains(&(self.nullifiers.len(), self.outputs.len()))
+            && unique(&self.nullifiers.iter().collect::<Vec<_>>())
+            && unique(&cms)
             && self.outputs.iter().all(|out| out.sealed.len() == SEALED)
             && (1..=MAX_PROOF).contains(&self.proof.len())
     }
@@ -109,7 +118,7 @@ fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Option<&'a [u8; N]> {
     Some(head)
 }
 
-/// Counts are at most 16, so a byte holds them; anything larger is refused by `well_formed` first.
+/// Counts are at most 16, so a byte holds them; anything else fails `SHAPES` when decoded.
 fn count(n: usize) -> u8 {
     u8::try_from(n).unwrap_or(u8::MAX)
 }
@@ -121,10 +130,12 @@ mod tests {
 
     fn tx() -> Tx {
         let to = keys::address(&[1; 32], 0);
-        let note = |value: u8| Note { value: value.into(), rho: [value; 64], memo: [0; note::MEMO] };
+        let note = |value: u8| Note { value: value.into(), rho: [value; 64], memo: [0; note::MEMO], lock: None };
         Tx {
             version: VERSION,
             anchor: [7; 64],
+            not_before: 500,
+            reveal: [8; 32],
             nullifiers: vec![[1; 64], [2; 64]],
             outputs: vec![send(&note(5), &to, [3; 32]), send(&note(6), &to, [4; 32])],
             fee: 1_000,
@@ -143,7 +154,7 @@ mod tests {
     #[test]
     fn the_spec_size_holds() {
         let without_proof = tx().encode().len() - 4 - 100;
-        assert_eq!(without_proof, 2 + 64 + 1 + 2 * 64 + 1 + 2 * (64 + KEM + SEALED) + 8);
+        assert_eq!(without_proof, 2 + 64 + 8 + 32 + 1 + 2 * 64 + 1 + 2 * (64 + KEM + SEALED) + 8);
     }
 
     #[test]
@@ -153,6 +164,11 @@ mod tests {
         assert_eq!(a.id(), b.id());
         a.fee += 1;
         assert_ne!(a.id(), b.id());
+        let (mut c, d) = (tx(), tx());
+        c.reveal[0] ^= 1;
+        assert_ne!(c.id(), d.id(), "the reveal is signed");
+        c.not_before += 1;
+        assert_ne!(c.id(), d.id(), "the time lock is signed");
     }
 
     #[test]
@@ -168,6 +184,10 @@ mod tests {
         let mut one = tx();
         one.outputs.pop();
         assert!(Tx::decode(&one.encode()).is_none(), "one output");
+
+        let mut copied = tx();
+        copied.outputs[1].cm = copied.outputs[0].cm;
+        assert!(Tx::decode(&copied.encode()).is_none(), "same commitment twice");
 
         let mut old = tx();
         old.version = 0;

@@ -52,6 +52,9 @@ impl Header {
 /// Whether a 256-bit proof-of-work hash (little-endian) meets `difficulty`: `hash * difficulty < 2^256`, Monero's rule.
 #[must_use]
 pub fn meets(work: &[u8; 32], difficulty: u64) -> bool {
+    if difficulty == 0 {
+        return false; // Monero lets 0 pass anything; here no header may claim it
+    }
     let carry = work
         .as_chunks::<8>()
         .0
@@ -60,26 +63,29 @@ pub fn meets(work: &[u8; 32], difficulty: u64) -> bool {
     carry == 0
 }
 
-/// The next block's difficulty from the last `WINDOW + 1` blocks (or all there are), oldest first.
+/// The next block's difficulty from the last `WINDOW + 1` blocks (or all there are) as `(time, difficulty)`, oldest
+/// first.
 ///
 /// Each solve time is weighted by how recent it is. Times are made to move forward (a block that claims to be older
-/// than its parent counts as one second after it), and no solve counts for more than six targets, so lying about
-/// time moves the difficulty only a little.
+/// than its parent counts as one second after it), no solve counts for more than six targets, and the weighted sum
+/// has Zawy's floor of `N * N * T / 20`, so lying about time moves the difficulty only a little.
 #[must_use]
-pub fn next_difficulty(times: &[u64], difficulties: &[u64]) -> u64 {
-    let n = times.len().min(difficulties.len()).min(WINDOW + 1);
-    if n < 2 {
+pub fn next_difficulty(blocks: &[(u64, u64)]) -> u64 {
+    let blocks = &blocks[blocks.len().saturating_sub(WINDOW + 1)..];
+    let Some((&(first, _), rest)) = blocks.split_first() else { return START };
+    if rest.is_empty() {
         return START;
     }
-    let (times, difficulties) = (&times[times.len() - n..], &difficulties[difficulties.len() - n..]);
-    let (mut previous, mut weighted, mut total) = (times[0], 0u128, 0u128);
-    for (i, (&time, &difficulty)) in times.iter().zip(difficulties).enumerate().skip(1) {
-        let time = time.max(previous + 1);
-        weighted += i as u128 * u128::from((time - previous).min(6 * TARGET));
+    let (mut previous, mut weighted, mut total) = (first, 0u128, 0u128);
+    for (i, &(time, difficulty)) in (1u128..).zip(rest) {
+        let time = time.max(previous.saturating_add(1));
+        weighted += i * u128::from((time - previous).min(6 * TARGET));
         total += u128::from(difficulty);
         previous = time;
     }
-    let next = total * u128::from(TARGET) * n as u128 / (2 * weighted);
+    let n = rest.len() as u128;
+    let weighted = weighted.max(n * n * u128::from(TARGET) / 20);
+    let next = total * u128::from(TARGET) * (n + 1) / (2 * weighted);
     u64::try_from(next).unwrap_or(u64::MAX).max(START)
 }
 
@@ -90,7 +96,7 @@ pub fn time_ok(time: u64, recent: &[u64], now: u64) -> bool {
     let mut last: Vec<u64> = recent.iter().rev().take(MEDIAN_OF).copied().collect();
     last.sort_unstable();
     let median = last.get(last.len() / 2).copied().unwrap_or(0);
-    time > median && time <= now + FUTURE_LIMIT
+    time > median && time <= now.saturating_add(FUTURE_LIMIT)
 }
 
 #[cfg(test)]
@@ -98,38 +104,44 @@ mod tests {
     use super::*;
 
     /// A chain at constant difficulty `d` whose blocks came every `gap` seconds.
-    fn chain(gap: u64, d: u64) -> (Vec<u64>, Vec<u64>) {
-        ((0..=WINDOW as u64).map(|i| 1_000_000 + i * gap).collect(), vec![d; WINDOW + 1])
+    fn chain(gap: u64, d: u64) -> Vec<(u64, u64)> {
+        (0..=WINDOW as u64).map(|i| (1_000_000 + i * gap, d)).collect()
     }
 
     #[test]
     fn on_target_it_holds() {
-        let (t, d) = chain(TARGET, 1_000_000);
-        assert_eq!(next_difficulty(&t, &d), 1_000_000);
+        assert_eq!(next_difficulty(&chain(TARGET, 1_000_000)), 1_000_000);
     }
 
     #[test]
     fn it_follows_hashrate() {
-        let (t, d) = chain(TARGET / 2, 1_000_000);
-        assert_eq!(next_difficulty(&t, &d), 2_000_000);
-        let (t, d) = chain(TARGET * 2, 1_000_000);
-        assert_eq!(next_difficulty(&t, &d), 500_000);
+        assert_eq!(next_difficulty(&chain(TARGET / 2, 1_000_000)), 2_000_000);
+        assert_eq!(next_difficulty(&chain(TARGET * 2, 1_000_000)), 500_000);
     }
 
     #[test]
     fn lying_about_time_moves_it_little() {
-        let (mut t, d) = chain(TARGET, 1_000_000);
-        *t.last_mut().unwrap() += 1_000_000;
-        let raised = next_difficulty(&t, &d);
+        let mut blocks = chain(TARGET, 1_000_000);
+        blocks[WINDOW].0 += 1_000_000;
+        let raised = next_difficulty(&blocks);
         assert!(raised > 800_000, "one far-future block cannot crash the difficulty: {raised}");
-        t[WINDOW] = 0;
-        assert!(next_difficulty(&t, &d) > 0, "a time before its parent does not break it");
+        blocks[WINDOW].0 = 0;
+        assert!(next_difficulty(&blocks) > 0, "a time before its parent does not break it");
+        blocks[WINDOW].0 = u64::MAX;
+        blocks[WINDOW - 1].0 = u64::MAX;
+        assert!(next_difficulty(&blocks) > 0, "times at the very end do not overflow");
+    }
+
+    #[test]
+    fn same_second_blocks_raise_it_at_most_tenfold() {
+        let burst: Vec<(u64, u64)> = (0..=WINDOW as u64).map(|_| (1_000_000, 1_000_000)).collect();
+        assert!(next_difficulty(&burst) <= 10_200_000);
     }
 
     #[test]
     fn a_new_chain_starts() {
-        assert_eq!(next_difficulty(&[], &[]), START);
-        assert_eq!(next_difficulty(&[5, 5 + TARGET], &[START, START]), START);
+        assert_eq!(next_difficulty(&[]), START);
+        assert_eq!(next_difficulty(&[(5, START), (5 + TARGET, START)]), START);
     }
 
     #[test]
@@ -138,6 +150,7 @@ mod tests {
         work[31] = 0x80; // 2^255
         assert!(meets(&work, 1));
         assert!(!meets(&work, 2));
+        assert!(!meets(&[0; 32], 0), "difficulty 0 is never met");
         work[31] = 0x7f;
         assert!(meets(&work, 2));
     }

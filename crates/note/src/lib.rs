@@ -1,21 +1,27 @@
-//! Notes: what a payment carries, and how it is sealed to its recipient (spec: "Payment" and "Transaction").
+//! Notes: what a payment carries, and how it is sealed to its recipient (spec: "Payment", "Transaction", "Swaps").
 //!
 //! The payer encapsulates to the recipient's ML-KEM key. The shared secret gives the AES-256-GCM key and nonce and the
 //! note's randomness `r`, so each key seals exactly one note. The recipient finds their notes by trying to open every
 //! output: ML-KEM hands a wrong key a random secret, and GCM then refuses to decrypt.
+//!
+//! A note may carry a swap lock. Its owner spends it by revealing a SHA-256 preimage; after a height, the refund
+//! owner may spend it instead. Locked and plain notes look the same on chain.
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
 use hash::{Digest, Tag, hash, pair};
 use keys::Address;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024KeyPair};
-use zeroize::Zeroizing;
+use sha2::{Digest as _, Sha256};
+use zeroize::{Zeroize, Zeroizing};
 
 /// Memo bytes in every note, used or not, so all notes look alike.
 pub const MEMO: usize = 512;
+/// Bytes of a lock in a note: SHA-256 hash, height, refund owner tag. All zero when the note has none.
+pub const LOCK: usize = 32 + 8 + 64;
 
-/// A coin: its amount, its `rho` (which fixes its nullifier) and a memo for the recipient.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// A coin: its amount, its `rho` (which fixes its nullifier), a memo and perhaps a swap lock.
+#[derive(Clone, PartialEq, Eq)]
 pub struct Note {
     /// Amount in smallest units.
     pub value: u64,
@@ -23,6 +29,19 @@ pub struct Note {
     pub rho: Digest,
     /// Free text for the recipient, zero-padded.
     pub memo: [u8; MEMO],
+    /// A swap condition, if any.
+    pub lock: Option<Lock>,
+}
+
+/// A hash lock and a time lock (spec: "Swaps").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Lock {
+    /// SHA-256 of the swap secret. The owner spends by revealing the secret.
+    pub hash: [u8; 32],
+    /// From this block height on, the refund owner may spend instead.
+    pub height: u64,
+    /// The owner tag that receives the refund.
+    pub refund: Digest,
 }
 
 /// One output as it goes on chain.
@@ -35,14 +54,16 @@ pub struct Output {
     pub sealed: Vec<u8>,
 }
 
-/// Seals `note` to `to`. `randomness` must be fresh and secret: it fixes the ML-KEM secret.
+/// Seals `note` to `to`. `randomness` should be fresh and secret; even if it repeats, binding it to the note's unique
+/// `rho` keeps every ML-KEM secret, and so every GCM key, used once.
 ///
 /// # Panics
 /// Never: AES-GCM refuses only plaintexts over 64 GB.
 #[must_use]
 pub fn send(note: &Note, to: &Address, randomness: [u8; 32]) -> Output {
-    let (kem, secret) = mlkem1024::encapsulate(&to.kem, randomness);
-    let (cipher, nonce, r) = derive(&secret);
+    let seed = Zeroizing::new(hash(Tag::Enc, &[b"kem", &randomness, &note.rho]));
+    let (kem, secret) = mlkem1024::encapsulate(&to.kem, std::array::from_fn(|i| seed[i]));
+    let (cipher, nonce, r) = derive(&Zeroizing::new(secret));
     let sealed = cipher.encrypt(&nonce, plain(note).as_slice()).expect("a note is far below the GCM limit");
     Output { cm: commit(note, &to.owner, &r), kem, sealed }
 }
@@ -51,16 +72,30 @@ pub fn send(note: &Note, to: &Address, randomness: [u8; 32]) -> Output {
 /// Returns the note and its randomness `r`, the rest of the opening the spend proof needs.
 #[must_use]
 pub fn receive(output: &Output, view: &MlKem1024KeyPair, owner: &Digest) -> Option<(Note, Zeroizing<Digest>)> {
-    let secret = mlkem1024::decapsulate(view.private_key(), &output.kem);
+    let secret = Zeroizing::new(mlkem1024::decapsulate(view.private_key(), &output.kem));
     let (cipher, nonce, r) = derive(&secret);
     let note = read(&Zeroizing::new(cipher.decrypt(&nonce, output.sealed.as_slice()).ok()?))?;
     (commit(&note, owner, &r) == output.cm).then_some((note, r))
 }
 
-/// The nullifier that marks the note with this `rho` spent.
+/// The nullifier that marks `note` spent. A plain note's comes from the owner's `nk`, so only the owner can tell
+/// when it is spent. A locked note's comes from its `r`, which both swap parties know, so the claim and the refund
+/// give the same nullifier and only one of them can ever be spent.
 #[must_use]
-pub fn nullifier(nk: &Digest, rho: &Digest) -> Digest {
-    pair(Tag::Nf, nk, rho)
+pub fn nullifier(note: &Note, nk: &Digest, r: &Digest) -> Digest {
+    pair(Tag::Nf, if note.lock.is_some() { r } else { nk }, &note.rho)
+}
+
+/// Whether `secret` opens the hash lock: what the proof checks against the transaction's public `reveal`.
+#[must_use]
+pub fn unlocks(lock: &Lock, secret: &[u8; 32]) -> bool {
+    Sha256::digest(secret).as_slice() == lock.hash
+}
+
+/// Whether the refund owner may spend: the transaction's public `not_before` has reached the lock's height.
+#[must_use]
+pub fn refundable(lock: &Lock, not_before: u64) -> bool {
+    not_before >= lock.height
 }
 
 /// The `rho` of output `index`, tied to the transaction's first nullifier so no two notes share one.
@@ -69,28 +104,53 @@ pub fn rho(first_nullifier: &Digest, index: u32) -> Digest {
     hash(Tag::Rho, &[first_nullifier, &index.to_le_bytes()])
 }
 
-/// `cm = hash(cm, value, owner tag, rho, r)`.
+/// `cm = hash(cm, value, owner tag, rho, r, lock)`, the lock as `LOCK` bytes, zero when there is none.
 #[must_use]
 pub fn commit(note: &Note, owner: &Digest, r: &Digest) -> Digest {
-    hash(Tag::Cm, &[&note.value.to_le_bytes(), owner, &note.rho, r])
+    hash(Tag::Cm, &[&note.value.to_le_bytes(), owner, &note.rho, r, &lock_bytes(note.lock.as_ref())])
+}
+
+impl std::fmt::Debug for Note {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Note { .. }") // value and rho are private
+    }
+}
+
+impl Drop for Note {
+    fn drop(&mut self) {
+        self.value.zeroize();
+        self.rho.zeroize();
+        self.memo.zeroize();
+    }
 }
 
 /// From the ML-KEM secret: the cipher, its nonce and the note randomness `r`.
-fn derive(secret: &[u8]) -> (Aes256Gcm, Nonce<Aes256Gcm>, Zeroizing<Digest>) {
+fn derive(secret: &[u8; 32]) -> (Aes256Gcm, Nonce<Aes256Gcm>, Zeroizing<Digest>) {
     let aead = Zeroizing::new(hash(Tag::Enc, &[b"aead", secret]));
     let cipher = Aes256Gcm::new_from_slice(&aead[..32]).expect("32 bytes is an AES-256 key");
     let nonce = Nonce::<Aes256Gcm>::try_from(&aead[32..44]).expect("12 bytes is a GCM nonce");
     (cipher, nonce, Zeroizing::new(hash(Tag::Enc, &[b"r", secret])))
 }
 
+fn lock_bytes(lock: Option<&Lock>) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(lock.map_or(vec![0; LOCK], |l| [&l.hash[..], &l.height.to_le_bytes(), &l.refund].concat()))
+}
+
 fn plain(note: &Note) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new([&note.value.to_le_bytes()[..], &note.rho, &note.memo].concat())
+    let lock = lock_bytes(note.lock.as_ref());
+    Zeroizing::new([&note.value.to_le_bytes()[..], &note.rho, &note.memo, &lock].concat())
 }
 
 fn read(bytes: &[u8]) -> Option<Note> {
     let (value, rest) = bytes.split_first_chunk::<8>()?;
-    let (rho, memo) = rest.split_first_chunk::<64>()?;
-    Some(Note { value: u64::from_le_bytes(*value), rho: *rho, memo: memo.try_into().ok()? })
+    let (rho, rest) = rest.split_first_chunk::<64>()?;
+    let (memo, rest) = rest.split_first_chunk::<MEMO>()?;
+    let (hash, rest) = rest.split_first_chunk::<32>()?;
+    let (height, rest) = rest.split_first_chunk::<8>()?;
+    let refund: Digest = rest.try_into().ok()?;
+    let lock = Lock { hash: *hash, height: u64::from_le_bytes(*height), refund };
+    let lock = (lock_bytes(Some(&lock)).iter().any(|&b| b != 0)).then_some(lock);
+    Some(Note { value: u64::from_le_bytes(*value), rho: *rho, memo: *memo, lock })
 }
 
 #[cfg(test)]
@@ -101,15 +161,25 @@ mod tests {
     const BOB: keys::Seed = [2; 32];
 
     fn note() -> Note {
-        Note { value: 12_345, rho: rho(&[3; 64], 0), memo: [b'm'; MEMO] }
+        Note { value: 12_345, rho: rho(&[3; 64], 0), memo: [b'm'; MEMO], lock: None }
+    }
+
+    fn locked() -> Note {
+        let lock =
+            Lock { hash: Sha256::digest([42; 32]).into(), height: 1_000, refund: keys::address(&ALICE, 0).owner };
+        let mut n = note();
+        n.lock = Some(lock);
+        n
     }
 
     #[test]
     fn recipient_opens_it() {
         let to = keys::address(&BOB, 0);
-        let output = send(&note(), &to, [4; 32]);
-        let (opened, _) = receive(&output, &keys::view(&BOB, 0), &to.owner).unwrap();
-        assert_eq!(opened, note());
+        for n in [note(), locked()] {
+            let output = send(&n, &to, [4; 32]);
+            let (opened, _) = receive(&output, &keys::view(&BOB, 0), &to.owner).unwrap();
+            assert_eq!(opened, n);
+        }
     }
 
     #[test]
@@ -129,14 +199,49 @@ mod tests {
     }
 
     #[test]
-    fn output_is_the_size_the_spec_counts() {
-        let output = send(&note(), &keys::address(&BOB, 0), [4; 32]);
-        assert_eq!(output.kem.as_slice().len() + output.sealed.len(), 1_568 + 8 + 64 + MEMO + 16);
+    fn repeated_randomness_still_gives_fresh_keys() {
+        let to = keys::address(&BOB, 0);
+        let mut other = note();
+        other.rho = rho(&[3; 64], 1);
+        let (a, b) = (send(&note(), &to, [4; 32]), send(&other, &to, [4; 32]));
+        assert_ne!(a.kem.as_slice(), b.kem.as_slice());
     }
 
     #[test]
-    fn rho_and_nullifiers_differ() {
+    fn output_is_the_size_the_spec_counts() {
+        let output = send(&note(), &keys::address(&BOB, 0), [4; 32]);
+        assert_eq!(output.kem.as_slice().len() + output.sealed.len(), 1_568 + 8 + 64 + MEMO + LOCK + 16);
+    }
+
+    #[test]
+    fn the_lock_is_committed() {
+        assert_ne!(commit(&note(), &[1; 64], &[2; 64]), commit(&locked(), &[1; 64], &[2; 64]));
+    }
+
+    #[test]
+    fn claim_and_refund_share_one_nullifier() {
+        let n = locked();
+        let (bob_nk, alice_nk, r) = ([5; 64], [6; 64], [7; 64]);
+        assert_eq!(nullifier(&n, &bob_nk, &r), nullifier(&n, &alice_nk, &r));
+        assert_ne!(nullifier(&note(), &bob_nk, &r), nullifier(&note(), &alice_nk, &r));
+    }
+
+    #[test]
+    fn lock_conditions() {
+        let lock = locked().lock.clone().unwrap();
+        assert!(unlocks(&lock, &[42; 32]));
+        assert!(!unlocks(&lock, &[43; 32]));
+        assert!(!refundable(&lock, 999));
+        assert!(refundable(&lock, 1_000));
+    }
+
+    #[test]
+    fn debug_hides_the_note() {
+        assert_eq!(format!("{:?}", note()), "Note { .. }");
+    }
+
+    #[test]
+    fn rho_differs_by_index() {
         assert_ne!(rho(&[3; 64], 0), rho(&[3; 64], 1));
-        assert_ne!(nullifier(&[5; 64], &[6; 64]), nullifier(&[5; 64], &[7; 64]));
     }
 }

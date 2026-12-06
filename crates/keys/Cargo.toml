@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 hash = { version = "0.1.0", path = "../hash" }
-libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa87"] }
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
-slh-dsa = { version = "=0.2.0", default-features = false }
-zeroize = "=1.9.2"
+libcrux-ml-dsa = { version = "=0.0.12", default-features = false, features = ["mldsa87"] } # ML-DSA, arithmetic formally verified
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # formally verified ML-KEM
+slh-dsa = { version = "=0.2.0", default-features = false, features = ["zeroize"] } # backup spend key; unaudited, no audited one exists
+zeroize = "=1.9.2" # wipes secrets when dropped

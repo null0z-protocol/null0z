@@ -11,6 +11,13 @@ publish = false
 [profile.dev]
 opt-level = 3
 
+# Overflow checks in every build: consensus arithmetic must panic, never wrap differently on different nodes.
+[profile.release]
+overflow-checks = true
+
+[profile.bench]
+overflow-checks = true
+
 [workspace.lints.rust]
 unsafe_code = "forbid"
 missing_docs = "deny"

@@ -10,11 +10,11 @@ allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]  # the last 
 multiple-versions = "deny"
 wildcards = "deny"
 allow-wildcard-paths = true  # our own crates, linked by path, never published
-skip = [  # libcrux's ML-KEM and ML-DSA crates use two versions of their verification helper; both from Cryspen
-    { crate = "hax-lib@0.3.7", reason = "libcrux-ml-kem" },
-    { crate = "hax-lib-macros@0.3.7", reason = "libcrux-ml-kem" },
-    { crate = "hax-lib-macros-types@0.3.7", reason = "libcrux-ml-kem" },
-    { crate = "syn@2", reason = "hax-lib 0.3.7 builds with syn 2; the rest with syn 3" },
+skip = [  # only in libcrux's cfg(hax) verification tree (via core-models); never compiled in our builds
+    { crate = "hax-lib@0.3.7", reason = "core-models, cfg(hax) only" },
+    { crate = "hax-lib-macros@0.3.7", reason = "core-models, cfg(hax) only" },
+    { crate = "hax-lib-macros-types@0.3.7", reason = "core-models, cfg(hax) only" },
+    { crate = "syn@2", reason = "proc-macro-error2 in the same cfg(hax) tree" },
 ]
 
 [sources]

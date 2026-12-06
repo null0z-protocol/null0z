@@ -9,8 +9,9 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-aes-gcm = "=0.11.1"
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] } # AES-256-GCM for notes; NCC-audited line (2020)
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
-zeroize = "=1.9.2"
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # formally verified ML-KEM
+sha2 = { version = "=0.11.3", default-features = false } # SHA-256 swap locks, the hash Bitcoin scripts check
+zeroize = "=1.9.2" # wipes secrets when dropped

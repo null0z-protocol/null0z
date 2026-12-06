@@ -32,7 +32,7 @@ fn main() {
                         log_blowup,
                         num_queries: queries,
                         log_final_poly_len: 0,
-                        max_log_arity: 1,
+                        max_log_arity: std::env::var("ARITY").ok().and_then(|v| v.parse().ok()).unwrap_or(1),
                         commit_pow_bits: 0,
                         query_pow_bits: 16,
                     };

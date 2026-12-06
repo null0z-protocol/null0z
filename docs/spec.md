@@ -309,3 +309,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Overflow checks in release builds | Audit: nodes could wrap differently and split |
 | 2026-12-06 | Proof system: Plonky3, Goldilocks degree-5 extension (provisional) | Only one of three that can reach 256 proven bits (`docs/benchmarks.md`) |
 | 2026-12-06 | OPEN: per-transaction proofs are about 4 MB at the target; blocks are 800 KB | Owner to choose: recursion, bigger blocks, conjectured soundness, narrower circuit |
+| 2026-12-06 | Recursion studied: does not fit the rules today (`docs/recursion.md`) | Tools lack SHAKE and 256-bit fields; narrow proofs still about 0.6 MB; in-proof Keccak too slow |

@@ -7,4 +7,6 @@ Programs behind `docs/benchmarks.md`. They live inside a Plonky3 checkout to use
   `keccak-air`'s dev-dependencies; build with `RUSTFLAGS="-C target-cpu=native" cargo build --release -p p3-keccak-air
   --example coin_keccak`; run with `EXT=5 DIGEST=8 BLOWUP=3 QUERIES=161 POW=16 HASHES=1365`.
 
+- `coin_narrow.rs` -> `Plonky3/keccak-air/examples/` (same dev-dependency); env `COLS ROWS BLOWUP QUERIES ARITY CAP POW`.
+
 Measured at Plonky3 commit 0d803737b681774186cd283b1fd2d8e493655c82 (checkout in `C:\coin-bench`, not in this repo).

@@ -9,6 +9,7 @@ allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0"]  # the last 
 [bans]
 multiple-versions = "deny"
 wildcards = "deny"
+allow-wildcard-paths = true  # our own crates, linked by path, never published
 skip = [  # libcrux's ML-KEM and ML-DSA crates use two versions of their verification helper; both from Cryspen
     { crate = "hax-lib@0.3.7", reason = "libcrux-ml-kem" },
     { crate = "hax-lib-macros@0.3.7", reason = "libcrux-ml-kem" },

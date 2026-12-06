@@ -25,7 +25,7 @@ pub enum Tag {
     Node,
     /// Note encryption key and randomness, from the ML-KEM shared secret.
     Enc,
-    /// Block ID.
+    /// Block ID, the hash of its header.
     Block,
     /// A key derived from the wallet seed.
     Key,

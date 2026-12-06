@@ -1,1 +1,1 @@
-doc-valid-idents = ["TupleHash256", "SHAKE256", ".."]
+doc-valid-idents = ["TupleHash256", "SHAKE256", "TupleHash", "RandomX", "..", ]

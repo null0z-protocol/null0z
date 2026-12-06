@@ -225,3 +225,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Owner tag includes the address index | One shared tag would link every subaddress |
 | 2026-12-06 | Tree nodes and nullifiers use one-permutation `pair` | TupleHash would double their cost in the proof |
 | 2026-12-06 | libcrux for ML-KEM and ML-DSA; RustCrypto for SLH-DSA, AES-GCM | Formally verified where available |
+| 2026-12-06 | No audited SLH-DSA exists: test against NIST ACVP, audit before use | Owner prefers audited sources |
+| 2026-12-06 | Difficulty LWMA-1, 60 blocks, future limit 360 s (provisional) | Proven on 120 s Monero-family chains |
+| 2026-12-06 | Work check `hash x difficulty < 2^256`, 64-bit difficulty | Monero's rule, ready for merge mining |
+| 2026-12-06 | 1-16 inputs, 2-16 outputs (provisional) | Bounded shapes; set with proof benchmarks |

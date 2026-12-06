@@ -1,0 +1,170 @@
+//! Block headers, proof-of-work difficulty and timestamp rules (spec: "Monetary policy" and "Consensus").
+//!
+//! Difficulty is retargeted every block with LWMA-1, Zawy's linearly weighted moving average, which Monero-family
+//! chains with 120-second blocks run. The window and the future time limit are provisional until the timestamp-attack
+//! simulations the spec asks for set them.
+
+use hash::{Digest, Tag, hash};
+
+/// Seconds between blocks.
+pub const TARGET: u64 = 120;
+/// Blocks the difficulty averages over. Provisional.
+pub const WINDOW: usize = 60;
+/// How far ahead of a node's clock a block's time may be: `WINDOW * TARGET / 20`, Zawy's advice for LWMA. Provisional.
+pub const FUTURE_LIMIT: u64 = 360;
+/// Blocks whose median time the next block must pass.
+pub const MEDIAN_OF: usize = 11;
+/// Difficulty until there are blocks to average.
+pub const START: u64 = 1;
+
+/// What a miner commits to. The block ID is its hash; the proof of work is RandomX over its bytes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Header {
+    /// Consensus rules version.
+    pub version: u16,
+    /// Blocks before this one.
+    pub height: u64,
+    /// The previous block's ID.
+    pub prev: Digest,
+    /// Seconds since the Unix epoch, as the miner claims.
+    pub time: u64,
+    /// The difficulty this block was mined at.
+    pub difficulty: u64,
+    /// The commitment tree root after this block.
+    pub tree: Digest,
+    /// Commits to the block's transactions.
+    pub txs: Digest,
+    /// Varied by the miner.
+    pub nonce: u64,
+}
+
+impl Header {
+    /// The block ID: SHAKE256-512 of the header, as TupleHash with the `block` tag.
+    #[must_use]
+    pub fn id(&self) -> Digest {
+        let n = |x: u64| x.to_le_bytes();
+        let (height, time, difficulty, nonce) = (n(self.height), n(self.time), n(self.difficulty), n(self.nonce));
+        let version = self.version.to_le_bytes();
+        hash(Tag::Block, &[&version, &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce])
+    }
+}
+
+/// Whether a 256-bit proof-of-work hash (little-endian) meets `difficulty`: `hash * difficulty < 2^256`, Monero's rule.
+#[must_use]
+pub fn meets(work: &[u8; 32], difficulty: u64) -> bool {
+    let carry = work
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .fold(0u128, |carry, limb| (u128::from(u64::from_le_bytes(*limb)) * u128::from(difficulty) + carry) >> 64);
+    carry == 0
+}
+
+/// The next block's difficulty from the last `WINDOW + 1` blocks (or all there are), oldest first.
+///
+/// Each solve time is weighted by how recent it is. Times are made to move forward (a block that claims to be older
+/// than its parent counts as one second after it), and no solve counts for more than six targets, so lying about
+/// time moves the difficulty only a little.
+#[must_use]
+pub fn next_difficulty(times: &[u64], difficulties: &[u64]) -> u64 {
+    let n = times.len().min(difficulties.len()).min(WINDOW + 1);
+    if n < 2 {
+        return START;
+    }
+    let (times, difficulties) = (&times[times.len() - n..], &difficulties[difficulties.len() - n..]);
+    let (mut previous, mut weighted, mut total) = (times[0], 0u128, 0u128);
+    for (i, (&time, &difficulty)) in times.iter().zip(difficulties).enumerate().skip(1) {
+        let time = time.max(previous + 1);
+        weighted += i as u128 * u128::from((time - previous).min(6 * TARGET));
+        total += u128::from(difficulty);
+        previous = time;
+    }
+    let next = total * u128::from(TARGET) * n as u128 / (2 * weighted);
+    u64::try_from(next).unwrap_or(u64::MAX).max(START)
+}
+
+/// Whether `time` may follow blocks with these times (latest last): later than the median of the last eleven, and no
+/// more than the future limit ahead of `now`.
+#[must_use]
+pub fn time_ok(time: u64, recent: &[u64], now: u64) -> bool {
+    let mut last: Vec<u64> = recent.iter().rev().take(MEDIAN_OF).copied().collect();
+    last.sort_unstable();
+    let median = last.get(last.len() / 2).copied().unwrap_or(0);
+    time > median && time <= now + FUTURE_LIMIT
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A chain at constant difficulty `d` whose blocks came every `gap` seconds.
+    fn chain(gap: u64, d: u64) -> (Vec<u64>, Vec<u64>) {
+        ((0..=WINDOW as u64).map(|i| 1_000_000 + i * gap).collect(), vec![d; WINDOW + 1])
+    }
+
+    #[test]
+    fn on_target_it_holds() {
+        let (t, d) = chain(TARGET, 1_000_000);
+        assert_eq!(next_difficulty(&t, &d), 1_000_000);
+    }
+
+    #[test]
+    fn it_follows_hashrate() {
+        let (t, d) = chain(TARGET / 2, 1_000_000);
+        assert_eq!(next_difficulty(&t, &d), 2_000_000);
+        let (t, d) = chain(TARGET * 2, 1_000_000);
+        assert_eq!(next_difficulty(&t, &d), 500_000);
+    }
+
+    #[test]
+    fn lying_about_time_moves_it_little() {
+        let (mut t, d) = chain(TARGET, 1_000_000);
+        *t.last_mut().unwrap() += 1_000_000;
+        let raised = next_difficulty(&t, &d);
+        assert!(raised > 800_000, "one far-future block cannot crash the difficulty: {raised}");
+        t[WINDOW] = 0;
+        assert!(next_difficulty(&t, &d) > 0, "a time before its parent does not break it");
+    }
+
+    #[test]
+    fn a_new_chain_starts() {
+        assert_eq!(next_difficulty(&[], &[]), START);
+        assert_eq!(next_difficulty(&[5, 5 + TARGET], &[START, START]), START);
+    }
+
+    #[test]
+    fn work_meets_difficulty() {
+        let mut work = [0u8; 32];
+        work[31] = 0x80; // 2^255
+        assert!(meets(&work, 1));
+        assert!(!meets(&work, 2));
+        work[31] = 0x7f;
+        assert!(meets(&work, 2));
+    }
+
+    #[test]
+    fn time_rules() {
+        let recent: Vec<u64> = (1..=20).map(|i| i * TARGET).collect();
+        let median = recent[14]; // the 6th of the last 11
+        assert!(!time_ok(median, &recent, 10_000));
+        assert!(time_ok(median + 1, &recent, 10_000));
+        assert!(time_ok(10_000 + FUTURE_LIMIT, &recent, 10_000));
+        assert!(!time_ok(10_000 + FUTURE_LIMIT + 1, &recent, 10_000));
+    }
+
+    #[test]
+    fn the_id_covers_every_field() {
+        let h = Header {
+            version: 1,
+            height: 2,
+            prev: [3; 64],
+            time: 4,
+            difficulty: 5,
+            tree: [6; 64],
+            txs: [7; 64],
+            nonce: 8,
+        };
+        assert_ne!(h.id(), Header { nonce: 9, ..h.clone() }.id());
+        assert_ne!(h.id(), Header { tree: [0; 64], ..h.clone() }.id());
+    }
+}

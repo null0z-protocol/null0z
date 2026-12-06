@@ -17,6 +17,8 @@ pub enum Tag {
     Cm,
     /// Nullifier `nf`.
     Nf,
+    /// An output's `rho`, from the transaction's first nullifier, so nullifiers never repeat.
+    Rho,
     /// Owner tag, binding both spend keys and `nk`.
     Owner,
     /// Merkle tree node.
@@ -30,12 +32,14 @@ pub enum Tag {
 /// Hashes `parts` under `tag`.
 #[must_use]
 pub fn hash(tag: Tag, parts: &[&[u8]]) -> Digest {
+    #[rustfmt::skip]
     let name: &[u8] = match tag {
-        Tag::Cm => b"cm",
-        Tag::Nf => b"nf",
+        Tag::Cm    => b"cm",
+        Tag::Nf    => b"nf",
+        Tag::Rho   => b"rho",
         Tag::Owner => b"owner",
-        Tag::Node => b"node",
-        Tag::Enc => b"enc",
+        Tag::Node  => b"node",
+        Tag::Enc   => b"enc",
         Tag::Block => b"block",
     };
     tuple_hash(name, parts)

@@ -325,6 +325,11 @@ payments, not transactions.
   mining brings honest hashrate from launch. The risk that stays: a large Monero pool can attack at little cost.
   Exchanges and users are given confirmation counts that reflect the merged hashrate actually seen.
 - The block ID is SHAKE256-512(header). RandomX is only the work function.
+- The active chain is the valid chain with the most work, the largest sum of `Header.difficulty`; of two with equal
+  work, the one a node saw first. A node keeps a block off the active chain once it shows the work its header
+  claims, and checks the rest of its rules only when its chain becomes the heaviest (`crates/forks`).
+- `Header.tree` must be the tree root after the block's matured rewards and its transactions' commitments are
+  appended, so a header alone fixes the anchor a proof may use.
 - Grover's algorithm gives quantum miners no practical advantage, and difficulty adjusts.
 
 ## Network

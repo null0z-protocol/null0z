@@ -1,0 +1,20 @@
+[package]
+name = "forks"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+chain = { version = "0.1.0", path = "../chain" }
+hash = { version = "0.1.0", path = "../hash" }
+state = { version = "0.1.0", path = "../state" }
+tx = { version = "0.1.0", path = "../tx" }
+
+[dev-dependencies]
+coinbase = { path = "../coinbase" }
+keys = { path = "../keys" }
+money = { path = "../money" }

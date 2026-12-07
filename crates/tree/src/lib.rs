@@ -9,7 +9,7 @@ use hash::{Digest, Tag, pair};
 pub const DEPTH: usize = 40;
 
 /// The tree, kept as its frontier.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Tree {
     size: u64,
     root: Digest,

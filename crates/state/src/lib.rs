@@ -5,7 +5,10 @@
 //! Transparent coins (spec: "Transparent pool") are a public set of unspent outputs. A transparent input must spend
 //! one that was there before its block, so a block's transactions can be checked in any order.
 //!
-//! Not here yet: reorganizations (going back to a fork point needs block storage), the RandomX hash (passed in as
+//! `apply` returns what `undo` needs to take the block off again, which is how a node goes back to a fork point
+//! (`crates/forks`).
+//!
+//! Not here yet: the RandomX hash (passed in as
 //! `work`) and proof verification (passed in as `proof_ok` until the proof system exists), and the
 //! height that switches transparent spends to SLH-DSA.
 
@@ -85,10 +88,25 @@ pub enum Reject {
     Pool,
     /// The commitment tree is full.
     Full,
+    /// `Header.tree` is not the tree's root after this block.
+    Tree,
+}
+
+/// What [`State::undo`] needs to take a block back off the tip: what the block replaced, spent and made.
+pub struct Undo {
+    tip: Digest,
+    tree: Tree,
+    pool: u64,
+    anchor: Option<Digest>,
+    past: Option<(u64, u64)>,
+    matured: Option<(u64, Vec<Digest>)>,
+    spent: HashSet<Digest>,
+    t_spent: Vec<((Digest, u32), (u64, Digest))>,
+    t_made: Vec<(Digest, u32)>,
 }
 
 /// Everything a validating node keeps (spec: "Blocks").
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct State {
     height: u64,
     tip: Digest,
@@ -161,9 +179,42 @@ impl State {
         chain::next_difficulty(&self.history.iter().copied().collect::<Vec<_>>())
     }
 
+    /// The root `Header.tree` must carry for a block with `txs` at the next height: the tree with the rewards that
+    /// mature there and the transactions' notes added. `None` if they do not fit the tree.
+    #[must_use]
+    pub fn tree_after(&self, txs: &[Tx]) -> Option<Digest> {
+        self.grown(txs).map(|tree| tree.root())
+    }
+
+    fn grown(&self, txs: &[Tx]) -> Option<Tree> {
+        let matured = self.maturing.front().filter(|(at, _)| *at == self.height).map(|(_, cms)| &cms[..]);
+        let mut tree = self.tree.clone();
+        let cms = matured.unwrap_or_default().iter().chain(txs.iter().flat_map(|tx| &tx.outputs).map(|out| &out.cm));
+        cms.map(|cm| tree.append(*cm)).all(|position| position.is_some()).then_some(tree)
+    }
+
+    /// Takes the tip block off again, given what applying it returned. Only the latest `Undo` fits.
+    pub fn undo(&mut self, undo: Undo) {
+        self.height -= 1;
+        (self.tip, self.tree, self.pool) = (undo.tip, undo.tree, undo.pool);
+        self.maturing.pop_back();
+        undo.matured.into_iter().for_each(|x| self.maturing.push_front(x));
+        self.anchors.pop_back();
+        undo.anchor.into_iter().for_each(|x| self.anchors.push_front(x));
+        self.history.pop_back();
+        undo.past.into_iter().for_each(|x| self.history.push_front(x));
+        self.spent.retain(|nf| !undo.spent.contains(nf));
+        for outpoint in &undo.t_made {
+            self.unspent.remove(outpoint);
+        }
+        self.unspent.extend(undo.t_spent);
+    }
+
     /// Checks `block` against every rule and, only if all hold, applies it. `work` is the block's RandomX hash;
     /// `proof_ok` verifies a transaction's proof, given `t_in`, the total of its transparent inputs; `now` is this
     /// node's clock.
+    ///
+    /// Returns what [`State::undo`] needs to take it off again.
     ///
     /// # Errors
     /// The first rule the block breaks; the state is then unchanged.
@@ -173,7 +224,7 @@ impl State {
         work: &[u8; 32],
         now: u64,
         proof_ok: impl Fn(&Tx, u64) -> bool,
-    ) -> Result<(), Reject> {
+    ) -> Result<Undo, Reject> {
         let h = &block.header;
         let times: Vec<u64> = self.history.iter().map(|&(time, _)| time).collect();
         check(h.version == VERSION, Reject::Version)?;
@@ -215,41 +266,37 @@ impl State {
         let paid = money::subsidy(h.height) + fees; // what `valid` just confirmed the coinbase pays
         let pool = pool.checked_add(paid).ok_or(Reject::Pool)?;
 
-        let due = self.maturing.front().is_some_and(|&(at, _)| at == h.height);
-        let matured = if due { self.maturing.front().map_or(0, |(_, cms)| cms.len()) } else { 0 };
-        let new = matured + block.txs.iter().map(|tx| tx.outputs.len()).sum::<usize>();
-        check(self.tree.size() + new as u64 <= 1 << tree::DEPTH, Reject::Full)?;
+        let tree = self.grown(&block.txs).ok_or(Reject::Full)?;
+        check(h.tree == tree.root(), Reject::Tree)?;
 
-        if let Some((_, cms)) = self.maturing.pop_front_if(|(at, _)| *at == h.height) {
-            for cm in cms {
-                self.tree.append(cm);
-            }
-        }
-        for out in block.txs.iter().flat_map(|tx| &tx.outputs) {
-            self.tree.append(out.cm);
-        }
+        let matured = self.maturing.pop_front_if(|(at, _)| *at == h.height);
         let rewards = block.coinbase.rewards.iter().map(|r| r.output.cm).collect();
         self.maturing.push_back((coinbase::matures_at(h.height), rewards));
-        self.spent.extend(spent);
-        for outpoint in &t_spent {
-            self.unspent.remove(outpoint);
-        }
+        self.spent.extend(&spent);
+        let t_spent = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
+        let mut t_made = Vec::new();
         for tx in &block.txs {
             let id = tx.id();
+            t_made.extend((0u32..).zip(&tx.t_outputs).map(|(i, _)| (id, i)));
             self.unspent.extend((0u32..).zip(&tx.t_outputs).map(|(i, out)| ((id, i), (out.value, out.t_addr))));
         }
-        self.anchors.push_back(self.tree.root());
-        if self.anchors.len() > ANCHORS {
-            self.anchors.pop_front();
-        }
+        self.anchors.push_back(tree.root());
+        let anchor = if self.anchors.len() > ANCHORS { self.anchors.pop_front() } else { None };
         self.history.push_back((h.time, h.difficulty));
-        if self.history.len() > chain::WINDOW + 1 {
-            self.history.pop_front();
-        }
-        self.pool = pool;
-        self.tip = h.id();
+        let past = if self.history.len() > chain::WINDOW + 1 { self.history.pop_front() } else { None };
+        let undo = Undo {
+            tip: std::mem::replace(&mut self.tip, h.id()),
+            tree: std::mem::replace(&mut self.tree, tree),
+            pool: std::mem::replace(&mut self.pool, pool),
+            anchor,
+            past,
+            matured,
+            spent,
+            t_spent,
+            t_made,
+        };
         self.height += 1;
-        Ok(())
+        Ok(undo)
     }
 }
 
@@ -289,7 +336,7 @@ mod tests {
             prev: state.tip(),
             time: time(height),
             difficulty: state.next_difficulty(),
-            tree: [0; 64],
+            tree: state.tree_after(&txs).unwrap(),
             txs: [0; 64],
             nonce: 0,
         };
@@ -299,7 +346,7 @@ mod tests {
     }
 
     fn apply(state: &mut State, b: &Block) -> Result<(), Reject> {
-        state.apply(b, &WORK, b.header.time, |_, _| true)
+        state.apply(b, &WORK, b.header.time, |_, _| true).map(drop)
     }
 
     /// Builds the next block with `txs` and applies it.
@@ -400,7 +447,7 @@ mod tests {
         (shield.nullifiers, shield.outputs, shield.proof) = (notes.nullifiers, notes.outputs, notes.proof);
         shield.t_inputs[0].signature = keys::t_sign(t_keys(0), &shield.id(), [4; 32]);
         let b = block(&state, vec![shield]);
-        assert_eq!(state.apply(&b, &WORK, b.header.time, |_, t_in| t_in != 30), Err(Reject::Proof));
+        assert_eq!(state.apply(&b, &WORK, b.header.time, |_, t_in| t_in != 30).err(), Some(Reject::Proof));
         state.apply(&b, &WORK, b.header.time, |_, t_in| t_in == 30).unwrap();
         assert_eq!((state.transparent(), state.pool()), (60, mined + subsidy(3) + subsidy(4) - 60));
     }
@@ -446,6 +493,28 @@ mod tests {
         next(&mut state, vec![outputs(1)]).unwrap();
     }
 
+    /// Every kind of change a block makes, undone newest first, leaves the state exactly as it was.
+    #[test]
+    fn undoing_blocks_restores_the_state() {
+        let (mut state, id) = funded();
+        grow(&mut state, money::MATURITY + chain::WINDOW as u64);
+        let mut steps = vec![];
+        let txs = [
+            vec![pay(&state, &[(id, 0)], vec![pays(60, 1), pays(30, 0)], 10), spend(&state, [[5; 64], [6; 64]], 2)],
+            vec![unshield(&state, 7, vec![pays(9, 1)], 1)],
+            vec![],
+        ];
+        for txs in txs {
+            let b = block(&state, txs);
+            let before = state.clone();
+            steps.push((before, state.apply(&b, &WORK, b.header.time, |_, _| true).unwrap()));
+        }
+        for (before, undo) in steps.into_iter().rev() {
+            state.undo(undo);
+            assert!(state == before);
+        }
+    }
+
     #[test]
     fn a_block_has_a_size_limit() {
         let mut state = State::default();
@@ -482,13 +551,14 @@ mod tests {
             past.1 = 1_000_000; // a difficulty that `[0xff; 32]` work cannot meet
         }
         let good = block(&state, vec![]);
-        let cases: [Spoil; 6] = [
+        let cases: [Spoil; 7] = [
             (|b| b.header.version = 2, Reject::Version),
             (|b| b.header.height += 1, Reject::Height),
             (|b| b.header.prev = [7; 64], Reject::Prev),
             (|b| b.header.time = 0, Reject::Time),
             (|b| b.header.difficulty += 1, Reject::Difficulty),
             (|b| b.header.txs = [7; 64], Reject::Txs),
+            (|b| b.header.tree = [7; 64], Reject::Tree),
         ];
         for (spoil, why) in cases {
             let mut bad = block(&state, vec![]);
@@ -497,12 +567,9 @@ mod tests {
             assert_eq!(apply(&mut state, &bad), Err(why));
             assert_eq!((state.height(), state.tip(), state.pool()), before);
         }
-        assert_eq!(state.apply(&good, &[0xff; 32], good.header.time, |_, _| true), Err(Reject::Work));
-        assert_eq!(
-            state.apply(&good, &WORK, good.header.time - 10_000, |_, _| true),
-            Err(Reject::Time),
-            "from the future"
-        );
+        assert_eq!(state.apply(&good, &[0xff; 32], good.header.time, |_, _| true).err(), Some(Reject::Work));
+        let early = state.apply(&good, &WORK, good.header.time - 10_000, |_, _| true);
+        assert_eq!(early.err(), Some(Reject::Time), "from the future");
         apply(&mut state, &good).unwrap();
     }
 
@@ -553,7 +620,7 @@ mod tests {
         assert_eq!(next(&mut state, vec![early]), Err(Reject::Early));
         let tx = spend(&state, [[1; 64], [2; 64]], 1);
         let b = block(&state, vec![tx]);
-        assert_eq!(state.apply(&b, &WORK, b.header.time, |_, _| false), Err(Reject::Proof));
+        assert_eq!(state.apply(&b, &WORK, b.header.time, |_, _| false).err(), Some(Reject::Proof));
     }
 
     #[test]

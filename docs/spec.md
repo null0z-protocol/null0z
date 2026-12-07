@@ -194,6 +194,8 @@ coin. The model is Zcash's: two pools, coins move between them in the open.
   - Shielding (transparent in, notes out) and unshielding (notes in, transparent out): the proof's balance takes
     the public totals `t_in` and `t_out`. The amounts crossing are public; which notes are involved is not.
 - Standard shapes apply to the shielded part only. A transparent payment is about 7.5 KB.
+- As text a transparent address is `t`, then the 64 bytes and a 4-byte checksum in hex (137 characters). The
+  checksum is `hash(check, network, t_addr)`, so a typo or an address from another network is refused. Provisional.
 - The transaction ID covers everything but the proof and the transparent signatures, so a signature made again
   does not change the ID that later inputs name.
 - A transparent input spends an output from an earlier block, never one made in its own block, so a block's

@@ -6,11 +6,12 @@
 //! wallets, never in a Bitcoin wallet.
 
 use bip39::Mnemonic;
-use hash::Digest;
+use hash::{Digest, Tag, hash};
 use keys::Seed;
 use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
 use note::{Note, Output};
-use tx::Tx;
+use std::collections::{BTreeMap, BTreeSet};
+use tx::{TInput, TOutput, Tx};
 use zeroize::Zeroizing;
 
 /// The 24 words that back up `seed`, separated by spaces.
@@ -106,6 +107,65 @@ pub fn transparent<'a>(t_addrs: &[Digest], txs: impl IntoIterator<Item = &'a Tx>
     found
 }
 
+/// A signed transaction spending the wallet's transparent `coins` to `to`, in the open, or `None` unless the coins
+/// are exactly the outputs plus the fee (change is an output like any other, to a new address). Makes each paying
+/// address's keys, which is slow. The default is to shield received coins instead (spec: "Transparent pool").
+#[must_use]
+pub fn pay(seed: &Seed, coins: &[Public], to: Vec<TOutput>, fee: u64, height: u64, randomness: [u8; 32]) -> Option<Tx> {
+    let total = coins.iter().try_fold(0u64, |sum, coin| sum.checked_add(coin.value))?;
+    let out = to.iter().try_fold(fee, |sum, out| sum.checked_add(out.value))?;
+    let addresses: BTreeSet<u32> = coins.iter().map(|coin| coin.address).collect();
+    let keys: BTreeMap<u32, keys::Spend> = addresses.into_iter().map(|i| (i, keys::transparent(seed, i))).collect();
+    let input = |coin: &Public| TInput {
+        tx: coin.tx,
+        index: coin.index,
+        key: *keys[&coin.address].ml_dsa.verification_key.as_ref(),
+        other: keys::t_other(&keys[&coin.address]),
+        signature: [0; keys::T_SIGNATURE],
+    };
+    let mut tx = Tx {
+        version: tx::VERSION,
+        anchor: [0; 64],
+        not_before: height,
+        reveal: [0; 32],
+        nullifiers: vec![],
+        outputs: vec![],
+        t_inputs: coins.iter().map(input).collect(),
+        t_outputs: to,
+        fee,
+        proof: vec![],
+    };
+    let id = tx.id();
+    for (input, coin) in tx.t_inputs.iter_mut().zip(coins) {
+        input.signature = keys::t_sign(&keys[&coin.address], &id, randomness);
+    }
+    (total == out).then_some(tx)
+}
+
+/// A transparent address as text: `t`, then the address and a four-byte checksum in hex. The checksum covers the
+/// network, so a mistyped address, or one from another network, is refused before coins are sent. Provisional.
+#[must_use]
+pub fn t_text(t_addr: &Digest) -> String {
+    let bytes = [&t_addr[..], &checksum(t_addr)].concat();
+    std::iter::once('t'.to_string()).chain(bytes.iter().map(|byte| format!("{byte:02x}"))).collect()
+}
+
+/// The transparent address in `text`, or `None` if it is not one or its checksum fails.
+#[must_use]
+pub fn t_parse(text: &str) -> Option<Digest> {
+    let hex = text
+        .strip_prefix('t')
+        .filter(|hex| hex.len() == 136 && hex.bytes().all(|b| b"0123456789abcdef".contains(&b)))?;
+    let bytes: Vec<u8> = (0..68).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect::<Option<_>>()?;
+    let t_addr: Digest = bytes[..64].try_into().ok()?;
+    (bytes[64..] == checksum(&t_addr)).then_some(t_addr)
+}
+
+fn checksum(t_addr: &Digest) -> [u8; 4] {
+    let digest = hash(Tag::Check, &[tx::NETWORK, t_addr]);
+    [digest[0], digest[1], digest[2], digest[3]]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -153,6 +213,30 @@ mod tests {
         let summary: Vec<(u64, u32, u64)> = found.iter().map(|o| (o.position, o.address, o.note.value)).collect();
         assert_eq!(summary, [(10, 1, 5), (12, 0, 7)]);
         assert_eq!(found[0].nullifier, note::nullifier(&found[0].note, &keys::nk(&SEED), &found[0].r));
+    }
+
+    #[test]
+    fn a_transparent_payment_is_signed_by_each_coins_address() {
+        let t_addrs = [0, 1].map(|index| keys::t_address(&keys::transparent(&SEED, index)));
+        let coin = |address: u32, value| Public { tx: [address.to_le_bytes()[0]; 64], index: 0, address, value };
+        let (coins, to) = ([coin(0, 40), coin(1, 60)], || vec![TOutput { value: 95, t_addr: [9; 64] }]);
+        let tx = pay(&SEED, &coins, to(), 5, 7, [1; 32]).unwrap();
+        let back = Tx::decode(&tx.encode()).unwrap();
+        assert!(back.t_inputs[0].authorized(&t_addrs[0], &back.id()));
+        assert!(back.t_inputs[1].authorized(&t_addrs[1], &back.id()));
+        assert!(pay(&SEED, &coins, to(), 6, 7, [1; 32]).is_none(), "more than the coins hold");
+        assert!(pay(&SEED, &coins, to(), 4, 7, [1; 32]).is_none(), "coins left over");
+    }
+
+    #[test]
+    fn a_transparent_address_survives_text_and_typos_do_not() {
+        let t_addr = [0xab; 64];
+        let text = t_text(&t_addr);
+        assert_eq!((text.len(), t_parse(&text)), (137, Some(t_addr)));
+        assert_eq!(t_parse(&text.replacen("ab", "ac", 1)), None, "one digit wrong");
+        assert_eq!(t_parse(&text.to_uppercase()), None);
+        assert_eq!(t_parse(&text[1..]), None, "no prefix");
+        assert_eq!(t_parse(&format!("t{}", "é".repeat(68))), None, "not hex, and no panic on its byte boundaries");
     }
 
     #[test]

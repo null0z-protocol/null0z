@@ -39,6 +39,8 @@ pub enum Tag {
     TAddr,
     /// A transparent public key as its address commits to it.
     TKey,
+    /// Checksum of an address written as text.
+    Check,
 }
 
 /// Hashes `parts` under `tag`.
@@ -78,6 +80,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Txs   => b"txs",
         Tag::TAddr => b"t_addr",
         Tag::TKey  => b"t_key",
+        Tag::Check => b"check",
     }
 }
 

@@ -36,9 +36,11 @@ impl Block {
     /// included, so a block with one corrupted proof has a different ID from the honest one.
     #[must_use]
     pub fn txs_root(&self) -> Digest {
-        let bytes: Vec<Vec<u8>> =
-            std::iter::once(self.coinbase.encode()).chain(self.txs.iter().map(Tx::encode)).collect();
-        hash(Tag::Txs, &bytes.iter().map(Vec::as_slice).collect::<Vec<_>>())
+        root(&self.wire())
+    }
+
+    fn wire(&self) -> Vec<Vec<u8>> {
+        std::iter::once(self.coinbase.encode()).chain(self.txs.iter().map(Tx::encode)).collect()
     }
 }
 
@@ -57,6 +59,8 @@ pub enum Reject {
     Difficulty,
     /// The proof of work does not meet the difficulty.
     Work,
+    /// The coinbase and transactions take more than `tx::BLOCK` bytes.
+    Size,
     /// `Header.txs` does not match the contents.
     Txs,
     /// A transaction names an anchor outside the last `ANCHORS` block-end roots.
@@ -178,7 +182,9 @@ impl State {
         check(chain::time_ok(h.time, &times, now), Reject::Time)?;
         check(h.difficulty == self.next_difficulty(), Reject::Difficulty)?;
         check(chain::meets(work, h.difficulty), Reject::Work)?;
-        check(h.txs == block.txs_root(), Reject::Txs)?;
+        let wire = block.wire();
+        check(wire.iter().map(Vec::len).sum::<usize>() <= tx::BLOCK, Reject::Size)?;
+        check(h.txs == root(&wire), Reject::Txs)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
@@ -245,6 +251,10 @@ impl State {
         self.height += 1;
         Ok(())
     }
+}
+
+fn root(wire: &[Vec<u8>]) -> Digest {
+    hash(Tag::Txs, &wire.iter().map(Vec::as_slice).collect::<Vec<_>>())
 }
 
 fn check(holds: bool, otherwise: Reject) -> Result<(), Reject> {
@@ -434,6 +444,15 @@ mod tests {
         assert!(2 * outputs(1).transparent() > tx::TRANSPARENT);
         assert_eq!(next(&mut state, vec![outputs(1), outputs(3)]), Err(Reject::Transparent));
         next(&mut state, vec![outputs(1)]).unwrap();
+    }
+
+    #[test]
+    fn a_block_has_a_size_limit() {
+        let mut state = State::default();
+        grow(&mut state, 2);
+        let big = |nf| Tx { proof: vec![1; tx::BLOCK / 2], ..spend(&state, [[nf; 64], [nf + 1; 64]], 0) };
+        assert_eq!(next(&mut state.clone(), vec![big(1), big(3)]), Err(Reject::Size));
+        next(&mut state.clone(), vec![big(1)]).unwrap();
     }
 
     #[test]

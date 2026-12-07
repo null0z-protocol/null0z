@@ -45,8 +45,9 @@ Alice is the payer. Bob is the receiver and is online (a shop, an exchange, a hu
 Opening, one transaction on chain:
 
 1. Alice makes a spend key pair for this channel only. Bob makes an `nk` for this channel only and sends `nk_cm`.
-2. Alice pays a locked note of the channel's size to the tag made from her channel keys and Bob's `nk_cm`. Its lock: a hash whose secret both know (the lock needs one; it guards nothing), a
-   height `T`, and Alice's own tag as the refund owner. She gives Bob the note's opening.
+2. Alice pays a locked note of the channel's size to the tag made from her channel keys and Bob's `nk_cm`. Its
+   lock: a hash whose secret both know (the lock needs one; it guards nothing), a height `T`, and Alice's own tag
+   as the refund owner. She gives Bob the note's opening.
 3. Bob checks the tag, the lock, the value and that the commitment is in the tree, and waits 10 blocks.
 
 Paying, nothing on chain:

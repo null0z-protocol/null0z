@@ -242,8 +242,9 @@ What it costs, stated plainly:
 Wallet rules, to keep the default private:
 
 - The address a wallet shows is shielded. A transparent address is shown only when asked for, labelled as public.
-- Coins received transparently are shielded before they are spent to anyone else, unless the user sends from the
-  transparent balance on purpose.
+- Coins received transparently are shielded by the wallet itself, once they have a few confirmations and after a
+  wait of random length, so the crossing cannot be matched to the payment by its timing. A setting turns this off
+  for those who must hold coins in the open, and a user can still send from the transparent balance on purpose.
 - Wallets warn before unshielding an amount equal or close to one recently shielded, and suggest waiting.
 - An address is used once; wallets derive a new one per request.
 
@@ -501,3 +502,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | A note of value 0 has its nullifier under its own tag (`dummy`) | Found writing the spend statement: a swap party could burn a locked note by spending a dummy with its nullifier |
 | 2026-12-07 | One ML-DSA-87 signature per transaction, not per input (owner agreed) | The signature check is about two thirds of a 2-input proof; 16 inputs would pay it 16 times. All inputs must share one spend key |
 | 2026-12-07 | Mempool built with provisional relay numbers: 20-bit stamp, fee floor 10,000 units a step, first seen stays | Needed before peer-to-peer; the fee steps wait for the real proof size |
+| 2026-12-07 | Wallets shield received transparent coins by themselves, after a random wait, unless the setting is off (owner agreed); no chain rule forces it | Every coin is born shielded, so the pool starts as the whole supply; the wallet keeps it there without ending the optional pool |

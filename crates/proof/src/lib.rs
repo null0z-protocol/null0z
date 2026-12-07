@@ -6,7 +6,7 @@
 
 mod input;
 
-pub use input::{LOCK, Witness};
+pub use input::{KEY, LOCK, Witness};
 
 use hash::{Digest, Tag};
 use input::{Input, ROWS, limbs};
@@ -171,7 +171,9 @@ mod tests {
             nk: digest(1),
             value: 7,
             rho: digest(2),
-            owner: digest(3),
+            ml_dsa: [3; KEY],
+            slh_dsa: digest(3),
+            index: 9,
             r: digest(4),
             lock: [0; LOCK],
             position: 0b1001_1010_0101,
@@ -182,7 +184,8 @@ mod tests {
     #[test]
     fn an_input_is_proven() {
         let note = note();
-        let inner = hash::hash(Tag::Inner, &[&note.owner, &note.r, &note.lock]);
+        let owner = hash::hash(Tag::Owner, &[&note.ml_dsa, &note.slh_dsa, &note.nk, &note.index.to_le_bytes()]);
+        let inner = hash::hash(Tag::Inner, &[&owner, &note.r, &note.lock]);
         let cm = hash::hash(Tag::Cm, &[&note.value.to_le_bytes(), &note.rho, &inner]);
         let anchor = note.path.iter().enumerate().fold(cm, |node, (level, sibling)| {
             let right = note.position >> level & 1 == 1;

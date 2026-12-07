@@ -1,14 +1,14 @@
-//! One input of a spend as constraints (spec: "Transaction and spend circuit", steps 2 to 4): its nullifier, its
-//! commitment and the commitment's place in the tree.
+//! One input of a spend as constraints (spec: "Transaction and spend circuit", steps 1 to 4): its owner tag, its
+//! nullifier, its commitment and the commitment's place in the tree.
 //!
-//! The trace is a run of Keccak-f[1600] permutations, 24 rows each on Plonky3's Keccak constraints: two for `inner`
-//! and two for the commitment (`hash::hash` of 245 and of 147 bytes), one for the nullifier (`hash::pair`), then one
-//! for each of the 40 tree nodes. Beside them a row holds the block being absorbed as bits, since a sponge XORs it
-//! into its state; which hash the permutation belongs to; and, in the tree, the side the path comes in by and the
-//! nodes left. The rows after the root hash on, tied to nothing.
+//! The trace is a run of Keccak-f[1600] permutations, 24 rows each on Plonky3's Keccak constraints: 21 for the owner
+//! tag, two for `inner` and two for the commitment (`hash::hash` of 2,738, of 245 and of 147 bytes), one for the
+//! nullifier (`hash::pair`), then one for each of the 40 tree nodes. Beside them a row holds the block being absorbed
+//! as bits, since a sponge XORs it into its state; which hash the permutation belongs to; and, in the tree, the side
+//! the path comes in by and the nodes left. The rows after the root hash on, tied to nothing.
 //!
-//! Still open here: the owner tag and the lock inside `inner` are the witness's to choose, and the nullifier is that
-//! of a note with no lock.
+//! Still open here: the spend keys in the owner tag and the lock inside `inner` are the witness's to choose, and
+//! the nullifier is that of a note with no lock.
 
 use std::borrow::Borrow;
 
@@ -22,7 +22,7 @@ use p3_matrix::dense::RowMajorMatrix;
 use p3_symmetric::Permutation;
 use tree::DEPTH;
 
-/// Rows of the trace: the power of two that holds an input's 45 permutations.
+/// Rows of the trace: the power of two that holds an input's 66 permutations.
 pub const ROWS: usize = 2048;
 /// Numbers a digest is to the constraints: 16 bits each.
 pub const LIMBS: usize = 32;
@@ -30,49 +30,70 @@ pub const LIMBS: usize = 32;
 const RATE: usize = 136;
 /// Bytes of a lock in `inner`: all zero when the note has none.
 pub const LOCK: usize = 105;
-/// Permutations before the tree's: two for `inner`, the nullifier's, two for the commitment.
-const BEFORE: usize = 5;
+/// Bytes of an ML-DSA-87 public key.
+pub const KEY: usize = 2592;
+/// Permutations of the owner tag that absorb nothing but the ML-DSA key.
+const MIDS: usize = 18;
+/// Permutations before the tree's: the owner tag's, two for `inner`, the nullifier's, two for the commitment.
+const BEFORE: usize = MIDS + 3 + 5;
 
 /// The columns after Keccak's.
 #[rustfmt::skip]
 mod at {
     use super::{LIMBS, NUM_KECCAK_COLS, RATE};
-    /// The block being absorbed, as bits. On the last row of a hash's first permutation of two: its output.
-    pub const BLOCK:     usize = NUM_KECCAK_COLS;
+    /// The block being absorbed, as bits. In a hash of many permutations, from its second on: what goes into the
+    /// permutation. On the last row of any but its last: what comes out.
+    pub const BLOCK:      usize = NUM_KECCAK_COLS;
     /// Whether the path comes in as the right child: a bit of the note's position.
-    pub const RIGHT:     usize = BLOCK + 8 * RATE;
+    pub const RIGHT:      usize = BLOCK + 8 * RATE;
     /// The child the path comes in by.
-    pub const NODE:      usize = RIGHT + 1;
+    pub const NODE:       usize = RIGHT + 1;
     /// Tree nodes still to hash, this one counted.
-    pub const TO_GO:     usize = NODE + LIMBS;
+    pub const TO_GO:      usize = NODE + LIMBS;
     /// What shows `TO_GO - 1` is not zero.
-    pub const INVERSE:   usize = TO_GO + 1;
+    pub const INVERSE:    usize = TO_GO + 1;
     /// Whether this node is the root.
-    pub const TOP:       usize = INVERSE + 1;
+    pub const TOP:        usize = INVERSE + 1;
     /// `inner`, the same on every row: hashed early, absorbed by the commitment later.
-    pub const INNER_IS:  usize = TOP + 1;
+    pub const INNER_IS:   usize = TOP + 1;
+    /// The nullifier key as bytes, the same on every row: bound by the owner tag, used by the nullifier.
+    pub const NK:         usize = INNER_IS + LIMBS;
+    /// Permutations of the owner tag still to take nothing but the ML-DSA key, this one counted.
+    pub const KEY_TO_GO:  usize = NK + 64;
     /// Whether this is the last row of the commitment's first permutation, where its two blocks join.
-    pub const JOIN:      usize = INNER_IS + LIMBS;
+    pub const JOIN:       usize = KEY_TO_GO + 1;
+    /// Whether it is the last row before the owner tag's last but one, where the nullifier key begins.
+    pub const JOIN_LATE:  usize = JOIN + 1;
+    /// Whether it is the last row before the owner tag's last, where the nullifier key ends.
+    pub const JOIN_END:   usize = JOIN_LATE + 1;
     /// Whether the commitment the next row starts has a value that is not zero.
-    pub const HAS_VALUE: usize = JOIN + 1;
+    pub const HAS_VALUE:  usize = JOIN_END + 1;
     /// What shows it: the inverse of how many bits of the value are set.
-    pub const SET:       usize = HAS_VALUE + 1;
-    /// Whether the permutation is the first of `inner`. Each hash of two has its second in the next column.
-    pub const INNER:     usize = SET + 1;
+    pub const SET:        usize = HAS_VALUE + 1;
+    /// Whether the permutation is the first of the owner tag.
+    pub const OWNER:      usize = SET + 1;
+    /// Whether it is one of the owner tag's that take nothing but the ML-DSA key.
+    pub const OWNER_MID:  usize = OWNER + 1;
+    /// Whether it is the owner tag's last but one.
+    pub const OWNER_LATE: usize = OWNER_MID + 1;
+    /// Whether it is the owner tag's last.
+    pub const OWNER_END:  usize = OWNER_LATE + 1;
+    /// Whether it is the first of `inner`.
+    pub const INNER:      usize = OWNER_END + 1;
     /// Whether it is the second of `inner`.
-    pub const INNER_END: usize = INNER + 1;
+    pub const INNER_END:  usize = INNER + 1;
     /// Whether it is the nullifier's, of a note with value.
-    pub const NF:        usize = INNER_END + 1;
+    pub const NF:         usize = INNER_END + 1;
     /// Whether it is the nullifier's, of a note of value 0.
-    pub const DUMMY:     usize = NF + 1;
+    pub const DUMMY:      usize = NF + 1;
     /// Whether it is the commitment's first.
-    pub const CM:        usize = DUMMY + 1;
+    pub const CM:         usize = DUMMY + 1;
     /// Whether it is the commitment's second.
-    pub const CM_END:    usize = CM + 1;
+    pub const CM_END:     usize = CM + 1;
     /// Whether it is a tree node's.
-    pub const IN_TREE:   usize = CM_END + 1;
+    pub const IN_TREE:    usize = CM_END + 1;
     /// Columns in all.
-    pub const WIDTH:     usize = IN_TREE + 1;
+    pub const WIDTH:      usize = IN_TREE + 1;
 }
 
 /// A block as its hash lays it out: the bytes the hash fixes, and `None` where the witness's go.
@@ -98,6 +119,21 @@ fn layout(fixed: &[(usize, &[u8])], end: Option<usize>) -> Layout {
 /// `hash::pair`: two digests, then the padding.
 fn pair_block() -> Layout {
     layout(&[], Some(128))
+}
+
+/// `owner tag = hash(owner, ML-DSA key, SLH-DSA key, nk, index)` up to the rate: the key behind its length in bits.
+fn owner_block() -> Layout {
+    layout(&[(0, &[2, 0x51, 0])], None)
+}
+
+/// Its last block but one: the end of the ML-DSA key, the SLH-DSA key, `nk` cut at 55 bytes.
+fn owner_late_block() -> Layout {
+    layout(&[(11, &[2, 2, 0]), (78, &[2, 2, 0])], None)
+}
+
+/// Its last: 9 bytes of `nk`, the address index, the output length in bits, the padding.
+fn owner_end_block() -> Layout {
+    layout(&[(9, &[1, 32]), (15, &[2, 0, 2])], Some(18))
 }
 
 /// `inner = hash(inner, owner tag, r, lock)` up to the rate: each part behind its length in bits, the lock's cut short.
@@ -136,126 +172,208 @@ impl<F> BaseAir<F> for Input {
 impl<AB: AirBuilder> Air<AB> for Input {
     fn eval(&self, builder: &mut AB) {
         KeccakAir {}.eval(&mut Keccak(builder));
-        let main = builder.main();
-        let (row, next) = (main.current_slice(), main.next_slice());
-        let keccak: &KeccakCols<AB::Var> = row[..NUM_KECCAK_COLS].borrow();
-        let after: &KeccakCols<AB::Var> = next[..NUM_KECCAK_COLS].borrow();
-        let public = builder.public_values().to_vec();
-        let (bits, next_bits) = (&row[at::BLOCK..at::RIGHT], &next[at::BLOCK..at::RIGHT]);
-        let number = |bits: &[AB::Var]| bits.iter().rev().fold(AB::Expr::ZERO, |sum, &bit| sum.double() + bit);
-        let last: AB::Expr = keccak.step_flags[NUM_ROUNDS - 1].into();
-        let not_last = AB::Expr::ONE - last.clone();
-        let ends = |kind: usize| last.clone() * row[kind];
-        let out = |limb: usize| keccak.a_prime_prime_prime(limb / 20, limb / 4 % 5, limb % 4);
-
-        for &bit in &row[at::BLOCK..=at::RIGHT] {
-            builder.assert_bool(bit);
-        }
-        // A hash's first permutation takes the state its tag gives with the block XORed in: a bit kept or flipped.
-        // Where a second follows, its last row is left out: there the bits are its output, for the next block to be
-        // XORed into.
-        let starts = [
-            (row[at::INNER] * not_last.clone(), hash_start(Tag::Inner), inner_block()),
-            (row[at::NF].into(), pair_start(Tag::Nf), pair_block()),
-            (row[at::DUMMY].into(), pair_start(Tag::Dummy), pair_block()),
-            (row[at::CM] * not_last.clone(), hash_start(Tag::Cm), cm_block()),
-            (row[at::IN_TREE].into(), pair_start(Tag::Node), pair_block()),
-        ];
-        for (kind, state, block) in starts {
-            for limb in 0..100 {
-                let (lane, shift) = (limb / 4, 16 * (limb % 4));
-                let input = (0..16).rev().fold(AB::Expr::ZERO, |sum, i| {
-                    let (at, flip) = (64 * lane + shift + i, state[lane] >> (shift + i) & 1 == 1);
-                    let bit = match block.get(at / 8) {
-                        Some(None) if flip => AB::Expr::ONE - bits[at],
-                        Some(None) => bits[at].into(),
-                        Some(&Some(byte)) => AB::Expr::from_bool(flip ^ (byte >> (at % 8) & 1 == 1)),
-                        None => AB::Expr::from_bool(flip),
-                    };
-                    sum.double() + bit
-                });
-                builder.when(kind.clone()).assert_eq(keccak.preimage[lane / 5][lane % 5][limb % 4], input);
-            }
-        }
-        // A second permutation takes the first's output with the rest of the message XORed in. Its bits are that
-        // state: where the hash fixes the message they are the output's, kept or flipped, and where the witness
-        // chooses it they are free.
-        for (kind, block) in [(at::INNER, inner_end_block()), (at::CM, cm_end_block())] {
-            for limb in 0..100 {
-                let (lane, input) = (limb / 4, after.preimage[limb / 20][limb / 4 % 5][limb % 4]);
-                if 8 * lane < RATE {
-                    let state = number(&bits[16 * limb..][..16]);
-                    builder.when(ends(kind)).assert_eq(out(limb), state.clone());
-                    builder.when(row[kind + 1]).assert_eq(keccak.preimage[lane / 5][lane % 5][limb % 4], state);
-                } else {
-                    builder.when(ends(kind)).assert_eq(out(limb), input);
-                }
-            }
-            for (at, byte) in block.iter().enumerate().flat_map(|(i, byte)| (0..8).map(move |bit| (8 * i + bit, byte)))
-            {
-                if let Some(byte) = byte {
-                    let kept: AB::Expr = bits[at].into();
-                    let mixed = if byte >> (at % 8) & 1 == 1 { AB::Expr::ONE - kept } else { kept };
-                    builder.when(ends(kind)).assert_eq(next_bits[at], mixed);
-                }
-            }
-        }
-        // The commitment absorbs the `inner` that was hashed: 56 bytes in its first block, 8 in its second, where
-        // they are the first's output and the second's input XORed.
-        builder.assert_eq(row[at::JOIN], ends(at::CM));
-        for limb in 0..LIMBS {
-            let inner = row[at::INNER_IS + limb];
-            builder.when_transition().assert_eq(next[at::INNER_IS + limb], inner);
-            builder.when(ends(at::INNER_END)).assert_eq(out(limb), inner);
-            if limb < 28 {
-                let absorbed = number(&bits[8 * 80 + 16 * limb..][..16]);
-                builder.when(row[at::CM] * not_last.clone()).assert_eq(absorbed, inner);
-            } else {
-                let from = 16 * (limb - 28);
-                let absorbed = (from..from + 16)
-                    .rev()
-                    .fold(AB::Expr::ZERO, |sum, at| sum.double() + bits[at].into().xor(&next_bits[at].into()));
-                builder.when(row[at::JOIN]).assert_eq(absorbed, inner);
-            }
-        }
-        // The nullifier has the tag that goes with the value the commitment absorbs next, in bytes 2 to 9: a number
-        // too wide for the field, so what is counted is its bits.
-        let nullified = ends(at::NF) + ends(at::DUMMY);
-        let set = next_bits[16..80].iter().fold(AB::Expr::ZERO, |sum, &bit| sum + bit);
-        builder.assert_eq(set.clone() * row[at::SET], row[at::HAS_VALUE]);
-        builder.when(ends(at::NF)).assert_one(row[at::HAS_VALUE]);
-        builder.when(ends(at::DUMMY)).assert_zero(set);
-        // One `rho` for the nullifier and the commitment: the second half of one block, bytes 13 to 76 of the next.
-        for byte in 0..64 {
-            let (nf, cm) = (&bits[8 * (64 + byte)..][..8], &next_bits[8 * (13 + byte)..][..8]);
-            builder.when(nullified.clone()).assert_eq(number(nf), number(cm));
-        }
-        for limb in 0..LIMBS {
-            let (left, right) = (number(&bits[16 * limb..][..16]), number(&bits[512 + 16 * limb..][..16]));
-            let node = row[at::NODE + limb];
-            builder.when(row[at::IN_TREE]).assert_eq(node, left.clone() + (right - left) * row[at::RIGHT]);
-            builder.when(nullified.clone()).assert_eq(out(limb), public[limb]);
-            builder
-                .when(ends(at::CM_END) + ends(at::IN_TREE) - ends(at::TOP))
-                .assert_eq(out(limb), next[at::NODE + limb]);
-            builder.when(ends(at::TOP)).assert_eq(out(limb), public[LIMBS + limb]);
-        }
+        hashes(builder);
+        links(builder);
         order(builder);
     }
 }
 
-/// The order of the hashes, and the count of the tree's.
-fn order<AB: AirBuilder>(builder: &mut AB) {
-    let main = builder.main();
-    let (row, next) = (main.current_slice(), main.next_slice());
-    let keccak: &KeccakCols<AB::Var> = row[..NUM_KECCAK_COLS].borrow();
-    let last: AB::Expr = keccak.step_flags[NUM_ROUNDS - 1].into();
-    let not_last = AB::Expr::ONE - last.clone();
+/// What a row and the next hold, as the constraints name them.
+struct Rows<AB: AirBuilder> {
+    main: AB::MainWindow,
+    /// Whether the row is the last of its permutation.
+    last: AB::Expr,
+}
 
-    // The order of the hashes: `inner`, a nullifier of one kind or the other, the commitment, then tree nodes up to
-    // the root, and nothing after.
+impl<AB: AirBuilder> Rows<AB> {
+    fn of(builder: &AB) -> Self {
+        let main = builder.main();
+        let keccak: &KeccakCols<AB::Var> = main.current_slice()[..NUM_KECCAK_COLS].borrow();
+        let last = keccak.step_flags[NUM_ROUNDS - 1].into();
+        Rows { main, last }
+    }
+
+    fn row(&self) -> &[AB::Var] {
+        self.main.current_slice()
+    }
+
+    fn next(&self) -> &[AB::Var] {
+        self.main.next_slice()
+    }
+
+    fn not_last(&self) -> AB::Expr {
+        AB::Expr::ONE - self.last.clone()
+    }
+
+    /// Whether the row is the last of a permutation of `kind`.
+    fn ends(&self, kind: usize) -> AB::Expr {
+        self.last.clone() * self.row()[kind]
+    }
+
+    /// A limb of what the permutation gives, final on its last row.
+    fn out(&self, limb: usize) -> AB::Var {
+        let keccak: &KeccakCols<AB::Var> = self.row()[..NUM_KECCAK_COLS].borrow();
+        keccak.a_prime_prime_prime(limb / 20, limb / 4 % 5, limb % 4)
+    }
+
+    /// The number `count` of the row's bits make, from bit `from` of the block.
+    fn number(&self, from: usize, count: usize) -> AB::Expr {
+        let bits = &self.row()[at::BLOCK + from..][..count];
+        bits.iter().rev().fold(AB::Expr::ZERO, |sum, &bit| sum.double() + bit)
+    }
+
+    /// The same of the next row's bits.
+    fn number_next(&self, from: usize, count: usize) -> AB::Expr {
+        let bits = &self.next()[at::BLOCK + from..][..count];
+        bits.iter().rev().fold(AB::Expr::ZERO, |sum, &bit| sum.double() + bit)
+    }
+
+    /// The number the bits make that a block XORs in between this row, a permutation's last, and the next.
+    fn absorbed(&self, from: usize, count: usize) -> AB::Expr {
+        let (bits, next) = (&self.row()[at::BLOCK..], &self.next()[at::BLOCK..]);
+        (from..from + count).rev().fold(AB::Expr::ZERO, |sum, at| sum.double() + bits[at].into().xor(&next[at].into()))
+    }
+}
+
+/// Each permutation takes what its hash has it take.
+fn hashes<AB: AirBuilder>(builder: &mut AB) {
+    let rows = Rows::<AB>::of(builder);
+    let (row, next) = (rows.row(), rows.next());
+    let keccak: &KeccakCols<AB::Var> = row[..NUM_KECCAK_COLS].borrow();
+    let after: &KeccakCols<AB::Var> = next[..NUM_KECCAK_COLS].borrow();
+    let bits = &row[at::BLOCK..at::RIGHT];
+
+    for &bit in &row[at::BLOCK..=at::RIGHT] {
+        builder.assert_bool(bit);
+    }
+    // A hash's first permutation takes the state its tag gives with the block XORed in: a bit kept or flipped.
+    // Where another follows, its last row is left out: there the bits are its output, for the next block to be
+    // XORed into.
+    let starts = [
+        (row[at::OWNER] * rows.not_last(), hash_start(Tag::Owner), owner_block()),
+        (row[at::INNER] * rows.not_last(), hash_start(Tag::Inner), inner_block()),
+        (row[at::NF].into(), pair_start(Tag::Nf), pair_block()),
+        (row[at::DUMMY].into(), pair_start(Tag::Dummy), pair_block()),
+        (row[at::CM] * rows.not_last(), hash_start(Tag::Cm), cm_block()),
+        (row[at::IN_TREE].into(), pair_start(Tag::Node), pair_block()),
+    ];
+    for (kind, state, block) in starts {
+        for limb in 0..100 {
+            let (lane, shift) = (limb / 4, 16 * (limb % 4));
+            let input = (0..16).rev().fold(AB::Expr::ZERO, |sum, i| {
+                let (at, flip) = (64 * lane + shift + i, state[lane] >> (shift + i) & 1 == 1);
+                let bit = match block.get(at / 8) {
+                    Some(None) if flip => AB::Expr::ONE - bits[at],
+                    Some(None) => bits[at].into(),
+                    Some(&Some(byte)) => AB::Expr::from_bool(flip ^ (byte >> (at % 8) & 1 == 1)),
+                    None => AB::Expr::from_bool(flip),
+                };
+                sum.double() + bit
+            });
+            builder.when(kind.clone()).assert_eq(keccak.preimage[lane / 5][lane % 5][limb % 4], input);
+        }
+    }
+    // A later permutation takes the one before's output with the next of the message XORed in, and its bits are
+    // that state.
+    let carries = [at::OWNER, at::OWNER_MID, at::OWNER_LATE, at::INNER, at::CM].map(|kind| rows.ends(kind));
+    let carries = carries.into_iter().fold(AB::Expr::ZERO, |sum, kind| sum + kind);
+    let takes = [at::OWNER_MID, at::OWNER_LATE, at::OWNER_END, at::INNER_END, at::CM_END];
+    let takes = takes.into_iter().fold(AB::Expr::ZERO, |sum, kind| sum + row[kind]) * rows.not_last();
+    for limb in 0..100 {
+        let lane = limb / 4;
+        if 8 * lane < RATE {
+            let state = rows.number(16 * limb, 16);
+            builder.when(carries.clone()).assert_eq(rows.out(limb), state.clone());
+            builder.when(takes.clone()).assert_eq(keccak.preimage[lane / 5][lane % 5][limb % 4], state);
+        } else {
+            builder.when(carries.clone()).assert_eq(rows.out(limb), after.preimage[lane / 5][lane % 5][limb % 4]);
+        }
+    }
+    // Where the hash fixes the message, those bits are the output's, kept or flipped; where the witness chooses it,
+    // they are free.
+    let joins = [
+        (row[at::JOIN_LATE].into(), owner_late_block()),
+        (row[at::JOIN_END].into(), owner_end_block()),
+        (rows.ends(at::INNER), inner_end_block()),
+        (row[at::JOIN].into(), cm_end_block()),
+    ];
+    for (join, block) in joins {
+        for (at, byte) in block.iter().enumerate().flat_map(|(i, byte)| (0..8).map(move |bit| (8 * i + bit, byte))) {
+            if let Some(byte) = byte {
+                let kept: AB::Expr = bits[at].into();
+                let mixed = if byte >> (at % 8) & 1 == 1 { AB::Expr::ONE - kept } else { kept };
+                builder.when(join.clone()).assert_eq(next[at::BLOCK + at], mixed);
+            }
+        }
+    }
+}
+
+/// What one hash gives is what another takes.
+fn links<AB: AirBuilder>(builder: &mut AB) {
+    let rows = Rows::<AB>::of(builder);
+    let (row, next) = (rows.row(), rows.next());
+    let public = builder.public_values().to_vec();
+
+    builder.assert_eq(row[at::JOIN], rows.ends(at::CM));
+    builder.assert_eq(row[at::JOIN_LATE], rows.last.clone() * next[at::OWNER_LATE]);
+    builder.assert_eq(row[at::JOIN_END], rows.ends(at::OWNER_LATE));
+    // The nullifier key the owner tag absorbs, 55 bytes in one block and 9 in the next, is the nullifier's.
+    let in_nf = row[at::NF] + row[at::DUMMY];
+    for byte in 0..64 {
+        let nk = row[at::NK + byte];
+        let (join, from) = if byte < 55 { (at::JOIN_LATE, 81 + byte) } else { (at::JOIN_END, byte - 55) };
+        builder.when_transition().assert_eq(next[at::NK + byte], nk);
+        builder.when(row[join]).assert_eq(rows.absorbed(8 * from, 8), nk);
+        builder.when(in_nf.clone()).assert_eq(rows.number(8 * byte, 8), nk);
+    }
+    // The commitment absorbs the `inner` that was hashed: 56 bytes in its first block, 8 in its second.
+    for limb in 0..LIMBS {
+        let inner = row[at::INNER_IS + limb];
+        builder.when_transition().assert_eq(next[at::INNER_IS + limb], inner);
+        builder.when(rows.ends(at::INNER_END)).assert_eq(rows.out(limb), inner);
+        if limb < 28 {
+            builder.when(row[at::CM] * rows.not_last()).assert_eq(rows.number(8 * 80 + 16 * limb, 16), inner);
+        } else {
+            builder.when(row[at::JOIN]).assert_eq(rows.absorbed(16 * (limb - 28), 16), inner);
+        }
+    }
+    // The nullifier has the tag that goes with the value the commitment absorbs next, in bytes 2 to 9: a number
+    // too wide for the field, so what is counted is its bits.
+    let nullified = rows.ends(at::NF) + rows.ends(at::DUMMY);
+    let set = next[at::BLOCK + 16..at::BLOCK + 80].iter().fold(AB::Expr::ZERO, |sum, &bit| sum + bit);
+    builder.assert_eq(set.clone() * row[at::SET], row[at::HAS_VALUE]);
+    builder.when(rows.ends(at::NF)).assert_one(row[at::HAS_VALUE]);
+    builder.when(rows.ends(at::DUMMY)).assert_zero(set);
+    // One `rho` for the nullifier and the commitment: the second half of one block, bytes 13 to 76 of the next.
+    for byte in 0..64 {
+        let (nf, cm) = (rows.number(8 * (64 + byte), 8), rows.number_next(8 * (13 + byte), 8));
+        builder.when(nullified.clone()).assert_eq(nf, cm);
+    }
+    let in_tree = rows.ends(at::CM_END) + rows.ends(at::IN_TREE) - rows.ends(at::TOP);
+    for limb in 0..LIMBS {
+        let (left, right) = (rows.number(16 * limb, 16), rows.number(512 + 16 * limb, 16));
+        let node = row[at::NODE + limb];
+        builder.when(row[at::IN_TREE]).assert_eq(node, left.clone() + (right - left) * row[at::RIGHT]);
+        // `inner` takes the owner tag first, behind three bytes of length.
+        builder.when(rows.ends(at::OWNER_END)).assert_eq(rows.out(limb), rows.number_next(8 * 3 + 16 * limb, 16));
+        builder.when(nullified.clone()).assert_eq(rows.out(limb), public[limb]);
+        builder.when(in_tree.clone()).assert_eq(rows.out(limb), next[at::NODE + limb]);
+        builder.when(rows.ends(at::TOP)).assert_eq(rows.out(limb), public[LIMBS + limb]);
+    }
+}
+
+/// The order of the hashes, and the counts of the owner tag's and the tree's.
+fn order<AB: AirBuilder>(builder: &mut AB) {
+    let rows = Rows::<AB>::of(builder);
+    let (row, next, last) = (rows.row(), rows.next(), rows.last.clone());
+
+    // The owner tag, `inner`, a nullifier of one kind or the other, the commitment, then tree nodes up to the root,
+    // and nothing after.
     let then = [
-        (next[at::INNER].into(), AB::Expr::ZERO),
+        (next[at::OWNER].into(), AB::Expr::ZERO),
+        (next[at::OWNER_MID] + next[at::OWNER_LATE], row[at::OWNER] + row[at::OWNER_MID]),
+        (next[at::OWNER_END].into(), row[at::OWNER_LATE].into()),
+        (next[at::INNER].into(), row[at::OWNER_END].into()),
         (next[at::INNER_END].into(), row[at::INNER].into()),
         (next[at::NF] + next[at::DUMMY], row[at::INNER_END].into()),
         (next[at::CM].into(), row[at::NF] + row[at::DUMMY]),
@@ -265,16 +383,23 @@ fn order<AB: AirBuilder>(builder: &mut AB) {
     for (kind, follows) in then {
         builder.when(last.clone()).assert_eq(kind, follows);
     }
-    for kind in at::INNER..at::WIDTH {
-        builder.when_first_row().assert_eq(row[kind], AB::Expr::from_bool(kind == at::INNER));
-        builder.when_transition().when(not_last.clone()).assert_eq(next[kind], row[kind]);
+    for kind in at::OWNER..at::WIDTH {
+        builder.when_first_row().assert_eq(row[kind], AB::Expr::from_bool(kind == at::OWNER));
+        builder.when_transition().when(rows.not_last()).assert_eq(next[kind], row[kind]);
     }
-    builder.assert_bool(row[at::NF]);
-    builder.assert_bool(row[at::DUMMY]);
+    for kind in [at::OWNER_MID, at::OWNER_LATE, at::NF, at::DUMMY] {
+        builder.assert_bool(row[kind]);
+    }
+    // The ML-DSA key is as long as it is: one fewer to go after each permutation that takes nothing else, and one
+    // to go where the last of them ends.
+    let key_to_go: AB::Expr = row[at::KEY_TO_GO].into();
+    builder.when_first_row().assert_eq(key_to_go.clone(), AB::Expr::from_usize(MIDS));
+    builder.when_transition().assert_eq(next[at::KEY_TO_GO], key_to_go.clone() - rows.ends(at::OWNER_MID));
+    builder.when(row[at::JOIN_LATE]).assert_one(key_to_go);
     // One node fewer after each of the tree's permutations; the root is the node with one to go.
     let to_go: AB::Expr = row[at::TO_GO].into();
     builder.when_first_row().assert_eq(to_go.clone(), AB::Expr::from_usize(DEPTH));
-    builder.when_transition().assert_eq(next[at::TO_GO], to_go.clone() - last.clone() * row[at::IN_TREE]);
+    builder.when_transition().assert_eq(next[at::TO_GO], to_go.clone() - rows.ends(at::IN_TREE));
     builder.assert_eq((to_go.clone() - AB::Expr::ONE) * row[at::INVERSE], AB::Expr::ONE - row[at::TOP]);
     builder.assert_zero((to_go - AB::Expr::ONE) * row[at::TOP]);
 }
@@ -297,8 +422,12 @@ pub struct Witness {
     pub value: u64,
     /// The note's `rho`.
     pub rho: Digest,
-    /// The owner tag the note was paid to.
-    pub owner: Digest,
+    /// The ML-DSA-87 spend key of the address the note was paid to.
+    pub ml_dsa: [u8; KEY],
+    /// Its SLH-DSA spend key.
+    pub slh_dsa: Digest,
+    /// The address's index.
+    pub index: u32,
     /// The note's randomness.
     pub r: Digest,
     /// The note's lock as `inner` takes it.
@@ -312,44 +441,34 @@ pub struct Witness {
 /// The trace of spending the note of `witness`, its nullifier, and the root its path leads to: the one `tree::holds`
 /// accepts.
 pub fn trace(witness: &Witness) -> (RowMajorMatrix<Goldilocks>, Digest, Digest) {
-    let fresh = |kind, state, block: &[u8; RATE], right| Step {
-        input: absorb(state, block),
-        bits: *block,
-        last: None,
-        kind: Some(kind),
-        right,
-    };
     let pair = |kind, tag, a: &Digest, b: &Digest, right| {
-        fresh(kind, pair_start(tag), &fill(&pair_block(), &mut a.iter().chain(b)), right)
+        let bits = fill(&pair_block(), &mut a.iter().chain(b));
+        Step { input: absorb(pair_start(tag), &bits), bits, last: None, kind: Some(kind), right }
     };
-    let two = |kind, tag, blocks: [Layout; 2], message: &[u8]| {
-        let mut message = message.iter();
-        let mut first = fresh(kind, hash_start(tag), &fill(&blocks[0], &mut message), false);
-        let state = KeccakF {}.permute(first.input);
-        first.last = Some(rate(&state));
-        let input = absorb(state, &fill(&blocks[1], &mut message));
-        [first, Step { input, bits: rate(&input), last: None, kind: Some(kind + 1), right: false }]
+    let chain = |kinds: &[usize], tag, blocks: &[Layout], message: &[u8]| {
+        let (mut message, mut state, mut steps) = (message.iter(), hash_start(tag), Vec::new());
+        for (i, (&kind, block)) in kinds.iter().zip(blocks).enumerate() {
+            let block = fill(block, &mut message);
+            let input = absorb(state, &block);
+            state = KeccakF {}.permute(input);
+            let (bits, last) = (if i == 0 { block } else { rate(&input) }, (i + 1 < kinds.len()).then(|| rate(&state)));
+            steps.push(Step { input, bits, last, kind: Some(kind), right: false });
+        }
+        steps
     };
-    let inner = two(
-        at::INNER,
-        Tag::Inner,
-        [inner_block(), inner_end_block()],
-        &[&witness.owner[..], &witness.r, &witness.lock].concat(),
-    );
-    let inner_is = digest(&inner[1].input);
-    let cm = two(
-        at::CM,
-        Tag::Cm,
-        [cm_block(), cm_end_block()],
-        &[&witness.value.to_le_bytes()[..], &witness.rho, &inner_is].concat(),
-    );
+    let kinds = [&[at::OWNER][..], &[at::OWNER_MID; MIDS], &[at::OWNER_LATE, at::OWNER_END]].concat();
+    let blocks = [&[owner_block()][..], &[layout(&[], None); MIDS], &[owner_late_block(), owner_end_block()]].concat();
+    let message = [&witness.ml_dsa[..], &witness.slh_dsa, &witness.nk, &witness.index.to_le_bytes()].concat();
+    let mut steps = chain(&kinds, Tag::Owner, &blocks, &message);
+    let owner = digest(&steps[MIDS + 2].input);
+    let message = [&owner[..], &witness.r, &witness.lock].concat();
+    steps.extend(chain(&[at::INNER, at::INNER_END], Tag::Inner, &[inner_block(), inner_end_block()], &message));
+    let inner_is = digest(&steps[MIDS + 4].input);
     let (kind, tag) = if witness.value == 0 { (at::DUMMY, Tag::Dummy) } else { (at::NF, Tag::Nf) };
-    let nf = pair(kind, tag, &witness.nk, &witness.rho, false);
-
-    let (nullifier, mut node) = (digest(&nf.input), digest(&cm[1].input));
-    let [inner, inner_end] = inner;
-    let [cm, cm_end] = cm;
-    let mut steps = vec![inner, inner_end, nf, cm, cm_end];
+    steps.push(pair(kind, tag, &witness.nk, &witness.rho, false));
+    let message = [&witness.value.to_le_bytes()[..], &witness.rho, &inner_is].concat();
+    steps.extend(chain(&[at::CM, at::CM_END], Tag::Cm, &[cm_block(), cm_end_block()], &message));
+    let (nullifier, mut node) = (digest(&steps[BEFORE - 3].input), digest(&steps[BEFORE - 1].input));
     for (level, sibling) in witness.path.iter().enumerate() {
         let right = witness.position >> level & 1 == 1;
         let (a, b) = if right { (sibling, &node) } else { (&node, sibling) };
@@ -372,11 +491,15 @@ pub fn trace(witness: &Witness) -> (RowMajorMatrix<Goldilocks>, Digest, Digest) 
         values.extend([to_go, (to_go - Goldilocks::ONE).try_inverse().unwrap_or_default()]);
         values.push(Goldilocks::from_bool(index == BEFORE + DEPTH - 1));
         values.extend(limbs(&inner_is));
-        values.push(Goldilocks::from_bool(step.kind == Some(at::CM) && step.last.is_some() && bits != step.bits));
-        let has_value = step.kind == Some(at::NF) && i % NUM_ROUNDS == NUM_ROUNDS - 1;
-        let set = Goldilocks::from_u32(witness.value.count_ones()).try_inverse().filter(|_| has_value);
-        values.extend([Goldilocks::from_bool(has_value), set.unwrap_or_default()]);
-        values.extend((at::INNER..at::WIDTH).map(|kind| Goldilocks::from_bool(step.kind == Some(kind))));
+        values.extend(witness.nk.map(Goldilocks::from_u8));
+        values.push(Goldilocks::from_usize(MIDS - index.saturating_sub(1).min(MIDS)));
+        let ends = |kind| step.kind == Some(kind) && i % NUM_ROUNDS == NUM_ROUNDS - 1;
+        values.extend(
+            [ends(at::CM), ends(at::OWNER_MID) && index == MIDS, ends(at::OWNER_LATE)].map(Goldilocks::from_bool),
+        );
+        let set = Goldilocks::from_u32(witness.value.count_ones()).try_inverse().filter(|_| ends(at::NF));
+        values.extend([Goldilocks::from_bool(ends(at::NF)), set.unwrap_or_default()]);
+        values.extend((at::OWNER..at::WIDTH).map(|kind| Goldilocks::from_bool(step.kind == Some(kind))));
     }
     (RowMajorMatrix::new(values, at::WIDTH), nullifier, node)
 }
@@ -474,10 +597,12 @@ mod tests {
     use p3_air::check_all_constraints;
 
     /// The first row of each hash, and the last row of the tree's last permutation.
-    const INNER_END: usize = NUM_ROUNDS;
-    const NF: usize = 2 * NUM_ROUNDS;
-    const CM: usize = 3 * NUM_ROUNDS;
-    const CM_END: usize = 4 * NUM_ROUNDS;
+    const LATE: usize = (MIDS + 1) * NUM_ROUNDS;
+    const INNER: usize = (MIDS + 3) * NUM_ROUNDS;
+    const INNER_END: usize = INNER + NUM_ROUNDS;
+    const NF: usize = INNER_END + NUM_ROUNDS;
+    const CM: usize = NF + NUM_ROUNDS;
+    const CM_END: usize = CM + NUM_ROUNDS;
     const NODE: usize = BEFORE * NUM_ROUNDS;
     const TOP: usize = (BEFORE + DEPTH) * NUM_ROUNDS - 1;
 
@@ -486,7 +611,9 @@ mod tests {
             nk: [9; 64],
             value: 5_000_000_000,
             rho: [8; 64],
-            owner: [7; 64],
+            ml_dsa: [7; KEY],
+            slh_dsa: [4; 64],
+            index: 3,
             r: [6; 64],
             lock: [0; LOCK],
             position: 0b1011,
@@ -508,7 +635,8 @@ mod tests {
         let note = Witness { lock: [5; LOCK], ..note() };
         let (trace, nf, root) = trace(&note);
         assert_eq!(nf, pair(Tag::Nf, &note.nk, &note.rho));
-        let inner = hash(Tag::Inner, &[&note.owner, &note.r, &note.lock]);
+        let owner = hash(Tag::Owner, &[&note.ml_dsa, &note.slh_dsa, &note.nk, &note.index.to_le_bytes()]);
+        let inner = hash(Tag::Inner, &[&owner, &note.r, &note.lock]);
         let cm = hash(Tag::Cm, &[&note.value.to_le_bytes(), &note.rho, &inner]);
         assert!(tree::holds(&root, &cm, note.position, &note.path));
         assert_eq!(broken(trace.values.clone(), &nf, &root), []);
@@ -572,6 +700,21 @@ mod tests {
     }
 
     #[test]
+    fn the_nullifier_has_the_key_the_owner_tag_binds() {
+        let (honest, _, root) = trace(&note());
+        let (other, nf, _) = trace(&Witness { nk: [1; 64], ..note() });
+        let (from, to) = (NF * at::WIDTH, CM * at::WIDTH);
+        let mut values = honest.values.clone();
+        values[from..to].copy_from_slice(&other.values[from..to]);
+        for row in NF..CM {
+            // What is the same on every row stays the honest note's: `inner` and the key.
+            let kept = row * at::WIDTH + at::INNER_IS;
+            values[kept..kept + LIMBS + 64].copy_from_slice(&honest.values[at::INNER_IS..][..LIMBS + 64]);
+        }
+        assert_eq!(broken(values, &nf, &root), (NF..CM).collect::<Vec<_>>());
+    }
+
+    #[test]
     fn the_witness_cannot_be_bent() {
         let (trace, nf, root) = trace(&Witness { position: 1, ..note() });
         let bent = |row: usize, column: usize, to: u8| {
@@ -586,7 +729,11 @@ mod tests {
         assert_eq!(bent(NODE, at::BLOCK + 700, 2), [NODE], "a block is bits");
         assert_eq!(flipped(NODE, 0), [NODE], "and is what is hashed");
         assert_eq!(flipped(NF + 5, 3), [NF + 5], "in the nullifier");
-        assert_eq!(flipped(5, 8 * 3), [5], "in inner");
+        assert_eq!(flipped(5, 8 * 3), [5], "in the owner tag");
+        assert_eq!(flipped(LATE, 8 * 11), [LATE - 1, LATE], "whose fixed bytes are the hash's");
+        assert_eq!(flipped(INNER + 5, 8 * 3), [INNER + 5], "in inner");
+        assert_eq!(flipped(INNER, 8 * 3), [INNER - 1, INNER], "which begins with the owner tag");
+        assert_eq!(bent(LATE - 1, at::JOIN_LATE, 0), [LATE - 1], "the key ends where it must");
         assert_eq!(flipped(INNER_END + 5, 8), [INNER_END + 5], "and in its second block");
         assert_eq!(flipped(INNER_END, 0), [INNER_END - 1, INNER_END], "whose fixed bytes are the hash's");
         assert_eq!(flipped(CM + 5, 8 * 2), [CM + 5], "in the commitment");
@@ -599,7 +746,9 @@ mod tests {
         assert_eq!(bent(0, at::TO_GO, 39), [0], "all forty nodes are hashed");
         assert_eq!(bent(NODE + 100, at::TOP, 1), [NODE + 100], "the root is the last of them");
         assert_eq!(bent(TOP, at::TOP, 0), [TOP], "and cannot be skipped");
-        assert_eq!(bent(0, at::INNER, 0), [0], "inner comes first");
+        assert_eq!(bent(0, at::OWNER, 0), [0], "the owner tag comes first");
+        assert_eq!(bent(0, at::KEY_TO_GO, 17), [0], "with the whole ML-DSA key");
+        assert_eq!(bent(INNER + 3, at::INNER, 0), [INNER + 2, INNER + 3], "then inner");
         assert_eq!(bent(NF + 3, at::NF, 0), [NF + 2, NF + 3], "then the nullifier");
         assert_eq!(bent(NF + 3, at::DUMMY, 1), [NF + 2, NF + 3], "of one kind");
         assert_eq!(bent(CM - 1, at::HAS_VALUE, 0), [CM - 1], "the one its value calls for");

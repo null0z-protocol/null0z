@@ -637,6 +637,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "link"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm",
+ "hash",
+ "libcrux-ml-kem",
+ "tx",
+ "zeroize",
+]
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"

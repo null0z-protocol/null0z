@@ -43,6 +43,8 @@ pub enum Tag {
     Check,
     /// The proof of work a transaction carries to be relayed.
     Stamp,
+    /// The keys of a link between two nodes, from the ML-KEM shared secret.
+    Link,
 }
 
 /// Hashes `parts` under `tag`.
@@ -84,6 +86,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::TKey  => b"t_key",
         Tag::Check => b"check",
         Tag::Stamp => b"stamp",
+        Tag::Link  => b"link",
     }
 }
 

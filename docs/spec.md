@@ -15,6 +15,9 @@ A proof-of-work cryptocurrency with:
   on it.
 - No elliptic-curve cryptography in any consensus or privacy component.
 
+The chain is a store of value first: slow and as secure as can be made. Payments that feel instant are wanted
+too, and are to come from above it, not by weakening it (see the decisions log, 2026-12-07).
+
 Guiding principle: always choose the most secure option, even if it is slower. All proving is done locally on the
 user's own device. There is no delegated or third-party proving.
 
@@ -356,6 +359,12 @@ payments, not transactions.
 
 - Peer links always encrypted (ML-KEM-1024 + AES-256-GCM). Without identities this stops passive observers only;
   a node can pin ML-DSA-87 identities for peers it chooses (its own nodes, friends) to stop active ones.
+- The link (`crates/link`): the side that connects sends a fresh ML-KEM-1024 key (1,568 B), which the other side
+  checks is one and answers with a secret sealed to it (1,568 B). `hash(link, secret, key, sealed secret)` is
+  two AES-256 keys, one for each direction. A message is its sealed length as a `u32`, then the message under
+  AES-256-GCM with the count of earlier messages as the nonce (16 B added), at most a block and one byte. A
+  message changed, dropped, repeated, moved or sent back does not open, and the link is over. Not built:
+  pinned identities, and padding (the lengths show).
 - Dandelion++ relay, native Tor and I2P (classical crypto; the inner ML-KEM layer protects content).
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
@@ -480,5 +489,6 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Soundness target stated in two parts: algebraic terms at 257 bits or more, hash at 256 collision bits; digests stay 512 bits | The 255.6-bit report reading is an accounting artefact; SHAKE256's capacity caps any digest length at 256 bits (`docs/benchmarks.md`) |
 | 2026-12-06 | OPEN: block limit against capacity now that proofs are about 1 MB | Owner to choose: keep 20 MB (about 18 transactions a block), raise it, or wait for the real circuit |
 | 2026-12-07 | Nodes prune by default: the last 2,016 blocks kept, a snapshot every 288, archive as a setting (owner) | A block file that only grows reaches about 2.1 TB a year at full blocks. Not a consensus rule: the most work wins at any depth; a pruned node fetches a deeper fork from an archive node |
+| 2026-12-07 | Owner: the 256-proven-bit rule stays, since this is a store of value and should have the security a state asks for its own secrets; transfers should still be almost instant | Proposed, not yet designed or decided: an unconfirmed payment seen in seconds is enough for small sums (first seen stays), and payment channels on the swap locks for the rest. Open: whether channels can live in the shielded pool |
 | 2026-12-07 | Headers-first sync keeps no headers, only one ID per 2,000 checked | A year of free low-difficulty headers is about 24 MB per peer; the kept IDs are 3 KB and pin the same chain when it is asked for again |
 | 2026-12-07 | Mempool built with provisional relay numbers: 20-bit stamp, fee floor 10,000 units a step, first seen stays | Needed before peer-to-peer; the fee steps wait for the real proof size |

@@ -353,17 +353,19 @@ The circuit in `crates/proof` (every input and output, locks, balance; no ML-DSA
 padded to each shape with dummy inputs and outputs of value 0, proven at 256 bits and sent through its wire format.
 One run each on this desktop, in a test build (optimized, overflow checks on), so the times are rough.
 
-| Shape | Rows | Proof | Proving | Verifying |
-|---|---|---|---|---|
-| 2 in, 2 out   | 4,096  | 1,025,958 B | 27 s  | 0.12 s |
-| 4 in, 4 out   | 8,192  | 1,065,855 B | 58 s  | 0.12 s |
-| 16 in, 16 out | 32,768 | 1,191,951 B | 308 s | 0.23 s |
+| Shape | Rows | Proof | Proving, 1 thread | Proving, 16 threads | Verifying |
+|---|---|---|---|---|---|
+| 2 in, 2 out   | 4,096  | 1.03 MB | 27 s  | 4.6 s | 0.12 s |
+| 4 in, 4 out   | 8,192  | 1.07 MB | 58 s  | 9.4 s | 0.13 s |
+| 16 in, 16 out | 32,768 | 1.19 MB | 308 s | 44 s  | 0.19 s |
 
 What it shows:
 
-- Size is as estimated: about 1 MB, growing 16% from the smallest shape to the largest.
-- Proving is slower than the Keccak-only stand-in suggested (12 to 19 s): the trace is far wider than Keccak's
-  columns alone (the lock, balance and link columns ride on every row). Five minutes for a 16/16 payment is too
-  slow to use. To look at before the signature is added: fewer witness columns (most are used on a few rows of
-  each input), a second, narrower table for them, and a release build with threads measured properly.
+- Size is as estimated: about 1 MB, growing 16% from the smallest shape to the largest. A proof's size moves by a
+  few KB from run to run.
+- Threads matter: Plonky3 proves on one thread unless its `parallel` feature (the `rayon` crate) is on. The
+  earlier measurements had it on; the crate did not until now. With it the smallest shape proves in under 5 s.
+- 44 s for a 16/16 payment is slow but usable for what that shape is for (an exchange or pool paying many). The
+  trace is 4,077 columns, just under the 4,096 where the committed table doubles: the signature's columns must
+  go in a table of their own or reuse these.
 - Verifying includes building the verifier's keys each time; a node would build them once per shape.

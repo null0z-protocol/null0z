@@ -245,7 +245,9 @@ Wallet rules, to keep the default private:
 - Coins received transparently are shielded by the wallet itself, once they have a few confirmations and after a
   wait of random length, so the crossing cannot be matched to the payment by its timing. A setting turns this off
   for those who must hold coins in the open, and a user can still send from the transparent balance on purpose.
-- Wallets warn before unshielding an amount equal or close to one recently shielded, and suggest waiting.
+- Unshielding is the user's choice of two ways, and the wallet says what each shows. At once: the whole amount
+  now, with a warning if it is equal or close to one recently shielded. Spread: uneven pieces to new addresses at
+  random times over hours or days, which is harder to match to what went in.
 - An address is used once; wallets derive a new one per request.
 
 Disclosure without the transparent pool stays available: a view key shows an auditor one address's incoming
@@ -504,3 +506,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | Mempool built with provisional relay numbers: 20-bit stamp, fee floor 10,000 units a step, first seen stays | Needed before peer-to-peer; the fee steps wait for the real proof size |
 | 2026-12-07 | Wallets shield received transparent coins by themselves, after a random wait, unless the setting is off (owner agreed); no chain rule forces it | Every coin is born shielded, so the pool starts as the whole supply; the wallet keeps it there without ending the optional pool |
 | 2026-12-07 | Payments from one transparent address to another stay allowed; a ban was weighed and refused (owner decided) | A wallet must be able to do both: pay in the open and pay shielded. The cap, the fees and the wallet default keep the shielded pool the main one |
+| 2026-12-07 | Unshielding at once or spread in uneven pieces over time: the user chooses, the wallet explains (owner decided) | Only the crossings are public, so the exit is where amounts and timing can be matched; hops inside the pool hide nothing more |

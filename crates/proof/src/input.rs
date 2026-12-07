@@ -7,8 +7,10 @@
 //! as bits, since a sponge XORs it into its state; which hash the permutation belongs to; and, in the tree, the side
 //! the path comes in by and the nodes left. The rows after the root hash on, tied to nothing.
 //!
-//! Still open here: the spend keys in the owner tag and the lock inside `inner` are the witness's to choose, and
-//! the nullifier is that of a note with no lock.
+//! A note of value 0 need not be in the tree: its path is hashed and leads nowhere in particular.
+//!
+//! Still open here: the spend keys in the owner tag are the witness's to choose, and a note with a lock cannot be
+//! spent: `inner` is hashed with no lock.
 
 use std::borrow::Borrow;
 
@@ -29,7 +31,7 @@ pub const LIMBS: usize = 32;
 /// Bytes a permutation absorbs: SHAKE256's rate.
 const RATE: usize = 136;
 /// Bytes of a lock in `inner`: all zero when the note has none.
-pub const LOCK: usize = 105;
+const LOCK: usize = 105;
 /// Bytes of an ML-DSA-87 public key.
 pub const KEY: usize = 2592;
 /// Permutations of the owner tag that absorb nothing but the ML-DSA key.
@@ -70,8 +72,12 @@ mod at {
     pub const HAS_VALUE:  usize = JOIN_END + 1;
     /// What shows it: the inverse of how many bits of the value are set.
     pub const SET:        usize = HAS_VALUE + 1;
+    /// Whether the note has a value, the same on every row.
+    pub const VALUED:     usize = SET + 1;
+    /// Whether this node is the root of a note with a value: the one that must be the anchor.
+    pub const ANCHORED:   usize = VALUED + 1;
     /// Whether the permutation is the first of the owner tag.
-    pub const OWNER:      usize = SET + 1;
+    pub const OWNER:      usize = ANCHORED + 1;
     /// Whether it is one of the owner tag's that take nothing but the ML-DSA key.
     pub const OWNER_MID:  usize = OWNER + 1;
     /// Whether it is the owner tag's last but one.
@@ -141,9 +147,9 @@ fn inner_block() -> Layout {
     layout(&[(0, &[2, 2, 0]), (67, &[2, 2, 0]), (134, &[2, 3])], None)
 }
 
-/// The rest of it: the lock, the output length in bits, the padding.
+/// The rest of it: no lock, the output length in bits, the padding.
 fn inner_end_block() -> Layout {
-    layout(&[(0, &[72]), (1 + LOCK, &[2, 0, 2])], Some(4 + LOCK))
+    layout(&[(0, &[72]), (1, &[0; LOCK]), (1 + LOCK, &[2, 0, 2])], Some(4 + LOCK))
 }
 
 /// `cm = hash(cm, value, rho, inner)` up to the rate: each part behind its length in bits, `inner` cut at 56 bytes.
@@ -343,6 +349,10 @@ fn links<AB: AirBuilder>(builder: &mut AB) {
     let set = next[at::BLOCK + 16..at::BLOCK + 80].iter().fold(AB::Expr::ZERO, |sum, &bit| sum + bit);
     builder.assert_eq(set.clone() * row[at::SET], row[at::HAS_VALUE]);
     builder.when(rows.ends(at::NF)).assert_one(row[at::HAS_VALUE]);
+    // Only a note with a value has to be in the tree.
+    builder.when_transition().assert_eq(next[at::VALUED], row[at::VALUED]);
+    builder.when(in_nf.clone()).assert_eq(row[at::VALUED], row[at::NF]);
+    builder.assert_eq(row[at::ANCHORED], row[at::TOP] * row[at::VALUED]);
     builder.when(rows.ends(at::DUMMY)).assert_zero(set);
     // One `rho` for the nullifier and the commitment: the second half of one block, bytes 13 to 76 of the next.
     for byte in 0..64 {
@@ -358,7 +368,7 @@ fn links<AB: AirBuilder>(builder: &mut AB) {
         builder.when(rows.ends(at::OWNER_END)).assert_eq(rows.out(limb), rows.number_next(8 * 3 + 16 * limb, 16));
         builder.when(nullified.clone()).assert_eq(rows.out(limb), public[limb]);
         builder.when(in_tree.clone()).assert_eq(rows.out(limb), next[at::NODE + limb]);
-        builder.when(rows.ends(at::TOP)).assert_eq(rows.out(limb), public[LIMBS + limb]);
+        builder.when(rows.ends(at::ANCHORED)).assert_eq(rows.out(limb), public[LIMBS + limb]);
     }
 }
 
@@ -430,8 +440,6 @@ pub struct Witness {
     pub index: u32,
     /// The note's randomness.
     pub r: Digest,
-    /// The note's lock as `inner` takes it.
-    pub lock: [u8; LOCK],
     /// Where the note's commitment sits in the tree.
     pub position: u64,
     /// The siblings from that leaf up to the anchor.
@@ -461,7 +469,7 @@ pub fn trace(witness: &Witness) -> (RowMajorMatrix<Goldilocks>, Digest, Digest) 
     let message = [&witness.ml_dsa[..], &witness.slh_dsa, &witness.nk, &witness.index.to_le_bytes()].concat();
     let mut steps = chain(&kinds, Tag::Owner, &blocks, &message);
     let owner = digest(&steps[MIDS + 2].input);
-    let message = [&owner[..], &witness.r, &witness.lock].concat();
+    let message = [&owner[..], &witness.r].concat();
     steps.extend(chain(&[at::INNER, at::INNER_END], Tag::Inner, &[inner_block(), inner_end_block()], &message));
     let inner_is = digest(&steps[MIDS + 4].input);
     let (kind, tag) = if witness.value == 0 { (at::DUMMY, Tag::Dummy) } else { (at::NF, Tag::Nf) };
@@ -499,6 +507,8 @@ pub fn trace(witness: &Witness) -> (RowMajorMatrix<Goldilocks>, Digest, Digest) 
         );
         let set = Goldilocks::from_u32(witness.value.count_ones()).try_inverse().filter(|_| ends(at::NF));
         values.extend([Goldilocks::from_bool(ends(at::NF)), set.unwrap_or_default()]);
+        let (spent, top) = (witness.value != 0, index == BEFORE + DEPTH - 1);
+        values.extend([spent, spent && top].map(Goldilocks::from_bool));
         values.extend((at::OWNER..at::WIDTH).map(|kind| Goldilocks::from_bool(step.kind == Some(kind))));
     }
     (RowMajorMatrix::new(values, at::WIDTH), nullifier, node)
@@ -615,7 +625,6 @@ mod tests {
             slh_dsa: [4; 64],
             index: 3,
             r: [6; 64],
-            lock: [0; LOCK],
             position: 0b1011,
             path: std::array::from_fn(|level| [2 + u8::try_from(level).unwrap(); 64]),
         }
@@ -632,11 +641,11 @@ mod tests {
 
     #[test]
     fn the_trace_meets_the_constraints_with_the_hashes_the_coin_uses() {
-        let note = Witness { lock: [5; LOCK], ..note() };
+        let note = note();
         let (trace, nf, root) = trace(&note);
         assert_eq!(nf, pair(Tag::Nf, &note.nk, &note.rho));
         let owner = hash(Tag::Owner, &[&note.ml_dsa, &note.slh_dsa, &note.nk, &note.index.to_le_bytes()]);
-        let inner = hash(Tag::Inner, &[&owner, &note.r, &note.lock]);
+        let inner = hash(Tag::Inner, &[&owner, &note.r, &[0; LOCK]]);
         let cm = hash(Tag::Cm, &[&note.value.to_le_bytes(), &note.rho, &inner]);
         assert!(tree::holds(&root, &cm, note.position, &note.path));
         assert_eq!(broken(trace.values.clone(), &nf, &root), []);
@@ -650,16 +659,18 @@ mod tests {
         let (dummy, nf, root) = trace(&note);
         assert_eq!(nf, pair(Tag::Dummy, &note.nk, &note.rho));
         assert_eq!(broken(dummy.values.clone(), &nf, &root), []);
-        // Each kind of nullifier beside the other's commitment fails where the two meet.
+        assert_eq!(broken(dummy.values.clone(), &nf, &[0; 64]), [], "and need not be in the tree");
+        // Each kind of nullifier beside the other's commitment fails where the two meet, and where it begins: whether
+        // the note has a value is one thing throughout.
         let (worth, plain, _) = trace(&self::note());
         let (from, to) = (NF * at::WIDTH, CM * at::WIDTH);
         let mut values = dummy.values.clone();
         values[from..to].copy_from_slice(&worth.values[from..to]);
-        assert_eq!(broken(values, &plain, &root), [CM - 1], "value 0 under the tag of a note with value");
+        assert_eq!(broken(values, &plain, &root), [NF - 1, CM - 1], "value 0 under the tag of a note with value");
         let mut values = worth.values;
         values[from..to].copy_from_slice(&dummy.values[from..to]);
         let rows = broken(values, &nf, &trace(&self::note()).2);
-        assert_eq!(rows, [CM - 1], "a value under the tag of a note of value 0");
+        assert_eq!(rows, [NF - 1, CM - 1], "a value under the tag of a note of value 0");
     }
 
     #[test]
@@ -673,11 +684,6 @@ mod tests {
         };
         let path = std::array::from_fn(|level| [3 + u8::try_from(level).unwrap(); 64]);
         assert_eq!(joined(&Witness { path, ..note() }, NODE + 48), [NODE + 47], "a node and its parent");
-        assert_eq!(
-            joined(&Witness { lock: [1; LOCK], ..note() }, INNER_END),
-            [INNER_END - 1],
-            "the two blocks of inner"
-        );
         assert_eq!(joined(&Witness { rho: [1; 64], ..note() }, CM), [CM - 1], "one rho in both");
         assert_eq!(joined(&Witness { value: 1, ..note() }, NODE), [NODE - 1], "cm and its leaf");
         // Another `inner` from the commitment on shows where the hashed one is kept and where it is absorbed.
@@ -746,6 +752,9 @@ mod tests {
         assert_eq!(bent(0, at::TO_GO, 39), [0], "all forty nodes are hashed");
         assert_eq!(bent(NODE + 100, at::TOP, 1), [NODE + 100], "the root is the last of them");
         assert_eq!(bent(TOP, at::TOP, 0), [TOP], "and cannot be skipped");
+        assert_eq!(bent(TOP, at::ANCHORED, 0), [TOP], "nor kept from the anchor");
+        assert_eq!(bent(NF + 3, at::VALUED, 0), [NF + 2, NF + 3], "by a note with a value");
+        assert_eq!(flipped(INNER_END, 8 * 50), [INNER_END - 1, INNER_END], "and no lock");
         assert_eq!(bent(0, at::OWNER, 0), [0], "the owner tag comes first");
         assert_eq!(bent(0, at::KEY_TO_GO, 17), [0], "with the whole ML-DSA key");
         assert_eq!(bent(INNER + 3, at::INNER, 0), [INNER + 2, INNER + 3], "then inner");

@@ -81,3 +81,442 @@ proofs inside proofs with Keccak is far too slow for miners.
    tooling still caps fields below what 256 proven bits needs.
 5. **Wait for research.** Smaller post-quantum proofs (lattice-based SNARKs, newer hash-based schemes) are an active
    area; none is ready to build on.
+
+## Aggregation studied again, over WHIR (2026-12-06)
+
+The question: what is the smallest rule change that lets one proof per block replace the proof in every transaction?
+A 2-in 2-out transaction is about 4.9 KB without its proof, so a 20 MB block would hold about 4,000 payments
+(13 a second) instead of about 10.
+
+Measured (`bench/plonky3/coin_count.rs`, Ryzen 7 8700F, 16 threads):
+
+| What | Result |
+|---|---|
+| Keccak permutations to verify one whole proof (26 variables, level 260, fold 4), rate 1 | 14,186 (proof 1.34 MB) |
+| Same, rate 2 | 9,631 (proof 0.99 MB) |
+| Our prime-field Keccak circuit (Plonky3 `KeccakAir`, 256 proven bits) | about 115 permutations a second |
+| Plonky3's binary-field prover (`flock`, `prove_hash keccak 15`, built with `target-cpu=native`) | 16,000 to 18,000 a second, proof 388 KiB, verify 4 ms |
+
+So checking one transaction's proof inside another proof is about 10,000 to 14,000 Keccak permutations, counting
+only the hashing (the field arithmetic of the verifier is extra and unmeasured).
+
+- **With every rule kept:** about 85 to 125 s of a 16-thread computer per transaction. A full block of 4,000 would
+  need over a thousand such computers every five minutes. Not workable.
+- **With a binary-field prover:** under a second per transaction, so a full block is about ten desktop computers or
+  one large GPU, and anyone can do it, not only miners. That figure is at 128 bits: `flock` commits with binary
+  WHIR (`binary-pcs/src/whir`), challenges in GF(2^192), Keccak-256 trees, list decoding up to the Johnson bound.
+  (An earlier version of this section said 103 bits and a 128-bit field. That is Plonky3's other binary
+  commitment, `security/src/binary.rs`, which `flock` does not use.) Ethereum's leanVM, the same kind of prover,
+  also targets 128 bits with a 192-bit field. For 256 bits see "A 256-bit binary prover" below.
+
+Prices, smallest change first:
+
+1. **Keep everything, no aggregation.** About 10 payments a block. Price: capacity.
+2. **A block proof at about 100 to 128 proven bits, Keccak only, binary field.** Keys, signatures, hashes and
+   encryption stay at category 5; each wallet still makes its own proof. The price is one number: forging coins
+   would cost about 2^100 to 2^128 hash computations rather than 2^256. That is the level Ethereum is choosing for
+   its post-quantum design, and above ANNULAR's 100 bits (ePrint 2026/2596). It breaks the spec's "256 proven bits"
+   rule and review item 1. The turnstile still bounds what a forgery could take out of a pool.
+3. **A 256-bit binary-field prover.** Keeps every rule. The owner chose this (2026-12-06). Its commitment now
+   runs at 256 bits (below); the constraint prover and the verifier circuit are still to build.
+4. **An algebraic hash (Poseidon2) inside proofs.** Rejected: its security estimates fell in 2026 (ePrint
+   2026/306) and Ethereum dropped it for Keccak (PQAI #1, 2026-11-24).
+5. **Hash-based accumulation (WARP, Arc).** Rejected: the aggregator needs each transaction's secret witness, so
+   a third party cannot do it without seeing what is spent.
+6. **Lattice folding (LatticeFold+, Neo).** Rejected for now: unreviewed preprints, a new assumption.
+
+Review item 10 (miners must not be gated by proving) can still hold with options 2 and 3: aggregation is a separate job
+anyone can run, and a block with few transactions needs little of it. That design is not written.
+
+## A 256-bit binary prover (started 2026-12-06)
+
+The owner rejected a block proof below 256 bits. So the binary prover has to reach 256, with Keccak only.
+
+**The field.** GF(2^320), as the quintic extension `y^5 + y^2 + 1` of Plonky3's 64-bit binary field (the quintic is
+irreducible over GF(2), and stays so over GF(2^64) because 5 does not divide 64). It mirrors the prime-field setup
+(Goldilocks, degree 5). Written as `Poly320` (`bench/plonky3/binary256/poly320.rs`), tested for the field laws,
+inverse, square root and Frobenius. Plain code, no vector kernels yet.
+
+**The commitment.** Plonky3's binary WHIR is generic over its challenge field, so `Poly320` drops in with three
+one-line trait impls and one buffer widened from 24 to 40 bytes (`plonky3.patch`). Merkle trees use the 512-bit
+Keccak sponge. Asked for 256 composed bits (Johnson bound, rate 1/2, 16 grinding bits), the library's own check
+refuses the 192-bit field ("grinding required 94, ceiling 56") and accepts the 320-bit one. Measured with
+`coin_binary256.rs` on 4 threads, built with `+pclmulqdq` only:
+
+| Committed bits | Field, level | Commit | Open | Verify | Proof |
+|---|---|---|---|---|---|
+| 2^24 | 192 bits, 128 | 23 ms | 123 ms | 2 ms | 360 KB |
+| 2^24 | 320 bits, 256 | 23 ms | 165 ms | 6 ms | 766 KB |
+| 2^28 | 192 bits, 128 | 341 ms | 333 ms | 3 ms | 503 KB |
+| 2^28 | 320 bits, 256 | 339 ms | 701 ms | 8 ms | 1,080 KB |
+| 2^28 | 320 bits, 256, rate 1/4 | 693 ms | 809 ms | 6 ms | 710 KB |
+| 2^30 | 320 bits, 256 | 1.41 s | 3.39 s | 9 ms | 1,216 KB |
+
+So 256 bits costs about 1.5 times the proving time and 2.1 times the proof size of 128 bits, in the commitment.
+Earlier guesses here (a 512-bit field, 20 to 50 times slower) were wrong.
+
+**Not done, and not yet claimed:**
+
+- "256 bits" is the library's composed bound for the opening. Nobody outside has checked that bound for a 320-bit
+  binary field, and `Poly320`'s generator constant is a placeholder.
+- Then the verifier circuit, the merging tree and the consensus rules, as planned.
+- An aggregated proof would be about 1 MB, one per block, against about 4.9 KB per payment.
+
+**The whole prover at 256 bits (same day).** `flock`'s constraint side now runs on GF(2^320) too: the field name
+swapped throughout, a 320-bit unreduced-sum type, the row fold made generic, the fixed generator extended to five
+limbs (the next digits of pi), and a `keccak320` preset. `flock`'s own tests pass, 83 of 84, including the tamper
+tests and the check that the fixed weights are independent; the one failure is a pinned digest of the old proof
+bytes. `prove_hash keccak 13`, level 256, portable build (`+pclmulqdq` only):
+
+| | 128 bits, GF(2^192), AVX-512 kernels | 256 bits, GF(2^320), portable code |
+|---|---|---|
+| 8,192 Keccak permutations, prove | about 0.5 s | 4.1 s |
+| Rate | 16,000 to 18,000 a second | about 2,000 a second |
+| Verify | 4 ms | 20 ms |
+| Proof | 346 KiB | 1,097 KiB |
+
+The two columns are not like for like: the 192-bit prover has hand-written AVX-512 and GFNI kernels and that
+320-bit run had none.
+
+**The vector kernels at 320 bits (same day).** Ported: a packed `Poly320` (eight elements a register, five planes),
+the byte-sliced GFNI kernels widened from 24 to 40 output bytes, the row fold, and `flock`'s planar multiply, quad
+fold, round-one conversion and multilinear rounds. One 15-multiply Karatsuba (`quintic_mul`) now serves the scalar
+and the vector code. The AVX-512 build and the portable build give the same proof bytes (same digest in the pinned
+test), and the tests pass under AVX-512: 623 in `binary-field`, 254 in `binary-pcs`, 85 of 86 in `flock` (the one
+failure is still the old pinned digest). `prove_hash keccak 13`:
+
+| | Field, level | Code | Threads | Prove | Rate | Verify | Proof |
+|---|---|---|---|---|---|---|---|
+| Stock | 192 bits, 128 | AVX-512 | 1 | about 0.5 s | 16,000 to 18,000 a second | 4 ms | 346 KiB |
+| Stock | 192 bits, 128 | portable | 1 | 1.83 s | 4,500 a second | 6 ms | 346 KiB |
+| Ours | 320 bits, 256 | portable | 1 | 4.1 s | 2,000 a second | 20 ms | 1,097 KiB |
+| Ours | 320 bits, 256 | AVX-512 | 1 | 1.59 s | 5,150 a second | 17 ms | 1,097 KiB |
+| Ours | 320 bits, 256 | AVX-512 | 4 | 0.71 s | 11,500 a second | 17 ms | 1,097 KiB |
+| Ours | 320 bits, 256 | AVX-512 | 8 | 0.47 s | 17,500 a second | 18 ms | 1,097 KiB |
+| Ours | 320 bits, 256 | AVX-512 | 16 | 0.37 s | 22,000 a second | 18 ms | 1,097 KiB |
+
+Correction: every `prove_hash` run before this table, and its first four rows, used one core whatever `RAYON_NUM_THREADS` said,
+because `prove_hash` was built without `--features parallel` (that is why 4 and 16 threads gave the same time
+earlier). The last three rows are built with it. The commitment table above (`coin_binary256.rs`) has not been
+checked for the same mistake. At 32,768 permutations and 16 threads: 1.24 s, 26,000 a second,
+verify 19 ms, proof 1,287 KiB.
+
+So on one core 256 bits costs about 3 times the 128-bit prover (five limbs against three is 15 field multiplies
+against 6, and the queries roughly double). At 22,000 to 26,000 a second on this 16-thread desktop, checking one
+transaction's proof (about 10,000 to 14,000 permutations) is about half a second, and a full block of 4,000 is
+about 48 million permutations: half an hour on one such machine, so about 6 of them inside a 300-second block, on
+a Keccak-only stand-in and before the merging tree's own overhead. Nothing here is tuned for the wider field yet.
+(Corrected below: the verifier's field multiplications cost more than its hashing, so these figures are about
+seven times too low.)
+
+**The transcript at 512 bits (same day).** The Fiat-Shamir sponge is now SHAKE256 with 64-byte outputs
+(`p3_keccak::Shake256Hash`, checked against Python's `hashlib`), and the two digests that bind the statement into
+it (the circuit's and the public values') are 64 bytes too. With the 512-bit Merkle trees, nothing hashed on the
+256-bit path has fewer than 256 collision bits. All of `flock`'s tests pass again, the pinned proof digest
+included (re-pinned; the AVX-512 and portable builds agree on it), with 623, 254 and 16 passing in `binary-field`,
+`binary-pcs` and `keccak`. Speed and size did not move: 8,192 permutations in 0.36 s (22,000 a second), 32,768 in
+1.21 s (27,000 a second), verify 18 to 19 ms, proofs 1,095 and 1,287 KiB, 16 threads. The coin's own rule is
+TupleHash256 with a tag per use; this is plain SHAKE256, to be swapped when the prover moves into `crates/`.
+
+**Bigger batches (same day, 16 threads, 32 GB of memory).**
+
+| Permutations | Prove | Rate | Verify | Proof |
+|---|---|---|---|---|
+| 16,384 | 0.69 s | 23,000 a second | 19 ms | 1,164 KiB |
+| 65,536 | 2.4 s | 27,000 a second | 19 ms | 1,354 KiB |
+| 131,072 | 4.9 s | 26,000 a second | 20 ms | 1,423 KiB |
+| 262,144 | 10.1 s | 26,000 a second | 20 ms | 1,494 KiB |
+| 524,288 | 29.7 s | 17,000 a second | 30 ms | 1,613 KiB |
+| 1,048,576 | stopped after 9 minutes | | | |
+
+The rate is flat to 262,144 permutations, the proof grows by about 70 KiB per doubling and verification stays near
+20 ms. Past that the machine runs out of memory: the million-permutation run peaked at 24 GB and was paging. So
+on 32 GB the unit of work is a batch of up to about 260,000 permutations (roughly 20 transaction proofs' worth),
+10 s each, and the merging tree joins batches. One proof of a whole block's 48 million permutations does not fit in
+memory at this design; that is what the tree is for.
+
+**What the verifier does, counted (same day).** A circuit that checks a proof has to redo the verifier's work, so
+the work was counted (`prove_hash` built with `--features parallel,count`, level 256):
+
+| Proof checked | Keccak permutations | Multiplications in GF(2^320) | By a 64-bit element |
+|---|---|---|---|
+| 1,024 Keccak permutations | 9,237 | 264,280 | 33,197 |
+| 8,192 | 12,443 | 270,232 | 32,622 |
+| 65,536 | 15,782 | 275,992 | 34,527 |
+| 262,144 | 17,664 | 279,098 | 38,243 |
+| 8,192 BLAKE3 compressions (10,298 products each) | 10,653 | 107,629 | 29,668 |
+| 8,192 SHA-256 compressions (22,271 products each) | 11,580 | 165,558 | 30,925 |
+| 8,192 field multiplications (12,393 products each) | 10,691 | 110,911 | 29,668 |
+
+The hashing was known. The multiplications were not, and they are the larger part. They fit one formula across
+all four circuits to within 1%: about 52,000 for the opening, plus 2.14 for every committed bit of one instance,
+plus 2 for every product of one instance (the verifier walks the circuit's gate list once, in
+`lincheck/verifier.rs`). For Keccak that is 52,000 + 140,000 + 77,000. It does not depend on the number of
+instances or, much, on the security level (250,621 at level 128).
+
+**A field multiplication as a circuit.** `flock/src/gadgets/mul320.rs` (`bench/plonky3/binary256/mul320.rs`):
+Karatsuba down to single bits, 17 coordinate products of 729 bit products, 12,393 products in all, every
+reduction free. Tested against `Poly320` and against tampering. Proved at 256 bits, 16 threads: 59,000 a second
+at 8,192, 87,000 at 65,536, 102,000 at 262,144. So one multiplication costs about a quarter of a Keccak
+permutation to prove. (Montgomery's five-term formula needs 13 coordinate products instead of 17; not done.)
+A Merkle node is one permutation (`hash::pair`), so it is the Keccak circuit already measured, plus 1,024
+products to choose left or right.
+
+**So checking one binary proof inside another** is about 15,000 permutations of hashing plus 275,000
+multiplications worth about 70,000 more: 85,000 to 90,000 permutation-equivalents, about 3.4 s on this desktop.
+The half second estimated above counted the hashing only and was wrong by about seven times.
+
+**Checking the wallet's proof instead** (Goldilocks, degree 5, `coin_count.rs` with the same counters): 8,093 to
+11,557 permutations and about 470,000 extension multiplications. Each of those is 15 to 25 multiplications of
+64-bit integers modulo a prime, which a binary circuit pays for bit by bit: an estimated 60,000 to 200,000
+products each, so 0.7 to 2.4 million permutation-equivalents and 30 to 90 s per transaction. Not measured as a
+circuit. The conclusion does not need the exact figure: if blocks are aggregated by this prover, the wallet's
+proof has to come from this prover too, not from the prime-field one. That is a change to item 1 of the build
+list and it moves the zero-knowledge work to the binary prover.
+
+**Two things `flock` does not have, both needed before a verifier circuit can exist:**
+
+1. *Wires between instances.* A batch is one small circuit repeated on independent instances (`flock/src/lib.rs`).
+   A verifier is one long computation: the output of one hash feeds the next. Written as a single instance it
+   would be about 3.4 billion products, and whoever checks that proof walks all of them (about 7 billion
+   multiplications), so it cannot be checked inside the next proof or by a node. It has to be written as many
+   small instances (a Keccak round, a 64-bit product) joined by a wiring argument whose table is committed once
+   and opened with the witness, as Plonk does. That argument is not in the library; it is new protocol code and
+   needs its own soundness bound at 256 bits.
+2. *Small instances.* The same wiring makes the gate-list walk cheap: with instances of about 4,096 bits the
+   circuit part falls from 217,000 multiplications to about 12,000 per kind of instance, so a verifier is about
+   52,000 + 30,000 multiplications and 15,000 permutations: about 36,000 permutation-equivalents, 1.4 s. Estimated
+   from the formula above, not measured.
+
+**What that means for a full block,** at today's figures and before the wiring's own cost. A batch holds about
+260,000 permutation-equivalents in 32 GB, so one job checks two proofs (two wallet proofs, or two batch proofs
+when merging). 4,000 payments is about 2,000 leaf jobs and 2,000 merges.
+
+| Verifier | One job | Desktops like this one for 4,000 payments every 300 s | Wait through 12 levels |
+|---|---|---|---|
+| As it is today (90,000 each) | about 7 s | about 95 | about 85 s |
+| With wiring and small instances (36,000 each, estimated) | about 2.8 s | about 37 | about 35 s |
+
+That is 13 payments a second. The cost scales with use: one payment a second is 3 to 7 desktops. The earlier
+"about 6 machines" came from the hashing-only figure and is withdrawn. A GPU port is the usual next factor and
+is not estimated here. None of this touches how fast a payment is seen: a wallet's own proof is what the network
+relays, and aggregation only decides how many fit in a block.
+
+## Wires between instances (built 2026-12-06)
+
+The first of the two missing pieces is built and measured: `flock/src/wiring/` and `flock/src/wired.rs` in the
+Plonky3 checkout, copied to `bench/plonky3/binary256/`.
+
+**What it proves.** A batch is cut into blocks of 2^k consecutive instances. A wiring is a list of links, each
+saying one 64-bit word of one instance of a block equals a word of another (or the same) instance of that block.
+The same links hold in every block. A word may be read by many links, and a constant can be wired in from a port
+the circuit pins.
+
+**Why not a permutation argument.** The usual way (Plonk's grand product, or a product tree checked by GKR, which
+`p3-gkr` offers and which does run over this field) costs the prover about 8 multiplications in GF(2^320) for every
+wired word. For instances the size of a Keccak round that is many times the cost of proving the round itself.
+Equality of words is linear over GF(2), and this prover already has a cheap argument for linear relations, so the
+wires are a second one of those.
+
+**The argument.** After the commitment the verifier draws a point over the blocks, a point over the links and one
+coordinate `s` over the 64 bits of a word. The claim is that the sum over every block, link and bit of
+`eq(block) eq(link) L_bit(s) (z[to] + z[from])` is zero. The prover folds the witness over the blocks with the
+block weights (one pass over the witness), then runs a product sumcheck over one block's bits against the links'
+weights, sends the 64 slices left at the end, and both sides reduce them to one claim on the committed witness
+at a fresh skip coordinate. That claim is opened together with the circuit's own claim in the same WHIR opening.
+The verifier's last check evaluates the links' weights at the sumcheck point directly from the list of links.
+
+**Soundness.** If any link fails in any block, the sum is a nonzero polynomial in the drawn weights, of degree 1 in
+each block and link coordinate and 63 in `s`. With the sumcheck (degree 2 per round) and the slices' draw (degree
+63), the error is at most `L (log blocks + log links + 126 + 2 (k + k_log - 6)) / 2^320`, where `L` is the opening's
+list size and `k_log` the instance's size in bits as a power of two. That is the same form and the same order as
+the existing lincheck's bound, so it does not lower the 256 bits. It is my derivation, tested but not reviewed;
+it joins the list for the outside cryptographers.
+
+**Tests** (4 new, 91 in all passed then): a chain of 320-bit multipliers, each product wired to the next one's factor,
+proves and verifies; the claim it leaves is true of the committed words; a witness with one flipped bit is refused
+by the prover, and a prover that carries on regardless is caught by the verifier's last check; a changed message or
+another list of links is rejected.
+
+**Measured at 256 bits** (`prove_hash chainkeccak 16` and `chain320 14`, env `BLOCK` = k):
+
+| Batch | Blocks | Links | Prove, plain | Prove, wired | Verifier multiplications, plain | wired | Permutations, plain | wired |
+|---|---|---|---|---|---|---|---|---|
+| 2^14 multipliers | 4 | 15 | 0.20 s | 0.23 s | 112,403 | 127,937 | 11,580 | 11,681 |
+| 2^14 multipliers | 32 | 155 | 0.22 s | 0.29 s | 112,403 | 128,614 | 11,580 | 11,713 |
+| 2^16 Keccak | 8 | 175 | 2.34 s | 2.61 s | 276,005 | 295,576 | 15,766 | 15,923 |
+| 2^16 Keccak | 32 | 775 | 2.44 s | 2.81 s | 276,005 | 298,177 | 15,766 | 16,128 |
+
+The proof grows by 7 to 10 KiB. The prover pays 5% with no links (the second claim alone) and 12 to 30% with
+blocks of 32. The verifier pays 16,000 to 22,000 multiplications and 100 to 360 permutations, nearly all of it for
+opening a second claim; the links themselves cost about 4 multiplications each. So the earlier estimate for a
+verifier of small instances moves from about 36,000 permutation-equivalents to about 42,000 (still an estimate
+until the verifier circuit exists).
+
+**Limits of this version.** One kind of instance, and the same links in every block. A verifier circuit needs
+several kinds of instance in one commitment with wires across them (the library's regions allow the placement; the
+link check across regions is not written), and its top level is not perfectly periodic. Two ways to cover that:
+nested blocks (several link checks with different block sizes, each one more claim to open at the 16,000 to 22,000
+measured above), or a committed table of links opened beside the witness. To be chosen when the verifier's layout
+is known.
+
+## Small instances for the verifier (built 2026-12-06)
+
+A verifier of this prover's proofs walks the instance's gate list once, so a small instance is a cheap one to
+check. The two operations a proof-checking circuit is made of are now small instances, joined by wires.
+
+**Links, generalised.** A link is now a list of words of a block whose XOR must equal a constant
+(`Link { words, constant }`). Two words and zero is the old equality; one word pins a constant; several words make
+one the XOR of the others. The argument and its bound are unchanged (a constant only moves the sum's target, which
+the verifier computes itself).
+
+**Keccak: three rounds an instance** (`gadgets/keccak_rounds.rs`). 8,192 committed bits and 4,800 ANDs in place of
+65,536 and 38,400. Eight instances in a block, each state wired to the next and each one's round constants pinned by
+a link, are one permutation: the same committed bits per permutation as before. Three rounds because that fills
+8,192 bits; one round an instance would commit the state twice as often.
+
+**Field multiplication: thirteen 64-bit products** (`gadgets/mul64.rs`). One instance is a multiplication in
+GF(2^64): 1,024 bits, 729 ANDs. A GF(2^320) multiplication is 13 of them, by a formula found by exhaustive search
+over sums of coordinates (21 such formulas exist; Karatsuba needs 17), so one multiplication fills a block of 16
+with 3 idle and commits the same 16,384 bits as the single big instance did. The sums before and after the
+products are links: 16 inside a multiplication, 5 to hand its product to the next one. No word holds the 320-bit
+result; whoever reads it links to the products.
+
+**Tests** (95 in all pass; 6 for the wires): eight three-round instances equal Keccak-f[1600] (against
+`tiny-keccak`); the thirteen products equal the field's own multiplication, edge cases included; two wired
+multiplications prove and verify, and a second one fed another factor is refused at the first chain link.
+
+**Measured at 256 bits**, the same work both ways, wired in both columns:
+
+| Work | Instance | Prove | Verifier multiplications | Permutations | Proof |
+|---|---|---|---|---|---|
+| 65,536 permutations | whole Keccak, blocks of 8 | 2.58 s | 295,576 | 15,923 | 1,362 KiB |
+| 65,536 permutations | 3 rounds, blocks of 8, 183 links | 2.59 s | 111,443 | 15,940 | 1,395 KiB |
+| 16,384 multiplications | 320-bit, blocks of 4 | 0.23 s | 128,146 | 11,651 | 1,071 KiB |
+| 16,384 multiplications | 13 x 64-bit, blocks of 64, 79 links | 0.26 s | 72,456 | 11,705 | 1,053 KiB |
+
+(`prove_hash chainrounds 19` with `BLOCK=3`, `chainkeccak 16`, `chain64 18` with `BLOCK=6`, `chain320 14`.)
+The prover pays nothing for Keccak and 15% for the multiplier. The verifier's multiplications fall by 62% and 43%.
+What is left is mostly the opening itself: without any wires the small-instance proofs still cost 92,305 and 56,310
+multiplications, and 11,500 to 15,800 permutations, which the size of the instance does not change. That floor, not
+the gate list, is now what a verifier circuit has to carry.
+
+## Two kinds of instance in one proof (built 2026-12-06)
+
+**Where the verifier's work is.** Counted by phase at 256 bits (`--features count` prints it), wired proofs of
+2^32 and 2^28 committed bits:
+
+| Proof | Circuit check | Wires | Opening |
+|---|---|---|---|
+| Keccak, 3 rounds (`chainrounds 19`) | 34,168 multiplications, 135 permutations | 2,126 and 121 | 75,149 and 15,684 |
+| 64-bit products (`chain64 18`) | 5,378 and 118 | 1,697 and 105 | 65,381 and 11,482 |
+
+The opening is nearly all of it, and almost none of that depends on the circuit. Each claim opened costs about
+14,400 multiplications (the weights of a claim at the opening's point), so a second claim is not free. Besides
+these, about 30,000 multiplications of a 320-bit element by a 64-bit one, which the counts above leave out.
+
+**So not regions.** Giving each kind its own region of the commitment would add a circuit claim per kind, about
+14,400 multiplications each. Built instead: a **composite circuit** (`circuit/composite.rs`). One instance holds
+2^c copies of each kind of small circuit, each kind at its own aligned offset, and the batch repeats that instance.
+Nothing changes for the prover's arguments: it is one circuit, one zerocheck, one lincheck, one claim.
+
+- The copies share one constant (the first copy's). A copy's own constant slot has no row, so it is forced to zero
+  like padding; a test sets one and the proof is refused.
+- The verifier does not walk the composite's gates. Its two weight vectors are products over the bits of a slot, so
+  the copies of a kind collapse: one walk of the kind's gate list, times `eq` of the two points' copy coordinates,
+  plus the rows that read the shared constant, summed with additions only. Cost: each kind's gates once, whatever
+  the number of copies. The same walk now serves plain circuits and is cheaper there too (31,142 multiplications
+  for the three-round Keccak, from 34,168): rows that read only the constant no longer cost a multiplication.
+- Wires across kinds are the wires already built, over the composite's words (`Part::word(copy, word)`).
+- The witness is put together from each kind's own generator (`Witness::composite`).
+
+**Tests** (97 in all pass): the per-kind walk equals the flat walk of every copy, on a composite of two kinds and on
+a plain circuit; blocks of one permutation (eight pieces) and one multiplication whose first factor is the
+permutation's first five lanes prove and verify; a multiplication on other lanes is refused at the first wire
+across the kinds; a one in a copy's own constant slot is refused.
+
+**Measured at 256 bits** (`prove_hash mixed 11`: 2,048 blocks of one permutation and four chained multiplications,
+267 links, 2^28 committed bits), against the same work as two proofs (`chainrounds 14` with `BLOCK=3`, and
+`chain64 17`):
+
+| | Prove | Verifier multiplications | Permutations | Proof |
+|---|---|---|---|---|
+| Two proofs, one per kind | | 166,933 | 21,663 | |
+| One composite proof | 0.29 s | 106,544 | 11,782 | 1,073 KiB |
+
+Of the 106,544: circuit check 35,117, wires 6,027, opening 65,400. The wires cost more than before (a table over
+the 2,048 words of an instance) and could be cut by evaluating only the words the links name.
+
+**What this means for merging.** Verifying one such proof takes about 11,800 permutations and 106,500
+multiplications, plus the 64-bit ones. As instances that is about 11,800 x 65,536 + 106,500 x 16,384 committed
+bits, roughly 2.5 x 10^9 (2^31), before the 64-bit multiplications and the glue. A node that merges two proofs
+would prove about 2^32 to 2^33 bits: a few seconds on this machine at the measured rate (2^32 bits of Keccak
+rounds in 2.6 s). This is an estimate from counts, not a built verifier.
+
+**Limits.** The same links in every instance of the composite, so a top level that is not periodic is still
+missing. Not zero-knowledge. The bounds of the wiring and of the composite's walk are this project's own and need
+the outside review. (The second claim the wires left is gone: next section.)
+
+## Wires inside the lincheck: one claim (built 2026-12-06)
+
+The wires had their own sumcheck and left a second claim on the witness, about 14,400 verifier multiplications to
+open. They are linear relations on the witness, like everything the lincheck already checks, so they now ride in
+its sumcheck as one more term, and a wired proof is the plain proof: one commitment, one zerocheck, one lincheck,
+one claim, one opening. `wired.rs` and the wiring's own proof, transcript and verifier are deleted;
+`prove` is `prove_wired` with no links.
+
+How: the lincheck's sumcheck runs over the bits of one block instead of one instance, with the witness folded over
+the blocks at the zerocheck point's block coordinates. The circuit's weights are the same in every instance of the
+block, times `eq` of the point's remaining instance coordinates; each link's weight is added at its words under
+`alpha^5`, at a skip coordinate and link coordinates drawn after the zerocheck. The verifier's last check is the
+old one times that `eq`, plus the links' weights at the sumcheck point. With blocks of one instance and no links
+it is the lincheck as it was.
+
+Soundness: the block coordinates come from the zerocheck, drawn after the commitment, so a broken link in any block
+survives the fold except with probability `log_blocks / |E|` per candidate witness; the wires add
+`L (63 + log_blocks + log_links) / |E|` to the lincheck's error (`L` the opening's list size), less than the
+separate check did. This bound is this project's own and goes to the outside review with the rest.
+
+Tests (97 pass): the wiring tests now run through the lincheck. A broken link is refused by the prover; a prover
+that carries on fails the lincheck's final check; another constant or a dropped link fails; blocks of 4 and 32
+instances and the two-kind composite prove and verify; the claim left is true of the committed words.
+
+Measured at 256 bits, verifier counts for the wired proof, before and after:
+
+| Proof | Multiplications | Permutations | Prove | Proof |
+|---|---|---|---|---|
+| Composite (`mixed 11`) | 106,544 to 91,601 | 11,782 to 11,713 | 0.29 to 0.25 s | 1,073 to 1,067 KiB |
+| Keccak rounds (`BLOCK=3 chainrounds 14`) | 96,556 to 82,268 | 10,844 to 10,786 | 0.13 s | 1,002 KiB |
+| 64-bit products (`chain64 17`) | 70,377 to 56,122 | 10,819 to 10,723 | 0.14 s | 980 KiB |
+
+Verification of the composite takes 10 ms. Its 91,601: circuit and wires 40,658, opening 50,943; the wires cost
+5,538 multiplications and 169 permutations over the unwired proof. Most of those permutations bind the 267 links
+into the transcript, which a digest of the wiring computed once would replace. The merge estimate above drops with
+it: about 11,700 x 65,536 + 91,600 x 16,384 committed bits, roughly 2.3 x 10^9.
+
+Next: the verifier written as a composite circuit (its Keccak, its field multiplications, and the glue as links),
+then the top level that is not periodic.
+
+## Can one desktop merge? (measured 2026-12-07)
+
+The merge estimate is about 2.3 x 10^9 committed bits per verified proof. A batch of that size and of the same two
+kinds of work (Keccak rounds and 64-bit multiplications, wired) was proved on the development machine, a Ryzen 7
+8700F (8 cores, 32 GB), at 256 bits:
+
+| Batch | Committed bits | Prove (wired) | Verify | Proof |
+|---|---|---|---|---|
+| `mixed 11` | 2^28 | 0.26 s | 10 ms | 1,067 KiB |
+| `mixed 13` | 2^30 | 0.70 s | 10 ms | 1,198 KiB |
+| `mixed 14` | 2^31 (2.1 x 10^9) | 1.35 s | 11 ms | 1,322 KiB |
+
+So one merge is about 1.5 s on one desktop if the estimate holds: about 200 merges in a 300-second block from one
+machine, and merges of different transactions run on different machines at once. Not in this number: the
+verifier circuit is not written (the estimate comes from counting its multiplications and permutations), the top
+level that is not periodic, zero knowledge, and witness generation for the verifier's own run.
+
+Merkle paths inside a proof (`gadgets/merkle.rs`, built the same day): a level is one node-order step (512 ANDs)
+and one permutation in eight pieces; a path of `2^k` levels is one composite instance, 216 links a level. Tested
+against the `keccak320` commitment's own tree: four real paths prove and end at the committed root; a turned
+index bit is refused; another sibling ends at another root. `merkle 6` with 16 levels (64 paths, 1,024 nodes,
+2^27 bits): 0.67 s to prove, 10 ms to verify, 1,001 KiB. Open: paths of unequal depth, and binding leaf, index
+and root to the rest of the verifier.

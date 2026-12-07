@@ -1,0 +1,239 @@
+//! A Merkle path of the 512-bit Keccak tree, a level at a time: the node's two children in order, then their hash.
+//!
+//! The hash is one permutation over the children and nine zero lanes, its first eight lanes the parent,
+//! as the `keccak320` commitment hashes a node. The permutation is eight instances of three rounds.
+//!
+//! A path of `2^log_levels` levels is one instance of a composite circuit; links carry each parent up a level.
+//!
+//! The leaf, the index bits, the siblings and the root are left free: what they must equal is the caller's to wire.
+
+use alloc::vec;
+use alloc::vec::Vec;
+
+use super::Gadget;
+use super::keccak_rounds::{KeccakRounds, ROUNDS};
+use crate::Witness;
+use crate::circuit::{Builder, Circuit, Port};
+use crate::wiring::{BlockWord, Link};
+
+/// Lanes of a digest.
+pub const DIGEST: usize = 8;
+
+/// Instances of [`KeccakRounds`] in one permutation.
+const PIECES: usize = 24 / ROUNDS;
+
+/// A node on a path, its sibling, and whether the node is the right child.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MerkleNode {
+    /// The node the path comes through.
+    pub below: [u64; DIGEST],
+    /// The other child of the parent.
+    pub sibling: [u64; DIGEST],
+    /// The path's index bit at this level.
+    pub right: bool,
+}
+
+/// A leaf's digest, its index, and the siblings from the leaf up.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MerklePath {
+    /// The digest of the leaf.
+    pub leaf: [u64; DIGEST],
+    /// The leaf's index, bit `i` used at level `i`.
+    pub index: usize,
+    /// A sibling per level.
+    pub siblings: Vec<[u64; DIGEST]>,
+}
+
+/// The circuit of a path of `2^log_levels` levels: every permutation's pieces, then the nodes.
+#[must_use]
+pub fn circuit(log_levels: usize) -> Circuit {
+    Circuit::composite(vec![
+        (KeccakRounds::circuit(), 3 + log_levels),
+        (MerkleNode::circuit(), log_levels),
+    ])
+}
+
+/// The links inside one path of `path`, an instance of [`circuit`] at `slot` of a block.
+///
+/// # Panics
+///
+/// The circuit is not a path's.
+#[must_use]
+pub fn links(path: &Circuit, slot: usize) -> Vec<Link> {
+    let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
+    let word = |c: &Circuit, port| c.port(port).expect("a path's circuit").start;
+    let (state_in, constants, state_out) = (
+        word(pieces.kind(), Port::Input(0)),
+        word(pieces.kind(), Port::Input(1)),
+        word(pieces.kind(), Port::Output(0)),
+    );
+    let (below, children) = (
+        word(nodes.kind(), Port::Input(0)),
+        [Port::Output(0), Port::Output(1)].map(|port| word(nodes.kind(), port)),
+    );
+    let levels = 1usize << nodes.log_copies();
+    let mut links = Vec::new();
+    for level in 0..levels {
+        let piece =
+            |i: usize, word: usize| -> BlockWord { (slot, pieces.word(PIECES * level + i, word)) };
+        // The children fill the first lanes of the permutation, zeros the rest.
+        for lane in 0..25 {
+            let to = piece(0, state_in + lane);
+            links.push(match children.get(lane / DIGEST) {
+                Some(child) => Link::equal((slot, nodes.word(level, child + lane % DIGEST)), to),
+                None => Link::fixed(to, 0),
+            });
+        }
+        for i in 0..PIECES {
+            links.push(Link::fixed(
+                piece(i, constants),
+                KeccakRounds::constants(ROUNDS * i),
+            ));
+            if i > 0 {
+                links.extend((0..25).map(|lane| {
+                    Link::equal(piece(i - 1, state_out + lane), piece(i, state_in + lane))
+                }));
+            }
+        }
+        if level + 1 < levels {
+            links.extend((0..DIGEST).map(|lane| {
+                Link::equal(
+                    piece(PIECES - 1, state_out + lane),
+                    (slot, nodes.word(level + 1, below + lane)),
+                )
+            }));
+        }
+    }
+    links
+}
+
+/// The words of a path that hold its root: the last permutation's first lanes.
+///
+/// # Panics
+///
+/// The circuit is not a path's.
+#[must_use]
+pub fn root_words(path: &Circuit) -> core::ops::Range<usize> {
+    let pieces = &path.parts()[0];
+    let out = pieces
+        .kind()
+        .port(Port::Output(0))
+        .expect("a path's circuit")
+        .start;
+    let first = pieces.word((1 << pieces.log_copies()) - 1, out);
+    first..first + DIGEST
+}
+
+/// The witness of one path per instance.
+///
+/// # Panics
+///
+/// - The circuit is not a path's, the paths are not a power of two, or one has another number of levels.
+#[must_use]
+pub fn witness(path: &Circuit, paths: &[MerklePath]) -> Witness {
+    let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
+    assert!(paths.len().is_power_of_two(), "a power of two of paths");
+    let log_paths = paths.len().ilog2() as usize;
+    let (mut rounds, mut ordered) = (Vec::new(), Vec::new());
+    for p in paths {
+        assert_eq!(
+            p.siblings.len(),
+            1 << nodes.log_copies(),
+            "a sibling per level"
+        );
+        let mut below = p.leaf;
+        for (level, &sibling) in p.siblings.iter().enumerate() {
+            let node = MerkleNode {
+                below,
+                sibling,
+                right: p.index >> level & 1 == 1,
+            };
+            let mut state = [0; 25];
+            MerkleNode::write_output(&node.children(), &mut state[..2 * DIGEST]);
+            for i in 0..PIECES {
+                let row = KeccakRounds {
+                    state,
+                    constants: KeccakRounds::constants(ROUNDS * i),
+                };
+                let one = KeccakRounds::witness(pieces.kind(), 0, &[row], &row);
+                state = KeccakRounds::decode_output(pieces.kind().output_words(one.z()));
+                rounds.push(row);
+            }
+            below.copy_from_slice(&state[..DIGEST]);
+            ordered.push(node);
+        }
+    }
+    Witness::composite(
+        path,
+        &[
+            KeccakRounds::witness(
+                pieces.kind(),
+                log_paths + pieces.log_copies(),
+                &rounds,
+                &rounds[0],
+            ),
+            MerkleNode::witness(
+                nodes.kind(),
+                log_paths + nodes.log_copies(),
+                &ordered,
+                &ordered[0],
+            ),
+        ],
+    )
+}
+
+impl MerkleNode {
+    /// The left child, then the right.
+    #[must_use]
+    pub fn children(&self) -> [u64; 2 * DIGEST] {
+        let (left, right) = if self.right {
+            (self.sibling, self.below)
+        } else {
+            (self.below, self.sibling)
+        };
+        core::array::from_fn(|i| {
+            if i < DIGEST {
+                left[i]
+            } else {
+                right[i - DIGEST]
+            }
+        })
+    }
+}
+
+impl Gadget for MerkleNode {
+    /// The node, its sibling, then the index bit.
+    const INPUT_WORDS: usize = 2 * DIGEST + 1;
+
+    /// The left child, then the right.
+    type Output = [u64; 2 * DIGEST];
+
+    fn circuit() -> Circuit {
+        let bits = 64 * DIGEST;
+        let mut c = Builder::new(&[bits, bits, 1], &[bits, bits]);
+        let right = c.input(2)[0];
+        for bit in 0..bits {
+            let (below, sibling) = (c.input(0)[bit], c.input(1)[bit]);
+            let first = c.mux(right, sibling, below);
+            let both = c.xor(below, sibling);
+            let second = c.xor(first, both);
+            c.output(0, bit, first);
+            c.output(1, bit, second);
+        }
+        c.finish()
+    }
+
+    fn write_input(&self, words: &mut [u64]) {
+        words[..DIGEST].copy_from_slice(&self.below);
+        words[DIGEST..2 * DIGEST].copy_from_slice(&self.sibling);
+        words[2 * DIGEST] = u64::from(self.right);
+    }
+
+    fn decode_output(words: &[u64]) -> [u64; 2 * DIGEST] {
+        core::array::from_fn(|i| words[i])
+    }
+
+    fn write_output(output: &[u64; 2 * DIGEST], words: &mut [u64]) {
+        words.copy_from_slice(output);
+    }
+}

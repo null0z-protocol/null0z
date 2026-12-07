@@ -1,8 +1,9 @@
 //! The proof system (spec: "Transaction and spend circuit"): Plonky3's multilinear prover with the trace committed by
 //! WHIR, over Goldilocks with a degree-5 extension, at the settings measured to prove 256 bits (`docs/benchmarks.md`).
 //!
-//! It proves part of the spend statement so far: one input's owner tag, nullifier, `inner`, commitment and tree path,
-//! for a note with no lock. And it hides nothing: Plonky3's zero-knowledge WHIR is not wired into its prover yet. Not for use until both change.
+//! It proves part of the spend statement so far: one input's owner tag, nullifier, `inner`, commitment and tree
+//! path, for a note with no lock. And it hides nothing: Plonky3's zero-knowledge WHIR is not wired into its prover
+//! yet. Not for use until both change.
 
 mod input;
 

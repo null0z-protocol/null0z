@@ -1112,6 +1112,22 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_spend_is_padded_to_the_larger_shapes() {
+        for shape in [4, MOST] {
+            let (witness, statement) = spend(|witness| {
+                for n in 2..u8::try_from(shape).unwrap() {
+                    let dummy = Input { value: 0, rho: [60 + n; 64], lock: None, paid_to: None, ..witness.inputs[1] };
+                    witness.inputs.push(dummy);
+                    witness.outputs.push(Output { value: 0, inner: [n; 64] });
+                }
+            });
+            let air = Spend { inputs: shape, outputs: shape };
+            let report = check_all_constraints(&air, &trace(&witness, &statement), &public(&statement), None);
+            assert_eq!(report.failures.len(), 0, "{shape}");
+        }
+    }
+
+    #[test]
     fn a_note_of_value_0_has_its_nullifier_under_its_own_tag() {
         let (mut witness, mut statement) = spend(|witness| witness.inputs[1].value = 0);
         assert_eq!(statement.nullifiers[1], pair(Tag::Dummy, &witness.nk, &witness.inputs[1].rho));

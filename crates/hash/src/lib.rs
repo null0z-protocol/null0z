@@ -76,10 +76,21 @@ pub fn pair(tag: Tag, a: &Digest, b: &Digest) -> Digest {
 /// padding into it and permutes once; the spend circuit does the same, with this as a constant.
 #[must_use]
 pub fn pair_start(tag: Tag) -> [u64; 25] {
-    let s = name(tag);
-    // bytepad(encode_string("") || encode_string(s), 136): the rate, an empty function name, then the tag.
+    start(b"", tag)
+}
+
+/// The Keccak state `hash` starts from: its parts, each behind its length, are absorbed from here.
+#[must_use]
+pub fn hash_start(tag: Tag) -> [u64; 25] {
+    start(b"TupleHash", tag)
+}
+
+/// cSHAKE256's state once it has absorbed its function name and `tag`: one block, permuted.
+fn start(function: &[u8], tag: Tag) -> [u64; 25] {
+    let bits = |s: &[u8]| left_encode(s.len() as u64 * 8);
+    // bytepad(encode_string(function) || encode_string(tag), 136), where 136 is the rate.
     let mut block = [0u8; 136];
-    let prefix = [&[1, 136, 1, 0], &left_encode(s.len() as u64 * 8)[..], s].concat();
+    let prefix = [&[1, 136], &bits(function)[..], function, &bits(name(tag)), name(tag)].concat();
     block[..prefix.len()].copy_from_slice(&prefix);
     let mut state = [0u64; 25];
     for (lane, bytes) in state.iter_mut().zip(block.as_chunks::<8>().0) {
@@ -208,7 +219,8 @@ mod tests {
         assert_eq!(left_encode(512), [2, 2, 0]);
     }
 
-    /// `pair` is one permutation of `pair_start` with the data and cSHAKE's padding mixed in by XOR, as the circuit has it.
+    /// `pair` is one permutation of `pair_start` with the data and cSHAKE's padding mixed in by XOR, as the circuit
+    /// has it.
     #[test]
     fn pair_is_one_permutation() {
         let (a, b) = ([0x11; 64], [0x22; 64]);
@@ -222,5 +234,22 @@ mod tests {
             let out: Vec<u8> = state[..8].iter().flat_map(|lane| lane.to_le_bytes()).collect();
             assert_eq!(out, pair(tag, &a, &b));
         }
+    }
+
+    /// `hash` is `hash_start` with the encoded parts, the output length and the padding absorbed.
+    #[test]
+    fn hash_goes_on_from_its_start() {
+        let part = [0x33; 100];
+        let message = [&left_encode(800)[..], &part, &right_encode(512), &[4]].concat();
+        let mut block = [0u8; 136];
+        block[..message.len()].copy_from_slice(&message);
+        block[135] = 0x80;
+        let mut state = hash_start(Tag::Cm);
+        for (lane, bytes) in state.iter_mut().zip(block.as_chunks::<8>().0) {
+            *lane ^= u64::from_le_bytes(*bytes);
+        }
+        Keccak::new().with_f1600(|f| f(&mut state));
+        let out: Vec<u8> = state[..8].iter().flat_map(|lane| lane.to_le_bytes()).collect();
+        assert_eq!(out, hash(Tag::Cm, &[&part]));
     }
 }

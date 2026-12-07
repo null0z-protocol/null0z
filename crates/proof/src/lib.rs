@@ -1,12 +1,13 @@
 //! The proof system (spec: "Transaction and spend circuit"): Plonky3's multilinear prover with the trace committed by
 //! WHIR, over Goldilocks with a degree-5 extension, at the settings measured to prove 256 bits (`docs/benchmarks.md`).
 //!
-//! It proves one part of the spend statement so far, the tree path, and it hides nothing: Plonky3's zero-knowledge
-//! WHIR is not wired into its prover yet. Not for use until both change.
+//! It proves part of the spend statement so far: one input's nullifier, commitment and tree path. And it hides
+//! nothing: Plonky3's zero-knowledge WHIR is not wired into its prover yet. Not for use until both change.
 
-mod path;
+mod input;
 
 use hash::{Digest, Tag};
+use input::{Input, ROWS, limbs};
 use p3_air::BaseAir;
 use p3_challenger::{HashChallenger, SerializingChallenger64};
 use p3_dft::Radix2DFTSmallBatch;
@@ -23,7 +24,6 @@ use p3_multi_stark::{
 use p3_sumcheck::layout::{Layout as _, PrefixProver, Table, Witness};
 use p3_symmetric::{CompressionFunctionFromHasher, CryptographicHasher, PaddingFreeSponge, SerializingHasher};
 use p3_whir::{FoldingFactor, ProtocolParameters, SecurityAssumption, WhirConfig, WhirProver, WhirProverData};
-use path::{Path, ROWS, limbs};
 use tree::DEPTH;
 
 /// Bits every part of a proof must be proven to: NIST category 5.
@@ -50,43 +50,44 @@ type Challenger = SerializingChallenger64<F, HashChallenger<u8, Transcript, 64>>
 type Layout = PrefixProver<F, EF>;
 type Pcs = WhirProver<EF, F, Radix2DFTSmallBatch<F>, Mmcs, Challenger, Layout>;
 
-/// A proof that a note commitment is in the tree.
+/// A proof that a nullifier is that of a note in the tree.
 pub struct Proof(MultiStarkProof<Config>);
 
-/// Proves that `cm` sits at `position` under the root its `path` leads to.
+/// Proves that the owner of `nk` spends the note `(value, rho, inner)`, whose commitment sits at `position` under
+/// the root its `path` leads to. The nullifier it is a proof for is `pair(nf, nk, rho)`.
 ///
 /// # Panics
 /// If Plonky3's prover fails, which it does not on a trace that meets the constraints.
 #[must_use]
-pub fn prove(cm: &Digest, position: u64, path: &[Digest; DEPTH]) -> Proof {
-    let (trace, root) = path::trace(cm, position, path);
-    seal(&trace, &public(&root, cm))
+pub fn prove(nk: &Digest, value: u64, rho: &Digest, inner: &Digest, position: u64, path: &[Digest; DEPTH]) -> Proof {
+    let (trace, nf, root) = input::trace(nk, value, rho, inner, position, path);
+    seal(&trace, &public(&root, &nf))
 }
 
 fn seal(trace: &RowMajorMatrix<F>, public: &[F]) -> Proof {
     let (config, pk, _) = system();
-    let instance = ProverInstance::new(&Path, Table::new(trace.transpose()), &pk, public);
+    let instance = ProverInstance::new(&Input, Table::new(trace.transpose()), &pk, public);
     Proof(p3_multi_stark::prove(&config, ProverInstances::new(vec![instance]), 0, &mut challenger()).expect("proves"))
 }
 
-/// Whether `proof` shows that `cm` is in the tree with root `anchor`.
+/// Whether `proof` shows that `nf` is the nullifier of a note in the tree with root `anchor`.
 #[must_use]
-pub fn verify(anchor: &Digest, cm: &Digest, proof: &Proof) -> bool {
+pub fn verify(anchor: &Digest, nf: &Digest, proof: &Proof) -> bool {
     let (config, _, vk) = system();
-    let public = public(anchor, cm);
-    let instance = VerifierInstance::new(&Path, &vk, ROWS.ilog2() as usize, &public);
+    let public = public(anchor, nf);
+    let instance = VerifierInstance::new(&Input, &vk, ROWS.ilog2() as usize, &public);
     p3_multi_stark::verify(&config, VerifierInstances::new(vec![instance]), &proof.0, 0, &mut challenger()).is_ok()
 }
 
 /// What a proof is about, as the constraints take it.
-fn public(anchor: &Digest, cm: &Digest) -> Vec<F> {
-    limbs(cm).chain(limbs(anchor)).collect()
+fn public(anchor: &Digest, nf: &Digest) -> Vec<F> {
+    limbs(nf).chain(limbs(anchor)).collect()
 }
 
-/// The settings and the keys they give the tree path. Proven bounds only (Johnson), and WHIR is asked for four bits
+/// The settings and the keys they give the constraints. Proven bounds only (Johnson), and WHIR is asked for four bits
 /// over the target because one opening is batched over every column (`docs/benchmarks.md`).
 fn system() -> (Config, ProvingKey<Config>, VerifyingKey<Config>) {
-    let variables = (ROWS * BaseAir::<F>::width(&Path).next_power_of_two()).ilog2() as usize;
+    let variables = (ROWS * BaseAir::<F>::width(&Input).next_power_of_two()).ilog2() as usize;
     let folding_factor = FoldingFactor::Constant(FOLD);
     let schedule = folding_factor.compute_folding_schedule(variables).expect("the table folds");
     let rates = schedule.iter().take(schedule.len() - 1).scan(RATE, |rate, fold| {
@@ -105,7 +106,7 @@ fn system() -> (Config, ProvingKey<Config>, VerifyingKey<Config>) {
     let sponge = Sponge::new(KeccakF {});
     let mmcs = Mmcs::new(SerializingHasher::new(sponge), CompressionFunctionFromHasher::new(sponge), 0);
     let config = Config(Pcs::new(whir, Radix2DFTSmallBatch::default(), mmcs));
-    let (pk, vk) = setup(&config, &[&Path], &mut challenger()).expect("the constraints are well formed");
+    let (pk, vk) = setup(&config, &[&Input], &mut challenger()).expect("the constraints are well formed");
     (config, pk, vk)
 }
 
@@ -165,32 +166,33 @@ mod tests {
     }
 
     #[test]
-    fn a_path_is_proven() {
-        let (cm, position) = (digest(1), 0b1001_1010_0101);
-        let path: [Digest; DEPTH] = std::array::from_fn(|level| digest(u8::try_from(level).unwrap() + 2));
+    fn an_input_is_proven() {
+        let (nk, rho, inner, position) = (digest(1), digest(2), digest(3), 0b1001_1010_0101);
+        let path: [Digest; DEPTH] = std::array::from_fn(|level| digest(u8::try_from(level).unwrap() + 4));
+        let cm = hash::hash(Tag::Cm, &[&7u64.to_le_bytes(), &rho, &inner]);
         let anchor = path.iter().enumerate().fold(cm, |node, (level, sibling)| {
             if position >> level & 1 == 0 { pair(Tag::Node, &node, sibling) } else { pair(Tag::Node, sibling, &node) }
         });
-        assert!(tree::holds(&anchor, &cm, position, &path));
+        let nf = pair(Tag::Nf, &nk, &rho);
 
-        let proof = prove(&cm, position, &path);
-        assert!(verify(&anchor, &cm, &proof));
-        assert!(!verify(&digest(0), &cm, &proof), "another root");
-        assert!(!verify(&anchor, &digest(0), &proof), "another commitment");
+        let proof = prove(&nk, 7, &rho, &inner, position, &path);
+        assert!(verify(&anchor, &nf, &proof));
+        assert!(!verify(&digest(0), &nf, &proof), "another root");
+        assert!(!verify(&anchor, &digest(0), &proof), "another nullifier");
     }
 
     #[test]
     fn a_trace_that_breaks_a_constraint_proves_nothing() {
-        let (mut trace, root) = path::trace(&digest(1), 0, &[digest(2); DEPTH]);
+        let (mut trace, nf, root) = input::trace(&digest(1), 7, &digest(2), &digest(3), 0, &[digest(4); DEPTH]);
         trace.values[40_000] += F::ONE;
-        assert!(!verify(&root, &digest(1), &seal(&trace, &public(&root, &digest(1)))));
+        assert!(!verify(&root, &nf, &seal(&trace, &public(&root, &nf))));
     }
 
     #[test]
     fn every_part_is_proven_to_256_bits() {
         let (config, _, vk) = system();
         let public = public(&[0; 64], &[0; 64]);
-        let instance = VerifierInstance::new(&Path, &vk, ROWS.ilog2() as usize, &public);
+        let instance = VerifierInstance::new(&Input, &vk, ROWS.ilog2() as usize, &public);
         let report = security_report(&config, &VerifierInstances::new(vec![instance])).unwrap();
         assert_eq!(report.unassessed_components().len(), 0);
         for term in report.terms() {

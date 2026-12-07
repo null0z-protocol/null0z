@@ -22,16 +22,8 @@ pub struct Input {
     pub position: u64,
     /// The siblings from that leaf up to the anchor.
     pub path: [Digest; DEPTH],
-    /// The spender's ML-DSA-87 public key.
-    pub ml_dsa: [u8; T_KEY],
-    /// The spender's SLH-DSA public key.
-    pub slh_dsa: [u8; 64],
-    /// The spender's nullifier key.
-    pub nk: Zeroizing<Digest>,
     /// Which of the spender's addresses.
     pub index: u32,
-    /// By `ml_dsa`, over the transaction ID.
-    pub signature: [u8; T_SIGNATURE],
 }
 
 /// The secrets behind one output commitment. Its `rho` is not among them: the transaction fixes it.
@@ -42,8 +34,17 @@ pub struct Output {
     pub inner: Digest,
 }
 
-/// Everything the prover knows and the chain never sees.
+/// Everything the prover knows and the chain never sees. One wallet spends every input, so its keys and its
+/// signature are here once: a signature check is most of the proof's work, and one per input would multiply it.
 pub struct Witness {
+    /// The spender's ML-DSA-87 public key.
+    pub ml_dsa: [u8; T_KEY],
+    /// The spender's SLH-DSA public key.
+    pub slh_dsa: [u8; 64],
+    /// The spender's nullifier key.
+    pub nk: Zeroizing<Digest>,
+    /// By `ml_dsa`, over the transaction ID.
+    pub signature: [u8; T_SIGNATURE],
     /// One per nullifier, in order.
     pub inputs: Vec<Input>,
     /// One per output, in order.
@@ -55,9 +56,9 @@ pub struct Witness {
 /// The shape (2 and 2, 4 and 4, 16 and 16) is `tx`'s rule; here the witness only has to match it.
 #[must_use]
 pub fn holds(tx: &Tx, t_in: u64, witness: &Witness) -> bool {
-    let (id, Some(first)) = (tx.id(), tx.nullifiers.first()) else { return false };
+    let Some(first) = tx.nullifiers.first() else { return false };
     let inputs = tx.nullifiers.len() == witness.inputs.len()
-        && tx.nullifiers.iter().zip(&witness.inputs).all(|(nf, input)| input.spends(tx, &id, nf));
+        && tx.nullifiers.iter().zip(&witness.inputs).all(|(nf, input)| input.spends(tx, witness, nf));
     let outputs = tx.outputs.len() == witness.outputs.len()
         && (0..).zip(&tx.outputs).zip(&witness.outputs).all(|((i, on_chain), output)| {
             on_chain.cm == note::commitment(output.value, &note::rho(first, i), &output.inner)
@@ -66,13 +67,13 @@ pub fn holds(tx: &Tx, t_in: u64, witness: &Witness) -> bool {
     let total = |values: &mut dyn Iterator<Item = u64>| values.map(u128::from).sum::<u128>();
     let spent = total(&mut witness.inputs.iter().map(|input| input.note.value).chain([t_in]));
     let made = total(&mut witness.outputs.iter().map(|output| output.value).chain([tx.t_out(), tx.fee]));
-    inputs && outputs && spent == made
+    inputs && outputs && spent == made && keys::verify(&witness.ml_dsa, &tx.id(), &witness.signature)
 }
 
 impl Input {
-    /// Whether this input gives `nf` and its spender may spend it in `tx`.
-    fn spends(&self, tx: &Tx, id: &Digest, nf: &Digest) -> bool {
-        let spender = keys::owner_tag(&self.ml_dsa, &self.slh_dsa, &self.nk, self.index);
+    /// Whether this input gives `nf` and the keys in `witness` may spend it in `tx`.
+    fn spends(&self, tx: &Tx, witness: &Witness, nf: &Digest) -> bool {
+        let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, self.index);
         let allowed = match &self.note.lock {
             None => spender == self.owner,
             Some(lock) => {
@@ -82,11 +83,7 @@ impl Input {
         };
         let cm = note::commit(&self.note, &self.owner, &self.r);
         let in_tree = self.note.value == 0 || tree::holds(&tx.anchor, &cm, self.position, &self.path);
-        allowed
-            && in_tree
-            && self.position >> DEPTH == 0
-            && *nf == note::nullifier(&self.note, &self.nk, &self.r)
-            && keys::verify(&self.ml_dsa, id, &self.signature)
+        allowed && in_tree && self.position >> DEPTH == 0 && *nf == note::nullifier(&self.note, &witness.nk, &self.r)
     }
 }
 
@@ -169,15 +166,11 @@ mod tests {
             r: r(i),
             position: position(i) as u64,
             path: path(&leaves, position(i)),
-            ml_dsa,
-            slh_dsa,
-            nk: nk.clone(),
             index: 0,
-            signature,
         };
         let inputs = coins.iter().enumerate().map(input).collect();
         let outputs = values.iter().zip(inners).map(|(&value, inner)| Output { value, inner }).collect();
-        (tx, Witness { inputs, outputs })
+        (tx, Witness { ml_dsa, slh_dsa, nk, signature, inputs, outputs })
     }
 
     #[test]
@@ -222,9 +215,9 @@ mod tests {
         witness.inputs[1].position = 1 | 1 << DEPTH;
         assert!(!holds(&tx, 0, &witness), "a position past the tree");
         witness.inputs[1].position = 1;
-        witness.inputs[1].nk = Zeroizing::new([0; 64]);
+        let nk = std::mem::replace(&mut witness.nk, Zeroizing::new([0; 64]));
         assert!(!holds(&tx, 0, &witness), "another nullifier key");
-        witness.inputs[1].nk = witness.inputs[0].nk.clone();
+        witness.nk = nk;
         tx.not_before = 5;
         assert!(!holds(&tx, 0, &witness), "the signatures are for another transaction");
         let (tx, mut witness) = spend(&ME, &coins, &[100, 0], |_| ());

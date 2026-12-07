@@ -124,7 +124,9 @@ The STARK proves, for each input:
    years of full blocks).
 2. The commitment opening is correct: `cm = hash(cm, value, rho, inner)`, `inner = hash(inner, owner tag, r, lock)`.
 3. The owner tag is correct.
-4. A valid ML-DSA-87 signature over the transaction ID.
+4. A valid ML-DSA-87 signature over the transaction ID: one for the whole transaction, by the one key every
+   input's owner tag is checked against (a wallet's inputs share its spend key). A check per input would cost
+   about 315 Keccak permutations each (`docs/benchmarks.md`).
 5. `nf = pair(nf, nk, rho)` for a plain note, `pair(nf, r, rho)` for a locked one (see Swaps), and
    `pair(dummy, nk, rho)` for a note of value 0.
 6. The lock, if any: either the owner spends and the lock's hash function (SHA-256 or Keccak-256) of `reveal` is
@@ -497,4 +499,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | Owner: the 256-proven-bit rule stays, since this is a store of value and should have the security a state asks for its own secrets; transfers should still be almost instant | Proposed, not yet designed or decided: an unconfirmed payment seen in seconds is enough for small sums (first seen stays), and payment channels on the swap locks for the rest. Open: whether channels can live in the shielded pool |
 | 2026-12-07 | Headers-first sync keeps no headers, only one ID per 2,000 checked | A year of free low-difficulty headers is about 24 MB per peer; the kept IDs are 3 KB and pin the same chain when it is asked for again |
 | 2026-12-07 | A note of value 0 has its nullifier under its own tag (`dummy`) | Found writing the spend statement: a swap party could burn a locked note by spending a dummy with its nullifier |
+| 2026-12-07 | One ML-DSA-87 signature per transaction, not per input (owner agreed) | The signature check is about two thirds of a 2-input proof; 16 inputs would pay it 16 times. All inputs must share one spend key |
 | 2026-12-07 | Mempool built with provisional relay numbers: 20-bit stamp, fee floor 10,000 units a step, first seen stays | Needed before peer-to-peer; the fee steps wait for the real proof size |

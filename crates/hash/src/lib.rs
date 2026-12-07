@@ -17,6 +17,8 @@ pub enum Tag {
     Cm,
     /// Nullifier `nf`.
     Nf,
+    /// Nullifier of a note of value 0, which need not be in the tree, so it can never be a real note's.
+    Dummy,
     /// An output's `rho`, from the transaction's first nullifier, so nullifiers never repeat.
     Rho,
     /// Owner tag, binding both spend keys and `nk`.
@@ -73,6 +75,7 @@ fn name(tag: Tag) -> &'static [u8] {
     match tag {
         Tag::Cm    => b"cm",
         Tag::Nf    => b"nf",
+        Tag::Dummy => b"dummy",
         Tag::Rho   => b"rho",
         Tag::Owner => b"owner",
         Tag::Node  => b"node",

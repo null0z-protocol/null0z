@@ -1020,6 +1020,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "spend"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "keys",
+ "note",
+ "sha2",
+ "tree",
+ "tx",
+ "zeroize",
+]
+
+[[package]]
 name = "spki"
 version = "0.8.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

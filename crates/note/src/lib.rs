@@ -102,9 +102,17 @@ pub fn receive(output: &Output, view: &MlKem1024KeyPair, owner: &Digest) -> Opti
 /// The nullifier that marks `note` spent. A plain note's comes from the owner's `nk`, so only the owner can tell
 /// when it is spent. A locked note's comes from its `r`, which both swap parties know, so the claim and the refund
 /// give the same nullifier and only one of them can ever be spent.
+///
+/// A note of value 0 is spent without being shown in the tree, so its `rho` is whatever the spender likes. Its
+/// nullifier has a tag of its own: under the real one, a swap party, who knows a locked note's `r` and `rho`, could
+/// publish that note's nullifier with a made-up note of no value and leave the real one unspendable.
 #[must_use]
 pub fn nullifier(note: &Note, nk: &Digest, r: &Digest) -> Digest {
-    pair(Tag::Nf, if note.lock.is_some() { r } else { nk }, &note.rho)
+    match (note.value, &note.lock) {
+        (0, _) => pair(Tag::Dummy, nk, &note.rho),
+        (_, None) => pair(Tag::Nf, nk, &note.rho),
+        (_, Some(_)) => pair(Tag::Nf, r, &note.rho),
+    }
 }
 
 /// Whether `secret` opens the hash lock: what the proof checks against the transaction's public `reveal`.

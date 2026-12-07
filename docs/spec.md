@@ -125,12 +125,17 @@ The STARK proves, for each input:
 2. The commitment opening is correct: `cm = hash(cm, value, rho, inner)`, `inner = hash(inner, owner tag, r, lock)`.
 3. The owner tag is correct.
 4. A valid ML-DSA-87 signature over the transaction ID.
-5. `nf = pair(nf, nk, rho)` for a plain note, `pair(nf, r, rho)` for a locked one (see Swaps).
+5. `nf = pair(nf, nk, rho)` for a plain note, `pair(nf, r, rho)` for a locked one (see Swaps), and
+   `pair(dummy, nk, rho)` for a note of value 0.
 6. The lock, if any: either the owner spends and the lock's hash function (SHA-256 or Keccak-256) of `reveal` is
    the lock's hash, or the refund owner spends
    (steps 3 and 4 against the refund owner tag) and `not_before` is at least the lock's height.
 
 A dummy input of value 0 skips the membership check, as in Zcash's Sapling, so wallets can pad to a standard shape.
+Nothing ties a dummy's `rho` to a transaction, so its nullifier has a tag of its own. Under the real tag, a swap
+party, who knows a locked note's `r` and `rho`, could publish that note's nullifier with a made-up note of no value
+and leave the real one unspendable. The whole statement is written out as code in `crates/spend` (`holds`), which
+the circuit is tested against.
 The circuit computes `cm` from the note's opening; it never takes `cm` as a free input, so the all-zero empty leaf
 can never be spent. Positions are range-checked below 2^40.
 
@@ -491,4 +496,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | Nodes prune by default: the last 2,016 blocks kept, a snapshot every 288, archive as a setting (owner) | A block file that only grows reaches about 2.1 TB a year at full blocks. Not a consensus rule: the most work wins at any depth; a pruned node fetches a deeper fork from an archive node |
 | 2026-12-07 | Owner: the 256-proven-bit rule stays, since this is a store of value and should have the security a state asks for its own secrets; transfers should still be almost instant | Proposed, not yet designed or decided: an unconfirmed payment seen in seconds is enough for small sums (first seen stays), and payment channels on the swap locks for the rest. Open: whether channels can live in the shielded pool |
 | 2026-12-07 | Headers-first sync keeps no headers, only one ID per 2,000 checked | A year of free low-difficulty headers is about 24 MB per peer; the kept IDs are 3 KB and pin the same chain when it is asked for again |
+| 2026-12-07 | A note of value 0 has its nullifier under its own tag (`dummy`) | Found writing the spend statement: a swap party could burn a locked note by spending a dummy with its nullifier |
 | 2026-12-07 | Mempool built with provisional relay numbers: 20-bit stamp, fee floor 10,000 units a step, first seen stays | Needed before peer-to-peer; the fee steps wait for the real proof size |

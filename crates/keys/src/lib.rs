@@ -20,7 +20,9 @@ pub type Seed = [u8; 32];
 pub const T_KEY: usize = 2_592;
 /// Bytes in an ML-DSA-87 signature.
 pub const T_SIGNATURE: usize = 4_627;
-/// ML-DSA context string of a transparent spend, so the signature is good for nothing else.
+/// ML-DSA context string of a shielded spend, so the signature is good for nothing else.
+const CONTEXT: &[u8] = b"coin-tx";
+/// ML-DSA context string of a transparent spend.
 const T_CONTEXT: &[u8] = b"coin-transparent";
 
 /// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. Only the
@@ -74,12 +76,19 @@ pub fn address(seed: &Seed, index: u32) -> Address {
 /// Several addresses at once. Making the spend keys is slow (SLH-DSA), so they are made once for all of them.
 #[must_use]
 pub fn addresses(seed: &Seed, indices: impl IntoIterator<Item = u32>) -> Vec<Address> {
-    let (spend, nk) = (spend(seed), nk(seed));
-    let slh_dsa: &VerifyingKey<Shake256s> = spend.slh_dsa.as_ref();
-    let (ml_dsa, slh_dsa) = (spend.ml_dsa.verification_key.as_ref(), slh_dsa.to_bytes());
-    let address =
-        |index| Address { kem: view(seed, index).public_key().clone(), owner: owner_tag(ml_dsa, &slh_dsa, &nk, index) };
+    let ((ml_dsa, slh_dsa), nk) = (public(&spend(seed)), nk(seed));
+    let address = |index| Address {
+        kem: view(seed, index).public_key().clone(),
+        owner: owner_tag(&ml_dsa, &slh_dsa, &nk, index),
+    };
     indices.into_iter().map(address).collect()
+}
+
+/// The public keys of `keys`, ML-DSA then SLH-DSA: what an owner tag binds and the spend proof takes as witness.
+#[must_use]
+pub fn public(keys: &Spend) -> ([u8; T_KEY], [u8; 64]) {
+    let slh_dsa: &VerifyingKey<Shake256s> = keys.slh_dsa.as_ref();
+    (*keys.ml_dsa.verification_key.as_ref(), slh_dsa.to_bytes().into())
 }
 
 /// `hash(owner, ML-DSA key, SLH-DSA key, nk, index)`. The index gives each address its own tag, so tags do not link
@@ -87,6 +96,18 @@ pub fn addresses(seed: &Seed, indices: impl IntoIterator<Item = u32>) -> Vec<Add
 #[must_use]
 pub fn owner_tag(ml_dsa: &[u8], slh_dsa: &[u8], nk: &Digest, index: u32) -> Digest {
     hash(Tag::Owner, &[ml_dsa, slh_dsa, nk, &index.to_le_bytes()])
+}
+
+/// Signs transaction `id` with the shielded spend key, for the spend proof to check. `randomness` must be fresh.
+#[must_use]
+pub fn sign(keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+    sign_as(CONTEXT, keys, id, randomness)
+}
+
+/// Whether `signature` is `ml_dsa`'s over transaction `id` as a shielded spend: what the spend proof shows.
+#[must_use]
+pub fn verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(CONTEXT, ml_dsa, id, signature)
 }
 
 /// The transparent address of `keys`: what a payer is given, 64 bytes, public on chain.
@@ -98,8 +119,7 @@ pub fn t_address(keys: &Spend) -> Digest {
 /// Hash of the SLH-DSA public key of `keys`: what a transparent input shows in place of the key.
 #[must_use]
 pub fn t_other(keys: &Spend) -> Digest {
-    let slh_dsa: &VerifyingKey<Shake256s> = keys.slh_dsa.as_ref();
-    t_key(&slh_dsa.to_bytes())
+    t_key(&public(keys).1)
 }
 
 /// `hash(t_addr, hash of the ML-DSA key, hash of the SLH-DSA key)`, from the ML-DSA key a transparent input shows and
@@ -110,20 +130,25 @@ pub fn t_addr(ml_dsa: &[u8; T_KEY], other: &Digest) -> Digest {
 }
 
 /// Signs transaction `id` for a transparent input of `keys`. `randomness` must be fresh.
-///
-/// # Panics
-/// Never: the context string is under 255 bytes, the only way signing fails.
 #[must_use]
 pub fn t_sign(keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
-    let signature = ml_dsa_87::sign(&keys.ml_dsa.signing_key, id, T_CONTEXT, randomness);
-    *signature.expect("short context").as_ref()
+    sign_as(T_CONTEXT, keys, id, randomness)
 }
 
 /// Whether `signature` is `ml_dsa`'s over transaction `id` as a transparent spend.
 #[must_use]
 pub fn t_verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(T_CONTEXT, ml_dsa, id, signature)
+}
+
+fn sign_as(context: &[u8], keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+    let signature = ml_dsa_87::sign(&keys.ml_dsa.signing_key, id, context, randomness);
+    *signature.expect("signing fails only on a context over 255 bytes").as_ref()
+}
+
+fn verify_as(context: &[u8], ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
     let (key, signature) = (MLDSA87VerificationKey::new(*ml_dsa), MLDSA87Signature::new(*signature));
-    ml_dsa_87::verify(&key, id, T_CONTEXT, &signature).is_ok()
+    ml_dsa_87::verify(&key, id, context, &signature).is_ok()
 }
 
 fn t_key(key: &[u8]) -> Digest {
@@ -244,8 +269,10 @@ mod tests {
 
     #[test]
     fn spend_keys_sign() {
-        let keys = spend(&SEED);
-        let signature = ml_dsa_87::sign(&keys.ml_dsa.signing_key, b"tx", b"", [1; 32]).unwrap();
-        assert!(ml_dsa_87::verify(&keys.ml_dsa.verification_key, b"tx", b"", &signature).is_ok());
+        let (keys, id) = (spend(&SEED), [3; 64]);
+        let (key, signature) = (keys.ml_dsa.verification_key.as_ref(), sign(&keys, &id, [1; 32]));
+        assert!(verify(key, &id, &signature));
+        assert!(!verify(key, &[4; 64], &signature), "another transaction");
+        assert!(!t_verify(key, &id, &signature), "not good as a transparent spend");
     }
 }

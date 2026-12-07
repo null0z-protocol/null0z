@@ -319,6 +319,7 @@ dependencies = [
  "keys",
  "money",
  "state",
+ "store",
  "tx",
 ]
 
@@ -1007,6 +1008,10 @@ dependencies = [
  "tree",
  "tx",
 ]
+
+[[package]]
+name = "store"
+version = "0.1.0"
 
 [[package]]
 name = "syn"

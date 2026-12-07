@@ -12,6 +12,7 @@ workspace = true
 chain = { version = "0.1.0", path = "../chain" }
 hash = { version = "0.1.0", path = "../hash" }
 state = { version = "0.1.0", path = "../state" }
+store = { version = "0.1.0", path = "../store" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]

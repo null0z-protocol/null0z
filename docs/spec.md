@@ -244,7 +244,7 @@ notes.
 
 - `Header.txs` commits to the full wire bytes of every transaction, proofs included, so a block with a corrupted
   proof has a different ID from the honest one and cannot get the honest block refused.
-- 20,000,000 bytes per block, proofs included (provisional): 10 times Bitcoin's data rate, about 67 KB/s per peer,
+- 20,000,000 bytes per block on the wire, header and proofs included (provisional): 10 times Bitcoin's data rate, about 67 KB/s per peer,
   2.1 TB a year with every proof kept. Set again once the real spend circuit is proven in zero knowledge.
 - A block must verify (every proof in it) in a small fraction of the 300 seconds, or slow verification raises the
   orphan rate and favours large miners. Block size is lowered if measured verification time requires it.
@@ -252,6 +252,8 @@ notes.
   aggregation: it would add a recursion circuit to audit (threat 1) and put a proving race on the mining path.
   Throughput is set by the measured proof size; aggregation can come later as its own audited proof version.
 - Nodes check nullifiers against the spent set and append commitments.
+- A block on the wire: the header's fields in order (226 B), then the coinbase and each transaction, each after
+  its length as a `u32`. A node keeps blocks in one file that only grows, each after its RandomX hash.
 - Without its proof a 2-input, 2-output transaction is 4,918 B; with a proof of about 1.07 MB (a whole proof over
   WHIR, measured on a Keccak-only stand-in, not yet zero-knowledge: `benchmarks.md`), a block holds about 18
   transactions. Zero knowledge adds about 1 MB (measured on the commitment alone), which would make it 8 to 10. The number is known once the real spend circuit is proven.
@@ -326,8 +328,10 @@ payments, not transactions.
   Exchanges and users are given confirmation counts that reflect the merged hashrate actually seen.
 - The block ID is SHAKE256-512(header). RandomX is only the work function.
 - The active chain is the valid chain with the most work, the largest sum of `Header.difficulty`; of two with equal
-  work, the one a node saw first. A node keeps a block off the active chain once it shows the work its header
-  claims, and checks the rest of its rules only when its chain becomes the heaviest (`crates/forks`).
+  work, the one a node saw first. A node keeps a block off the active chain if it is within the size limit, has
+  the height, difficulty and time its own chain requires, and shows the work for that difficulty; it checks the
+  rest of the rules only when that chain becomes the heaviest (`crates/forks`). Open: a floor on a branch's work,
+  so that blocks at the low difficulty of the chain's early days cannot be stored cheaply.
 - `Header.tree` must be the tree root after the block's matured rewards and its transactions' commitments are
   appended, so a header alone fixes the anchor a proof may use.
 - Grover's algorithm gives quantum miners no practical advantage, and difficulty adjusts.

@@ -345,8 +345,9 @@ payments, not transactions.
   do by itself. An archive node follows any such chain, applying it again from the first block when the fork is
   below its undo data. A pruned node has the last 2,016 blocks (about a week); for a fork below them it fetches
   the heavier chain from an archive node and checks it from the first block (the fetching is peer-to-peer work,
-  not built yet; until then it reports that it cannot follow). Open: a floor on a branch's work, so that blocks
-  at the low difficulty of the chain's early days cannot be stored cheaply.
+  not built yet; until then it reports that it cannot follow). Blocks at the low difficulty of the chain's early
+  days cannot be stored cheaply: a node asks for a block only once the headers of its chain have shown more work
+  than the node's own ("Network").
 - `Header.tree` must be the tree root after the block's matured rewards and its transactions' commitments are
   appended, so a header alone fixes the anchor a proof may use.
 - Grover's algorithm gives quantum miners no practical advantage, and difficulty adjusts.
@@ -368,6 +369,17 @@ payments, not transactions.
   when full drops the transactions paying least per byte for one paying more. A block template takes the best
   paying per byte first. All of these numbers are provisional, and all are relay rules: consensus does not see
   them.
+- Headers first (`crates/peer`). A node tells a peer where its chain is (its last block, then back by 1, 2, 4
+  and so on, then the first) and gets the peer's headers from there, at most 2,000 a message. It checks each:
+  parent, height, difficulty, time, proof of work. It keeps none, only the last ID of each full batch (64 B for
+  2,000 headers that each cost work). If they add up to more work than its own chain, it asks for the batches
+  again, takes one only if it links to the ID kept for it, and fetches that batch's blocks in order. So a block
+  is asked for only when its chain has shown more work and its parent is already there, and a peer cannot fill
+  memory or disk with headers or blocks that cost nothing to make. A new last block is announced by its header.
+  Messages: one byte for the kind, then IDs, headers or one block; anything with a byte over or missing is
+  refused. Built: this conversation. Not built: the encrypted link, timeouts, choosing among peers, the
+  verification budget (headers are checked twice in a long catch-up, and a peer whose chain changes makes the
+  node start again), transaction relay.
 - Releases are dual-signed.
 
 ## Wallets (most secure mode only)
@@ -468,4 +480,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Soundness target stated in two parts: algebraic terms at 257 bits or more, hash at 256 collision bits; digests stay 512 bits | The 255.6-bit report reading is an accounting artefact; SHAKE256's capacity caps any digest length at 256 bits (`docs/benchmarks.md`) |
 | 2026-12-06 | OPEN: block limit against capacity now that proofs are about 1 MB | Owner to choose: keep 20 MB (about 18 transactions a block), raise it, or wait for the real circuit |
 | 2026-12-07 | Nodes prune by default: the last 2,016 blocks kept, a snapshot every 288, archive as a setting (owner) | A block file that only grows reaches about 2.1 TB a year at full blocks. Not a consensus rule: the most work wins at any depth; a pruned node fetches a deeper fork from an archive node |
+| 2026-12-07 | Headers-first sync keeps no headers, only one ID per 2,000 checked | A year of free low-difficulty headers is about 24 MB per peer; the kept IDs are 3 KB and pin the same chain when it is asked for again |
 | 2026-12-07 | Mempool built with provisional relay numbers: 20-bit stamp, fee floor 10,000 units a step, first seen stays | Needed before peer-to-peer; the fee steps wait for the real proof size |

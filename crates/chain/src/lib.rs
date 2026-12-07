@@ -78,6 +78,44 @@ impl Header {
     }
 }
 
+/// The end of a chain of headers, kept as what the next header is checked against.
+#[derive(Clone)]
+pub struct End {
+    /// The last block's ID: 64 zero bytes for the chain with no blocks.
+    pub id: Digest,
+    /// The height the next block takes.
+    pub height: u64,
+    /// The chain's work: its sum of difficulty.
+    pub total: u128,
+    past: Vec<(u64, u64)>,
+}
+
+impl End {
+    /// The end of a chain whose last block is `id`, where `past` is its last `WINDOW + 1` blocks (or all there are)
+    /// as `(time, difficulty)`, oldest first.
+    #[must_use]
+    pub fn new(id: Digest, height: u64, total: u128, past: Vec<(u64, u64)>) -> End {
+        End { id, height, total, past }
+    }
+
+    /// Adds `h` if it has the parent, height, difficulty and time this chain requires next. Its proof of work is
+    /// for the caller to check.
+    pub fn push(&mut self, h: &Header, now: u64) -> bool {
+        let times: Vec<u64> = self.past.iter().map(|&(time, _)| time).collect();
+        let fits = h.prev == self.id
+            && h.height == self.height
+            && h.difficulty == next_difficulty(&self.past)
+            && time_ok(h.time, &times, now);
+        if fits {
+            self.past.drain(..self.past.len().saturating_sub(WINDOW));
+            self.past.push((h.time, h.difficulty));
+            (self.id, self.height, self.total) =
+                (h.id(), h.height.wrapping_add(1), self.total + u128::from(h.difficulty));
+        }
+        fits
+    }
+}
+
 /// Whether a 256-bit proof-of-work hash (little-endian) meets `difficulty`: `hash * difficulty < 2^256`, Monero's rule.
 #[must_use]
 pub fn meets(work: &[u8; 32], difficulty: u64) -> bool {

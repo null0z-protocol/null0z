@@ -14,11 +14,11 @@
 //! such a chain by applying its blocks again from the first. A pruned node no longer has them, so it answers
 //! `Refused::Deep`, which tells the peer-to-peer code to fetch the chain again from an archive node.
 //!
-//! Not here yet: that fetching; a floor on a branch's work, so that cheap blocks cannot be stored on an old part
-//! of the chain; a database for the state, which is held in memory and written whole. A block whose parent is not
-//! known is refused, for the peer-to-peer code to ask for the parent first.
+//! Not here yet: that fetching; a database for the state, which is held in memory and written whole. A block
+//! whose parent is not known is refused, and `crates/peer` asks for blocks parent first, and only for a chain
+//! whose headers have shown more work, so cheap blocks on an old part of the chain are never asked for.
 
-use chain::Header;
+use chain::{End, Header};
 use hash::Digest;
 use state::{Block, Reject, State, Undo};
 use std::collections::{HashMap, VecDeque};
@@ -116,6 +116,62 @@ impl Forks {
         &self.state
     }
 
+    /// The header of a block this node knows.
+    #[must_use]
+    pub fn header(&self, id: &Digest) -> Option<&Header> {
+        self.blocks.get(id).map(|known| &known.header)
+    }
+
+    /// A known block, if its file has not been deleted.
+    #[must_use]
+    pub fn block(&self, id: &Digest) -> Option<Block> {
+        Some(self.read(self.blocks.get(id)?.at).ok()?.0)
+    }
+
+    /// The end of the chain at block `id`, for checking headers that follow it. Before there is any block, 64 zero
+    /// bytes name the chain with none.
+    #[must_use]
+    pub fn end(&self, id: &Digest) -> Option<End> {
+        let Some(last) = self.blocks.get(id) else {
+            return (self.blocks.is_empty() && *id == [0; 64]).then(|| End::new(*id, 0, 0, vec![]));
+        };
+        let mut past = vec![];
+        let mut at = id;
+        while past.len() <= chain::WINDOW
+            && let Some(known) = self.blocks.get(at)
+        {
+            past.push((known.header.time, known.header.difficulty));
+            at = &known.header.prev;
+        }
+        past.reverse();
+        Some(End::new(*id, last.header.height.wrapping_add(1), last.total, past))
+    }
+
+    /// Blocks of the active chain that tell a peer where this node is: the last, then back by 1, 2, 4 and so on,
+    /// then the first.
+    #[must_use]
+    pub fn locator(&self) -> Vec<Digest> {
+        let (mut ids, mut back) = (vec![], 0);
+        while back < self.active.len() {
+            ids.push(self.active[self.active.len() - 1 - back]);
+            back = back * 2 + 1;
+        }
+        ids.extend(self.active.first().filter(|first| ids.last() != Some(first)));
+        ids
+    }
+
+    /// Up to `most` headers of the active chain: those after the first block of `locator` that is on it, or from
+    /// the chain's first block if none is.
+    #[must_use]
+    pub fn after(&self, locator: &[Digest], most: usize) -> Vec<Header> {
+        let on_chain = |id: &&Digest| {
+            let height = usize::try_from(self.blocks.get(*id)?.header.height).ok()?;
+            (self.active.get(height) == Some(*id)).then_some(height + 1)
+        };
+        let from = locator.iter().find_map(|id| on_chain(&id)).unwrap_or(0);
+        self.active[from..].iter().take(most).map(|id| self.blocks[id].header.clone()).collect()
+    }
+
     /// Takes in `block`, whose RandomX hash is `work`, and makes its chain the active one if it now has the most
     /// work. Returns whether the tip changed. `proof_ok` and `now` are as for [`State::apply`].
     ///
@@ -148,7 +204,7 @@ impl Forks {
         if self.blocks.contains_key(&id) {
             return Ok(false);
         }
-        let total = self.before(&header, now)? + u128::from(header.difficulty);
+        let total = self.fits(&header, now)?;
         if !chain::meets(&work, header.difficulty) {
             return Err(Refused::Work);
         }
@@ -175,29 +231,13 @@ impl Forks {
         self.state.height().saturating_sub(KEEP as u64)
     }
 
-    /// The work of the chain a block with this header extends, if the header is what that chain requires next.
-    fn before(&self, h: &Header, now: u64) -> Result<u128, Refused> {
-        let (height, before) = match self.blocks.get(&h.prev) {
-            Some(parent) => (parent.header.height.wrapping_add(1), parent.total),
-            None if h.height == 0 && self.blocks.is_empty() => (0, 0),
-            None => return Err(Refused::Orphan),
-        };
-        if !self.archive && height < self.floor() {
+    /// The work of the chain up to a block with this header, if the header is what its parent's chain requires next.
+    fn fits(&self, h: &Header, now: u64) -> Result<u128, Refused> {
+        let mut end = self.end(&h.prev).ok_or(Refused::Orphan)?;
+        if !self.archive && end.height < self.floor() {
             return Err(Refused::Deep);
         }
-        let mut past = vec![];
-        let mut at = &h.prev;
-        while past.len() <= chain::WINDOW
-            && let Some(known) = self.blocks.get(at)
-        {
-            past.push((known.header.time, known.header.difficulty));
-            at = &known.header.prev;
-        }
-        past.reverse();
-        let times: Vec<u64> = past.iter().map(|&(time, _)| time).collect();
-        let fits =
-            h.height == height && h.difficulty == chain::next_difficulty(&past) && chain::time_ok(h.time, &times, now);
-        if fits { Ok(before) } else { Err(Refused::Header) }
+        if end.push(h, now) { Ok(end.total) } else { Err(Refused::Header) }
     }
 
     /// Makes the chain ending in `tip` the active one, or puts the old one back and forgets the block that failed.

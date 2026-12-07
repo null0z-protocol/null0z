@@ -1,0 +1,388 @@
+//! What two nodes say to each other to agree on the chain, headers first (spec: "Network", "Consensus").
+//!
+//! A node asks a peer for the headers after its own chain and checks each one: parent, height, difficulty, time
+//! and proof of work. It keeps none of them, only the last ID of each full batch. If the chain they add up to has
+//! more work than its own, it asks for the same batches again, takes one only if it links to the ID kept for it,
+//! and fetches that batch's blocks in order. So a block is asked for only once its chain has shown more work, its
+//! parent is always there before it, and a peer cannot fill memory or disk with headers or blocks that cost it
+//! nothing to make.
+//!
+//! This is the conversation only: it takes a message and gives the reply. Not here yet: the encrypted link the
+//! messages travel over, timeouts, choosing among peers, the verification budget, relaying transactions, and a
+//! pruned node fetching a chain that branches off below the blocks it has (`Stopped::Deep`).
+
+use chain::{End, HEADER, Header};
+use forks::{Forks, Refused};
+use hash::Digest;
+use state::Block;
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use tx::Tx;
+
+/// The most headers in one message.
+pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
+/// The most blocks a node names to say where its chain is: enough for any height.
+const LOCATOR: usize = 64;
+
+/// A message between two nodes.
+pub enum Message {
+    /// Asks for the headers of the receiver's active chain after the first of these blocks that is on it, or from
+    /// its first block if none is.
+    GetHeaders(Vec<Digest>),
+    /// The answer: at most `BATCH` headers in order, fewer only when the chain ends with them.
+    Headers(Vec<Header>),
+    /// The sender's active chain has a new last block.
+    Tip(Header),
+    /// Asks for a block.
+    GetBlock(Digest),
+    /// The block asked for.
+    Block(Box<Block>),
+    /// The sender does not hold the block asked for: it never saw it, or has pruned it.
+    Missing(Digest),
+}
+
+impl Message {
+    /// The wire bytes: the kind in one byte, then the IDs, headers or block with nothing between them.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let (kind, body) = match self {
+            Message::GetHeaders(ids) => (0, ids.concat()),
+            Message::Headers(headers) => (1, headers.iter().flat_map(Header::encode).collect()),
+            Message::Tip(header) => (2, header.encode()),
+            Message::GetBlock(id) => (3, id.to_vec()),
+            Message::Block(block) => (4, block.encode()),
+            Message::Missing(id) => (5, id.to_vec()),
+        };
+        [&[kind][..], &body].concat()
+    }
+
+    /// A message from wire bytes, or `None` unless every byte is used and it is within the limits.
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Message> {
+        let (&kind, body) = b.split_first()?;
+        let (ids, headers) = (body.as_chunks::<64>(), body.as_chunks::<HEADER>());
+        Some(match kind {
+            0 if ids.1.is_empty() && ids.0.len() <= LOCATOR => Message::GetHeaders(ids.0.to_vec()),
+            1 if headers.1.is_empty() && headers.0.len() <= BATCH => {
+                Message::Headers(headers.0.iter().map(Header::decode).collect())
+            }
+            2 => Message::Tip(Header::decode(body.try_into().ok()?)),
+            3 => Message::GetBlock(body.try_into().ok()?),
+            4 if body.len() <= tx::BLOCK => Message::Block(Box::new(Block::decode(body)?)),
+            5 => Message::Missing(body.try_into().ok()?),
+            _ => return None,
+        })
+    }
+}
+
+/// Why the conversation with a peer ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// It sent what was not asked for, or a header or block that breaks a rule. Drop it.
+    Bad,
+    /// Its chain has more work and branches off below the blocks this pruned node has. Not the peer's fault.
+    Deep,
+    /// This node's disk failed.
+    Disk(ErrorKind),
+}
+
+/// One side of the conversation with one peer.
+pub struct Peer(Stage);
+
+enum Stage {
+    /// Nothing asked.
+    Idle,
+    /// Headers asked for. Once the first have come: the block they start after, the chain checked so far, and the
+    /// last ID of each full batch.
+    Measuring(Option<(Digest, End)>, Vec<Digest>),
+    /// The peer's chain has more work. `want` are the blocks still to fetch from the batch in hand; `marks` are
+    /// the ends of the batches to ask for after it, the first of which starts after `from`.
+    Fetching { from: Digest, marks: VecDeque<Digest>, want: VecDeque<Digest> },
+}
+
+impl Peer {
+    /// A peer that has just connected, and the question to send it.
+    #[must_use]
+    pub fn new(forks: &Forks) -> (Peer, Message) {
+        (Peer(Stage::Measuring(None, vec![])), Message::GetHeaders(forks.locator()))
+    }
+
+    /// Takes a message from the peer and gives the one to send back, if any. `work` is the RandomX hash of a
+    /// header; `proof_ok` and `now` are as for [`Forks::add`].
+    ///
+    /// # Errors
+    /// Why nothing more should be taken from this peer.
+    pub fn receive(
+        &mut self,
+        message: Message,
+        forks: &mut Forks,
+        now: u64,
+        work: impl Fn(&Header) -> [u8; 32],
+        proof_ok: impl Fn(&Tx, u64) -> bool,
+    ) -> Result<Option<Message>, Stopped> {
+        match (message, &mut self.0) {
+            (Message::GetHeaders(locator), _) => Ok(Some(Message::Headers(forks.after(&locator, BATCH)))),
+            (Message::GetBlock(id), _) => {
+                Ok(Some(forks.block(&id).map_or(Message::Missing(id), |block| Message::Block(Box::new(block)))))
+            }
+            (Message::Tip(header), Stage::Idle) if forks.header(&header.id()).is_none() => {
+                self.0 = Stage::Measuring(None, vec![]);
+                if forks.end(&header.prev).is_none() {
+                    return Ok(Some(Message::GetHeaders(forks.locator())));
+                }
+                self.measure(&[header], forks, now, work)
+            }
+            (Message::Tip(_), _) => Ok(None), // known, or it will show when the headers are next asked for
+            (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
+            (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
+                let mut at = *from;
+                let linked = headers.iter().all(|h| h.prev == std::mem::replace(&mut at, h.id()));
+                if !linked || marks.pop_front() != Some(at) {
+                    return Ok(Some(self.again(forks))); // its chain changed since it was measured
+                }
+                (*from, *want) = (at, headers.iter().map(Header::id).collect());
+                Ok(Some(self.next(forks)))
+            }
+            (Message::Block(block), Stage::Fetching { want, .. }) if want.front() == Some(&block.header.id()) => {
+                match forks.add(&block, work(&block.header), now, proof_ok) {
+                    Ok(_) => Ok(Some(self.next(forks))),
+                    Err(Refused::Deep) => self.stop(Stopped::Deep),
+                    Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
+                    Err(_) => self.stop(Stopped::Bad),
+                }
+            }
+            (Message::Missing(id), Stage::Fetching { want, .. }) if want.front() == Some(&id) => {
+                Ok(self.idle()) // for another peer to serve
+            }
+            _ => self.stop(Stopped::Bad),
+        }
+    }
+
+    /// Checks the next headers of the peer's chain. When the chain ends, starts fetching it if it has more work
+    /// than this node's.
+    fn measure(
+        &mut self,
+        headers: &[Header],
+        forks: &Forks,
+        now: u64,
+        work: impl Fn(&Header) -> [u8; 32],
+    ) -> Result<Option<Message>, Stopped> {
+        let Stage::Measuring(measured, marks) = &mut self.0 else { return self.stop(Stopped::Bad) };
+        let first = headers.first().map_or([0; 64], |h| h.prev);
+        if measured.is_none() && !headers.is_empty() {
+            let Some(end) = forks.end(&first) else { return self.stop(Stopped::Bad) };
+            *measured = Some((first, end));
+        }
+        let Some((from, end)) = measured else { return Ok(self.idle()) };
+        if !headers.is_empty() && first != end.id {
+            return Ok(Some(self.again(forks))); // its chain changed between two batches
+        }
+        if !headers.iter().all(|h| end.push(h, now) && chain::meets(&work(h), h.difficulty)) {
+            return self.stop(Stopped::Bad);
+        }
+        if headers.len() == BATCH {
+            marks.push(end.id);
+            return Ok(Some(Message::GetHeaders(vec![end.id])));
+        }
+        if end.total <= forks.end(&forks.state().tip()).map_or(0, |ours| ours.total) {
+            return Ok(self.idle());
+        }
+        // The last batch is in hand, so with no full batch before it there is nothing to ask for again.
+        let want = if marks.is_empty() { headers.iter().map(Header::id).collect() } else { VecDeque::new() };
+        self.0 = Stage::Fetching { from: *from, marks: std::mem::take(marks).into(), want };
+        Ok(Some(self.next(forks)))
+    }
+
+    /// Asks for the next block this node does not have, then for the next batch of headers, then for what the
+    /// peer has beyond those.
+    fn next(&mut self, forks: &Forks) -> Message {
+        let Stage::Fetching { from, marks, want } = &mut self.0 else { return self.again(forks) };
+        while want.front().is_some_and(|id| forks.header(id).is_some()) {
+            want.pop_front();
+        }
+        match want.front() {
+            Some(id) => Message::GetBlock(*id),
+            None if marks.is_empty() => self.again(forks),
+            None => Message::GetHeaders(vec![*from]),
+        }
+    }
+
+    /// Asks from the start, from where this node's chain is now.
+    fn again(&mut self, forks: &Forks) -> Message {
+        let (peer, ask) = Peer::new(forks);
+        *self = peer;
+        ask
+    }
+
+    fn idle(&mut self) -> Option<Message> {
+        self.0 = Stage::Idle;
+        None
+    }
+
+    fn stop(&mut self, why: Stopped) -> Result<Option<Message>, Stopped> {
+        self.0 = Stage::Idle;
+        Err(why)
+    }
+}
+
+/// What to tell every peer when the active chain has a new last block.
+#[must_use]
+pub fn tip(forks: &Forks) -> Option<Message> {
+    forks.header(&forks.state().tip()).cloned().map(Message::Tip)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use state::State;
+    use std::path::PathBuf;
+    use std::sync::LazyLock;
+
+    static MINER: LazyLock<keys::Address> = LazyLock::new(|| keys::address(&[9; 32], 0));
+    const NOW: u64 = 2_000_000;
+
+    /// A node, its side of the conversation with the other node, and the kinds of message it has sent.
+    struct Node(Forks, Peer, Vec<u8>, PathBuf);
+
+    /// A node holding `blocks`, and the question it opens with.
+    fn node<'a>(name: &str, blocks: impl IntoIterator<Item = &'a Block>) -> (Node, Message) {
+        let dir = std::env::temp_dir().join(format!("coin-peer-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut forks = Forks::open(&dir, false, NOW, |_, _| true).unwrap();
+        for b in blocks {
+            forks.add(b, [0; 32], NOW, |_, _| true).unwrap();
+        }
+        let (peer, ask) = Peer::new(&forks);
+        (Node(forks, peer, vec![], dir), ask)
+    }
+
+    fn mine(state: &mut State, blocks: usize, nonce: u64) -> Vec<Block> {
+        mine_every(chain::TARGET, state, blocks, nonce)
+    }
+
+    /// Mines `blocks` on `state`, `gap` seconds apart, told apart from rival blocks by `nonce`.
+    fn mine_every(gap: u64, state: &mut State, blocks: usize, nonce: u64) -> Vec<Block> {
+        let mined = (0..blocks).map(|_| {
+            let height = state.height();
+            let header = Header {
+                version: state::VERSION,
+                height,
+                prev: state.tip(),
+                time: 1_000_000 + height * gap,
+                difficulty: state.next_difficulty(),
+                tree: state.tree_after(&[]).unwrap(),
+                txs: [0; 64],
+                nonce,
+            };
+            let coinbase = coinbase::pay(height, &[(MINER.clone(), money::subsidy(height))], [1; 32]);
+            let mut b = Block { header, coinbase, txs: vec![] };
+            b.header.txs = b.txs_root();
+            state.apply(&b, &[0; 32], NOW, |_, _| true).unwrap();
+            b
+        });
+        mined.collect()
+    }
+
+    /// Carries messages between the two nodes, as wire bytes, until neither has more to say.
+    fn talk(a: &mut Node, b: &mut Node, first: Vec<(bool, Message)>) -> Result<(), Stopped> {
+        let mut waiting = VecDeque::from(first);
+        while let Some((to_b, message)) = waiting.pop_front() {
+            let (from, to) = if to_b { (&mut *a, &mut *b) } else { (&mut *b, &mut *a) };
+            let bytes = message.encode();
+            from.2.push(bytes[0]);
+            let message = Message::decode(&bytes).unwrap();
+            let reply = to.1.receive(message, &mut to.0, NOW, |_| [0; 32], |_, _| true)?;
+            waiting.extend(reply.map(|reply| (!to_b, reply)));
+        }
+        Ok(())
+    }
+
+    fn close(nodes: Vec<Node>) {
+        for Node(forks, .., dir) in nodes {
+            drop(forks);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_node_fetches_the_chain_batch_by_batch_and_then_each_new_block() {
+        let mut chain = State::default();
+        let blocks = mine(&mut chain, 2 * BATCH + 3, 0);
+        let ((mut a, a_asks), (mut b, b_asks)) = (node("full", &blocks), node("new", &[]));
+        talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
+        assert!(*b.0.state() == chain);
+        assert!(!a.2.contains(&3), "the node with the chain asked for no block");
+        assert_eq!(
+            b.2.iter().map(|kind| usize::from(*kind == 3)).sum::<usize>(),
+            blocks.len(),
+            "each block asked for once"
+        );
+
+        let next = mine(&mut chain, 1, 0).remove(0);
+        a.0.add(&next, [0; 32], NOW, |_, _| true).unwrap();
+        b.2.clear();
+        let news = tip(&a.0).unwrap();
+        talk(&mut a, &mut b, vec![(true, news)]).unwrap();
+        assert!(*b.0.state() == chain);
+        assert_eq!(b.2, [3, 0], "the block, then whether there is more");
+        close(vec![a, b]);
+    }
+
+    #[test]
+    fn the_chain_with_more_work_is_fetched_and_the_one_with_less_is_not() {
+        let mut ours = State::default();
+        let shared = mine(&mut ours, 2, 0);
+        let mut theirs = ours.clone();
+        let (short, long) = (mine(&mut ours, 3, 0), mine(&mut theirs, BATCH + 2, 1));
+        let (mut a, a_asks) = node("less", shared.iter().chain(&short));
+        let (mut b, b_asks) = node("more", shared.iter().chain(&long));
+        talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
+        assert!(*a.0.state() == theirs && *b.0.state() == theirs);
+        assert!(!b.2.contains(&3), "headers showed less work, so no block was asked for");
+        close(vec![a, b]);
+    }
+
+    #[test]
+    fn a_peer_is_stopped_for_headers_without_work_or_a_message_nobody_asked_for() {
+        let mut chain = State::default();
+        let blocks = mine_every(1, &mut chain, 3, 0); // a second apart, so the difficulty rises above 1
+        assert!(blocks[2].header.difficulty > 1);
+        let headers = || Message::Headers(blocks.iter().map(|b| b.header.clone()).collect());
+        let (mut a, _) = node("strict", &[]);
+        let Node(forks, peer, ..) = &mut a;
+
+        assert_eq!(peer.receive(headers(), forks, NOW, |_| [0xff; 32], |_, _| true).err(), Some(Stopped::Bad));
+        assert_eq!(peer.receive(headers(), forks, NOW, |_| [0; 32], |_, _| true).err(), Some(Stopped::Bad), "idle");
+
+        *peer = Peer::new(forks).0;
+        let ask = peer.receive(headers(), forks, NOW, |_| [0; 32], |_, _| true).unwrap().unwrap();
+        assert_eq!(ask.encode(), Message::GetBlock(blocks[0].header.id()).encode());
+        let wrong = Message::Block(Box::new(mine(&mut State::default(), 1, 7).remove(0)));
+        assert_eq!(peer.receive(wrong, forks, NOW, |_| [0; 32], |_, _| true).err(), Some(Stopped::Bad));
+        assert_eq!(forks.state().height(), 0, "nothing was stored");
+        close(vec![a]);
+    }
+
+    #[test]
+    fn a_message_decodes_only_from_exactly_its_bytes() {
+        let block = mine(&mut State::default(), 1, 0).remove(0);
+        let (header, id) = (block.header.clone(), block.header.id());
+        let messages = [
+            Message::GetHeaders(vec![id, [7; 64]]),
+            Message::Headers(vec![header.clone(), header.clone()]),
+            Message::Tip(header.clone()),
+            Message::GetBlock(id),
+            Message::Block(Box::new(block)),
+            Message::Missing(id),
+        ];
+        for message in messages {
+            let bytes = message.encode();
+            assert_eq!(Message::decode(&bytes).unwrap().encode(), bytes);
+            assert!(Message::decode(&[&bytes[..], &[0]].concat()).is_none(), "a byte too many");
+            assert!(Message::decode(&bytes[..bytes.len() - 1]).is_none(), "a byte too few");
+        }
+        assert!(Message::decode(&[]).is_none() && Message::decode(&[6]).is_none());
+        assert!(Message::decode(&Message::Headers(vec![header; BATCH + 1]).encode()).is_none());
+        assert!(Message::decode(&Message::GetHeaders(vec![id; LOCATOR + 1]).encode()).is_none());
+    }
+}

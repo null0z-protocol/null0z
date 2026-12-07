@@ -1,10 +1,12 @@
 //! The proof system (spec: "Transaction and spend circuit"): Plonky3's multilinear prover with the trace committed by
 //! WHIR, over Goldilocks with a degree-5 extension, at the settings measured to prove 256 bits (`docs/benchmarks.md`).
 //!
-//! It proves part of the spend statement so far: one input's nullifier, commitment and tree path. And it hides
+//! It proves part of the spend statement so far: one input's nullifier, `inner`, commitment and tree path. And it hides
 //! nothing: Plonky3's zero-knowledge WHIR is not wired into its prover yet. Not for use until both change.
 
 mod input;
+
+pub use input::{LOCK, Witness};
 
 use hash::{Digest, Tag};
 use input::{Input, ROWS, limbs};
@@ -21,10 +23,9 @@ use p3_multi_stark::{
     MultiStarkProof, ProverInstance, ProverInstances, ProvingKey, VerifierInstance, VerifierInstances, VerifyingKey,
     setup,
 };
-use p3_sumcheck::layout::{Layout as _, PrefixProver, Table, Witness};
+use p3_sumcheck::layout::{Layout as _, PrefixProver, Table, Witness as Tables};
 use p3_symmetric::{CompressionFunctionFromHasher, CryptographicHasher, PaddingFreeSponge, SerializingHasher};
 use p3_whir::{FoldingFactor, ProtocolParameters, SecurityAssumption, WhirConfig, WhirProver, WhirProverData};
-use tree::DEPTH;
 
 /// Bits every part of a proof must be proven to: NIST category 5.
 const BITS: usize = 256;
@@ -53,14 +54,14 @@ type Pcs = WhirProver<EF, F, Radix2DFTSmallBatch<F>, Mmcs, Challenger, Layout>;
 /// A proof that a nullifier is that of a note in the tree.
 pub struct Proof(MultiStarkProof<Config>);
 
-/// Proves that the owner of `nk` spends the note `(value, rho, inner)`, whose commitment sits at `position` under
-/// the root its `path` leads to. The nullifier it is a proof for is `pair(nf, nk, rho)`.
+/// Proves that `note` is spent by one who knows it: that its nullifier, `pair(nf, nk, rho)`, is that of a note whose
+/// commitment sits at its position under the root its path leads to.
 ///
 /// # Panics
 /// If Plonky3's prover fails, which it does not on a trace that meets the constraints.
 #[must_use]
-pub fn prove(nk: &Digest, value: u64, rho: &Digest, inner: &Digest, position: u64, path: &[Digest; DEPTH]) -> Proof {
-    let (trace, nf, root) = input::trace(nk, value, rho, inner, position, path);
+pub fn prove(note: &Witness) -> Proof {
+    let (trace, nf, root) = input::trace(note);
     seal(&trace, &public(&root, &nf))
 }
 
@@ -145,7 +146,7 @@ impl MultiStarkConfig for Config {
         FOLD
     }
 
-    fn build_witness(&self, tables: Vec<Table<F>>) -> Witness<F> {
+    fn build_witness(&self, tables: Vec<Table<F>>) -> Tables<F> {
         Layout::new_witness(tables, FOLD)
     }
 
@@ -165,17 +166,31 @@ mod tests {
         std::array::from_fn(|i| n.wrapping_mul(31).wrapping_add(u8::try_from(i).unwrap()))
     }
 
+    fn note() -> Witness {
+        Witness {
+            nk: digest(1),
+            value: 7,
+            rho: digest(2),
+            owner: digest(3),
+            r: digest(4),
+            lock: [0; LOCK],
+            position: 0b1001_1010_0101,
+            path: std::array::from_fn(|level| digest(u8::try_from(level).unwrap() + 5)),
+        }
+    }
+
     #[test]
     fn an_input_is_proven() {
-        let (nk, rho, inner, position) = (digest(1), digest(2), digest(3), 0b1001_1010_0101);
-        let path: [Digest; DEPTH] = std::array::from_fn(|level| digest(u8::try_from(level).unwrap() + 4));
-        let cm = hash::hash(Tag::Cm, &[&7u64.to_le_bytes(), &rho, &inner]);
-        let anchor = path.iter().enumerate().fold(cm, |node, (level, sibling)| {
-            if position >> level & 1 == 0 { pair(Tag::Node, &node, sibling) } else { pair(Tag::Node, sibling, &node) }
+        let note = note();
+        let inner = hash::hash(Tag::Inner, &[&note.owner, &note.r, &note.lock]);
+        let cm = hash::hash(Tag::Cm, &[&note.value.to_le_bytes(), &note.rho, &inner]);
+        let anchor = note.path.iter().enumerate().fold(cm, |node, (level, sibling)| {
+            let right = note.position >> level & 1 == 1;
+            if right { pair(Tag::Node, sibling, &node) } else { pair(Tag::Node, &node, sibling) }
         });
-        let nf = pair(Tag::Nf, &nk, &rho);
+        let nf = pair(Tag::Nf, &note.nk, &note.rho);
 
-        let proof = prove(&nk, 7, &rho, &inner, position, &path);
+        let proof = prove(&note);
         assert!(verify(&anchor, &nf, &proof));
         assert!(!verify(&digest(0), &nf, &proof), "another root");
         assert!(!verify(&anchor, &digest(0), &proof), "another nullifier");
@@ -183,7 +198,7 @@ mod tests {
 
     #[test]
     fn a_trace_that_breaks_a_constraint_proves_nothing() {
-        let (mut trace, nf, root) = input::trace(&digest(1), 7, &digest(2), &digest(3), 0, &[digest(4); DEPTH]);
+        let (mut trace, nf, root) = input::trace(&note());
         trace.values[40_000] += F::ONE;
         assert!(!verify(&root, &nf, &seal(&trace, &public(&root, &nf))));
     }

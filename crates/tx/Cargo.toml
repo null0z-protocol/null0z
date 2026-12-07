@@ -10,8 +10,6 @@ workspace = true
 
 [dependencies]
 hash = { version = "0.1.0", path = "../hash" }
+keys = { version = "0.1.0", path = "../keys" }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
 note = { version = "0.1.0", path = "../note" }
-
-[dev-dependencies]
-keys = { path = "../keys" }

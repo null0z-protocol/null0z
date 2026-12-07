@@ -3,17 +3,28 @@
 //! A transaction is only ever built by `decode` from bytes that pass every shape rule, so a `Tx` in hand is well
 //! formed. Whether it is valid (proof, anchor, unspent nullifiers) is for the chain to judge.
 //!
+//! A transaction has a shielded part (nullifiers, notes and a proof), a transparent part (spec: "Transparent pool"),
+//! or both. With no shielded part there is no proof, and the chain checks the amounts itself.
+//!
 //! Wire format, little-endian: version u16 | anchor 64 | `not_before` u64 | reveal 32 | inputs u8 | nullifiers 64
-//! each | outputs u8 | (cm 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | fee u64 | proof length u32 | proof.
+//! each | outputs u8 | (cm 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | transparent inputs u16 | (transaction
+//! ID 64 | index u32 | ML-DSA-87 key 2,592 | other key's hash 64 | signature 4,627) each | transparent outputs u16 |
+//! (value u64 | `t_addr` 64) each | fee u64 | proof length u32 | proof.
 
 use hash::{Digest, Tag, hash};
+use keys::{T_KEY, T_SIGNATURE};
 use libcrux_ml_kem::mlkem1024::MlKem1024Ciphertext;
 use note::{Output, SEALED};
+use std::collections::HashSet;
 
 /// The proof format this build understands.
 pub const VERSION: u16 = 1;
 /// The largest proof that still lets the largest transaction fit a block (spec: "Blocks").
-pub const MAX_PROOF: usize = BLOCK - (2 + 64 + 8 + 32 + 1 + 16 * 64 + 1 + 16 * (64 + KEM + SEALED) + 8 + 4);
+pub const MAX_PROOF: usize =
+    BLOCK - (2 + 64 + 8 + 32 + 1 + 16 * 64 + 1 + 16 * (64 + KEM + SEALED) + 2 + 2 + TRANSPARENT + 8 + 4);
+/// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: a tenth of a block, so the
+/// shielded pool stays the main one. Provisional.
+pub const TRANSPARENT: usize = BLOCK / 10;
 /// The network: in every transaction ID, so a transaction from one chain is invalid on any other (a fork, testnet).
 pub const NETWORK: &[u8] = b"coin testnet 0";
 
@@ -22,7 +33,40 @@ const SHAPES: [(usize, usize); 3] = [(2, 2), (4, 4), (16, 16)];
 const KEM: usize = 1_568;
 const BLOCK: usize = 20_000_000;
 
-/// A private transaction.
+const T_INPUT: usize = 64 + 4 + T_KEY + 64 + T_SIGNATURE;
+const T_OUTPUT: usize = 8 + 64;
+
+/// A transparent input: the output it spends, and its owner's leave to spend it.
+pub struct TInput {
+    /// ID of the transaction that made the output.
+    pub tx: Digest,
+    /// Which of that transaction's transparent outputs.
+    pub index: u32,
+    /// The address's ML-DSA-87 public key.
+    pub key: [u8; T_KEY],
+    /// Hash of the address's SLH-DSA public key, which stays unseen unless ML-DSA is broken.
+    pub other: Digest,
+    /// By `key`, over the spending transaction's ID.
+    pub signature: [u8; T_SIGNATURE],
+}
+
+impl TInput {
+    /// Whether this input may spend an output paid to `t_addr`, in the transaction with this `id`.
+    #[must_use]
+    pub fn authorized(&self, t_addr: &Digest, id: &Digest) -> bool {
+        keys::t_addr(&self.key, &self.other) == *t_addr && keys::t_verify(&self.key, id, &self.signature)
+    }
+}
+
+/// A transparent output: public coins at a public address.
+pub struct TOutput {
+    /// Amount in smallest units.
+    pub value: u64,
+    /// Who may spend it.
+    pub t_addr: Digest,
+}
+
+/// A transaction.
 pub struct Tx {
     /// Proof format.
     pub version: u16,
@@ -36,37 +80,79 @@ pub struct Tx {
     pub nullifiers: Vec<Digest>,
     /// The new notes.
     pub outputs: Vec<Output>,
+    /// Transparent outputs spent.
+    pub t_inputs: Vec<TInput>,
+    /// Transparent outputs made.
+    pub t_outputs: Vec<TOutput>,
     /// Public, in smallest units.
     pub fee: u64,
-    /// The STARK, relayed with the transaction.
+    /// The STARK, relayed with the transaction. Empty when nothing is shielded.
     pub proof: Vec<u8>,
 }
 
 impl Tx {
-    /// Every field but the proof, and the network: what the spend keys sign and the proof is bound to.
+    /// Every field but the proof and the transparent signatures, and the network: what the keys sign and the proof
+    /// is bound to. No signature is in it, so nobody can change the ID of a transaction they did not make.
     #[must_use]
     pub fn id(&self) -> Digest {
         let (version, fee, not_before) =
             (self.version.to_le_bytes(), self.fee.to_le_bytes(), self.not_before.to_le_bytes());
-        let counts = [count(self.nullifiers.len()), count(self.outputs.len())];
+        let counts = [self.nullifiers.len(), self.outputs.len(), self.t_inputs.len(), self.t_outputs.len()]
+            .map(|n| count(n).to_le_bytes())
+            .concat();
+        let numbers: Vec<_> = self.t_inputs.iter().map(|input| input.index.to_le_bytes()).collect();
+        let values: Vec<_> = self.t_outputs.iter().map(|out| out.value.to_le_bytes()).collect();
         let mut parts: Vec<&[u8]> = vec![NETWORK, &version, &self.anchor, &not_before, &self.reveal, &counts];
         parts.extend(self.nullifiers.iter().map(|nf| &nf[..]));
         for out in &self.outputs {
             parts.extend([&out.cm[..], out.kem.as_slice(), &out.sealed]);
         }
+        for (input, index) in self.t_inputs.iter().zip(&numbers) {
+            parts.extend([&input.tx[..], index, &input.key, &input.other]);
+        }
+        for (out, value) in self.t_outputs.iter().zip(&values) {
+            parts.extend([&value[..], &out.t_addr]);
+        }
         parts.push(&fee);
         hash(Tag::Tx, &parts)
+    }
+
+    /// Whether it has a shielded part, and so an anchor and a proof to check.
+    #[must_use]
+    pub fn shielded(&self) -> bool {
+        !self.nullifiers.is_empty()
+    }
+
+    /// Bytes of transparent inputs and outputs, which a block may hold only `TRANSPARENT` of.
+    #[must_use]
+    pub fn transparent(&self) -> usize {
+        self.t_inputs.len() * T_INPUT + self.t_outputs.len() * T_OUTPUT
+    }
+
+    /// `t_out`: the total of the transparent outputs.
+    #[must_use]
+    pub fn t_out(&self) -> u64 {
+        self.t_outputs.iter().map(|out| out.value).sum() // `decode` checked that it fits
     }
 
     /// The wire bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let head = [&self.version.to_le_bytes()[..], &self.anchor, &self.not_before.to_le_bytes(), &self.reveal];
-        let mut b = [&head.concat()[..], &[count(self.nullifiers.len())]].concat();
+        let mut b = [&head.concat()[..], &count(self.nullifiers.len()).to_le_bytes()[..1]].concat();
         self.nullifiers.iter().for_each(|nf| b.extend(nf));
-        b.push(count(self.outputs.len()));
+        b.push(count(self.outputs.len()).to_le_bytes()[0]);
         for out in &self.outputs {
             b.extend([&out.cm[..], out.kem.as_slice(), &out.sealed].concat());
+        }
+        b.extend(count(self.t_inputs.len()).to_le_bytes());
+        for input in &self.t_inputs {
+            let index = input.index.to_le_bytes();
+            b.extend([&input.tx[..], &index, &input.key, &input.other, &input.signature].concat());
+        }
+        b.extend(count(self.t_outputs.len()).to_le_bytes());
+        for out in &self.t_outputs {
+            b.extend([&out.value.to_le_bytes()[..], &out.t_addr].concat());
         }
         b.extend(self.fee.to_le_bytes());
         b.extend(u32::try_from(self.proof.len()).unwrap_or(u32::MAX).to_le_bytes());
@@ -85,22 +171,34 @@ impl Tx {
         let nullifiers = (0..inputs).map(|_| take(&mut b).copied()).collect::<Option<_>>()?;
         let outputs = take::<1>(&mut b)?[0];
         let outputs = (0..outputs).map(|_| output(&mut b)).collect::<Option<_>>()?;
+        let t_inputs = u16::from_le_bytes(*take(&mut b)?);
+        let t_inputs = (0..t_inputs).map(|_| t_input(&mut b)).collect::<Option<_>>()?;
+        let t_outputs = u16::from_le_bytes(*take(&mut b)?);
+        let t_outputs = (0..t_outputs).map(|_| t_output(&mut b)).collect::<Option<_>>()?;
         let fee = u64::from_le_bytes(*take(&mut b)?);
         let len = usize::try_from(u32::from_le_bytes(*take(&mut b)?)).ok()?;
         let proof = b.get(..len)?.to_vec();
-        let tx = Tx { version, anchor, not_before, reveal, nullifiers, outputs, fee, proof };
+        let tx = Tx { version, anchor, not_before, reveal, nullifiers, outputs, t_inputs, t_outputs, fee, proof };
         (b.len() == len && tx.well_formed()).then_some(tx)
     }
 
     fn well_formed(&self) -> bool {
         let unique = |list: &[&Digest]| list.iter().enumerate().all(|(i, x)| !list[..i].contains(x));
         let cms: Vec<&Digest> = self.outputs.iter().map(|out| &out.cm).collect();
+        let spends: HashSet<_> = self.t_inputs.iter().map(|input| (input.tx, input.index)).collect();
+        // Something is always spent, a nullifier or a transparent output, so no two transactions share an ID.
+        let shape = match (self.nullifiers.len(), self.outputs.len()) {
+            (0, 0) => !self.t_inputs.is_empty() && self.proof.is_empty(),
+            shape => SHAPES.contains(&shape) && (1..=MAX_PROOF).contains(&self.proof.len()),
+        };
         self.version == VERSION
-            && SHAPES.contains(&(self.nullifiers.len(), self.outputs.len()))
+            && shape
             && unique(&self.nullifiers.iter().collect::<Vec<_>>())
             && unique(&cms)
             && self.outputs.iter().all(|out| out.sealed.len() == SEALED)
-            && (1..=MAX_PROOF).contains(&self.proof.len())
+            && spends.len() == self.t_inputs.len()
+            && self.transparent() <= TRANSPARENT
+            && self.t_outputs.iter().try_fold(self.fee, |sum, out| sum.checked_add(out.value)).is_some()
     }
 }
 
@@ -111,6 +209,15 @@ pub fn output(b: &mut &[u8]) -> Option<Output> {
     Some(Output { cm, kem, sealed: take::<SEALED>(b)?.to_vec() })
 }
 
+fn t_input(b: &mut &[u8]) -> Option<TInput> {
+    let (tx, index) = (*take(b)?, u32::from_le_bytes(*take(b)?));
+    Some(TInput { tx, index, key: *take(b)?, other: *take(b)?, signature: *take(b)? })
+}
+
+fn t_output(b: &mut &[u8]) -> Option<TOutput> {
+    Some(TOutput { value: u64::from_le_bytes(*take(b)?), t_addr: *take(b)? })
+}
+
 /// Takes `N` bytes from the front of `b`, or `None` if there are fewer.
 pub fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Option<&'a [u8; N]> {
     let (head, rest) = b.split_first_chunk::<N>()?;
@@ -118,9 +225,10 @@ pub fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Option<&'a [u8; N]> {
     Some(head)
 }
 
-/// Counts are at most 16, so a byte holds them; anything else fails `SHAPES` when decoded.
-fn count(n: usize) -> u8 {
-    u8::try_from(n).unwrap_or(u8::MAX)
+/// A count as it goes on the wire: shielded ones are at most 16 and take its low byte. One that does not fit is too
+/// many for `TRANSPARENT` or `SHAPES`, so the bytes fail to decode.
+fn count(n: usize) -> u16 {
+    u16::try_from(n).unwrap_or(u16::MAX)
 }
 
 #[cfg(test)]
@@ -138,9 +246,32 @@ mod tests {
             reveal: [8; 32],
             nullifiers: vec![[1; 64], [2; 64]],
             outputs: vec![send(&note(5), &to, [3; 32]), send(&note(6), &to, [4; 32])],
+            t_inputs: vec![],
+            t_outputs: vec![],
             fee: 1_000,
             proof: vec![9; 100],
         }
+    }
+
+    fn input() -> TInput {
+        TInput { tx: [5; 64], index: 1, key: [0; T_KEY], other: [0; 64], signature: [0; T_SIGNATURE] }
+    }
+
+    /// Spends one transparent output of 100 to two addresses, signed by its owner.
+    fn payment() -> Tx {
+        let keys = keys::transparent(&[1; 32], 0);
+        let mut tx = Tx {
+            nullifiers: vec![],
+            outputs: vec![],
+            t_inputs: vec![TInput { key: *keys.ml_dsa.verification_key.as_ref(), ..input() }],
+            t_outputs: vec![TOutput { value: 60, t_addr: [6; 64] }, TOutput { value: 30, t_addr: [7; 64] }],
+            fee: 10,
+            proof: vec![],
+            ..tx()
+        };
+        tx.t_inputs[0].other = keys::t_other(&keys);
+        tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [2; 32]);
+        tx
     }
 
     #[test]
@@ -154,7 +285,49 @@ mod tests {
     #[test]
     fn the_spec_size_holds() {
         let without_proof = tx().encode().len() - 4 - 100;
-        assert_eq!(without_proof, 2 + 64 + 8 + 32 + 1 + 2 * 64 + 1 + 2 * (64 + KEM + SEALED) + 8);
+        assert_eq!(without_proof, 2 + 64 + 8 + 32 + 1 + 2 * 64 + 1 + 2 * (64 + KEM + SEALED) + 2 + 2 + 8);
+        assert_eq!(payment().encode().len(), 2 + 64 + 8 + 32 + 1 + 1 + 2 + 7_351 + 2 + 2 * 72 + 8 + 4);
+    }
+
+    #[test]
+    fn a_transparent_payment_round_trips_and_is_signed() {
+        let (tx, keys) = (payment(), keys::transparent(&[1; 32], 0));
+        let back = Tx::decode(&tx.encode()).unwrap();
+        assert_eq!((back.id(), back.encode()), (tx.id(), tx.encode()));
+        assert_eq!((back.t_out(), back.transparent(), back.shielded()), (90, 7_351 + 2 * 72, false));
+        let t_addr = keys::t_address(&keys);
+        assert!(back.t_inputs[0].authorized(&t_addr, &tx.id()));
+        assert!(!back.t_inputs[0].authorized(&[0; 64], &tx.id()), "another address");
+        assert!(!back.t_inputs[0].authorized(&t_addr, &[0; 64]), "another transaction");
+
+        let mut resigned = payment();
+        resigned.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [6; 32]);
+        assert_eq!(resigned.id(), tx.id(), "a fresh signature leaves the ID alone");
+        let mut redirected = payment();
+        redirected.t_outputs[0].t_addr = [0; 64];
+        assert_ne!(redirected.id(), tx.id());
+        assert!(!redirected.t_inputs[0].authorized(&t_addr, &redirected.id()), "the outputs are signed");
+    }
+
+    #[test]
+    fn bad_transparent_shapes_are_refused() {
+        let spoiled = |spoil: fn(&mut Tx)| {
+            let mut tx = payment();
+            spoil(&mut tx);
+            Tx::decode(&tx.encode()).is_none()
+        };
+        assert!(spoiled(|tx| tx.proof = vec![1]), "a proof with nothing shielded");
+        assert!(spoiled(|tx| tx.t_inputs.clear()), "nothing spent");
+        assert!(spoiled(|tx| tx.t_inputs.push(payment().t_inputs.remove(0))), "the same output twice");
+        assert!(spoiled(|tx| tx.t_outputs[0].value = u64::MAX), "a total that overflows");
+        assert!(spoiled(|tx| tx.t_inputs = (0..273).map(|i| TInput { index: i, ..input() }).collect()), "over the cap");
+        assert!(!spoiled(|tx| tx.t_inputs = (0..272).map(|i| TInput { index: i, ..input() }).collect()));
+
+        let mut mixed = tx();
+        mixed.t_outputs = payment().t_outputs;
+        assert!(Tx::decode(&mixed.encode()).is_some(), "unshielding");
+        mixed.proof.clear();
+        assert!(Tx::decode(&mixed.encode()).is_none(), "notes without a proof");
     }
 
     #[test]

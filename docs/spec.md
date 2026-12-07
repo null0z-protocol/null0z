@@ -8,7 +8,9 @@ Where the owner left a choice open, the rule "most secure option, even if slower
 A proof-of-work cryptocurrency with:
 
 - Bitcoin's economics.
-- Monero-grade, always-on privacy: sender, receiver and amount hidden in every transaction.
+- Monero-grade privacy as the default: sender, receiver and amount hidden in every shielded transaction. A
+  transparent pool, public like Bitcoin, is optional (see Transparent pool), so exchanges and auditors can take
+  part.
 - NIST category 5 post-quantum security (the level of ML-DSA-87) everywhere consensus or long-term privacy depends
   on it.
 - No elliptic-curve cryptography in any consensus or privacy component.
@@ -18,7 +20,7 @@ user's own device. There is no delegated or third-party proving.
 
 ## Monetary policy
 
-- 300-second block target (provisional: chosen so blocks can carry proofs of about 0.5 MB; see Capacity).
+- 300-second block target (provisional: chosen so blocks can carry proofs of about 1 MB; see Capacity).
   Bitcoin's schedule is kept in time, not in blocks: everything per block is Bitcoin's halved. 25-coin initial
   subsidy, halving every 420,000 blocks (about 4 years), 10^-8 smallest unit, 200-block coinbase maturity (about
   16.7 hours, as Bitcoin's 100 blocks).
@@ -58,6 +60,13 @@ user's own device. There is no delegated or third-party proving.
   Grover steps. Proven quantum bounds for Fiat-Shamir (quantum random oracle model) currently lose a square
   root, so the proven floor is 128-bit query security; that the depth-limited cost matches AES-256 rests on
   Grover being the best attack, which the external cryptographers must confirm.
+- The target has two parts, which are not added together. Algebraic soundness: every term of the proof system's
+  report at or above 257 bits, so their sum is under 2^-256 per query (WHIR asked for level 260 gives 257.8).
+  Hashing: SHAKE256 with 512-bit digests, rated at 256 collision bits. A report that adds the hash as a 2^-256
+  term reads 255.6; that is the hash's rating counted as a per-query error, and longer digests would not change
+  it, because SHAKE256's 512-bit capacity caps collisions at 2^256 queries (`benchmarks.md`).
+  The published Fiat-Shamir theorem for hash-based proofs carries a constant of 3.5 on the hash term, so the
+  proven work to forge is 2^255; the best known attack, a collision, is 2^256 (`benchmarks.md`).
 - Domain separation: every hash is TupleHash256 with a fixed tag (cm, nf, rho, owner, node, enc, block) as its
   customization string; parts are length-encoded so they cannot run together. Implemented in `crates/hash`.
   Tree nodes and nullifiers hash two 64-byte digests: they use `pair`, plain cSHAKE256 with the tag and no length
@@ -97,7 +106,8 @@ already needs the shared secret. Cost: one decapsulation per output per active a
 
 Public fields: version (2 B), anchor (64 B), `not_before` (8 B, see Swaps), reveal (32 B, see Swaps), nullifiers
 (64 B each), output commitments (64 B each), output ciphertexts (2,273 B each: ML-KEM 1,568 + sealed note 705),
-fee (8 B, public), proof. The signature is a private witness and is never published. The transaction ID hashes every
+fee (8 B, public), transparent inputs and outputs (see Transparent pool), proof. The signature is a private witness
+and is never published. The transaction ID hashes every
 field but the proof, together with the network name, so a transaction is valid on one chain only. ML-DSA signs the
 ID with the fixed context string "coin-tx", so a spend key's signature can never be taken for anything else.
 
@@ -124,7 +134,9 @@ can never be spent. Positions are range-checked below 2^40.
 And for the whole transaction:
 
 - Each output value is in [0, 2^64).
-- Inputs = outputs + fee, checked as integers with explicit carries (no field wraparound).
+- Inputs + `t_in` = outputs + `t_out` + fee, checked as integers with explicit carries (no field wraparound).
+  `t_in` and `t_out` are the public totals of the transparent inputs and outputs, zero in a fully shielded
+  transaction.
 - Each output's `rho = hash(rho, first nullifier, output index)`, so nullifiers are unique.
 - Standard shapes only: 2 inputs and 2 outputs, 4 and 4, or 16 and 16 (provisional, set with benchmarks), padded
   with dummy inputs and zero-value outputs, so the shape says little.
@@ -145,7 +157,8 @@ Plonky3, Binius and Stwo; choose the fastest that meets the soundness target.
   computed the same way in every version, so a note can never be spent once in each.
 - Coins move to a newer version by a migration transaction, proven under the new version against the old tree,
   which reveals the amount moved.
-- Consensus keeps a public balance per pool: coinbase paid in, plus migrations in, minus fees and migrations out.
+- Consensus keeps a public balance per pool: coinbase paid in, plus migrations and transparent coins in, minus
+  fees, migrations and transparent coins out.
   A block that would drive any pool below zero is invalid. Coins forged in a pool by a soundness bug can therefore
   never leave it, and the attempt shows.
 - After a break of a version's cryptography (for example ML-DSA), a consensus height is set after which that
@@ -162,20 +175,84 @@ Plonky3, Binius and Stwo; choose the fastest that meets the soundness target.
   collides with someone else's note.
 - Coinbase commitments enter the tree only at height + 200, which enforces maturity even though spends are private.
 
+## Transparent pool (optional privacy)
+
+Added 2026-12-07 by the owner's decision: with privacy forced on every transaction, no exchange could list the
+coin. The model is Zcash's: two pools, coins move between them in the open.
+
+- A transparent output is a value (8 B) and a transparent address (64 B). Unspent ones are a public set, as in
+  Bitcoin; the set's total is the transparent pool's balance, exact and checkable by anyone.
+- Transparent address `t_addr = hash(t_addr, hash of an ML-DSA-87 public key, hash of an SLH-DSA public key)`. The
+  keys are derived from the seed for this use and are never the shielded spend keys, so a transparent payment says
+  nothing about a wallet's shielded notes. Committing to both keys keeps the SLH-DSA fallback of the owner tag.
+- A transparent input names the output it spends (transaction ID 64 B, index 4 B) and carries the ML-DSA-87 public
+  key (2,592 B), the hash of the other key (64 B) and a signature over the transaction ID (4,627 B), context
+  string "coin-transparent": about 7,350 bytes. After a break of ML-DSA a consensus height switches transparent
+  spends to SLH-DSA, as for shielded ones.
+- One transaction format. A transaction may have transparent inputs and outputs, shielded ones, or both:
+  - Transparent only: no proof. Inputs = outputs + fee, checked by every node directly.
+  - Shielding (transparent in, notes out) and unshielding (notes in, transparent out): the proof's balance takes
+    the public totals `t_in` and `t_out`. The amounts crossing are public; which notes are involved is not.
+- Standard shapes apply to the shielded part only. A transparent payment is about 7.5 KB.
+- The transaction ID covers everything but the proof and the transparent signatures, so a signature made again
+  does not change the ID that later inputs name.
+- A transparent input spends an output from an earlier block, never one made in its own block, so a block's
+  transactions can be checked in any order. A chain of payments takes a block each.
+
+Rules that keep the shielded pool the main one (where this differs from Zcash):
+
+- Coinbase is shielded only. Every coin is born hidden and reaches a transparent address only by a deliberate
+  unshielding. (Zcash began the other way round: coinbase had to be transparent.)
+- At most 2,000,000 bytes of a block (a tenth, provisional) may be transparent inputs and outputs: about 260
+  transparent payments a block, enough for exchange deposits and withdrawals, too little to become the everyday
+  rail. The other nine tenths can only be filled by shielded transactions.
+- No discount for giving up privacy: a transaction with a transparent input or output pays at least the fee of
+  the smallest shielded shape, whatever its size (relay rule, with the fee steps).
+- One shielded pool from genesis, entered and left only through these public crossings, with standard shapes
+  and fee steps. Zcash carries three shielded pools and variable shapes.
+- Notes are sealed with ML-KEM-1024. Zcash seals notes with elliptic-curve key agreement, so its shielded history
+  can be recorded now and opened by a quantum computer later; this chain's cannot.
+- Dandelion++ and Tor/I2P for every transaction, transparent ones included (see Network).
+
+Where this is not better than Zcash yet: a Zcash shielded payment is a few kilobytes and takes seconds; here it
+is 1 to 2 MB and 12 to 19 seconds, so the block holds few of them until proofs are aggregated. A small shielded
+set is weak privacy whatever the rules, so shielded capacity stays the main engineering goal.
+
+What it costs, stated plainly:
+
+- Transparent coins have a public history: they can be traced, clustered by address reuse and refused by a
+  recipient. Only shielded coins are fungible.
+- Every coin used transparently is one fewer in the shielded set. On Zcash most activity stayed transparent and
+  the shielded set stayed small for years.
+- Crossing links: shielding an amount and unshielding the same amount soon after connects the two transparent
+  addresses by amount and timing.
+
+Wallet rules, to keep the default private:
+
+- The address a wallet shows is shielded. A transparent address is shown only when asked for, labelled as public.
+- Coins received transparently are shielded before they are spent to anyone else, unless the user sends from the
+  transparent balance on purpose.
+- Wallets warn before unshielding an amount equal or close to one recently shielded, and suggest waiting.
+- An address is used once; wallets derive a new one per request.
+
+Disclosure without the transparent pool stays available: a view key shows an auditor one address's incoming
+notes.
+
 ## Blocks
 
 - `Header.txs` commits to the full wire bytes of every transaction, proofs included, so a block with a corrupted
   proof has a different ID from the honest one and cannot get the honest block refused.
 - 20,000,000 bytes per block, proofs included (provisional): 10 times Bitcoin's data rate, about 67 KB/s per peer,
-  2.1 TB a year with every proof kept. Set again once a whole proof is measured.
+  2.1 TB a year with every proof kept. Set again once the real spend circuit is proven in zero knowledge.
 - A block must verify (every proof in it) in a small fraction of the 300 seconds, or slow verification raises the
   orphan rate and favours large miners. Block size is lowered if measured verification time requires it.
 - At launch every transaction keeps its own proof in the block and nodes verify each one. There is no recursive
   aggregation: it would add a recursion circuit to audit (threat 1) and put a proving race on the mining path.
   Throughput is set by the measured proof size; aggregation can come later as its own audited proof version.
 - Nodes check nullifiers against the spent set and append commitments.
-- Without its proof a 2-input, 2-output transaction is 4,918 B; with a proof of about 0.5 MB (WHIR, `benchmarks.md`),
-  a block holds about 35 to 40 transactions. The number is known once proofs are measured.
+- Without its proof a 2-input, 2-output transaction is 4,918 B; with a proof of about 1.07 MB (a whole proof over
+  WHIR, measured on a Keccak-only stand-in, not yet zero-knowledge: `benchmarks.md`), a block holds about 18
+  transactions. Zero knowledge adds about 1 MB (measured on the commitment alone), which would make it 8 to 10. The number is known once the real spend circuit is proven.
 - The nullifier set grows at most ~5.6 GB per year and is never pruned.
 - Validating nodes keep the tree frontier, nullifier set and headers. Archive nodes keep ciphertexts for scanning.
 
@@ -221,8 +298,8 @@ which rely on elliptic curves.
 Each proof costs about the same whether its transaction pays one person or fifteen, so capacity is counted in
 payments, not transactions.
 
-- Wallets batch: an exchange, pool or merchant paying many people uses one 16-output transaction. At about 0.5 MB a
-  proof and 20 MB blocks, five payments per transaction on average would mean roughly 50,000 payments a day.
+- Wallets batch: an exchange, pool or merchant paying many people uses one 16-output transaction. At about 1 MB a
+  proof and 20 MB blocks, five payments per transaction on average would mean roughly 26,000 payments a day.
 - Payment channels (later, its own design): two parties lock coins once with the existing hash and time locks, pay
   each other off chain as often as they like, and settle once.
 - The proof-version upgrade path lets a smaller proof system replace this one later without a reset.
@@ -282,7 +359,8 @@ payments, not transactions.
    proof version; `nk` as a second, hash-based spend secret.
 4. Chain analysis and network observers: full-chain membership (no decoys), standard shapes, unlinkable
    subaddresses, Dandelion++, Tor/I2P.
-5. Adoption: slowness pushing users to custodial services shrinks the anonymity set.
+5. Adoption: slowness pushing users to custodial services or to the transparent pool shrinks the anonymity set.
+   Wallets shield by default; shielded capacity (proof size, aggregation) stays the main engineering goal.
 
 ## Roadmap
 
@@ -345,7 +423,13 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | Capacity by batching and later payment channels | One proof pays up to 15 people |
 | 2026-12-07 | Governance off chain; miner signaling; private non-binding polls later | Safest for a coin whose top threat is inflation |
 | 2026-12-07 | No development fund in consensus; donations and grants | Keeps Bitcoin's economics and no pre-mine |
+| 2026-12-07 | Optional privacy: a transparent pool beside the shielded one, as Zcash; shielded is the wallet default | Owner chose: with forced privacy the coin could not be listed. Costs a smaller anonymity set |
+| 2026-12-07 | Coinbase shielded only; transparent bytes capped at a tenth of a block (provisional); no fee discount for transparent | Owner asked for privacy better than Zcash's: keeps the shielded pool the main one |
 | 2026-12-06 | Proof system: Plonky3, Goldilocks degree-5 extension (provisional) | Only one of three that can reach 256 proven bits (`docs/benchmarks.md`) |
 | 2026-12-06 | OPEN: per-transaction proofs are about 4 MB at the target; blocks are 800 KB | Owner to choose: recursion, bigger blocks, conjectured soundness, narrower circuit |
 | 2026-12-06 | Recursion studied: does not fit the rules today (`docs/recursion.md`) | Tools lack SHAKE and 256-bit fields; narrow proofs still about 0.6 MB; in-proof Keccak too slow |
 | 2026-12-06 | WHIR measured: about 0.35-0.65 MB at 256 proven bits, about 7x smaller than FRI (`docs/benchmarks.md`) | Commitment alone; a whole proof is unmeasured |
+| 2026-12-06 | Whole proof over WHIR measured: about 1 MB at 256 proven bits (0.94 to 1.45 MB), 12 to 19 s to prove (`docs/benchmarks.md`) | Twice the estimate: a 20 MB block holds about 18 transactions, not 35 to 40. Not yet zero-knowledge; Keccak-only stand-in |
+| 2026-12-06 | Zero knowledge measured on the commitment (hiding WHIR): adds 0.9 to 1.3 MB at 256 proven bits (`docs/benchmarks.md`) | A private proof is about 2 to 2.4 MB (estimate): a 20 MB block holds 8 to 10 transactions. Honest-verifier only; the library's hiding proof is unfinished |
+| 2026-12-06 | Soundness target stated in two parts: algebraic terms at 257 bits or more, hash at 256 collision bits; digests stay 512 bits | The 255.6-bit report reading is an accounting artefact; SHAKE256's capacity caps any digest length at 256 bits (`docs/benchmarks.md`) |
+| 2026-12-06 | OPEN: block limit against capacity now that proofs are about 1 MB | Owner to choose: keep 20 MB (about 18 transactions a block), raise it, or wait for the real circuit |

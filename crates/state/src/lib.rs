@@ -2,13 +2,17 @@
 //! "Proof versions"). A block is checked against every rule before anything changes, so a rejected block leaves the
 //! state as it was.
 //!
+//! Transparent coins (spec: "Transparent pool") are a public set of unspent outputs. A transparent input must spend
+//! one that was there before its block, so a block's transactions can be checked in any order.
+//!
 //! Not here yet: reorganizations (going back to a fork point needs block storage), the RandomX hash (passed in as
-//! `work`) and proof verification (passed in as `proof_ok` until the proof system exists).
+//! `work`) and proof verification (passed in as `proof_ok` until the proof system exists), and the
+//! height that switches transparent spends to SLH-DSA.
 
 use chain::Header;
 use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
-use std::collections::{HashSet, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use tree::Tree;
 use tx::Tx;
 
@@ -23,7 +27,7 @@ pub struct Block {
     pub header: Header,
     /// The mining reward.
     pub coinbase: Coinbase,
-    /// The private transactions.
+    /// The transactions.
     pub txs: Vec<Tx>,
 }
 
@@ -63,6 +67,14 @@ pub enum Reject {
     Early,
     /// A transaction proof that does not verify.
     Proof,
+    /// A transparent input that names no unspent output, or one spent twice in this block.
+    Unspent,
+    /// A transparent input without its owner's key and signature.
+    Signature,
+    /// A transaction with nothing shielded whose inputs are not its outputs plus its fee.
+    Balance,
+    /// More transparent bytes than a block may hold.
+    Transparent,
     /// Fees, or the coinbase, do not add up.
     Coinbase,
     /// The shielded pool would pay out more than it holds: forged coins trying to leave.
@@ -82,6 +94,7 @@ pub struct State {
     maturing: VecDeque<(u64, Vec<Digest>)>,
     history: VecDeque<(u64, u64)>,
     pool: u64,
+    unspent: HashMap<(Digest, u32), (u64, Digest)>,
 }
 
 impl Default for State {
@@ -95,6 +108,7 @@ impl Default for State {
             maturing: VecDeque::new(),
             history: VecDeque::new(),
             pool: 0,
+            unspent: HashMap::new(),
         }
     }
 }
@@ -118,10 +132,23 @@ impl State {
         &self.tree
     }
 
-    /// Coins the shielded pool holds, by public accounting: coinbase paid in, fees paid out.
+    /// Coins the shielded pool holds, by public accounting: coinbase and transparent coins paid in, fees and
+    /// transparent coins paid out.
     #[must_use]
     pub fn pool(&self) -> u64 {
         self.pool
+    }
+
+    /// The value and `t_addr` of transparent output `index` of transaction `tx`, if it is unspent.
+    #[must_use]
+    pub fn unspent(&self, tx: &Digest, index: u32) -> Option<(u64, Digest)> {
+        self.unspent.get(&(*tx, index)).copied()
+    }
+
+    /// Coins the transparent pool holds: the total of the unspent outputs.
+    #[must_use]
+    pub fn transparent(&self) -> u64 {
+        self.unspent.values().map(|&(value, _)| value).sum()
     }
 
     /// The difficulty the next block must carry.
@@ -131,7 +158,8 @@ impl State {
     }
 
     /// Checks `block` against every rule and, only if all hold, applies it. `work` is the block's RandomX hash;
-    /// `proof_ok` verifies a transaction's proof; `now` is this node's clock.
+    /// `proof_ok` verifies a transaction's proof, given `t_in`, the total of its transparent inputs; `now` is this
+    /// node's clock.
     ///
     /// # Errors
     /// The first rule the block breaks; the state is then unchanged.
@@ -140,7 +168,7 @@ impl State {
         block: &Block,
         work: &[u8; 32],
         now: u64,
-        proof_ok: impl Fn(&Tx) -> bool,
+        proof_ok: impl Fn(&Tx, u64) -> bool,
     ) -> Result<(), Reject> {
         let h = &block.header;
         let times: Vec<u64> = self.history.iter().map(|&(time, _)| time).collect();
@@ -152,17 +180,34 @@ impl State {
         check(chain::meets(work, h.difficulty), Reject::Work)?;
         check(h.txs == block.txs_root(), Reject::Txs)?;
 
-        let mut spent = HashSet::new();
+        let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
+        check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
+        let (mut spent, mut t_spent, mut pool) = (HashSet::new(), HashSet::new(), self.pool);
         for tx in &block.txs {
-            check(self.anchors.contains(&tx.anchor), Reject::Anchor)?;
             check(tx.nullifiers.iter().all(|nf| !self.spent.contains(nf) && spent.insert(*nf)), Reject::Spent)?;
             check(tx.not_before <= h.height, Reject::Early)?;
-            check(proof_ok(tx), Reject::Proof)?;
+            let (id, mut t_in) = (tx.id(), 0u64);
+            for input in &tx.t_inputs {
+                let outpoint = (input.tx, input.index);
+                let &(value, t_addr) = self.unspent.get(&outpoint).ok_or(Reject::Unspent)?;
+                check(t_spent.insert(outpoint), Reject::Unspent)?;
+                check(input.authorized(&t_addr, &id), Reject::Signature)?;
+                t_in = t_in.checked_add(value).ok_or(Reject::Balance)?;
+            }
+            let out = tx.t_out() + tx.fee; // `Tx::decode` checked that it fits
+            if tx.shielded() {
+                check(self.anchors.contains(&tx.anchor), Reject::Anchor)?;
+                check(proof_ok(tx, t_in), Reject::Proof)?;
+            } else {
+                check(t_in == out, Reject::Balance)?;
+            }
+            // The proof shows notes in + `t_in` = notes out + `t_out` + fee, so this is what the notes gained.
+            pool = pool.checked_add(t_in).and_then(|pool| pool.checked_sub(out)).ok_or(Reject::Pool)?;
         }
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;
         check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees), Reject::Coinbase)?;
         let paid = money::subsidy(h.height) + fees; // what `valid` just confirmed the coinbase pays
-        let pool = self.pool.checked_sub(fees).ok_or(Reject::Pool)?.checked_add(paid).ok_or(Reject::Pool)?;
+        let pool = pool.checked_add(paid).ok_or(Reject::Pool)?;
 
         let due = self.maturing.front().is_some_and(|&(at, _)| at == h.height);
         let matured = if due { self.maturing.front().map_or(0, |(_, cms)| cms.len()) } else { 0 };
@@ -180,6 +225,13 @@ impl State {
         let rewards = block.coinbase.rewards.iter().map(|r| r.output.cm).collect();
         self.maturing.push_back((coinbase::matures_at(h.height), rewards));
         self.spent.extend(spent);
+        for outpoint in &t_spent {
+            self.unspent.remove(outpoint);
+        }
+        for tx in &block.txs {
+            let id = tx.id();
+            self.unspent.extend((0u32..).zip(&tx.t_outputs).map(|(i, out)| ((id, i), (out.value, out.t_addr))));
+        }
         self.anchors.push_back(self.tree.root());
         if self.anchors.len() > ANCHORS {
             self.anchors.pop_front();
@@ -237,7 +289,7 @@ mod tests {
     }
 
     fn apply(state: &mut State, b: &Block) -> Result<(), Reject> {
-        state.apply(b, &WORK, b.header.time, |_| true)
+        state.apply(b, &WORK, b.header.time, |_, _| true)
     }
 
     /// Builds the next block with `txs` and applies it.
@@ -262,9 +314,137 @@ mod tests {
             reveal: [0; 32],
             nullifiers: nullifiers.to_vec(),
             outputs: vec![send(&note(nullifiers[0][0]), &to, [3; 32]), send(&note(nullifiers[1][0]), &to, [3; 32])],
+            t_inputs: vec![],
+            t_outputs: vec![],
             fee,
             proof: vec![1],
         }
+    }
+
+    /// The transparent key pairs of address `index`, made once: SLH-DSA key generation is slow.
+    fn t_keys(index: usize) -> &'static keys::Spend {
+        static KEYS: std::sync::LazyLock<[keys::Spend; 2]> =
+            std::sync::LazyLock::new(|| [keys::transparent(&MINER, 0), keys::transparent(&MINER, 1)]);
+        &KEYS[index]
+    }
+
+    fn pays(value: u64, to: usize) -> tx::TOutput {
+        tx::TOutput { value, t_addr: keys::t_address(t_keys(to)) }
+    }
+
+    /// Notes become transparent coins: the transaction of `spend` with transparent outputs.
+    fn unshield(state: &State, nullifier: u8, t_outputs: Vec<tx::TOutput>, fee: u64) -> Tx {
+        Tx { t_outputs, ..spend(state, [[nullifier; 64], [nullifier + 1; 64]], fee) }
+    }
+
+    /// Spends transparent outputs of address 0, each given as (transaction, index), signed by its owner.
+    fn pay(state: &State, from: &[(Digest, u32)], t_outputs: Vec<tx::TOutput>, fee: u64) -> Tx {
+        let keys = t_keys(0);
+        let input = |&(tx, index): &(Digest, u32)| tx::TInput {
+            tx,
+            index,
+            key: *keys.ml_dsa.verification_key.as_ref(),
+            other: keys::t_other(keys),
+            signature: [0; keys::T_SIGNATURE],
+        };
+        let mut tx = Tx {
+            nullifiers: vec![],
+            outputs: vec![],
+            t_inputs: from.iter().map(input).collect(),
+            t_outputs,
+            proof: vec![],
+            ..spend(state, [[0; 64]; 2], fee)
+        };
+        let signature = keys::t_sign(keys, &tx.id(), [4; 32]);
+        tx.t_inputs.iter_mut().for_each(|input| input.signature = signature);
+        tx
+    }
+
+    /// A chain with 100 transparent coins at address 0, in output 0 of the returned transaction.
+    fn funded() -> (State, Digest) {
+        let mut state = State::default();
+        grow(&mut state, 2);
+        let tx = unshield(&state, 1, vec![pays(100, 0)], 5);
+        let id = tx.id();
+        next(&mut state, vec![tx]).unwrap();
+        (state, id)
+    }
+
+    #[test]
+    fn coins_cross_between_the_pools_in_the_open() {
+        let (mut state, id) = funded();
+        let mined = subsidy(1) + subsidy(2);
+        assert_eq!((state.transparent(), state.pool()), (100, mined - 100), "fees stay with the miner's notes");
+        assert_eq!(state.unspent(&id, 0), Some((100, keys::t_address(t_keys(0)))));
+
+        let pay_tx = pay(&state, &[(id, 0)], vec![pays(60, 1), pays(30, 0)], 10);
+        let paid = pay_tx.id();
+        next(&mut state, vec![pay_tx]).unwrap();
+        assert_eq!((state.transparent(), state.pool()), (90, mined + subsidy(3) - 90));
+        assert_eq!(state.unspent(&id, 0), None);
+        assert_eq!(state.unspent(&paid, 1).unwrap().0, 30);
+
+        // Shielding: address 0's 30 go back into notes. The proof would bind `t_in`; here it is handed to `proof_ok`.
+        let mut shield = pay(&state, &[(paid, 1)], vec![], 1);
+        let notes = spend(&state, [[8; 64], [9; 64]], 1);
+        (shield.nullifiers, shield.outputs, shield.proof) = (notes.nullifiers, notes.outputs, notes.proof);
+        shield.t_inputs[0].signature = keys::t_sign(t_keys(0), &shield.id(), [4; 32]);
+        let b = block(&state, vec![shield]);
+        assert_eq!(state.apply(&b, &WORK, b.header.time, |_, t_in| t_in != 30), Err(Reject::Proof));
+        state.apply(&b, &WORK, b.header.time, |_, t_in| t_in == 30).unwrap();
+        assert_eq!((state.transparent(), state.pool()), (60, mined + subsidy(3) + subsidy(4) - 60));
+    }
+
+    #[test]
+    fn transparent_spends_need_an_unspent_output_and_its_owner() {
+        let (mut state, id) = funded();
+        let refused = |state: &State, tx: Tx| next(&mut state.clone(), vec![tx]).unwrap_err();
+        assert_eq!(refused(&state, pay(&state, &[(id, 1)], vec![pays(90, 1)], 10)), Reject::Unspent);
+        assert_eq!(refused(&state, pay(&state, &[(id, 0)], vec![pays(91, 1)], 10)), Reject::Balance, "coins made");
+        assert_eq!(refused(&state, pay(&state, &[(id, 0)], vec![pays(89, 1)], 10)), Reject::Balance, "coins lost");
+
+        let mut unsigned = pay(&state, &[(id, 0)], vec![pays(90, 1)], 10);
+        unsigned.t_outputs[0].value = 80;
+        unsigned.fee = 20;
+        assert_eq!(refused(&state, unsigned), Reject::Signature, "changed after signing");
+        let mut thief = pay(&state, &[(id, 0)], vec![pays(90, 1)], 10);
+        let keys = t_keys(1);
+        (thief.t_inputs[0].key, thief.t_inputs[0].other) =
+            (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(keys));
+        thief.t_inputs[0].signature = keys::t_sign(keys, &thief.id(), [4; 32]);
+        assert_eq!(refused(&state, thief), Reject::Signature, "another address's key");
+
+        let (a, b) = (pay(&state, &[(id, 0)], vec![pays(90, 1)], 10), pay(&state, &[(id, 0)], vec![pays(95, 1)], 5));
+        assert_eq!(next(&mut state.clone(), vec![a, b]), Err(Reject::Unspent), "twice in one block");
+        let first = pay(&state, &[(id, 0)], vec![pays(90, 0)], 10);
+        let chained = pay(&state, &[(first.id(), 0)], vec![pays(80, 1)], 10);
+        assert_eq!(next(&mut state.clone(), vec![first, chained]), Err(Reject::Unspent), "made in this block");
+
+        let honest = pay(&state, &[(id, 0)], vec![pays(90, 1)], 10);
+        next(&mut state, vec![honest]).unwrap();
+        assert_eq!(refused(&state, pay(&state, &[(id, 0)], vec![pays(90, 1)], 10)), Reject::Unspent, "spent");
+    }
+
+    #[test]
+    fn a_block_holds_a_tenth_in_transparent_bytes() {
+        let mut state = State::default();
+        grow(&mut state, 2);
+        let before = state.clone();
+        let outputs = |nullifier| unshield(&before, nullifier, (0..14_000).map(|_| pays(0, 0)).collect(), 0);
+        assert!(2 * outputs(1).transparent() > tx::TRANSPARENT);
+        assert_eq!(next(&mut state, vec![outputs(1), outputs(3)]), Err(Reject::Transparent));
+        next(&mut state, vec![outputs(1)]).unwrap();
+    }
+
+    #[test]
+    fn unshielding_cannot_take_more_than_the_pool_holds() {
+        let mut state = State::default();
+        grow(&mut state, 2);
+        let all = state.pool();
+        assert_eq!(next(&mut state.clone(), vec![unshield(&state, 1, vec![pays(all, 0)], 1)]), Err(Reject::Pool));
+        let most = unshield(&state, 1, vec![pays(all - 1, 0)], 1);
+        next(&mut state, vec![most]).unwrap();
+        assert_eq!((state.transparent(), state.pool()), (all - 1, subsidy(3) + 1));
     }
 
     #[test]
@@ -298,9 +478,9 @@ mod tests {
             assert_eq!(apply(&mut state, &bad), Err(why));
             assert_eq!((state.height(), state.tip(), state.pool()), before);
         }
-        assert_eq!(state.apply(&good, &[0xff; 32], good.header.time, |_| true), Err(Reject::Work));
+        assert_eq!(state.apply(&good, &[0xff; 32], good.header.time, |_, _| true), Err(Reject::Work));
         assert_eq!(
-            state.apply(&good, &WORK, good.header.time - 10_000, |_| true),
+            state.apply(&good, &WORK, good.header.time - 10_000, |_, _| true),
             Err(Reject::Time),
             "from the future"
         );
@@ -354,7 +534,7 @@ mod tests {
         assert_eq!(next(&mut state, vec![early]), Err(Reject::Early));
         let tx = spend(&state, [[1; 64], [2; 64]], 1);
         let b = block(&state, vec![tx]);
-        assert_eq!(state.apply(&b, &WORK, b.header.time, |_| false), Err(Reject::Proof));
+        assert_eq!(state.apply(&b, &WORK, b.header.time, |_, _| false), Err(Reject::Proof));
     }
 
     #[test]

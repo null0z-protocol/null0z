@@ -35,6 +35,10 @@ pub enum Tag {
     Inner,
     /// Commitment to a block's coinbase and transactions, proofs included.
     Txs,
+    /// Transparent address `t_addr`, from the hashes of its two public keys.
+    TAddr,
+    /// A transparent public key as its address commits to it.
+    TKey,
 }
 
 /// Hashes `parts` under `tag`.
@@ -72,6 +76,8 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Tx    => b"tx",
         Tag::Inner => b"inner",
         Tag::Txs   => b"txs",
+        Tag::TAddr => b"t_addr",
+        Tag::TKey  => b"t_key",
     }
 }
 

@@ -1076,6 +1076,7 @@ dependencies = [
  "keys",
  "libcrux-ml-kem",
  "note",
+ "tx",
  "zeroize",
 ]
 

@@ -253,7 +253,16 @@ notes.
   Throughput is set by the measured proof size; aggregation can come later as its own audited proof version.
 - Nodes check nullifiers against the spent set and append commitments.
 - A block on the wire: the header's fields in order (226 B), then the coinbase and each transaction, each after
-  its length as a `u32`. A node keeps blocks in one file that only grows, each after its RandomX hash.
+  its length as a `u32`. A node keeps blocks in numbered files that only grow, each block after its RandomX hash.
+- A node prunes by default. A block it has verified is needed again only to undo a reorganization or to serve a
+  peer, so a node keeps the last 2,016 blocks (about a week; at most about 40 GB when every block is full) and,
+  for older ones, only what they left behind: the state, and the headers of the active chain. About once a day
+  (every 288 blocks) it writes a snapshot (state, the undo data of the last 2,016 blocks, the headers it holds),
+  then deletes the block files with nothing newer than that. Restarting reads the snapshot and checks only the
+  blocks after it. An archive node (a setting) deletes nothing; a new node needs one to verify the chain from
+  its first block, so the network depends on some existing, as Bitcoin's and Monero's do. Without pruning, full
+  blocks would add about 2.1 TB a year, nearly all of it proofs. Open: the state itself (the nullifier set
+  above all) is held in memory and written whole, which needs a database before it is large.
 - Without its proof a 2-input, 2-output transaction is 4,918 B; with a proof of about 1.07 MB (a whole proof over
   WHIR, measured on a Keccak-only stand-in, not yet zero-knowledge: `benchmarks.md`), a block holds about 18
   transactions. Zero knowledge adds about 1 MB (measured on the commitment alone), which would make it 8 to 10. The number is known once the real spend circuit is proven.
@@ -330,8 +339,13 @@ payments, not transactions.
 - The active chain is the valid chain with the most work, the largest sum of `Header.difficulty`; of two with equal
   work, the one a node saw first. A node keeps a block off the active chain if it is within the size limit, has
   the height, difficulty and time its own chain requires, and shows the work for that difficulty; it checks the
-  rest of the rules only when that chain becomes the heaviest (`crates/forks`). Open: a floor on a branch's work,
-  so that blocks at the low difficulty of the chain's early days cannot be stored cheaply.
+  rest of the rules only when that chain becomes the heaviest (`crates/forks`).
+- A node does not leave its chain more than 2,016 blocks back (about a week), whatever work the other chain
+  shows, and refuses a block that branches off below that. This is what lets it delete older blocks, and it
+  bounds how old a branch cheap blocks can be stored on. The cost: two nodes split for longer than that do not
+  rejoin by themselves, and a node away for longer must trust the chain it finds or check it from an archive
+  node. Provisional numbers (2,016 kept, a snapshot every 288), the owner's to change. Open: a floor on a
+  branch's work inside that week.
 - `Header.tree` must be the tree root after the block's matured rewards and its transactions' commitments are
   appended, so a header alone fixes the anchor a proof may use.
 - Grover's algorithm gives quantum miners no practical advantage, and difficulty adjusts.
@@ -444,3 +458,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Zero knowledge measured on the commitment (hiding WHIR): adds 0.9 to 1.3 MB at 256 proven bits (`docs/benchmarks.md`) | A private proof is about 2 to 2.4 MB (estimate): a 20 MB block holds 8 to 10 transactions. Honest-verifier only; the library's hiding proof is unfinished |
 | 2026-12-06 | Soundness target stated in two parts: algebraic terms at 257 bits or more, hash at 256 collision bits; digests stay 512 bits | The 255.6-bit report reading is an accounting artefact; SHAKE256's capacity caps any digest length at 256 bits (`docs/benchmarks.md`) |
 | 2026-12-06 | OPEN: block limit against capacity now that proofs are about 1 MB | Owner to choose: keep 20 MB (about 18 transactions a block), raise it, or wait for the real circuit |
+| 2026-12-07 | Nodes prune by default: the last 2,016 blocks kept, a snapshot every 288, archive as a setting (owner) | A block file that only grows reaches about 2.1 TB a year at full blocks. Brings a rule: no reorganization deeper than 2,016 blocks (provisional) |

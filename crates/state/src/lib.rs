@@ -19,10 +19,10 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use tree::Tree;
 use tx::Tx;
 
+mod saved;
+
 /// Consensus rules version a header must carry.
 pub const VERSION: u16 = 1;
-/// Bytes of a header on the wire.
-const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8;
 /// How many recent block-end roots a transaction may name as its anchor (about 16.7 hours).
 pub const ANCHORS: usize = 200;
 
@@ -48,10 +48,7 @@ impl Block {
     /// as a `u32`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        let (h, n) = (&self.header, |x: u64| x.to_le_bytes());
-        let (height, time, difficulty, nonce) = (n(h.height), n(h.time), n(h.difficulty), n(h.nonce));
-        let mut b =
-            [&h.version.to_le_bytes()[..], &height, &h.prev, &time, &difficulty, &h.tree, &h.txs, &nonce].concat();
+        let mut b = self.header.encode();
         for part in self.wire() {
             b.extend(u32::try_from(part.len()).unwrap_or(u32::MAX).to_le_bytes());
             b.extend(part);
@@ -63,11 +60,7 @@ impl Block {
     /// rules is for [`State::apply`] to judge.
     #[must_use]
     pub fn decode(mut b: &[u8]) -> Option<Block> {
-        let n = |b: &mut &[u8]| Some(u64::from_le_bytes(*tx::take(b)?));
-        let version = u16::from_le_bytes(*tx::take(&mut b)?);
-        let (height, prev, time, difficulty) = (n(&mut b)?, *tx::take(&mut b)?, n(&mut b)?, n(&mut b)?);
-        let (tree, txs, nonce) = (*tx::take(&mut b)?, *tx::take(&mut b)?, n(&mut b)?);
-        let header = Header { version, height, prev, time, difficulty, tree, txs, nonce };
+        let header = Header::decode(tx::take(&mut b)?);
         let coinbase = Coinbase::decode(part(&mut b)?)?;
         let mut txs = vec![];
         while !b.is_empty() {
@@ -276,7 +269,7 @@ impl State {
         check(h.difficulty == self.next_difficulty(), Reject::Difficulty)?;
         check(chain::meets(work, h.difficulty), Reject::Work)?;
         let wire = block.wire();
-        check(HEADER + wire.iter().map(|part| 4 + part.len()).sum::<usize>() <= tx::BLOCK, Reject::Size)?;
+        check(chain::HEADER + wire.iter().map(|part| 4 + part.len()).sum::<usize>() <= tx::BLOCK, Reject::Size)?;
         check(h.txs == root(&wire), Reject::Txs)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
@@ -564,6 +557,20 @@ mod tests {
         let big = |nf| Tx { proof: vec![1; tx::BLOCK / 2], ..spend(&state, [[nf; 64], [nf + 1; 64]], 0) };
         assert_eq!(next(&mut state.clone(), vec![big(1), big(3)]), Err(Reject::Size));
         next(&mut state.clone(), vec![big(1)]).unwrap();
+    }
+
+    #[test]
+    fn a_state_and_an_undo_are_saved_and_read_back() {
+        let (mut state, id) = funded();
+        let before = state.clone();
+        let b =
+            block(&state, vec![pay(&state, &[(id, 0)], vec![pays(95, 1)], 5), spend(&state, [[5; 64], [6; 64]], 0)]);
+        let undo = state.apply(&b, &WORK, b.header.time, |_, _| true).unwrap();
+        let bytes = state.encode();
+        assert!(State::decode(&bytes) == Some(state.clone()));
+        assert!(State::decode(&bytes[1..]).is_none() && State::decode(&[&bytes[..], &[0]].concat()).is_none());
+        state.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(state == before);
     }
 
     #[test]

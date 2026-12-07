@@ -1,4 +1,4 @@
-//! Every block a node knows, and which chain of them is the active one (spec: "Consensus").
+//! Every block a node knows, and which chain of them is the active one (spec: "Consensus", "Blocks").
 //!
 //! The active chain is the one with the most work: the largest sum of difficulty. A block is fully checked only when
 //! its chain becomes the heaviest, by taking the active chain back to the fork point and applying the other branch.
@@ -6,21 +6,29 @@
 //! show the work for that difficulty, so storing it costs its sender what mining it there would. Of two chains with
 //! equal work the one seen first stays.
 //!
-//! Blocks are kept in one file (`crates/store`), each after its RandomX hash; headers and what undoes each active
-//! block are held in memory. Opening the file again takes in every block in the order it first came.
+//! A node goes back at most `KEEP` blocks, so that is all it keeps: the blocks themselves (`crates/store`) and what
+//! undoes each one. About once a day it saves a snapshot (the state, the undo data and every header it holds) and
+//! deletes the block files it no longer needs, unless it is an archive node. Opening reads the snapshot and takes
+//! in the blocks that came after it.
 //!
-//! Not here yet: a state snapshot, so that opening does not check the whole chain again; a floor on a branch's
-//! work, so that cheap blocks cannot be stored on an old part of the chain; dropping undo data too deep to need.
-//! A block whose parent is not known is refused, for the peer-to-peer code to ask for the parent first.
+//! Not here yet: a floor on a branch's work, so that cheap blocks cannot be stored on a week-old part of the chain;
+//! a database for the state, which is held in memory and written whole. A block whose parent is not known is
+//! refused, for the peer-to-peer code to ask for the parent first.
 
 use chain::Header;
 use hash::Digest;
 use state::{Block, Reject, State, Undo};
-use std::collections::HashMap;
-use std::io::{self, ErrorKind};
-use std::path::Path;
-use store::Store;
-use tx::Tx;
+use std::collections::{HashMap, VecDeque};
+use std::fs::{self, File};
+use std::io::{self, ErrorKind, Write};
+use std::path::{Path, PathBuf};
+use store::{At, Store};
+use tx::{Tx, take};
+
+/// How many blocks back a node can leave its chain for a heavier one, and so how many it keeps: about a week.
+pub const KEEP: usize = if cfg!(test) { 12 } else { 2_016 };
+/// Blocks between snapshots: about a day.
+const EVERY: u64 = if cfg!(test) { 5 } else { 288 };
 
 /// Why a block was not taken.
 #[derive(Debug, PartialEq, Eq)]
@@ -31,38 +39,64 @@ pub enum Refused {
     Header,
     /// Its proof of work does not meet its difficulty.
     Work,
+    /// It is more than `KEEP` blocks below the tip, or its chain leaves the active one that far back.
+    Deep,
     /// Its chain had the most work, but one of the chain's blocks broke this rule. That block and those built on it
     /// in this chain are forgotten.
     Invalid(Reject),
-    /// The block file could not be written or read.
+    /// The block files or the snapshot could not be written or read.
     Disk(ErrorKind),
 }
 
 /// The block tree and the state at the tip of its heaviest valid chain.
 pub struct Forks {
+    dir: PathBuf,
+    archive: bool,
     state: State,
     store: Store,
     blocks: HashMap<Digest, Known>,
-    active: Vec<(Digest, Undo)>,
+    active: Vec<Digest>,
+    /// What undoes the last blocks of the active chain, at most `KEEP` of them.
+    undos: VecDeque<Undo>,
+    /// The state's height at the last snapshot.
+    saved: u64,
 }
 
 struct Known {
     header: Header,
     /// Sum of difficulty from genesis to this block.
     total: u128,
-    /// Where the block is in the file.
-    at: u64,
+    /// Where the block is in the block files, if its file has not been deleted.
+    at: At,
 }
 
 impl Forks {
-    /// Opens the block file at `path`, making it if it is not there, and takes in every block in it. `proof_ok` and
-    /// `now` are as for [`State::apply`].
+    /// Opens the node's directory, making it if it is not there: reads the snapshot, then takes in every block that
+    /// came after it. An archive node keeps every block file. `proof_ok` and `now` are as for [`State::apply`].
     ///
     /// # Errors
-    /// If the file cannot be opened or read, or holds something that is not a block.
-    pub fn open(path: &Path, now: u64, proof_ok: impl Fn(&Tx, u64) -> bool) -> io::Result<Forks> {
-        let (store, records) = Store::open(path)?;
-        let mut forks = Forks { state: State::default(), store, blocks: HashMap::new(), active: vec![] };
+    /// If the directory cannot be opened or read, or holds a snapshot or a block that does not parse.
+    pub fn open(dir: &Path, archive: bool, now: u64, proof_ok: impl Fn(&Tx, u64) -> bool) -> io::Result<Forks> {
+        fs::create_dir_all(dir)?;
+        let (from, state, undos, blocks) = match fs::read(dir.join("snapshot")) {
+            Ok(bytes) => snapshot(&bytes).ok_or(ErrorKind::InvalidData)?,
+            Err(e) if e.kind() == ErrorKind::NotFound => (0, State::default(), VecDeque::new(), HashMap::new()),
+            Err(e) => return Err(e),
+        };
+        let (mut active, mut at) = (vec![], state.tip());
+        while (active.len() as u64) < state.height()
+            && let Some(known) = blocks.get(&at)
+        {
+            active.push(at);
+            at = known.header.prev;
+        }
+        if active.len() as u64 != state.height() {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        active.reverse();
+        let (store, records) = Store::open(dir, from)?;
+        let (dir, saved) = (dir.to_path_buf(), state.height());
+        let mut forks = Forks { dir, archive, state, store, blocks, active, undos, saved };
         for at in records {
             let (block, work) = forks.read(at)?;
             if let Err(Refused::Disk(kind)) = forks.take(&block, work, Some(at), now, &proof_ok) {
@@ -82,7 +116,7 @@ impl Forks {
     /// work. Returns whether the tip changed. `proof_ok` and `now` are as for [`State::apply`].
     ///
     /// # Errors
-    /// Why the block was refused. The active chain is then as it was, unless the disk failed while changing it.
+    /// Why the block was refused. The active chain is then as it was, unless the disk failed.
     pub fn add(
         &mut self,
         block: &Block,
@@ -90,15 +124,19 @@ impl Forks {
         now: u64,
         proof_ok: impl Fn(&Tx, u64) -> bool,
     ) -> Result<bool, Refused> {
-        self.take(block, work, None, now, &proof_ok)
+        let changed = self.take(block, work, None, now, &proof_ok)?;
+        if self.state.height() >= self.saved + EVERY {
+            self.save().map_err(|e| Refused::Disk(e.kind()))?;
+        }
+        Ok(changed)
     }
 
-    /// `add`, for a block that is already in the file if `at` says where.
+    /// `add`, for a block that is already in the block files if `at` says where.
     fn take(
         &mut self,
         block: &Block,
         work: [u8; 32],
-        at: Option<u64>,
+        at: Option<At>,
         now: u64,
         proof_ok: &impl Fn(&Tx, u64) -> bool,
     ) -> Result<bool, Refused> {
@@ -120,10 +158,17 @@ impl Forks {
             self.store.append(&record).map_err(|e| Refused::Disk(e.kind()))?
         };
         self.blocks.insert(id, Known { header, total, at });
-        if total <= self.active.last().map_or(0, |(id, _)| self.blocks[id].total) {
+        if total <= self.active.last().map_or(0, |id| self.blocks[id].total) {
             return Ok(false);
         }
-        self.switch(id, now, proof_ok).map(|()| true)
+        self.switch(id, now, proof_ok)?;
+        self.undos.drain(..self.undos.len().saturating_sub(KEEP));
+        Ok(true)
+    }
+
+    /// The lowest height a node still holds blocks and undo data for.
+    fn floor(&self) -> u64 {
+        self.state.height().saturating_sub(KEEP as u64)
     }
 
     /// The work of the chain a block with this header extends, if the header is what that chain requires next.
@@ -133,6 +178,9 @@ impl Forks {
             None if h.height == 0 && self.blocks.is_empty() => (0, 0),
             None => return Err(Refused::Orphan),
         };
+        if height < self.floor() {
+            return Err(Refused::Deep);
+        }
         let mut past = vec![];
         let mut at = &h.prev;
         while past.len() <= chain::WINDOW
@@ -158,7 +206,7 @@ impl Forks {
                 return Err(Refused::Invalid(Reject::Prev));
             };
             let height = usize::try_from(known.header.height).unwrap_or(usize::MAX);
-            if self.active.get(height).is_some_and(|(id, _)| *id == at) {
+            if self.active.get(height) == Some(&at) {
                 break height + 1;
             }
             branch.push(at);
@@ -167,18 +215,27 @@ impl Forks {
             }
             at = known.header.prev;
         };
-        let old: Vec<Digest> =
-            self.active.drain(fork..).rev().map(|(id, undo)| (id, self.state.undo(undo)).0).collect();
-        let Err((bad, why)) = self.extend(branch.iter().rev(), now, proof_ok) else { return Ok(()) };
-        for (_, undo) in self.active.drain(fork..).rev() {
-            self.state.undo(undo);
+        if self.active.len() - fork > self.undos.len() {
+            return Err(Refused::Deep);
         }
+        let old: Vec<Digest> = self.active.drain(fork..).rev().collect();
+        self.undo(old.len());
+        let Err((bad, why)) = self.extend(branch.iter().rev(), now, proof_ok) else { return Ok(()) };
+        self.undo(self.active.len() - fork);
+        self.active.truncate(fork);
         let built_on_it = branch.iter().position(|id| *id == bad).map_or(0, |at| at + 1);
         self.forget(&branch[..built_on_it]);
         // Already checked once, so the proofs are not verified again. If the clock has gone back so far that an
         // old block is now from the future, or the disk fails, the chain stays shorter until a block arrives.
         let _ = self.extend(old.iter().rev(), now, &|_, _| true);
         Err(why)
+    }
+
+    /// Takes the last `blocks` blocks off the state.
+    fn undo(&mut self, blocks: usize) {
+        for undo in self.undos.drain(self.undos.len() - blocks..).rev() {
+            self.state.undo(undo);
+        }
     }
 
     fn forget(&mut self, ids: &[Digest]) {
@@ -197,30 +254,94 @@ impl Forks {
         for id in ids {
             let (block, work) = self.read(self.blocks[id].at).map_err(|e| (*id, Refused::Disk(e.kind())))?;
             let undo = self.state.apply(&block, &work, now, proof_ok).map_err(|why| (*id, Refused::Invalid(why)))?;
-            self.active.push((*id, undo));
+            self.active.push(*id);
+            self.undos.push_back(undo);
         }
         Ok(())
     }
 
-    fn read(&mut self, at: u64) -> io::Result<(Block, [u8; 32])> {
+    fn read(&self, at: At) -> io::Result<(Block, [u8; 32])> {
         let record = self.store.read(at)?;
         let block = record.split_first_chunk().and_then(|(work, block)| Some((Block::decode(block)?, *work)));
         block.ok_or(ErrorKind::InvalidData.into())
     }
+
+    /// Writes the snapshot, then drops what a node no longer needs: headers of side branches below the floor, and
+    /// block files with nothing at or above it. Blocks that arrive from now on go to a new file, which is where
+    /// opening starts reading.
+    fn save(&mut self) -> io::Result<()> {
+        let (from, floor, active) = (self.store.turn()?, self.floor(), &self.active);
+        let on_chain =
+            |id: &Digest, h: &Header| usize::try_from(h.height).is_ok_and(|height| active.get(height) == Some(id));
+        self.blocks.retain(|id, known| known.header.height >= floor || on_chain(id, &known.header));
+
+        let state = self.state.encode();
+        let mut b = [&from.to_le_bytes()[..], &(state.len() as u64).to_le_bytes(), &state].concat();
+        b.extend((self.undos.len() as u64).to_le_bytes());
+        for undo in self.undos.iter().map(Undo::encode) {
+            b.extend((undo.len() as u64).to_le_bytes());
+            b.extend(undo);
+        }
+        for Known { header, total, at } in self.blocks.values() {
+            b.extend([&header.encode()[..], &total.to_le_bytes(), &at.0.to_le_bytes(), &at.1.to_le_bytes()].concat());
+        }
+        // Written beside the old snapshot and renamed over it, so a crash leaves one of the two whole.
+        let new = self.dir.join("snapshot.new");
+        let mut file = File::create(&new)?;
+        file.write_all(&b)?;
+        file.sync_all()?;
+        fs::rename(new, self.dir.join("snapshot"))?;
+        self.saved = self.state.height();
+
+        if !self.archive {
+            let needed = self.blocks.values().filter(|known| known.header.height >= floor);
+            self.store.keep(&needed.map(|known| known.at.0).collect())?;
+        }
+        Ok(())
+    }
+}
+
+/// What a snapshot holds: the block file to read on from, the state, the undo data and the known blocks.
+type Snapshot = (u32, State, VecDeque<Undo>, HashMap<Digest, Known>);
+
+/// Reads the snapshot `Forks::save` wrote.
+fn snapshot(mut b: &[u8]) -> Option<Snapshot> {
+    let b = &mut b;
+    let from = u32::from_le_bytes(*take(b)?);
+    let state = State::decode(part(b)?)?;
+    let undos = (0..number(b)?).map(|_| Undo::decode(part(b)?)).collect::<Option<_>>()?;
+    let mut blocks = HashMap::new();
+    while !b.is_empty() {
+        let header = Header::decode(take(b)?);
+        let total = u128::from_le_bytes(*take(b)?);
+        let at = (u32::from_le_bytes(*take(b)?), number(b)?);
+        blocks.insert(header.id(), Known { header, total, at });
+    }
+    Some((from, state, undos, blocks))
+}
+
+fn number(b: &mut &[u8]) -> Option<u64> {
+    Some(u64::from_le_bytes(*take(b)?))
+}
+
+/// The next part of `b`, which follows its length.
+fn part<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = usize::try_from(number(b)?).ok()?;
+    let (part, rest) = b.split_at_checked(len)?;
+    *b = rest;
+    Some(part)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
     use std::sync::LazyLock;
 
     static MINER: LazyLock<keys::Address> = LazyLock::new(|| keys::address(&[9; 32], 0));
     const WORK: [u8; 32] = [0; 32]; // meets any difficulty
     const NOW: u64 = 2_000_000;
 
-    /// The next block on `state`, told apart from its rivals by `nonce`, paying the miner `extra` too much. Blocks
-    /// come at twice the target rate, so the difficulty rises above 1, which any hash meets.
+    /// The next block on `state`, told apart from its rivals by `nonce`, paying the miner `extra` too much.
     fn block(state: &State, nonce: u64, extra: u64) -> Block {
         let height = state.height();
         let coinbase = coinbase::pay(height, &[(MINER.clone(), money::subsidy(height) + extra)], [1; 32]);
@@ -228,7 +349,7 @@ mod tests {
             version: state::VERSION,
             height,
             prev: state.tip(),
-            time: 1_000_000 + height * chain::TARGET / 2,
+            time: 1_000_000 + height * chain::TARGET,
             difficulty: state.next_difficulty(),
             tree: state.tree_after(&[]).unwrap(),
             txs: [0; 64],
@@ -253,29 +374,36 @@ mod tests {
         forks.add(b, WORK, NOW, |_, _| true)
     }
 
-    fn file(name: &str) -> PathBuf {
-        let path = std::env::temp_dir().join(format!("coin-forks-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_file(&path);
-        path
+    fn dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("coin-forks-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
     }
 
-    fn open(path: &Path) -> Forks {
-        Forks::open(path, NOW, |_, _| true).unwrap()
+    fn open(dir: &Path) -> Forks {
+        Forks::open(dir, false, NOW, |_, _| true).unwrap()
     }
 
     /// A node and a miner's view after `shared` blocks that every branch in the test builds on.
-    fn start(path: &Path, shared: usize) -> (Forks, State) {
-        let (mut forks, mut state) = (open(path), State::default());
+    fn start(dir: &Path, shared: usize) -> (Forks, State) {
+        let (mut forks, mut state) = (open(dir), State::default());
         for b in mine(&mut state, shared, 0) {
             assert_eq!(add(&mut forks, &b), Ok(true));
         }
         (forks, state)
     }
 
+    fn files(dir: &Path) -> Vec<String> {
+        let mut files: Vec<String> =
+            fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
+        files.sort();
+        files
+    }
+
     #[test]
     fn the_chain_with_the_most_work_becomes_active_and_is_there_after_a_restart() {
-        let path = file("most-work");
-        let (mut forks, mut ours) = start(&path, 2);
+        let dir = dir("most-work");
+        let (mut forks, mut ours) = start(&dir, 2);
         let mut theirs = ours.clone();
         for b in mine(&mut ours, 3, 0) {
             assert_eq!(add(&mut forks, &b), Ok(true));
@@ -295,14 +423,14 @@ mod tests {
         assert!(*forks.state() == ours, "and back again, onto blocks set aside earlier");
 
         drop(forks);
-        assert!(*open(&path).state() == ours, "read back from the file");
-        std::fs::remove_file(&path).unwrap();
+        assert!(*open(&dir).state() == ours, "read back from the snapshot and the blocks after it");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_heavier_chain_with_a_bad_block_is_refused_and_ours_put_back() {
-        let path = file("bad-block");
-        let (mut forks, mut ours) = start(&path, 2);
+        let dir = dir("bad-block");
+        let (mut forks, mut ours) = start(&dir, 2);
         let mut theirs = ours.clone();
         for b in mine(&mut ours, 2, 0) {
             add(&mut forks, &b).unwrap();
@@ -322,27 +450,34 @@ mod tests {
         assert_eq!(add(&mut forks, &honest), Ok(true), "the same branch, honestly extended, wins");
         theirs.apply(&honest, &WORK, NOW, |_, _| true).unwrap();
         drop(forks);
-        assert!(*open(&path).state() == theirs, "the bad block is in the file and is refused again");
-        std::fs::remove_file(&path).unwrap();
+        assert!(*open(&dir).state() == theirs, "the bad block is in the file and is refused again");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn a_block_is_stored_only_if_it_fits_its_own_chain() {
-        let path = file("fits");
-        let (mut forks, mut ours) = (open(&path), State::default());
-        let mut blocks = mine(&mut ours, 2, 0);
-        let (second, first) = (blocks.pop().unwrap(), blocks.pop().unwrap());
-        assert_eq!(add(&mut forks, &second), Err(Refused::Orphan));
+        let dir = dir("fits");
+        let (mut forks, mut ours) = (open(&dir), State::default());
+        let quick = |state: &State| {
+            let mut b = block(state, 0, 0);
+            b.header.time = 1_000_000 + state.height(); // a second apart, so the difficulty rises above 1
+            b
+        };
+        let (first, second) = (quick(&ours), block(&State::default(), 5, 0));
+        ours.apply(&first, &WORK, NOW, |_, _| true).unwrap();
+        let third = quick(&ours);
+        assert_eq!(add(&mut forks, &third), Err(Refused::Orphan));
         assert_eq!(add(&mut forks, &first), Ok(true));
         assert_eq!(add(&mut forks, &first), Ok(false), "known already");
-        assert_eq!(add(&mut forks, &block(&State::default(), 5, 0)), Err(Refused::Orphan), "one first block only");
-        add(&mut forks, &second).unwrap();
+        assert_eq!(add(&mut forks, &second), Err(Refused::Orphan), "one first block only");
+        add(&mut forks, &third).unwrap();
+        ours.apply(&third, &WORK, NOW, |_, _| true).unwrap();
 
-        let next = block(&ours, 0, 0);
+        let next = quick(&ours);
         assert!(next.header.difficulty > 1);
         assert_eq!(forks.add(&next, [0xff; 32], NOW, |_, _| true), Err(Refused::Work));
         let header = |change: fn(&mut Header)| {
-            let mut b = block(&ours, 0, 0);
+            let mut b = quick(&ours);
             change(&mut b.header);
             b
         };
@@ -353,11 +488,37 @@ mod tests {
         ] {
             assert_eq!(add(&mut forks, &wrong), Err(Refused::Header));
         }
-        assert_eq!(
-            std::fs::metadata(&path).unwrap().len(),
-            2 * (4 + 32) + (first.encode().len() + second.encode().len()) as u64
-        );
+        let stored = fs::metadata(dir.join("0000000000.blocks")).unwrap().len();
+        assert_eq!(stored, 2 * (4 + 32) + (first.encode().len() + third.encode().len()) as u64, "none of those");
         assert_eq!(add(&mut forks, &next), Ok(true));
-        std::fs::remove_file(&path).unwrap();
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_node_keeps_a_week_of_blocks_and_goes_back_no_further() {
+        let (dir, archive) = (dir("pruned"), dir("archive"));
+        let (mut forks, mut ours) = start(&dir, 3);
+        let mut all = Forks::open(&archive, true, NOW, |_, _| true).unwrap();
+        let (deep, mut blocks) = (ours.clone(), mine(&mut State::default(), 3, 0));
+        blocks.extend(mine(&mut ours, 2 * KEEP, 0));
+        let mut shallow = ours.clone();
+        blocks.extend(mine(&mut ours, 3, 0));
+        for b in &blocks {
+            let _ = (add(&mut forks, b), add(&mut all, b));
+        }
+        assert!(*forks.state() == ours && *all.state() == ours);
+        assert!(!files(&dir).contains(&"0000000000.blocks".into()), "the oldest blocks are gone: {:?}", files(&dir));
+        assert!(files(&dir).len() < files(&archive).len() && files(&archive).contains(&"0000000000.blocks".into()));
+
+        drop(forks);
+        let mut forks = open(&dir);
+        assert!(*forks.state() == ours, "the snapshot and the blocks after it");
+        assert_eq!(add(&mut forks, &block(&deep, 1, 0)), Err(Refused::Deep));
+        for b in mine(&mut shallow, 4, 1) {
+            let _ = add(&mut forks, &b);
+        }
+        assert!(*forks.state() == shallow, "a reorganization after a restart, with undo data from the snapshot");
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&archive).unwrap();
     }
 }

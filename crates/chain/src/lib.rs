@@ -17,6 +17,9 @@ pub const MEDIAN_OF: usize = 11;
 /// Difficulty until there are blocks to average.
 pub const START: u64 = 1;
 
+/// Bytes of a header on the wire.
+pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8;
+
 /// What a miner commits to. The block ID is its hash; the proof of work is RandomX over its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Header {
@@ -46,6 +49,32 @@ impl Header {
         let (height, time, difficulty, nonce) = (n(self.height), n(self.time), n(self.difficulty), n(self.nonce));
         let version = self.version.to_le_bytes();
         hash(Tag::Block, &[&version, &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce])
+    }
+
+    /// The wire bytes: the fields in order, numbers little-endian.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let n = |x: u64| x.to_le_bytes();
+        let (height, time, difficulty, nonce) = (n(self.height), n(self.time), n(self.difficulty), n(self.nonce));
+        let version = self.version.to_le_bytes();
+        [&version[..], &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce].concat()
+    }
+
+    /// A header from its wire bytes. Any bytes are some header; whether it is a valid one is for the block rules.
+    #[must_use]
+    pub fn decode(b: &[u8; HEADER]) -> Header {
+        let n = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| b[at + i]));
+        let digest = |at: usize| std::array::from_fn(|i| b[at + i]);
+        Header {
+            version: u16::from_le_bytes([b[0], b[1]]),
+            height: n(2),
+            prev: digest(10),
+            time: n(74),
+            difficulty: n(82),
+            tree: digest(90),
+            txs: digest(154),
+            nonce: n(218),
+        }
     }
 }
 

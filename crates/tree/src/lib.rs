@@ -8,6 +8,9 @@ use hash::{Digest, Tag, pair};
 /// Levels from leaf to root: room for 2^40 commitments, thousands of years of full blocks.
 pub const DEPTH: usize = 40;
 
+/// Bytes of an encoded tree.
+pub const ENCODED: usize = 8 + 64 + DEPTH * 64;
+
 /// The tree, kept as its frontier.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Tree {
@@ -58,6 +61,22 @@ impl Tree {
         self.root = node;
         self.size += 1;
         Some(self.size - 1)
+    }
+
+    /// The tree as bytes, for a node to save: its size, its root and the frontier.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        [&self.size.to_le_bytes()[..], &self.root, self.left.as_flattened()].concat()
+    }
+
+    /// The tree [`Tree::encode`] wrote. The bytes are trusted to be a tree's: nothing here checks the root.
+    #[must_use]
+    pub fn decode(b: &[u8; ENCODED]) -> Tree {
+        let (size, rest) = b.split_first_chunk().unwrap_or((&[0; 8], &[]));
+        let (root, rest) = rest.split_first_chunk().unwrap_or((&[0; 64], &[]));
+        let mut tree = Tree { size: u64::from_le_bytes(*size), root: *root, ..Tree::default() };
+        tree.left.as_flattened_mut().copy_from_slice(rest);
+        tree
     }
 }
 

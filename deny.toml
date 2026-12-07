@@ -4,7 +4,7 @@
 yanked = "deny"
 
 [licenses]
-allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "CC0-1.0"]  # BSD/ISC/Unicode: build tools under libcrux; CC0: bip39
+allow = ["MIT", "Apache-2.0", "BSD-3-Clause", "ISC", "Unicode-3.0", "CC0-1.0", "Zlib"]  # BSD/ISC/Unicode: build tools under libcrux; CC0: bip39; Zlib: foldhash under Plonky3
 
 [bans]
 multiple-versions = "deny"
@@ -15,6 +15,7 @@ skip = [  # only in libcrux's cfg(hax) verification tree (via core-models); neve
     { crate = "hax-lib-macros@0.3.7", reason = "core-models, cfg(hax) only" },
     { crate = "hax-lib-macros-types@0.3.7", reason = "core-models, cfg(hax) only" },
     { crate = "syn@2", reason = "proc-macro-error2 in the same cfg(hax) tree" },
+    { crate = "num-bigint@0.4.8", reason = "hax-lib, cfg(hax) only; Plonky3 compiles 0.5" },
 ]
 
 [sources]

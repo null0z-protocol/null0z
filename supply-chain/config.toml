@@ -35,6 +35,10 @@ criteria = "safe-to-deploy"
 version = "1.1.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.allocator-api2]]
+version = "0.2.22"
+criteria = "safe-to-deploy"
+
 [[exemptions.arrayvec]]
 version = "0.7.9"
 criteria = "safe-to-deploy"
@@ -123,6 +127,14 @@ criteria = "safe-to-deploy"
 version = "0.11.3"
 criteria = "safe-to-deploy"
 
+[[exemptions.either]]
+version = "1.19.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.equivalent]]
+version = "1.0.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.find-msvc-tools]]
 version = "0.1.17"
 criteria = "safe-to-deploy"
@@ -145,6 +157,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.glob]]
 version = "0.3.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.hashbrown]]
+version = "0.17.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.hax-lib]]
@@ -185,6 +201,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.inout]]
 version = "0.2.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.itertools]]
+version = "0.10.3"
 criteria = "safe-to-deploy"
 
 [[exemptions.itoa]]
@@ -239,6 +259,14 @@ criteria = "safe-to-deploy"
 version = "0.8.9"
 criteria = "safe-to-deploy"
 
+[[exemptions.libm]]
+version = "0.2.16"
+criteria = "safe-to-deploy"
+
+[[exemptions.lock_api]]
+version = "0.4.14"
+criteria = "safe-to-deploy"
+
 [[exemptions.log]]
 version = "0.4.35"
 criteria = "safe-to-deploy"
@@ -255,8 +283,116 @@ criteria = "safe-to-deploy"
 version = "0.4.8"
 criteria = "safe-to-deploy"
 
+[[exemptions.num-bigint]]
+version = "0.5.1"
+criteria = "safe-to-deploy"
+
 [[exemptions.num-integer]]
 version = "0.1.47"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-air]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-binary-field]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-bus]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-challenger]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-commit]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-dft]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-field]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-goldilocks]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-keccak]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-keccak-air]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-lookup]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-matrix]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-maybe-rayon]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-mds]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-merkle-tree]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-multi-stark]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-multilinear-util]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-poseidon1]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-poseidon2]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-security]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-sumcheck]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-symmetric]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-util]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-whir]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.p3-zk-codes]]
+version = "0.9.0-rc.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.paste]]
+version = "1.0.10"
 criteria = "safe-to-deploy"
 
 [[exemptions.pin-project-lite]]
@@ -269,6 +405,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.polyval]]
 version = "0.7.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.postcard]]
+version = "1.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.prettyplease]]
@@ -305,6 +445,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.rustversion]]
 version = "1.0.23"
+criteria = "safe-to-deploy"
+
+[[exemptions.scopeguard]]
+version = "1.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.serde]]
@@ -347,6 +491,10 @@ criteria = "safe-to-deploy"
 version = "0.2.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.spin]]
+version = "0.12.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.spki]]
 version = "0.8.1"
 criteria = "safe-to-deploy"
@@ -361,6 +509,26 @@ criteria = "safe-to-deploy"
 
 [[exemptions.syn]]
 version = "3.0.10"
+criteria = "safe-to-deploy"
+
+[[exemptions.thiserror]]
+version = "2.0.21"
+criteria = "safe-to-deploy"
+
+[[exemptions.thiserror-impl]]
+version = "2.0.21"
+criteria = "safe-to-deploy"
+
+[[exemptions.tiny-keccak]]
+version = "2.0.2"
+criteria = "safe-to-deploy"
+
+[[exemptions.tracing]]
+version = "0.1.44"
+criteria = "safe-to-deploy"
+
+[[exemptions.tracing-attributes]]
+version = "0.1.31"
 criteria = "safe-to-deploy"
 
 [[exemptions.typenum]]

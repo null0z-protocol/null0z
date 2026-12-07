@@ -1,0 +1,26 @@
+[package]
+name = "proof"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hash = { version = "0.1.0", path = "../hash" }
+tree = { version = "0.1.0", path = "../tree" }
+p3-air = "=0.9.0-rc.2" # Plonky3, the proof system (spec decisions, 2026-12-06): the constraint interface
+p3-challenger = "=0.9.0-rc.2" # Plonky3: the Fiat-Shamir transcript
+p3-dft = "=0.9.0-rc.2" # Plonky3: Reed-Solomon encoding for WHIR
+p3-field = "=0.9.0-rc.2" # Plonky3: field traits and the degree-5 extension
+p3-goldilocks = "=0.9.0-rc.2" # Plonky3: the Goldilocks field
+p3-keccak = "=0.9.0-rc.2" # Plonky3: Keccak for the proof's Merkle trees and transcript
+p3-keccak-air = "=0.9.0-rc.2" # Plonky3: constraints of Keccak-f[1600], the permutation under every hash of ours
+p3-matrix = "=0.9.0-rc.2" # Plonky3: the trace
+p3-merkle-tree = "=0.9.0-rc.2" # Plonky3: the Merkle trees WHIR commits with
+p3-multi-stark = "=0.9.0-rc.2" # Plonky3: the multilinear prover and verifier
+p3-sumcheck = "=0.9.0-rc.2" # Plonky3: table layout of the committed witness
+p3-symmetric = "=0.9.0-rc.2" # Plonky3: sponge and compression wrappers
+p3-whir = "=0.9.0-rc.2" # Plonky3: the WHIR commitment, the only one measured to reach 256 proven bits near 1 MB

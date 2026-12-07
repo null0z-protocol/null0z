@@ -10,3 +10,4 @@ workspace = true
 
 [dependencies]
 cshake = "=0.2.1" # RustCrypto's cSHAKE256 (SP 800-185); TupleHash is built on it here, since no RustCrypto crate has it
+keccak = "=0.2.2" # RustCrypto's Keccak-f[1600], the one cshake runs on: for the state `pair` starts from, a constant of the spend circuit

@@ -6,6 +6,7 @@
 
 use cshake::CShake256;
 use cshake::digest::{ExtendableOutput, Update};
+use keccak::Keccak;
 
 /// A 512-bit digest: only 512-bit outputs give category 5 collision resistance (spec: "Why 512-bit digests").
 pub type Digest = [u8; 64];
@@ -47,6 +48,8 @@ pub enum Tag {
     Stamp,
     /// The keys of a link between two nodes, from the ML-KEM shared secret.
     Link,
+    /// The transcript of a proof: what its challenges are drawn from.
+    Proof,
 }
 
 /// Hashes `parts` under `tag`.
@@ -67,6 +70,23 @@ pub fn pair(tag: Tag, a: &Digest, b: &Digest) -> Digest {
     let mut out = [0; 64];
     sponge.finalize_xof_into(&mut out);
     out
+}
+
+/// The Keccak state `pair` starts from: cSHAKE256's once it has absorbed `tag`. `pair` XORs its 128 bytes and the
+/// padding into it and permutes once; the spend circuit does the same, with this as a constant.
+#[must_use]
+pub fn pair_start(tag: Tag) -> [u64; 25] {
+    let s = name(tag);
+    // bytepad(encode_string("") || encode_string(s), 136): the rate, an empty function name, then the tag.
+    let mut block = [0u8; 136];
+    let prefix = [&[1, 136, 1, 0], &left_encode(s.len() as u64 * 8)[..], s].concat();
+    block[..prefix.len()].copy_from_slice(&prefix);
+    let mut state = [0u64; 25];
+    for (lane, bytes) in state.iter_mut().zip(block.as_chunks::<8>().0) {
+        *lane = u64::from_le_bytes(*bytes);
+    }
+    Keccak::new().with_f1600(|f| f(&mut state));
+    state
 }
 
 /// The tag as the customization string. `hash` and `pair` also differ in cSHAKE's function name, so they never meet.
@@ -90,6 +110,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Check => b"check",
         Tag::Stamp => b"stamp",
         Tag::Link  => b"link",
+        Tag::Proof => b"proof",
     }
 }
 
@@ -185,5 +206,21 @@ mod tests {
     fn encodings() {
         assert_eq!(right_encode(0), [0, 1]);
         assert_eq!(left_encode(512), [2, 2, 0]);
+    }
+
+    /// `pair` is one permutation of `pair_start` with the data and cSHAKE's padding mixed in by XOR, as the circuit has it.
+    #[test]
+    fn pair_is_one_permutation() {
+        let (a, b) = ([0x11; 64], [0x22; 64]);
+        for tag in [Tag::Node, Tag::Nf, Tag::Dummy] {
+            let mut state = pair_start(tag);
+            for (lane, bytes) in state.iter_mut().zip([a, b].as_flattened().as_chunks::<8>().0) {
+                *lane ^= u64::from_le_bytes(*bytes);
+            }
+            state[16] ^= 0x8000_0000_0000_0004;
+            Keccak::new().with_f1600(|f| f(&mut state));
+            let out: Vec<u8> = state[..8].iter().flat_map(|lane| lane.to_le_bytes()).collect();
+            assert_eq!(out, pair(tag, &a, &b));
+        }
     }
 }

@@ -1,0 +1,3 @@
+# The GNU host on Windows: RandomX is C++, and its bindings name only the MSVC runtime there.
+[target.x86_64-pc-windows-gnu]
+rustflags = ["-C", "link-arg=-lstdc++"]

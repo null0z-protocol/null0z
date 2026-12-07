@@ -1,8 +1,8 @@
 //! The proof system (spec: "Transaction and spend circuit"): Plonky3's multilinear prover with the trace committed by
 //! WHIR, over Goldilocks with a degree-5 extension, at the settings measured to prove 256 bits (`docs/benchmarks.md`).
 //!
-//! It proves part of the spend statement so far: every input's owner tag, nullifier, commitment and tree path, for
-//! notes with no lock; every output's commitment and `rho`; and the balance. Not the signature under the spend key.
+//! It proves part of the spend statement so far: every input's owner tag, nullifier, commitment and tree path, and
+//! what its lock asks; every output's commitment and `rho`; and the balance. Not the signature under the spend key.
 //! And it hides nothing: Plonky3's zero-knowledge WHIR is not wired into its prover yet. Not for use until both
 //! change.
 
@@ -57,8 +57,9 @@ type Pcs = WhirProver<EF, F, Radix2DFTSmallBatch<F>, Mmcs, Challenger, Layout>;
 pub struct Proof(MultiStarkProof<Config>);
 
 /// Proves `statement` by one who knows `witness`: that each nullifier (under `nf`, or `dummy` if its value is 0) is
-/// that of a note with no lock, paid to an owner tag made with the one wallet's keys, whose commitment sits at its
-/// position under the anchor (a note of value 0 need not be in the tree); that each output's commitment is of a
+/// that of a note paid to an owner tag made with the one wallet's keys, whose commitment sits at its position under
+/// the anchor (a note of value 0 need not be in the tree); that a note with a lock is spent with the secret the
+/// transaction reveals, or by the lock's refund owner from its height on; that each output's commitment is of a
 /// note with the `rho` its place gives it; and that the values in are the values out and the fee.
 ///
 /// # Panics
@@ -181,6 +182,12 @@ mod tests {
         statement.outputs[1][0] ^= 1;
         assert!(!verify(&statement, &proof), "another output");
         statement.outputs[1][0] ^= 1;
+        statement.reveal[0] ^= 1;
+        assert!(!verify(&statement, &proof), "another secret");
+        statement.reveal[0] ^= 1;
+        statement.not_before += 1;
+        assert!(!verify(&statement, &proof), "another height");
+        statement.not_before -= 1;
         statement.nullifiers.pop();
         assert!(!verify(&statement, &proof), "another shape");
         statement.nullifiers.clear();

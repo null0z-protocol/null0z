@@ -322,8 +322,9 @@ Atomic swaps with other chains: either both sides of a trade happen or neither.
   Finding either preimage is a 2^256 search, the size of AES-256 key search, and the lock only has to hold for the
   hours a swap lasts. Monero has no scripts; its swaps
   use elliptic-curve adaptor signatures, so swaps with Monero itself are not possible without elliptic curves.
-- The circuit checks both hash functions for every input, locked or not, so that which inputs are locked stays hidden. This
-  adds to proving time: benchmark it.
+- The proof checks the lock of every input the same way, locked or not, so that which inputs are locked stays hidden.
+  Neither hash is computed inside the proof: `reveal` is public, so the verifier hashes it with both functions and
+  the proof compares the lock's hash with the one the lock names. This costs no hashing in the circuit.
 
 A swap, Alice selling coins to Bob for bitcoin:
 

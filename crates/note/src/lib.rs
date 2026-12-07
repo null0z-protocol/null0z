@@ -118,9 +118,16 @@ pub fn nullifier(note: &Note, nk: &Digest, r: &Digest) -> Digest {
 /// Whether `secret` opens the hash lock: what the proof checks against the transaction's public `reveal`.
 #[must_use]
 pub fn unlocks(lock: &Lock, secret: &[u8; 32]) -> bool {
-    match lock.with {
-        LockHash::Sha256 => Sha256::digest(secret).as_slice() == lock.hash,
-        LockHash::Keccak256 => Keccak256::digest(secret).as_slice() == lock.hash,
+    locked_by(lock.with, secret) == lock.hash
+}
+
+/// The hash a lock of kind `with` holds for `secret`. The secret a transaction reveals is public, so a proof's
+/// verifier works this out itself and the proof only compares.
+#[must_use]
+pub fn locked_by(with: LockHash, secret: &[u8; 32]) -> [u8; 32] {
+    match with {
+        LockHash::Sha256 => Sha256::digest(secret).into(),
+        LockHash::Keccak256 => Keccak256::digest(secret).into(),
     }
 }
 
@@ -177,7 +184,9 @@ fn derive(secret: &[u8; 32]) -> (Aes256Gcm, Nonce<Aes256Gcm>, Zeroizing<Digest>)
     (cipher, nonce, Zeroizing::new(hash(Tag::Enc, &[b"r", secret])))
 }
 
-fn lock_bytes(lock: Option<&Lock>) -> Zeroizing<Vec<u8>> {
+/// A lock as the `LOCK` bytes `inner` absorbs: hash, height, refund owner tag, which hash. All zero for none.
+#[must_use]
+pub fn lock_bytes(lock: Option<&Lock>) -> Zeroizing<Vec<u8>> {
     Zeroizing::new(
         lock.map_or(vec![0; LOCK], |l| [&l.hash[..], &l.height.to_le_bytes(), &l.refund, &[l.with as u8]].concat()),
     )

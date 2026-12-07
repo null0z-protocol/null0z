@@ -1,5 +1,6 @@
 //! A spend as constraints (spec: "Transaction and spend circuit"): for each input its owner tag, nullifier, commitment
-//! and place in the tree (steps 1, 2, 3 and 5); for each output its commitment and `rho`; and the balance.
+//! and place in the tree (steps 1, 2, 3 and 5) and what its lock asks (step 6, spec: "Swaps"); for each output its
+//! commitment and `rho`; and the balance.
 //!
 //! The trace is a run of Keccak-f[1600] permutations, 24 rows each on Plonky3's Keccak constraints. First the owner
 //! tag up to where the addresses of one wallet part: 20 permutations all inputs share. Then for each input the tag's
@@ -7,17 +8,20 @@
 //! each output's commitment. Beside them a row holds the block being absorbed as bits, since a sponge XORs it into
 //! its state; a few values that hashes far apart share; and the values so far, inputs less outputs, as four sums.
 //!
+//! A lock's hash is not hashed here. The secret a transaction reveals is public, so the verifier hashes it both ways
+//! and the constraints compare the lock with the one it names. Every input is checked alike, locked or not.
+//!
 //! Which permutation is which is not the witness's to say. The numbers of inputs and outputs fix it, in columns the
 //! verifier works out itself and no proof carries: Plonky3's periodic columns, with the whole trace as their period.
 //!
 //! A note of value 0 need not be in the tree: its path is hashed and leads nowhere in particular.
 //!
-//! Still open here: the spend keys in the owner tag are the witness's to choose (step 4, the signature), and a note
-//! with a lock cannot be spent: `inner` is hashed with no lock.
+//! Still open here: the spend keys in the owner tag are the witness's to choose (step 4, the signature).
 
 use std::borrow::{Borrow, Cow};
 
 use hash::{Digest, Tag, hash, hash_start, pair_start};
+use note::{LOCK, Lock, LockHash, lock_bytes, locked_by};
 use p3_air::{Air, AirBuilder, BaseAir, WindowAccess};
 use p3_field::{Field, PrimeCharacteristicRing};
 use p3_goldilocks::Goldilocks;
@@ -33,8 +37,9 @@ const LIMBS: usize = 32;
 const VALUE: usize = 4;
 /// Bytes a permutation absorbs: SHAKE256's rate.
 const RATE: usize = 136;
-/// Bytes of a lock in `inner`: all zero when the note has none.
-const LOCK: usize = 105;
+/// Numbers a lock's hash is to them, and the numbers before its refund owner tag: the hash and the height.
+const HASH: usize = 16;
+const REFUND: usize = HASH + VALUE;
 /// Bytes of an ML-DSA-87 public key.
 pub const KEY: usize = 2592;
 /// Permutations of the owner tag that absorb nothing but the ML-DSA key.
@@ -49,7 +54,7 @@ pub const MOST: usize = 16;
 /// The columns after Keccak's.
 #[rustfmt::skip]
 mod at {
-    use super::{LIMBS, NUM_KECCAK_COLS, RATE, VALUE};
+    use super::{LIMBS, NUM_KECCAK_COLS, RATE, REFUND, VALUE};
     /// The block being absorbed, as bits. In a hash of many permutations, from its second on: what goes into the
     /// permutation. On a permutation's last row: what comes out. On the last row of all: the balance's carries.
     pub const BLOCK:    usize = NUM_KECCAK_COLS;
@@ -66,8 +71,25 @@ mod at {
     pub const SET:      usize = STATE + 99;
     /// Whether the input has a value, the same on all its rows.
     pub const VALUED:   usize = SET + 1;
+    /// The input's randomness `r`, the same on all its rows: hashed into `inner`, the key of a locked nullifier.
+    pub const R:        usize = VALUED + 1;
+    /// The input's lock, the same on all its rows: its hash, height and refund owner tag as limbs, then which hash.
+    pub const LOCK:     usize = R + LIMBS;
+    /// Whether the refund owner spends the input. With the next two the same on all its rows, and at most one of the
+    /// three is set: none for a note with no lock.
+    pub const REFUNDS:  usize = LOCK + REFUND + LIMBS + 1;
+    /// Whether its owner spends it with the secret a SHA-256 lock holds.
+    pub const SHA:      usize = REFUNDS + 1;
+    /// Whether its owner spends it with the secret a Keccak-256 lock holds.
+    pub const KECCAK:   usize = SHA + 1;
+    /// Whether its nullifier's key is `r`: it has a lock and a value.
+    pub const BY_R:     usize = KECCAK + 1;
+    /// `not_before` less the lock's height, as bits: what shows a refund is due.
+    pub const DUE:      usize = BY_R + 1;
+    /// What the low half of that difference borrows from the high.
+    pub const BORROW:   usize = DUE + 64;
     /// The values so far, inputs less outputs: a sum for each limb, carried only at the end.
-    pub const SUM:      usize = VALUED + 1;
+    pub const SUM:      usize = BORROW + 1;
     /// Columns in all.
     pub const WIDTH:    usize = SUM + VALUE;
 }
@@ -170,9 +192,9 @@ fn inner_block() -> Layout {
     layout(&[(0, &[2, 2, 0]), (67, &[2, 2, 0]), (134, &[2, 3])], None)
 }
 
-/// The rest of it: no lock, the output length in bits, the padding.
+/// The rest of it: the lock, the output length in bits, the padding.
 fn inner_end_block() -> Layout {
-    layout(&[(0, &[72]), (1, &[0; LOCK]), (1 + LOCK, &[2, 0, 2])], Some(4 + LOCK))
+    layout(&[(0, &[72]), (1 + LOCK, &[2, 0, 2])], Some(4 + LOCK))
 }
 
 /// `cm = hash(cm, value, rho, inner)` up to the rate: each part behind its length in bits, `inner` cut at 56 bytes.
@@ -186,7 +208,8 @@ fn cm_end_block() -> Layout {
 }
 
 /// The constraints of a spend with this many inputs and outputs. Public values, as limbs: the anchor, each
-/// nullifier, each output's commitment and `rho`, then the transparent value in and the value out with the fee.
+/// nullifier, each output's commitment and `rho`, the transparent value in and the value out with the fee, then the
+/// SHA-256 and the Keccak-256 of the secret the transaction reveals, and its `not_before`.
 pub struct Spend {
     /// Shielded inputs: at least one.
     pub inputs: usize,
@@ -280,7 +303,7 @@ impl<F: PrimeCharacteristicRing> BaseAir<F> for Spend {
     }
 
     fn num_public_values(&self) -> usize {
-        LIMBS * (1 + self.inputs + 2 * self.outputs) + 2 * VALUE + 1
+        LIMBS * (1 + self.inputs + 2 * self.outputs) + 2 * VALUE + 1 + 2 * HASH + VALUE
     }
 
     fn num_periodic_columns(&self) -> usize {
@@ -314,6 +337,7 @@ impl<AB: AirBuilder> Air<AB> for Spend {
         KeccakAir {}.eval(&mut Keccak(builder));
         hashes(builder);
         links(self, builder);
+        locks(self, builder);
         balance(self, builder);
     }
 }
@@ -454,7 +478,6 @@ fn links<AB: AirBuilder>(air: &Spend, builder: &mut AB) {
         let (join, from) = if byte < 55 { (fixed::JOIN_LATE, 81 + byte) } else { (fixed::JOIN_END, byte - 55) };
         builder.when_transition().assert_eq(next[at::NK + byte], nk);
         builder.when(rows.on(join)).assert_eq(rows.absorbed(8 * from, 8), nk);
-        builder.when(rows.on(fixed::NF)).assert_eq(rows.number(8 * byte, 8), nk);
     }
     // Every input's owner tag ends on the one state, but for its address index in bytes 11 to 14.
     for limb in (0..100).filter(|&limb| limb != 6) {
@@ -485,8 +508,19 @@ fn links<AB: AirBuilder>(air: &Spend, builder: &mut AB) {
         } else {
             builder.when(rows.on(fixed::JOIN_CM)).assert_eq(rows.absorbed(16 * (limb - 28), 16), inner);
         }
-        // `inner` takes the owner tag first, behind three bytes of length.
-        builder.when(rows.on(fixed::ENDS_OWNER)).assert_eq(rows.out(limb), rows.number_next(8 * 3 + 16 * limb, 16));
+        // `inner` takes the owner tag first, behind three bytes of length: the spender's, unless the spender is the
+        // lock's refund owner. Then `r`, behind three more.
+        let (paid, refund): (_, AB::Expr) =
+            (rows.number_next(8 * 3 + 16 * limb, 16), row[at::LOCK + REFUND + limb].into());
+        let spender = paid.clone() + (refund - paid) * row[at::REFUNDS];
+        builder.when(rows.on(fixed::ENDS_OWNER)).assert_eq(rows.out(limb), spender);
+        let r: AB::Expr = row[at::R + limb].into();
+        builder.when(rows.on(fixed::SAME)).assert_eq(next[at::R + limb], r.clone());
+        builder.when(rows.on(fixed::INNER)).assert_eq(rows.number(8 * 70 + 16 * limb, 16), r.clone());
+        // A nullifier's key is `nk`, or `r` for a locked note with a value.
+        let nk = AB::Expr::from_u16(256) * row[at::NK + 2 * limb + 1] + row[at::NK + 2 * limb];
+        let key = nk.clone() + (r - nk) * row[at::BY_R];
+        builder.when(rows.on(fixed::NF)).assert_eq(rows.number(16 * limb, 16), key);
         // One `rho` for the nullifier and the commitment: the second half of one block, bytes 13 to 76 of the next.
         let (nf, cm) = (rows.number(512 + 16 * limb, 16), rows.number_next(8 * 13 + 16 * limb, 16));
         builder.when(rows.on(fixed::ENDS_NF)).assert_eq(nf, cm);
@@ -506,6 +540,53 @@ fn links<AB: AirBuilder>(air: &Spend, builder: &mut AB) {
             builder.when(rows.on(fixed::ENDS_OUT) * rows.on(fixed::SLOT + slot)).assert_eq(rows.out(limb), public[cm]);
             builder.when(rows.on(fixed::OUT) * rows.on(fixed::SLOT + slot)).assert_eq(rho, public[cm + LIMBS]);
         }
+    }
+}
+
+/// A note with a lock is spent as the lock allows (spec: "Swaps"): by its owner, if the lock's hash is that of the
+/// secret the transaction reveals, or by its refund owner, if the transaction's `not_before` has reached its height.
+fn locks<AB: AirBuilder>(air: &Spend, builder: &mut AB) {
+    let rows = Rows::<AB>::of(builder);
+    let (row, next) = (rows.row(), rows.next());
+    let public = builder.public_values()[LIMBS * (1 + air.inputs + 2 * air.outputs) + 2 * VALUE + 1..].to_vec();
+    let (hashes, not_before) = public.split_at(2 * HASH);
+    let how = [at::REFUNDS, at::SHA, at::KECCAK].map(|column| -> AB::Expr { row[column].into() });
+    let locked: AB::Expr = how.iter().cloned().sum();
+    let [refunds, sha, keccak] = how.map(|how| rows.on(fixed::JOIN_INNER) * how);
+
+    for &bit in &row[at::REFUNDS..at::SUM] {
+        builder.assert_bool(bit);
+    }
+    builder.assert_bool(locked.clone());
+    builder.assert_eq(row[at::BY_R], locked.clone() * row[at::VALUED]);
+    for column in at::LOCK..at::BY_R {
+        builder.when(rows.on(fixed::SAME)).assert_eq(next[column], row[column]);
+    }
+    // The lock is what `inner` absorbs in its second block, from byte 1, and all zero unless the input is spent as a
+    // locked note. A lock of zeros spent as one would give a note with no lock a second nullifier: it cannot be,
+    // since no secret's hash and no owner tag is all zero.
+    for part in 0..=REFUND + LIMBS {
+        let (lock, bits) = (row[at::LOCK + part], if part < REFUND + LIMBS { 16 } else { 8 });
+        builder.when(rows.on(fixed::JOIN_INNER)).assert_eq(rows.absorbed(8 + 16 * part, bits), lock);
+        builder.when(rows.on(fixed::JOIN_INNER)).assert_zero((AB::Expr::ONE - locked.clone()) * lock);
+    }
+    // The owner's secret: the lock's hash is the one of the two the lock names.
+    let with = row[at::LOCK + REFUND + LIMBS];
+    builder.when(sha.clone()).assert_zero(with);
+    builder.when(keccak.clone()).assert_one(with);
+    for limb in 0..HASH {
+        builder.when(sha.clone()).assert_eq(row[at::LOCK + limb], hashes[limb]);
+        builder.when(keccak.clone()).assert_eq(row[at::LOCK + limb], hashes[HASH + limb]);
+    }
+    // The refund: `not_before` less the height is 64 bits and no less than zero, worked out in halves that the
+    // field holds.
+    let (wide, borrow): (_, AB::Expr) = (AB::Expr::from_u32(1 << 16), row[at::BORROW].into());
+    let lent = [AB::Expr::from_u64(1 << 32) * borrow.clone(), -borrow];
+    for (half, lent) in lent.into_iter().enumerate() {
+        let height = wide.clone() * row[at::LOCK + HASH + 2 * half + 1] + row[at::LOCK + HASH + 2 * half];
+        let (high, low): (AB::Expr, AB::Expr) = (not_before[2 * half + 1].into(), not_before[2 * half].into());
+        let due = row[at::DUE + 32 * half..][..32].iter().rev().fold(AB::Expr::ZERO, |sum, &bit| sum.double() + bit);
+        builder.when(refunds.clone()).assert_eq(wide.clone() * high + low + lent, height + due);
     }
 }
 
@@ -545,11 +626,14 @@ struct Step {
     inner: Digest,
     valued: bool,
     set: Goldilocks,
+    /// The columns from `at::R` to `at::SUM`: an input's randomness, its lock and how the lock is met.
+    held: Vec<Goldilocks>,
 }
 
 impl Step {
     fn new(input: [u64; 25], bits: [u8; RATE], last: Option<[u8; RATE]>, right: bool) -> Step {
-        Step { input, bits, last, right, inner: [0; 64], valued: false, set: Goldilocks::ZERO }
+        let held = vec![Goldilocks::ZERO; at::SUM - at::R];
+        Step { input, bits, last, right, inner: [0; 64], valued: false, set: Goldilocks::ZERO, held }
     }
 }
 
@@ -567,6 +651,10 @@ pub struct Statement {
     pub t_out: u64,
     /// The fee.
     pub fee: u64,
+    /// The height below which no block may include it.
+    pub not_before: u64,
+    /// The secret it reveals: random unless it claims a locked note.
+    pub reveal: [u8; 32],
 }
 
 /// What the spender knows: the keys of the wallet the inputs were paid to, and each note.
@@ -589,10 +677,14 @@ pub struct Input {
     pub value: u64,
     /// The note's `rho`.
     pub rho: Digest,
-    /// The index of the address it was paid to.
+    /// The index of the spender's address: the one the note was paid to, or the refund owner's.
     pub index: u32,
     /// The note's randomness.
     pub r: Digest,
+    /// The note's lock, if it has one.
+    pub lock: Option<Lock>,
+    /// The owner tag the note was paid to, when the spender is not its owner but its lock's refund owner.
+    pub paid_to: Option<Digest>,
     /// Where the note's commitment sits in the tree.
     pub position: u64,
     /// The siblings from that leaf up to the anchor.
@@ -614,7 +706,7 @@ pub struct Output {
 #[must_use]
 pub fn trace(witness: &Witness, statement: &Statement) -> RowMajorMatrix<Goldilocks> {
     let air = Spend { inputs: witness.inputs.len(), outputs: witness.outputs.len() };
-    let steps = steps(witness);
+    let steps = steps(witness, statement.not_before);
     let keccak = generate_trace_rows::<Goldilocks>(steps.iter().map(|step| step.input).collect(), 0);
     let state: Vec<u8> = steps[SHARED].input.iter().flat_map(|lane| lane.to_le_bytes()).collect();
     let (mut sum, mut values) = ([0i64; VALUE], Vec::with_capacity(air.rows() * at::WIDTH));
@@ -631,6 +723,7 @@ pub fn trace(witness: &Witness, statement: &Statement) -> RowMajorMatrix<Goldilo
         values.extend(limbs(&state[..10]).chain([state[10], state[15]].map(Goldilocks::from_u8)));
         values.extend(limbs(&state[16..]));
         values.extend([step.set, Goldilocks::from_bool(step.valued)]);
+        values.extend(&step.held);
         values.extend(sum.map(signed));
         let sign = match air.step(index).0 {
             Kind::Cm if round == 0 => 1,
@@ -656,7 +749,7 @@ pub fn trace(witness: &Witness, statement: &Statement) -> RowMajorMatrix<Goldilo
 }
 
 /// The permutations of the spend, in the order `Spend::step` gives, and one that rests.
-fn steps(witness: &Witness) -> Vec<Step> {
+fn steps(witness: &Witness, not_before: u64) -> Vec<Step> {
     let pair = |tag, a: &Digest, b: &Digest, right| {
         let bits = fill(&pair_block(), &mut a.iter().chain(b));
         Step::new(absorb(pair_start(tag), &bits), bits, None, right)
@@ -671,9 +764,16 @@ fn steps(witness: &Witness) -> Vec<Step> {
         let message = [&witness.nk[55..], &input.index.to_le_bytes()].concat();
         steps.extend(chain(&mut state, false, &[owner_end_block()], &message));
         let (owner, mut state) = (squeezed(&state), hash_start(Tag::Inner));
-        steps.extend(chain(&mut state, true, &[inner_block(), inner_end_block()], &[&owner[..], &input.r].concat()));
+        let (lock, payee) = (lock_bytes(input.lock.as_ref()), input.paid_to.unwrap_or(owner));
+        let message = [&payee[..], &input.r, &lock].concat();
+        steps.extend(chain(&mut state, true, &[inner_block(), inner_end_block()], &message));
         let (inner, mut state) = (squeezed(&state), hash_start(Tag::Cm));
-        let mut nf = pair(if input.value == 0 { Tag::Dummy } else { Tag::Nf }, &witness.nk, &input.rho, false);
+        let (tag, key) = match (input.value, &input.lock) {
+            (0, _) => (Tag::Dummy, &witness.nk),
+            (_, None) => (Tag::Nf, &witness.nk),
+            (_, Some(_)) => (Tag::Nf, &input.r),
+        };
+        let mut nf = pair(tag, key, &input.rho, false);
         nf.set = Goldilocks::from_u32(input.value.count_ones()).try_inverse().unwrap_or_default();
         first.get_or_insert_with(|| squeezed(&KeccakF {}.permute(nf.input)));
         steps.push(nf);
@@ -687,8 +787,9 @@ fn steps(witness: &Witness) -> Vec<Step> {
             node = squeezed(&KeccakF {}.permute(step.input));
             steps.push(step);
         }
+        let held = held(input, &lock, not_before);
         for step in &mut steps[from..] {
-            (step.inner, step.valued) = (inner, input.value != 0);
+            (step.inner, step.valued, step.held) = (inner, input.value != 0, held.clone());
         }
     }
     let first = first.expect("a spend has an input");
@@ -698,6 +799,20 @@ fn steps(witness: &Witness) -> Vec<Step> {
     }
     steps.push(Step::new([0; 25], [0; RATE], None, false));
     steps
+}
+
+/// What an input's rows hold from `at::R` on: its randomness, its lock as `bytes`, how the lock is met, and for a
+/// refund by how much `not_before` is past the lock's height.
+fn held(input: &Input, bytes: &[u8], not_before: u64) -> Vec<Goldilocks> {
+    let by = |with| input.paid_to.is_none() && input.lock.as_ref().is_some_and(|lock| lock.with == with);
+    let how = [input.paid_to.is_some(), by(LockHash::Sha256), by(LockHash::Keccak256)];
+    let height = input.lock.as_ref().map_or(0, |lock| lock.height);
+    let (due, half) = (if how[0] { not_before.wrapping_sub(height) } else { 0 }, u64::from(u32::MAX));
+    let bits =
+        how.into_iter().chain([input.lock.is_some() && input.value != 0]).chain((0..64).map(|i| due >> i & 1 == 1));
+    let lock = limbs(&bytes[..LOCK - 1]).chain([Goldilocks::from_u8(bytes[LOCK - 1])]);
+    let borrow = how[0] && not_before & half < height & half;
+    limbs(&input.r).chain(lock).chain(bits.chain([borrow]).map(Goldilocks::from_bool)).collect()
 }
 
 /// The public values of a proof about `statement`, in the constraints' order.
@@ -713,6 +828,10 @@ pub fn public(statement: &Statement) -> Vec<Goldilocks> {
         public.extend(limbs(cm).chain(limbs(&rho(&first, i))));
     }
     public.extend(limbs(&statement.t_in.to_le_bytes()).chain(limbs(&out[..2 * VALUE + 2])));
+    for with in [LockHash::Sha256, LockHash::Keccak256] {
+        public.extend(limbs(&locked_by(with, &statement.reveal)));
+    }
+    public.extend(limbs(&statement.not_before.to_le_bytes()));
     public
 }
 
@@ -833,6 +952,7 @@ impl<AB: AirBuilder> AirBuilder for Keccak<'_, AB> {
 pub(crate) mod tests {
     use super::*;
     use hash::pair;
+    use note::{MEMO, Note};
     use p3_air::check_all_constraints;
     use std::ops::Range;
 
@@ -841,6 +961,9 @@ pub(crate) mod tests {
     const LATE: usize = (MIDS + 1) * NUM_ROUNDS;
     /// The last row of all.
     const LAST: usize = 4095;
+    /// The secret the transaction reveals, and its `not_before`.
+    const REVEAL: [u8; 32] = [8; 32];
+    const NOT_BEFORE: u64 = 500;
 
     /// The first row of a permutation of an input: 0 the owner tag's last, 1 and 2 `inner`, 3 the nullifier, 4 and 5
     /// the commitment, from 6 the tree.
@@ -853,6 +976,22 @@ pub(crate) mod tests {
         (SHARED + INPUT * AIR.inputs + 2 * slot + step) * NUM_ROUNDS
     }
 
+    /// The owner tag of the wallet's address `index`.
+    fn owner(witness: &Witness, index: u32) -> Digest {
+        hash(Tag::Owner, &[&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &index.to_le_bytes()])
+    }
+
+    /// A lock on the secret the transaction reveals, with the refund due at its `not_before` to `refund`.
+    fn lock(with: LockHash, refund: Digest) -> Lock {
+        Lock { hash: locked_by(with, &REVEAL), height: NOT_BEFORE, refund, with }
+    }
+
+    /// The second input as a locked note paid to someone else, which the wallet takes back as the refund owner.
+    fn refund(witness: &mut Witness) {
+        let lock = lock(LockHash::Sha256, owner(witness, witness.inputs[1].index));
+        (witness.inputs[1].lock, witness.inputs[1].paid_to) = (Some(lock), Some([6; 64]));
+    }
+
     /// A spend of two notes of one wallet, the only leaves of their tree, into two, after `tweak` has had its way
     /// with the witness. Every hash is made here as the coin makes it, not as the trace does.
     pub(crate) fn spend(tweak: impl Fn(&mut Witness)) -> (Witness, Statement) {
@@ -861,6 +1000,8 @@ pub(crate) mod tests {
             rho: [n; 64],
             index: u32::from(n),
             r: [n + 1; 64],
+            lock: None,
+            paid_to: None,
             position,
             path: std::array::from_fn(|level| [u8::try_from(level).unwrap(); 64]),
         };
@@ -875,10 +1016,10 @@ pub(crate) mod tests {
             ],
         };
         tweak(&mut witness);
+        let coin =
+            |input: &Input| Note { value: input.value, rho: input.rho, memo: [0; MEMO], lock: input.lock.clone() };
         let cm = |input: &Input| {
-            let owner = hash(Tag::Owner, &[&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &input.index.to_le_bytes()]);
-            let inner = hash(Tag::Inner, &[&owner, &input.r, &[0; LOCK]]);
-            hash(Tag::Cm, &[&input.value.to_le_bytes(), &input.rho, &inner])
+            note::commit(&coin(input), &input.paid_to.unwrap_or_else(|| owner(&witness, input.index)), &input.r)
         };
         let leaves = [cm(&witness.inputs[0]), cm(&witness.inputs[1])];
         let first = pair(Tag::Node, &leaves[0], &leaves[1]);
@@ -888,14 +1029,15 @@ pub(crate) mod tests {
             input.path[0] = sibling;
             assert!(tree::holds(&anchor, &leaf, input.position, &input.path));
         }
-        let nf = |input: &Input| pair(if input.value == 0 { Tag::Dummy } else { Tag::Nf }, &witness.nk, &input.rho);
+        let nf = |input: &Input| note::nullifier(&coin(input), &witness.nk, &input.r);
         let nullifiers: Vec<Digest> = witness.inputs.iter().map(nf).collect();
         let made = |(output, i): (&Output, u32)| {
             let rho = hash(Tag::Rho, &[&nullifiers[0], &i.to_le_bytes()]);
             hash(Tag::Cm, &[&output.value.to_le_bytes(), &rho, &output.inner])
         };
         let outputs = witness.outputs.iter().zip(0..).map(made).collect();
-        (witness, Statement { anchor, nullifiers, outputs, t_in: 3, t_out: 60_000, fee: 10_003 })
+        let (t_in, t_out, fee) = (3, 60_000, 10_003);
+        (witness, Statement { anchor, nullifiers, outputs, t_in, t_out, fee, not_before: NOT_BEFORE, reveal: REVEAL })
     }
 
     /// The trace of `spend` after `tweak`, and its statement.
@@ -988,6 +1130,75 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_locked_note_is_claimed_with_the_secret() {
+        let checked = input(1, 2) - 1;
+        for with in [LockHash::Sha256, LockHash::Keccak256] {
+            let (witness, mut statement) = spend(|witness| witness.inputs[1].lock = Some(lock(with, [3; 64])));
+            let values = trace(&witness, &statement).values;
+            assert_eq!(statement.nullifiers[1], pair(Tag::Nf, &witness.inputs[1].r, &witness.inputs[1].rho));
+            assert_eq!(broken(&values, &statement), []);
+            statement.not_before = 0;
+            assert_eq!(broken(&values, &statement), [], "at any height");
+            statement.reveal[0] ^= 1;
+            assert_eq!(broken(&values, &statement), [checked], "and with no other secret");
+            // The other hash of the secret opens nothing.
+            let other = if with == LockHash::Sha256 { LockHash::Keccak256 } else { LockHash::Sha256 };
+            let crossed = |witness: &mut Witness| {
+                witness.inputs[1].lock = Some(Lock { hash: locked_by(other, &REVEAL), ..lock(with, [3; 64]) });
+            };
+            let (values, statement) = traced(crossed);
+            assert_eq!(broken(&values, &statement), [checked], "the hash is the one the lock names");
+        }
+    }
+
+    #[test]
+    fn a_locked_note_is_refunded_from_its_height() {
+        let (checked, tagged) = (input(1, 2) - 1, input(1, 1) - 1);
+        let (witness, mut statement) = spend(refund);
+        let claimed = spend(|witness| witness.inputs[1].lock = Some(lock(LockHash::Sha256, [3; 64]))).1;
+        assert_eq!(statement.nullifiers[1], claimed.nullifiers[1], "one nullifier, claimed or refunded");
+        assert_eq!(broken(&trace(&witness, &statement).values, &statement), []);
+        statement.reveal = [1; 32];
+        assert_eq!(broken(&trace(&witness, &statement).values, &statement), [], "whatever the secret");
+        statement.not_before -= 1;
+        assert_eq!(broken(&trace(&witness, &statement).values, &statement), [checked], "and not a block sooner");
+        // Heights are compared as whole numbers of 64 bits, either side of where their halves meet.
+        let at = |height: u64, not_before: u64| {
+            let (witness, mut statement) = spend(|witness| {
+                refund(witness);
+                witness.inputs[1].lock.as_mut().unwrap().height = height;
+            });
+            statement.not_before = not_before;
+            broken(&trace(&witness, &statement).values, &statement)
+        };
+        assert_eq!(at((1 << 32) - 1, 1 << 32), []);
+        assert_eq!(at(1 << 32, (1 << 32) - 1), [checked]);
+        assert_eq!(at(u64::MAX, u64::MAX), []);
+        assert_eq!(at(u64::MAX, 0), [checked]);
+        // Only the lock's refund owner takes it.
+        let (values, statement) = traced(|witness| {
+            refund(witness);
+            witness.inputs[1].lock.as_mut().unwrap().refund = [1; 64];
+        });
+        assert_eq!(broken(&values, &statement), [tagged]);
+    }
+
+    #[test]
+    fn a_note_with_no_lock_has_no_second_nullifier() {
+        // A lock of zeros is no lock to the commitment. Spent as one, the note's nullifier would come from `r`.
+        let zeros = Lock { hash: [0; 32], height: 0, refund: [0; 64], with: LockHash::Sha256 };
+        let (plain, locked) = (spend(|_| ()).1, spend(|witness| witness.inputs[1].lock = Some(zeros.clone())).1);
+        assert_eq!(plain.anchor, locked.anchor);
+        assert_ne!(plain.nullifiers[1], locked.nullifiers[1]);
+        let (values, statement) = traced(|witness| witness.inputs[1].lock = Some(zeros.clone()));
+        assert_eq!(broken(&values, &statement), [input(1, 2) - 1], "no secret has a hash of zeros");
+        let (values, statement) = traced(|witness| {
+            (witness.inputs[1].lock, witness.inputs[1].paid_to) = (Some(zeros.clone()), Some(owner(witness, 30)));
+        });
+        assert_eq!(broken(&values, &statement), [input(1, 1) - 1], "and no owner tag is zeros");
+    }
+
+    #[test]
     fn each_hash_takes_up_the_one_before() {
         // Two traces joined between permutations: all that is wrong is the join, and the root of the first input,
         // whose path has the second's commitment as it was.
@@ -1014,7 +1225,7 @@ pub(crate) mod tests {
         let (honest, statement) = traced(|_| ());
         let (other, _) = traced(|witness| witness.inputs[1].r = [1; 64]);
         // The other note's commitment and tree, with the honest `inner` kept beside them.
-        let values = with(&honest, &other, input(1, 4)..input(2, 0), at::INNER_IS..at::NK);
+        let values = with(&honest, &other, input(1, 4)..input(2, 0), at::INNER_IS..at::LOCK);
         let rows: Vec<usize> = (input(1, 4)..input(1, 5)).chain([input(2, 0) - 1]).collect();
         assert_eq!(broken(&values, &statement), rows, "in both blocks, and it is not the note in the tree");
     }
@@ -1062,6 +1273,8 @@ pub(crate) mod tests {
         assert_eq!(flipped(inner + 5, 8 * 3), [inner + 5], "in inner");
         assert_eq!(flipped(inner, 8 * 3), [inner - 1, inner], "which begins with the owner tag");
         assert_eq!(flipped(inner + 24, 8 * 50), [inner + 23, inner + 24], "and has no lock");
+        assert_eq!(bent(inner + 23, at::SHA, 1), [inner + 22, inner + 23], "which it cannot be spent as having");
+        assert_eq!(bent(nf + 3, at::BY_R, 1), [nf + 3], "to pick its nullifier's key");
         assert_eq!(flipped(cm + 5, 8 * 2), [cm + 5], "in the commitment");
         assert_eq!(flipped(cm, 8 * 2), [cm - 1, cm], "whose value is the one counted");
         assert_eq!(flipped(cm + 24, 8 * 9), [cm + 23, cm + 24], "whose fixed bytes are the hash's");

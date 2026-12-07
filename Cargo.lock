@@ -1349,6 +1349,7 @@ name = "proof"
 version = "0.1.0"
 dependencies = [
  "hash",
+ "note",
  "p3-air",
  "p3-challenger",
  "p3-dft",

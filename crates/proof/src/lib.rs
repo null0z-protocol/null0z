@@ -54,8 +54,8 @@ type Pcs = WhirProver<EF, F, Radix2DFTSmallBatch<F>, Mmcs, Challenger, Layout>;
 /// A proof that a nullifier is that of a note in the tree.
 pub struct Proof(MultiStarkProof<Config>);
 
-/// Proves that `note` is spent by one who knows it: that its nullifier, `pair(nf, nk, rho)`, is that of a note whose
-/// commitment sits at its position under the root its path leads to.
+/// Proves that `note` is spent by one who knows it: that its nullifier (under `nf`, or `dummy` if its value is 0) is
+/// that of a note whose commitment sits at its position under the root its path leads to.
 ///
 /// # Panics
 /// If Plonky3's prover fails, which it does not on a trace that meets the constraints.

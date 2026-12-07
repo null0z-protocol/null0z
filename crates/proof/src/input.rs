@@ -7,8 +7,8 @@
 //! into its state; which hash the permutation belongs to; and, in the tree, the side the path comes in by and the
 //! nodes left. The rows after the root hash on, tied to nothing.
 //!
-//! Still open here: the owner tag and the lock inside `inner` are the witness's to choose, and the nullifier is the
-//! plain one, of a note that has value and no lock.
+//! Still open here: the owner tag and the lock inside `inner` are the witness's to choose, and the nullifier is that
+//! of a note with no lock.
 
 use std::borrow::Borrow;
 
@@ -53,14 +53,20 @@ mod at {
     pub const INNER_IS:  usize = TOP + 1;
     /// Whether this is the last row of the commitment's first permutation, where its two blocks join.
     pub const JOIN:      usize = INNER_IS + LIMBS;
+    /// Whether the commitment the next row starts has a value that is not zero.
+    pub const HAS_VALUE: usize = JOIN + 1;
+    /// What shows it: the inverse of how many bits of the value are set.
+    pub const SET:       usize = HAS_VALUE + 1;
     /// Whether the permutation is the first of `inner`. Each hash of two has its second in the next column.
-    pub const INNER:     usize = JOIN + 1;
+    pub const INNER:     usize = SET + 1;
     /// Whether it is the second of `inner`.
     pub const INNER_END: usize = INNER + 1;
-    /// Whether it is the nullifier's.
+    /// Whether it is the nullifier's, of a note with value.
     pub const NF:        usize = INNER_END + 1;
+    /// Whether it is the nullifier's, of a note of value 0.
+    pub const DUMMY:     usize = NF + 1;
     /// Whether it is the commitment's first.
-    pub const CM:        usize = NF + 1;
+    pub const CM:        usize = DUMMY + 1;
     /// Whether it is the commitment's second.
     pub const CM_END:    usize = CM + 1;
     /// Whether it is a tree node's.
@@ -151,6 +157,7 @@ impl<AB: AirBuilder> Air<AB> for Input {
         let starts = [
             (row[at::INNER] * not_last.clone(), hash_start(Tag::Inner), inner_block()),
             (row[at::NF].into(), pair_start(Tag::Nf), pair_block()),
+            (row[at::DUMMY].into(), pair_start(Tag::Dummy), pair_block()),
             (row[at::CM] * not_last.clone(), hash_start(Tag::Cm), cm_block()),
             (row[at::IN_TREE].into(), pair_start(Tag::Node), pair_block()),
         ];
@@ -211,16 +218,23 @@ impl<AB: AirBuilder> Air<AB> for Input {
                 builder.when(row[at::JOIN]).assert_eq(absorbed, inner);
             }
         }
+        // The nullifier has the tag that goes with the value the commitment absorbs next, in bytes 2 to 9: a number
+        // too wide for the field, so what is counted is its bits.
+        let nullified = ends(at::NF) + ends(at::DUMMY);
+        let set = next_bits[16..80].iter().fold(AB::Expr::ZERO, |sum, &bit| sum + bit);
+        builder.assert_eq(set.clone() * row[at::SET], row[at::HAS_VALUE]);
+        builder.when(ends(at::NF)).assert_one(row[at::HAS_VALUE]);
+        builder.when(ends(at::DUMMY)).assert_zero(set);
         // One `rho` for the nullifier and the commitment: the second half of one block, bytes 13 to 76 of the next.
         for byte in 0..64 {
             let (nf, cm) = (&bits[8 * (64 + byte)..][..8], &next_bits[8 * (13 + byte)..][..8]);
-            builder.when(ends(at::NF)).assert_eq(number(nf), number(cm));
+            builder.when(nullified.clone()).assert_eq(number(nf), number(cm));
         }
         for limb in 0..LIMBS {
             let (left, right) = (number(&bits[16 * limb..][..16]), number(&bits[512 + 16 * limb..][..16]));
             let node = row[at::NODE + limb];
             builder.when(row[at::IN_TREE]).assert_eq(node, left.clone() + (right - left) * row[at::RIGHT]);
-            builder.when(ends(at::NF)).assert_eq(out(limb), public[limb]);
+            builder.when(nullified.clone()).assert_eq(out(limb), public[limb]);
             builder
                 .when(ends(at::CM_END) + ends(at::IN_TREE) - ends(at::TOP))
                 .assert_eq(out(limb), next[at::NODE + limb]);
@@ -238,20 +252,25 @@ fn order<AB: AirBuilder>(builder: &mut AB) {
     let last: AB::Expr = keccak.step_flags[NUM_ROUNDS - 1].into();
     let not_last = AB::Expr::ONE - last.clone();
 
-    // The order of the hashes: `inner`, nullifier, commitment, then tree nodes up to the root, and nothing after.
+    // The order of the hashes: `inner`, a nullifier of one kind or the other, the commitment, then tree nodes up to
+    // the root, and nothing after.
     let then = [
-        (at::INNER, AB::Expr::ZERO),
-        (at::INNER_END, row[at::INNER].into()),
-        (at::NF, row[at::INNER_END].into()),
-        (at::CM, row[at::NF].into()),
-        (at::CM_END, row[at::CM].into()),
-        (at::IN_TREE, row[at::CM_END] + row[at::IN_TREE] - row[at::TOP]),
+        (next[at::INNER].into(), AB::Expr::ZERO),
+        (next[at::INNER_END].into(), row[at::INNER].into()),
+        (next[at::NF] + next[at::DUMMY], row[at::INNER_END].into()),
+        (next[at::CM].into(), row[at::NF] + row[at::DUMMY]),
+        (next[at::CM_END].into(), row[at::CM].into()),
+        (next[at::IN_TREE].into(), row[at::CM_END] + row[at::IN_TREE] - row[at::TOP]),
     ];
     for (kind, follows) in then {
+        builder.when(last.clone()).assert_eq(kind, follows);
+    }
+    for kind in at::INNER..at::WIDTH {
         builder.when_first_row().assert_eq(row[kind], AB::Expr::from_bool(kind == at::INNER));
         builder.when_transition().when(not_last.clone()).assert_eq(next[kind], row[kind]);
-        builder.when(last.clone()).assert_eq(next[kind], follows);
     }
+    builder.assert_bool(row[at::NF]);
+    builder.assert_bool(row[at::DUMMY]);
     // One node fewer after each of the tree's permutations; the root is the node with one to go.
     let to_go: AB::Expr = row[at::TO_GO].into();
     builder.when_first_row().assert_eq(to_go.clone(), AB::Expr::from_usize(DEPTH));
@@ -324,7 +343,8 @@ pub fn trace(witness: &Witness) -> (RowMajorMatrix<Goldilocks>, Digest, Digest) 
         [cm_block(), cm_end_block()],
         &[&witness.value.to_le_bytes()[..], &witness.rho, &inner_is].concat(),
     );
-    let nf = pair(at::NF, Tag::Nf, &witness.nk, &witness.rho, false);
+    let (kind, tag) = if witness.value == 0 { (at::DUMMY, Tag::Dummy) } else { (at::NF, Tag::Nf) };
+    let nf = pair(kind, tag, &witness.nk, &witness.rho, false);
 
     let (nullifier, mut node) = (digest(&nf.input), digest(&cm[1].input));
     let [inner, inner_end] = inner;
@@ -353,6 +373,9 @@ pub fn trace(witness: &Witness) -> (RowMajorMatrix<Goldilocks>, Digest, Digest) 
         values.push(Goldilocks::from_bool(index == BEFORE + DEPTH - 1));
         values.extend(limbs(&inner_is));
         values.push(Goldilocks::from_bool(step.kind == Some(at::CM) && step.last.is_some() && bits != step.bits));
+        let has_value = step.kind == Some(at::NF) && i % NUM_ROUNDS == NUM_ROUNDS - 1;
+        let set = Goldilocks::from_u32(witness.value.count_ones()).try_inverse().filter(|_| has_value);
+        values.extend([Goldilocks::from_bool(has_value), set.unwrap_or_default()]);
         values.extend((at::INNER..at::WIDTH).map(|kind| Goldilocks::from_bool(step.kind == Some(kind))));
     }
     (RowMajorMatrix::new(values, at::WIDTH), nullifier, node)
@@ -494,6 +517,24 @@ mod tests {
     }
 
     #[test]
+    fn a_note_of_value_0_has_its_nullifier_under_its_own_tag() {
+        let note = Witness { value: 0, ..note() };
+        let (dummy, nf, root) = trace(&note);
+        assert_eq!(nf, pair(Tag::Dummy, &note.nk, &note.rho));
+        assert_eq!(broken(dummy.values.clone(), &nf, &root), []);
+        // Each kind of nullifier beside the other's commitment fails where the two meet.
+        let (worth, plain, _) = trace(&self::note());
+        let (from, to) = (NF * at::WIDTH, CM * at::WIDTH);
+        let mut values = dummy.values.clone();
+        values[from..to].copy_from_slice(&worth.values[from..to]);
+        assert_eq!(broken(values, &plain, &root), [CM - 1], "value 0 under the tag of a note with value");
+        let mut values = worth.values;
+        values[from..to].copy_from_slice(&dummy.values[from..to]);
+        let rows = broken(values, &nf, &trace(&self::note()).2);
+        assert_eq!(rows, [CM - 1], "a value under the tag of a note of value 0");
+    }
+
+    #[test]
     fn each_hash_takes_up_the_one_before() {
         // Two traces joined between permutations: all that is wrong is the join.
         let (a, nf, _) = trace(&note());
@@ -560,6 +601,8 @@ mod tests {
         assert_eq!(bent(TOP, at::TOP, 0), [TOP], "and cannot be skipped");
         assert_eq!(bent(0, at::INNER, 0), [0], "inner comes first");
         assert_eq!(bent(NF + 3, at::NF, 0), [NF + 2, NF + 3], "then the nullifier");
+        assert_eq!(bent(NF + 3, at::DUMMY, 1), [NF + 2, NF + 3], "of one kind");
+        assert_eq!(bent(CM - 1, at::HAS_VALUE, 0), [CM - 1], "the one its value calls for");
         assert_eq!(bent(CM + 3, at::CM, 0), [CM + 2, CM + 3], "then the commitment");
         assert_eq!(bent(NODE + 3, at::IN_TREE, 0), [NODE + 2, NODE + 3], "then the tree");
         assert_eq!(bent(TOP + 1, at::IN_TREE, 1), [TOP, TOP + 1], "and nothing after the root");

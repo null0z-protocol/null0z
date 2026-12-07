@@ -242,17 +242,30 @@ What it costs, stated plainly:
 Wallet rules, to keep the default private:
 
 - The address a wallet shows is shielded. A transparent address is shown only when asked for, labelled as public.
-- Coins received transparently are shielded by the wallet itself, once they have a few confirmations and after a
-  wait of random length, so the crossing cannot be matched to the payment by its timing. A setting turns this off
-  for those who must hold coins in the open, and a user can still send from the transparent balance on purpose.
+- Coins received transparently are shielded by the wallet itself, unless a setting turns this off for those who
+  must hold coins in the open; a user can still send from the transparent balance on purpose. A coin is shielded
+  whole (its amount is public already), once it has 10 confirmations and its wait (below) is over: started by the
+  clock, never by the payment arriving. Coins of different transparent addresses are never shielded in one
+  transaction, which would show one owner; nor is a coin shielded as part of a payment to someone else, nor one
+  worth less than the fee.
 - Unshielding is the user's choice of two ways, and the wallet says what each shows. At once: the whole amount
   now, with a warning if it is equal or close to one recently shielded. Spread: pieces to new addresses over time,
-  by the one schedule every wallet follows.
+  by the one schedule every wallet follows. The wallet shows the pieces and their times and sends nothing until
+  the user agrees.
 - The schedule is the same in every wallet, because a wallet that picks its own sizes and waits stands out; the
-  hiding comes from many wallets acting alike. Pieces are of standard sizes only (1, 2 or 5 times a power of
-  ten), largest first, and what is left below the smallest stays shielded. Each piece, and each automatic
-  shielding, waits a number of blocks drawn afresh from an exponential distribution with a mean of 144 blocks
-  (12 hours), capped at 576. Provisional, after Zcash's ZIP 318.
+  hiding comes from many wallets acting alike. Provisional, adapted from Zcash's ZIP 318 (written for moving
+  funds between its shielded pools) and ZIP 315:
+  - Pieces are 1, 2 or 5 times a power of ten, from 0.01 coin to 10,000. The amount fixes them: each decimal
+    digit becomes the fewest of 5, 2 and 1 at its place (123.45 is 100, 20, 2, 1, 0.2, 0.2, 0.05), and what is
+    over 10,000 goes in pieces of 10,000. What is under 0.01 stays shielded. Sizes drawn at random would match
+    nobody else's and let an observer add them back up.
+  - A piece is a transaction of its own in the smallest shape, with one transparent output of exactly the piece
+    and the standard fee paid from notes, so every wallet's pieces look alike.
+  - Pieces go in random order (largest first would show how far along a wallet is). Each piece, and each
+    automatic shielding, waits a number of blocks drawn on its own from an exponential distribution with a mean
+    of 72 blocks (6 hours); a draw over 576 blocks (2 days) is drawn again.
+  - A wallet that was closed when pieces fell due sends one on opening and gives the rest new waits, so opening
+    it does not show as a burst.
 - An address is used once; wallets derive a new one per request.
 
 Disclosure without the transparent pool stays available: a view key shows an auditor one address's incoming
@@ -512,4 +525,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | Wallets shield received transparent coins by themselves, after a random wait, unless the setting is off (owner agreed); no chain rule forces it | Every coin is born shielded, so the pool starts as the whole supply; the wallet keeps it there without ending the optional pool |
 | 2026-12-07 | Payments from one transparent address to another stay allowed; a ban was weighed and refused (owner decided) | A wallet must be able to do both: pay in the open and pay shielded. The cap, the fees and the wallet default keep the shielded pool the main one |
 | 2026-12-07 | Unshielding at once or spread in uneven pieces over time: the user chooses, the wallet explains (owner decided) | Only the crossings are public, so the exit is where amounts and timing can be matched; hops inside the pool hide nothing more |
-| 2026-12-07 | One schedule for spread unshielding and automatic shielding in every wallet: standard piece sizes, waits with a mean of 144 blocks, capped at 576 (provisional; owner decided) | A wallet that improvises its sizes and waits can be told apart; wallets acting alike hide each other (Zcash ZIP 318) |
+| 2026-12-07 | One schedule for spread unshielding and automatic shielding in every wallet: fixed piece sizes from 0.01 to 10,000, each piece its own transaction, random order, waits with a mean of 72 blocks redrawn over 576; one address a shielding (provisional; owner decided) | A wallet that improvises its sizes and waits can be told apart; wallets acting alike hide each other. Adapted from Zcash ZIP 318 and ZIP 315 after reading them |

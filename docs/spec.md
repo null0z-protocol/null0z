@@ -348,7 +348,8 @@ payments, not transactions.
 - Wallets batch: an exchange, pool or merchant paying many people uses one 16-output transaction. At about 1 MB a
   proof and 20 MB blocks, five payments per transaction on average would mean roughly 26,000 payments a day.
 - Payment channels (later, its own design): two parties lock coins once with the existing hash and time locks, pay
-  each other off chain as often as they like, and settle once.
+  each other off chain as often as they like, and settle once. A design is proposed in `channels.md`: shielded,
+  and it asks for one change to the owner tag. Not decided.
 - The proof-version upgrade path lets a smaller proof system replace this one later without a reset.
 
 ## Governance and funding

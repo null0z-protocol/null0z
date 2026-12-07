@@ -1,0 +1,114 @@
+# Payment channels: instant payments above the chain
+
+Status: a design proposed on 2026-12-07 at the owner's request. Nothing here is decided, built or reviewed. It
+answers the open question in `spec.md` (decisions log, 2026-12-07): channels can live in the shielded pool, with one
+small change to the owner tag. The chain's rules for security (256 proven bits, no elliptic curves, every proof
+verified by every node) are not touched.
+
+## Three speeds
+
+| Payment | Time to accept | What the receiver trusts |
+|---|---|---|
+| Confirmed on chain | 300 s a block, 10 blocks for large sums | Proof of work |
+| Unconfirmed on chain | Proving time (12 to 19 s measured, more with zero knowledge) plus seconds to relay | That no miner swaps it for a double spend: small sums only |
+| In a channel | One signature and one message: under a second | Nothing new: the receiver holds a transaction it can put on chain alone |
+
+## What a channel needs that the chain lacks
+
+A channel is a note that neither party can spend alone until a height, after which the payer gets it back. The
+swap lock (`spec.md`, "Swaps") gives the height and the refund. It does not give "neither alone": a hash lock's
+secret is not tied to a transaction, so whoever learns it can spend to anyone, and the claim publishes it in the
+mempool before the block is mined.
+
+Spending already takes two things: a signature by the spend key, and `nk`. They were split so the spend key can sit
+on a hardware wallet. Given to two people, they are a 2-of-2: the payer holds the spend key, the receiver holds
+`nk`, and neither can spend. One thing is missing. The owner tag hashes `nk` itself, so the payer cannot check that
+a tag the receiver built holds the payer's key, and a receiver could hand over a tag that is all their own.
+
+Proposed change (a consensus rule, so the owner's decision): the owner tag takes a commitment to `nk` in its
+place.
+
+    nk_cm     = hash(nk_cm, nk)
+    owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index)
+
+The circuit shows it knows the `nk` under `nk_cm`: one more hash in the part every input shares (21 permutations
+where there are 20). Ordinary wallets see no difference. Now anyone given the two public keys, `nk_cm` and the index
+can check a tag without being able to spend from it.
+
+Not used: a second signature in the circuit (about 315 more permutations in every proof, to keep channels hidden),
+threshold ML-DSA (unreviewed, see `review.md`), and a new kind of transparent output (public amounts).
+
+## One channel: Alice pays Bob, many times
+
+Alice is the payer. Bob is the receiver and is online (a shop, an exchange, a hub).
+
+Opening, one transaction on chain:
+
+1. Alice makes a spend key pair for this channel only. Bob makes an `nk` for this channel only and sends `nk_cm`.
+2. Alice pays a locked note of the channel's size to the tag made from her channel keys and Bob's `nk_cm`. Its lock: a hash whose secret both know (the lock needs one; it guards nothing), a
+   height `T`, and Alice's own tag as the refund owner. She gives Bob the note's opening.
+3. Bob checks the tag, the lock, the value and that the commitment is in the tree, and waits 10 blocks.
+
+Paying, nothing on chain:
+
+1. Alice builds the transaction that closes the channel at the new split: the channel note in, a note to Bob for
+   everything paid so far, a note to herself for the rest, the standard fee. She signs its ID and sends Bob the
+   transaction's fields, the openings of both outputs and the signature: about 10 KB.
+2. Bob checks the signature and that his output pays him the new total. The payment is final for him: he has all
+   that a proof of this transaction needs and Alice cannot spend the note before `T`.
+
+Bob keeps only the newest signature. Older ones pay him less, so there is nothing to revoke and nothing for Alice
+to watch for.
+
+Closing, one transaction on chain: Bob proves the newest transaction (the proof takes Alice's signature and his
+`nk` as private inputs) and broadcasts it. If Bob disappears, Alice refunds the whole note after `T`. On chain the
+opening, the closing and the refund look like any other payment; the amounts and the parties stay hidden.
+
+Alice's change note is paid to an address of hers made for the channel, because Bob sees its opening.
+
+## The anchor window sets how long a signature lasts
+
+A transaction's ID covers its anchor, and an anchor must be one of the last 200 block roots (16.7 hours). So a
+signature Bob holds can be used for 200 blocks at most. While both are online Alice's wallet signs the same split
+again at a new anchor every 50 blocks, without asking. If she has not for 100 blocks, Bob closes. A signature Bob
+lets run out is worth nothing, and at `T` Alice would get everything back: Bob's wallet must not sleep through it.
+
+What this means: a channel lives as long as the payer's wallet comes online at least every 8 hours or so. That
+suits a shop's till with a regular customer's wallet running, two exchanges, a hub. It does not suit a phone
+that is off for a day: its channel is closed by then, at the cost of one transaction, with no coins lost.
+
+Open decision for the owner: a longer window for anchors (say 2,016 blocks, a week, which nodes already keep
+headers for) would let a channel outlive a payer who is away for days. The cost: a close with an old anchor stands
+out as a likely channel close and shows roughly when the last payment was. Ordinary payments would not change,
+since wallets still pick the newest anchor.
+
+## Both ways, and through a hub
+
+- Both ways: two channels, one in each direction. When one runs dry it is closed and opened again. A channel that
+  moves coins back and forth in one note needs old states revoked and a party watching the chain; left out.
+- Through a hub: Alice has a channel to a hub and the hub has one to Carol. Carol picks a secret and gives Alice
+  its hash. Alice's next split adds a third output: a note locked to that hash, owned by the hub, refundable to
+  her at a height. The hub does the same to Carol with a nearer height. Carol shows the hub the secret to be paid;
+  the hub shows Alice. Whoever is refused closes their channel and claims the locked note on chain. This is the
+  swap lock as it stands, used as the output of a close (the 4-in, 4-out shape).
+- The hub cannot take the coins. It does see who pays whom and how much, and it must lock its own coins in the
+  channel to each receiver. A wallet that wants a hub to learn less uses a direct payment.
+
+## Limits to state wherever channels are offered
+
+- The receiver must be online: to take a payment, and to close in time.
+- Coins in a channel are locked until it closes or `T` passes (provisional: `T` is 2,016 blocks after opening).
+- Opening and closing are each a full transaction with its proof. A channel is worth it from the third payment.
+  At about 10 transactions a block the chain can open or close about 1,400 channels a day, so hubs carry the load.
+- Balances inside a channel are known to its two parties, and routed payments to the hub.
+- A hub is a business holding other people's routes, not their coins. Whether running one is regulated is not
+  a question this design answers.
+
+## To do before building
+
+1. The owner decides: the `nk_cm` change to the owner tag; the anchor window.
+2. Write the statement change into `spend::holds` and the circuit (one hash).
+3. The messages between the two wallets, parsed as untrusted input, over the encrypted link (`link`).
+4. Wallet rules: when to refresh, when to close, fees for a close when fee steps change, backups of channel state.
+5. Review by the external cryptographers with the rest of the circuit: the 2-of-2 rests on `nk` staying with the
+   receiver and on the hash that hides it.

@@ -346,3 +346,24 @@ What it shows:
 
 Rule this suggests for the circuit: verify one ML-DSA signature per transaction, not one per input (all inputs of a
 wallet share the spend key), or the 4/4 and 16/16 shapes pay 315 permutations per input.
+
+## The spend circuit as built, without the signature (2026-12-07)
+
+The circuit in `crates/proof` (every input and output, locks, balance; no ML-DSA-87 check, no zero knowledge),
+padded to each shape with dummy inputs and outputs of value 0, proven at 256 bits and sent through its wire format.
+One run each on this desktop, in a test build (optimized, overflow checks on), so the times are rough.
+
+| Shape | Rows | Proof | Proving | Verifying |
+|---|---|---|---|---|
+| 2 in, 2 out   | 4,096  | 1,025,958 B | 27 s  | 0.12 s |
+| 4 in, 4 out   | 8,192  | 1,065,855 B | 58 s  | 0.12 s |
+| 16 in, 16 out | 32,768 | 1,191,951 B | 308 s | 0.23 s |
+
+What it shows:
+
+- Size is as estimated: about 1 MB, growing 16% from the smallest shape to the largest.
+- Proving is slower than the Keccak-only stand-in suggested (12 to 19 s): the trace is far wider than Keccak's
+  columns alone (the lock, balance and link columns ride on every row). Five minutes for a 16/16 payment is too
+  slow to use. To look at before the signature is added: fewer witness columns (most are used on a few rows of
+  each input), a second, narrower table for them, and a release build with threads measured properly.
+- Verifying includes building the verifier's keys each time; a node would build them once per shape.

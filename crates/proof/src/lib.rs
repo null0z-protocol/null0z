@@ -56,6 +56,25 @@ type Pcs = WhirProver<EF, F, Radix2DFTSmallBatch<F>, Mmcs, Challenger, Layout>;
 /// A proof of what a transaction's shielded part must show.
 pub struct Proof(MultiStarkProof<Config>);
 
+impl Proof {
+    /// The proof as wire bytes.
+    ///
+    /// # Panics
+    /// Never: a proof has an encoding.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        postcard::to_allocvec(&self.0).expect("a proof has an encoding")
+    }
+
+    /// A proof from wire bytes, or `None` unless they are the one encoding of a proof: every byte used, every
+    /// number in its shortest form and every field element below the modulus.
+    #[must_use]
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        let proof = Self(postcard::from_bytes(bytes).ok()?);
+        (proof.encode() == bytes).then_some(proof)
+    }
+}
+
 /// Proves `statement` by one who knows `witness`: that each nullifier (under `nf`, or `dummy` if its value is 0) is
 /// that of a note paid to an owner tag made with the one wallet's keys, whose commitment sits at its position under
 /// the anchor (a note of value 0 need not be in the tree); that a note with a lock is spent with the secret the
@@ -192,6 +211,20 @@ mod tests {
         assert!(!verify(&statement, &proof), "another shape");
         statement.nullifiers.clear();
         assert!(!verify(&statement, &proof), "no input");
+    }
+
+    #[test]
+    fn a_proof_crosses_the_wire_and_bent_bytes_prove_nothing() {
+        let (witness, statement) = spend(|_| ());
+        let bytes = prove(&witness, &statement).encode();
+        assert!(verify(&statement, &Proof::decode(&bytes).unwrap()));
+        assert!(Proof::decode(&bytes[..bytes.len() - 1]).is_none(), "cut short");
+        assert!(Proof::decode(&[&bytes[..], &[0]].concat()).is_none(), "a byte over");
+        for at in (0..bytes.len()).step_by(bytes.len() / 100) {
+            let mut bent = bytes.clone();
+            bent[at] ^= 1 << (at % 8);
+            assert!(!Proof::decode(&bent).is_some_and(|proof| verify(&statement, &proof)), "byte {at}");
+        }
     }
 
     #[test]

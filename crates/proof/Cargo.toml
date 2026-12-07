@@ -12,6 +12,7 @@ workspace = true
 hash = { version = "0.1.0", path = "../hash" }
 note = { version = "0.1.0", path = "../note" }
 tree = { version = "0.1.0", path = "../tree" }
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] } # the proof as wire bytes
 p3-air = "=0.9.0-rc.2" # Plonky3, the proof system (spec decisions, 2026-12-06): the constraint interface
 p3-challenger = "=0.9.0-rc.2" # Plonky3: the Fiat-Shamir transcript
 p3-dft = "=0.9.0-rc.2" # Plonky3: Reed-Solomon encoding for WHIR

@@ -340,12 +340,13 @@ payments, not transactions.
   work, the one a node saw first. A node keeps a block off the active chain if it is within the size limit, has
   the height, difficulty and time its own chain requires, and shows the work for that difficulty; it checks the
   rest of the rules only when that chain becomes the heaviest (`crates/forks`).
-- A node does not leave its chain more than 2,016 blocks back (about a week), whatever work the other chain
-  shows, and refuses a block that branches off below that. This is what lets it delete older blocks, and it
-  bounds how old a branch cheap blocks can be stored on. The cost: two nodes split for longer than that do not
-  rejoin by themselves, and a node away for longer must trust the chain it finds or check it from an archive
-  node. Provisional numbers (2,016 kept, a snapshot every 288), the owner's to change. Open: a floor on a
-  branch's work inside that week.
+- How far back a chain branches off is not a rule: the most work wins at any depth, so two parts of the network
+  that were split rejoin on the heavier chain however long the split lasted. Pruning limits only what a node can
+  do by itself. An archive node follows any such chain, applying it again from the first block when the fork is
+  below its undo data. A pruned node has the last 2,016 blocks (about a week); for a fork below them it fetches
+  the heavier chain from an archive node and checks it from the first block (the fetching is peer-to-peer work,
+  not built yet; until then it reports that it cannot follow). Open: a floor on a branch's work, so that blocks
+  at the low difficulty of the chain's early days cannot be stored cheaply.
 - `Header.tree` must be the tree root after the block's matured rewards and its transactions' commitments are
   appended, so a header alone fixes the anchor a proof may use.
 - Grover's algorithm gives quantum miners no practical advantage, and difficulty adjusts.
@@ -458,4 +459,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Zero knowledge measured on the commitment (hiding WHIR): adds 0.9 to 1.3 MB at 256 proven bits (`docs/benchmarks.md`) | A private proof is about 2 to 2.4 MB (estimate): a 20 MB block holds 8 to 10 transactions. Honest-verifier only; the library's hiding proof is unfinished |
 | 2026-12-06 | Soundness target stated in two parts: algebraic terms at 257 bits or more, hash at 256 collision bits; digests stay 512 bits | The 255.6-bit report reading is an accounting artefact; SHAKE256's capacity caps any digest length at 256 bits (`docs/benchmarks.md`) |
 | 2026-12-06 | OPEN: block limit against capacity now that proofs are about 1 MB | Owner to choose: keep 20 MB (about 18 transactions a block), raise it, or wait for the real circuit |
-| 2026-12-07 | Nodes prune by default: the last 2,016 blocks kept, a snapshot every 288, archive as a setting (owner) | A block file that only grows reaches about 2.1 TB a year at full blocks. Brings a rule: no reorganization deeper than 2,016 blocks (provisional) |
+| 2026-12-07 | Nodes prune by default: the last 2,016 blocks kept, a snapshot every 288, archive as a setting (owner) | A block file that only grows reaches about 2.1 TB a year at full blocks. Not a consensus rule: the most work wins at any depth; a pruned node fetches a deeper fork from an archive node |

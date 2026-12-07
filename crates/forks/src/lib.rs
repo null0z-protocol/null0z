@@ -6,14 +6,17 @@
 //! show the work for that difficulty, so storing it costs its sender what mining it there would. Of two chains with
 //! equal work the one seen first stays.
 //!
-//! A node goes back at most `KEEP` blocks, so that is all it keeps: the blocks themselves (`crates/store`) and what
-//! undoes each one. About once a day it saves a snapshot (the state, the undo data and every header it holds) and
-//! deletes the block files it no longer needs, unless it is an archive node. Opening reads the snapshot and takes
-//! in the blocks that came after it.
+//! A node keeps the last `KEEP` blocks (`crates/store`) and what undoes each one. About once a day it saves a
+//! snapshot (the state, the undo data and every header it holds) and deletes the block files it no longer needs,
+//! unless it is an archive node. Opening reads the snapshot and takes in the blocks that came after it.
 //!
-//! Not here yet: a floor on a branch's work, so that cheap blocks cannot be stored on a week-old part of the chain;
-//! a database for the state, which is held in memory and written whole. A block whose parent is not known is
-//! refused, for the peer-to-peer code to ask for the parent first.
+//! How far back a chain may branch off is not a rule: the most work wins at any depth. An archive node follows
+//! such a chain by applying its blocks again from the first. A pruned node no longer has them, so it answers
+//! `Refused::Deep`, which tells the peer-to-peer code to fetch the chain again from an archive node.
+//!
+//! Not here yet: that fetching; a floor on a branch's work, so that cheap blocks cannot be stored on an old part
+//! of the chain; a database for the state, which is held in memory and written whole. A block whose parent is not
+//! known is refused, for the peer-to-peer code to ask for the parent first.
 
 use chain::Header;
 use hash::Digest;
@@ -25,7 +28,7 @@ use std::path::{Path, PathBuf};
 use store::{At, Store};
 use tx::{Tx, take};
 
-/// How many blocks back a node can leave its chain for a heavier one, and so how many it keeps: about a week.
+/// How many blocks a pruned node keeps, and so how far back it can leave its chain by itself: about a week.
 pub const KEEP: usize = if cfg!(test) { 12 } else { 2_016 };
 /// Blocks between snapshots: about a day.
 const EVERY: u64 = if cfg!(test) { 5 } else { 288 };
@@ -39,7 +42,8 @@ pub enum Refused {
     Header,
     /// Its proof of work does not meet its difficulty.
     Work,
-    /// It is more than `KEEP` blocks below the tip, or its chain leaves the active one that far back.
+    /// It branches off below the blocks this pruned node still has. Not a verdict on the block: if peers show
+    /// that chain to have the most work, the node must fetch it from the first block and check it.
     Deep,
     /// Its chain had the most work, but one of the chain's blocks broke this rule. That block and those built on it
     /// in this chain are forgotten.
@@ -178,7 +182,7 @@ impl Forks {
             None if h.height == 0 && self.blocks.is_empty() => (0, 0),
             None => return Err(Refused::Orphan),
         };
-        if height < self.floor() {
+        if !self.archive && height < self.floor() {
             return Err(Refused::Deep);
         }
         let mut past = vec![];
@@ -215,11 +219,16 @@ impl Forks {
             }
             at = known.header.prev;
         };
-        if self.active.len() - fork > self.undos.len() {
+        let deep = self.active.len() - fork > self.undos.len();
+        if deep && !self.archive {
             return Err(Refused::Deep);
         }
         let old: Vec<Digest> = self.active.drain(fork..).rev().collect();
-        self.undo(old.len());
+        if deep {
+            self.again(now)?;
+        } else {
+            self.undo(old.len());
+        }
         let Err((bad, why)) = self.extend(branch.iter().rev(), now, proof_ok) else { return Ok(()) };
         self.undo(self.active.len() - fork);
         self.active.truncate(fork);
@@ -229,6 +238,16 @@ impl Forks {
         // old block is now from the future, or the disk fails, the chain stays shorter until a block arrives.
         let _ = self.extend(old.iter().rev(), now, &|_, _| true);
         Err(why)
+    }
+
+    /// Builds the state of the active chain from its first block, for a fork below the undo data. The blocks were
+    /// checked once, so their proofs are not verified again.
+    fn again(&mut self, now: u64) -> Result<(), Refused> {
+        let active = std::mem::take(&mut self.active);
+        (self.state, self.undos) = (State::default(), VecDeque::new());
+        self.extend(active.iter(), now, &|_, _| true).map_err(|(_, why)| why)?;
+        self.undos.drain(..self.undos.len().saturating_sub(KEEP));
+        Ok(())
     }
 
     /// Takes the last `blocks` blocks off the state.
@@ -273,7 +292,8 @@ impl Forks {
         let (from, floor, active) = (self.store.turn()?, self.floor(), &self.active);
         let on_chain =
             |id: &Digest, h: &Header| usize::try_from(h.height).is_ok_and(|height| active.get(height) == Some(id));
-        self.blocks.retain(|id, known| known.header.height >= floor || on_chain(id, &known.header));
+        let archive = self.archive;
+        self.blocks.retain(|id, known| archive || known.header.height >= floor || on_chain(id, &known.header));
 
         let state = self.state.encode();
         let mut b = [&from.to_le_bytes()[..], &(state.len() as u64).to_le_bytes(), &state].concat();
@@ -495,7 +515,7 @@ mod tests {
     }
 
     #[test]
-    fn a_node_keeps_a_week_of_blocks_and_goes_back_no_further() {
+    fn a_pruned_node_keeps_a_week_of_blocks_and_an_archive_node_follows_the_most_work_to_any_depth() {
         let (dir, archive) = (dir("pruned"), dir("archive"));
         let (mut forks, mut ours) = start(&dir, 3);
         let mut all = Forks::open(&archive, true, NOW, |_, _| true).unwrap();
@@ -518,6 +538,14 @@ mod tests {
             let _ = add(&mut forks, &b);
         }
         assert!(*forks.state() == shallow, "a reorganization after a restart, with undo data from the snapshot");
+
+        let mut heavier = deep.clone();
+        for b in mine(&mut heavier, 2 * KEEP + 4, 1) {
+            let _ = add(&mut all, &b);
+        }
+        assert!(*all.state() == heavier, "from below the undo data, by applying the chain again from its first block");
+        drop(all);
+        assert!(*Forks::open(&archive, true, NOW, |_, _| true).unwrap().state() == heavier);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&archive).unwrap();
     }

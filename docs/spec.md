@@ -266,6 +266,9 @@ Wallet rules, to keep the default private:
     of 72 blocks (6 hours); a draw over 576 blocks (2 days) is drawn again.
   - A wallet that was closed when pieces fell due sends one on opening and gives the rest new waits, so opening
     it does not show as a burst.
+  - What the schedule does not hide (ZIP 318 says the same of its own): each piece's amount is public; the
+    number of pieces and the time they take hint at the size of the sum; one who already knows the total can
+    look for pieces that add up to it; and with few wallets crossing there is little to hide among.
 - An address is used once; wallets derive a new one per request.
 
 Disclosure without the transparent pool stays available: a view key shows an auditor one address's incoming

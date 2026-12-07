@@ -228,6 +228,29 @@ impl State {
         cms.map(|cm| tree.append(*cm)).all(|position| position.is_some()).then_some(tree)
     }
 
+    /// Whether `tx` could be in the next block as far as it alone goes: nothing it spends is spent, its anchor is
+    /// recent, and its proof, signatures and balance hold. Returns `t_in`, the total of its transparent inputs.
+    ///
+    /// # Errors
+    /// The first rule it breaks.
+    pub fn admits(&self, tx: &Tx, proof_ok: impl Fn(&Tx, u64) -> bool) -> Result<u64, Reject> {
+        check(tx.nullifiers.iter().all(|nf| !self.spent.contains(nf)), Reject::Spent)?;
+        check(tx.not_before <= self.height, Reject::Early)?;
+        let (id, mut t_in) = (tx.id(), 0u64);
+        for input in &tx.t_inputs {
+            let &(value, t_addr) = self.unspent.get(&(input.tx, input.index)).ok_or(Reject::Unspent)?;
+            check(input.authorized(&t_addr, &id), Reject::Signature)?;
+            t_in = t_in.checked_add(value).ok_or(Reject::Balance)?;
+        }
+        if tx.shielded() {
+            check(self.anchors.contains(&tx.anchor), Reject::Anchor)?;
+            check(proof_ok(tx, t_in), Reject::Proof)?;
+        } else {
+            check(t_in == tx.t_out() + tx.fee, Reject::Balance)?; // `Tx::decode` checked that the sum fits
+        }
+        Ok(t_in)
+    }
+
     /// Takes the tip block off again, given what applying it returned. Only the latest `Undo` fits.
     pub fn undo(&mut self, undo: Undo) {
         self.height -= 1;
@@ -276,24 +299,11 @@ impl State {
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
         let (mut spent, mut t_spent, mut pool) = (HashSet::new(), HashSet::new(), self.pool);
         for tx in &block.txs {
-            check(tx.nullifiers.iter().all(|nf| !self.spent.contains(nf) && spent.insert(*nf)), Reject::Spent)?;
-            check(tx.not_before <= h.height, Reject::Early)?;
-            let (id, mut t_in) = (tx.id(), 0u64);
-            for input in &tx.t_inputs {
-                let outpoint = (input.tx, input.index);
-                let &(value, t_addr) = self.unspent.get(&outpoint).ok_or(Reject::Unspent)?;
-                check(t_spent.insert(outpoint), Reject::Unspent)?;
-                check(input.authorized(&t_addr, &id), Reject::Signature)?;
-                t_in = t_in.checked_add(value).ok_or(Reject::Balance)?;
-            }
-            let out = tx.t_out() + tx.fee; // `Tx::decode` checked that it fits
-            if tx.shielded() {
-                check(self.anchors.contains(&tx.anchor), Reject::Anchor)?;
-                check(proof_ok(tx, t_in), Reject::Proof)?;
-            } else {
-                check(t_in == out, Reject::Balance)?;
-            }
+            let t_in = self.admits(tx, &proof_ok)?;
+            check(tx.nullifiers.iter().all(|nf| spent.insert(*nf)), Reject::Spent)?;
+            check(tx.t_inputs.iter().all(|input| t_spent.insert((input.tx, input.index))), Reject::Unspent)?;
             // The proof shows notes in + `t_in` = notes out + `t_out` + fee, so this is what the notes gained.
+            let out = tx.t_out() + tx.fee; // `Tx::decode` checked that it fits
             pool = pool.checked_add(t_in).and_then(|pool| pool.checked_sub(out)).ok_or(Reject::Pool)?;
         }
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;

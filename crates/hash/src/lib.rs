@@ -41,6 +41,8 @@ pub enum Tag {
     TKey,
     /// Checksum of an address written as text.
     Check,
+    /// The proof of work a transaction carries to be relayed.
+    Stamp,
 }
 
 /// Hashes `parts` under `tag`.
@@ -81,6 +83,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::TAddr => b"t_addr",
         Tag::TKey  => b"t_key",
         Tag::Check => b"check",
+        Tag::Stamp => b"stamp",
     }
 }
 

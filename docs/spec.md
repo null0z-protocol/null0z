@@ -360,6 +360,14 @@ payments, not transactions.
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global
   verification budget, it prefers outbound and long-lived peers, and a peer that sends an invalid proof is dropped.
+- The waiting transactions (`crates/mempool`), checked cheapest rule first. The stamp: a nonce that gives
+  `hash(stamp, hash(stamp, transaction bytes), nonce)` 20 leading zero bits, over the proof too, so one stamp
+  cannot carry many forged proofs. The fee floor: 10,000 units (0.0001 coin) for 2 outputs, twice that for 4,
+  eight times for 16, and the 2-output floor for a transaction with nothing shielded. Of two transactions that
+  spend the same thing the first seen stays; there is no replacing by fee. A node holds ten blocks' worth, and
+  when full drops the transactions paying least per byte for one paying more. A block template takes the best
+  paying per byte first. All of these numbers are provisional, and all are relay rules: consensus does not see
+  them.
 - Releases are dual-signed.
 
 ## Wallets (most secure mode only)
@@ -460,3 +468,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-06 | Soundness target stated in two parts: algebraic terms at 257 bits or more, hash at 256 collision bits; digests stay 512 bits | The 255.6-bit report reading is an accounting artefact; SHAKE256's capacity caps any digest length at 256 bits (`docs/benchmarks.md`) |
 | 2026-12-06 | OPEN: block limit against capacity now that proofs are about 1 MB | Owner to choose: keep 20 MB (about 18 transactions a block), raise it, or wait for the real circuit |
 | 2026-12-07 | Nodes prune by default: the last 2,016 blocks kept, a snapshot every 288, archive as a setting (owner) | A block file that only grows reaches about 2.1 TB a year at full blocks. Not a consensus rule: the most work wins at any depth; a pruned node fetches a deeper fork from an archive node |
+| 2026-12-07 | Mempool built with provisional relay numbers: 20-bit stamp, fee floor 10,000 units a step, first seen stays | Needed before peer-to-peer; the fee steps wait for the real proof size |

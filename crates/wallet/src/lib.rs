@@ -1,6 +1,6 @@
 //! The wallet: the 24-word backup, finding the wallet's notes and transparent coins, following a node's chain,
-//! spending notes, disclosing payments, and savings a second wallet can recover (spec: "Keys and addresses", "Wallets", "Transparent pool",
-//! "Transaction and spend circuit", "Disclosure", "Protection for holders").
+//! spending notes, disclosing payments, and savings a second wallet can recover (spec: "Keys and addresses",
+//! "Wallets", "Transparent pool", "Transaction and spend circuit", "Disclosure", "Protection for holders").
 //!
 //! The 24 words use the standard BIP39 English list and checksum, so they are easy to write down and check, but they
 //! encode the 256-bit seed itself; keys come from it as `crates/keys` derives them. They restore only in this coin's
@@ -45,8 +45,31 @@ pub const SETTLED: usize = 20;
 const COIN: usize = 8 + 4 + 64 + 64 + DEPTH * 64 + 8 + 64 + MEMO + note::LOCK;
 /// Bytes of a sent payment in a saved view.
 const PAID: usize = 64 + 64 + 4 * 8 + MEMO;
+/// Bytes of a transparent coin in a saved view: its transaction, its place there, its address and its value.
+const PUBLIC: usize = 64 + 4 + 4 + 8;
 /// What opens the memo of a note that points a backup wallet to a saved one.
 const POINTER: &[u8] = b"backup 1";
+
+/// The smallest units of an amount written in coins, as "2.5" is. `None` if the text is not an amount, has more
+/// decimal places than a coin has units, or does not fit.
+#[must_use]
+pub fn amount(text: &str) -> Option<u64> {
+    let (whole, part) = text.split_once('.').unwrap_or((text, ""));
+    let digits = |text: &str| text.bytes().all(|byte| byte.is_ascii_digit());
+    let written = !whole.is_empty() && part.len() <= PLACES && digits(whole) && digits(part);
+    let part = written.then(|| format!("{part:0<PLACES$}").parse::<u64>().ok())??;
+    whole.parse::<u64>().ok()?.checked_mul(money::COIN)?.checked_add(part)
+}
+
+/// `units` written in coins, with no more decimal places than it needs.
+#[must_use]
+pub fn coins(units: u64) -> String {
+    let text = format!("{}.{:0PLACES$}", units / money::COIN, units % money::COIN);
+    text.trim_end_matches('0').trim_end_matches('.').to_string()
+}
+
+/// Decimal places of a coin: the digits of `money::COIN`'s units.
+const PLACES: usize = money::COIN.ilog10() as usize;
 
 /// The 24 words that back up `seed`, separated by spaces.
 ///
@@ -219,6 +242,14 @@ pub struct Ledger {
     pub sent: Vec<(Digest, u64)>,
     /// Every payment the wallet sent, oldest first.
     pub paid: Vec<Paid>,
+    /// The wallet's transparent addresses, `keys::t_address` of each index from 0, kept because making one is
+    /// slow. Empty until the wallet sets them: then no transparent coin is looked for.
+    pub t_addrs: Vec<Digest>,
+    /// The unspent transparent coins paid to `t_addrs`.
+    pub public: Vec<Public>,
+    /// Commitments still looked for, each at its place in the tree: one is dropped when the tree takes it there.
+    /// What a disclosure shows is checked so. Not kept in a saved view.
+    pub sought: Vec<(u64, Digest)>,
 }
 
 impl Ledger {
@@ -227,15 +258,16 @@ impl Ledger {
     pub fn new(viewer: Viewer) -> Ledger {
         let end = End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]);
         let (tree, maturing) = (Tree::default(), VecDeque::new());
-        Ledger { viewer, tree, maturing, end, notes: vec![], sent: vec![], paid: vec![] }
+        let (notes, sent, paid) = (vec![], vec![], vec![]);
+        Ledger { viewer, tree, maturing, end, notes, sent, paid, t_addrs: vec![], public: vec![], sought: vec![] }
     }
 
-    /// A view of no blocks yet that keeps this one's list of payments sent, none of them mined: for a chain that
-    /// is not the one this view followed.
+    /// A view of no blocks yet that keeps this one's transparent addresses and its list of payments sent, none of
+    /// them mined: for a chain that is not the one this view followed.
     #[must_use]
     pub fn again(self) -> Ledger {
         let paid = self.paid.into_iter().map(|paid| Paid { mined: None, ..paid }).collect();
-        Ledger { paid, ..Ledger::new(self.viewer) }
+        Ledger { paid, t_addrs: self.t_addrs, ..Ledger::new(self.viewer) }
     }
 
     /// The root of the tree after the last block: the anchor for a transaction made now.
@@ -266,6 +298,11 @@ impl Ledger {
         });
         put(&Zeroizing::new(paid.collect::<Vec<_>>()));
         put(&self.maturing.iter().flat_map(|coinbase| chunk(&coinbase.encode())).collect::<Vec<_>>());
+        put(self.t_addrs.as_flattened());
+        let public = self.public.iter().flat_map(|coin| {
+            [&coin.tx[..], &coin.index.to_le_bytes(), &coin.address.to_le_bytes(), &coin.value.to_le_bytes()].concat()
+        });
+        put(&public.collect::<Vec<_>>());
         for (coin, path) in &self.notes {
             let (note, lock) = (&coin.note, note::lock_bytes(coin.note.lock.as_ref()));
             let (place, value) = (coin.position.to_le_bytes(), note.value.to_le_bytes());
@@ -303,6 +340,14 @@ impl Ledger {
         while !coinbases.is_empty() {
             maturing.push_back(Coinbase::decode(chunked(&mut coinbases)?)?);
         }
+        let (t_addrs, part) = chunked(b)?.as_chunks::<64>();
+        let (public, torn) = chunked(b)?.as_chunks::<PUBLIC>();
+        let public = public.iter().map(|b| {
+            let b = &mut &b[..];
+            let (tx, index, address) = (*take(b)?, u32::from_le_bytes(*take(b)?), u32::from_le_bytes(*take(b)?));
+            Some(Public { tx, index, address, value: u64::from_le_bytes(*take(b)?) })
+        });
+        let (t_addrs, public) = (t_addrs.to_vec(), public.collect::<Option<_>>()?);
         let (coins, left) = b.as_chunks::<COIN>();
         let notes = coins.iter().map(|b| {
             let b = &mut &b[..];
@@ -314,8 +359,8 @@ impl Ledger {
             Some((Owned { position, address, note: Note { value, rho, memo, lock }, r, nullifier }, path))
         });
         let notes = notes.collect::<Option<_>>()?;
-        let whole = rest.is_empty() && odd.is_empty() && left.is_empty();
-        whole.then_some(Ledger { viewer, tree, maturing, end, notes, sent, paid })
+        let whole = rest.is_empty() && odd.is_empty() && part.is_empty() && torn.is_empty() && left.is_empty();
+        whole.then_some(Ledger { viewer, tree, maturing, end, notes, sent, paid, t_addrs, public, sought: vec![] })
     }
 
     /// Takes the chain's next block, with `now` and `work` as for `forks::Forks::add`. Returns whether its header
@@ -333,6 +378,7 @@ impl Ledger {
         let matured: Vec<Output> = matured.into_iter().map(|reward| reward.output).collect();
         for output in matured.iter().chain(block.txs.iter().flat_map(|tx| &tx.outputs)) {
             let Some(position) = self.tree.append(output.cm) else { return false };
+            self.sought.retain(|sought| *sought != (position, output.cm));
             for (coin, path) in &mut self.notes {
                 tree::follow(path, coin.position, &self.tree, &output.cm);
             }
@@ -345,6 +391,10 @@ impl Ledger {
         for paid in self.paid.iter_mut().filter(|paid| paid.mined.is_none() && spent.contains(&paid.nullifier)) {
             paid.mined = Some(header.height);
         }
+        let spent: HashSet<(Digest, u32)> =
+            block.txs.iter().flat_map(|tx| &tx.t_inputs).map(|input| (input.tx, input.index)).collect();
+        self.public.retain(|coin| !spent.contains(&(coin.tx, coin.index)));
+        self.public.extend(transparent(&self.t_addrs, &block.txs));
         self.maturing.push_back(block.coinbase);
         self.tree.root() == block.header.tree
     }
@@ -701,9 +751,13 @@ impl Disclosure {
 /// whose place in the tree is in `positions`, one text a line. The period is given as the tree's sizes before its
 /// first block and after its last.
 #[must_use]
-pub fn report(seed: &Seed, notes: &[Owned], positions: &Range<u64>) -> Zeroizing<String> {
+pub fn report<'a>(
+    seed: &Seed,
+    notes: impl IntoIterator<Item = &'a Owned>,
+    positions: &Range<u64>,
+) -> Zeroizing<String> {
     let mut report = Zeroizing::new(String::new());
-    let period = notes.iter().filter(|note| positions.contains(&note.position));
+    let period = notes.into_iter().filter(|note| positions.contains(&note.position));
     for shown in period.filter_map(|note| Disclosure::of(seed, note)) {
         report.push_str(&shown.text());
         report.push('\n');
@@ -1096,6 +1150,71 @@ mod tests {
         assert!(!kept.add(next, NOW, WORK), "a block that is not its header's");
         assert!(kept.add(whole, NOW, WORK), "a block refused leaves the view as it was");
         assert_eq!((them.notes.len(), held(&them)), (1, 7));
+    }
+
+    #[test]
+    fn a_ledger_follows_public_coins_and_finds_what_a_disclosure_shows() {
+        let (mut state, miner) = (state::State::default(), keys::address(&SEED, 0));
+        let t_addr = keys::t_address(&keys::transparent(&SEED, 0));
+        let (mut ours, mut blocks) = (Ledger::new(Viewer::new(&SEED, 1)), vec![]);
+        ours.t_addrs = vec![t_addr];
+        let mut add = |ours: &mut Ledger, txs| {
+            let next = block(&mut state, &miner, txs);
+            blocks.push(next.encode());
+            assert!(ours.add(next, NOW, WORK));
+        };
+        (0..=money::MATURITY + 1).for_each(|_| add(&mut ours, vec![]));
+        let (coins, fee) = choose(&ours.notes, 0, 3 * money::COIN).unwrap();
+        let t_to = vec![TOutput { value: 3 * money::COIN, t_addr }];
+        let leave = Payment { coins: &coins, public: &[], to: &[], t_to, fee };
+        let (mut tx, _) = spend(&SEED, leave, ours.anchor(), ours.end.height, [2; 32]).unwrap();
+        tx.proof = vec![1];
+        let id = tx.id();
+        add(&mut ours, vec![tx]);
+        assert_eq!(ours.public, [Public { tx: id, index: 0, address: 0, value: 3 * money::COIN }]);
+        let kept = Ledger::decode(Viewer::new(&SEED, 1), &ours.encode()).unwrap();
+        assert!(kept.public == ours.public && kept.t_addrs == ours.t_addrs && kept.encode() == ours.encode());
+        assert_eq!(kept.again().t_addrs, ours.t_addrs);
+
+        let shield = Payment { coins: &[], public: &ours.public, to: &[], t_to: vec![], fee };
+        let (mut tx, _) = spend(&SEED, shield, ours.anchor(), ours.end.height, [3; 32]).unwrap();
+        tx.proof = vec![1];
+        add(&mut ours, vec![tx]);
+        assert!(ours.public.is_empty(), "spent, so no longer the wallet's");
+        assert!(ours.notes.iter().any(|(coin, _)| coin.note.value == 3 * money::COIN - fee));
+
+        // Someone shown a payment reads the chain for its commitment, at its place.
+        let shown = Disclosure::of(&SEED, &ours.notes.last().unwrap().0).unwrap();
+        let mut reader = Ledger::new(Viewer::new(&SEED, 0));
+        reader.sought = vec![(shown.position, shown.cm()), (shown.position + 1, shown.cm())];
+        assert!(blocks.iter().all(|bytes| reader.add(Block::decode(bytes).unwrap(), NOW, WORK)));
+        assert_eq!(reader.sought, [(shown.position + 1, shown.cm())]);
+    }
+
+    #[test]
+    fn amounts_are_written_in_coins() {
+        #[rustfmt::skip]
+        let written = [
+            ("0",          Some(0)),
+            ("2.5",        Some(250_000_000)),
+            ("0.00000001", Some(1)),
+            ("25",         Some(25 * money::COIN)),
+            ("3.",         Some(3 * money::COIN)),
+            ("",           None),
+            (".5",         None),
+            ("1.000000001", None),
+            ("-1",         None),
+            ("1e3",        None),
+            ("184467440738", None),
+        ];
+        for (text, units) in written {
+            assert_eq!(amount(text), units, "{text}");
+        }
+        assert_eq!(
+            (coins(250_000_000), coins(1), coins(25 * money::COIN), coins(0)),
+            ("2.5".into(), "0.00000001".into(), "25".into(), "0".into())
+        );
+        assert_eq!(amount(&coins(u64::MAX)), Some(u64::MAX));
     }
 
     #[test]

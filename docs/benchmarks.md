@@ -432,3 +432,37 @@ of its hiding commitment.
   commitment and the sumcheck), not the queries. Built for processors with AVX2 (`-C target-cpu=x86-64-v3`) it is
   4.5 s, about a sixth less; not taken, since the programs would then not start on older and cheaper processors.
   Faster needs a smaller table, which is work on the circuit.
+
+## Where a payment's proving time goes (2026-12-08)
+
+One proof of the smallest shape (2 inputs, 2 outputs), 16 threads, while another program mined on one thread.
+Timed with temporary code that was not kept.
+
+| Step | Time |
+|---|---|
+| Committing the table | 0.5 s |
+| The zerocheck: its first round, over the base field | 0.3 s |
+| The zerocheck: its other 11 rounds, over the extension | 1.4 s |
+| The second sumcheck | 0.2 s |
+| Opening the commitment at the table's point | 1.6 s |
+| Opening it at the 24 mask points (about 45 ms each) | 1.1 s |
+| All | about 5 s |
+
+The table is 4,096 rows by 4,096 columns. 117 permutations at 24 rows are 2,808 rows, with 288 spare; the
+columns are Plonky3's 2,633 for Keccak and 1,444 of ours.
+
+What was looked at to make it smaller, and why none was built:
+
+- **Fewer permutations.** The time halves only when the table does, at 73 permutations or fewer. 80 of the 117
+  are the two inputs' tree paths (depth 40). Hashing the spend keys outside the owner tag takes off 17 and leaves
+  100: the same table. A tree of depth 32 halves the largest shape (16 and 16: 789 to 661, under the 670 that fit
+  16,384 rows) and not this one.
+- **Fewer columns.** Keccak's own 2,633 are more than 2,048, so the width cannot halve with this arithmetization.
+- **The mask points.** They lie in one small block of the table, and the library still walks the whole table for
+  each. A prover that used this would save about 1 s and give the same proof bytes, but it means keeping our own
+  copy of the commitment library.
+- **Another hash inside the tree** (one made for proofs, as other private coins use) would cut the work many
+  times over. It is not a NIST hash, and the spec has one hash for everything.
+- **Keccak by lookups**, a different arithmetization with far fewer cells, needs a lookup argument added to a
+  zero-knowledge design that has had no outside review yet.
+

@@ -43,6 +43,8 @@ pub const PENDING: u64 = 24;
 pub const SETTLED: usize = 20;
 /// Bytes of a note in a saved view: its place, address, `r`, nullifier and path, then the note.
 const COIN: usize = 8 + 4 + 64 + 64 + DEPTH * 64 + 8 + 64 + MEMO + note::LOCK;
+/// Bytes of a sent payment in a saved view.
+const PAID: usize = 64 + 64 + 4 * 8 + MEMO;
 /// What opens the memo of a note that points a backup wallet to a saved one.
 const POINTER: &[u8] = b"backup 1";
 
@@ -180,6 +182,26 @@ pub fn choose<'a>(
     })
 }
 
+/// A payment the wallet sent, as its list keeps it. The chain shows no one what a wallet paid, the wallet itself
+/// included: the list is in the wallet's store alone, and the 24 words do not bring it back.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Paid {
+    /// The transaction's first nullifier: the payment is mined once a block holds it.
+    pub nullifier: Digest,
+    /// The owner tag of the address paid.
+    pub owner: Digest,
+    /// The amount paid.
+    pub amount: u64,
+    /// The fee paid with it.
+    pub fee: u64,
+    /// The height it was sent at.
+    pub at: u64,
+    /// The height of the block that mined it.
+    pub mined: Option<u64>,
+    /// The memo sent with it.
+    pub memo: [u8; MEMO],
+}
+
 /// The wallet's view of a chain, made block by block from the first: the commitment tree, and the wallet's unspent
 /// notes with their paths under its newest root (spec: "Wallets"). Of what a node checks it checks each header (its
 /// parent, time, difficulty and proof of work) and that the block is the one the header names, so a node that lies
@@ -195,6 +217,8 @@ pub struct Ledger {
     pub notes: Vec<Coin>,
     /// The nullifiers of transactions the wallet sent, each with the height it was sent at, for `PENDING` blocks.
     pub sent: Vec<(Digest, u64)>,
+    /// Every payment the wallet sent, oldest first.
+    pub paid: Vec<Paid>,
 }
 
 impl Ledger {
@@ -202,7 +226,16 @@ impl Ledger {
     #[must_use]
     pub fn new(viewer: Viewer) -> Ledger {
         let end = End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]);
-        Ledger { viewer, tree: Tree::default(), maturing: VecDeque::new(), end, notes: vec![], sent: vec![] }
+        let (tree, maturing) = (Tree::default(), VecDeque::new());
+        Ledger { viewer, tree, maturing, end, notes: vec![], sent: vec![], paid: vec![] }
+    }
+
+    /// A view of no blocks yet that keeps this one's list of payments sent, none of them mined: for a chain that
+    /// is not the one this view followed.
+    #[must_use]
+    pub fn again(self) -> Ledger {
+        let paid = self.paid.into_iter().map(|paid| Paid { mined: None, ..paid }).collect();
+        Ledger { paid, ..Ledger::new(self.viewer) }
     }
 
     /// The root of the tree after the last block: the anchor for a transaction made now.
@@ -227,6 +260,11 @@ impl Ledger {
             .iter()
             .flat_map(|(nullifier, at)| [&nullifier[..], &at.to_le_bytes()].concat())
             .collect::<Vec<_>>());
+        let paid = self.paid.iter().flat_map(|paid| {
+            let numbers = [paid.amount, paid.fee, paid.at, paid.mined.unwrap_or(u64::MAX)].map(u64::to_le_bytes);
+            [&paid.nullifier[..], &paid.owner, numbers.as_flattened(), &paid.memo].concat()
+        });
+        put(&Zeroizing::new(paid.collect::<Vec<_>>()));
         put(&self.maturing.iter().flat_map(|coinbase| chunk(&coinbase.encode())).collect::<Vec<_>>());
         for (coin, path) in &self.notes {
             let (note, lock) = (&coin.note, note::lock_bytes(coin.note.lock.as_ref()));
@@ -245,7 +283,23 @@ impl Ledger {
         let (tree, end) = (Tree::decode(take(b)?), End::decode(chunked(b)?)?);
         let (sent, rest) = chunked(b)?.as_chunks::<72>();
         let sent = sent.iter().map(|b| Some((*b.first_chunk()?, u64::from_le_bytes(*b.last_chunk()?))));
-        let (sent, mut coinbases, mut maturing) = (sent.collect::<Option<_>>()?, chunked(b)?, VecDeque::new());
+        let sent = sent.collect::<Option<_>>()?;
+        let (paid, odd) = chunked(b)?.as_chunks::<PAID>();
+        let paid = paid.iter().map(|b| {
+            let b = &mut &b[..];
+            let (nullifier, owner) = (*take(b)?, *take(b)?);
+            let [amount, fee, at, mined] = take::<32>(b)?.as_chunks().0.first_chunk()?.map(u64::from_le_bytes);
+            Some(Paid {
+                nullifier,
+                owner,
+                amount,
+                fee,
+                at,
+                mined: (mined != u64::MAX).then_some(mined),
+                memo: *take(b)?,
+            })
+        });
+        let (paid, mut coinbases, mut maturing) = (paid.collect::<Option<_>>()?, chunked(b)?, VecDeque::new());
         while !coinbases.is_empty() {
             maturing.push_back(Coinbase::decode(chunked(&mut coinbases)?)?);
         }
@@ -260,7 +314,8 @@ impl Ledger {
             Some((Owned { position, address, note: Note { value, rho, memo, lock }, r, nullifier }, path))
         });
         let notes = notes.collect::<Option<_>>()?;
-        (rest.is_empty() && left.is_empty()).then_some(Ledger { viewer, tree, maturing, end, notes, sent })
+        let whole = rest.is_empty() && odd.is_empty() && left.is_empty();
+        whole.then_some(Ledger { viewer, tree, maturing, end, notes, sent, paid })
     }
 
     /// Takes the chain's next block, with `now` and `work` as for `forks::Forks::add`. Returns whether its header
@@ -287,6 +342,9 @@ impl Ledger {
         let spent: HashSet<&Digest> = block.txs.iter().flat_map(|tx| &tx.nullifiers).collect();
         self.notes.retain(|(coin, _)| !spent.contains(&coin.nullifier));
         self.sent.retain(|(_, at)| at.saturating_add(PENDING) > self.end.height);
+        for paid in self.paid.iter_mut().filter(|paid| paid.mined.is_none() && spent.contains(&paid.nullifier)) {
+            paid.mined = Some(header.height);
+        }
         self.maturing.push_back(block.coinbase);
         self.tree.root() == block.header.tree
     }
@@ -995,10 +1053,15 @@ mod tests {
         let pay = Payment { coins: &coins, public: &[], to: &[(theirs, 7, [0; MEMO])], t_to: vec![], fee };
         let (mut tx, _) = spend(&SEED, pay, ours.anchor(), ours.end.height, [2; 32]).unwrap();
         tx.proof = vec![1];
+        // The list of payments sent: a payment in it is marked once a block spends its note.
+        let (nullifier, owner, at) = (tx.nullifiers[0], keys::address(&THEM, 0).owner, ours.end.height);
+        let paid = Paid { nullifier, owner, amount: 7, fee, at, mined: None, memo: [4; MEMO] };
+        ours.paid = vec![paid.clone(), Paid { nullifier: [5; 64], ..paid.clone() }];
         let ours_tx = tx.encode();
         let paying = block(&mut state, &miner, vec![tx]);
         assert!(them.add(Block::decode(&paying.encode()).unwrap(), NOW, WORK) && ours.add(paying, NOW, WORK));
         assert_eq!(held(&ours), money::subsidy(1) + money::subsidy(2) - 7 - fee, "another reward, less what was paid");
+        assert_eq!((ours.paid[0].mined, ours.paid[1].mined), (Some(at), None));
         let mut late = Ledger::new(Viewer::new(&THEM, 1));
         let third = block(&mut state, &miner, vec![]);
         assert!(!late.add(Block::decode(&third.encode()).unwrap(), NOW, WORK), "a block that is not the first");
@@ -1009,6 +1072,12 @@ mod tests {
         assert!(stored(&THEM, &sealed).is_none() && stored(&SEED, &sealed[1..]).is_none());
         let mut kept = Ledger::decode(Viewer::new(&SEED, 2), &stored(&SEED, &sealed).unwrap()).unwrap();
         assert!(kept.encode() == ours.encode() && Ledger::decode(Viewer::new(&SEED, 2), &sealed).is_none());
+        assert_eq!(kept.paid, ours.paid);
+        let again = Ledger::decode(Viewer::new(&SEED, 2), &ours.encode()).unwrap().again();
+        assert_eq!(
+            (again.end.height, again.notes.len(), &again.paid[..]),
+            (0, 0, &[paid.clone(), ours.paid[1].clone()][..])
+        );
         let after = block(&mut state, &miner, vec![]);
         assert!(kept.add(Block::decode(&after.encode()).unwrap(), NOW, WORK) && ours.add(after, NOW, WORK));
         assert!(kept.encode() == ours.encode() && held(&kept) == held(&ours));

@@ -151,7 +151,9 @@ And for the whole transaction:
 - Standard shapes only: 2 inputs and 2 outputs, 4 and 4, or 16 and 16 (provisional, set with benchmarks), padded
   with dummy inputs and zero-value outputs, so the shape says little.
 - Standard fee steps by transaction size, so a 16-output transaction pays for the scanning it costs every wallet.
-  The steps are a relay rule, set with benchmarks.
+  The steps are a relay rule: 10,000 units for 2 outputs, 20,000 for 4, 80,000 for 16 (provisional). A proof is
+  about 1 MB at every shape, so the steps follow the outputs, not the bytes. Wallets pay exactly the step, so the
+  fee tells nothing about the wallet.
 
 ML-DSA-87 stays inside the proof because it lets the spend key live on a hardware wallet while the computer proves.
 Spending needs both the signature and `nk`, so breaking lattices alone does not let anyone spend; breaking
@@ -645,3 +647,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | Protection for holders: no insurance fund in consensus; pool balances against forged coins, a backup wallet by time lock, a vault left open (proposed at the owner's wish, provisional) | A fund needs money that breaks the supply or the miners-only rule, and a judge of claims nobody can check |
 | 2026-12-08 | A saved note opens to the backup wallet after 105,120 blocks and is saved again within 26,280 of that; the backup wallet learns of it by a note of value 0 whose memo opens it (provisional) | About a year and three months; the backup wallet then needs nothing but its words, and no rule changes |
 | 2026-12-08 | Tracing counterfeit coins: a mended verifier run over every stored proof names the forged transactions; archive nodes keep proofs for it (at the owner's wish, provisional) | It finds verifier faults exactly; a circuit fault leaves only the pool's shortfall. What to do with the forged notes is open |
+| 2026-12-08 | Fee steps follow the outputs: 10,000 units for 2, 20,000 for 4, 80,000 for 16; wallets pay exactly the step (provisional, chosen without the owner) | Proofs measure about 1 MB at every shape, so scanning cost is what differs; one fee per shape leaks nothing |
+| 2026-12-08 | Transactions are flooded to every peer; a sender is dropped only for no stamp, a bad proof or a bad transparent signature (provisional) | Late or doubled transactions are no fault; Dandelion++ replaces the flooding later |

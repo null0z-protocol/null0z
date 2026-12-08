@@ -18,8 +18,6 @@ use tx::Tx;
 
 /// Leading zero bits a stamp's hash must have: about a million hashes, a second beside a proof that takes ten.
 pub const STAMP: u32 = if cfg!(test) { 4 } else { 20 };
-/// The fee floor of the smallest shielded shape, in the smallest units. Larger shapes pay in proportion.
-pub const STEP: u64 = 10_000;
 /// Most bytes of transactions held: ten full blocks.
 const ROOM: usize = if cfg!(test) { 16_000 } else { 10 * tx::BLOCK };
 
@@ -73,13 +71,6 @@ fn stamped(whole: &Digest, nonce: u64) -> bool {
     work.first_chunk().is_some_and(|start| u64::from_be_bytes(*start).leading_zeros() >= STAMP)
 }
 
-/// The least fee relayed: a step for 2 outputs, 2 for 4, 8 for 16, since every wallet scans every output. A
-/// transaction with nothing shielded pays the smallest shape's step, so giving up privacy earns no discount.
-#[must_use]
-pub fn fee_floor(tx: &Tx) -> u64 {
-    STEP * (tx.outputs.len() as u64 / 2).max(1)
-}
-
 impl Mempool {
     /// Takes `tx` in if it passes the relay rules and `state`, the chain's tip, would have it in the next block.
     /// `proof_ok` is as for [`State::apply`].
@@ -95,7 +86,7 @@ impl Mempool {
     ) -> Result<(), Refused> {
         let wire = tx.encode();
         check(stamped(&hash(Tag::Stamp, &[&wire]), nonce), Refused::Stamp)?;
-        check(tx.fee >= fee_floor(&tx), Refused::Fee)?;
+        check(tx.fee >= tx::fee_floor(tx.outputs.len()), Refused::Fee)?;
         let clash = tx.nullifiers.iter().any(|nf| self.nullifiers.contains(nf))
             || tx.t_inputs.iter().any(|input| self.t_spent.contains(&(input.tx, input.index)));
         check(!clash && !self.txs.contains_key(&tx.id()), Refused::Clash)?;
@@ -174,6 +165,7 @@ mod tests {
     use super::*;
     use note::{Note, send};
     use state::Block;
+    use tx::STEP;
 
     /// A chain of two blocks, so there is an anchor to name and a reward for fees to come out of.
     fn chain() -> State {
@@ -245,7 +237,6 @@ mod tests {
         let (mut wide, more) = (spend(&state, 2, 2 * STEP - 1), spend(&state, 3, 0));
         wide.nullifiers.extend(more.nullifiers);
         wide.outputs.extend(more.outputs);
-        assert_eq!(fee_floor(&wide), 2 * STEP);
         assert_eq!(add(&mut pool, &state, &wide), Err(Refused::Fee), "four outputs pay two steps");
     }
 

@@ -30,6 +30,16 @@ pub const NETWORK: &[u8] = b"coin testnet 0";
 
 /// The only (inputs, outputs) shapes allowed, padded with dummies, so a shape says little. Provisional: benchmarks.
 pub const SHAPES: [(usize, usize); 3] = [(2, 2), (4, 4), (16, 16)];
+/// The fee floor of the smallest shielded shape, in the smallest units (a relay rule, provisional).
+pub const STEP: u64 = 10_000;
+
+/// The least fee relayed for a transaction with `outputs` shielded outputs: a step for 2, 2 for 4, 8 for 16, since
+/// every wallet scans every output and a proof is about as large at any shape. A transaction with nothing shielded
+/// pays the smallest shape's step, so giving up privacy earns no discount. Wallets pay exactly this.
+#[must_use]
+pub fn fee_floor(outputs: usize) -> u64 {
+    STEP * (outputs as u64 / 2).max(1)
+}
 const KEM: usize = 1_568;
 /// Most bytes a block's coinbase and transactions may take, proofs included. Provisional (spec: "Blocks").
 pub const BLOCK: usize = 20_000_000;

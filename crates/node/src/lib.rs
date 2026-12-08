@@ -337,7 +337,7 @@ mod tests {
             outputs: outputs.into_iter().map(|reward| reward.output).collect(),
             t_inputs: vec![],
             t_outputs: vec![],
-            fee: mempool::STEP,
+            fee: tx::STEP,
             proof: vec![1],
         };
         let nonce = mempool::stamp(&tx);
@@ -349,7 +349,7 @@ mod tests {
         until(|| a.height() == 3);
         let forks = lock(&a.forks);
         let block = forks.block(&forks.state().tip()).unwrap();
-        assert_eq!((block.txs.len(), block.coinbase.rewards[0].value), (1, money::subsidy(2) + mempool::STEP));
+        assert_eq!((block.txs.len(), block.coinbase.rewards[0].value), (1, money::subsidy(2) + tx::STEP));
         assert_eq!((waiting(&a), waiting(&b)), (0, 0), "and it waits no more");
     }
 

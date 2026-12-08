@@ -10,8 +10,9 @@ use bip39::Mnemonic;
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
-use note::{Lock, LockHash, Note, Output};
+use note::{Lock, LockHash, MEMO, Note, Output};
 use spend::{Input, Witness};
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::iter::{once, repeat};
 use std::ops::Range;
@@ -114,28 +115,63 @@ impl Viewer {
     }
 }
 
-/// A shielded transaction, its proof still to make, and the witness that proof needs. `coins`, each with its path
-/// under `anchor`, pay each address and value in `to` and the `fee`; what is left comes back to the wallet's
-/// address 0. Notes of value 0 fill inputs and outputs up to the smallest standard shape. A saved note among the
-/// coins is spent with its [`secret`].
+/// What one shielded transaction spends and pays.
+pub struct Payment<'a> {
+    /// The wallet's notes to spend, each with its path under the anchor.
+    pub coins: &'a [(&'a Owned, [Digest; DEPTH])],
+    /// The wallet's transparent coins to shield.
+    pub public: &'a [Public],
+    /// Each address paid, with the value and the memo.
+    pub to: &'a [(Address, u64, [u8; MEMO])],
+    /// Transparent outputs: value leaving the shielded pool, in the open.
+    pub t_to: Vec<TOutput>,
+    /// The fee: [`fee`] for these coins and payments.
+    pub fee: u64,
+}
+
+/// The smallest standard shape for `coins` notes spent and `pays` payments beside the change.
+fn shape(coins: usize, pays: usize) -> Option<(usize, usize)> {
+    tx::SHAPES.iter().find(|(ins, outs)| coins <= *ins && pays < *outs).copied()
+}
+
+/// The fee a transaction of `coins` notes and `pays` payments pays: the floor of its shape. `None` if no shape is
+/// large enough.
+#[must_use]
+pub fn fee(coins: usize, pays: usize) -> Option<u64> {
+    shape(coins, pays).map(|(_, outs)| tx::fee_floor(outs))
+}
+
+/// The fewest of `notes`, largest first, that hold `amount` for `pays` payments and the fee of the shape they
+/// take, and that fee. A locked note is left out: a saved note is spent on purpose. `None` if they hold too little.
+#[must_use]
+pub fn choose(notes: &[Owned], pays: usize, amount: u64) -> Option<(Vec<&Owned>, u64)> {
+    let mut plain: Vec<&Owned> = notes.iter().filter(|coin| coin.note.lock.is_none() && coin.note.value > 0).collect();
+    plain.sort_by_key(|coin| Reverse(coin.note.value));
+    (0..=plain.len()).find_map(|count| {
+        let (fee, coins) = (fee(count, pays)?, &plain[..count]);
+        let held = coins.iter().try_fold(0u64, |sum, coin| sum.checked_add(coin.note.value))?;
+        (held >= amount.checked_add(fee)?).then(|| (coins.to_vec(), fee))
+    })
+}
+
+/// A shielded transaction, its proof still to make, and the witness that proof needs. The payment's notes, each
+/// with its path under `anchor`, and its transparent coins pay each address its value and memo, the transparent
+/// outputs and the fee; what is left comes back to the wallet's address 0. Notes of value 0 fill inputs and outputs
+/// up to the smallest standard shape. A saved note among the coins is spent with its [`secret`]. Each transparent
+/// coin's address makes its keys and signs, which is slow.
 ///
 /// `None` if the coins hold too little, no shape is large enough, more than one coin is locked (a transaction
 /// reveals one secret), or the statement does not hold: a path that does not lead to the anchor, or a locked coin
 /// that is not a saved note of this wallet.
 #[must_use]
-pub fn spend(
-    seed: &Seed,
-    coins: &[(&Owned, [Digest; DEPTH])],
-    to: &[(Address, u64)],
-    fee: u64,
-    anchor: Digest,
-    height: u64,
-    randomness: [u8; 32],
-) -> Option<(Tx, Witness)> {
-    let paid = to.iter().try_fold(fee, |sum, (_, value)| sum.checked_add(*value))?;
-    let held = coins.iter().try_fold(0u64, |sum, (coin, _)| sum.checked_add(coin.note.value))?;
-    let change = held.checked_sub(paid)?;
-    let (ins, outs) = *tx::SHAPES.iter().find(|(ins, outs)| coins.len() <= *ins && to.len() < *outs)?;
+pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness: [u8; 32]) -> Option<(Tx, Witness)> {
+    let Payment { coins, public, to, t_to, fee } = pay;
+    let mut paid = to.iter().map(|(_, value, _)| *value).chain(t_to.iter().map(|out| out.value));
+    let paid = paid.try_fold(fee, u64::checked_add)?;
+    let (t_in, held) =
+        (total(public)?, coins.iter().try_fold(0u64, |sum, (coin, _)| sum.checked_add(coin.note.value))?);
+    let change = held.checked_add(t_in)?.checked_sub(paid)?;
+    let (ins, outs) = shape(coins.len(), to.len())?;
     let addresses = keys::addresses(seed, once(0).chain(coins.iter().map(|(coin, _)| coin.address)));
     let own = &addresses[0];
     // A note of value 0 is not in the tree, so its `rho` and `r` are whatever the spender likes: random.
@@ -165,12 +201,14 @@ pub fn spend(
         (Some((coin, _)), None) => *secret(seed, &coin.note.rho),
         _ => return None,
     };
-    let pays = to.iter().map(|(address, value)| (address, *value)).chain([(own, change)]).chain(repeat((own, 0)));
+    let pays = to.iter().map(|(address, value, memo)| (address, *value, *memo));
     let (outputs, made) = pays
+        .chain([(own, change, [0; MEMO])])
+        .chain(repeat((own, 0, [0; MEMO])))
         .zip(0..)
         .take(outs)
-        .map(|((address, value), i)| {
-            let note = Note { value, rho: note::rho(&nullifiers[0], i), memo: [0; note::MEMO], lock: None };
+        .map(|((address, value, memo), i)| {
+            let note = Note { value, rho: note::rho(&nullifiers[0], i), memo, lock: None };
             let (output, inner) = note::seal(&note, address, randomness);
             (output, spend::Output { value, inner })
         })
@@ -183,21 +221,47 @@ pub fn spend(
         nullifiers,
         outputs,
         t_inputs: vec![],
-        t_outputs: vec![],
+        t_outputs: t_to,
         fee,
         proof: vec![],
     };
+    let tx = funded(seed, public, tx, randomness);
     let keys = keys::spend(seed);
     let ((ml_dsa, slh_dsa), signature) = (keys::public(&keys), keys::sign(&keys, &tx.id(), randomness));
     let witness = Witness { ml_dsa, slh_dsa, nk, signature, inputs, outputs: made };
-    spend::holds(&tx, 0, &witness).then_some((tx, witness))
+    spend::holds(&tx, t_in, &witness).then_some((tx, witness))
 }
 
-/// `tx` with its proof, made from the `witness` [`spend`] gave with it: seconds of work on every thread
-/// (`docs/benchmarks.md`).
+/// `tx` with its proof, made from the `witness` [`spend`] gave with it, where `t_in` is the total of the
+/// transparent coins it shields: seconds of work on every thread (`docs/benchmarks.md`).
 #[must_use]
-pub fn prove(mut tx: Tx, witness: &Witness) -> Tx {
-    tx.proof = proof::prove(&proof::Witness::of(witness), &proof::Statement::of(&tx, 0)).encode();
+pub fn prove(mut tx: Tx, t_in: u64, witness: &Witness) -> Tx {
+    tx.proof = proof::prove(&proof::Witness::of(witness), &proof::Statement::of(&tx, t_in)).encode();
+    tx
+}
+
+/// The total of transparent `coins`, if it fits.
+#[must_use]
+pub fn total(coins: &[Public]) -> Option<u64> {
+    coins.iter().try_fold(0u64, |sum, coin| sum.checked_add(coin.value))
+}
+
+/// `tx` with the transparent `coins` as inputs, each signed by its address's keys over the transaction's ID.
+fn funded(seed: &Seed, coins: &[Public], mut tx: Tx, randomness: [u8; 32]) -> Tx {
+    let addresses: BTreeSet<u32> = coins.iter().map(|coin| coin.address).collect();
+    let keys: BTreeMap<u32, keys::Spend> = addresses.into_iter().map(|i| (i, keys::transparent(seed, i))).collect();
+    let input = |coin: &Public| TInput {
+        tx: coin.tx,
+        index: coin.index,
+        key: *keys[&coin.address].ml_dsa.verification_key.as_ref(),
+        other: keys::t_other(&keys[&coin.address]),
+        signature: [0; keys::T_SIGNATURE],
+    };
+    tx.t_inputs = coins.iter().map(input).collect();
+    let id = tx.id();
+    for (input, coin) in tx.t_inputs.iter_mut().zip(coins) {
+        input.signature = keys::t_sign(&keys[&coin.address], &id, randomness);
+    }
     tx
 }
 
@@ -362,34 +426,20 @@ pub fn transparent<'a>(t_addrs: &[Digest], txs: impl IntoIterator<Item = &'a Tx>
 /// address's keys, which is slow. The default is to shield received coins instead (spec: "Transparent pool").
 #[must_use]
 pub fn pay(seed: &Seed, coins: &[Public], to: Vec<TOutput>, fee: u64, height: u64, randomness: [u8; 32]) -> Option<Tx> {
-    let total = coins.iter().try_fold(0u64, |sum, coin| sum.checked_add(coin.value))?;
     let out = to.iter().try_fold(fee, |sum, out| sum.checked_add(out.value))?;
-    let addresses: BTreeSet<u32> = coins.iter().map(|coin| coin.address).collect();
-    let keys: BTreeMap<u32, keys::Spend> = addresses.into_iter().map(|i| (i, keys::transparent(seed, i))).collect();
-    let input = |coin: &Public| TInput {
-        tx: coin.tx,
-        index: coin.index,
-        key: *keys[&coin.address].ml_dsa.verification_key.as_ref(),
-        other: keys::t_other(&keys[&coin.address]),
-        signature: [0; keys::T_SIGNATURE],
-    };
-    let mut tx = Tx {
+    let tx = Tx {
         version: tx::VERSION,
         anchor: [0; 64],
         not_before: height,
         reveal: [0; 32],
         nullifiers: vec![],
         outputs: vec![],
-        t_inputs: coins.iter().map(input).collect(),
+        t_inputs: vec![],
         t_outputs: to,
         fee,
         proof: vec![],
     };
-    let id = tx.id();
-    for (input, coin) in tx.t_inputs.iter_mut().zip(coins) {
-        input.signature = keys::t_sign(&keys[&coin.address], &id, randomness);
-    }
-    (total == out).then_some(tx)
+    (total(coins)? == out).then(|| funded(seed, coins, tx, randomness))
 }
 
 /// An address as text: `s`, then the ML-KEM key, the owner tag and a four-byte checksum in hex (3,273
@@ -590,7 +640,12 @@ mod tests {
         let (anchor, paths) = planted(&outputs);
         let found = Viewer::new(&SEED, 2).scan((0u64..).zip(&outputs));
         let coins: Vec<_> = found.iter().map(|coin| (coin, paths[usize::try_from(coin.position).unwrap()])).collect();
-        let (tx, witness) = spend(&SEED, &coins[..2], &[(theirs.clone(), 70)], 3, anchor, 8, [2; 32]).unwrap();
+        let memo = std::array::from_fn(|i| b"rent"[i % 4]);
+        let pay = |coins, value, fee, anchor| {
+            let to = [(theirs.clone(), value, memo)];
+            spend(&SEED, Payment { coins, public: &[], to: &to, t_to: vec![], fee }, anchor, 8, [2; 32])
+        };
+        let (tx, witness) = pay(&coins[..2], 70, 3, anchor).unwrap();
         assert_eq!((tx.nullifiers.len(), tx.outputs.len(), tx.fee, tx.not_before), (2, 2, 3, 8));
         assert_eq!(tx.nullifiers, [found[0].nullifier, found[1].nullifier]);
         assert!(spend::holds(&tx, 0, &witness));
@@ -598,19 +653,64 @@ mod tests {
             Viewer::new(seed, 1).scan((0u64..).zip(outputs)).iter().map(|o| o.note.value).collect()
         };
         assert_eq!((values(&THEM, &tx.outputs), values(&SEED, &tx.outputs)), (vec![70], vec![27]));
+        assert_eq!(Viewer::new(&THEM, 1).scan((0u64..).zip(&tx.outputs))[0].note.memo, memo);
         // With its proof it crosses the wire and a node's check passes, for these amounts only.
-        let mut proven = Tx::decode(&prove(tx, &witness).encode()).unwrap();
+        let mut proven = Tx::decode(&prove(tx, 0, &witness).encode()).unwrap();
         assert!(proof::checks(&proven, 0) && !proof::checks(&proven, 1));
         proven.fee += 1;
         assert!(!proof::checks(&proven, 0), "another fee");
         // Three coins take the next shape, filled with a dummy input and outputs of value 0.
-        let (tx, _) = spend(&SEED, &coins, &[(theirs.clone(), 100)], 5, anchor, 8, [2; 32]).unwrap();
+        let (tx, _) = pay(&coins, 100, 5, anchor).unwrap();
         assert_eq!((tx.nullifiers.len(), tx.outputs.len()), (4, 4));
         assert_eq!(values(&SEED, &tx.outputs), [0, 0, 0]);
-        assert!(spend(&SEED, &coins, &[(theirs.clone(), 101)], 5, anchor, 8, [2; 32]).is_none(), "too little");
-        assert!(spend(&SEED, &coins[..2], &[(theirs.clone(), 70)], 3, [9; 64], 8, [2; 32]).is_none(), "another root");
+        assert!(pay(&coins, 101, 5, anchor).is_none(), "too little");
+        assert!(pay(&coins[..2], 70, 3, [9; 64]).is_none(), "another root");
         let far = [(coins[0].0, paths[1]), coins[1]];
-        assert!(spend(&SEED, &far, &[(theirs, 70)], 3, anchor, 8, [2; 32]).is_none(), "another note's path");
+        assert!(pay(&far, 70, 3, anchor).is_none(), "another note's path");
+    }
+
+    #[test]
+    fn the_fewest_largest_notes_are_chosen_with_the_fee_of_their_shape() {
+        let step = tx::STEP;
+        let address = keys::address(&SEED, 0);
+        let note = |value, rho: u8| Note { value, rho: [rho; 64], memo: [0; MEMO], lock: None };
+        let values = [step, 5 * step, 0, 3 * step, 2 * step];
+        let mut outputs: Vec<Output> =
+            (1..).zip(values).map(|(i, value)| send(&note(value, i), &address, [1; 32])).collect();
+        outputs.extend(save(&SEED, 0, &keys::address(&[6; 32], 0), 90 * step, &[[8; 64], [9; 64]], 1, [1; 32]));
+        let found = Viewer::new(&SEED, 1).scan((0u64..).zip(&outputs));
+        let chosen = |pays, amount| {
+            let (coins, fee) = choose(&found, pays, amount)?;
+            Some((coins.iter().map(|coin| coin.note.value / step).collect::<Vec<_>>(), fee / step))
+        };
+        assert_eq!(chosen(1, 4 * step), Some((vec![5], 1)));
+        assert_eq!(chosen(1, 4 * step + 1), Some((vec![5, 3], 1)), "the fee is held too");
+        assert_eq!(chosen(1, 8 * step), Some((vec![5, 3, 2], 2)), "three notes take the next shape");
+        assert_eq!(chosen(2, 4 * step), Some((vec![5, 3], 2)), "two payments and the change take it too");
+        assert_eq!(chosen(1, 9 * step), Some((vec![5, 3, 2, 1], 2)));
+        assert_eq!(chosen(1, 9 * step + 1), None, "the saved note and the empty one are left alone");
+        assert_eq!((fee(16, 15), fee(17, 1), fee(1, 16)), (Some(8 * step), None, None));
+    }
+
+    #[test]
+    fn transparent_coins_are_shielded_and_notes_leave_in_the_open() {
+        let t_addr = keys::t_address(&keys::transparent(&SEED, 3));
+        let public = [Public { tx: [5; 64], index: 1, address: 3, value: 50 }];
+        let shield = Payment { coins: &[], public: &public, to: &[], t_to: vec![], fee: 4 };
+        let (tx, witness) = spend(&SEED, shield, [0; 64], 8, [2; 32]).unwrap();
+        assert!(tx.t_inputs[0].authorized(&t_addr, &tx.id()) && tx.nullifiers.len() == 2);
+        let found = Viewer::new(&SEED, 1).scan((0u64..).zip(&tx.outputs));
+        assert_eq!(found.iter().map(|coin| coin.note.value).collect::<Vec<_>>(), [46, 0]);
+        let proven = prove(tx, 50, &witness);
+        assert!(proof::checks(&proven, 50) && !proof::checks(&proven, 51));
+
+        let (anchor, paths) = planted(&proven.outputs);
+        let t_to = vec![TOutput { value: 30, t_addr }];
+        let leave = Payment { coins: &[(&found[0], paths[0])], public: &[], to: &[], t_to, fee: 4 };
+        let (tx, witness) = spend(&SEED, leave, anchor, 9, [3; 32]).unwrap();
+        let change = Viewer::new(&SEED, 1).scan((0u64..).zip(&tx.outputs));
+        assert_eq!((tx.t_out(), change[0].note.value), (30, 12));
+        assert!(proof::checks(&prove(tx, 0, &witness), 0));
     }
 
     #[test]
@@ -620,10 +720,17 @@ mod tests {
         let outputs = save(&SEED, 0, &backup, 70, &rhos, 1_000, [1; 32]);
         let (anchor, paths) = planted(&outputs);
         let found = Viewer::new(&SEED, 1).scan((0u64..).zip(&outputs));
-        let (tx, witness) = spend(&SEED, &[(&found[0], paths[0])], &[(backup, 50)], 1, anchor, 1_001, [2; 32]).unwrap();
+        let pay = Payment {
+            coins: &[(&found[0], paths[0])],
+            public: &[],
+            to: &[(backup, 50, [0; MEMO])],
+            t_to: vec![],
+            fee: 1,
+        };
+        let (tx, witness) = spend(&SEED, pay, anchor, 1_001, [2; 32]).unwrap();
         assert_eq!(tx.reveal, *secret(&SEED, &rhos[0]));
         assert_eq!(tx.nullifiers[0], found[0].nullifier);
-        let mut proven = prove(tx, &witness);
+        let mut proven = prove(tx, 0, &witness);
         assert!(proof::checks(&proven, 0));
         proven.reveal[0] ^= 1;
         assert!(!proof::checks(&proven, 0), "another secret");

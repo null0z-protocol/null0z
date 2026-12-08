@@ -1,0 +1,25 @@
+[package]
+name = "node"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+forks = { version = "0.1.0", path = "../forks" }
+getrandom = "=0.4.3" # the operating system's randomness, for each link's key exchange
+link = { version = "0.1.0", path = "../link" }
+peer = { version = "0.1.0", path = "../peer" }
+randomx = { version = "0.1.0", path = "../randomx" }
+tx = { version = "0.1.0", path = "../tx" }
+zeroize = "=1.9.2" # wipes secrets when dropped
+
+[dev-dependencies]
+chain = { path = "../chain" }
+coinbase = { path = "../coinbase" }
+keys = { path = "../keys" }
+money = { path = "../money" }
+state = { path = "../state" }

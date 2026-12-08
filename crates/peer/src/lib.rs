@@ -39,6 +39,9 @@ pub enum Message {
     Block(Box<Block>),
     /// The sender does not hold the block asked for: it never saw it, or has pruned it.
     Missing(Digest),
+    /// A transaction for the next block, and the nonce that stamps it for relay. The node takes it into its
+    /// mempool; it is no part of the conversation about the chain.
+    Tx(Box<Tx>, u64),
 }
 
 impl Message {
@@ -52,6 +55,7 @@ impl Message {
             Message::GetBlock(id) => (3, id.to_vec()),
             Message::Block(block) => (4, block.encode()),
             Message::Missing(id) => (5, id.to_vec()),
+            Message::Tx(tx, nonce) => (6, [&nonce.to_le_bytes()[..], &tx.encode()].concat()),
         };
         [&[kind][..], &body].concat()
     }
@@ -70,6 +74,10 @@ impl Message {
             3 => Message::GetBlock(body.try_into().ok()?),
             4 if body.len() <= tx::BLOCK => Message::Block(Box::new(Block::decode(body)?)),
             5 => Message::Missing(body.try_into().ok()?),
+            6 => {
+                let (nonce, tx) = body.split_first_chunk()?;
+                Message::Tx(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
+            }
             _ => return None,
         })
     }
@@ -371,6 +379,19 @@ mod tests {
     fn a_message_decodes_only_from_exactly_its_bytes() {
         let block = mine(&mut State::default(), 1, 0).remove(0);
         let (header, id) = (block.header.clone(), block.header.id());
+        let to = [(keys::address(&[9; 32], 0), 1), (keys::address(&[9; 32], 1), 2)];
+        let tx = Tx {
+            version: tx::VERSION,
+            anchor: [1; 64],
+            not_before: 0,
+            reveal: [0; 32],
+            nullifiers: vec![[1; 64], [2; 64]],
+            outputs: coinbase::pay(0, &to, [1; 32]).rewards.into_iter().map(|reward| reward.output).collect(),
+            t_inputs: vec![],
+            t_outputs: vec![],
+            fee: 0,
+            proof: vec![1],
+        };
         let messages = [
             Message::GetHeaders(vec![id, [7; 64]]),
             Message::Headers(vec![header.clone(), header.clone()]),
@@ -378,6 +399,7 @@ mod tests {
             Message::GetBlock(id),
             Message::Block(Box::new(block)),
             Message::Missing(id),
+            Message::Tx(Box::new(tx), 7),
         ];
         for message in messages {
             let bytes = message.encode();
@@ -385,7 +407,7 @@ mod tests {
             assert!(Message::decode(&[&bytes[..], &[0]].concat()).is_none(), "a byte too many");
             assert!(Message::decode(&bytes[..bytes.len() - 1]).is_none(), "a byte too few");
         }
-        assert!(Message::decode(&[]).is_none() && Message::decode(&[6]).is_none());
+        assert!(Message::decode(&[]).is_none() && Message::decode(&[7]).is_none());
         assert!(Message::decode(&Message::Headers(vec![header; BATCH + 1]).encode()).is_none());
         assert!(Message::decode(&Message::GetHeaders(vec![id; LOCATOR + 1]).encode()).is_none());
     }

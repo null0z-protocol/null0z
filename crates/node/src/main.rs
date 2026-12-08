@@ -2,9 +2,8 @@
 //! `node <directory> <address to listen on> [--mine <file>] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named. With
-//! `--mine` it mines too, paying the address whose text is in the file (`wallet address` writes it). Until
-//! the spend proof is wired in it refuses every shielded transaction, so it follows a chain of mined blocks and
-//! transparent payments only.
+//! `--mine` it mines too, paying the address whose text is in the file (`wallet address` writes it). A shielded
+//! transaction is taken if its spend proof checks (`proof::checks`), which so far proves no signature.
 
 use keys::Address;
 use node::Node;
@@ -30,7 +29,7 @@ fn main() -> io::Result<()> {
         }
         peers => (None, peers),
     };
-    let node = Node::open(Path::new(&dir), work(), |_, _| false)?;
+    let node = Node::open(Path::new(&dir), work(), proof::checks)?;
     let listener = TcpListener::bind(&at)?;
     println!("{} blocks; listening on {at}", node.height());
     thread::scope(|threads| {

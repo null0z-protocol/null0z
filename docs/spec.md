@@ -521,7 +521,10 @@ point). Provisional. What can be traced depends on where the fault was:
   Messages: one byte for the kind, then IDs, headers or one block; anything with a byte over or missing is
   refused. Built: this conversation. Not built: the encrypted link, timeouts, choosing among peers, the
   verification budget (headers are checked twice in a long catch-up, and a peer whose chain changes makes the
-  node start again), transaction relay.
+  node start again). A transaction travels as one message with its stamp: a node that takes it into its mempool
+  sends it to every other peer (plain flooding until Dandelion++), and drops a sender only for no stamp, a proof
+  that does not check or a transparent signature that is not the owner's, since a late or doubled transaction
+  is no fault.
 - Releases are dual-signed.
 
 ## Wallets (most secure mode only)

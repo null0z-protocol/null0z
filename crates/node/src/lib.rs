@@ -2,19 +2,24 @@
 //! `crates/link` on each, and holds the conversation of `crates/peer` with every peer over one chain. When a
 //! peer's blocks give the chain a new last block, every other peer is told.
 //!
-//! It can mine too: an empty block on its chain, the reward to one address, in the light mode a node checks work
-//! with. That is slow, and enough for a test network.
+//! A transaction a peer sends is checked by the relay rules of `crates/mempool`; one that passes waits there for a
+//! block and is sent on to every other peer.
 //!
-//! Each peer has a thread, and the chain is behind one lock, so blocks are checked one at a time. Not here yet:
-//! choosing peers and finding them, the verification budget, a wait limit on a silent peer, relaying
-//! transactions and mining them, and a pruned node fetching a deep fork from an archive node.
+//! It can mine too: a block of the waiting transactions that pay most, the reward and their fees to one address,
+//! in the light mode a node checks work with. That is slow, and enough for a test network.
+//!
+//! Each peer has a thread, and the chain is behind one lock, so blocks and transactions are checked one at a
+//! time. Not here yet: choosing peers and finding them, the verification budget, a wait limit on a silent peer,
+//! and a pruned node fetching a deep fork from an archive node.
 
 use chain::Header;
 use forks::{Forks, Refused};
 use keys::Address;
 use link::{Open, Seal};
+use mempool::Mempool;
+use mempool::Refused::{Invalid, Stamp};
 use peer::{Message, Peer, Stopped};
-use state::Block;
+use state::{Block, Reject};
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
@@ -33,6 +38,8 @@ const WAIT: Duration = Duration::from_secs(30);
 /// as for [`Forks::add`].
 pub struct Node<W, P> {
     forks: Mutex<Forks>,
+    /// Locked only after `forks`, or alone.
+    pool: Mutex<Mempool>,
     peers: Mutex<Vec<(SocketAddr, Seal, TcpStream)>>,
     work: W,
     proof_ok: P,
@@ -45,7 +52,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
     /// As for [`Forks::open`].
     pub fn open(dir: &Path, work: W, proof_ok: P) -> io::Result<Self> {
         let forks = Mutex::new(Forks::open(dir, false, now(), &proof_ok)?);
-        Ok(Node { forks, peers: Mutex::default(), work, proof_ok })
+        Ok(Node { forks, pool: Mutex::default(), peers: Mutex::default(), work, proof_ok })
     }
 
     /// The number of blocks in the active chain.
@@ -67,32 +74,57 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         TcpStream::connect(to).map_or_else(|e| e, |stream| self.talk(stream, true))
     }
 
-    /// Tries `tries` nonces for the next block of the active chain, its reward paid to `to`. If one meets the
-    /// difficulty the block joins the chain and every peer is told. Returns whether one did.
+    /// Takes a transaction stamped with `nonce` into the mempool and sends it to every peer.
+    ///
+    /// # Errors
+    /// The relay rule it breaks.
+    pub fn submit(&self, tx: Tx, nonce: u64) -> Result<(), mempool::Refused> {
+        self.take(Message::Tx(Box::new(tx), nonce), |_| true)
+    }
+
+    /// Takes the transaction of `message` into the mempool and sends the message to the peers `to` picks.
+    fn take(&self, message: Message, to: impl Fn(&SocketAddr) -> bool) -> Result<(), mempool::Refused> {
+        let bytes = message.encode();
+        let Message::Tx(tx, nonce) = message else { return Ok(()) };
+        let forks = lock(&self.forks);
+        lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
+        drop(forks);
+        self.send(to, &bytes);
+        Ok(())
+    }
+
+    /// Tries `tries` nonces for the next block of the active chain: the waiting transactions that pay most, the
+    /// reward and their fees paid to `to`. If one meets the difficulty the block joins the chain and every peer is
+    /// told. Returns whether one did.
     ///
     /// # Errors
     /// If the operating system gives no randomness or the disk fails.
     pub fn mine(&self, to: &Address, tries: u64) -> io::Result<bool> {
         let forks = lock(&self.forks);
         let (state, height) = (forks.state(), forks.state().height());
-        let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&[])) else { return Ok(false) };
+        let pay = |fees| Ok::<_, io::Error>(coinbase::pay(height, &[(to.clone(), fees)], *random()?));
+        let room = tx::BLOCK - chain::HEADER - 4 - pay(0)?.encode().len();
+        let txs: Vec<Tx> = lock(&self.pool).template(room).iter().filter_map(|tx| Tx::decode(&tx.encode())).collect();
+        let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(false) };
         let (version, prev, difficulty) = (state::VERSION, state.tip(), state.next_difficulty());
         drop(forks);
         let header = Header { version, height, prev, time: now(), difficulty, tree, txs: [0; 64], nonce: 0 };
-        let coinbase = coinbase::pay(height, &[(to.clone(), money::subsidy(height))], *random()?);
-        let mut block = Block { header, coinbase, txs: vec![] };
+        let coinbase = pay(money::subsidy(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
+        let mut block = Block { header, coinbase, txs };
         block.header.txs = block.txs_root();
         for nonce in 0..tries {
             block.header.nonce = nonce;
             let work = (self.work)(&end.key(), &block.header.encode());
             if chain::meets(&work, difficulty) {
                 let mut forks = lock(&self.forks);
-                return match forks.add(&block, |_, _| work, now(), &self.proof_ok) {
+                let added = forks.add(&block, |_, _| work, now(), &self.proof_ok);
+                lock(&self.pool).settle(forks.state());
+                return match added {
                     Ok(true) => {
                         let tip = peer::tip(&forks);
                         drop(forks);
                         if let Some(tip) = tip {
-                            self.send(|_| true, &tip);
+                            self.send(|_| true, &tip.encode());
                         }
                         Ok(true)
                     }
@@ -138,37 +170,47 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         }
         peers.push((at, seal, stream.try_clone()?));
         drop(peers);
-        self.send(|to| *to == at, &ask);
+        self.send(|to| *to == at, &ask.encode());
         Ok((at, peer, open))
     }
 
     /// Waits for the peer's next message, answers it, and tells the other peers if the chain has a new last block.
+    /// A transaction goes to the mempool instead, and its sender is dropped only for what no honest node sends:
+    /// no stamp, a proof that does not check or a signature that is not its owner's.
     fn heard(&self, at: SocketAddr, peer: &mut Peer, open: &mut Open, stream: &mut TcpStream) -> io::Result<()> {
         let message = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
+        if matches!(message, Message::Tx(..)) {
+            return match self.take(message, |to| *to != at) {
+                Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
+                _ => Ok(()),
+            };
+        }
         let mut forks = lock(&self.forks);
         let before = forks.state().tip();
         let reply = peer.receive(message, &mut forks, now(), &self.work, &self.proof_ok);
         let tip = if forks.state().tip() == before { None } else { peer::tip(&forks) };
+        if tip.is_some() {
+            lock(&self.pool).settle(forks.state());
+        }
         drop(forks);
         match reply {
-            Ok(Some(reply)) => self.send(|to| *to == at, &reply),
+            Ok(Some(reply)) => self.send(|to| *to == at, &reply.encode()),
             // A fork too deep for this node is not the peer's fault, and it may still ask this node for blocks.
             Ok(None) | Err(Stopped::Deep) => {}
             Err(Stopped::Bad) => return Err(ErrorKind::InvalidData.into()),
             Err(Stopped::Disk(kind)) => return Err(kind.into()),
         }
         if let Some(tip) = tip {
-            self.send(|to| *to != at, &tip);
+            self.send(|to| *to != at, &tip.encode());
         }
         Ok(())
     }
 
-    /// Sends `message` to the peers at the addresses `to` picks.
-    fn send(&self, to: impl Fn(&SocketAddr) -> bool, message: &Message) {
-        let bytes = message.encode();
+    /// Sends a message's bytes to the peers at the addresses `to` picks.
+    fn send(&self, to: impl Fn(&SocketAddr) -> bool, bytes: &[u8]) {
         for (_, seal, stream) in lock(&self.peers).iter_mut().filter(|(at, ..)| to(at)) {
             // A peer that cannot be written to is dropped: shutting the stream ends the thread reading from it.
-            if seal.send(stream, &bytes).is_err() {
+            if seal.send(stream, bytes).is_err() {
                 let _ = stream.shutdown(Shutdown::Both);
             }
         }
@@ -247,9 +289,13 @@ mod tests {
     fn joined(from: &Arc<Test>, to: SocketAddr, node: &Test, height: u64) {
         let from = from.clone();
         thread::spawn(move || from.connect(to));
+        until(|| node.height() == height);
+    }
+
+    fn until(done: impl Fn() -> bool) {
         let start = Instant::now();
-        while node.height() != height {
-            assert!(start.elapsed() < Duration::from_secs(30), "at {} of {height}", node.height());
+        while !done() {
+            assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(10));
         }
     }
@@ -270,11 +316,41 @@ mod tests {
     fn a_mined_block_reaches_a_peer() {
         let ((a, a_at), (b, _)) = (node("miner", &[]), node("hears", &[]));
         joined(&b, a_at, &b, 0);
-        while a.peers.lock().unwrap().is_empty() {
-            thread::sleep(Duration::from_millis(10));
-        }
+        until(|| !lock(&a.peers).is_empty());
         assert!(a.mine(&MINER, 1).unwrap());
-        joined(&b, a_at, &b, 1);
+        until(|| b.height() == 1);
+    }
+
+    #[test]
+    fn a_transaction_reaches_a_peer_which_mines_it_with_its_fee() {
+        let blocks = mine(2);
+        let ((a, a_at), (b, _)) = (node("pays", &blocks), node("mines", &blocks));
+        joined(&b, a_at, &b, 2);
+        until(|| !lock(&a.peers).is_empty());
+        let outputs = coinbase::pay(0, &[(MINER.clone(), 1), (MINER.clone(), 2)], [1; 32]).rewards;
+        let tx = Tx {
+            version: tx::VERSION,
+            anchor: lock(&a.forks).state().tree().root(),
+            not_before: 0,
+            reveal: [0; 32],
+            nullifiers: vec![[1; 64], [2; 64]],
+            outputs: outputs.into_iter().map(|reward| reward.output).collect(),
+            t_inputs: vec![],
+            t_outputs: vec![],
+            fee: mempool::STEP,
+            proof: vec![1],
+        };
+        let nonce = mempool::stamp(&tx);
+        assert_eq!(a.submit(Tx::decode(&tx.encode()).unwrap(), nonce.wrapping_add(1)), Err(Stamp));
+        assert_eq!(a.submit(tx, nonce), Ok(()));
+        let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK).len();
+        until(|| waiting(&b) == 1);
+        assert!(b.mine(&MINER, 1).unwrap());
+        until(|| a.height() == 3);
+        let forks = lock(&a.forks);
+        let block = forks.block(&forks.state().tip()).unwrap();
+        assert_eq!((block.txs.len(), block.coinbase.rewards[0].value), (1, money::subsidy(2) + mempool::STEP));
+        assert_eq!((waiting(&a), waiting(&b)), (0, 0), "and it waits no more");
     }
 
     #[test]

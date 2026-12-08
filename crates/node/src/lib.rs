@@ -372,21 +372,21 @@ mod tests {
         let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
 
         let (mut ours, mut ledger) = (link(a_at), Ledger::new(Viewer::new(&[9; 32], 1)));
-        ours.follow(&mut ledger).unwrap();
-        assert_eq!((ledger.height, held(&ledger)), (a.height(), money::subsidy(1)));
+        ours.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        assert_eq!((ledger.end.height, held(&ledger)), (a.height(), money::subsidy(1)));
         let (coins, fee) = wallet::choose(&ledger.notes, 1, 7).unwrap();
         let pay =
             Payment { coins: &coins, public: &[], to: &[(keys::address(&[6; 32], 0), 7, [0; 512])], t_to: vec![], fee };
-        let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.height, [2; 32]).unwrap();
+        let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.end.height, [2; 32]).unwrap();
         ours.send(wallet::prove(tx, 0, &witness)).unwrap();
         until(|| lock(&b.pool).template(tx::BLOCK).len() == 1);
         assert!(b.mine(&MINER, 1).unwrap());
 
         let (mut theirs, mut paid) = (link(b_at), Ledger::new(Viewer::new(&[6; 32], 1)));
-        theirs.follow(&mut paid).unwrap();
+        theirs.follow(&mut paid, now(), |_, _| [0; 32]).unwrap();
         assert_eq!(held(&paid), 7);
         until(|| a.height() == b.height());
-        ours.follow(&mut ledger).unwrap();
+        ours.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
         assert_eq!(held(&ledger), money::subsidy(1) + money::subsidy(2) - 7 - fee, "from where it had got to");
     }
 

@@ -2,6 +2,8 @@
 //! carries and builds it. In light mode, the 256 MB a node checks work with, not the 2 GB a miner hashes with.
 
 use randomx_rs::{RandomXCache, RandomXFlag, RandomXVM};
+use std::sync::mpsc::{self, Sender};
+use std::thread;
 
 /// The work function under one key.
 pub struct RandomX(RandomXVM);
@@ -20,6 +22,33 @@ impl RandomX {
     #[must_use]
     pub fn hash(&self, input: &[u8]) -> Option<[u8; 32]> {
         self.0.calculate_hash(input).ok()?.try_into().ok()
+    }
+}
+
+/// RandomX as a function of key and header bytes. A machine cannot move between threads, so one thread owns
+/// them and is asked: it keeps a machine for each of the two keys last used, which are the two a chain's newest
+/// blocks are mined under. Making one takes about a second and 256 MB.
+///
+/// # Panics
+/// If the memory cannot be had.
+pub fn work() -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
+    let (ask, asked) = mpsc::channel::<([u8; 32], Vec<u8>, Sender<[u8; 32]>)>();
+    thread::spawn(move || {
+        let mut machines: Vec<([u8; 32], RandomX)> = vec![];
+        for (key, bytes, answer) in asked {
+            if machines.iter().all(|(of, _)| *of != key) {
+                machines.truncate(1);
+                machines.insert(0, (key, RandomX::new(&key).expect("RandomX needs 256 MB of memory")));
+            }
+            let machine = machines.iter().find(|(of, _)| *of == key).map(|(_, machine)| machine);
+            let hash = machine.and_then(|machine| machine.hash(&bytes)).expect("header bytes are never empty");
+            let _ = answer.send(hash);
+        }
+    });
+    move |key, bytes| {
+        let (answer, answered) = mpsc::channel();
+        ask.send((*key, bytes.to_vec(), answer)).expect("the RandomX thread runs as long as the program");
+        answered.recv().expect("the RandomX thread answers every question")
     }
 }
 

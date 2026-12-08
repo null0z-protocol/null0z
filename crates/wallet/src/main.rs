@@ -8,12 +8,13 @@
 //! - `wallet pay <node> <file> <amount> [memo]` pays the address whose text is in the file, in the smallest
 //!   units, with the fee of the transaction's shape. Proving takes seconds.
 //!
-//! The wallet keeps nothing on disk yet: it reads the whole chain each time, and watches addresses 0 to 3.
+//! The wallet keeps nothing on disk yet: it reads the whole chain each time, checking each header's proof of work
+//! (which takes 256 MB), and watches addresses 0 to 3.
 
 use keys::Seed;
 use std::io::{self, Error, ErrorKind, Read};
 use std::net::TcpStream;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use wallet::{Ledger, Node, Payment, Viewer};
 use zeroize::Zeroizing;
 
@@ -33,7 +34,7 @@ fn main() -> io::Result<()> {
         ["balance", node] => {
             let (ledger, _) = chain(&*seed()?, node)?;
             let held: u64 = ledger.notes.iter().map(|(coin, _)| coin.note.value).sum();
-            println!("{held} in {} notes, at block {}", ledger.notes.len(), ledger.height);
+            println!("{held} in {} notes, at block {}", ledger.notes.len(), ledger.end.height);
         }
         ["pay", node, file, amount, memo @ ..] if memo.len() <= 1 => {
             let to = wallet::parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?;
@@ -45,7 +46,7 @@ fn main() -> io::Result<()> {
             let (ledger, mut node) = chain(&seed, node)?;
             let (coins, fee) = wallet::choose(&ledger.notes, 1, amount).ok_or_else(|| Error::other("too little"))?;
             let pay = Payment { coins: &coins, public: &[], to: &[(to, amount, memo)], t_to: vec![], fee };
-            let (tx, witness) = wallet::spend(&seed, pay, ledger.anchor(), ledger.height, *random()?)
+            let (tx, witness) = wallet::spend(&seed, pay, ledger.anchor(), ledger.end.height, *random()?)
                 .ok_or_else(|| Error::other("the notes do not make this payment"))?;
             println!("paying {amount} and a fee of {fee}; proving");
             node.send(wallet::prove(tx, 0, &witness))?;
@@ -72,7 +73,8 @@ fn chain(seed: &Seed, at: &str) -> io::Result<(Ledger, Node<TcpStream>)> {
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
     let (mut ledger, mut node) = (Ledger::new(Viewer::new(seed, ADDRESSES)), Node::connect(stream, *random()?)?);
-    node.follow(&mut ledger)?;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    node.follow(&mut ledger, now, randomx::work())?;
     Ok((ledger, node))
 }
 

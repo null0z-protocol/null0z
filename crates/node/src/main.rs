@@ -7,12 +7,10 @@
 
 use keys::Address;
 use node::Node;
-use randomx::RandomX;
 use std::fs;
 use std::io::{self, ErrorKind};
 use std::net::TcpListener;
 use std::path::Path;
-use std::sync::mpsc::{self, Sender};
 use std::thread;
 use tx::Tx;
 
@@ -29,7 +27,7 @@ fn main() -> io::Result<()> {
         }
         peers => (None, peers),
     };
-    let node = Node::open(Path::new(&dir), work(), proof::checks)?;
+    let node = Node::open(Path::new(&dir), randomx::work(), proof::checks)?;
     let listener = TcpListener::bind(&at)?;
     println!("{} blocks; listening on {at}", node.height());
     thread::scope(|threads| {
@@ -56,30 +54,6 @@ fn mine(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(&Tx, u
     }
 }
 
-/// RandomX as a function of key and header bytes. A machine cannot move between threads, so one thread owns
-/// them and is asked: it keeps a machine for each of the two keys last used, which are the two a chain's newest
-/// blocks are mined under. Making one takes about a second and 256 MB.
-fn work() -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
-    let (ask, asked) = mpsc::channel::<([u8; 32], Vec<u8>, Sender<[u8; 32]>)>();
-    thread::spawn(move || {
-        let mut machines: Vec<([u8; 32], RandomX)> = vec![];
-        for (key, bytes, answer) in asked {
-            if machines.iter().all(|(of, _)| *of != key) {
-                machines.truncate(1);
-                machines.insert(0, (key, RandomX::new(&key).expect("RandomX needs 256 MB of memory")));
-            }
-            let machine = machines.iter().find(|(of, _)| *of == key).map(|(_, machine)| machine);
-            let hash = machine.and_then(|machine| machine.hash(&bytes)).expect("header bytes are never empty");
-            let _ = answer.send(hash);
-        }
-    });
-    move |key, bytes| {
-        let (answer, answered) = mpsc::channel();
-        ask.send((*key, bytes.to_vec(), answer)).expect("the RandomX thread runs as long as the program");
-        answered.recv().expect("the RandomX thread answers every question")
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -89,7 +63,7 @@ mod tests {
     fn a_block_is_mined_under_randomx() {
         let dir = std::env::temp_dir().join(format!("coin-node-{}-randomx", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let node = Node::open(&dir, work(), |_, _| false).unwrap();
+        let node = Node::open(&dir, randomx::work(), |_, _| false).unwrap();
         assert!(node.mine(&keys::address(&[9; 32], 0), 100).unwrap(), "the first block's difficulty is 1");
         assert_eq!(node.height(), 1);
         drop(node);

@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 getrandom = "=0.4.3" # the operating system's randomness, for a new seed
+chain = { version = "0.1.0", path = "../chain" }
 bip39 = { version = "=3.0.0", default-features = false, features = ["zeroize"] } # the standard 2,048-word list and checksum for the 24-word backup
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
@@ -20,6 +21,7 @@ mempool = { version = "0.1.0", path = "../mempool" }
 note = { version = "0.1.0", path = "../note" }
 peer = { version = "0.1.0", path = "../peer" }
 proof = { version = "0.1.0", path = "../proof" }
+randomx = { version = "0.1.0", path = "../randomx" }
 spend = { version = "0.1.0", path = "../spend" }
 state = { version = "0.1.0", path = "../state" }
 tree = { version = "0.1.0", path = "../tree" }
@@ -27,5 +29,4 @@ tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes the seed and secrets when dropped
 
 [dev-dependencies]
-chain = { path = "../chain" }
 money = { path = "../money" }

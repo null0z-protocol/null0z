@@ -7,6 +7,7 @@
 //! wallets, never in a Bitcoin wallet.
 
 use bip39::Mnemonic;
+use chain::End;
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
@@ -165,17 +166,16 @@ pub fn choose(notes: &[Coin], pays: usize, amount: u64) -> Option<(Vec<Spent<'_>
 }
 
 /// The wallet's view of a chain, made block by block from the first: the commitment tree, and the wallet's unspent
-/// notes with their paths under its newest root (spec: "Wallets"). It checks nothing a node checks; it follows the
-/// chain a node it trusts gives it.
+/// notes with their paths under its newest root (spec: "Wallets"). Of what a node checks it checks each header (its
+/// parent, time, difficulty and proof of work) and that the block is the one the header names, so a node that lies
+/// about the chain must do the chain's work; it checks no transaction.
 pub struct Ledger {
     viewer: Viewer,
     tree: Tree,
     /// Rewards not yet in the tree, each block's with the height they mature at.
     maturing: VecDeque<(u64, Vec<Output>)>,
-    /// The number of blocks taken.
-    pub height: u64,
-    /// The last block taken, or zeros.
-    pub tip: Digest,
+    /// The end of the chain taken: its last block's ID (zeros for none), the number of blocks, and its work.
+    pub end: End,
     /// The unspent notes of value, a mined reward among them once it has matured.
     pub notes: Vec<Coin>,
 }
@@ -184,7 +184,8 @@ impl Ledger {
     /// A view of no blocks yet, for the notes `viewer` finds.
     #[must_use]
     pub fn new(viewer: Viewer) -> Ledger {
-        Ledger { viewer, tree: Tree::default(), maturing: VecDeque::new(), height: 0, tip: [0; 64], notes: vec![] }
+        let end = End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]);
+        Ledger { viewer, tree: Tree::default(), maturing: VecDeque::new(), end, notes: vec![] }
     }
 
     /// The root of the tree after the last block: the anchor for a transaction made now.
@@ -193,10 +194,16 @@ impl Ledger {
         self.tree.root()
     }
 
-    /// Takes the chain's next block. Returns whether the tree is then the one its header names; if not, this is
-    /// not the chain from its first block and the view is of no use.
-    pub fn add(&mut self, block: Block) -> bool {
-        let due = self.maturing.front().is_some_and(|(at, _)| *at == self.height);
+    /// Takes the chain's next block, with `now` and `work` as for `forks::Forks::add`. Returns whether its header
+    /// follows the chain with the work it claims, the block is the header's, and the tree is then the one the
+    /// header names; if not, this is not the chain from its first block and the view is of no use.
+    pub fn add(&mut self, block: Block, now: u64, work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32]) -> bool {
+        let (header, height, key) = (&block.header, self.end.height, self.end.key());
+        let worked = self.end.push(header, now) && chain::meets(&work(&key, &header.encode()), header.difficulty);
+        if !worked || header.txs != block.txs_root() {
+            return false;
+        }
+        let due = self.maturing.front().is_some_and(|(at, _)| *at == height);
         let matured = self.maturing.pop_front_if(|_| due).map_or_default(|(_, outputs)| outputs);
         for output in matured.iter().chain(block.txs.iter().flat_map(|tx| &tx.outputs)) {
             let Some(position) = self.tree.append(output.cm) else { return false };
@@ -209,13 +216,12 @@ impl Ledger {
         let spent: HashSet<&Digest> = block.txs.iter().flat_map(|tx| &tx.nullifiers).collect();
         self.notes.retain(|(coin, _)| !spent.contains(&coin.nullifier));
         let rewards = block.coinbase.rewards.into_iter().map(|reward| reward.output).collect();
-        self.maturing.push_back((coinbase::matures_at(self.height), rewards));
-        (self.height, self.tip) = (self.height + 1, block.header.id());
+        self.maturing.push_back((coinbase::matures_at(height), rewards));
         self.tree.root() == block.header.tree
     }
 }
 
-/// The wallet's link to a node it trusts for the chain: the encrypted link of `crates/link`, speaking the
+/// The wallet's link to the one node it asks for the chain: the encrypted link of `crates/link`, speaking the
 /// messages of `crates/peer` as a peer that has no chain to give. The node sees that every block is fetched and
 /// when a transaction is sent, not which notes are the wallet's.
 pub struct Node<S> {
@@ -234,14 +240,20 @@ impl<S: Read + Write> Node<S> {
         Ok(Node { stream, seal, open })
     }
 
-    /// Brings `ledger` up to the node's chain, block by block from the last it took.
+    /// Brings `ledger` up to the node's chain, block by block from the last it took, each checked by
+    /// [`Ledger::add`] with `now` and `work`.
     ///
     /// # Errors
     /// If the stream fails, the node talks nonsense or lacks a block, or its chain is not the one the ledger
     /// followed so far: then a new ledger must follow it from the first block.
-    pub fn follow(&mut self, ledger: &mut Ledger) -> io::Result<()> {
+    pub fn follow(
+        &mut self,
+        ledger: &mut Ledger,
+        now: u64,
+        work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
+    ) -> io::Result<()> {
         loop {
-            let ask = Message::GetHeaders(vec![ledger.tip]);
+            let ask = Message::GetHeaders(vec![ledger.end.id]);
             let headers =
                 self.ask(&ask, |answer| if let Message::Headers(headers) = answer { Some(headers) } else { None })?;
             for header in &headers {
@@ -250,7 +262,7 @@ impl<S: Read + Write> Node<S> {
                     Message::Missing(_) => Some(None),
                     _ => None,
                 })?;
-                if !block.is_some_and(|block| block.header == *header && ledger.add(*block)) {
+                if !block.is_some_and(|block| block.header == *header && ledger.add(*block, now, &work)) {
                     return Err(ErrorKind::InvalidData.into());
                 }
             }
@@ -847,6 +859,10 @@ mod tests {
         Block::decode(&block.encode()).unwrap()
     }
 
+    /// A clock no header is ahead of, and work that meets any difficulty.
+    const NOW: u64 = u64::MAX;
+    const WORK: fn(&[u8; 32], &[u8]) -> [u8; 32] = |_, _| [0; 32];
+
     #[test]
     fn a_ledger_follows_rewards_as_they_mature_and_a_payment_from_one_wallet_to_another() {
         const THEM: Seed = [6; 32];
@@ -854,21 +870,26 @@ mod tests {
         let (mut ours, mut them) = (Ledger::new(Viewer::new(&SEED, 2)), Ledger::new(Viewer::new(&THEM, 1)));
         for _ in 0..=money::MATURITY + 1 {
             let next = block(&mut state, &miner, vec![]);
-            assert!(them.add(Block::decode(&next.encode()).unwrap()) && ours.add(next));
+            assert!(them.add(Block::decode(&next.encode()).unwrap(), NOW, WORK) && ours.add(next, NOW, WORK));
         }
         let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
         assert_eq!((ours.notes.len(), held(&ours)), (1, money::subsidy(1)), "the first block pays nothing");
-        assert_eq!((ours.height, ours.anchor()), (state.height(), state.tree().root()));
+        assert_eq!((ours.end.height, ours.anchor()), (state.height(), state.tree().root()));
 
         let (coins, fee) = choose(&ours.notes, 1, 7).unwrap();
         let pay = Payment { coins: &coins, public: &[], to: &[(theirs, 7, [0; MEMO])], t_to: vec![], fee };
-        let (mut tx, _) = spend(&SEED, pay, ours.anchor(), ours.height, [2; 32]).unwrap();
+        let (mut tx, _) = spend(&SEED, pay, ours.anchor(), ours.end.height, [2; 32]).unwrap();
         tx.proof = vec![1];
+        let ours_tx = tx.encode();
         let paying = block(&mut state, &miner, vec![tx]);
-        assert!(them.add(Block::decode(&paying.encode()).unwrap()) && ours.add(paying));
+        assert!(them.add(Block::decode(&paying.encode()).unwrap(), NOW, WORK) && ours.add(paying, NOW, WORK));
         assert_eq!(held(&ours), money::subsidy(1) + money::subsidy(2) - 7 - fee, "another reward, less what was paid");
         let mut late = Ledger::new(Viewer::new(&THEM, 1));
-        assert!(!late.add(block(&mut state, &miner, vec![])), "a block that is not the first");
+        assert!(!late.add(block(&mut state, &miner, vec![]), NOW, WORK), "a block that is not the first");
+        let mut next = block(&mut state, &miner, vec![]);
+        assert!(!them.add(Block::decode(&next.encode()).unwrap(), NOW, |_, _| [0xff; 32]), "too little work");
+        next.txs = vec![Tx::decode(&ours_tx).unwrap()];
+        assert!(!ours.add(next, NOW, WORK), "a block that is not its header's");
         assert_eq!((them.notes.len(), held(&them)), (1, 7));
     }
 

@@ -1878,6 +1878,7 @@ dependencies = [
 name = "wallet"
 version = "0.1.0"
 dependencies = [
+ "aes-gcm",
  "bip39",
  "chain",
  "coinbase",

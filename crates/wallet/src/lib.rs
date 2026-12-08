@@ -6,8 +6,11 @@
 //! encode the 256-bit seed itself; keys come from it as `crates/keys` derives them. They restore only in this coin's
 //! wallets, never in a Bitcoin wallet.
 
+use aes_gcm::Aes256Gcm;
+use aes_gcm::aead::{Aead, KeyInit, Nonce};
 use bip39::Mnemonic;
 use chain::End;
+use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
@@ -22,7 +25,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::iter::{once, repeat};
 use std::ops::Range;
 use tree::{DEPTH, Tree};
-use tx::{TInput, TOutput, Tx};
+use tx::{TInput, TOutput, Tx, take};
 use zeroize::Zeroizing;
 
 /// Bytes of an ML-KEM-1024 key.
@@ -32,6 +35,14 @@ const KEM: usize = 1568;
 pub const SAVE: u64 = 105_120;
 /// A saved note is saved again once its lock is this near, about three months.
 pub const RENEW: u64 = 26_280;
+/// Blocks a sent transaction's notes are left alone, waiting to be seen spent, before they may be spent again.
+/// Provisional.
+pub const PENDING: u64 = 24;
+/// Blocks before the end of what a node gave at which the view is saved: a chain that changes its last blocks
+/// leaves the saved view good. Provisional.
+pub const SETTLED: usize = 20;
+/// Bytes of a note in a saved view: its place, address, `r`, nullifier and path, then the note.
+const COIN: usize = 8 + 4 + 64 + 64 + DEPTH * 64 + 8 + 64 + MEMO + note::LOCK;
 /// What opens the memo of a note that points a backup wallet to a saved one.
 const POINTER: &[u8] = b"backup 1";
 
@@ -154,8 +165,12 @@ pub type Spent<'a> = (&'a Owned, [Digest; DEPTH]);
 /// The fewest of `notes`, largest first, that hold `amount` for `pays` payments and the fee of the shape they
 /// take, and that fee. A locked note is left out: a saved note is spent on purpose. `None` if they hold too little.
 #[must_use]
-pub fn choose(notes: &[Coin], pays: usize, amount: u64) -> Option<(Vec<Spent<'_>>, u64)> {
-    let plain = notes.iter().filter(|(coin, _)| coin.note.lock.is_none() && coin.note.value > 0);
+pub fn choose<'a>(
+    notes: impl IntoIterator<Item = &'a Coin>,
+    pays: usize,
+    amount: u64,
+) -> Option<(Vec<Spent<'a>>, u64)> {
+    let plain = notes.into_iter().filter(|(coin, _)| coin.note.lock.is_none() && coin.note.value > 0);
     let mut plain: Vec<Spent> = plain.map(|(coin, path)| (coin, *path)).collect();
     plain.sort_by_key(|(coin, _)| Reverse(coin.note.value));
     (0..=plain.len()).find_map(|count| {
@@ -172,12 +187,14 @@ pub fn choose(notes: &[Coin], pays: usize, amount: u64) -> Option<(Vec<Spent<'_>
 pub struct Ledger {
     viewer: Viewer,
     tree: Tree,
-    /// Rewards not yet in the tree, each block's with the height they mature at.
-    maturing: VecDeque<(u64, Vec<Output>)>,
+    /// The coinbases of the last blocks, whose rewards are not yet in the tree: `money::MATURITY` at most.
+    maturing: VecDeque<Coinbase>,
     /// The end of the chain taken: its last block's ID (zeros for none), the number of blocks, and its work.
     pub end: End,
     /// The unspent notes of value, a mined reward among them once it has matured.
     pub notes: Vec<Coin>,
+    /// The nullifiers of transactions the wallet sent, each with the height it was sent at, for `PENDING` blocks.
+    pub sent: Vec<(Digest, u64)>,
 }
 
 impl Ledger {
@@ -185,7 +202,7 @@ impl Ledger {
     #[must_use]
     pub fn new(viewer: Viewer) -> Ledger {
         let end = End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]);
-        Ledger { viewer, tree: Tree::default(), maturing: VecDeque::new(), end, notes: vec![] }
+        Ledger { viewer, tree: Tree::default(), maturing: VecDeque::new(), end, notes: vec![], sent: vec![] }
     }
 
     /// The root of the tree after the last block: the anchor for a transaction made now.
@@ -194,17 +211,71 @@ impl Ledger {
         self.tree.root()
     }
 
+    /// The notes no transaction sent in the last `PENDING` blocks spends.
+    pub fn free(&self) -> impl Iterator<Item = &Coin> {
+        self.notes.iter().filter(|(coin, _)| self.sent.iter().all(|(nullifier, _)| *nullifier != coin.nullifier))
+    }
+
+    /// The view as bytes, for the wallet to keep. They hold its notes: [`store`] seals them.
+    #[must_use]
+    pub fn encode(&self) -> Zeroizing<Vec<u8>> {
+        let mut b = Zeroizing::new(self.tree.encode());
+        let mut put = |bytes: &[u8]| b.extend([&(bytes.len() as u64).to_le_bytes()[..], bytes].concat());
+        put(&self.end.encode());
+        put(&self
+            .sent
+            .iter()
+            .flat_map(|(nullifier, at)| [&nullifier[..], &at.to_le_bytes()].concat())
+            .collect::<Vec<_>>());
+        put(&self.maturing.iter().flat_map(|coinbase| chunk(&coinbase.encode())).collect::<Vec<_>>());
+        for (coin, path) in &self.notes {
+            let (note, lock) = (&coin.note, note::lock_bytes(coin.note.lock.as_ref()));
+            let (place, value) = (coin.position.to_le_bytes(), note.value.to_le_bytes());
+            b.extend([&place[..], &coin.address.to_le_bytes(), &coin.r[..], &coin.nullifier].concat());
+            b.extend(path.as_flattened());
+            b.extend(Zeroizing::new([&value[..], &note.rho, &note.memo, &lock].concat()).iter());
+        }
+        b
+    }
+
+    /// The view [`Ledger::encode`] wrote, for the notes `viewer` finds, or `None` if the bytes are not one.
+    #[must_use]
+    pub fn decode(viewer: Viewer, mut b: &[u8]) -> Option<Ledger> {
+        let b = &mut b;
+        let (tree, end) = (Tree::decode(take(b)?), End::decode(chunked(b)?)?);
+        let (sent, rest) = chunked(b)?.as_chunks::<72>();
+        let sent = sent.iter().map(|b| Some((*b.first_chunk()?, u64::from_le_bytes(*b.last_chunk()?))));
+        let (sent, mut coinbases, mut maturing) = (sent.collect::<Option<_>>()?, chunked(b)?, VecDeque::new());
+        while !coinbases.is_empty() {
+            maturing.push_back(Coinbase::decode(chunked(&mut coinbases)?)?);
+        }
+        let (coins, left) = b.as_chunks::<COIN>();
+        let notes = coins.iter().map(|b| {
+            let b = &mut &b[..];
+            let (position, address) = (u64::from_le_bytes(*take(b)?), u32::from_le_bytes(*take(b)?));
+            let (r, nullifier) = (Zeroizing::new(*take(b)?), *take(b)?);
+            let path = *take::<{ DEPTH * 64 }>(b)?.as_chunks().0.first_chunk()?;
+            let (value, rho, memo) = (u64::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
+            let lock = if b.iter().all(|byte| *byte == 0) { None } else { Some(note::lock_from(b)?) };
+            Some((Owned { position, address, note: Note { value, rho, memo, lock }, r, nullifier }, path))
+        });
+        let notes = notes.collect::<Option<_>>()?;
+        (rest.is_empty() && left.is_empty()).then_some(Ledger { viewer, tree, maturing, end, notes, sent })
+    }
+
     /// Takes the chain's next block, with `now` and `work` as for `forks::Forks::add`. Returns whether its header
     /// follows the chain with the work it claims, the block is the header's, and the tree is then the one the
     /// header names; if not, this is not the chain from its first block and the view is of no use.
     pub fn add(&mut self, block: Block, now: u64, work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32]) -> bool {
-        let (header, height, key) = (&block.header, self.end.height, self.end.key());
-        let worked = self.end.push(header, now) && chain::meets(&work(&key, &header.encode()), header.difficulty);
+        let (header, key, mut end) = (&block.header, self.end.key(), self.end.clone());
+        let worked = end.push(header, now) && chain::meets(&work(&key, &header.encode()), header.difficulty);
         if !worked || header.txs != block.txs_root() {
-            return false;
+            return false; // and the view is as it was
         }
-        let due = self.maturing.front().is_some_and(|(at, _)| *at == height);
-        let matured = self.maturing.pop_front_if(|_| due).map_or_default(|(_, outputs)| outputs);
+        self.end = end;
+        let due = self.maturing.len() as u64 == money::MATURITY;
+        let matured = self.maturing.pop_front_if(|_| due).map_or_default(|coinbase| coinbase.rewards);
+        let matured: Vec<Output> = matured.into_iter().map(|reward| reward.output).collect();
         for output in matured.iter().chain(block.txs.iter().flat_map(|tx| &tx.outputs)) {
             let Some(position) = self.tree.append(output.cm) else { return false };
             for (coin, path) in &mut self.notes {
@@ -215,10 +286,47 @@ impl Ledger {
         }
         let spent: HashSet<&Digest> = block.txs.iter().flat_map(|tx| &tx.nullifiers).collect();
         self.notes.retain(|(coin, _)| !spent.contains(&coin.nullifier));
-        let rewards = block.coinbase.rewards.into_iter().map(|reward| reward.output).collect();
-        self.maturing.push_back((coinbase::matures_at(height), rewards));
+        self.sent.retain(|(_, at)| at.saturating_add(PENDING) > self.end.height);
+        self.maturing.push_back(block.coinbase);
         self.tree.root() == block.header.tree
     }
+}
+
+/// `bytes` as a list item: after their length.
+fn chunk(bytes: &[u8]) -> Vec<u8> {
+    [&(bytes.len() as u64).to_le_bytes()[..], bytes].concat()
+}
+
+/// Takes the next list item from the front of `b`.
+fn chunked<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let len = usize::try_from(u64::from_le_bytes(*take(b)?)).ok()?;
+    let (item, rest) = b.split_at_checked(len)?;
+    *b = rest;
+    Some(item)
+}
+
+/// The cipher for what the wallet keeps on its own disk: AES-256-GCM under a key from the seed.
+fn cipher(seed: &Seed) -> Aes256Gcm {
+    let key = Zeroizing::new(hash(Tag::Key, &[b"store", seed]));
+    Aes256Gcm::new_from_slice(&key[..32]).expect("32 bytes is an AES-256 key")
+}
+
+/// `bytes` sealed for the wallet's own disk, so that a file found there shows nothing without the 24 words.
+/// `randomness` must be fresh each time: it is the nonce, and goes first.
+///
+/// # Panics
+/// Never: AES-GCM refuses only plaintexts over 64 GB.
+#[must_use]
+pub fn store(seed: &Seed, bytes: &[u8], randomness: [u8; 12]) -> Vec<u8> {
+    let sealed = cipher(seed).encrypt(&Nonce::<Aes256Gcm>::from(randomness), bytes);
+    [&randomness[..], &sealed.expect("a wallet's view is far below the GCM limit")].concat()
+}
+
+/// What [`store`] sealed, or `None` if the bytes are not this wallet's or were changed.
+#[must_use]
+pub fn stored(seed: &Seed, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    let (nonce, sealed) = sealed.split_first_chunk::<12>()?;
+    cipher(seed).decrypt(&Nonce::<Aes256Gcm>::from(*nonce), sealed).ok().map(Zeroizing::new)
 }
 
 /// The wallet's link to the one node it asks for the chain: the encrypted link of `crates/link`, speaking the
@@ -241,7 +349,8 @@ impl<S: Read + Write> Node<S> {
     }
 
     /// Brings `ledger` up to the node's chain, block by block from the last it took, each checked by
-    /// [`Ledger::add`] with `now` and `work`.
+    /// [`Ledger::add`] with `now` and `work`. Returns the view to save, if it took enough blocks for one: the
+    /// ledger as it was `SETTLED` blocks before the end of what the node gave last.
     ///
     /// # Errors
     /// If the stream fails, the node talks nonsense or lacks a block, or its chain is not the one the ledger
@@ -251,12 +360,16 @@ impl<S: Read + Write> Node<S> {
         ledger: &mut Ledger,
         now: u64,
         work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
-    ) -> io::Result<()> {
+    ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        let mut settled = None;
         loop {
             let ask = Message::GetHeaders(vec![ledger.end.id]);
             let headers =
                 self.ask(&ask, |answer| if let Message::Headers(headers) = answer { Some(headers) } else { None })?;
-            for header in &headers {
+            for (left, header) in (1..=headers.len()).rev().zip(&headers) {
+                if left == SETTLED {
+                    settled = Some(ledger.encode());
+                }
                 let block = self.ask(&Message::GetBlock(header.id()), |answer| match answer {
                     Message::Block(block) => Some(Some(block)),
                     Message::Missing(_) => Some(None),
@@ -267,7 +380,7 @@ impl<S: Read + Write> Node<S> {
                 }
             }
             if headers.len() < peer::BATCH {
-                return Ok(());
+                return Ok(settled);
             }
         }
     }
@@ -887,11 +1000,32 @@ mod tests {
         assert!(them.add(Block::decode(&paying.encode()).unwrap(), NOW, WORK) && ours.add(paying, NOW, WORK));
         assert_eq!(held(&ours), money::subsidy(1) + money::subsidy(2) - 7 - fee, "another reward, less what was paid");
         let mut late = Ledger::new(Viewer::new(&THEM, 1));
-        assert!(!late.add(block(&mut state, &miner, vec![]), NOW, WORK), "a block that is not the first");
+        let third = block(&mut state, &miner, vec![]);
+        assert!(!late.add(Block::decode(&third.encode()).unwrap(), NOW, WORK), "a block that is not the first");
+        assert!(ours.add(third, NOW, WORK));
+
+        // The view is kept sealed, and read back it goes on where it stopped.
+        let sealed = store(&SEED, &ours.encode(), [3; 12]);
+        assert!(stored(&THEM, &sealed).is_none() && stored(&SEED, &sealed[1..]).is_none());
+        let mut kept = Ledger::decode(Viewer::new(&SEED, 2), &stored(&SEED, &sealed).unwrap()).unwrap();
+        assert!(kept.encode() == ours.encode() && Ledger::decode(Viewer::new(&SEED, 2), &sealed).is_none());
+        let after = block(&mut state, &miner, vec![]);
+        assert!(kept.add(Block::decode(&after.encode()).unwrap(), NOW, WORK) && ours.add(after, NOW, WORK));
+        assert!(kept.encode() == ours.encode() && held(&kept) == held(&ours));
+        // A note in a transaction just sent is not chosen again, until the transaction has had its time.
+        let spent = kept.notes.iter().max_by_key(|(coin, _)| coin.note.value).unwrap().0.nullifier;
+        let largest = |ledger: &Ledger| choose(ledger.free(), 1, 7).unwrap().0[0].0.nullifier;
+        kept.sent.push((spent, kept.end.height));
+        assert_ne!(largest(&kept), spent);
+        for _ in 0..PENDING {
+            assert!(kept.add(block(&mut state, &miner, vec![]), NOW, WORK));
+        }
+        assert_eq!(kept.sent.len(), 0);
         let mut next = block(&mut state, &miner, vec![]);
-        assert!(!them.add(Block::decode(&next.encode()).unwrap(), NOW, |_, _| [0xff; 32]), "too little work");
+        let whole = Block::decode(&next.encode()).unwrap();
         next.txs = vec![Tx::decode(&ours_tx).unwrap()];
-        assert!(!ours.add(next, NOW, WORK), "a block that is not its header's");
+        assert!(!kept.add(next, NOW, WORK), "a block that is not its header's");
+        assert!(kept.add(whole, NOW, WORK), "a block refused leaves the view as it was");
         assert_eq!((them.notes.len(), held(&them)), (1, 7));
     }
 

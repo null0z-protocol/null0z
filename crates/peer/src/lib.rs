@@ -412,7 +412,10 @@ mod tests {
             assert!(Message::decode(&[&bytes[..], &[0]].concat()).is_none(), "a byte too many");
             assert!(Message::decode(&bytes[..bytes.len() - 1]).is_none(), "a byte too few");
         }
-        assert!(Message::decode(&[]).is_none() && Message::decode(&[7]).is_none());
+        assert!(matches!(Message::decode(&[7]), Some(Message::Quiet)) && Message::Quiet.encode() == [7]);
+        assert!(
+            Message::decode(&[]).is_none() && Message::decode(&[8]).is_none() && Message::decode(&[7, 0]).is_none()
+        );
         assert!(Message::decode(&Message::Headers(vec![header; BATCH + 1]).encode()).is_none());
         assert!(Message::decode(&Message::GetHeaders(vec![id; LOCATOR + 1]).encode()).is_none());
     }

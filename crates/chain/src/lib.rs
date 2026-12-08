@@ -104,6 +104,30 @@ impl End {
         End { id, height, total, past, keys }
     }
 
+    /// The end as bytes, for a wallet to save.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let n = |x: u64| x.to_le_bytes();
+        let head = [&self.id[..], &n(self.height), &self.total.to_le_bytes(), &self.keys[0], &self.keys[1]].concat();
+        let past = self.past.iter().flat_map(|&(time, difficulty)| [n(time), n(difficulty)].concat());
+        head.into_iter().chain(past).collect()
+    }
+
+    /// The end [`End::encode`] wrote, or `None` if the bytes are not one.
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<End> {
+        let (id, b) = b.split_first_chunk()?;
+        let (height, b) = b.split_first_chunk()?;
+        let (total, b) = b.split_first_chunk()?;
+        let (first, b) = b.split_first_chunk()?;
+        let (second, b) = b.split_first_chunk()?;
+        let (past, rest) = b.as_chunks::<16>();
+        let n = |at: usize, pair: &[u8; 16]| u64::from_le_bytes(std::array::from_fn(|i| pair[at + i]));
+        let past = past.iter().map(|pair| (n(0, pair), n(8, pair))).collect();
+        let (height, total) = (u64::from_le_bytes(*height), u128::from_le_bytes(*total));
+        rest.is_empty().then(|| End::new(*id, height, total, past, [*first, *second]))
+    }
+
     /// The RandomX key the next block is mined under: the first half of the ID of this chain's block at
     /// [`key_height`], and zeros for the first block, which has none before it.
     #[must_use]

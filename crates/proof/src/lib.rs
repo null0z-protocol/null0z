@@ -23,6 +23,7 @@ use p3_symmetric::{CompressionFunctionFromHasher, CryptographicHasher, PaddingFr
 use spend::Spend;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use tx::Tx;
+use zeroize::Zeroizing;
 
 /// Bits every part of a proof must be proven to: NIST category 5.
 const BITS: usize = 256;
@@ -95,9 +96,11 @@ fn shown(statement: &Statement, bytes: &[u8]) -> bool {
 #[must_use]
 pub fn prove(witness: &Witness, statement: &Statement) -> Proof {
     let air = Spend { inputs: witness.inputs.len(), outputs: witness.outputs.len() };
-    let mut seed = [0; 32];
-    getrandom::fill(&mut seed).expect("the operating system gives randomness");
-    Proof(hide::prove(&air, &spend::trace(witness, statement), &spend::public(statement), seed))
+    let (mut seed, mut trace) = (Zeroizing::new([0; 32]), spend::trace(witness, statement));
+    getrandom::fill(&mut *seed).expect("the operating system gives randomness");
+    let proof = hide::prove(&air, &trace, &spend::public(statement), &seed);
+    hide::wipe(&mut trace.values);
+    Proof(proof)
 }
 
 /// Whether `proof` shows `statement`. Never for a statement with no nullifier, or more than `MOST` of them or of
@@ -191,7 +194,7 @@ mod tests {
         let (witness, statement) = spend(|_| ());
         let mut trace = spend::trace(&witness, &statement);
         trace.values[40_000] += F::ONE;
-        let proof = Proof(hide::prove(&Spend { inputs: 2, outputs: 2 }, &trace, &spend::public(&statement), [1; 32]));
+        let proof = Proof(hide::prove(&Spend { inputs: 2, outputs: 2 }, &trace, &spend::public(&statement), &[1; 32]));
         assert!(!verify(&statement, &proof));
     }
 }

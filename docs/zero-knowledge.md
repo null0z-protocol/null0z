@@ -158,7 +158,10 @@ distribution, up to the exceptional challenges of point 1 and the commitment's o
 5. That `prove` draws all randomness from one 32-byte seed from the operating system (`getrandom`), expanded by
    `rand`'s `StdRng` (ChaCha12): the hiding is computational in that generator.
 6. Honest-verifier only: the step to the non-interactive proof is Fiat-Shamir in the random-oracle model.
-7. Not done: the prover does not wipe the seed, the table or the masks from memory, and `proof::verify` (unlike
+7. Wiping is partial. `prove` wipes its seed, the trace, the table and what the second sumcheck folds from it.
+   Not wiped: the generator's state (`StdRng` has no wipe), the masks, the zerocheck's folded tables, and the
+   copies upstream's commitment makes and drops. `#![forbid(unsafe_code)]` also means the writes are asked of
+   the compiler, not forced. Closing this needs wiping inside upstream or a wiping allocator. And `proof::verify` (unlike
    `proof::checks`, which the node uses) does not catch a panic of upstream's verifier on a malformed opening.
 
 A first review was made by a fresh model session with only the code and this file (2026-12-08). It found no

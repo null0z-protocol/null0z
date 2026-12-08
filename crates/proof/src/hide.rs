@@ -24,6 +24,7 @@ use p3_whir::{
 use rand::rngs::StdRng;
 use rand::{RngExt, SeedableRng};
 use serde::{Deserialize, Serialize};
+use std::hint::black_box;
 use std::iter::repeat_n;
 use std::num::NonZero;
 use std::thread;
@@ -387,12 +388,20 @@ fn pcs(rows: usize, rng: StdRng) -> Pcs {
     Pcs::new(settings(rows), Radix2DFTSmallBatch::default(), mmcs, rng)
 }
 
+/// Overwrites what held the witness, so that it does not stay in memory the prover has given back. As far as
+/// safe code can: the compiler is asked, not forced, to keep the writes.
+pub(crate) fn wipe<T: Field>(values: &mut [T]) {
+    values.fill(T::ZERO);
+    black_box(values);
+}
+
 /// Proves that `trace` meets the constraints of `air` with `public`, hiding it with randomness drawn from `seed`.
+/// The table and what is folded from it are wiped before it returns.
 ///
 /// # Panics
 /// If the trace is not of the shape `air` has.
-pub fn prove(air: &Spend, trace: &RowMajorMatrix<F>, public: &[F], seed: [u8; 32]) -> Proof {
-    let (rows, width, mut rng) = (air.rows(), 1 << COLUMNS, StdRng::from_seed(seed));
+pub fn prove(air: &Spend, trace: &RowMajorMatrix<F>, public: &[F], seed: &[u8; 32]) -> Proof {
+    let (rows, width, mut rng) = (air.rows(), 1 << COLUMNS, StdRng::from_seed(*seed));
     let (n, active) = (rows.ilog2() as usize, rows - SPARE);
     assert!(n <= SECOND && trace.width <= width - UNREAD, "the masks are apart from each other and from the trace");
     let mut table = F::zero_vec(rows * width);
@@ -419,7 +428,7 @@ pub fn prove(air: &Spend, trace: &RowMajorMatrix<F>, public: &[F], seed: [u8; 32
     let mut weight = eq(&tau);
     weight[active..].fill(EF::ZERO);
     let fixed = (0..rows).flat_map(|row| fixed(air, row)).collect();
-    let first = Tables { last: table.values[..width].to_vec(), main: table.values, fixed, weight };
+    let mut first = Tables { last: table.values[..width].to_vec(), main: table.values, fixed, weight };
     let mut zero = Masked::new(&mut challenger, masks(0, DEGREE));
     let r = zero.round(sums(air, &first, public, &powers));
     let mut tables = bind(&first, r);
@@ -452,6 +461,9 @@ pub fn prove(air: &Spend, trace: &RowMajorMatrix<F>, public: &[F], seed: [u8; 32
         (joined, kernel) = (mix(&joined, r), mix(&kernel, r));
     }
     let (join, points) = (join.sent, points(air, &column, &point, &join.point));
+    wipe(&mut first.main);
+    wipe(&mut first.last);
+    wipe(&mut joined);
     pcs.observe_commitment(&commitment, &mut challenger);
     let opening = pcs.open(data, points, &mut challenger).expect("the points are the commitment's");
     Proof { commitment, zero, values, nexts, join, opening }
@@ -555,7 +567,7 @@ mod tests {
     #[test]
     fn a_larger_shape_is_proven_and_what_it_shows_is_random() {
         let (air, (witness, statement)) = (Spend { inputs: 4, outputs: 4 }, padded(4));
-        let proof = prove(&air, &trace(&witness, &statement), &public(&statement), [2; 32]);
+        let proof = prove(&air, &trace(&witness, &statement), &public(&statement), &[2; 32]);
         assert!(verify(&air, &public(&statement), &proof));
         assert!(proof.values.iter().chain(&proof.nexts).all(|value| !value.is_zero()));
     }
@@ -568,7 +580,7 @@ mod tests {
         assert!(verify(
             &air,
             &public(&statement),
-            &prove(&air, &trace(&witness, &statement), &public(&statement), [3; 32])
+            &prove(&air, &trace(&witness, &statement), &public(&statement), &[3; 32])
         ));
     }
 }

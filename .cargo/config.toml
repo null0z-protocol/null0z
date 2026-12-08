@@ -1,3 +1,4 @@
-# The GNU host on Windows: RandomX is C++, and its bindings name only the MSVC runtime there.
+# The GNU host on Windows: RandomX is C++, and its bindings name only the MSVC runtime there. Linked into the
+# program (`-Bstatic`), so it runs on a computer without the compiler's libraries.
 [target.x86_64-pc-windows-gnu]
-rustflags = ["-C", "link-arg=-lstdc++"]
+rustflags = ["-C", "link-arg=-Wl,-Bstatic,-lstdc++,-lgcc_eh,-lgcc,-lwinpthread,-Bdynamic,-lmingwex,-lmsvcrt,-lkernel32"]

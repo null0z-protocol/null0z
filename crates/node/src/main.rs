@@ -3,18 +3,19 @@
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named. With
 //! `--mine` it mines too, paying the address whose text is in the file (`wallet address` writes it): on one thread
-//! unless `--threads` asks for more, each with 256 MB, and it says once a minute how fast. A shielded
+//! unless `--threads` asks for more, each with 256 MB. What it prints is a log, each line with the time (UTC) and what
+//! the line is about, and every ten seconds a mining node says how fast it mines and where the chain is. A shielded
 //! transaction is taken if its spend proof checks (`proof::checks`), which so far proves no signature.
 
 use keys::Address;
 use node::Node;
 use std::fs;
-use std::io::{self, ErrorKind};
+use std::io::{self, ErrorKind, IsTerminal};
 use std::net::TcpListener;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tx::Tx;
 
 fn main() -> io::Result<()> {
@@ -37,12 +38,19 @@ fn main() -> io::Result<()> {
     };
     let node = Node::open(Path::new(&dir), randomx::work(), proof::checks)?;
     let listener = TcpListener::bind(&at)?;
-    println!("{} blocks; listening on {at}", node.height());
+    say(
+        "chain",
+        &format!("{} blocks in {dir}{}", node.height(), if cfg!(feature = "test-network") { NOTICE } else { "" }),
+    );
+    say("net", &format!("listening on {at}"));
+    if file.is_some() {
+        say("miner", &format!("threads: {threads}, RandomX in light mode, 256 MB each"));
+    }
     let tried = AtomicU64::new(0);
     thread::scope(|scope| {
         for peer in peers {
             let node = &node;
-            scope.spawn(move || println!("{peer}: {}", node.connect(peer)));
+            scope.spawn(move || say("net", &format!("{peer}: {}", node.connect(peer))));
         }
         if let Some(miner) = &miner {
             for _ in 0..threads {
@@ -51,7 +59,15 @@ fn main() -> io::Result<()> {
             scope.spawn(|| {
                 loop {
                     thread::sleep(RATE);
-                    println!("mining at about {} hashes a second", tried.swap(0, Relaxed) / RATE.as_secs());
+                    let (speed, (difficulty, waiting, peers)) =
+                        (tried.swap(0, Relaxed) / RATE.as_secs(), node.status());
+                    let height = node.height();
+                    say(
+                        "miner",
+                        &format!(
+                            "{speed} H/s, height {height}, difficulty {difficulty}, {waiting} tx waiting, {peers} peers"
+                        ),
+                    );
                 }
             });
         }
@@ -61,7 +77,25 @@ fn main() -> io::Result<()> {
 }
 
 /// How often a mining node says how fast it mines.
-const RATE: Duration = Duration::from_secs(60);
+const RATE: Duration = Duration::from_secs(10);
+/// Said of the chain on the test network.
+const NOTICE: &str = "; this is the test network, its coins are worth nothing; times are UTC";
+/// The colour each kind of line has on a terminal, as the number of its escape sequence.
+#[rustfmt::skip]
+const COLOURS: [(&str, u8); 4] = [
+    ("chain", 36),
+    ("net",   34),
+    ("miner", 35),
+    ("block", 32),
+];
+
+/// Prints one line of the log: the time of day (UTC), what it is about and the text.
+fn say(about: &str, text: &str) {
+    let day = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs() % 86_400);
+    let colour = COLOURS.iter().find(|(name, _)| *name == about).filter(|_| io::stdout().is_terminal());
+    let (on, off) = colour.map_or_else(Default::default, |(_, colour)| (format!("[{colour}m"), "[0m"));
+    println!("[{:02}:{:02}:{:02}] {on}{about:<5}{off}  {text}", day / 3_600, day / 60 % 60, day % 60);
+}
 /// Tries at one block before the next is made, so each is tried on the newest chain.
 const TRIES: u64 = 100;
 
@@ -75,9 +109,13 @@ fn mine(
     let work = randomx::work();
     loop {
         match node.mine(to, TRIES, &work) {
-            Ok(true) => println!("mined block {}", node.height()),
+            // A block is found half way through its tries on average.
+            Ok(true) => {
+                tried.fetch_add(TRIES / 2, Relaxed);
+                say("block", &format!("mined block {}, the reward to this wallet", node.height()));
+            }
             Ok(false) => _ = tried.fetch_add(TRIES, Relaxed),
-            Err(e) => return eprintln!("mining stopped: {e}"),
+            Err(e) => return say("miner", &format!("stopped: {e}")),
         }
     }
 }

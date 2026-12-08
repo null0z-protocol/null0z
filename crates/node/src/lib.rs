@@ -65,6 +65,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         lock(&self.forks).state().height()
     }
 
+    /// What a person watching the node is shown: the next block's difficulty, the transactions waiting and the
+    /// peers.
+    pub fn status(&self) -> (u64, usize, usize) {
+        let difficulty = lock(&self.forks).state().next_difficulty();
+        (difficulty, lock(&self.pool).template(usize::MAX).len(), lock(&self.peers).len())
+    }
+
     /// Takes connections for as long as the listener lives, talking to each peer on a thread of its own, and
     /// tells every peer it is still there every `QUIET`.
     pub fn listen(&self, listener: &TcpListener) {

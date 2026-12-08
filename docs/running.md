@@ -4,6 +4,16 @@ This is the test network: 5-second blocks, and a reward can be spent 2 blocks af
 worth nothing. The real rules (2-minute blocks, 200 blocks before a reward can be spent) are the build without
 `--features test-network`.
 
+## One click
+
+Double-click `start.cmd`. The first time it builds the programs (which needs Rust, a C compiler and CMake; after
+that it needs nothing). It makes a wallet if there is none and starts a node that mines to it on one thread.
+The window shows the node's log: each block mined, and every ten seconds the hash rate, the height, the
+difficulty, the transactions waiting and the peers. Type a letter and Enter: `b` balance, `a` my address, `p`
+pay, `s` sent, `r` received, `q` stop and close. Everything it keeps is in
+the directory `data`; `data\words` is the 24 words in plain text, so keep a copy and let nobody read it. The rest
+of this page is the same things by hand.
+
 ## Build
 
 Rust, a C compiler and CMake are needed (RandomX is C++).
@@ -36,8 +46,8 @@ node chain2 127.0.0.1:18445 127.0.0.1:18444
 
 `chain` is the directory the node keeps the chain in. The address is where it listens. Any further addresses are
 nodes to connect to. `--mine` pays rewards and fees to the address in the file. Mining uses one thread unless
-`--threads` gives more; each thread takes 256 MB and the node prints its hash rate once a minute and each block
-it mines.
+`--threads` gives more; each thread takes 256 MB. The node prints a log with the time (UTC) on each line: each
+block it mines, and every ten seconds its hash rate and where the chain is.
 
 ## Wallet commands
 

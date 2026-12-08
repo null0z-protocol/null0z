@@ -371,7 +371,12 @@ payments, not transactions.
   hash, so a changed RandomX would not keep Monero's miners away; it would only keep their help away. Merge
   mining brings honest hashrate from launch. The risk that stays: a large Monero pool can attack at little cost.
   Exchanges and users are given confirmation counts that reflect the merged hashrate actually seen.
-- The block ID is SHAKE256-512(header). RandomX is only the work function.
+- The block ID is SHAKE256-512(header). RandomX is only the work function: it hashes the header's wire bytes.
+- RandomX's key follows Monero's schedule (the owner's decision, 2026-12-07). It changes every 2,048 blocks, to the
+  ID of a block 64 back, so miners can prepare for it: the block at height `h` is mined under the ID of its chain's
+  block at `h - 65` rounded down to a multiple of 2,048, and under block 0's for heights up to 2,112. An ID is 64
+  bytes and a key at most 60, so the key is the ID's first 32 bytes. The first block has none before it: its key
+  is 32 zero bytes. The key is a block of the chain the block is on, so a fork is checked under its own.
 - The active chain is the valid chain with the most work, the largest sum of `Header.difficulty`; of two with equal
   work, the one a node saw first. A node keeps a block off the active chain if it is within the size limit, has
   the height, difficulty and time its own chain requires, and shows the work for that difficulty; it checks the

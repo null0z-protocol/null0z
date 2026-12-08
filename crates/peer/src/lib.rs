@@ -107,8 +107,8 @@ impl Peer {
         (Peer(Stage::Measuring(None, vec![])), Message::GetHeaders(forks.locator()))
     }
 
-    /// Takes a message from the peer and gives the one to send back, if any. `work` is the RandomX hash of a
-    /// header; `proof_ok` and `now` are as for [`Forks::add`].
+    /// Takes a message from the peer and gives the one to send back, if any. `work`, `proof_ok` and `now` are as
+    /// for [`Forks::add`].
     ///
     /// # Errors
     /// Why nothing more should be taken from this peer.
@@ -117,7 +117,7 @@ impl Peer {
         message: Message,
         forks: &mut Forks,
         now: u64,
-        work: impl Fn(&Header) -> [u8; 32],
+        work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
         proof_ok: impl Fn(&Tx, u64) -> bool,
     ) -> Result<Option<Message>, Stopped> {
         match (message, &mut self.0) {
@@ -144,7 +144,7 @@ impl Peer {
                 Ok(Some(self.next(forks)))
             }
             (Message::Block(block), Stage::Fetching { want, .. }) if want.front() == Some(&block.header.id()) => {
-                match forks.add(&block, work(&block.header), now, proof_ok) {
+                match forks.add(&block, work, now, proof_ok) {
                     Ok(_) => Ok(Some(self.next(forks))),
                     Err(Refused::Deep) => self.stop(Stopped::Deep),
                     Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
@@ -165,7 +165,7 @@ impl Peer {
         headers: &[Header],
         forks: &Forks,
         now: u64,
-        work: impl Fn(&Header) -> [u8; 32],
+        mut work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
     ) -> Result<Option<Message>, Stopped> {
         let Stage::Measuring(measured, marks) = &mut self.0 else { return self.stop(Stopped::Bad) };
         let first = headers.first().map_or([0; 64], |h| h.prev);
@@ -177,7 +177,11 @@ impl Peer {
         if !headers.is_empty() && first != end.id {
             return Ok(Some(self.again(forks))); // its chain changed between two batches
         }
-        if !headers.iter().all(|h| end.push(h, now) && chain::meets(&work(h), h.difficulty)) {
+        let mut worked = |end: &mut End, h: &Header| {
+            let key = end.key();
+            end.push(h, now) && chain::meets(&work(&key, &h.encode()), h.difficulty)
+        };
+        if !headers.iter().all(|h| worked(end, h)) {
             return self.stop(Stopped::Bad);
         }
         if headers.len() == BATCH {
@@ -250,7 +254,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         let mut forks = Forks::open(&dir, false, NOW, |_, _| true).unwrap();
         for b in blocks {
-            forks.add(b, [0; 32], NOW, |_, _| true).unwrap();
+            forks.add(b, |_, _| [0; 32], NOW, |_, _| true).unwrap();
         }
         let (peer, ask) = Peer::new(&forks);
         (Node(forks, peer, vec![], dir), ask)
@@ -291,7 +295,7 @@ mod tests {
             let bytes = message.encode();
             from.2.push(bytes[0]);
             let message = Message::decode(&bytes).unwrap();
-            let reply = to.1.receive(message, &mut to.0, NOW, |_| [0; 32], |_, _| true)?;
+            let reply = to.1.receive(message, &mut to.0, NOW, |_, _| [0; 32], |_, _| true)?;
             waiting.extend(reply.map(|reply| (!to_b, reply)));
         }
         Ok(())
@@ -319,7 +323,7 @@ mod tests {
         );
 
         let next = mine(&mut chain, 1, 0).remove(0);
-        a.0.add(&next, [0; 32], NOW, |_, _| true).unwrap();
+        a.0.add(&next, |_, _| [0; 32], NOW, |_, _| true).unwrap();
         b.2.clear();
         let news = tip(&a.0).unwrap();
         talk(&mut a, &mut b, vec![(true, news)]).unwrap();
@@ -351,14 +355,14 @@ mod tests {
         let (mut a, _) = node("strict", &[]);
         let Node(forks, peer, ..) = &mut a;
 
-        assert_eq!(peer.receive(headers(), forks, NOW, |_| [0xff; 32], |_, _| true).err(), Some(Stopped::Bad));
-        assert_eq!(peer.receive(headers(), forks, NOW, |_| [0; 32], |_, _| true).err(), Some(Stopped::Bad), "idle");
+        assert_eq!(peer.receive(headers(), forks, NOW, |_, _| [0xff; 32], |_, _| true).err(), Some(Stopped::Bad));
+        assert_eq!(peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_, _| true).err(), Some(Stopped::Bad), "idle");
 
         *peer = Peer::new(forks).0;
-        let ask = peer.receive(headers(), forks, NOW, |_| [0; 32], |_, _| true).unwrap().unwrap();
+        let ask = peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_, _| true).unwrap().unwrap();
         assert_eq!(ask.encode(), Message::GetBlock(blocks[0].header.id()).encode());
         let wrong = Message::Block(Box::new(mine(&mut State::default(), 1, 7).remove(0)));
-        assert_eq!(peer.receive(wrong, forks, NOW, |_| [0; 32], |_, _| true).err(), Some(Stopped::Bad));
+        assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_, _| true).err(), Some(Stopped::Bad));
         assert_eq!(forks.state().height(), 0, "nothing was stored");
         close(vec![a]);
     }

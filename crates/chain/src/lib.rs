@@ -16,6 +16,10 @@ pub const FUTURE_LIMIT: u64 = 900;
 pub const MEDIAN_OF: usize = 11;
 /// Difficulty until there are blocks to average.
 pub const START: u64 = 1;
+/// Blocks a RandomX key lasts: Monero's number.
+pub const EPOCH: u64 = 2_048;
+/// Blocks between the one whose ID becomes the key and the first mined under it: Monero's number.
+pub const LAG: u64 = 64;
 
 /// Bytes of a header on the wire.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8;
@@ -88,14 +92,25 @@ pub struct End {
     /// The chain's work: its sum of difficulty.
     pub total: u128,
     past: Vec<(u64, u64)>,
+    keys: [Digest; 2],
 }
 
 impl End {
     /// The end of a chain whose last block is `id`, where `past` is its last `WINDOW + 1` blocks (or all there are)
-    /// as `(time, difficulty)`, oldest first.
+    /// as `(time, difficulty)`, oldest first, and `keys` are the IDs of its last two blocks at a height that is a
+    /// multiple of `EPOCH`, the later one last: zeros for one that is not there.
     #[must_use]
-    pub fn new(id: Digest, height: u64, total: u128, past: Vec<(u64, u64)>) -> End {
-        End { id, height, total, past }
+    pub fn new(id: Digest, height: u64, total: u128, past: Vec<(u64, u64)>, keys: [Digest; 2]) -> End {
+        End { id, height, total, past, keys }
+    }
+
+    /// The RandomX key the next block is mined under: the first half of the ID of this chain's block at
+    /// [`key_height`], and zeros for the first block, which has none before it.
+    #[must_use]
+    pub fn key(&self) -> [u8; 32] {
+        let last_epoch = self.height.saturating_sub(1) & !(EPOCH - 1);
+        let id = &self.keys[usize::from(key_height(self.height) == last_epoch)];
+        std::array::from_fn(|i| id[i])
     }
 
     /// Adds `h` if it has the parent, height, difficulty and time this chain requires next. Its proof of work is
@@ -109,11 +124,21 @@ impl End {
         if fits {
             self.past.drain(..self.past.len().saturating_sub(WINDOW));
             self.past.push((h.time, h.difficulty));
+            if h.height.is_multiple_of(EPOCH) {
+                self.keys = [self.keys[1], h.id()];
+            }
             (self.id, self.height, self.total) =
                 (h.id(), h.height.wrapping_add(1), self.total + u128::from(h.difficulty));
         }
         fits
     }
+}
+
+/// The height of the block whose ID keys RandomX for the block at `height`, as Monero has it: the key changes every
+/// `EPOCH` blocks, to the ID of a block `LAG` back, so that miners can make the next key's tables ahead of time.
+#[must_use]
+pub fn key_height(height: u64) -> u64 {
+    if height <= EPOCH + LAG { 0 } else { (height - LAG - 1) & !(EPOCH - 1) }
 }
 
 /// Whether a 256-bit proof-of-work hash (little-endian) meets `difficulty`: `hash * difficulty < 2^256`, Monero's rule.
@@ -209,6 +234,26 @@ mod tests {
     fn a_new_chain_starts() {
         assert_eq!(next_difficulty(&[]), START);
         assert_eq!(next_difficulty(&[(5, START), (5 + TARGET, START)]), START);
+    }
+
+    #[test]
+    fn the_key_changes_every_epoch_to_a_block_a_lag_back() {
+        let heights = [0, 1, EPOCH + LAG, EPOCH + LAG + 1, 2 * EPOCH + LAG, 2 * EPOCH + LAG + 1, 3 * EPOCH];
+        assert_eq!(heights.map(key_height), [0, 0, 0, EPOCH, EPOCH, 2 * EPOCH, 2 * EPOCH]);
+        // A chain grown header by header, and its end as a node builds it from the blocks it knows.
+        let (mut end, mut ids) = (End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]), vec![]);
+        assert_eq!(end.key(), [0; 32]);
+        for height in 0..2 * EPOCH + 2 * LAG {
+            let (prev, time, difficulty) = (end.id, 1_000_000 + height * TARGET, next_difficulty(&end.past));
+            let header = Header { version: 0, height, prev, time, difficulty, tree: [0; 64], txs: [0; 64], nonce: 0 };
+            assert!(end.push(&header, time));
+            ids.push(header.id());
+            let id = |height: u64| ids[usize::try_from(height).unwrap()];
+            assert_eq!(end.key(), id(key_height(height + 1))[..32], "for the block at {}", height + 1);
+            let epoch = |back: u64| (height / EPOCH).checked_sub(back).map_or([0; 64], |n| id(n * EPOCH));
+            let built = End::new(end.id, end.height, end.total, vec![], [epoch(1), epoch(0)]);
+            assert_eq!(built.key(), end.key());
+        }
     }
 
     #[test]

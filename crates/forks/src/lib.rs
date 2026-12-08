@@ -103,7 +103,7 @@ impl Forks {
         let mut forks = Forks { dir, archive, state, store, blocks, active, undos, saved };
         for at in records {
             let (block, work) = forks.read(at)?;
-            if let Err(Refused::Disk(kind)) = forks.take(&block, work, Some(at), now, &proof_ok) {
+            if let Err(Refused::Disk(kind)) = forks.take(&block, |_, _| work, Some(at), now, &proof_ok) {
                 return Err(kind.into());
             }
         }
@@ -133,7 +133,7 @@ impl Forks {
     #[must_use]
     pub fn end(&self, id: &Digest) -> Option<End> {
         let Some(last) = self.blocks.get(id) else {
-            return (self.blocks.is_empty() && *id == [0; 64]).then(|| End::new(*id, 0, 0, vec![]));
+            return (self.blocks.is_empty() && *id == [0; 64]).then(|| End::new(*id, 0, 0, vec![], [[0; 64]; 2]));
         };
         let mut past = vec![];
         let mut at = id;
@@ -144,7 +144,28 @@ impl Forks {
             at = &known.header.prev;
         }
         past.reverse();
-        Some(End::new(*id, last.header.height.wrapping_add(1), last.total, past))
+        let epoch = last.header.height & !(chain::EPOCH - 1);
+        let keys = [
+            epoch.checked_sub(chain::EPOCH).map_or([0; 64], |before| self.ancestor(id, before)),
+            self.ancestor(id, epoch),
+        ];
+        Some(End::new(*id, last.header.height.wrapping_add(1), last.total, past, keys))
+    }
+
+    /// The block at `height` on the chain that ends with block `id`: zeros if this node does not know it.
+    fn ancestor(&self, id: &Digest, height: u64) -> Digest {
+        let active = |height: u64| usize::try_from(height).ok().and_then(|height| self.active.get(height));
+        let mut at = id;
+        while let Some(Known { header, .. }) = self.blocks.get(at) {
+            if header.height == height {
+                return *at;
+            }
+            if active(header.height) == Some(at) {
+                return active(height).copied().unwrap_or([0; 64]);
+            }
+            at = &header.prev;
+        }
+        [0; 64]
     }
 
     /// Blocks of the active chain that tell a peer where this node is: the last, then back by 1, 2, 4 and so on,
@@ -172,15 +193,16 @@ impl Forks {
         self.active[from..].iter().take(most).map(|id| self.blocks[id].header.clone()).collect()
     }
 
-    /// Takes in `block`, whose RandomX hash is `work`, and makes its chain the active one if it now has the most
-    /// work. Returns whether the tip changed. `proof_ok` and `now` are as for [`State::apply`].
+    /// Takes in `block` and makes its chain the active one if it now has the most work. Returns whether the tip
+    /// changed. `work` is RandomX: the hash, under the key it is given, of the header bytes it is given. `proof_ok`
+    /// and `now` are as for [`State::apply`].
     ///
     /// # Errors
     /// Why the block was refused. The active chain is then as it was, unless the disk failed.
     pub fn add(
         &mut self,
         block: &Block,
-        work: [u8; 32],
+        work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32],
         now: u64,
         proof_ok: impl Fn(&Tx, u64) -> bool,
     ) -> Result<bool, Refused> {
@@ -195,7 +217,7 @@ impl Forks {
     fn take(
         &mut self,
         block: &Block,
-        work: [u8; 32],
+        work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32],
         at: Option<At>,
         now: u64,
         proof_ok: &impl Fn(&Tx, u64) -> bool,
@@ -204,7 +226,8 @@ impl Forks {
         if self.blocks.contains_key(&id) {
             return Ok(false);
         }
-        let total = self.fits(&header, now)?;
+        let (total, key) = self.fits(&header, now)?;
+        let work = work(&key, &header.encode());
         if !chain::meets(&work, header.difficulty) {
             return Err(Refused::Work);
         }
@@ -231,13 +254,15 @@ impl Forks {
         self.state.height().saturating_sub(KEEP as u64)
     }
 
-    /// The work of the chain up to a block with this header, if the header is what its parent's chain requires next.
-    fn fits(&self, h: &Header, now: u64) -> Result<u128, Refused> {
+    /// The work of the chain up to a block with this header and the RandomX key it is mined under, if the header is
+    /// what its parent's chain requires next.
+    fn fits(&self, h: &Header, now: u64) -> Result<(u128, [u8; 32]), Refused> {
         let mut end = self.end(&h.prev).ok_or(Refused::Orphan)?;
         if !self.archive && end.height < self.floor() {
             return Err(Refused::Deep);
         }
-        if end.push(h, now) { Ok(end.total) } else { Err(Refused::Header) }
+        let key = end.key();
+        if end.push(h, now) { Ok((end.total, key)) } else { Err(Refused::Header) }
     }
 
     /// Makes the chain ending in `tip` the active one, or puts the old one back and forgets the block that failed.
@@ -431,7 +456,7 @@ mod tests {
     }
 
     fn add(forks: &mut Forks, b: &Block) -> Result<bool, Refused> {
-        forks.add(b, WORK, NOW, |_, _| true)
+        forks.add(b, |_, _| WORK, NOW, |_, _| true)
     }
 
     fn dir(name: &str) -> PathBuf {
@@ -535,7 +560,7 @@ mod tests {
 
         let next = quick(&ours);
         assert!(next.header.difficulty > 1);
-        assert_eq!(forks.add(&next, [0xff; 32], NOW, |_, _| true), Err(Refused::Work));
+        assert_eq!(forks.add(&next, |_, _| [0xff; 32], NOW, |_, _| true), Err(Refused::Work));
         let header = |change: fn(&mut Header)| {
             let mut b = quick(&ours);
             change(&mut b.header);

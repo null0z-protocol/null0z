@@ -9,8 +9,9 @@
 //! in the light mode a node checks work with. That is slow, and enough for a test network.
 //!
 //! Each peer has a thread, and the chain is behind one lock, so blocks and transactions are checked one at a
-//! time. Not here yet: choosing peers and finding them, the verification budget, a wait limit on a silent peer,
-//! and a pruned node fetching a deep fork from an archive node.
+//! time. A peer that says nothing for `SILENT` is dropped, so each node says it is there every `QUIET`. Not here
+//! yet: choosing peers and finding them, the verification budget, and a pruned node fetching a deep fork from an
+//! archive node.
 
 use chain::Header;
 use forks::{Forks, Refused};
@@ -33,6 +34,10 @@ use zeroize::Zeroizing;
 pub const PEERS: usize = 32;
 /// How long a peer may take over the key exchange, or to take what is sent to it.
 const WAIT: Duration = Duration::from_secs(30);
+/// How long a peer may say nothing before it is dropped. Provisional.
+const SILENT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 1_200 });
+/// How often a node tells its peers it is still there.
+const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
 
 /// A node: its chain and the peers it is talking to. `W` is RandomX and `P` verifies a transaction's proof, both
 /// as for [`Forks::add`].
@@ -60,9 +65,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         lock(&self.forks).state().height()
     }
 
-    /// Takes connections for as long as the listener lives, talking to each peer on a thread of its own.
+    /// Takes connections for as long as the listener lives, talking to each peer on a thread of its own, and
+    /// tells every peer it is still there every `QUIET`.
     pub fn listen(&self, listener: &TcpListener) {
         thread::scope(|peers| {
+            peers.spawn(|| {
+                loop {
+                    thread::sleep(QUIET);
+                    self.send(|_| true, &Message::Quiet.encode());
+                }
+            });
             for stream in listener.incoming().flatten() {
                 peers.spawn(move || self.talk(stream, false));
             }
@@ -162,7 +174,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         } else {
             link::accept(stream, std::array::from_fn(|i| randomness[i]))?
         };
-        stream.set_read_timeout(None)?;
+        stream.set_read_timeout(Some(SILENT))?;
         let (peer, ask) = Peer::new(&lock(&self.forks));
         let mut peers = lock(&self.peers);
         if peers.len() >= PEERS {
@@ -371,14 +383,16 @@ mod tests {
         let link = |at| wallet::Node::connect(TcpStream::connect(at).unwrap(), [7; 64]).unwrap();
         let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
 
-        let (mut ours, mut ledger) = (link(a_at), Ledger::new(Viewer::new(&[9; 32], 1)));
-        ours.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        // A new link each time: proving is longer than a test's node waits for a silent peer.
+        let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
+        link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
         assert_eq!((ledger.end.height, held(&ledger)), (a.height(), money::subsidy(1)));
         let (coins, fee) = wallet::choose(&ledger.notes, 1, 7).unwrap();
         let pay =
             Payment { coins: &coins, public: &[], to: &[(keys::address(&[6; 32], 0), 7, [0; 512])], t_to: vec![], fee };
         let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.end.height, [2; 32]).unwrap();
-        ours.send(wallet::prove(tx, 0, &witness)).unwrap();
+        let tx = wallet::prove(tx, 0, &witness);
+        link(a_at).send(tx).unwrap();
         until(|| lock(&b.pool).template(tx::BLOCK).len() == 1);
         assert!(b.mine(&MINER, 1).unwrap());
 
@@ -386,8 +400,19 @@ mod tests {
         theirs.follow(&mut paid, now(), |_, _| [0; 32]).unwrap();
         assert_eq!(held(&paid), 7);
         until(|| a.height() == b.height());
-        ours.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
         assert_eq!(held(&ledger), money::subsidy(1) + money::subsidy(2) - 7 - fee, "from where it had got to");
+    }
+
+    #[test]
+    fn a_silent_peer_is_dropped_and_a_node_is_not_silent() {
+        let ((a, a_at), (b, _)) = (node("silent-a", &[]), node("silent-b", &[]));
+        joined(&b, a_at, &b, 0);
+        let mut stream = TcpStream::connect(a_at).unwrap();
+        let _link = link::connect(&mut stream, [7; 64]).unwrap();
+        until(|| lock(&a.peers).len() == 2);
+        thread::sleep(2 * SILENT);
+        assert_eq!((lock(&a.peers).len(), lock(&b.peers).len()), (1, 1), "the node that says it is there stays");
     }
 
     #[test]

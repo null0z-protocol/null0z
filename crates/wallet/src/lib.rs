@@ -272,14 +272,16 @@ impl<S: Read + Write> Node<S> {
         }
     }
 
-    /// Stamps `tx` for relay, which takes about a second, and sends it to the node. The node does not answer:
-    /// the transaction shows in the chain once it is mined.
+    /// Stamps `tx` for relay, which takes about a second, and sends it to the node. The node does not say whether
+    /// it took it: the transaction shows in the chain once it is mined. So that the link is not closed under a
+    /// transaction still on its way, this then asks for a block there is not and waits for the answer.
     ///
     /// # Errors
-    /// If the stream fails.
+    /// If the stream fails, as it does when the node drops the sender of a transaction no honest wallet makes.
     pub fn send(&mut self, tx: Tx) -> io::Result<()> {
         let nonce = mempool::stamp(&tx);
-        self.seal.send(&mut self.stream, &Message::Tx(Box::new(tx), nonce).encode())
+        self.seal.send(&mut self.stream, &Message::Tx(Box::new(tx), nonce).encode())?;
+        self.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
     }
 
     /// Sends `message` and waits for the answer `wanted` picks. The node's own question about this side's chain

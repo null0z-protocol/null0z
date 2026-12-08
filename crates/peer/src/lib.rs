@@ -42,6 +42,8 @@ pub enum Message {
     /// A transaction for the next block, and the nonce that stamps it for relay. The node takes it into its
     /// mempool; it is no part of the conversation about the chain.
     Tx(Box<Tx>, u64),
+    /// Nothing to say: the sender is still there. A node drops a peer it hears nothing from.
+    Quiet,
 }
 
 impl Message {
@@ -56,6 +58,7 @@ impl Message {
             Message::Block(block) => (4, block.encode()),
             Message::Missing(id) => (5, id.to_vec()),
             Message::Tx(tx, nonce) => (6, [&nonce.to_le_bytes()[..], &tx.encode()].concat()),
+            Message::Quiet => (7, vec![]),
         };
         [&[kind][..], &body].concat()
     }
@@ -78,6 +81,7 @@ impl Message {
                 let (nonce, tx) = body.split_first_chunk()?;
                 Message::Tx(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
             }
+            7 if body.is_empty() => Message::Quiet,
             _ => return None,
         })
     }
@@ -140,7 +144,8 @@ impl Peer {
                 }
                 self.measure(&[header], forks, now, work)
             }
-            (Message::Tip(_), _) => Ok(None), // known, or it will show when the headers are next asked for
+            // A tip that is known, or will show when the headers are next asked for.
+            (Message::Tip(_) | Message::Quiet, _) => Ok(None),
             (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
             (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
                 let mut at = *from;

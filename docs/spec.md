@@ -271,8 +271,43 @@ Wallet rules, to keep the default private:
     look for pieces that add up to it; and with few wallets crossing there is little to hide among.
 - An address is used once; wallets derive a new one per request.
 
-Disclosure without the transparent pool stays available: a view key shows an auditor one address's incoming
-notes.
+## Disclosure (against money laundering)
+
+Proposed 2026-12-08 at the owner's wish: privacy is for people who have nothing to launder, and the coin should
+not pay anyone to launder. Provisional until the owner confirms it. General information, not legal advice: what
+an exchange or a business must check is set by the law where it operates.
+
+What the chain cannot do, said plainly: it cannot tell clean coins from dirty ones, freeze coins or refuse a
+person. Each of those needs someone who decides, and a proof-of-work chain with no owner has no such party; a key
+that could see or stop everything would also be the one thing every thief and every hostile state went after.
+So no master view key and no freeze, in this proposal or any later one, unless the owner decides otherwise.
+
+What it does instead is make honesty provable and leave laundering nothing extra to gain:
+
+- The ways in and out are public. Exchanges take deposits and pay withdrawals through the transparent pool, where
+  amounts and addresses show as in Bitcoin, so they can run the checks the law asks of them. The pool balances
+  are exact, so the whole shielded total is always known.
+- Payment disclosure (built 2026-12-08, `wallet::Disclosure`). The holder of a note hands over the opening of its
+  commitment: amount, owner tag, `rho` and `r`. Anyone hashes it and finds the commitment on the chain; `rho`
+  ties it to the transaction that paid. It shows that one payment and nothing else: it cannot spend, opens no
+  other note, and without `nk` does not show when the note is spent. With it a holder answers "where did these
+  coins come from" for an exchange, a tax office or a court. A locked note is not disclosed (its `r` gives its
+  nullifier). Limits: it shows that the address was paid, not who holds the address, and whoever is given it can
+  pass it on.
+- View keys. One address's view key shows an auditor everything paid to that address, for a business that must
+  keep open books. An address made for the purpose keeps the rest of the wallet closed.
+- No reward for hiding. Nothing in consensus pays for mixing, there is no fee discount for shielded over
+  transparent or the reverse, and wallets explain what each crossing shows.
+
+Open, for the owner:
+
+- Proof of clean origin. A spender could prove in zero knowledge that their coins descend only from deposits in
+  a set that leaves out listed ones, without showing which (Privacy Pools, Buterin and others, 2023). Who keeps
+  a list stays outside consensus: each exchange chooses whose it accepts. It needs every note to carry where its
+  value entered, through the circuit: a large change, to weigh after the first circuit is whole.
+- A signed statement that the one disclosing holds the address (an ML-DSA-87 signature by the spend key over the
+  asker's challenge), so a disclosure cannot be borrowed from the payer.
+- A wallet report: every disclosure of a period in one file, for a tax return or an audit.
 
 ## Blocks
 
@@ -364,6 +399,37 @@ payments, not transactions.
   and the no-pre-mine promise. Audits, bounties and wallets are funded by donations and grants.
 - No on-chain governance: votes never change the rules by themselves. It would put more code where a bug means
   inflation, and let whoever holds or buys the most coins change the supply.
+
+## Protection for holders
+
+Proposed 2026-12-08 at the owner's wish for some form of insurance. Provisional until the owner confirms it.
+
+What cannot be insured: the price. Nothing in a protocol can promise what a coin will be worth, and this one
+does not try.
+
+An insurance fund in consensus is not proposed. It would need money (new coins break the 21 million; a share of
+the subsidy or the fees breaks "nothing to anyone but miners") and someone to judge claims, who would hold the
+power the rest of the design refuses to give anyone. With private notes a claim of theft could not even be
+checked. The owner may decide otherwise; the smallest form would be a voluntary fund outside consensus, paid by
+donations and run by named people under the law of some country.
+
+What the protocol does protect holders from, each a rule and not a promise:
+
+- Counterfeit coins. A proof bug could mint coins nobody sees. Every proof version has its own pool with a public
+  balance, and no more can leave a pool than entered it: forged coins cannot dilute the 21 million beyond that
+  pool, and the day a pool is short the loss is known. Limit, said plainly: the shortfall falls on whoever is
+  still in that pool, so the answer to a suspected bug is a new proof version and a move through the turnstile.
+  Behind it: formal verification, two audits, a bounty for inflation bugs, six months of public testnet.
+- Quantum computers. No elliptic curves anywhere; a second, hash-based spend key (SLH-DSA) ready if ML-DSA
+  breaks.
+- A lost backup (proposed, a wallet feature, no new rule). The wallet keeps savings in notes locked as swaps
+  are: the owner spends at any time with a secret from the seed; from a height about a year off, a second
+  wallet, whose words are kept somewhere else or by an heir, may spend instead. The wallet renews the locks
+  before they run out. Lose the words and the second wallet recovers the coins; die and the heir has them. It
+  does not help against theft: a thief with the words spends at once.
+- Theft (open, for the owner). A vault needs a new kind of lock: a spend that waits a day or a week in the open
+  and that a recovery key can pull back in that time. It is a change to the circuit and to consensus.
+- A buyer or seller who does not deliver: the swap and escrow locks (see Swaps).
 
 ## Consensus
 
@@ -538,3 +604,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | One schedule for spread unshielding and automatic shielding in every wallet: fixed piece sizes from 0.01 to 10,000, each piece its own transaction, random order, waits with a mean of 72 blocks redrawn over 576; one address a shielding (provisional; owner decided) | A wallet that improvises its sizes and waits can be told apart; wallets acting alike hide each other. Adapted from Zcash ZIP 318 and ZIP 315 after reading them |
 | 2026-12-07 | Privacy stays: the public-only coin for AI agents, tried the same day, is dropped (owner decided) | Kept on the branch `public-coin`, out of this design |
 | 2026-12-08 | As text an address is `s`, then the ML-KEM key, the owner tag and a 4-byte checksum in hex, the checksum as for a transparent address (provisional) | The miner has to be given an address; 3,273 characters are passed as a file or QR code, so hex costs nothing |
+| 2026-12-08 | Against money laundering: public ways in and out, payment disclosure, view keys; no master key, no freeze (proposed at the owner's wish, provisional) | A chain with no owner has nobody to judge coins or people; it can make honesty provable. Proof of clean origin is open |
+| 2026-12-08 | Protection for holders: no insurance fund in consensus; pool balances against forged coins, a backup wallet by time lock, a vault left open (proposed at the owner's wish, provisional) | A fund needs money that breaks the supply or the miners-only rule, and a judge of claims nobody can check |

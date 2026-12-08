@@ -1,5 +1,5 @@
 //! The wallet: the 24-word backup and finding the wallet's notes and transparent coins (spec: "Keys and addresses",
-//! "Wallets", "Transparent pool").
+//! "Wallets", "Transparent pool", "Disclosure").
 //!
 //! The 24 words use the standard BIP39 English list and checksum, so they are easy to write down and check, but they
 //! encode the 256-bit seed itself; keys come from it as `crates/keys` derives them. They restore only in this coin's
@@ -79,6 +79,60 @@ impl Viewer {
             }
         }
         found
+    }
+}
+
+/// What shows someone else one payment the wallet received: the opening of the note's commitment (spec:
+/// "Disclosure"). It shows the amount, the owner tag paid and, by `rho`, the transaction that paid it. It cannot
+/// spend the note, opens no other note and, without `nk`, does not tell when this one is spent.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Disclosure {
+    /// The commitment's place in the tree: where the one shown it looks on the chain.
+    pub position: u64,
+    /// The amount paid.
+    pub value: u64,
+    /// The owner tag of the address paid.
+    pub owner: Digest,
+    /// The note's `rho`: [`note::rho`] of the paying transaction's first nullifier and the output's place in it.
+    pub rho: Digest,
+    r: Zeroizing<Digest>,
+}
+
+impl Disclosure {
+    /// Discloses `note`, one of `seed`'s wallet. `None` for a locked note: its `r` gives away its nullifier,
+    /// and it is half of a swap, not a payment received.
+    #[must_use]
+    pub fn of(seed: &Seed, note: &Owned) -> Option<Disclosure> {
+        let (owner, rho) = (keys::address(seed, note.address).owner, note.note.rho);
+        let disclosure = Disclosure { position: note.position, value: note.note.value, owner, rho, r: note.r.clone() };
+        note.note.lock.is_none().then_some(disclosure)
+    }
+
+    /// The commitment this opens. The payment is shown when the chain holds it at `position`.
+    #[must_use]
+    pub fn cm(&self) -> Digest {
+        note::commitment(self.value, &self.rho, &note::inner(&self.owner, &self.r, None))
+    }
+
+    /// As text: `d`, then position, value, owner tag, `rho`, `r` and a four-byte checksum in hex. Provisional.
+    #[must_use]
+    pub fn text(&self) -> Zeroizing<String> {
+        let numbers = [self.position.to_le_bytes(), self.value.to_le_bytes()].concat();
+        Zeroizing::new(coded('d', &Zeroizing::new([&numbers[..], &self.owner, &self.rho, &self.r[..]].concat())))
+    }
+
+    /// The disclosure in `text`, or `None` if it is not one or its checksum fails.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Disclosure> {
+        let bytes = Zeroizing::new(decoded('d', 16 + 3 * 64, text)?);
+        let b = &mut bytes.as_slice();
+        Some(Disclosure {
+            position: u64::from_le_bytes(*tx::take(b)?),
+            value: u64::from_le_bytes(*tx::take(b)?),
+            owner: *tx::take(b)?,
+            rho: *tx::take(b)?,
+            r: Zeroizing::new(*tx::take(b)?),
+        })
     }
 }
 
@@ -244,6 +298,32 @@ mod tests {
         let summary: Vec<(u64, u32, u64)> = found.iter().map(|o| (o.position, o.address, o.note.value)).collect();
         assert_eq!(summary, [(10, 1, 5), (12, 0, 7)]);
         assert_eq!(found[0].nullifier, note::nullifier(&found[0].note, &keys::nk(&SEED), &found[0].r));
+    }
+
+    #[test]
+    fn a_disclosure_opens_one_payment_and_no_other() {
+        let to = keys::addresses(&SEED, [0, 1]);
+        let note = |value, rho: u8, lock| Note { value, rho: [rho; 64], memo: [0; note::MEMO], lock };
+        let lock = note::Lock { hash: [1; 32], height: 9, refund: [2; 64], with: note::LockHash::Sha256 };
+        let outputs = [
+            send(&note(5, 1, None), &to[1], [1; 32]),
+            send(&note(5, 2, None), &to[1], [1; 32]),
+            send(&note(7, 3, Some(lock)), &to[0], [1; 32]),
+        ];
+        let found = Viewer::new(&SEED, 2).scan((10u64..).zip(&outputs));
+        let shown = Disclosure::of(&SEED, &found[0]).unwrap();
+        assert_eq!((shown.position, shown.value, shown.owner, shown.rho), (10, 5, to[1].owner, [1; 64]));
+        assert_eq!(shown.cm(), outputs[0].cm);
+        assert_ne!(shown.cm(), outputs[1].cm, "the same amount to the same address is another payment");
+        assert!(Disclosure::of(&SEED, &found[2]).is_none(), "a locked note is not disclosed");
+        // A changed amount or address opens nothing.
+        assert_ne!(Disclosure { value: 6, ..shown.clone() }.cm(), outputs[0].cm);
+        assert_ne!(Disclosure { owner: to[0].owner, ..shown.clone() }.cm(), outputs[0].cm);
+        let text = shown.text();
+        assert_eq!(text.len(), 1 + 2 * (16 + 3 * 64 + 4));
+        assert!(Disclosure::parse(&text) == Some(shown));
+        assert!(Disclosure::parse(&text.replacen('0', "1", 1)).is_none(), "a wrong digit");
+        assert!(Disclosure::parse(&text.replacen('d', "t", 1)).is_none(), "another kind of text");
     }
 
     #[test]

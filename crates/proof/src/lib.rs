@@ -28,6 +28,7 @@ use p3_sumcheck::layout::{Layout as _, PrefixProver, Table, Witness as Tables};
 use p3_symmetric::{CompressionFunctionFromHasher, CryptographicHasher, PaddingFreeSponge, SerializingHasher};
 use p3_whir::{FoldingFactor, ProtocolParameters, SecurityAssumption, WhirConfig, WhirProver, WhirProverData};
 use spend::Spend;
+use tx::Tx;
 
 /// Bits every part of a proof must be proven to: NIST category 5.
 const BITS: usize = 256;
@@ -73,6 +74,12 @@ impl Proof {
         let proof = Self(postcard::from_bytes(bytes).ok()?);
         (proof.encode() == bytes).then_some(proof)
     }
+}
+
+/// Whether `tx`, whose transparent inputs bring `t_in`, carries a proof of its shielded part.
+#[must_use]
+pub fn checks(tx: &Tx, t_in: u64) -> bool {
+    Proof::decode(&tx.proof).is_some_and(|proof| verify(&Statement::of(tx, t_in), &proof))
 }
 
 /// Proves `statement` by one who knows `witness`: that each nullifier (under `nf`, or `dummy` if its value is 0) is
@@ -183,9 +190,9 @@ impl MultiStarkConfig for Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::spend::tests::spend;
     use p3_field::PrimeCharacteristicRing;
     use p3_multi_stark::security_report;
-    use spend::tests::spend;
 
     #[test]
     fn a_spend_is_proven() {

@@ -527,6 +527,11 @@ point). Provisional. What can be traced depends on where the fault was:
 ## Wallets (most secure mode only)
 
 - All proving and scanning happen locally. No third-party provers or scanners.
+- Spending (built 2026-12-08): the wallet pays from notes it holds, sends what is left back to its own first
+  address, and fills inputs and outputs with notes of value 0 up to the smallest standard shape. A filler input's
+  `rho` and `r` are random. It runs the statement in the open before it spends seconds on the proof. It keeps
+  the path of each note it holds and brings it up to date as every commitment arrives (one sibling changes each
+  time), so a path always leads to the newest root.
 - Hardware wallet flow: the host sends the recipient's address, the amounts and the fee. The device makes each
   output itself: it encapsulates to the recipient's ML-KEM key, derives the note, encrypts it and computes the
   commitment, so a hostile host cannot send coins to an owner tag with a ciphertext its owner cannot open. It shows

@@ -29,7 +29,7 @@ pub const TRANSPARENT: usize = BLOCK / 10;
 pub const NETWORK: &[u8] = b"coin testnet 0";
 
 /// The only (inputs, outputs) shapes allowed, padded with dummies, so a shape says little. Provisional: benchmarks.
-const SHAPES: [(usize, usize); 3] = [(2, 2), (4, 4), (16, 16)];
+pub const SHAPES: [(usize, usize); 3] = [(2, 2), (4, 4), (16, 16)];
 const KEM: usize = 1_568;
 /// Most bytes a block's coinbase and transactions may take, proofs included. Provisional (spec: "Blocks").
 pub const BLOCK: usize = 20_000_000;

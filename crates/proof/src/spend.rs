@@ -657,6 +657,23 @@ pub struct Statement {
     pub reveal: [u8; 32],
 }
 
+impl Statement {
+    /// What `tx` shows, when its transparent inputs bring `t_in`.
+    #[must_use]
+    pub fn of(tx: &tx::Tx, t_in: u64) -> Statement {
+        Statement {
+            anchor: tx.anchor,
+            nullifiers: tx.nullifiers.clone(),
+            outputs: tx.outputs.iter().map(|output| output.cm).collect(),
+            t_in,
+            t_out: tx.t_out(),
+            fee: tx.fee,
+            not_before: tx.not_before,
+            reveal: tx.reveal,
+        }
+    }
+}
+
 /// What the spender knows: the keys of the wallet the inputs were paid to, and each note.
 pub struct Witness {
     /// The wallet's ML-DSA-87 spend key.
@@ -669,6 +686,34 @@ pub struct Witness {
     pub inputs: Vec<Input>,
     /// The notes made.
     pub outputs: Vec<Output>,
+}
+
+impl Witness {
+    /// The witness of the statement in the open (`spend::holds`), as the circuit takes it. The signature stays
+    /// behind: the circuit does not check it yet.
+    #[must_use]
+    pub fn of(witness: &::spend::Witness) -> Witness {
+        let input = |input: &::spend::Input| {
+            let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, input.index);
+            Input {
+                value: input.note.value,
+                rho: input.note.rho,
+                index: input.index,
+                r: *input.r,
+                lock: input.note.lock.clone(),
+                paid_to: (spender != input.owner).then_some(input.owner),
+                position: input.position,
+                path: input.path,
+            }
+        };
+        Witness {
+            ml_dsa: witness.ml_dsa,
+            slh_dsa: witness.slh_dsa,
+            nk: *witness.nk,
+            inputs: witness.inputs.iter().map(input).collect(),
+            outputs: witness.outputs.iter().map(|o| Output { value: o.value, inner: o.inner }).collect(),
+        }
+    }
 }
 
 /// A note being spent.

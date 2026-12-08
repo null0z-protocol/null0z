@@ -63,6 +63,13 @@ impl Tree {
         Some(self.size - 1)
     }
 
+    /// The path of the commitment added last: its siblings, leaf first, as [`holds`] takes them.
+    #[must_use]
+    pub fn path(&self) -> [Digest; DEPTH] {
+        let last = self.size.saturating_sub(1);
+        std::array::from_fn(|level| if last >> level & 1 == 0 { self.empty[level] } else { self.left[level] })
+    }
+
     /// The tree as bytes, for a node to save: its size, its root and the frontier.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -88,6 +95,22 @@ pub fn holds(root: &Digest, cm: &Digest, position: u64, path: &[Digest; DEPTH]) 
         if position >> level & 1 == 0 { pair(Tag::Node, &node, sibling) } else { pair(Tag::Node, sibling, &node) }
     });
     top == *root
+}
+
+/// Brings `path`, of the commitment at `position`, up to date with `tree`, which has just had the later `cm` added.
+/// A wallet does this for each note it holds as each commitment arrives, so its paths always lead to the newest
+/// root. One sibling changes: the one whose part of the tree `cm` fell in.
+pub fn follow(path: &mut [Digest; DEPTH], position: u64, tree: &Tree, cm: &Digest) {
+    let (last, siblings) = (tree.size.saturating_sub(1), tree.path());
+    let mut node = *cm;
+    for level in 0..DEPTH {
+        if (position >> level) ^ (last >> level) == 1 {
+            path[level] = node;
+            return;
+        }
+        let sibling = &siblings[level];
+        node = if last >> level & 1 == 0 { pair(Tag::Node, &node, sibling) } else { pair(Tag::Node, sibling, &node) };
+    }
 }
 
 #[cfg(test)]
@@ -120,6 +143,23 @@ mod tests {
         for (i, cm) in leaves.iter().enumerate() {
             assert!(holds(&tree.root(), cm, i as u64, &path(&leaves, i)));
         }
+    }
+
+    #[test]
+    fn a_path_followed_leads_to_every_later_root() {
+        let (mut tree, mut paths) = (Tree::default(), Vec::new());
+        let leaves = leaves(11);
+        for cm in &leaves {
+            tree.append(*cm);
+            for (position, path) in (0..).zip(&mut paths) {
+                follow(path, position, &tree, cm);
+            }
+            paths.push(tree.path());
+            for (position, path) in paths.iter().enumerate() {
+                assert!(holds(&tree.root(), &leaves[position], position as u64, path));
+            }
+        }
+        assert!((0..11).all(|i| paths[i] == path(&leaves, i)));
     }
 
     #[test]

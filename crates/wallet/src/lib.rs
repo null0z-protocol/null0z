@@ -1,6 +1,6 @@
-//! The wallet: the 24-word backup, finding the wallet's notes and transparent coins, disclosing payments, and
-//! savings a second wallet can recover (spec: "Keys and addresses", "Wallets", "Transparent pool", "Disclosure",
-//! "Protection for holders").
+//! The wallet: the 24-word backup, finding the wallet's notes and transparent coins, spending notes, disclosing
+//! payments, and savings a second wallet can recover (spec: "Keys and addresses", "Wallets", "Transparent pool",
+//! "Transaction and spend circuit", "Disclosure", "Protection for holders").
 //!
 //! The 24 words use the standard BIP39 English list and checksum, so they are easy to write down and check, but they
 //! encode the 256-bit seed itself; keys come from it as `crates/keys` derives them. They restore only in this coin's
@@ -11,8 +11,11 @@ use hash::{Digest, Tag, hash};
 use keys::{Address, Seed};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
 use note::{Lock, LockHash, Note, Output};
+use spend::{Input, Witness};
 use std::collections::{BTreeMap, BTreeSet};
+use std::iter::{once, repeat};
 use std::ops::Range;
+use tree::DEPTH;
 use tx::{TInput, TOutput, Tx};
 use zeroize::Zeroizing;
 
@@ -109,6 +112,93 @@ impl Viewer {
         let (cm, nullifier) = (note::commit(&note, &owner, &r), note::nullifier(&note, &r, &r));
         (ours && value > 0).then_some(Saved { note, owner, r, cm, nullifier })
     }
+}
+
+/// A shielded transaction, its proof still to make, and the witness that proof needs. `coins`, each with its path
+/// under `anchor`, pay each address and value in `to` and the `fee`; what is left comes back to the wallet's
+/// address 0. Notes of value 0 fill inputs and outputs up to the smallest standard shape. A saved note among the
+/// coins is spent with its [`secret`].
+///
+/// `None` if the coins hold too little, no shape is large enough, more than one coin is locked (a transaction
+/// reveals one secret), or the statement does not hold: a path that does not lead to the anchor, or a locked coin
+/// that is not a saved note of this wallet.
+#[must_use]
+pub fn spend(
+    seed: &Seed,
+    coins: &[(&Owned, [Digest; DEPTH])],
+    to: &[(Address, u64)],
+    fee: u64,
+    anchor: Digest,
+    height: u64,
+    randomness: [u8; 32],
+) -> Option<(Tx, Witness)> {
+    let paid = to.iter().try_fold(fee, |sum, (_, value)| sum.checked_add(*value))?;
+    let held = coins.iter().try_fold(0u64, |sum, (coin, _)| sum.checked_add(coin.note.value))?;
+    let change = held.checked_sub(paid)?;
+    let (ins, outs) = *tx::SHAPES.iter().find(|(ins, outs)| coins.len() <= *ins && to.len() < *outs)?;
+    let addresses = keys::addresses(seed, once(0).chain(coins.iter().map(|(coin, _)| coin.address)));
+    let own = &addresses[0];
+    // A note of value 0 is not in the tree, so its `rho` and `r` are whatever the spender likes: random.
+    let random = |what: &[u8], i: u32| hash(Tag::Rho, &[what, &randomness, &i.to_le_bytes()]);
+    let coin = |((coin, path), address): (&(&Owned, [Digest; DEPTH]), &Address)| Input {
+        note: coin.note.clone(),
+        owner: address.owner,
+        r: coin.r.clone(),
+        position: coin.position,
+        path: *path,
+        index: coin.address,
+    };
+    let dummy = |i: u32| Input {
+        note: Note { value: 0, rho: random(b"dummy rho", i), memo: [0; note::MEMO], lock: None },
+        owner: own.owner,
+        r: Zeroizing::new(random(b"dummy r", i)),
+        position: 0,
+        path: [[0; 64]; DEPTH],
+        index: 0,
+    };
+    let inputs: Vec<Input> = coins.iter().zip(&addresses[1..]).map(coin).chain((0..).map(dummy)).take(ins).collect();
+    let nk = keys::nk(seed);
+    let nullifiers: Vec<Digest> = inputs.iter().map(|input| note::nullifier(&input.note, &nk, &input.r)).collect();
+    let mut locked = coins.iter().filter(|(coin, _)| coin.note.lock.is_some());
+    let reveal = match (locked.next(), locked.next()) {
+        (None, _) => std::array::from_fn(|i| random(b"reveal", 0)[i]),
+        (Some((coin, _)), None) => *secret(seed, &coin.note.rho),
+        _ => return None,
+    };
+    let pays = to.iter().map(|(address, value)| (address, *value)).chain([(own, change)]).chain(repeat((own, 0)));
+    let (outputs, made) = pays
+        .zip(0..)
+        .take(outs)
+        .map(|((address, value), i)| {
+            let note = Note { value, rho: note::rho(&nullifiers[0], i), memo: [0; note::MEMO], lock: None };
+            let (output, inner) = note::seal(&note, address, randomness);
+            (output, spend::Output { value, inner })
+        })
+        .unzip();
+    let tx = Tx {
+        version: tx::VERSION,
+        anchor,
+        not_before: height,
+        reveal,
+        nullifiers,
+        outputs,
+        t_inputs: vec![],
+        t_outputs: vec![],
+        fee,
+        proof: vec![],
+    };
+    let keys = keys::spend(seed);
+    let ((ml_dsa, slh_dsa), signature) = (keys::public(&keys), keys::sign(&keys, &tx.id(), randomness));
+    let witness = Witness { ml_dsa, slh_dsa, nk, signature, inputs, outputs: made };
+    spend::holds(&tx, 0, &witness).then_some((tx, witness))
+}
+
+/// `tx` with its proof, made from the `witness` [`spend`] gave with it: seconds of work on every thread
+/// (`docs/benchmarks.md`).
+#[must_use]
+pub fn prove(mut tx: Tx, witness: &Witness) -> Tx {
+    tx.proof = proof::prove(&proof::Witness::of(witness), &proof::Statement::of(&tx, 0)).encode();
+    tx
 }
 
 /// A saved note as its backup wallet knows it: all it needs to spend the note from the lock's height on.
@@ -471,6 +561,72 @@ mod tests {
         assert!(stranger.is_empty() && heir.saved(&mine).is_empty());
         pointer.memo[0] ^= 1;
         assert!(heir.saved(&heir.scan([(0, &send(&pointer, &backup, [1; 32]))])).is_empty());
+    }
+
+    /// `outputs` in a new tree: its root, and the path of each.
+    fn planted(outputs: &[Output]) -> (Digest, Vec<[Digest; DEPTH]>) {
+        let (mut tree, mut paths) = (tree::Tree::default(), Vec::new());
+        for output in outputs {
+            tree.append(output.cm);
+            for (position, path) in (0..).zip(&mut paths) {
+                tree::follow(path, position, &tree, &output.cm);
+            }
+            paths.push(tree.path());
+        }
+        (tree.root(), paths)
+    }
+
+    #[test]
+    fn a_spend_pays_gives_change_and_fills_the_shape() {
+        const THEM: Seed = [6; 32];
+        let (ours, theirs) = (keys::addresses(&SEED, [0, 1]), keys::address(&THEM, 0));
+        let note = |value, rho: u8| Note { value, rho: [rho; 64], memo: [0; note::MEMO], lock: None };
+        let outputs = [
+            send(&note(40, 1), &ours[1], [1; 32]),
+            send(&note(9, 2), &theirs, [1; 32]),
+            send(&note(60, 3), &ours[0], [1; 32]),
+            send(&note(5, 4), &ours[0], [1; 32]),
+        ];
+        let (anchor, paths) = planted(&outputs);
+        let found = Viewer::new(&SEED, 2).scan((0u64..).zip(&outputs));
+        let coins: Vec<_> = found.iter().map(|coin| (coin, paths[usize::try_from(coin.position).unwrap()])).collect();
+        let (tx, witness) = spend(&SEED, &coins[..2], &[(theirs.clone(), 70)], 3, anchor, 8, [2; 32]).unwrap();
+        assert_eq!((tx.nullifiers.len(), tx.outputs.len(), tx.fee, tx.not_before), (2, 2, 3, 8));
+        assert_eq!(tx.nullifiers, [found[0].nullifier, found[1].nullifier]);
+        assert!(spend::holds(&tx, 0, &witness));
+        let values = |seed, outputs: &[Output]| -> Vec<u64> {
+            Viewer::new(seed, 1).scan((0u64..).zip(outputs)).iter().map(|o| o.note.value).collect()
+        };
+        assert_eq!((values(&THEM, &tx.outputs), values(&SEED, &tx.outputs)), (vec![70], vec![27]));
+        // With its proof it crosses the wire and a node's check passes, for these amounts only.
+        let mut proven = Tx::decode(&prove(tx, &witness).encode()).unwrap();
+        assert!(proof::checks(&proven, 0) && !proof::checks(&proven, 1));
+        proven.fee += 1;
+        assert!(!proof::checks(&proven, 0), "another fee");
+        // Three coins take the next shape, filled with a dummy input and outputs of value 0.
+        let (tx, _) = spend(&SEED, &coins, &[(theirs.clone(), 100)], 5, anchor, 8, [2; 32]).unwrap();
+        assert_eq!((tx.nullifiers.len(), tx.outputs.len()), (4, 4));
+        assert_eq!(values(&SEED, &tx.outputs), [0, 0, 0]);
+        assert!(spend(&SEED, &coins, &[(theirs.clone(), 101)], 5, anchor, 8, [2; 32]).is_none(), "too little");
+        assert!(spend(&SEED, &coins[..2], &[(theirs.clone(), 70)], 3, [9; 64], 8, [2; 32]).is_none(), "another root");
+        let far = [(coins[0].0, paths[1]), coins[1]];
+        assert!(spend(&SEED, &far, &[(theirs, 70)], 3, anchor, 8, [2; 32]).is_none(), "another note's path");
+    }
+
+    #[test]
+    fn a_saved_note_is_spent_with_its_secret() {
+        let backup = keys::address(&[6; 32], 0);
+        let rhos = [[1; 64], [2; 64]];
+        let outputs = save(&SEED, 0, &backup, 70, &rhos, 1_000, [1; 32]);
+        let (anchor, paths) = planted(&outputs);
+        let found = Viewer::new(&SEED, 1).scan((0u64..).zip(&outputs));
+        let (tx, witness) = spend(&SEED, &[(&found[0], paths[0])], &[(backup, 50)], 1, anchor, 1_001, [2; 32]).unwrap();
+        assert_eq!(tx.reveal, *secret(&SEED, &rhos[0]));
+        assert_eq!(tx.nullifiers[0], found[0].nullifier);
+        let mut proven = prove(tx, &witness);
+        assert!(proof::checks(&proven, 0));
+        proven.reveal[0] ^= 1;
+        assert!(!proof::checks(&proven, 0), "another secret");
     }
 
     #[test]

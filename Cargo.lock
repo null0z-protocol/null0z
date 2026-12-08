@@ -1412,6 +1412,7 @@ name = "proof"
 version = "0.1.0"
 dependencies = [
  "hash",
+ "keys",
  "note",
  "p3-air",
  "p3-challenger",
@@ -1427,7 +1428,9 @@ dependencies = [
  "p3-symmetric",
  "p3-whir",
  "postcard",
+ "spend",
  "tree",
+ "tx",
 ]
 
 [[package]]
@@ -1879,6 +1882,9 @@ dependencies = [
  "keys",
  "libcrux-ml-kem",
  "note",
+ "proof",
+ "spend",
+ "tree",
  "tx",
  "zeroize",
 ]

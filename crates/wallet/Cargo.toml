@@ -15,5 +15,8 @@ hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # view key type
 note = { version = "0.1.0", path = "../note" }
+proof = { version = "0.1.0", path = "../proof" }
+spend = { version = "0.1.0", path = "../spend" }
+tree = { version = "0.1.0", path = "../tree" }
 tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes the seed and secrets when dropped

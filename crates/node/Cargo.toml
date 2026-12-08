@@ -9,6 +9,12 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+chain = { version = "0.1.0", path = "../chain" }
+coinbase = { version = "0.1.0", path = "../coinbase" }
+keys = { version = "0.1.0", path = "../keys" }
+money = { version = "0.1.0", path = "../money" }
+state = { version = "0.1.0", path = "../state" }
+wallet = { version = "0.1.0", path = "../wallet" }
 forks = { version = "0.1.0", path = "../forks" }
 getrandom = "=0.4.3" # the operating system's randomness, for each link's key exchange
 link = { version = "0.1.0", path = "../link" }
@@ -16,10 +22,3 @@ peer = { version = "0.1.0", path = "../peer" }
 randomx = { version = "0.1.0", path = "../randomx" }
 tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes secrets when dropped
-
-[dev-dependencies]
-chain = { path = "../chain" }
-coinbase = { path = "../coinbase" }
-keys = { path = "../keys" }
-money = { path = "../money" }
-state = { path = "../state" }

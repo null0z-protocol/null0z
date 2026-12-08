@@ -7,12 +7,15 @@
 
 use bip39::Mnemonic;
 use hash::{Digest, Tag, hash};
-use keys::Seed;
-use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
+use keys::{Address, Seed};
+use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
 use note::{Note, Output};
 use std::collections::{BTreeMap, BTreeSet};
 use tx::{TInput, TOutput, Tx};
 use zeroize::Zeroizing;
+
+/// Bytes of an ML-KEM-1024 key.
+const KEM: usize = 1568;
 
 /// The 24 words that back up `seed`, separated by spaces.
 ///
@@ -142,27 +145,55 @@ pub fn pay(seed: &Seed, coins: &[Public], to: Vec<TOutput>, fee: u64, height: u6
     (total == out).then_some(tx)
 }
 
+/// An address as text: `s`, then the ML-KEM key, the owner tag and a four-byte checksum in hex (3,273
+/// characters: it is passed as a file or a QR code, not typed). Provisional.
+#[must_use]
+pub fn text(address: &Address) -> String {
+    coded('s', &[&address.kem.as_slice()[..], &address.owner].concat())
+}
+
+/// The address in `text`, or `None` if it is not one, its checksum fails or its key is not an ML-KEM key.
+#[must_use]
+pub fn parse(text: &str) -> Option<Address> {
+    let bytes = decoded('s', KEM + 64, text)?;
+    let kem = MlKem1024PublicKey::from(<[u8; KEM]>::try_from(&bytes[..KEM]).ok()?);
+    let address = Address { kem, owner: bytes[KEM..].try_into().ok()? };
+    mlkem1024::validate_public_key(&address.kem).then_some(address)
+}
+
 /// A transparent address as text: `t`, then the address and a four-byte checksum in hex. The checksum covers the
 /// network, so a mistyped address, or one from another network, is refused before coins are sent. Provisional.
 #[must_use]
 pub fn t_text(t_addr: &Digest) -> String {
-    let bytes = [&t_addr[..], &checksum(t_addr)].concat();
-    std::iter::once('t'.to_string()).chain(bytes.iter().map(|byte| format!("{byte:02x}"))).collect()
+    coded('t', t_addr)
 }
 
 /// The transparent address in `text`, or `None` if it is not one or its checksum fails.
 #[must_use]
 pub fn t_parse(text: &str) -> Option<Digest> {
-    let hex = text
-        .strip_prefix('t')
-        .filter(|hex| hex.len() == 136 && hex.bytes().all(|b| b"0123456789abcdef".contains(&b)))?;
-    let bytes: Vec<u8> = (0..68).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect::<Option<_>>()?;
-    let t_addr: Digest = bytes[..64].try_into().ok()?;
-    (bytes[64..] == checksum(&t_addr)).then_some(t_addr)
+    decoded('t', 64, text)?.try_into().ok()
 }
 
-fn checksum(t_addr: &Digest) -> [u8; 4] {
-    let digest = hash(Tag::Check, &[tx::NETWORK, t_addr]);
+/// `kind`, then `bytes` and their checksum in hex.
+fn coded(kind: char, bytes: &[u8]) -> String {
+    let check = checksum(bytes);
+    let hex = bytes.iter().chain(&check).map(|byte| format!("{byte:02x}"));
+    std::iter::once(kind.to_string()).chain(hex).collect()
+}
+
+/// The `len` bytes [`coded`] wrote after `kind`, if the checksum holds.
+fn decoded(kind: char, len: usize, text: &str) -> Option<Vec<u8>> {
+    let hex = text
+        .strip_prefix(kind)
+        .filter(|hex| hex.len() == 2 * (len + 4) && hex.bytes().all(|b| b"0123456789abcdef".contains(&b)))?;
+    let mut bytes: Vec<u8> =
+        (0..len + 4).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect::<Option<_>>()?;
+    let check = bytes.split_off(len);
+    (check == checksum(&bytes)).then_some(bytes)
+}
+
+fn checksum(bytes: &[u8]) -> [u8; 4] {
+    let digest = hash(Tag::Check, &[tx::NETWORK, bytes]);
     [digest[0], digest[1], digest[2], digest[3]]
 }
 
@@ -237,6 +268,12 @@ mod tests {
         assert_eq!(t_parse(&text.to_uppercase()), None);
         assert_eq!(t_parse(&text[1..]), None, "no prefix");
         assert_eq!(t_parse(&format!("t{}", "é".repeat(68))), None, "not hex, and no panic on its byte boundaries");
+        let address = keys::address(&SEED, 3);
+        let long = super::text(&address);
+        let parsed = parse(&long).unwrap();
+        assert_eq!((long.len(), parsed.kem.as_slice(), parsed.owner), (3273, address.kem.as_slice(), address.owner));
+        assert!(parse(&long.replacen("ab", "ac", 1)).is_none(), "one digit wrong");
+        assert!(parse(&format!("t{}", &long[1..])).is_none(), "the other kind of address");
     }
 
     #[test]

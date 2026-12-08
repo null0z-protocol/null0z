@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+getrandom = "=0.4.3" # the operating system's randomness, for a new seed
 bip39 = { version = "=3.0.0", default-features = false, features = ["zeroize"] } # the standard 2,048-word list and checksum for the 24-word backup
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }

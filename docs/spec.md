@@ -541,9 +541,21 @@ point). Provisional. What can be traced depends on where the fault was:
   out of the same transaction.
 - The wallet program and a node (built 2026-12-08, provisional): the wallet connects to a node over the encrypted
   link as a peer with no chain, fetches every block and follows the tree itself, so the node learns that someone
-  reads the chain and when a transaction is sent, not which notes are whose. It trusts that node for the chain:
-  it checks that each block's tree is the one its header names, not the work. It keeps nothing on disk yet, so
-  each command reads the chain from the first block.
+  reads the chain and when a transaction is sent, not which notes are whose. It asks one node, and checks what it
+  is given as far as a wallet can: each header's parent, time, difficulty and proof of work, that the block is
+  the one its header names, and that the tree is the header's. So a node that lies about the chain must do the
+  chain's work; no transaction is checked, and no second node is asked whether a heavier chain exists. It keeps
+  its view (the tree, the rewards still maturing, its notes and their paths) in one file, sealed with AES-256-GCM
+  under a key from the seed, saved as of 20 blocks before the chain's end so that a change of the last blocks
+  leaves it good; if the node's chain left it deeper than that, the wallet reads from the first block again. The
+  notes of a payment it sent are left alone for 24 blocks, then count as unspent again if no block spent them.
+  After sending a transaction the wallet waits for the node's answer to one more question, so that the link is
+  not closed under it.
+- A silent peer (built 2026-12-08, provisional): a node drops a peer it hears nothing from for 20 minutes, and
+  every node sends each peer an empty message every 5 minutes.
+- The test network (built 2026-12-08): a build feature of the two programs, `test-network`, with blocks every 5
+  seconds and rewards spendable after 2 blocks. Nothing else differs; the real network's nodes refuse its
+  blocks by the difficulty rule. On it a payment was made between two running wallets through two running nodes.
 - Hardware wallet flow: the host sends the recipient's address, the amounts and the fee. The device makes each
   output itself: it encapsulates to the recipient's ML-KEM key, derives the note, encrypts it and computes the
   commitment, so a hostile host cannot send coins to an owner tag with a ciphertext its owner cannot open. It shows
@@ -657,3 +669,8 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | Fee steps follow the outputs: 10,000 units for 2, 20,000 for 4, 80,000 for 16; wallets pay exactly the step (provisional, chosen without the owner) | Proofs measure about 1 MB at every shape, so scanning cost is what differs; one fee per shape leaks nothing |
 | 2026-12-08 | Transactions are flooded to every peer; a sender is dropped only for no stamp, a bad proof or a bad transparent signature (provisional) | Late or doubled transactions are no fault; Dandelion++ replaces the flooding later |
 | 2026-12-08 | The wallet program reads the chain from one node it trusts, as a peer over the encrypted link, and keeps no store yet (provisional) | The shortest way to a wallet that pays; a store and its own check of the work come next |
+| 2026-12-08 | The wallet checks each header's work and rules itself; it still asks one node (provisional) | A lying node must then do the chain's work; asking several nodes waits for peer finding |
+| 2026-12-08 | The wallet's store is one file sealed under a key from the seed, saved 20 blocks before the end; a sent payment's notes wait 24 blocks (provisional, chosen without the owner) | The file shows nothing without the words; short reorganizations cost nothing; a payment never mined frees its notes by itself |
+| 2026-12-08 | A peer silent for 20 minutes is dropped; nodes send an empty message every 5 (provisional, chosen without the owner) | A silent peer holds one of 32 places; blocks alone can be an hour apart |
+| 2026-12-08 | A test network is a build feature: 5-second blocks, maturity 2 (provisional, chosen without the owner) | A real reward matures after about 17 hours; two constants in a feature are the least code that lets a payment be tried in a minute |
+| 2026-12-08 | Proof of work stays RandomX on one chain. A block DAG and other work functions were looked at and not taken; the owner wants mining not to be intensive (provisional) | No proof of work is light: the energy follows the coin's value. A DAG needs work that is cheap to check and new rules for notes spent in parallel blocks; merge mining with Monero is what adds almost no energy |

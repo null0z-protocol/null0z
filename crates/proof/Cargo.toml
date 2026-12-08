@@ -25,7 +25,10 @@ p3-keccak = "=0.9.0-rc.2" # Plonky3: Keccak for the proof's Merkle trees and tra
 p3-keccak-air = "=0.9.0-rc.2" # Plonky3: constraints of Keccak-f[1600], the permutation under every hash of ours
 p3-matrix = "=0.9.0-rc.2" # Plonky3: the trace
 p3-merkle-tree = "=0.9.0-rc.2" # Plonky3: the Merkle trees WHIR commits with
-p3-multi-stark = { version = "=0.9.0-rc.2", features = ["parallel"] } # Plonky3: the multilinear prover and verifier; `parallel`: threads
-p3-sumcheck = "=0.9.0-rc.2" # Plonky3: table layout of the committed witness
 p3-symmetric = "=0.9.0-rc.2" # Plonky3: sponge and compression wrappers
-p3-whir = { version = "=0.9.0-rc.2", features = ["parallel"] } # Plonky3: the WHIR commitment, the only one measured to reach 256 proven bits near 1 MB
+p3-whir = { version = "=0.9.0-rc.2", features = ["parallel"] } # Plonky3: the hiding WHIR commitment; `parallel`: threads
+p3-commit = "=0.9.0-rc.2" # Plonky3: the interface the hiding commitment is used through
+p3-multilinear-util = "=0.9.0-rc.2" # Plonky3: multilinear polynomials and points, what the hiding commitment takes
+rand = { version = "=0.10.4", default-features = false, features = ["std_rng"] } # the generator Plonky3's hiding commitment draws its masks from, seeded from the operating system
+serde = { version = "=1.0.229", default-features = false, features = ["derive"] } # the proof's parts as postcard encodes them
+getrandom = "=0.4.3" # the operating system's randomness, for what hides a proof's witness

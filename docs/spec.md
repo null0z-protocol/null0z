@@ -23,7 +23,8 @@ user's own device. There is no delegated or third-party proving.
 
 ## Monetary policy
 
-- 300-second block target (provisional: chosen so blocks can carry proofs of about 1 MB; see Capacity).
+- 300-second block target (provisional: chosen when proofs were thought to be about 1 MB; they are 4.4 MB with
+  zero knowledge, see Capacity).
   Bitcoin's schedule is kept in time, not in blocks: everything per block is Bitcoin's halved. 25-coin initial
   subsidy, halving every 420,000 blocks (about 4 years), 10^-8 smallest unit, 200-block coinbase maturity (about
   16.7 hours, as Bitcoin's 100 blocks).
@@ -64,7 +65,9 @@ user's own device. There is no delegated or third-party proving.
   root, so the proven floor is 128-bit query security; that the depth-limited cost matches AES-256 rests on
   Grover being the best attack, which the external cryptographers must confirm.
 - The target has two parts, which are not added together. Algebraic soundness: every term of the proof system's
-  report at or above 257 bits, so their sum is under 2^-256 per query (WHIR asked for level 260 gives 257.8).
+  report at or above 256 bits. With zero knowledge (2026-12-08) the commitment runs at unique decoding and level
+  272 (the target and 16 bits of work), where Plonky3's count of its hiding commitment reads 256.28; that count is
+  a diagnostic upstream does not certify (`zero-knowledge.md`).
   Hashing: SHAKE256 with 512-bit digests, rated at 256 collision bits. A report that adds the hash as a 2^-256
   term reads 255.6; that is the hash's rating counted as a per-query error, and longer digests would not change
   it, because SHAKE256's 512-bit capacity caps collisions at 2^256 queries (`benchmarks.md`).
@@ -336,9 +339,9 @@ audit. The period is a range of places in the tree, and locked notes are left ou
   its first block, so the network depends on some existing, as Bitcoin's and Monero's do. Without pruning, full
   blocks would add about 2.1 TB a year, nearly all of it proofs. Open: the state itself (the nullifier set
   above all) is held in memory and written whole, which needs a database before it is large.
-- Without its proof a 2-input, 2-output transaction is 4,918 B; with a proof of about 1.07 MB (a whole proof over
-  WHIR, measured on a Keccak-only stand-in, not yet zero-knowledge: `benchmarks.md`), a block holds about 18
-  transactions. Zero knowledge adds about 1 MB (measured on the commitment alone), which would make it 8 to 10. The number is known once the real spend circuit is proven.
+- Without its proof a 2-input, 2-output transaction is 4,918 B. Its zero-knowledge proof measures 4.39 MB (6.10 MB
+  at 16 and 16; `benchmarks.md`, `zero-knowledge.md`), so a block holds 4 such transactions, or 3 of the largest.
+  The signature check is not in the circuit yet and will add to the proving time more than to the size.
 - The nullifier set grows at most ~5.6 GB per year and is never pruned.
 - Validating nodes keep the tree frontier, nullifier set and headers. Archive nodes keep ciphertexts for scanning.
 
@@ -385,8 +388,10 @@ which rely on elliptic curves.
 Each proof costs about the same whether its transaction pays one person or fifteen, so capacity is counted in
 payments, not transactions.
 
-- Wallets batch: an exchange, pool or merchant paying many people uses one 16-output transaction. At about 1 MB a
-  proof and 20 MB blocks, five payments per transaction on average would mean roughly 26,000 payments a day.
+- Wallets batch: an exchange, pool or merchant paying many people uses one 16-output transaction. At 4.4 to 6.1 MB
+  a proof and 20 MB blocks, a day's 288 blocks hold about 1,150 two-output transactions, or about 860 of sixteen
+  outputs (some 13,000 payments). OPEN for the owner: this is far below what was planned at 1 MB; the ways out are
+  a larger block, a lower proven level, or a proof system with a smaller hiding proof (`zero-knowledge.md`).
 - Payment channels (later, its own design): two parties lock coins once with the existing hash and time locks, pay
   each other off chain as often as they like, and settle once. A design is proposed in `channels.md`: shielded,
   and it asks for one change to the owner tag. Not decided.
@@ -674,3 +679,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | A peer silent for 20 minutes is dropped; nodes send an empty message every 5 (provisional, chosen without the owner) | A silent peer holds one of 32 places; blocks alone can be an hour apart |
 | 2026-12-08 | A test network is a build feature: 5-second blocks, maturity 2 (provisional, chosen without the owner) | A real reward matures after about 17 hours; two constants in a feature are the least code that lets a payment be tried in a minute |
 | 2026-12-08 | Proof of work stays RandomX on one chain. A block DAG and other work functions were looked at and not taken; the owner wants mining not to be intensive (provisional) | No proof of work is light: the energy follows the coin's value. A DAG needs work that is cheap to check and new rules for notes spent in parallel blocks; merge mining with Monero is what adds almost no energy |
+| 2026-12-08 | Zero knowledge built in the proof: random rows, two masked sumchecks, Plonky3's hiding WHIR (`zero-knowledge.md`). Designed here, not reviewed outside; outside review before mainnet | A coin whose proofs show the notes is not private. `p3-multi-stark` has no zero knowledge, so its part was written again and it is no longer used |
+| 2026-12-08 | The hiding commitment's settings: unique decoding, level 272, fold 6, rate 1/4, mask rate 1/4 and length 4 (provisional, chosen without the owner) | The smallest proof measured at which upstream's own count reads 256 bits (4.39 MB); the Johnson bound never reaches it in this field |
+| 2026-12-08 | The prover's randomness is 32 bytes from the operating system, drawn inside `proof::prove` (provisional, chosen without the owner) | Callers stay as they were; a caller cannot pass a weak or repeated seed |
+| 2026-12-08 | OPEN: a private proof is 4.4 MB, so a 20 MB block holds 4 payments' transactions | Owner to choose: larger blocks, a lower proven level, or another proof system; nothing was changed |

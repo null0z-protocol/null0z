@@ -49,12 +49,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "allocator-api2"
-version = "0.2.22"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -383,22 +377,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
-name = "equivalent"
-version = "1.0.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
-
-[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
-
-[[package]]
-name = "foldhash"
-version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forks"
@@ -473,17 +455,6 @@ version = "0.1.0"
 dependencies = [
  "cshake",
  "keccak",
-]
-
-[[package]]
-name = "hashbrown"
-version = "0.17.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
-dependencies = [
- "allocator-api2",
- "equivalent",
- "foldhash",
 ]
 
 [[package]]
@@ -924,27 +895,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "p3-bus"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b56734b88bf853b3b57b370a505cb03cf6501e36ee616e5b6febc83962b87875"
-dependencies = [
- "hashbrown",
- "num-bigint 0.5.1",
- "p3-air",
- "p3-challenger",
- "p3-field",
- "p3-lookup",
- "p3-maybe-rayon",
- "p3-multilinear-util",
- "p3-security",
- "p3-sumcheck",
- "p3-util",
- "serde",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "p3-challenger"
 version = "0.9.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1053,24 +1003,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "p3-lookup"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e5cf7a5d1035ccb913b8600f7784d600dc05ced8af19116b77e64fa4adef8139"
-dependencies = [
- "hashbrown",
- "itertools",
- "num-bigint 0.5.1",
- "p3-air",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "serde",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
 name = "p3-matrix"
 version = "0.9.0-rc.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1123,33 +1055,6 @@ dependencies = [
  "rand",
  "serde",
  "spin",
- "thiserror 2.0.21",
- "tracing",
-]
-
-[[package]]
-name = "p3-multi-stark"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e8fa40e5d330387429f3d834095c5c2adf4ff9f987e8fae369172285b2f9e37a"
-dependencies = [
- "hashbrown",
- "itertools",
- "p3-air",
- "p3-bus",
- "p3-challenger",
- "p3-commit",
- "p3-field",
- "p3-lookup",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-multilinear-util",
- "p3-security",
- "p3-sumcheck",
- "p3-symmetric",
- "p3-util",
- "postcard",
- "serde",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -1413,11 +1318,13 @@ dependencies = [
 name = "proof"
 version = "0.1.0"
 dependencies = [
+ "getrandom",
  "hash",
  "keys",
  "note",
  "p3-air",
  "p3-challenger",
+ "p3-commit",
  "p3-dft",
  "p3-field",
  "p3-goldilocks",
@@ -1425,11 +1332,12 @@ dependencies = [
  "p3-keccak-air",
  "p3-matrix",
  "p3-merkle-tree",
- "p3-multi-stark",
- "p3-sumcheck",
+ "p3-multilinear-util",
  "p3-symmetric",
  "p3-whir",
  "postcard",
+ "rand",
+ "serde",
  "spend",
  "tree",
  "tx",

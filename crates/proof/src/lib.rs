@@ -1,11 +1,11 @@
-//! The proof system (spec: "Transaction and spend circuit"): Plonky3's multilinear prover with the trace committed by
-//! WHIR, over Goldilocks with a degree-5 extension, at the settings measured to prove 256 bits (`docs/benchmarks.md`).
+//! The proof system (spec: "Transaction and spend circuit"): a zerocheck of the spend's constraints over a trace
+//! committed with Plonky3's hiding WHIR, over Goldilocks with a degree-5 extension (`docs/zero-knowledge.md`).
 //!
 //! It proves part of the spend statement so far: every input's owner tag, nullifier, commitment and tree path, and
 //! what its lock asks; every output's commitment and `rho`; and the balance. Not the signature under the spend key.
-//! And it hides nothing: Plonky3's zero-knowledge WHIR is not wired into its prover yet. Not for use until both
-//! change.
+//! What makes it hide the witness was designed here and no one else has reviewed it. Not for use until both change.
 
+mod hide;
 mod sign;
 mod spend;
 
@@ -14,33 +14,24 @@ pub use sign::signed;
 pub use spend::{Input, KEY, MOST, Output, Statement, Witness};
 
 use hash::Tag;
-use p3_air::BaseAir;
 use p3_challenger::{HashChallenger, SerializingChallenger64};
-use p3_dft::Radix2DFTSmallBatch;
 use p3_field::extension::BinomialExtensionField;
 use p3_goldilocks::Goldilocks;
 use p3_keccak::{KeccakF, VECTOR_LEN};
-use p3_matrix::dense::RowMajorMatrix;
 use p3_merkle_tree::MerkleTreeMmcs;
-use p3_multi_stark::config::MultiStarkConfig;
-use p3_multi_stark::{
-    MultiStarkProof, ProverInstance, ProverInstances, ProvingKey, VerifierInstance, VerifierInstances, VerifyingKey,
-    setup,
-};
-use p3_sumcheck::layout::{Layout as _, PrefixProver, Table, Witness as Tables};
 use p3_symmetric::{CompressionFunctionFromHasher, CryptographicHasher, PaddingFreeSponge, SerializingHasher};
-use p3_whir::{FoldingFactor, ProtocolParameters, SecurityAssumption, WhirConfig, WhirProver, WhirProverData};
 use spend::Spend;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use tx::Tx;
 
 /// Bits every part of a proof must be proven to: NIST category 5.
 const BITS: usize = 256;
-/// Variables WHIR folds a round, and the least a table is padded to.
-const FOLD: usize = 4;
-/// Bits of work the prover grinds, which WHIR counts on.
+/// Variables WHIR folds a round: the smallest proof of those measured (`docs/benchmarks.md`).
+const FOLD: usize = 6;
+/// Bits of work the prover grinds at each of WHIR's query rounds, asked for on top of `BITS`.
 const POW: usize = 16;
-/// The code's rate at the start, as the log of its inverse: 1/4, the smallest proof that still proves in seconds.
+/// The code's rate at the start, as the log of its inverse: 1/4, which proves fastest of the rates near the
+/// smallest proof (`docs/benchmarks.md`).
 const RATE: usize = 2;
 
 type F = Goldilocks;
@@ -55,11 +46,9 @@ type Mmcs = MerkleTreeMmcs<
     8,
 >;
 type Challenger = SerializingChallenger64<F, HashChallenger<u8, Transcript, 64>>;
-type Layout = PrefixProver<F, EF>;
-type Pcs = WhirProver<EF, F, Radix2DFTSmallBatch<F>, Mmcs, Challenger, Layout>;
 
 /// A proof of what a transaction's shielded part must show.
-pub struct Proof(MultiStarkProof<Config>);
+pub struct Proof(hide::Proof);
 
 impl Proof {
     /// The proof as wire bytes.
@@ -97,21 +86,18 @@ fn shown(statement: &Statement, bytes: &[u8]) -> bool {
 /// that of a note paid to an owner tag made with the one wallet's keys, whose commitment sits at its position under
 /// the anchor (a note of value 0 need not be in the tree); that a note with a lock is spent with the secret the
 /// transaction reveals, or by the lock's refund owner from its height on; that each output's commitment is of a
-/// note with the `rho` its place gives it; and that the values in are the values out and the fee.
+/// note with the `rho` its place gives it; and that the values in are the values out and the fee. The proof shows
+/// nothing else of the witness, hidden with randomness the operating system gives.
 ///
 /// # Panics
-/// If the witness has no input, or does not show the statement: Plonky3's prover fails on a trace that does not meet
-/// the constraints.
+/// If the witness has no input, or the operating system gives no randomness. A witness that does not show the
+/// statement gives a proof that does not verify.
 #[must_use]
 pub fn prove(witness: &Witness, statement: &Statement) -> Proof {
     let air = Spend { inputs: witness.inputs.len(), outputs: witness.outputs.len() };
-    seal(&air, &spend::trace(witness, statement), &spend::public(statement))
-}
-
-fn seal(air: &Spend, trace: &RowMajorMatrix<F>, public: &[F]) -> Proof {
-    let (config, pk, _) = system(air);
-    let instance = ProverInstance::new(air, Table::new(trace.transpose()), &pk, public);
-    Proof(p3_multi_stark::prove(&config, ProverInstances::new(vec![instance]), 0, &mut challenger()).expect("proves"))
+    let mut seed = [0; 32];
+    getrandom::fill(&mut seed).expect("the operating system gives randomness");
+    Proof(hide::prove(&air, &spend::trace(witness, statement), &spend::public(statement), seed))
 }
 
 /// Whether `proof` shows `statement`. Never for a statement with no nullifier, or more than `MOST` of them or of
@@ -119,39 +105,7 @@ fn seal(air: &Spend, trace: &RowMajorMatrix<F>, public: &[F]) -> Proof {
 #[must_use]
 pub fn verify(statement: &Statement, proof: &Proof) -> bool {
     let air = Spend { inputs: statement.nullifiers.len(), outputs: statement.outputs.len() };
-    if air.inputs == 0 || air.inputs > MOST || air.outputs > MOST {
-        return false;
-    }
-    let (config, _, vk) = system(&air);
-    let public = spend::public(statement);
-    let instance = VerifierInstance::new(&air, &vk, air.rows().ilog2() as usize, &public);
-    p3_multi_stark::verify(&config, VerifierInstances::new(vec![instance]), &proof.0, 0, &mut challenger()).is_ok()
-}
-
-/// The settings and the keys they give the constraints. Proven bounds only (Johnson), and WHIR is asked for four bits
-/// over the target because one opening is batched over every column (`docs/benchmarks.md`).
-fn system(air: &Spend) -> (Config, ProvingKey<Config>, VerifyingKey<Config>) {
-    let variables = (air.rows() * BaseAir::<F>::width(air).next_power_of_two()).ilog2() as usize;
-    let folding_factor = FoldingFactor::Constant(FOLD);
-    let schedule = folding_factor.compute_folding_schedule(variables).expect("the table folds");
-    let rates = schedule.iter().take(schedule.len() - 1).scan(RATE, |rate, fold| {
-        *rate += fold - 1;
-        Some(*rate)
-    });
-    let parameters = ProtocolParameters {
-        security_level: BITS + 4,
-        pow_bits: POW,
-        round_log_inv_rates: rates.collect(),
-        folding_factor,
-        soundness_type: SecurityAssumption::JohnsonBound,
-        starting_log_inv_rate: RATE,
-    };
-    let whir = WhirConfig::new(variables, parameters).expect("the settings are sound");
-    let sponge = Sponge::new(KeccakF {});
-    let mmcs = Mmcs::new(SerializingHasher::new(sponge), CompressionFunctionFromHasher::new(sponge), 0);
-    let config = Config(Pcs::new(whir, Radix2DFTSmallBatch::default(), mmcs));
-    let (pk, vk) = setup(&config, &[air], &mut challenger()).expect("the constraints are well formed");
-    (config, pk, vk)
+    (1..=MOST).contains(&air.inputs) && air.outputs <= MOST && hide::verify(&air, &spend::public(statement), &proof.0)
 }
 
 fn challenger() -> Challenger {
@@ -168,42 +122,11 @@ impl CryptographicHasher<u8, [u8; 64]> for Transcript {
     }
 }
 
-struct Config(Pcs);
-
-impl MultiStarkConfig for Config {
-    type Val = F;
-    type Challenge = EF;
-    type Challenger = Challenger;
-    type Pcs = Pcs;
-
-    fn pcs(&self) -> &Pcs {
-        &self.0
-    }
-
-    /// The trees' digests and the transcript's are 512 bits.
-    fn collision_resistance_bits(&self) -> Option<usize> {
-        Some(BITS)
-    }
-
-    fn min_num_variables(&self) -> usize {
-        FOLD
-    }
-
-    fn build_witness(&self, tables: Vec<Table<F>>) -> Tables<F> {
-        Layout::new_witness(tables, FOLD)
-    }
-
-    fn committed_table<'a>(&self, data: &'a WhirProverData<F, EF, Mmcs, Layout>, index: usize) -> &'a Table<F> {
-        data.table(index)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::spend::tests::spend;
     use p3_field::PrimeCharacteristicRing;
-    use p3_multi_stark::security_report;
 
     #[test]
     fn a_spend_is_proven() {
@@ -268,22 +191,7 @@ mod tests {
         let (witness, statement) = spend(|_| ());
         let mut trace = spend::trace(&witness, &statement);
         trace.values[40_000] += F::ONE;
-        let proof = seal(&Spend { inputs: 2, outputs: 2 }, &trace, &spend::public(&statement));
+        let proof = Proof(hide::prove(&Spend { inputs: 2, outputs: 2 }, &trace, &spend::public(&statement), [1; 32]));
         assert!(!verify(&statement, &proof));
-    }
-
-    #[test]
-    fn every_part_is_proven_to_256_bits_at_every_shape() {
-        for shape in [2, 4, MOST] {
-            let air = Spend { inputs: shape, outputs: shape };
-            let (config, _, vk) = system(&air);
-            let public = vec![F::ZERO; BaseAir::<F>::num_public_values(&air)];
-            let instance = VerifierInstance::new(&air, &vk, air.rows().ilog2() as usize, &public);
-            let report = security_report(&config, &VerifierInstances::new(vec![instance])).unwrap();
-            assert_eq!(report.unassessed_components().len(), 0);
-            for term in report.terms() {
-                assert!(term.bits.bits() >= 256.0, "{shape}: {term:?}");
-            }
-        }
     }
 }

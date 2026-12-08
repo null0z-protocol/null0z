@@ -35,10 +35,6 @@ criteria = "safe-to-deploy"
 version = "1.1.5"
 criteria = "safe-to-deploy"
 
-[[exemptions.allocator-api2]]
-version = "0.2.22"
-criteria = "safe-to-deploy"
-
 [[exemptions.arrayvec]]
 version = "0.7.9"
 criteria = "safe-to-deploy"
@@ -147,10 +143,6 @@ criteria = "safe-to-deploy"
 version = "1.19.0"
 criteria = "safe-to-deploy"
 
-[[exemptions.equivalent]]
-version = "1.0.3"
-criteria = "safe-to-deploy"
-
 [[exemptions.find-msvc-tools]]
 version = "0.1.17"
 criteria = "safe-to-deploy"
@@ -173,10 +165,6 @@ criteria = "safe-to-deploy"
 
 [[exemptions.glob]]
 version = "0.3.4"
-criteria = "safe-to-deploy"
-
-[[exemptions.hashbrown]]
-version = "0.17.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.hax-lib]]
@@ -315,10 +303,6 @@ criteria = "safe-to-deploy"
 version = "0.9.0-rc.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.p3-bus]]
-version = "0.9.0-rc.2"
-criteria = "safe-to-deploy"
-
 [[exemptions.p3-challenger]]
 version = "0.9.0-rc.2"
 criteria = "safe-to-deploy"
@@ -347,10 +331,6 @@ criteria = "safe-to-deploy"
 version = "0.9.0-rc.2"
 criteria = "safe-to-deploy"
 
-[[exemptions.p3-lookup]]
-version = "0.9.0-rc.2"
-criteria = "safe-to-deploy"
-
 [[exemptions.p3-matrix]]
 version = "0.9.0-rc.2"
 criteria = "safe-to-deploy"
@@ -364,10 +344,6 @@ version = "0.9.0-rc.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.p3-merkle-tree]]
-version = "0.9.0-rc.2"
-criteria = "safe-to-deploy"
-
-[[exemptions.p3-multi-stark]]
 version = "0.9.0-rc.2"
 criteria = "safe-to-deploy"
 

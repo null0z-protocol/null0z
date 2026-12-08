@@ -369,3 +369,39 @@ What it shows:
   trace is 4,077 columns, just under the 4,096 where the committed table doubles: the signature's columns must
   go in a table of their own or reuse these.
 - Verifying includes building the verifier's keys each time; a node would build them once per shape.
+
+## The spend proof with zero knowledge (2026-12-08)
+
+The circuit above under the hiding prover of `crates/proof/src/hide.rs` (`zero-knowledge.md`): the committed table
+is 4,096 columns by the rows (2^24 values at 2 in, 2 out, with 64 spare rows), opened at 25 points. Single runs,
+this desktop, 16 threads, optimized test build. "Count" is Plonky3's `hiding_base_case_security_report`, round by
+round, which upstream calls diagnostic and not a certificate.
+
+| Bound | Level | Fold | Rate | Mask rate | Mask length | Proof | Prove | Verify | Count |
+|---|---|---|---|---|---|---|---|---|---|
+| Johnson | 260 | 4 | 1/4 | 1/2 | 4 | 3.95 MB | 6.0 s | 0.23 s | 197.6 |
+| Unique  | 276 | 4 | 1/4 | 1/2 | 4 | 5.65 MB | 6.4 s | 0.32 s | 260.3 |
+| Unique  | 276 | 6 | 1/4 | 1/4 | 4 | 4.43 MB | 5.7 s | 0.11 s | 260.3 |
+| **Unique** | **272** | **6** | **1/4** | **1/4** | **4** | **4.39 MB** | **5.2 s** | **0.11 s** | **256.28** |
+| Unique  | 272 | 6 | 1/4 | 1/8 | 4 | 4.38 MB | 6.4 s | 0.08 s | 256.28 |
+| Unique  | 272 | 6 | 1/8 | 1/4 | 4 | 4.38 MB | 8.1 s | 0.11 s | 256.6 |
+| Unique  | 272 | 6 | 1/2 | 1/4 | 4 | 4.59 MB | 4.4 s | 0.13 s | 256.5 |
+| Unique  | 272 | 5 | 1/4 | 1/4 | 4 | 4.63 MB | 5.8 s | 0.14 s | 256.28 |
+| Unique  | 272 | 7 | 1/4 | 1/4 | 4 | 5.95 MB | 5.4 s | 0.19 s | 256.5 |
+| Unique  | 272 | 6 | 1/4 | 1/4 | 3 | 4.37 MB | 5.2 s | 0.11 s | 256.28 |
+
+The row in bold is what the crate uses. At 16 in, 16 out (2^27 values, 31 points) it gives 6.10 MB, 77 s to prove
+and 0.2 s to verify.
+
+What it shows:
+
+- **A private proof is 4.4 MB, not the 2 MB estimated on 2026-12-06.** That estimate ran the hiding commitment at
+  the Johnson bound and read the plain commitment's report. The hiding commitment's own count at that bound is
+  197.6 bits there, and over levels 260 to 272, both folds and mask codes from length 4 at rate 1/4 to length 64
+  at rate 1/256 it never passes 230: the list terms of the hiding part run out of field (2^320). Only unique
+  decoding reaches 256, at level 272, and unique decoding needs about twice the queries.
+- Of the 4.39 MB, 4.05 MB is the commitment's opening and 0.33 MB the 8,192 values the zerocheck ends in.
+- Nothing among the settings moves the size by more than a few percent from the bold row except the level.
+- Proving is no slower than without hiding (5.2 s against 4.6 s); verifying is the same.
+- A 20 MB block holds 4 such proofs. Smaller would need a lower level, a larger extension field with the Johnson
+  bound (not tried: Plonky3 has no larger extension of Goldilocks), or another proof system.

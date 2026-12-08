@@ -50,6 +50,9 @@ const SHARED: usize = MIDS + 2;
 const INPUT: usize = 6 + DEPTH;
 /// The most inputs, and the most outputs, a proof is made for.
 pub const MOST: usize = 16;
+/// Rows at the trace's end that no constraint holds on: the proof fills them with what hides the rest
+/// (`docs/zero-knowledge.md`).
+pub(crate) const SPARE: usize = 64;
 
 /// The columns after Keccak's.
 #[rustfmt::skip]
@@ -236,10 +239,10 @@ enum Kind {
 }
 
 impl Spend {
-    /// Rows of the trace: the power of two that holds every permutation and at least one more.
+    /// Rows of the trace: the power of two that holds every permutation, at least one more, and the spare rows.
     #[must_use]
     pub fn rows(&self) -> usize {
-        (NUM_ROUNDS * (SHARED + INPUT * self.inputs + 2 * self.outputs + 1)).next_power_of_two()
+        (NUM_ROUNDS * (SHARED + INPUT * self.inputs + 2 * self.outputs + 1) + SPARE).next_power_of_two()
     }
 
     /// What the permutation at `index` is for, and which input or output it belongs to.
@@ -260,7 +263,7 @@ impl Spend {
     }
 
     /// The fixed columns at `row`.
-    fn fixed<F: PrimeCharacteristicRing>(&self, row: usize) -> Vec<F> {
+    pub(crate) fn fixed<F: PrimeCharacteristicRing>(&self, row: usize) -> Vec<F> {
         use Kind::{Cm, CmEnd, Inner, InnerEnd, Key, Late, Nf, Node, Out, OutEnd, Owner, OwnerEnd, Rest};
         let (index, round) = (row / NUM_ROUNDS, row % NUM_ROUNDS);
         let ((kind, slot), (next, _)) = (self.step(index), self.step(index + 1));
@@ -752,7 +755,9 @@ pub struct Output {
 pub fn trace(witness: &Witness, statement: &Statement) -> RowMajorMatrix<Goldilocks> {
     let air = Spend { inputs: witness.inputs.len(), outputs: witness.outputs.len() };
     let steps = steps(witness, statement.not_before);
-    let keccak = generate_trace_rows::<Goldilocks>(steps.iter().map(|step| step.input).collect(), 0);
+    let mut taken: Vec<[u64; 25]> = steps.iter().map(|step| step.input).collect();
+    taken.resize(air.rows() / NUM_ROUNDS, [0; 25]);
+    let keccak = generate_trace_rows::<Goldilocks>(taken, 0);
     let state: Vec<u8> = steps[SHARED].input.iter().flat_map(|lane| lane.to_le_bytes()).collect();
     let (mut sum, mut values) = ([0i64; VALUE], Vec::with_capacity(air.rows() * at::WIDTH));
     for (row, i) in keccak.values.chunks(NUM_KECCAK_COLS).zip(0..) {
@@ -779,15 +784,17 @@ pub fn trace(witness: &Witness, statement: &Statement) -> RowMajorMatrix<Goldilo
             *sum += sign * limb;
         }
     }
-    // The carries of the balance, in the first bits of the last row.
+    // The carries of the balance, in the first bits of the last row, and of the last before the spare rows.
     let (t_in, out) =
         (statement.t_in.to_le_bytes(), (u128::from(statement.t_out) + u128::from(statement.fee)).to_le_bytes());
-    let (last, mut carry) = (values.len() - at::WIDTH + at::BLOCK, 0);
+    let (last, mut carry) = ([SPARE, 0].map(|spare| (air.rows() - spare - 1) * at::WIDTH + at::BLOCK), 0);
     let ends = sum.iter().zip(wide(&t_in)).zip(wide(&out));
     for (limb, ((sum, t_in), out)) in ends.enumerate().take(VALUE - 1) {
         carry = (carry + sum + t_in - out) >> 16;
         for bit in 0..6 {
-            values[last + 6 * limb + bit] = Goldilocks::from_bool((carry + 32) >> bit & 1 == 1);
+            for last in last {
+                values[last + 6 * limb + bit] = Goldilocks::from_bool((carry + 32) >> bit & 1 == 1);
+            }
         }
     }
     RowMajorMatrix::new(values, at::WIDTH)
@@ -1156,16 +1163,21 @@ pub(crate) mod tests {
         assert_eq!(broken(&wrapped, &statement), [LAST]);
     }
 
+    /// `spend`, padded to `shape` inputs and outputs with ones of value 0.
+    pub(crate) fn padded(shape: usize) -> (Witness, Statement) {
+        spend(|witness| {
+            for n in 2..u8::try_from(shape).unwrap() {
+                let dummy = Input { value: 0, rho: [60 + n; 64], lock: None, paid_to: None, ..witness.inputs[1] };
+                witness.inputs.push(dummy);
+                witness.outputs.push(Output { value: 0, inner: [n; 64] });
+            }
+        })
+    }
+
     #[test]
     fn a_spend_is_padded_to_the_larger_shapes() {
         for shape in [4, MOST] {
-            let (witness, statement) = spend(|witness| {
-                for n in 2..u8::try_from(shape).unwrap() {
-                    let dummy = Input { value: 0, rho: [60 + n; 64], lock: None, paid_to: None, ..witness.inputs[1] };
-                    witness.inputs.push(dummy);
-                    witness.outputs.push(Output { value: 0, inner: [n; 64] });
-                }
-            });
+            let (witness, statement) = padded(shape);
             let air = Spend { inputs: shape, outputs: shape };
             let report = check_all_constraints(&air, &trace(&witness, &statement), &public(&statement), None);
             assert_eq!(report.failures.len(), 0, "{shape}");

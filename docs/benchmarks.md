@@ -405,3 +405,30 @@ What it shows:
 - Proving is no slower than without hiding (5.2 s against 4.6 s); verifying is the same.
 - A 20 MB block holds 4 such proofs. Smaller would need a lower level, a larger extension field with the Johnson
   bound (not tried: Plonky3 has no larger extension of Goldilocks), or another proof system.
+
+## The level against the size (2026-12-08)
+
+The owner asked for faster and lighter payments. The real spend proof, 2 inputs and 2 outputs, fold 6, 512-bit
+tree hashes, single runs on the same machine while another program mined on one thread. "Count" is upstream's own
+of its hiding commitment.
+
+| Level | Regime | Rate | Count | Proof | Prove | Verify |
+|---|---|---|---|---|---|---|
+| 256 | unique decoding | 1/4 | 256.3 | 4.38 MB | 5.4 s | 106 ms |
+| 256 | unique decoding | 1/2 | 256.5 | 4.58 MB | 4.8 s | 124 ms |
+| 256 | Johnson | 1/4 | 229.4 (short of it) | 2.43 MB | 5.0 s | 57 ms |
+| 192 | unique decoding | 1/4 | 192.5 | 3.47 MB | 5.4 s | 72 ms |
+| **192** | **Johnson** | **1/4** | **195.5** | **1.88 MB** | **5.2 s** | **45 ms** |
+| 192 | Johnson | 1/2 | 192.3 | 2.22 MB | 4.2 s | 46 ms |
+| 192 | Johnson | 1/8 | 195.7 | 1.76 MB | 7.4 s | 40 ms |
+| 192 | Johnson, fold 4 | 1/4 | 179.6 (short of it) | 2.24 MB | 6.4 s | 48 ms |
+| 128 | unique decoding | 1/4 | 128.8 | 2.45 MB | 5.1 s | 40 ms |
+| 128 | Johnson | 1/4 | 130.3 | 1.43 MB | 5.2 s | 24 ms |
+| 128 | Johnson, 256-bit tree hashes | 1/4 | 130.3 | 1.20 MB | 5.2 s | 24 ms |
+
+- **The level sets the size and nothing else does much.** The bold row is the setting taken (provisional): 1.87 MB
+  as built, 2.37 MB and 64 s at 16 inputs and 16 outputs. A 20 MB block holds 10.
+- **No setting makes proving faster.** It is about 5 s at every level: the time goes into the table (its
+  commitment and the sumcheck), not the queries. Built for processors with AVX2 (`-C target-cpu=x86-64-v3`) it is
+  4.5 s, about a sixth less; not taken, since the programs would then not start on older and cheaper processors.
+  Faster needs a smaller table, which is work on the circuit.

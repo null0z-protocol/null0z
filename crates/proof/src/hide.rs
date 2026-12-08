@@ -358,9 +358,9 @@ fn transcript(air: &Spend, public: &[F]) -> Challenger {
     challenger
 }
 
-/// The commitment's settings for a table of `rows`. Unique decoding, where no list of near codewords enters the
-/// count, and a level of the target and the work ground: what the commitment's own count gives 256 bits at
-/// (`docs/zero-knowledge.md`).
+/// The commitment's settings for a table of `rows`. The Johnson bound, proven with no conjecture, and a level of
+/// the target and the work ground: what the commitment's own count gives the target at (`docs/zero-knowledge.md`).
+/// At 256 bits only unique decoding reaches the target in this field, with twice the queries.
 fn settings(rows: usize) -> ZkWhirConfig<EF, F, Challenger> {
     let variables = COLUMNS + rows.ilog2() as usize;
     let folding_factor = FoldingFactor::Constant(FOLD);
@@ -374,7 +374,7 @@ fn settings(rows: usize) -> ZkWhirConfig<EF, F, Challenger> {
         pow_bits: POW,
         round_log_inv_rates: rates.collect(),
         folding_factor,
-        soundness_type: SecurityAssumption::UniqueDecoding,
+        soundness_type: SecurityAssumption::JohnsonBound,
         starting_log_inv_rate: RATE,
     };
     let hiding = ZkParameters { ell_zk: 4, mask_log_inv_rate: 2 };
@@ -553,11 +553,17 @@ mod tests {
 
     /// The count is Plonky3's own of its hiding commitment, which it calls a diagnostic and not a certificate.
     #[test]
-    fn the_commitment_counts_256_bits_at_every_shape() {
+    fn the_commitment_counts_the_target_at_every_shape() {
         for shape in [1, 2, 4, 8, MOST] {
             let rows = Spend { inputs: shape, outputs: shape }.rows();
             let report = settings(rows).hiding_base_case_security_report();
-            assert!(report.round_by_round.bits.is_some_and(|bits| bits >= 256.0), "{shape}: {report:?}");
+            assert!(
+                report
+                    .round_by_round
+                    .bits
+                    .is_some_and(|bits| u32::try_from(BITS).is_ok_and(|target| bits >= f64::from(target))),
+                "{shape}: {report:?}"
+            );
             assert!(settings(rows).validate_initial_claims(1 + 2 * rows.ilog2() as usize).is_ok(), "{shape}");
         }
     }

@@ -91,14 +91,14 @@ That is Plonky3's, at these settings:
 
 | Setting | Value |
 |---|---|
-| Soundness | unique decoding (proven; no list of near codewords enters the count) |
-| Level asked for | 272: the 256-bit target and the 16 bits of work ground at each query round |
+| Soundness | the Johnson bound (proven, no conjecture). Until 2026-12-08 unique decoding at level 272, for 256 bits |
+| Level asked for | 208: the 192-bit target and the 16 bits of work ground at each query round |
 | Rate | 1/4 at the start |
 | Folding | 6 variables a round |
 | Mask code | rate 1/4, message length 4 |
 
-Plonky3's own count of its hiding commitment (`hiding_base_case_security_report`, round by round) reads 256.28 bits
-at every shape, and a test holds it there (`the_commitment_counts_256_bits_at_every_shape`). **Upstream calls this
+Plonky3's own count of its hiding commitment (`hiding_base_case_security_report`, round by round) reads 195.47 bits or more
+at every shape, and a test holds it there (`the_commitment_counts_the_target_at_every_shape`). **Upstream calls this
 count diagnostic: "it neither rejects the configuration nor certifies the compiled PCS or the preceding hiding
 reductions."** It is the best count there is, not a certificate. The same test checks that `1 + 2n` opening
 points are within what the settings allow at each shape.
@@ -176,6 +176,9 @@ Measured on this desktop (16 threads, optimized test build), 2 inputs and 2 outp
 | Proof | 1.03 MB | 4.39 MB |
 | Proving | 4.6 s | 5.2 s |
 | Verifying | 0.12 s | 0.11 s |
+
+(The table is at the 256-bit level, as first built. At 192 bits, the setting since 2026-12-08, the proof is
+1.87 MB, 4.9 s to prove and 0.04 s to verify, 2.37 MB at the largest shape, and a block holds about 10.)
 
 Of the 4.39 MB, 4.05 MB is the commitment's opening and 0.33 MB the 8,192 shown values. A 20 MB block holds about
 4 such payments, where the spec had hoped for 18. The largest shape (16 in, 16 out) is 6.10 MB, 77 s to prove and

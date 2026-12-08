@@ -25,8 +25,10 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use tx::Tx;
 use zeroize::Zeroizing;
 
-/// Bits every part of a proof must be proven to: NIST category 5.
-const BITS: usize = 256;
+/// Bits every part of a proof must be proven to: NIST category 3. Provisional (2026-12-08): the owner asked for
+/// lighter payments, and at 256 a proof is 4.39 MB where at 192 it is 1.88 MB (`docs/benchmarks.md`). The keys,
+/// signatures and hashes stay at category 5.
+const BITS: usize = 192;
 /// Variables WHIR folds a round: the smallest proof of those measured (`docs/benchmarks.md`).
 const FOLD: usize = 6;
 /// Bits of work the prover grinds at each of WHIR's query rounds, asked for on top of `BITS`.

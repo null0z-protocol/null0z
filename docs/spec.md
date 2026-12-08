@@ -12,7 +12,8 @@ A proof-of-work cryptocurrency with:
   transparent pool, public like Bitcoin, is optional (see Transparent pool), so exchanges and auditors can take
   part.
 - NIST category 5 post-quantum security (the level of ML-DSA-87) everywhere consensus or long-term privacy depends
-  on it.
+  on it, but for one number since 2026-12-08: the spend proof's soundness is 192 proven bits (category 3), so that
+  a payment is 1.9 MB and not 4.4 MB. Provisional: the owner asked for lighter payments (Decision log).
 - No elliptic-curve cryptography in any consensus or privacy component.
 
 The chain is a store of value first: slow and as secure as can be made. Payments that feel instant are wanted
@@ -23,7 +24,7 @@ user's own device. There is no delegated or third-party proving.
 
 ## Monetary policy
 
-- 300-second block target (provisional: chosen when proofs were thought to be about 1 MB; they are 4.4 MB with
+- 300-second block target (provisional: chosen when proofs were thought to be about 1 MB; they are 1.9 MB with
   zero knowledge, see Capacity).
   Bitcoin's schedule is kept in time, not in blocks: everything per block is Bitcoin's halved. 25-coin initial
   subsidy, halving every 420,000 blocks (about 4 years), 10^-8 smallest unit, 200-block coinbase maturity (about
@@ -65,9 +66,10 @@ user's own device. There is no delegated or third-party proving.
   root, so the proven floor is 128-bit query security; that the depth-limited cost matches AES-256 rests on
   Grover being the best attack, which the external cryptographers must confirm.
 - The target has two parts, which are not added together. Algebraic soundness: every term of the proof system's
-  report at or above 256 bits. With zero knowledge (2026-12-08) the commitment runs at unique decoding and level
-  272 (the target and 16 bits of work), where Plonky3's count of its hiding commitment reads 256.28; that count is
-  a diagnostic upstream does not certify (`zero-knowledge.md`).
+  report at or above the target: 192 bits since 2026-12-08, 256 before. With zero knowledge the commitment runs
+  at the Johnson bound (proven, no conjecture) and level 208 (the target and 16 bits of work), where Plonky3's
+  count of its hiding commitment reads 195.47; that count is a diagnostic upstream does not certify
+  (`zero-knowledge.md`). At 256 only unique decoding reaches the target in this field, and the proof is 4.39 MB.
   Hashing: SHAKE256 with 512-bit digests, rated at 256 collision bits. A report that adds the hash as a 2^-256
   term reads 255.6; that is the hash's rating counted as a per-query error, and longer digests would not change
   it, because SHAKE256's 512-bit capacity caps collisions at 2^256 queries (`benchmarks.md`).
@@ -339,8 +341,8 @@ audit. The period is a range of places in the tree, and locked notes are left ou
   its first block, so the network depends on some existing, as Bitcoin's and Monero's do. Without pruning, full
   blocks would add about 2.1 TB a year, nearly all of it proofs. Open: the state itself (the nullifier set
   above all) is held in memory and written whole, which needs a database before it is large.
-- Without its proof a 2-input, 2-output transaction is 4,918 B. Its zero-knowledge proof measures 4.39 MB (6.10 MB
-  at 16 and 16; `benchmarks.md`, `zero-knowledge.md`), so a block holds 4 such transactions, or 3 of the largest.
+- Without its proof a 2-input, 2-output transaction is 4,918 B. Its zero-knowledge proof measures 1.87 MB (2.37 MB
+  at 16 and 16; `benchmarks.md`, `zero-knowledge.md`), so a block holds 10 such transactions, or 8 of the largest.
   The signature check is not in the circuit yet and will add to the proving time more than to the size.
 - The nullifier set grows at most ~5.6 GB per year and is never pruned.
 - Validating nodes keep the tree frontier, nullifier set and headers. Archive nodes keep ciphertexts for scanning.
@@ -588,7 +590,7 @@ point). Provisional. What can be traced depends on where the fault was:
 
 1. External cryptographer review of the spec and threat model, including: whether ML-KEM-1024 as standardized in
    FIPS 203 hides which key a ciphertext was made for (key privacy, ANO-CCA), which the privacy of addresses rests
-   on and which is only studied for the earlier Kyber; and the category 5 claim for the proof's soundness.
+   on and which is only studied for the earlier Kyber; and what the proof's soundness (192 proven bits) is worth against a quantum prover.
 2. Prover benchmarks on Plonky3, Binius and Stwo, including ML-DSA-87 verification and proof size.
 3. Reference implementation: a new Rust node. RandomX is used through its reference library behind one small
    wrapper crate (the only crate allowed `unsafe`, for the foreign calls). Monero contributes designs (peer-to-peer
@@ -681,5 +683,6 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | Proof of work stays RandomX on one chain. A block DAG and other work functions were looked at and not taken; the owner wants mining not to be intensive (provisional) | No proof of work is light: the energy follows the coin's value. A DAG needs work that is cheap to check and new rules for notes spent in parallel blocks; merge mining with Monero is what adds almost no energy |
 | 2026-12-08 | Zero knowledge built in the proof: random rows, two masked sumchecks, Plonky3's hiding WHIR (`zero-knowledge.md`). Designed here, not reviewed outside; outside review before mainnet | A coin whose proofs show the notes is not private. `p3-multi-stark` has no zero knowledge, so its part was written again and it is no longer used |
 | 2026-12-08 | The hiding commitment's settings: unique decoding, level 272, fold 6, rate 1/4, mask rate 1/4 and length 4 (provisional, chosen without the owner) | The smallest proof measured at which upstream's own count reads 256 bits (4.39 MB); the Johnson bound never reaches it in this field |
+| 2026-12-08 | The spend proof is proven to 192 bits, not 256: the Johnson bound, level 208, the rest as before (provisional, chosen without the owner, who asked for faster and lighter payments) | A payment is 1.87 MB where it was 4.39 MB, and a 20 MB block holds 10 where it held 4. The cost: forging coins is a category 3 problem, not category 5; keys, signatures, encryption and hashes stay at 5. Going back is `BITS` and one word in `crates/proof`. Proving time is the same at every level (about 5 s) |
 | 2026-12-08 | The prover's randomness is 32 bytes from the operating system, drawn inside `proof::prove` (provisional, chosen without the owner) | Callers stay as they were; a caller cannot pass a weak or repeated seed |
 | 2026-12-08 | OPEN: a private proof is 4.4 MB, so a 20 MB block holds 4 payments' transactions | Owner to choose: larger blocks, a lower proven level, or another proof system; nothing was changed |

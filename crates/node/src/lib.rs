@@ -107,11 +107,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
 
     /// Tries `tries` nonces for the next block of the active chain: the waiting transactions that pay most, the
     /// reward and their fees paid to `to`. If one meets the difficulty the block joins the chain and every peer is
-    /// told. Returns whether one did.
+    /// told. Returns whether one did. `work` is RandomX again, the caller's own: a machine hashes for one thread
+    /// at a time, so each mining thread brings one and the node's stays free to check blocks.
     ///
     /// # Errors
     /// If the operating system gives no randomness or the disk fails.
-    pub fn mine(&self, to: &Address, tries: u64) -> io::Result<bool> {
+    pub fn mine(&self, to: &Address, tries: u64, work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32]) -> io::Result<bool> {
         let forks = lock(&self.forks);
         let (state, height) = (forks.state(), forks.state().height());
         let pay = |fees| Ok::<_, io::Error>(coinbase::pay(height, &[(to.clone(), fees)], *random()?));
@@ -126,7 +127,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         block.header.txs = block.txs_root();
         for nonce in 0..tries {
             block.header.nonce = nonce;
-            let work = (self.work)(&end.key(), &block.header.encode());
+            let work = work(&end.key(), &block.header.encode());
             if chain::meets(&work, difficulty) {
                 let mut forks = lock(&self.forks);
                 let added = forks.add(&block, |_, _| work, now(), &self.proof_ok);
@@ -334,7 +335,7 @@ mod tests {
         let ((a, a_at), (b, _)) = (node("miner", &[]), node("hears", &[]));
         joined(&b, a_at, &b, 0);
         until(|| !lock(&a.peers).is_empty());
-        assert!(a.mine(&MINER, 1).unwrap());
+        assert!(a.mine(&MINER, 1, &a.work).unwrap());
         until(|| b.height() == 1);
     }
 
@@ -362,7 +363,7 @@ mod tests {
         assert_eq!(a.submit(tx, nonce), Ok(()));
         let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK).len();
         until(|| waiting(&b) == 1);
-        assert!(b.mine(&MINER, 1).unwrap());
+        assert!(b.mine(&MINER, 1, &b.work).unwrap());
         until(|| a.height() == 3);
         let forks = lock(&a.forks);
         let block = forks.block(&forks.state().tip()).unwrap();
@@ -394,7 +395,7 @@ mod tests {
         let tx = wallet::prove(tx, 0, &witness);
         link(a_at).send(tx).unwrap();
         until(|| lock(&b.pool).template(tx::BLOCK).len() == 1);
-        assert!(b.mine(&MINER, 1).unwrap());
+        assert!(b.mine(&MINER, 1, &b.work).unwrap());
 
         let (mut theirs, mut paid) = (link(b_at), Ledger::new(Viewer::new(&[6; 32], 1)));
         theirs.follow(&mut paid, now(), |_, _| [0; 32]).unwrap();

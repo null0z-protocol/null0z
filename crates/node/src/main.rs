@@ -77,6 +77,18 @@ fn main() -> io::Result<()> {
                     );
                 }
             });
+        } else {
+            // A node that does not mine says where the chain is and how many peers it has when either changes.
+            scope.spawn(|| {
+                let mut last = (0, 0);
+                loop {
+                    thread::sleep(RATE);
+                    let now = (node.height(), node.status().2);
+                    if std::mem::replace(&mut last, now) != now {
+                        say("chain", &format!("height {}, {} peers", now.0, now.1));
+                    }
+                }
+            });
         }
         node.listen(&listener);
     });

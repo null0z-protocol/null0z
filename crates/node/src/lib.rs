@@ -9,9 +9,13 @@
 //! in the light mode a node checks work with. That is slow, and enough for a test network.
 //!
 //! Each peer has a thread, and the chain is behind one lock, so blocks and transactions are checked one at a
-//! time. A peer that says nothing for `SILENT` is dropped, so each node says it is there every `QUIET`. Not here
-//! yet: choosing peers and finding them, the verification budget, and a pruned node fetching a deep fork from an
-//! archive node.
+//! time. A peer that says nothing for `SILENT` is dropped, so each node says it is there every `QUIET`.
+//!
+//! Nodes find each other (provisional): a node that connects says where it takes connections itself, every node
+//! passes on each such place it had not heard of, and a node with fewer than `WANT` peers joins one it knows of.
+//! Nothing checks that a place named is a node until it is tried, and what a node knows is not kept on disk. Not
+//! here yet: choosing among peers, the verification budget, and a pruned node fetching a deep fork from an archive
+//! node.
 
 use chain::Header;
 use forks::{Forks, Refused};
@@ -24,6 +28,7 @@ use state::{Block, Reject};
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
+use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -32,6 +37,12 @@ use zeroize::Zeroizing;
 
 /// The most peers at once.
 pub const PEERS: usize = 32;
+/// A node with fewer peers than this joins nodes it has heard of. Provisional.
+const WANT: usize = 8;
+/// The most nodes a node remembers hearing of. Provisional.
+const KNOWN: usize = 1_024;
+/// How often a node with fewer than `WANT` peers tries one more.
+const DIAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long a peer may take over the key exchange, or to take what is sent to it.
 const WAIT: Duration = Duration::from_secs(30);
 /// How long a peer may say nothing before it is dropped. Provisional.
@@ -46,8 +57,25 @@ pub struct Node<W, P> {
     /// Locked only after `forks`, or alone.
     pool: Mutex<Mempool>,
     peers: Mutex<Vec<(SocketAddr, Seal, TcpStream)>>,
+    /// Locked alone.
+    book: Mutex<Book>,
+    /// The port it takes connections at, or 0 while it takes none.
+    port: AtomicU16,
+    /// Its own number for as long as it runs, by which it knows a link to itself.
+    id: u64,
     work: W,
     proof_ok: P,
+}
+
+/// The places a node knows nodes take connections at.
+#[derive(Default)]
+struct Book {
+    /// Those it has heard of, at most `KNOWN`.
+    known: Vec<SocketAddr>,
+    /// Those that turned out to be this node.
+    own: Vec<SocketAddr>,
+    /// Each peer that named its place or was joined at it, and the place: these are not joined again.
+    linked: Vec<(SocketAddr, SocketAddr)>,
 }
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync> Node<W, P> {
@@ -57,7 +85,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
     /// As for [`Forks::open`].
     pub fn open(dir: &Path, work: W, proof_ok: P) -> io::Result<Self> {
         let forks = Mutex::new(Forks::open(dir, false, now(), &proof_ok)?);
-        Ok(Node { forks, pool: Mutex::default(), peers: Mutex::default(), work, proof_ok })
+        let (book, port, id) = (Mutex::default(), AtomicU16::new(0), u64::from_le_bytes(*random()?));
+        Ok(Node { forks, pool: Mutex::default(), peers: Mutex::default(), book, port, id, work, proof_ok })
     }
 
     /// The number of blocks in the active chain.
@@ -72,10 +101,33 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         (difficulty, lock(&self.pool).template(usize::MAX).len(), lock(&self.peers).len())
     }
 
-    /// Takes connections for as long as the listener lives, talking to each peer on a thread of its own, and
-    /// tells every peer it is still there every `QUIET`.
+    /// Takes connections for as long as the listener lives, talking to each peer on a thread of its own, tells
+    /// every peer it is still there every `QUIET`, and while it has fewer than `WANT` peers joins a node it has
+    /// heard of every `DIAL`.
     pub fn listen(&self, listener: &TcpListener) {
+        self.port.store(listener.local_addr().map_or(0, |at| at.port()), Relaxed);
         thread::scope(|peers| {
+            peers.spawn(move || {
+                loop {
+                    thread::sleep(DIAL);
+                    if lock(&self.peers).len() >= WANT {
+                        continue;
+                    }
+                    let mut book = lock(&self.book);
+                    let free = |at: &&SocketAddr| !book.linked.iter().any(|(_, place)| place == *at);
+                    let Some(next) = book.known.iter().find(free).copied() else { continue };
+                    book.linked.push((next, next));
+                    drop(book);
+                    peers.spawn(move || {
+                        // A place that takes no connection is forgotten until a node names it again.
+                        match TcpStream::connect_timeout(&next, WAIT) {
+                            Ok(stream) => _ = self.talk(stream, true),
+                            Err(_) => lock(&self.book).known.retain(|at| *at != next),
+                        }
+                        lock(&self.book).linked.retain(|(peer, _)| *peer != next);
+                    });
+                }
+            });
             peers.spawn(|| {
                 loop {
                     thread::sleep(QUIET);
@@ -90,7 +142,31 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
 
     /// Connects to the node at `to` and talks to it until the link ends. Returns why it ended.
     pub fn connect(&self, to: impl ToSocketAddrs) -> io::Error {
-        TcpStream::connect(to).map_or_else(|e| e, |stream| self.talk(stream, true))
+        let (stream, at) =
+            match TcpStream::connect(to).and_then(|stream| Ok((stream.try_clone()?, stream.peer_addr()?))) {
+                Ok(joined) => joined,
+                Err(e) => return e,
+            };
+        lock(&self.book).linked.push((at, at));
+        let end = self.talk(stream, true);
+        lock(&self.book).linked.retain(|(peer, _)| *peer != at);
+        end
+    }
+
+    /// Remembers the places of `named` it had not heard of and tells every peer but the one at `from` of them.
+    fn learn(&self, named: &[SocketAddr], from: SocketAddr) {
+        let mut book = lock(&self.book);
+        let mut fresh = vec![];
+        for at in named {
+            if book.known.len() < KNOWN && !book.known.contains(at) && !book.own.contains(at) {
+                book.known.push(*at);
+                fresh.push(*at);
+            }
+        }
+        drop(book);
+        if !fresh.is_empty() {
+            self.send(|to| *to != from, &Message::Peers(fresh).encode());
+        }
     }
 
     /// Takes a transaction stamped with `nonce` into the mempool and sends it to every peer.
@@ -168,6 +244,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
             }
         };
         lock(&self.peers).retain(|(peer, ..)| *peer != at);
+        lock(&self.book).linked.retain(|(peer, _)| *peer != at);
         end
     }
 
@@ -191,6 +268,19 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         peers.push((at, seal, stream.try_clone()?));
         drop(peers);
         self.send(|to| *to == at, &ask.encode());
+        let (port, book) = (self.port.load(Relaxed), lock(&self.book));
+        let known: Vec<SocketAddr> =
+            book.known.iter().rev().filter(|place| **place != at).take(peer::NAMED).copied().collect();
+        drop(book);
+        if connected && port != 0 {
+            self.send(|to| *to == at, &Message::At(port, self.id).encode());
+        }
+        if !known.is_empty() {
+            self.send(|to| *to == at, &Message::Peers(known).encode());
+        }
+        if connected {
+            self.learn(&[at], at);
+        }
         Ok((at, peer, open))
     }
 
@@ -199,11 +289,36 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
     /// no stamp, a proof that does not check or a signature that is not its owner's.
     fn heard(&self, at: SocketAddr, peer: &mut Peer, open: &mut Open, stream: &mut TcpStream) -> io::Result<()> {
         let message = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
-        if matches!(message, Message::Tx(..)) {
-            return match self.take(message, |to| *to != at) {
-                Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
-                _ => Ok(()),
-            };
+        match message {
+            Message::Tx(..) => {
+                return match self.take(message, |to| *to != at) {
+                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
+                    _ => Ok(()),
+                };
+            }
+            Message::At(port, id) => {
+                let place = SocketAddr::new(at.ip(), port);
+                if id == self.id {
+                    let mut book = lock(&self.book);
+                    book.known.retain(|known| *known != place);
+                    book.own.push(place);
+                    return Err(ErrorKind::ConnectionRefused.into());
+                }
+                let mut book = lock(&self.book);
+                // Two nodes that joined each other at once keep one link: the one the smaller number made.
+                if id > self.id && book.linked.iter().any(|(_, linked)| *linked == place) {
+                    return Err(ErrorKind::ConnectionRefused.into());
+                }
+                book.linked.push((at, place));
+                drop(book);
+                self.learn(&[place], at);
+                return Ok(());
+            }
+            Message::Peers(named) => {
+                self.learn(&named, at);
+                return Ok(());
+            }
+            _ => {}
         }
         let mut forks = lock(&self.forks);
         let before = forks.state().tip();
@@ -421,6 +536,17 @@ mod tests {
         until(|| lock(&a.peers).len() == 2);
         thread::sleep(2 * SILENT);
         assert_eq!((lock(&a.peers).len(), lock(&b.peers).len()), (1, 1), "the node that says it is there stays");
+    }
+
+    #[test]
+    fn nodes_that_join_one_node_find_each_other_and_a_node_knows_itself() {
+        let ((a, a_at), (b, _), (c, _)) = (node("find-a", &[]), node("find-b", &[]), node("find-c", &[]));
+        joined(&b, a_at, &b, 0);
+        joined(&c, a_at, &c, 0);
+        until(|| [&a, &b, &c].iter().all(|node| lock(&node.peers).len() == 2));
+        a.connect(a_at);
+        until(|| lock(&a.book).own == [a_at] && lock(&a.peers).len() == 2);
+        assert!(!lock(&a.book).known.contains(&a_at));
     }
 
     #[test]

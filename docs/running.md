@@ -14,6 +14,11 @@ pay, `s` sent, `r` received, `q` stop and close. Everything it keeps is in
 the directory `data`; `data\words` is the 24 words in plain text, so keep a copy and let nobody read it. The rest
 of this page is the same things by hand.
 
+To join other computers, write their addresses in the file `data\peers`, one a line (`192.168.1.20:18444`), and
+start again. One is enough: nodes tell each other of the rest. Your node takes connections on port 18444, and
+Windows may ask once whether to allow that. Computers on other networks reach yours only if your router sends
+that port to it.
+
 ## Build
 
 Rust, a C compiler and CMake are needed (RandomX is C++).
@@ -70,7 +75,10 @@ address, or several with commas between; one honest node among them is enough. A
 Each takes the words on standard input except `check`, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.
 The fee is the fee of the transaction's shape and is printed before proving.
 
+A node named on the command line is tried again every 30 seconds while the link is down. Nodes tell each other
+where they take connections, so a node told of one finds the others.
+
 ## Not built yet
 
-Savings and recovery commands, swaps, mining in RandomX's fast mode, finding peers without being told their
-addresses. A disclosure opens a note the wallet still holds, not one it has spent.
+Savings and recovery commands, swaps, mining in RandomX's fast mode, a first node everyone can find (someone
+must run one at a known address), keeping the list of nodes on disk. A disclosure opens a note the wallet still holds, not one it has spent.

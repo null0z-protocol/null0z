@@ -17,12 +17,17 @@ use hash::Digest;
 use state::Block;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
+use std::net::{Ipv6Addr, SocketAddr};
 use tx::Tx;
 
 /// The most headers in one message.
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
 /// The most blocks a node names to say where its chain is: enough for any height.
 const LOCATOR: usize = 64;
+/// The most nodes named in one message.
+pub const NAMED: usize = 32;
+/// A node's address on the wire: 16 bytes, an IPv4 address written as IPv6 writes one, then the port.
+const NODE: usize = 18;
 
 /// A message between two nodes.
 pub enum Message {
@@ -44,6 +49,11 @@ pub enum Message {
     Tx(Box<Tx>, u64),
     /// Nothing to say: the sender is still there. A node drops a peer it hears nothing from.
     Quiet,
+    /// The sender takes connections at this port, and the number is its own for as long as it runs: a node that
+    /// hears its own number has reached itself.
+    At(u16, u64),
+    /// Nodes that take connections, for the receiver to join: at least one, at most `NAMED`.
+    Peers(Vec<SocketAddr>),
 }
 
 impl Message {
@@ -59,6 +69,8 @@ impl Message {
             Message::Missing(id) => (5, id.to_vec()),
             Message::Tx(tx, nonce) => (6, [&nonce.to_le_bytes()[..], &tx.encode()].concat()),
             Message::Quiet => (7, vec![]),
+            Message::At(port, id) => (8, [&port.to_le_bytes()[..], &id.to_le_bytes()].concat()),
+            Message::Peers(nodes) => (9, nodes.iter().flat_map(node).collect()),
         };
         [&[kind][..], &body].concat()
     }
@@ -67,7 +79,7 @@ impl Message {
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Message> {
         let (&kind, body) = b.split_first()?;
-        let (ids, headers) = (body.as_chunks::<64>(), body.as_chunks::<HEADER>());
+        let (ids, headers, nodes) = (body.as_chunks::<64>(), body.as_chunks::<HEADER>(), body.as_chunks::<NODE>());
         Some(match kind {
             0 if ids.1.is_empty() && ids.0.len() <= LOCATOR => Message::GetHeaders(ids.0.to_vec()),
             1 if headers.1.is_empty() && headers.0.len() <= BATCH => {
@@ -82,9 +94,34 @@ impl Message {
                 Message::Tx(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
             }
             7 if body.is_empty() => Message::Quiet,
+            8 => {
+                let (port, id) = body.split_first_chunk()?;
+                Message::At(u16::from_le_bytes(*port), u64::from_le_bytes(id.try_into().ok()?))
+            }
+            9 if nodes.1.is_empty() && (1..=NAMED).contains(&nodes.0.len()) => {
+                Message::Peers(nodes.0.iter().map(named).collect::<Option<_>>()?)
+            }
             _ => return None,
         })
     }
+}
+
+/// A node's address as wire bytes.
+fn node(at: &SocketAddr) -> [u8; NODE] {
+    let ip = match at {
+        SocketAddr::V4(at) => at.ip().to_ipv6_mapped(),
+        SocketAddr::V6(at) => *at.ip(),
+    };
+    std::array::from_fn(|i| if i < 16 { ip.octets()[i] } else { at.port().to_le_bytes()[i - 16] })
+}
+
+/// A node's address from wire bytes, or `None` unless these are the bytes it is written as.
+fn named(b: &[u8; NODE]) -> Option<SocketAddr> {
+    let (ip, port) = b.split_first_chunk::<16>()?;
+    let ip = Ipv6Addr::from(*ip);
+    let at =
+        SocketAddr::new(ip.to_ipv4_mapped().map_or(ip.into(), Into::into), u16::from_le_bytes(port.try_into().ok()?));
+    (node(&at) == *b).then_some(at)
 }
 
 /// Why the conversation with a peer ended.
@@ -145,7 +182,8 @@ impl Peer {
                 self.measure(&[header], forks, now, work)
             }
             // A tip that is known, or will show when the headers are next asked for.
-            (Message::Tip(_) | Message::Quiet, _) => Ok(None),
+            // Or what is no part of the conversation about the chain.
+            (Message::Tip(_) | Message::Quiet | Message::At(..) | Message::Peers(_), _) => Ok(None),
             (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
             (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
                 let mut at = *from;
@@ -405,6 +443,8 @@ mod tests {
             Message::Block(Box::new(block)),
             Message::Missing(id),
             Message::Tx(Box::new(tx), 7),
+            Message::At(18_444, 7),
+            Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),
         ];
         for message in messages {
             let bytes = message.encode();
@@ -418,5 +458,8 @@ mod tests {
         );
         assert!(Message::decode(&Message::Headers(vec![header; BATCH + 1]).encode()).is_none());
         assert!(Message::decode(&Message::GetHeaders(vec![id; LOCATOR + 1]).encode()).is_none());
+        let node: SocketAddr = "10.1.2.3:18444".parse().unwrap();
+        assert!(Message::decode(&Message::Peers(vec![node; NAMED + 1]).encode()).is_none());
+        assert!(Message::decode(&[9]).is_none(), "no node named");
     }
 }

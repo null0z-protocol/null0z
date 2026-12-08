@@ -33,7 +33,7 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tx::TOutput;
-use wallet::{Disclosure, Ledger, Node, Paid, Payment, Viewer, coins};
+use wallet::{Disclosure, Ledger, Node, PENDING, Paid, Payment, Viewer, coins};
 use zeroize::Zeroizing;
 
 /// A view of the chain, the link to the node it came from, and a view to keep in the store.
@@ -157,8 +157,14 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
             (amount, t_addr)
         }
         ("shield", []) => {
+            let (owner, height) = (keys::address(seed, 0).owner, ledger.end.height);
+            // A second shielding would spend the same public coins, and the node would refuse it.
+            if ledger.paid.iter().any(|paid| paid.owner == owner && paid.mined.is_none() && paid.at + PENDING > height)
+            {
+                return Err(Error::other("a shielding is still waiting to be mined"));
+            }
             public = &ledger.public;
-            (wallet::total(public).ok_or(ErrorKind::InvalidData)?, keys::address(seed, 0).owner)
+            (wallet::total(public).ok_or(ErrorKind::InvalidData)?, owner)
         }
         _ => return usage(),
     };

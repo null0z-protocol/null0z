@@ -1,7 +1,8 @@
 //! The node program (spec: "Network", "Consensus"):
 //! `node <directory> <address to listen on> [--mine <file> [--threads <number>]] [peer]...`.
 //!
-//! It keeps the chain in the directory, takes connections at the address and connects to each peer named. With
+//! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
+//! whenever that link ends. With
 //! `--mine` it mines too, paying the address whose text is in the file (`wallet address` writes it): on one thread
 //! unless `--threads` asks for more, each with 256 MB. What it prints is a log, each line with the time (UTC) and what
 //! the line is about, and every ten seconds a mining node says how fast it mines and where the chain is. A shielded
@@ -50,7 +51,13 @@ fn main() -> io::Result<()> {
     thread::scope(|scope| {
         for peer in peers {
             let node = &node;
-            scope.spawn(move || say("net", &format!("{peer}: {}", node.connect(peer))));
+            // A peer named is one to stay with: when the link ends it is tried again.
+            scope.spawn(move || {
+                loop {
+                    say("net", &format!("{peer}: {}", node.connect(peer)));
+                    thread::sleep(AGAIN);
+                }
+            });
         }
         if let Some(miner) = &miner {
             for _ in 0..threads {
@@ -76,6 +83,8 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
+/// How long after a link to a peer named ends it is tried again.
+const AGAIN: Duration = Duration::from_secs(30);
 /// How often a mining node says how fast it mines.
 const RATE: Duration = Duration::from_secs(10);
 /// Said of the chain on the test network.

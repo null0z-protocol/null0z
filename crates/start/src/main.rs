@@ -3,7 +3,8 @@
 //! its log here, and takes a letter for each thing to do.
 //!
 //! All it keeps is in the directory `data` where it is started: `words` (the 24 words, as plain text: whoever
-//! reads that file has the coins), `address`, `store` and `chain`. Closing
+//! reads that file has the coins), `address`, `store`, `chain`, and `peers` if the person wrote one: the
+//! addresses of other computers' nodes to join, one a line. Closing
 //! the window stops the node.
 
 use std::env::current_exe;
@@ -14,8 +15,10 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
-/// Where the node listens, on this computer only.
+/// Where the wallet finds the node.
 const NODE: &str = "127.0.0.1:18444";
+/// Where the node listens: on every network the computer is on, so other computers can join.
+const LISTEN: &str = "0.0.0.0:18444";
 /// How long the node is given to start listening.
 const START: Duration = Duration::from_secs(2);
 
@@ -34,8 +37,11 @@ fn main() -> io::Result<()> {
         );
     }
     fs::write(&address, wallet(&["address", "0"], Some(&words))?)?;
+    // The file `peers` names other computers' nodes to join, one a line.
+    let peers = fs::read_to_string(data.join("peers")).unwrap_or_default();
     let mut node = beside("node")?
-        .args([&*data.join("chain").to_string_lossy(), NODE, "--mine", &*address.to_string_lossy()])
+        .args([&*data.join("chain").to_string_lossy(), LISTEN, "--mine", &*address.to_string_lossy()])
+        .args(peers.split_whitespace())
         .spawn()?;
     sleep(START);
     let (store, to) =

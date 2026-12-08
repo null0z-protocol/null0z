@@ -15,6 +15,9 @@ use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
+/// Windows' `BELOW_NORMAL_PRIORITY_CLASS`.
+#[cfg(windows)]
+const BELOW_NORMAL: u32 = 0x4000;
 /// Where the wallet finds the node.
 const NODE: &str = "127.0.0.1:18444";
 /// Where the node listens: on every network the computer is on, so other computers can join.
@@ -39,7 +42,11 @@ fn main() -> io::Result<()> {
     fs::write(&address, wallet(&["address", "0"], Some(&words))?)?;
     // The file `peers` names other computers' nodes to join, one a line.
     let peers = fs::read_to_string(data.join("peers")).unwrap_or_default();
-    let mut node = beside("node")?
+    let mut node = beside("node")?;
+    // Mining takes the processor time nothing else wants: the computer stays as quick as it was.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut node, BELOW_NORMAL);
+    let mut node = node
         .args([&*data.join("chain").to_string_lossy(), LISTEN, "--mine", &*address.to_string_lossy()])
         .args(peers.split_whitespace())
         .spawn()?;

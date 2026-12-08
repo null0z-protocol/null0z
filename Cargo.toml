@@ -14,6 +14,7 @@ opt-level = 3
 # Overflow checks in every build: consensus arithmetic must panic, never wrap differently on different nodes.
 [profile.release]
 overflow-checks = true
+strip = true # smaller programs to hand out
 
 [profile.bench]
 overflow-checks = true

@@ -8,6 +8,7 @@ worth nothing. The real rules (2-minute blocks, 200 blocks before a reward can b
 
 Double-click `start.cmd`. The first time it builds the programs (which needs Rust, a C compiler and CMake; after
 that it needs nothing). It makes a wallet if there is none and starts a node that mines to it on one thread.
+The node takes about 265 MB of memory and only the processor time nothing else wants.
 The window shows the node's log: each block mined, and every ten seconds the hash rate, the height, the
 difficulty, the transactions waiting and the peers. Type a letter and Enter: `b` balance, `a` my address, `p`
 pay, `s` sent, `r` received, `q` stop and close. Everything it keeps is in
@@ -15,7 +16,8 @@ the directory `data`; `data\words` is the 24 words in plain text, so keep a copy
 of this page is the same things by hand.
 
 To join other computers, write their addresses in the file `data\peers`, one a line (`192.168.1.20:18444`), and
-start again. One is enough: nodes tell each other of the rest. Your node takes connections on port 18444, and
+start again. One is enough: nodes tell each other of the rest. A node remembers the nodes it has heard of
+(`data\chain\peers`), so it finds them again by itself. Your node takes connections on port 18444, and
 Windows may ask once whether to allow that. Computers on other networks reach yours only if your router sends
 that port to it.
 
@@ -51,7 +53,7 @@ node chain2 127.0.0.1:18445 127.0.0.1:18444
 
 `chain` is the directory the node keeps the chain in. The address is where it listens. Any further addresses are
 nodes to connect to. `--mine` pays rewards and fees to the address in the file. Mining uses one thread unless
-`--threads` gives more; each thread takes 256 MB. The node prints a log with the time (UTC) on each line: each
+`--threads` gives more; a mining node takes 256 MB, and each thread after the first 256 MB more. The node prints a log with the time (UTC) on each line: each
 block it mines, and every ten seconds its hash rate and where the chain is.
 
 ## Wallet commands
@@ -80,5 +82,6 @@ where they take connections, so a node told of one finds the others.
 
 ## Not built yet
 
-Savings and recovery commands, swaps, mining in RandomX's fast mode, a first node everyone can find (someone
-must run one at a known address), keeping the list of nodes on disk. A disclosure opens a note the wallet still holds, not one it has spent.
+Savings and recovery commands, swaps, a first node everyone can find (someone must run one at a known address).
+Mining in RandomX's fast mode is left out on purpose: about ten times the hashes for 2 GB of memory, and on a
+network this small the blocks come no sooner for it. A disclosure opens a note the wallet still holds, not one it has spent.

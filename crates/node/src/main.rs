@@ -4,8 +4,8 @@
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With
 //! `--mine` it mines too, paying the address whose text is in the file (`wallet address` writes it): on one thread
-//! unless `--threads` asks for more, each with 256 MB. What it prints is a log, each line with the time (UTC) and what
-//! the line is about, and every ten seconds a mining node says how fast it mines and where the chain is. A shielded
+//! unless `--threads` asks for more, each after the first with 256 MB more than the 256 MB a node checks work
+//! with. What it prints is a log, each line with the time (UTC) and what the line is about, and every ten seconds a mining node says how fast it mines and where the chain is. A shielded
 //! transaction is taken if its spend proof checks (`proof::checks`), which so far proves no signature.
 
 use keys::Address;
@@ -37,7 +37,8 @@ fn main() -> io::Result<()> {
         Some(file) => Some(wallet::parse(fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?),
         None => None,
     };
-    let node = Node::open(Path::new(&dir), randomx::work(), proof::checks)?;
+    let work = randomx::work();
+    let node = Node::open(Path::new(&dir), &work, proof::checks)?;
     let listener = TcpListener::bind(&at)?;
     say(
         "chain",
@@ -45,7 +46,7 @@ fn main() -> io::Result<()> {
     );
     say("net", &format!("listening on {at}"));
     if file.is_some() {
-        say("miner", &format!("threads: {threads}, RandomX in light mode, 256 MB each"));
+        say("miner", &format!("threads: {threads}, RandomX in light mode, 256 MB for each after the first"));
     }
     let tried = AtomicU64::new(0);
     thread::scope(|scope| {
@@ -60,8 +61,14 @@ fn main() -> io::Result<()> {
             });
         }
         if let Some(miner) = &miner {
-            for _ in 0..threads {
-                scope.spawn(|| mine(&node, miner, &tried));
+            for thread in 0..threads {
+                let (node, work, tried) = (&node, &work, &tried);
+                // The first asks the machine the node checks with, so mining on one thread takes no memory of its
+                // own: a check waits for one try at most.
+                scope.spawn(move || match thread {
+                    0 => mine(node, miner, tried, work),
+                    _ => mine(node, miner, tried, randomx::work()),
+                });
             }
             scope.spawn(|| {
                 loop {
@@ -120,14 +127,13 @@ fn say(about: &str, text: &str) {
 /// Tries at one block before the next is made, so each is tried on the newest chain.
 const TRIES: u64 = 100;
 
-/// Mines on this thread for as long as the program runs, with a RandomX machine of its own, and counts the
-/// tries that found nothing in `tried`.
+/// Mines on this thread for as long as the program runs and counts the tries that found nothing in `tried`.
 fn mine(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(&Tx, u64) -> bool + Sync>,
     to: &Address,
     tried: &AtomicU64,
+    work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
 ) {
-    let work = randomx::work();
     loop {
         match node.mine(to, TRIES, &work) {
             // A block is found half way through its tries on average.

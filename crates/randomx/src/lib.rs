@@ -26,22 +26,24 @@ impl RandomX {
 }
 
 /// RandomX as a function of key and header bytes. A machine cannot move between threads, so one thread owns
-/// them and is asked: it keeps a machine for each of the two keys last used, which are the two a chain's newest
-/// blocks are mined under. Making one takes about a second and 256 MB.
+/// them and is asked: it keeps the machine of the key last used, so the program holds 256 MB and no more. Making
+/// one takes about a second, which is paid when the key changes, every `chain::EPOCH` blocks, and each time blocks
+/// under the old key and the new are checked in turn, which only chains that part at that change ask for.
 ///
 /// # Panics
 /// If the memory cannot be had.
 pub fn work() -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
     let (ask, asked) = mpsc::channel::<([u8; 32], Vec<u8>, Sender<[u8; 32]>)>();
     thread::spawn(move || {
-        let mut machines: Vec<([u8; 32], RandomX)> = vec![];
+        let mut machine: Option<([u8; 32], RandomX)> = None;
         for (key, bytes, answer) in asked {
-            if machines.iter().all(|(of, _)| *of != key) {
-                machines.truncate(1);
-                machines.insert(0, (key, RandomX::new(&key).expect("RandomX needs 256 MB of memory")));
+            if machine.as_ref().is_none_or(|(of, _)| *of != key) {
+                // The old one is let go first: the two are never held at once.
+                drop(machine.take());
+                machine = Some((key, RandomX::new(&key).expect("RandomX needs 256 MB of memory")));
             }
-            let machine = machines.iter().find(|(of, _)| *of == key).map(|(_, machine)| machine);
-            let hash = machine.and_then(|machine| machine.hash(&bytes)).expect("header bytes are never empty");
+            let hash = machine.as_ref().and_then(|(_, machine)| machine.hash(&bytes));
+            let hash = hash.expect("header bytes are never empty");
             let _ = answer.send(hash);
         }
     });

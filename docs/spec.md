@@ -536,7 +536,14 @@ point). Provisional. What can be traced depends on where the fault was:
   address, and fills inputs and outputs with notes of value 0 up to the smallest standard shape. A filler input's
   `rho` and `r` are random. It runs the statement in the open before it spends seconds on the proof. It keeps
   the path of each note it holds and brings it up to date as every commitment arrives (one sibling changes each
-  time), so a path always leads to the newest root.
+  time), so a path always leads to the newest root. It chooses the fewest notes, largest first, and pays the fee
+  step of the shape they take. A payment carries a memo; transparent coins go in and transparent outputs come
+  out of the same transaction.
+- The wallet program and a node (built 2026-12-08, provisional): the wallet connects to a node over the encrypted
+  link as a peer with no chain, fetches every block and follows the tree itself, so the node learns that someone
+  reads the chain and when a transaction is sent, not which notes are whose. It trusts that node for the chain:
+  it checks that each block's tree is the one its header names, not the work. It keeps nothing on disk yet, so
+  each command reads the chain from the first block.
 - Hardware wallet flow: the host sends the recipient's address, the amounts and the fee. The device makes each
   output itself: it encapsulates to the recipient's ML-KEM key, derives the note, encrypts it and computes the
   commitment, so a hostile host cannot send coins to an owner tag with a ciphertext its owner cannot open. It shows
@@ -649,3 +656,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | Tracing counterfeit coins: a mended verifier run over every stored proof names the forged transactions; archive nodes keep proofs for it (at the owner's wish, provisional) | It finds verifier faults exactly; a circuit fault leaves only the pool's shortfall. What to do with the forged notes is open |
 | 2026-12-08 | Fee steps follow the outputs: 10,000 units for 2, 20,000 for 4, 80,000 for 16; wallets pay exactly the step (provisional, chosen without the owner) | Proofs measure about 1 MB at every shape, so scanning cost is what differs; one fee per shape leaks nothing |
 | 2026-12-08 | Transactions are flooded to every peer; a sender is dropped only for no stamp, a bad proof or a bad transparent signature (provisional) | Late or doubled transactions are no fault; Dandelion++ replaces the flooding later |
+| 2026-12-08 | The wallet program reads the chain from one node it trusts, as a peer over the encrypted link, and keeps no store yet (provisional) | The shortest way to a wallet that pays; a store and its own check of the work come next |

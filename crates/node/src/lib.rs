@@ -249,9 +249,14 @@ mod tests {
 
     /// A listening node that holds `blocks`, and where it listens.
     fn node(name: &str, blocks: &[Block]) -> (Arc<Test>, SocketAddr) {
+        checking(name, blocks, |_, _| true)
+    }
+
+    /// The same, checking the proofs of the transactions it is sent with `proof_ok`.
+    fn checking(name: &str, blocks: &[Block], proof_ok: ProofOk) -> (Arc<Test>, SocketAddr) {
         let dir = std::env::temp_dir().join(format!("coin-node-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (work, proof_ok): (Work, ProofOk) = (|_, _| [0; 32], |_, _| true);
+        let work: Work = |_, _| [0; 32];
         let node = Arc::new(Node::open(&dir, work, proof_ok).unwrap());
         for b in blocks {
             lock(&node.forks).add(b, |_, _| [0; 32], now(), |_, _| true).unwrap();
@@ -351,6 +356,38 @@ mod tests {
         let block = forks.block(&forks.state().tip()).unwrap();
         assert_eq!((block.txs.len(), block.coinbase.rewards[0].value), (1, money::subsidy(2) + tx::STEP));
         assert_eq!((waiting(&a), waiting(&b)), (0, 0), "and it waits no more");
+    }
+
+    /// The whole way with the real proof: a wallet follows one node's chain, pays, the proof is checked by both
+    /// nodes, the second mines it, and the wallet paid finds its note through the second node.
+    #[test]
+    fn a_wallet_pays_another_through_two_nodes() {
+        use wallet::{Ledger, Payment, Viewer};
+        let blocks = mine(usize::try_from(money::MATURITY).unwrap() + 2);
+        let ((a, a_at), (b, b_at)) =
+            (checking("wallet-a", &blocks, proof::checks), checking("wallet-b", &blocks, proof::checks));
+        joined(&b, a_at, &b, a.height());
+        until(|| !lock(&a.peers).is_empty());
+        let link = |at| wallet::Node::connect(TcpStream::connect(at).unwrap(), [7; 64]).unwrap();
+        let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
+
+        let (mut ours, mut ledger) = (link(a_at), Ledger::new(Viewer::new(&[9; 32], 1)));
+        ours.follow(&mut ledger).unwrap();
+        assert_eq!((ledger.height, held(&ledger)), (a.height(), money::subsidy(1)));
+        let (coins, fee) = wallet::choose(&ledger.notes, 1, 7).unwrap();
+        let pay =
+            Payment { coins: &coins, public: &[], to: &[(keys::address(&[6; 32], 0), 7, [0; 512])], t_to: vec![], fee };
+        let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.height, [2; 32]).unwrap();
+        ours.send(wallet::prove(tx, 0, &witness)).unwrap();
+        until(|| lock(&b.pool).template(tx::BLOCK).len() == 1);
+        assert!(b.mine(&MINER, 1).unwrap());
+
+        let (mut theirs, mut paid) = (link(b_at), Ledger::new(Viewer::new(&[6; 32], 1)));
+        theirs.follow(&mut paid).unwrap();
+        assert_eq!(held(&paid), 7);
+        until(|| a.height() == b.height());
+        ours.follow(&mut ledger).unwrap();
+        assert_eq!(held(&ledger), money::subsidy(1) + money::subsidy(2) - 7 - fee, "from where it had got to");
     }
 
     #[test]

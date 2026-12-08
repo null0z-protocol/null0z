@@ -1,5 +1,5 @@
-//! The wallet: the 24-word backup, finding the wallet's notes and transparent coins, spending notes, disclosing
-//! payments, and savings a second wallet can recover (spec: "Keys and addresses", "Wallets", "Transparent pool",
+//! The wallet: the 24-word backup, finding the wallet's notes and transparent coins, following a node's chain,
+//! spending notes, disclosing payments, and savings a second wallet can recover (spec: "Keys and addresses", "Wallets", "Transparent pool",
 //! "Transaction and spend circuit", "Disclosure", "Protection for holders").
 //!
 //! The 24 words use the standard BIP39 English list and checksum, so they are easy to write down and check, but they
@@ -10,13 +10,17 @@ use bip39::Mnemonic;
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
+use link::{Open, Seal};
 use note::{Lock, LockHash, MEMO, Note, Output};
+use peer::Message;
 use spend::{Input, Witness};
+use state::Block;
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
+use std::io::{self, ErrorKind, Read, Write};
 use std::iter::{once, repeat};
 use std::ops::Range;
-use tree::DEPTH;
+use tree::{DEPTH, Tree};
 use tx::{TInput, TOutput, Tx};
 use zeroize::Zeroizing;
 
@@ -118,7 +122,7 @@ impl Viewer {
 /// What one shielded transaction spends and pays.
 pub struct Payment<'a> {
     /// The wallet's notes to spend, each with its path under the anchor.
-    pub coins: &'a [(&'a Owned, [Digest; DEPTH])],
+    pub coins: &'a [Spent<'a>],
     /// The wallet's transparent coins to shield.
     pub public: &'a [Public],
     /// Each address paid, with the value and the memo.
@@ -141,17 +145,146 @@ pub fn fee(coins: usize, pays: usize) -> Option<u64> {
     shape(coins, pays).map(|(_, outs)| tx::fee_floor(outs))
 }
 
+/// A note with its path under the newest root.
+pub type Coin = (Owned, [Digest; DEPTH]);
+/// A note to spend, with its path under the anchor.
+pub type Spent<'a> = (&'a Owned, [Digest; DEPTH]);
+
 /// The fewest of `notes`, largest first, that hold `amount` for `pays` payments and the fee of the shape they
 /// take, and that fee. A locked note is left out: a saved note is spent on purpose. `None` if they hold too little.
 #[must_use]
-pub fn choose(notes: &[Owned], pays: usize, amount: u64) -> Option<(Vec<&Owned>, u64)> {
-    let mut plain: Vec<&Owned> = notes.iter().filter(|coin| coin.note.lock.is_none() && coin.note.value > 0).collect();
-    plain.sort_by_key(|coin| Reverse(coin.note.value));
+pub fn choose(notes: &[Coin], pays: usize, amount: u64) -> Option<(Vec<Spent<'_>>, u64)> {
+    let plain = notes.iter().filter(|(coin, _)| coin.note.lock.is_none() && coin.note.value > 0);
+    let mut plain: Vec<Spent> = plain.map(|(coin, path)| (coin, *path)).collect();
+    plain.sort_by_key(|(coin, _)| Reverse(coin.note.value));
     (0..=plain.len()).find_map(|count| {
         let (fee, coins) = (fee(count, pays)?, &plain[..count]);
-        let held = coins.iter().try_fold(0u64, |sum, coin| sum.checked_add(coin.note.value))?;
+        let held = coins.iter().try_fold(0u64, |sum, (coin, _)| sum.checked_add(coin.note.value))?;
         (held >= amount.checked_add(fee)?).then(|| (coins.to_vec(), fee))
     })
+}
+
+/// The wallet's view of a chain, made block by block from the first: the commitment tree, and the wallet's unspent
+/// notes with their paths under its newest root (spec: "Wallets"). It checks nothing a node checks; it follows the
+/// chain a node it trusts gives it.
+pub struct Ledger {
+    viewer: Viewer,
+    tree: Tree,
+    /// Rewards not yet in the tree, each block's with the height they mature at.
+    maturing: VecDeque<(u64, Vec<Output>)>,
+    /// The number of blocks taken.
+    pub height: u64,
+    /// The last block taken, or zeros.
+    pub tip: Digest,
+    /// The unspent notes of value, a mined reward among them once it has matured.
+    pub notes: Vec<Coin>,
+}
+
+impl Ledger {
+    /// A view of no blocks yet, for the notes `viewer` finds.
+    #[must_use]
+    pub fn new(viewer: Viewer) -> Ledger {
+        Ledger { viewer, tree: Tree::default(), maturing: VecDeque::new(), height: 0, tip: [0; 64], notes: vec![] }
+    }
+
+    /// The root of the tree after the last block: the anchor for a transaction made now.
+    #[must_use]
+    pub fn anchor(&self) -> Digest {
+        self.tree.root()
+    }
+
+    /// Takes the chain's next block. Returns whether the tree is then the one its header names; if not, this is
+    /// not the chain from its first block and the view is of no use.
+    pub fn add(&mut self, block: Block) -> bool {
+        let due = self.maturing.front().is_some_and(|(at, _)| *at == self.height);
+        let matured = self.maturing.pop_front_if(|_| due).map_or_default(|(_, outputs)| outputs);
+        for output in matured.iter().chain(block.txs.iter().flat_map(|tx| &tx.outputs)) {
+            let Some(position) = self.tree.append(output.cm) else { return false };
+            for (coin, path) in &mut self.notes {
+                tree::follow(path, coin.position, &self.tree, &output.cm);
+            }
+            let found = self.viewer.scan([(position, output)]).into_iter().filter(|coin| coin.note.value > 0);
+            self.notes.extend(found.map(|coin| (coin, self.tree.path())));
+        }
+        let spent: HashSet<&Digest> = block.txs.iter().flat_map(|tx| &tx.nullifiers).collect();
+        self.notes.retain(|(coin, _)| !spent.contains(&coin.nullifier));
+        let rewards = block.coinbase.rewards.into_iter().map(|reward| reward.output).collect();
+        self.maturing.push_back((coinbase::matures_at(self.height), rewards));
+        (self.height, self.tip) = (self.height + 1, block.header.id());
+        self.tree.root() == block.header.tree
+    }
+}
+
+/// The wallet's link to a node it trusts for the chain: the encrypted link of `crates/link`, speaking the
+/// messages of `crates/peer` as a peer that has no chain to give. The node sees that every block is fetched and
+/// when a transaction is sent, not which notes are the wallet's.
+pub struct Node<S> {
+    stream: S,
+    seal: Seal,
+    open: Open,
+}
+
+impl<S: Read + Write> Node<S> {
+    /// Opens the link over `stream`. `randomness` must be fresh and secret.
+    ///
+    /// # Errors
+    /// If the stream fails.
+    pub fn connect(mut stream: S, randomness: [u8; 64]) -> io::Result<Self> {
+        let (seal, open) = link::connect(&mut stream, randomness)?;
+        Ok(Node { stream, seal, open })
+    }
+
+    /// Brings `ledger` up to the node's chain, block by block from the last it took.
+    ///
+    /// # Errors
+    /// If the stream fails, the node talks nonsense or lacks a block, or its chain is not the one the ledger
+    /// followed so far: then a new ledger must follow it from the first block.
+    pub fn follow(&mut self, ledger: &mut Ledger) -> io::Result<()> {
+        loop {
+            let ask = Message::GetHeaders(vec![ledger.tip]);
+            let headers =
+                self.ask(&ask, |answer| if let Message::Headers(headers) = answer { Some(headers) } else { None })?;
+            for header in &headers {
+                let block = self.ask(&Message::GetBlock(header.id()), |answer| match answer {
+                    Message::Block(block) => Some(Some(block)),
+                    Message::Missing(_) => Some(None),
+                    _ => None,
+                })?;
+                if !block.is_some_and(|block| block.header == *header && ledger.add(*block)) {
+                    return Err(ErrorKind::InvalidData.into());
+                }
+            }
+            if headers.len() < peer::BATCH {
+                return Ok(());
+            }
+        }
+    }
+
+    /// Stamps `tx` for relay, which takes about a second, and sends it to the node. The node does not answer:
+    /// the transaction shows in the chain once it is mined.
+    ///
+    /// # Errors
+    /// If the stream fails.
+    pub fn send(&mut self, tx: Tx) -> io::Result<()> {
+        let nonce = mempool::stamp(&tx);
+        self.seal.send(&mut self.stream, &Message::Tx(Box::new(tx), nonce).encode())
+    }
+
+    /// Sends `message` and waits for the answer `wanted` picks. The node's own question about this side's chain
+    /// is answered with no headers; anything else it says meanwhile is passed over.
+    fn ask<T>(&mut self, message: &Message, wanted: impl Fn(Message) -> Option<T>) -> io::Result<T> {
+        self.seal.send(&mut self.stream, &message.encode())?;
+        loop {
+            match Message::decode(&self.open.receive(&mut self.stream)?).ok_or(ErrorKind::InvalidData)? {
+                Message::GetHeaders(_) => self.seal.send(&mut self.stream, &Message::Headers(vec![]).encode())?,
+                answer => {
+                    if let Some(wanted) = wanted(answer) {
+                        return Ok(wanted);
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// A shielded transaction, its proof still to make, and the witness that proof needs. The payment's notes, each
@@ -679,9 +812,10 @@ mod tests {
             (1..).zip(values).map(|(i, value)| send(&note(value, i), &address, [1; 32])).collect();
         outputs.extend(save(&SEED, 0, &keys::address(&[6; 32], 0), 90 * step, &[[8; 64], [9; 64]], 1, [1; 32]));
         let found = Viewer::new(&SEED, 1).scan((0u64..).zip(&outputs));
+        let found: Vec<Coin> = found.into_iter().map(|coin| (coin, [[0; 64]; DEPTH])).collect();
         let chosen = |pays, amount| {
             let (coins, fee) = choose(&found, pays, amount)?;
-            Some((coins.iter().map(|coin| coin.note.value / step).collect::<Vec<_>>(), fee / step))
+            Some((coins.iter().map(|(coin, _)| coin.note.value / step).collect::<Vec<_>>(), fee / step))
         };
         assert_eq!(chosen(1, 4 * step), Some((vec![5], 1)));
         assert_eq!(chosen(1, 4 * step + 1), Some((vec![5, 3], 1)), "the fee is held too");
@@ -690,6 +824,52 @@ mod tests {
         assert_eq!(chosen(1, 9 * step), Some((vec![5, 3, 2, 1], 2)));
         assert_eq!(chosen(1, 9 * step + 1), None, "the saved note and the empty one are left alone");
         assert_eq!((fee(16, 15), fee(17, 1), fee(1, 16)), (Some(8 * step), None, None));
+    }
+
+    /// The next block on `state`, its reward to `miner`, also applied to `state`.
+    fn block(state: &mut state::State, miner: &Address, txs: Vec<Tx>) -> Block {
+        let height = state.height();
+        let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
+        let header = chain::Header {
+            version: state::VERSION,
+            height,
+            prev: state.tip(),
+            time: 1_000_000 + height * chain::TARGET,
+            difficulty: state.next_difficulty(),
+            tree: state.tree_after(&txs).unwrap(),
+            txs: [0; 64],
+            nonce: 0,
+        };
+        let coinbase = coinbase::pay(height, &[(miner.clone(), money::subsidy(height) + fees)], [1; 32]);
+        let mut block = Block { header, coinbase, txs };
+        block.header.txs = block.txs_root();
+        state.apply(&block, &[0; 32], block.header.time, |_, _| true).unwrap();
+        Block::decode(&block.encode()).unwrap()
+    }
+
+    #[test]
+    fn a_ledger_follows_rewards_as_they_mature_and_a_payment_from_one_wallet_to_another() {
+        const THEM: Seed = [6; 32];
+        let (mut state, miner, theirs) = (state::State::default(), keys::address(&SEED, 1), keys::address(&THEM, 0));
+        let (mut ours, mut them) = (Ledger::new(Viewer::new(&SEED, 2)), Ledger::new(Viewer::new(&THEM, 1)));
+        for _ in 0..=money::MATURITY + 1 {
+            let next = block(&mut state, &miner, vec![]);
+            assert!(them.add(Block::decode(&next.encode()).unwrap()) && ours.add(next));
+        }
+        let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
+        assert_eq!((ours.notes.len(), held(&ours)), (1, money::subsidy(1)), "the first block pays nothing");
+        assert_eq!((ours.height, ours.anchor()), (state.height(), state.tree().root()));
+
+        let (coins, fee) = choose(&ours.notes, 1, 7).unwrap();
+        let pay = Payment { coins: &coins, public: &[], to: &[(theirs, 7, [0; MEMO])], t_to: vec![], fee };
+        let (mut tx, _) = spend(&SEED, pay, ours.anchor(), ours.height, [2; 32]).unwrap();
+        tx.proof = vec![1];
+        let paying = block(&mut state, &miner, vec![tx]);
+        assert!(them.add(Block::decode(&paying.encode()).unwrap()) && ours.add(paying));
+        assert_eq!(held(&ours), money::subsidy(1) + money::subsidy(2) - 7 - fee, "another reward, less what was paid");
+        let mut late = Ledger::new(Viewer::new(&THEM, 1));
+        assert!(!late.add(block(&mut state, &miner, vec![])), "a block that is not the first");
+        assert_eq!((them.notes.len(), held(&them)), (1, 7));
     }
 
     #[test]

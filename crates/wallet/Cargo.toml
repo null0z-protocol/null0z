@@ -11,12 +11,21 @@ workspace = true
 [dependencies]
 getrandom = "=0.4.3" # the operating system's randomness, for a new seed
 bip39 = { version = "=3.0.0", default-features = false, features = ["zeroize"] } # the standard 2,048-word list and checksum for the 24-word backup
+coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # view key type
+link = { version = "0.1.0", path = "../link" }
+mempool = { version = "0.1.0", path = "../mempool" }
 note = { version = "0.1.0", path = "../note" }
+peer = { version = "0.1.0", path = "../peer" }
 proof = { version = "0.1.0", path = "../proof" }
 spend = { version = "0.1.0", path = "../spend" }
+state = { version = "0.1.0", path = "../state" }
 tree = { version = "0.1.0", path = "../tree" }
 tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes the seed and secrets when dropped
+
+[dev-dependencies]
+chain = { path = "../chain" }
+money = { path = "../money" }

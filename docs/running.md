@@ -70,6 +70,9 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet public-address <index>` | A transparent address, for coins held in the open |
 | `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open |
 | `wallet shield <store> <node>` | Moves every public coin of the wallet into a private note |
+| `wallet save <store> <node> <backup address file> <amount>` | Saves that much: the wallet's to take back at any time, the backup wallet's too once the lock opens |
+| `wallet take <store> <node> <place>` | Moves the saved note at that place into a plain note |
+| `wallet renew <store> <node> <backup address file> <place>` | Saves a saved note again, with a new lock |
 | `wallet disclose <store> <node> <place>` | Prints what shows someone else the note at that place |
 | `wallet report <store> <node>` | The same for every note held, one a line |
 | `wallet check <node> <file> [address file]` | Needs no words: says whether the chain holds each disclosed payment |
@@ -80,8 +83,21 @@ The fee is the fee of the transaction's shape and is printed before proving.
 A node named on the command line is tried again every 30 seconds while the link is down. Nodes tell each other
 where they take connections, so a node told of one finds the others.
 
+## Savings, and getting coins back without the words
+
+Make a second wallet (`wallet new`), keep its words somewhere else, and give its address 0 to `save`. A saved
+note is still the first wallet's: `take` moves it back at any time. If the first wallet's words are lost, the
+second wallet finds the note from its own words alone (`balance` lists it as saved by another wallet,
+`received` gives its place and the block its lock opens) and `take` moves it into the second wallet from that
+block on. The lock is 105,120 blocks, about a year; `balance` says when a saved note is within 26,280 blocks of
+it, and `renew` saves it again. On the test network the two numbers are 40 and 10, so the whole of it can be
+tried in minutes. Tried live 2026-12-08: saved, taken back, saved, renewed, and taken by the backup wallet.
+
+Whoever holds the backup wallet's words can take the savings once the lock opens, so keep them as safe as the
+first. A saving costs the fee of four outputs, a taking that of two.
+
 ## Not built yet
 
-Savings and recovery commands, swaps, a first node everyone can find (someone must run one at a known address).
+Swaps, a first node everyone can find (someone must run one at a known address).
 Mining in RandomX's fast mode is left out on purpose: about ten times the hashes for 2 GB of memory, and on a
 network this small the blocks come no sooner for it. A disclosure opens a note the wallet still holds, not one it has spent.

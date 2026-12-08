@@ -13,6 +13,13 @@
 //!   of the transaction's shape. Proving takes seconds.
 //! - `wallet unshield <store> <node> <file> <amount>` pays the transparent address in the file, in the open.
 //! - `wallet shield <store> <node>` moves every transparent coin paid to the wallet into a note.
+//! - `wallet save <store> <node> <file> <amount>` saves that much: the note is the wallet's to take back at any
+//!   time, and from the block its lock names the wallet whose address is in the file may take it too. That is
+//!   how a holder who loses the 24 words gets the coins back, from a second wallet kept somewhere else.
+//! - `wallet take <store> <node> <place>` moves the saved note at that place into a plain one: the saver's own
+//!   at any time, one saved for this wallet as the backup once its lock is open.
+//! - `wallet renew <store> <node> <file> <place>` saves the wallet's saved note at that place again, with a new
+//!   lock. `balance` says when one is due.
 //! - `wallet disclose <store> <node> <place>` prints what shows someone else the note at that place, and
 //!   `wallet report <store> <node>` the same for every note held, one a line.
 //! - `wallet check <node> <file> [address file]` needs no words: it reads the chain for each disclosure in the
@@ -44,7 +51,8 @@ const ADDRESSES: u32 = 4;
 /// How long the node may take over one message.
 const WAIT: Duration = Duration::from_secs(60);
 /// The commands that follow a node's chain with the wallet's words.
-const FOLLOWING: [&str; 8] = ["balance", "received", "sent", "pay", "unshield", "shield", "disclose", "report"];
+const FOLLOWING: [&str; 11] =
+    ["balance", "received", "sent", "pay", "unshield", "shield", "save", "take", "renew", "disclose", "report"];
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -73,7 +81,8 @@ fn usage<T>() -> io::Result<T> {
         "usage: wallet new | address <index> | public-address <index> | check <node> <file> [address file]\n       \
          wallet balance | received | sent | shield | report <store> <node>\n       \
          wallet pay <store> <node> <file> <amount> [memo] | unshield <store> <node> <file> <amount>\n       \
-         wallet disclose <store> <node> <place>"
+         wallet save <store> <node> <backup address file> <amount> | renew <store> <node> <backup address file> <place>\n       \
+         wallet take | disclose <store> <node> <place>"
     );
     Err(ErrorKind::InvalidInput.into())
 }
@@ -83,20 +92,35 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
     match (command, rest) {
         ("balance", []) => {
             let sum = |notes: &mut dyn Iterator<Item = &wallet::Coin>| notes.map(|(coin, _)| coin.note.value).sum();
-            let (all, saved): (u64, u64) = (
-                sum(&mut ledger.notes.iter()),
-                sum(&mut ledger.notes.iter().filter(|(coin, _)| coin.note.lock.is_some())),
+            let own = || ledger.notes.iter().filter(|(coin, _)| ledger.own(coin));
+            let saved = || own().filter(|(coin, _)| coin.note.lock.is_some());
+            let (all, kept, backed): (u64, u64, u64) = (
+                sum(&mut own()),
+                sum(&mut saved()),
+                sum(&mut ledger.notes.iter().filter(|(coin, _)| !ledger.own(coin))),
             );
-            let (notes, waiting) = (ledger.notes.len(), ledger.notes.len() - ledger.free().count());
-            println!("{} in {notes} notes, {waiting} of them in payments not yet mined", coins(all));
-            println!("{} of it saved", coins(saved));
+            let (notes, waiting) = (own().count(), ledger.notes.len() - ledger.free().count());
+            println!("{} in {notes} notes, {waiting} notes in payments not yet mined", coins(all));
+            println!("{} of it saved", coins(kept));
+            for (coin, _) in saved().filter(|(coin, _)| wallet::stale(coin, ledger.end.height)) {
+                println!(
+                    "  the saved note at place {} is due: renew it, or its backup wallet can take it",
+                    coin.position
+                );
+            }
+            println!("{} saved by other wallets with this one as the backup", coins(backed));
             println!("{} public, to be shielded", coins(wallet::total(&ledger.public).unwrap_or(u64::MAX)));
             println!("at block {}", ledger.end.height);
         }
         ("received", []) => {
             for (coin, _) in &ledger.notes {
-                let saved =
-                    coin.note.lock.as_ref().map_or_default(|lock| format!(", saved until block {}", lock.height));
+                let whose =
+                    if ledger.own(coin) { "saved, the backup's" } else { "another wallet's savings, this one's" };
+                let saved = coin
+                    .note
+                    .lock
+                    .as_ref()
+                    .map_or_default(|lock| format!(", {whose} to take from block {}", lock.height));
                 println!(
                     "place {}: {} at address {}{saved}; memo: {}",
                     coin.position,
@@ -141,7 +165,36 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
 fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Followed) -> io::Result<()> {
     let (ledger, mut node, saved) = followed;
     let (mut to, mut t_to, mut public, mut memo) = (vec![], vec![], &[][..], [0; note::MEMO]);
+    let (own, height) = (keys::address(seed, 0).owner, ledger.end.height);
+    // The saved note a command names by its place, if no payment waiting to be mined spends it.
+    let locked = |place: &str| {
+        let place: u64 = number(place)?;
+        let found = ledger.free().find(|(coin, _)| coin.position == place && coin.note.lock.is_some());
+        found.map(|(coin, path)| (coin, *path)).ok_or_else(|| Error::other("no saved note at that place"))
+    };
+    let (mut backup, mut spent) = (None, None);
     let (amount, owner) = match (command, rest) {
+        ("save", [file, amount]) => {
+            backup = Some(address(file)?);
+            (units(amount)?, own)
+        }
+        ("take", [place]) => {
+            let (coin, path) = locked(place)?;
+            let opens = coin.note.lock.as_ref().map_or(0, |lock| lock.height);
+            if !ledger.own(coin) && height < opens {
+                return Err(Error::other(format!("its lock opens to this wallet at block {opens}")));
+            }
+            spent = Some((coin, path));
+            (0, own)
+        }
+        ("renew", [file, place]) => {
+            let (coin, path) = locked(place)?;
+            if !ledger.own(coin) {
+                return Err(Error::other("another wallet saved that note: take it"));
+            }
+            (backup, spent) = (Some(address(file)?), Some((coin, path)));
+            (0, own)
+        }
         ("pay", [file, amount, text @ ..]) if text.len() <= 1 => {
             let text = text.first().map_or(&[][..], |text| text.as_bytes());
             memo.get_mut(..text.len()).ok_or(ErrorKind::InvalidInput)?.copy_from_slice(text);
@@ -157,30 +210,37 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
             (amount, t_addr)
         }
         ("shield", []) => {
-            let (owner, height) = (keys::address(seed, 0).owner, ledger.end.height);
-            // A second shielding would spend the same public coins, and the node would refuse it.
-            if ledger.paid.iter().any(|paid| paid.owner == owner && paid.mined.is_none() && paid.at + PENDING > height)
-            {
-                return Err(Error::other("a shielding is still waiting to be mined"));
+            // A second shielding would spend the same public coins, and the node would refuse it. A saving waiting
+            // to be mined looks the same in the list, so it holds a shielding back too.
+            if ledger.paid.iter().any(|paid| paid.owner == own && paid.mined.is_none() && paid.at + PENDING > height) {
+                return Err(Error::other("a shielding or a saving is still waiting to be mined"));
             }
             public = &ledger.public;
-            (wallet::total(public).ok_or(ErrorKind::InvalidData)?, owner)
+            (wallet::total(public).ok_or(ErrorKind::InvalidData)?, own)
         }
         _ => return usage(),
     };
     let t_in = wallet::total(public).ok_or(ErrorKind::InvalidData)?;
-    let (coins, fee) = if public.is_empty() {
-        wallet::choose(ledger.free(), to.len(), amount).ok_or_else(|| Error::other("too little"))?
-    } else {
-        (vec![], wallet::fee(0, 0).ok_or(ErrorKind::Other)?)
+    // A saving is two notes: the saved one and the pointer to it.
+    let pays = to.len() + 2 * usize::from(backup.is_some());
+    let (coins, fee) = match spent {
+        Some(coin) => (vec![coin], wallet::fee(1, pays).ok_or(ErrorKind::Other)?),
+        None if public.is_empty() => {
+            wallet::choose(ledger.free(), pays, amount).ok_or_else(|| Error::other("too little"))?
+        }
+        None => (vec![], wallet::fee(0, 0).ok_or(ErrorKind::Other)?),
     };
-    let pay = Payment { coins: &coins, public, to: &to, t_to, fee };
-    let (tx, witness) = wallet::spend(seed, pay, ledger.anchor(), ledger.end.height, *random()?)
+    // A saved note is taken or saved again whole, less the fee.
+    let left = spent.map(|(coin, _)| coin.note.value.checked_sub(fee).ok_or_else(|| Error::other("too little")));
+    let amount = left.transpose()?.unwrap_or(amount);
+    let pay =
+        Payment { coins: &coins, public, to: &to, t_to, fee, save: backup.as_ref().map(|backup| (backup, amount)) };
+    let (tx, witness) = wallet::spend(seed, pay, ledger.anchor(), height, *random()?)
         .ok_or_else(|| Error::other("the coins do not make this payment"))?;
     // What a shielding moves is what is left of the public coins once the fee is paid.
     let amount = if public.is_empty() { amount } else { amount.saturating_sub(fee) };
     println!("paying {} and a fee of {}; proving", wallet::coins(amount), wallet::coins(fee));
-    let (spent, at) = (tx.nullifiers.clone(), ledger.end.height);
+    let (spent, at) = (tx.nullifiers.clone(), height);
     let paid = Paid { nullifier: spent[0], owner, amount, fee, at, mined: None, memo };
     node.send(wallet::prove(tx, t_in, &witness))?;
     // The store is of an earlier block, or of none yet; it learns of the payment so the next run leaves

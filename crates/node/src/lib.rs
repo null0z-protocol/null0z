@@ -528,8 +528,14 @@ mod tests {
         link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
         assert_eq!((ledger.end.height, held(&ledger)), (a.height(), money::subsidy(1)));
         let (coins, fee) = wallet::choose(&ledger.notes, 1, 7).unwrap();
-        let pay =
-            Payment { coins: &coins, public: &[], to: &[(keys::address(&[6; 32], 0), 7, [0; 512])], t_to: vec![], fee };
+        let pay = Payment {
+            coins: &coins,
+            public: &[],
+            to: &[(keys::address(&[6; 32], 0), 7, [0; 512])],
+            t_to: vec![],
+            fee,
+            save: None,
+        };
         let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.end.height, [2; 32]).unwrap();
         let tx = wallet::prove(tx, 0, &witness);
         link(a_at).send(tx).unwrap();

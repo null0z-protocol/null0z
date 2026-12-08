@@ -192,6 +192,21 @@ pub fn lock_bytes(lock: Option<&Lock>) -> Zeroizing<Vec<u8>> {
     )
 }
 
+/// The lock [`lock_bytes`] wrote, or `None` if `bytes` are not one. All zero reads as a lock, though it stands for
+/// none: the caller looks first.
+#[must_use]
+pub fn lock_from(bytes: &[u8]) -> Option<Lock> {
+    let (hash, rest) = bytes.split_first_chunk::<32>()?;
+    let (height, rest) = rest.split_first_chunk::<8>()?;
+    let (refund, with) = rest.split_first_chunk::<64>()?;
+    let with = match with {
+        [0] => LockHash::Sha256,
+        [1] => LockHash::Keccak256,
+        _ => return None,
+    };
+    Some(Lock { hash: *hash, height: u64::from_le_bytes(*height), refund: *refund, with })
+}
+
 fn plain(note: &Note) -> Zeroizing<Vec<u8>> {
     let lock = lock_bytes(note.lock.as_ref());
     Zeroizing::new([&note.value.to_le_bytes()[..], &note.rho, &note.memo, &lock].concat())
@@ -200,17 +215,8 @@ fn plain(note: &Note) -> Zeroizing<Vec<u8>> {
 fn read(bytes: &[u8]) -> Option<Note> {
     let (value, rest) = bytes.split_first_chunk::<8>()?;
     let (rho, rest) = rest.split_first_chunk::<64>()?;
-    let (memo, rest) = rest.split_first_chunk::<MEMO>()?;
-    let (hash, rest) = rest.split_first_chunk::<32>()?;
-    let (height, rest) = rest.split_first_chunk::<8>()?;
-    let (refund, with) = rest.split_first_chunk::<64>()?;
-    let with = match with {
-        [0] => LockHash::Sha256,
-        [1] => LockHash::Keccak256,
-        _ => return None,
-    };
-    let lock = Lock { hash: *hash, height: u64::from_le_bytes(*height), refund: *refund, with };
-    let lock = (lock_bytes(Some(&lock)).iter().any(|&b| b != 0)).then_some(lock);
+    let (memo, lock) = rest.split_first_chunk::<MEMO>()?;
+    let lock = if lock.iter().any(|&b| b != 0) { Some(lock_from(lock)?) } else { None };
     Some(Note { value: u64::from_le_bytes(*value), rho: *rho, memo: *memo, lock })
 }
 

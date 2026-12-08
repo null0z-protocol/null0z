@@ -307,7 +307,9 @@ Open, for the owner:
   value entered, through the circuit: a large change, to weigh after the first circuit is whole.
 - A signed statement that the one disclosing holds the address (an ML-DSA-87 signature by the spend key over the
   asker's challenge), so a disclosure cannot be borrowed from the payer.
-- A wallet report: every disclosure of a period in one file, for a tax return or an audit.
+
+Built 2026-12-08 (`wallet::report`): every disclosure of a period in one file, one a line, for a tax return or an
+audit. The period is a range of places in the tree, and locked notes are left out as in any disclosure.
 
 ## Blocks
 
@@ -422,11 +424,16 @@ What the protocol does protect holders from, each a rule and not a promise:
   Behind it: formal verification, two audits, a bounty for inflation bugs, six months of public testnet.
 - Quantum computers. No elliptic curves anywhere; a second, hash-based spend key (SLH-DSA) ready if ML-DSA
   breaks.
-- A lost backup (proposed, a wallet feature, no new rule). The wallet keeps savings in notes locked as swaps
-  are: the owner spends at any time with a secret from the seed; from a height about a year off, a second
-  wallet, whose words are kept somewhere else or by an heir, may spend instead. The wallet renews the locks
-  before they run out. Lose the words and the second wallet recovers the coins; die and the heir has them. It
-  does not help against theft: a thief with the words spends at once.
+- A lost backup (a wallet feature, no new rule; built 2026-12-08, `wallet::save`). The wallet keeps savings in
+  notes locked as swaps are: the owner spends at any time with a secret from the seed, one for each note; from a
+  height about a year off (105,120 blocks), a second wallet, whose words are kept somewhere else or by an heir,
+  may spend instead. The wallet saves a note again once its lock is within about three months (26,280 blocks).
+  Lose the words and the second wallet recovers the coins; die and the heir has them. The saving wallet needs
+  only the second wallet's address. Beside each saved note it sends that address a note of value 0 whose memo
+  opens the saved one, so the second wallet finds it from its own words alone; anyone can send such a pointer,
+  so it counts only once the chain holds the commitment it opens. Limits: it does not help against theft (a
+  thief with the words spends at once); the second wallet sees each saved amount and when it is spent; and
+  savings left unrenewed for a year are the second wallet's to take. Both numbers are provisional.
 - Theft (open, for the owner). A vault needs a new kind of lock: a spend that waits a day or a week in the open
   and that a recovery key can pull back in that time. It is a change to the circuit and to consensus.
 - A buyer or seller who does not deliver: the swap and escrow locks (see Swaps).
@@ -628,4 +635,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | As text an address is `s`, then the ML-KEM key, the owner tag and a 4-byte checksum in hex, the checksum as for a transparent address (provisional) | The miner has to be given an address; 3,273 characters are passed as a file or QR code, so hex costs nothing |
 | 2026-12-08 | Against money laundering: public ways in and out, payment disclosure, view keys; no master key, no freeze (proposed at the owner's wish, provisional) | A chain with no owner has nobody to judge coins or people; it can make honesty provable. Proof of clean origin is open |
 | 2026-12-08 | Protection for holders: no insurance fund in consensus; pool balances against forged coins, a backup wallet by time lock, a vault left open (proposed at the owner's wish, provisional) | A fund needs money that breaks the supply or the miners-only rule, and a judge of claims nobody can check |
+| 2026-12-08 | A saved note opens to the backup wallet after 105,120 blocks and is saved again within 26,280 of that; the backup wallet learns of it by a note of value 0 whose memo opens it (provisional) | About a year and three months; the backup wallet then needs nothing but its words, and no rule changes |
 | 2026-12-08 | Tracing counterfeit coins: a mended verifier run over every stored proof names the forged transactions; archive nodes keep proofs for it (at the owner's wish, provisional) | It finds verifier faults exactly; a circuit fault leaves only the pool's shortfall. What to do with the forged notes is open |

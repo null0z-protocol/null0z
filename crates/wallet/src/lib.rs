@@ -1,5 +1,6 @@
-//! The wallet: the 24-word backup and finding the wallet's notes and transparent coins (spec: "Keys and addresses",
-//! "Wallets", "Transparent pool", "Disclosure").
+//! The wallet: the 24-word backup, finding the wallet's notes and transparent coins, disclosing payments, and
+//! savings a second wallet can recover (spec: "Keys and addresses", "Wallets", "Transparent pool", "Disclosure",
+//! "Protection for holders").
 //!
 //! The 24 words use the standard BIP39 English list and checksum, so they are easy to write down and check, but they
 //! encode the 256-bit seed itself; keys come from it as `crates/keys` derives them. They restore only in this coin's
@@ -9,13 +10,21 @@ use bip39::Mnemonic;
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
-use note::{Note, Output};
+use note::{Lock, LockHash, Note, Output};
 use std::collections::{BTreeMap, BTreeSet};
+use std::ops::Range;
 use tx::{TInput, TOutput, Tx};
 use zeroize::Zeroizing;
 
 /// Bytes of an ML-KEM-1024 key.
 const KEM: usize = 1568;
+
+/// Blocks a saved note is its wallet's alone, about a year. From then on the backup wallet may spend it too.
+pub const SAVE: u64 = 105_120;
+/// A saved note is saved again once its lock is this near, about three months.
+pub const RENEW: u64 = 26_280;
+/// What opens the memo of a note that points a backup wallet to a saved one.
+const POINTER: &[u8] = b"backup 1";
 
 /// The 24 words that back up `seed`, separated by spaces.
 ///
@@ -80,6 +89,86 @@ impl Viewer {
         }
         found
     }
+
+    /// The notes saved with this wallet as their backup, from the pointers among `found`. Anyone can send a
+    /// pointer, so each is good only once the chain holds its `cm`, and unspent while it lacks its `nullifier`.
+    #[must_use]
+    pub fn saved(&self, found: &[Owned]) -> Vec<Saved> {
+        found.iter().filter(|owned| owned.note.value == 0).filter_map(|owned| self.pointed(&owned.note.memo)).collect()
+    }
+
+    /// The saved note a pointer's memo opens, if the memo is one and the note comes back to this wallet.
+    fn pointed(&self, memo: &[u8]) -> Option<Saved> {
+        let b = &mut memo.strip_prefix(POINTER)?;
+        let value = u64::from_le_bytes(*tx::take(b)?);
+        let (rho, r, owner) = (*tx::take(b)?, Zeroizing::new(*tx::take(b)?), *tx::take(b)?);
+        let lock = note::lock_from(b.get(..note::LOCK)?)?;
+        let ours = self.addresses.iter().any(|(_, tag)| *tag == lock.refund);
+        let note = Note { value, rho, memo: [0; note::MEMO], lock: Some(lock) };
+        // A locked note's nullifier comes from `r`, whoever spends it: no `nk` goes in. Not so at value 0.
+        let (cm, nullifier) = (note::commit(&note, &owner, &r), note::nullifier(&note, &r, &r));
+        (ours && value > 0).then_some(Saved { note, owner, r, cm, nullifier })
+    }
+}
+
+/// A saved note as its backup wallet knows it: all it needs to spend the note from the lock's height on.
+pub struct Saved {
+    /// The note, its lock naming one of the backup wallet's addresses for the refund.
+    pub note: Note,
+    /// The owner tag of the saving wallet's address.
+    pub owner: Digest,
+    /// The note's randomness.
+    pub r: Zeroizing<Digest>,
+    /// Its commitment, to be found in the tree.
+    pub cm: Digest,
+    /// Its nullifier, the same whichever wallet spends it.
+    pub nullifier: Digest,
+}
+
+/// Savings a second wallet can recover (spec: "Protection for holders"), as two outputs of one transaction with
+/// the `rho`s their places give them. The first holds `value` at the wallet's own address `index`, locked as a swap
+/// is: the wallet spends it at any time by revealing [`secret`], and the wallet of `backup` may from `height + SAVE`
+/// on. The second is a note of value 0 to `backup` whose memo opens the first, so the backup wallet finds it with
+/// nothing but its words.
+///
+/// # Panics
+/// Never: a note opens with the keys of the address it was sealed to.
+#[must_use]
+pub fn save(
+    seed: &Seed,
+    index: u32,
+    backup: &Address,
+    value: u64,
+    rhos: &[Digest; 2],
+    height: u64,
+    randomness: [u8; 32],
+) -> [Output; 2] {
+    let own = keys::address(seed, index);
+    let hash = note::locked_by(LockHash::Sha256, &secret(seed, &rhos[0]));
+    let lock = Lock { hash, height: height.saturating_add(SAVE), refund: backup.owner, with: LockHash::Sha256 };
+    let saved =
+        note::send(&Note { value, rho: rhos[0], memo: [0; note::MEMO], lock: Some(lock.clone()) }, &own, randomness);
+    let (_, r) = note::receive(&saved, &keys::view(seed, index), &own.owner).expect("sealed to this address");
+    let lock = note::lock_bytes(Some(&lock));
+    let opening = Zeroizing::new([POINTER, &value.to_le_bytes(), &rhos[0], &r[..], &own.owner, &lock].concat());
+    let mut pointer = Note { value: 0, rho: rhos[1], memo: [0; note::MEMO], lock: None };
+    pointer.memo[..opening.len()].copy_from_slice(&opening);
+    [saved, note::send(&pointer, backup, randomness)]
+}
+
+/// The secret that spends the wallet's saved note of this `rho`, as its transaction's `reveal`. Each note has its
+/// own, so two spends show nothing that ties them.
+#[must_use]
+pub fn secret(seed: &Seed, rho: &Digest) -> Zeroizing<[u8; 32]> {
+    let digest = Zeroizing::new(hash(Tag::Key, &[b"backup", seed, rho]));
+    Zeroizing::new(std::array::from_fn(|i| digest[i]))
+}
+
+/// Whether `note` is a saved note due to be saved again at `height`: its lock opens to the backup wallet within
+/// `RENEW` blocks.
+#[must_use]
+pub fn stale(note: &Owned, height: u64) -> bool {
+    note.note.lock.as_ref().is_some_and(|lock| height.saturating_add(RENEW) >= lock.height)
 }
 
 /// What shows someone else one payment the wallet received: the opening of the note's commitment (spec:
@@ -134,6 +223,20 @@ impl Disclosure {
             r: Zeroizing::new(*tx::take(b)?),
         })
     }
+}
+
+/// A period's payments received, for a tax return or an audit: the disclosure of every plain note among `notes`
+/// whose place in the tree is in `positions`, one text a line. The period is given as the tree's sizes before its
+/// first block and after its last.
+#[must_use]
+pub fn report(seed: &Seed, notes: &[Owned], positions: &Range<u64>) -> Zeroizing<String> {
+    let mut report = Zeroizing::new(String::new());
+    let period = notes.iter().filter(|note| positions.contains(&note.position));
+    for shown in period.filter_map(|note| Disclosure::of(seed, note)) {
+        report.push_str(&shown.text());
+        report.push('\n');
+    }
+    report
 }
 
 /// A transparent output paid to the wallet: public coins, to be shielded before they are spent on.
@@ -324,6 +427,50 @@ mod tests {
         assert!(Disclosure::parse(&text) == Some(shown));
         assert!(Disclosure::parse(&text.replacen('0', "1", 1)).is_none(), "a wrong digit");
         assert!(Disclosure::parse(&text.replacen('d', "t", 1)).is_none(), "another kind of text");
+    }
+
+    #[test]
+    fn a_report_discloses_the_plain_notes_of_its_period() {
+        let to = keys::address(&SEED, 0);
+        let note = |value: u8, lock| Note { value: value.into(), rho: [value; 64], memo: [0; note::MEMO], lock };
+        let lock = Lock { hash: [1; 32], height: 9, refund: [2; 64], with: LockHash::Sha256 };
+        let notes = [note(1, None), note(2, None), note(3, Some(lock)), note(4, None), note(5, None)];
+        let outputs = notes.map(|note| send(&note, &to, [1; 32]));
+        let found = Viewer::new(&SEED, 1).scan((10u64..).zip(&outputs));
+        let report = report(&SEED, &found, &(11..14));
+        let shown: Vec<Disclosure> = report.lines().map(|line| Disclosure::parse(line).unwrap()).collect();
+        let summary: Vec<(u64, u64)> = shown.iter().map(|d| (d.position, d.value)).collect();
+        assert_eq!(summary, [(11, 2), (13, 4)], "the period's notes, but for the locked one");
+        assert_eq!(shown[1].cm(), outputs[3].cm);
+    }
+
+    #[test]
+    fn a_backup_wallet_finds_and_may_later_spend_what_was_saved() {
+        const HEIR: Seed = [6; 32];
+        let (own, backup) = (keys::address(&SEED, 1), keys::address(&HEIR, 0));
+        let rhos = [[1; 64], [2; 64]];
+        let outputs = save(&SEED, 1, &backup, 70, &rhos, 1_000, [1; 32]);
+        // The saving wallet finds its note and spends it with its secret, at any time.
+        let mine = Viewer::new(&SEED, 2).scan((20u64..).zip(&outputs));
+        let lock = mine[0].note.lock.clone().unwrap();
+        assert_eq!((mine.len(), mine[0].address, mine[0].note.value), (1, 1, 70));
+        assert!(note::unlocks(&lock, &secret(&SEED, &rhos[0])) && !note::unlocks(&lock, &secret(&SEED, &rhos[1])));
+        assert!(!stale(&mine[0], 1_000 + SAVE - RENEW - 1) && stale(&mine[0], 1_000 + SAVE - RENEW));
+        // The backup wallet, from its words alone, finds the same note and may spend it from the lock's height.
+        let heir = Viewer::new(&HEIR, 1);
+        let found = heir.scan((20u64..).zip(&outputs));
+        let saved = heir.saved(&found);
+        assert_eq!((found.len(), saved.len(), saved[0].note.value, saved[0].owner), (1, 1, 70, own.owner));
+        assert_eq!((saved[0].cm, saved[0].nullifier), (outputs[0].cm, mine[0].nullifier));
+        assert_eq!(saved[0].note.lock, Some(lock.clone()));
+        assert!(!note::refundable(&lock, 1_000 + SAVE - 1) && note::refundable(&lock, 1_000 + SAVE));
+        // A pointer to a note that comes back to someone else is not this wallet's, nor is a memo that is not one.
+        let other = save(&SEED, 1, &keys::address(&[7; 32], 0), 70, &rhos, 1_000, [1; 32]);
+        let mut pointer = Note { value: 0, rho: [3; 64], memo: found[0].note.memo, lock: None };
+        let stranger = heir.scan([(0, &other[1])]);
+        assert!(stranger.is_empty() && heir.saved(&mine).is_empty());
+        pointer.memo[0] ^= 1;
+        assert!(heir.saved(&heir.scan([(0, &send(&pointer, &backup, [1; 32]))])).is_empty());
     }
 
     #[test]

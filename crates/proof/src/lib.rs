@@ -28,6 +28,7 @@ use p3_sumcheck::layout::{Layout as _, PrefixProver, Table, Witness as Tables};
 use p3_symmetric::{CompressionFunctionFromHasher, CryptographicHasher, PaddingFreeSponge, SerializingHasher};
 use p3_whir::{FoldingFactor, ProtocolParameters, SecurityAssumption, WhirConfig, WhirProver, WhirProverData};
 use spend::Spend;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use tx::Tx;
 
 /// Bits every part of a proof must be proven to: NIST category 5.
@@ -79,7 +80,14 @@ impl Proof {
 /// Whether `tx`, whose transparent inputs bring `t_in`, carries a proof of its shielded part.
 #[must_use]
 pub fn checks(tx: &Tx, t_in: u64) -> bool {
-    Proof::decode(&tx.proof).is_some_and(|proof| verify(&Statement::of(tx, t_in), &proof))
+    shown(&Statement::of(tx, t_in), &tx.proof)
+}
+
+/// Whether `bytes` are a proof of `statement`. The bytes come from strangers and Plonky3's verifier is not yet
+/// fuzzed, so if it panics on a proof whose parts have a shape it did not expect, that is a proof of nothing.
+fn shown(statement: &Statement, bytes: &[u8]) -> bool {
+    catch_unwind(AssertUnwindSafe(|| Proof::decode(bytes).is_some_and(|proof| verify(statement, &proof))))
+        .unwrap_or(false)
 }
 
 /// Proves `statement` by one who knows `witness`: that each nullifier (under `nf`, or `dummy` if its value is 0) is
@@ -231,6 +239,24 @@ mod tests {
             let mut bent = bytes.clone();
             bent[at] ^= 1 << (at % 8);
             assert!(!Proof::decode(&bent).is_some_and(|proof| verify(&statement, &proof)), "byte {at}");
+        }
+    }
+
+    /// A proof of one shape offered for a statement of another has parts of sizes the verifier does not expect.
+    #[test]
+    fn a_proof_of_another_shape_or_of_no_shape_proves_nothing() {
+        let (witness, statement) = spend(|_| ());
+        let bytes = prove(&witness, &statement).encode();
+        assert!(shown(&statement, &bytes));
+        for shape in [1, 3, 4, MOST] {
+            let mut other = spend(|_| ()).1;
+            other.nullifiers.resize(shape, [7; 64]);
+            other.outputs.resize(shape, [7; 64]);
+            assert!(!shown(&other, &bytes), "shape {shape}");
+        }
+        for cut in [0, 1, 100, bytes.len() / 2] {
+            assert!(!shown(&statement, &bytes[..cut]), "cut at {cut}");
+            assert!(!shown(&statement, &[&bytes[..cut], &vec![0xff; 4_096][..]].concat()), "filled from {cut}");
         }
     }
 

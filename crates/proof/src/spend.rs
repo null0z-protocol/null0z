@@ -50,9 +50,9 @@ const SHARED: usize = MIDS + 2;
 const INPUT: usize = 6 + DEPTH;
 /// The most inputs, and the most outputs, a proof is made for.
 pub const MOST: usize = 16;
-/// Rows at the trace's end that no constraint holds on: the proof fills them with what hides the rest
-/// (`docs/zero-knowledge.md`).
-pub(crate) const SPARE: usize = 64;
+/// Rows at the trace's end that no constraint holds on: the proof fills them with what hides the rest, 32 random
+/// rows and then 256 that hold its masks (`docs/zero-knowledge.md`).
+pub(crate) const SPARE: usize = 288;
 
 /// The columns after Keccak's.
 #[rustfmt::skip]

@@ -373,7 +373,7 @@ What it shows:
 ## The spend proof with zero knowledge (2026-12-08)
 
 The circuit above under the hiding prover of `crates/proof/src/hide.rs` (`zero-knowledge.md`): the committed table
-is 4,096 columns by the rows (2^24 values at 2 in, 2 out, with 64 spare rows), opened at 25 points. Single runs,
+is 4,096 columns by the rows (2^24 values at 2 in, 2 out, with the spare rows; measured with 64 of them, now 288, the table's size unchanged), opened at 25 points. Single runs,
 this desktop, 16 threads, optimized test build. "Count" is Plonky3's `hiding_base_case_security_report`, round by
 round, which upstream calls diagnostic and not a certificate.
 

@@ -33,11 +33,17 @@ const COLUMNS: usize = 12;
 /// The degree of a zerocheck round in its variable: the constraints' and one for the weight.
 const DEGREE: usize = 4;
 /// Variables of one mask, of which a sumcheck sets as many as its rounds' degree to its challenge.
-const FREE: usize = 5;
-/// Rows the masks take of the spare ones, as the log of their number; the rest are the random rows.
-const MASKED: usize = 5;
+const FREE: usize = 4;
+/// Rows the masks take, the table's last, as the log of their number; the spare rows before them are the random
+/// rows.
+const MASKED: usize = 8;
+/// Bits of a mask's number.
+const NUMBER: usize = 5;
 /// The mask of the second sumcheck's first round: the zerocheck's masks come before it.
 const SECOND: usize = 16;
+/// Columns the masks take, the table's last, which no constraint reads: so what a sumcheck sums never depends on
+/// its masks.
+const UNREAD: usize = 1 << (3 + NUMBER + FREE - MASKED);
 
 type Pcs = HidingWhirPcs<EF, F, Radix2DFTSmallBatch<F>, Mmcs, Challenger, StdRng>;
 
@@ -315,24 +321,23 @@ where
     })
 }
 
-/// Where in a mask's own block of the commitment its sumcheck reads it: the block's variables are three that take
+/// Where in the masks' block of the commitment a sumcheck reads a mask: the block's variables are three that take
 /// the base field's cells to the extension's (at a point whose weights span it), the mask's number, and the mask's
 /// own, of which `count` are `x` and the rest 0.
 fn mask(number: usize, x: EF, count: usize) -> Vec<EF> {
     let theta = <EF as BasedVectorSpace<F>>::ith_basis_element(1).expect("the extension has a generator");
-    let bits = (0..MASKED).rev().map(|bit| EF::from_bool(number >> bit & 1 == 1));
+    let bits = (0..NUMBER).rev().map(|bit| EF::from_bool(number >> bit & 1 == 1));
     let own = (0..FREE).map(|variable| if variable < count { x } else { EF::ZERO });
     [theta, theta.square(), theta.exp_u64(4)].into_iter().chain(bits).chain(own).collect()
 }
 
-/// A point of a mask's block as a point of the commitment: the block is the table's first columns on its first
-/// spare rows.
+/// A point of the masks' block as a point of the commitment: the block is the table's last columns on its last
+/// rows, where every higher bit of both is 1.
 fn lift(air: &Spend, point: &[EF]) -> Point<EF> {
-    let (block, rows) = ((air.rows() - SPARE) >> MASKED, air.rows().ilog2() as usize - MASKED);
-    let (columns, own) = point.split_at(point.len() - MASKED);
-    let zeros = repeat_n(EF::ZERO, COLUMNS - columns.len());
-    let block = (0..rows).rev().map(|bit| EF::from_bool(block >> bit & 1 == 1));
-    Point::new(zeros.chain(columns.iter().copied()).chain(block).chain(own.iter().copied()).collect())
+    let (columns, rows) = point.split_at(point.len() - MASKED);
+    let ones = |count: usize| repeat_n(EF::ONE, count);
+    let high = (ones(COLUMNS - columns.len()), ones(air.rows().ilog2() as usize - MASKED));
+    Point::new(high.0.chain(columns.iter().copied()).chain(high.1).chain(rows.iter().copied()).collect())
 }
 
 /// The points the commitment is opened at: the table's, then each round's mask at its challenge.
@@ -389,13 +394,15 @@ fn pcs(rows: usize, rng: StdRng) -> Pcs {
 pub fn prove(air: &Spend, trace: &RowMajorMatrix<F>, public: &[F], seed: [u8; 32]) -> Proof {
     let (rows, width, mut rng) = (air.rows(), 1 << COLUMNS, StdRng::from_seed(seed));
     let (n, active) = (rows.ilog2() as usize, rows - SPARE);
+    assert!(n <= SECOND && trace.width <= width - UNREAD, "the masks are apart from each other and from the trace");
     let mut table = F::zero_vec(rows * width);
     for (row, values) in table.chunks_mut(width).zip(trace.values.chunks(trace.width)) {
         row[..values.len()].copy_from_slice(values);
     }
     table[active * width..].fill_with(|| rng.random());
-    let cell = |cell: usize| table[(active + cell % (1 << MASKED)) * width + (cell >> MASKED)];
-    let block = Poly::new((0..1 << (3 + MASKED + FREE)).map(cell).collect::<Vec<F>>());
+    let cell =
+        |cell: usize| table[(rows - (1 << MASKED) + cell % (1 << MASKED)) * width + width - UNREAD + (cell >> MASKED)];
+    let block = Poly::new((0..1 << (3 + NUMBER + FREE)).map(cell).collect::<Vec<F>>());
     let masks = |from: usize, count: usize| -> Vec<Vec<EF>> {
         let at = |number, x| block.eval_base(&Point::new(mask(number, EF::from_usize(x), count)));
         (from..from + n).map(|number| (0..=count).map(|x| at(number, x)).collect()).collect()
@@ -535,7 +542,7 @@ mod tests {
     /// The count is Plonky3's own of its hiding commitment, which it calls a diagnostic and not a certificate.
     #[test]
     fn the_commitment_counts_256_bits_at_every_shape() {
-        for shape in [1, 2, 4, MOST] {
+        for shape in [1, 2, 4, 8, MOST] {
             let rows = Spend { inputs: shape, outputs: shape }.rows();
             let report = settings(rows).hiding_base_case_security_report();
             assert!(report.round_by_round.bits.is_some_and(|bits| bits >= 256.0), "{shape}: {report:?}");

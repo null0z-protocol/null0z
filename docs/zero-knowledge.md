@@ -25,22 +25,24 @@ Plonky3's own multilinear prover (`p3-multi-stark`) has no zero knowledge and is
 ## The committed table
 
 One multilinear polynomial `T` over Goldilocks, of `12 + n` variables: 4,096 columns (the trace has 4,077) by
-`2^n` rows, the column's bits first. `n` is 12, 13 or 15 for the three shapes.
+`2^n` rows, the column's bits first. `n` runs from 11 (1 in, 1 out) to 15 (16 and 16); the three shapes
+transactions use are 12, 13 and 15.
 
-The last 64 rows (`SPARE`) are drawn at random by the prover, every column:
+The last 288 rows (`SPARE`) are drawn at random by the prover, every column:
 
-- Rows `active .. active+32` of the first 256 columns are the **masks**: row `active + i` is mask number `i`. The
-  same rows of the other columns are random and unused.
-- Rows `active+32 .. active+64` are the **random rows**: 32 uniform field elements a column.
+- Rows `active .. active+32` are the **random rows**: 32 uniform field elements a column.
+- The last 256 rows of the last 16 columns (4,080 to 4,095) are the **masks**, 4,096 cells for 32 masks of 128.
+  The trace is 4,077 columns wide, so no constraint reads these columns (`prove` asserts it). The same rows of
+  the other columns are random and used for nothing but point 2 below.
 
-`active = 2^n - 64`. The constraints are asked only of the rows before `active`: the "first row", "last row" and
+`active = 2^n - 288`. The constraints are asked only of the rows before `active`: the "first row", "last row" and
 "has a next row" selectors are fixed columns the verifier computes (row 0, row `active-1`, rows below
 `active-1`), and each row's weight is zero from `active` on.
 
-A mask is a multilinear polynomial of 8 variables over the base field (256 cells). Its first three variables are
-always set to `(θ, θ², θ⁴)`, `θ` the extension's generator: the eight monomials are then `1, θ, …, θ⁷`, which span
-the degree-5 extension, so the result is a multilinear polynomial of 5 variables with uniform coefficients in the
-extension. A sumcheck of round degree `d` sets `d` of those to `X` and the rest to 0: a uniform polynomial `g_i(X)`
+A mask is a multilinear polynomial of 7 variables over the base field (128 cells). Its first three variables are
+always set to `(θ, θ², θ⁴)`, `θ` the extension's generator: in the monomial basis the eight terms are then
+`1, θ, …, θ⁷`, which span the degree-5 extension, so the result is a multilinear polynomial of 4 variables with
+uniform coefficients in the extension. A sumcheck of round degree `d` sets `d` of those to `X` and the rest to 0: a uniform polynomial `g_i(X)`
 of degree `d`.
 
 ## The protocol
@@ -83,7 +85,8 @@ Every challenge is an element of the extension, about `2^320`. Per round of Fiat
 | `c`, `λ`: a false value hidden in the join | `13 / 2^320` |
 | a round of the second sumcheck | `2 / 2^320` |
 
-All far under `2^-256`. What is left is the commitment: that the opened values are those of one polynomial.
+(`ρ'` and the rounds of the second sumcheck likewise; a prover who tries `Q` hashes gains a factor `Q`.) All far
+under `2^-256`. What is left is the commitment: that the opened values are those of one polynomial.
 That is Plonky3's, at these settings:
 
 | Setting | Value |
@@ -105,11 +108,12 @@ points are within what the settings allow at each shape.
 A simulator is given the public values and no trace, and must produce a transcript distributed as the real one.
 
 **1. `values`, `nexts` and `U(r')` are uniform.** Each is a fixed linear function of the active rows plus a linear
-function of the random rows. For one column the random rows enter `values[j]` with weights `eq(r, ·)`, `nexts[j]`
+function of the spare rows. For one column the random rows enter `values[j]` with weights `eq(r, ·)`, `nexts[j]`
 with `eq(r, ·-1)`, and `U(r')` with `eq(r', ·)` (times `eq(c,j)`): 15 base-field functionals on the column's 32
 random cells (an extension element is five base-field elements), 10 of them the column's own and 5 shared across
 columns. If they are independent, then `values`, `nexts` and `U(r')` together are uniform and independent of
-the active rows and of the masks (which sit in other rows). *Argued, not proven:* they are independent unless the
+the active rows and of the masks. (For the 16 mask columns and for `U(r')` the mask rows enter these values too;
+the random rows add an independent uniform term on top, so the claim is the same.) *Argued, not proven:* they are independent unless the
 challenges `r`, `r'` fall in a small set (the vanishing of a determinant in them). The bound on that set has not
 been worked out; it is the first thing for a reviewer. A test checks only the consequence one can see
 (`a_larger_shape_is_proven_and_what_it_shows_is_random`: no shown value is zero, where a zero column would show
@@ -117,14 +121,21 @@ one without the rows).
 
 **2. A masked sumcheck shows only its end.** Fix the challenges. What the verifier sees of a masked sumcheck is
 `G`, each round's polynomial and each `e_k`. This is a linear function of the masks' coefficients plus a fixed
-part from `f`. The lemma: that linear function is one-to-one on the masks, and its image is exactly what satisfies
+part from `f`. That needs `f` not to depend on the masks. The zerocheck's `f` reads only the trace's columns,
+at Boolean rows and between them, and the masks are in columns it never reads. (As first built the masks sat in
+columns 0 to 255, which the constraints do read between rows; a review inside this repository found it and they
+were moved.) The second sumcheck's `f` is `U·K`, and `U` does read the mask rows, linearly: on each of those rows
+`U` also sums 4,080 random cells that are no mask's, so `U` there is uniform whatever the masks are, and given
+`U` the masks are still uniform. The lemma: that linear function is one-to-one on the masks, and its image is exactly what satisfies
 the verifier's `n + 1` checks (one a round, one at the end). So with uniform masks the view is uniform among the
 views that pass the checks for the end value `f(r)`, whatever `f` is. A test confirms the lemma's linear algebra
-numerically at 3 rounds of degree 4 (`a_masked_sumcheck_shows_only_its_end`): rank equals the number of mask
-coefficients, and the view's length is that plus `n + 1`. The general statement is Libra's; it is restated here
+numerically at 3 rounds of degree 4 and one random point (`a_masked_sumcheck_shows_only_its_end`, with `f = 0`,
+which is enough for a statement about the linear part): rank equals the number of mask coefficients, and the
+view's length is that plus `n + 1`. The general statement is Libra's; it is restated here
 for a mask that is a sum of one-variable polynomials, and that restatement is the second thing to review.
 
-Each mask is used once: masks `0..n` by the zerocheck, `16..16+n` by the second sumcheck (`n ≤ 15`).
+Each mask is used once: masks `0..n` by the zerocheck, `16..16+n` by the second sumcheck (`prove` asserts
+`n ≤ 16`).
 
 **3. The commitment shows only the opened values.** That is the claim of HVZK-WHIR for Plonky3's
 `HidingWhirPcs`, here for `1 + 2n` points at once. Taken from upstream and its paper, not checked here.
@@ -138,7 +149,8 @@ distribution, up to the exceptional challenges of point 1 and the commitment's o
 ## What a reviewer should look at first
 
 1. The independence claim of point 1, with a bound.
-2. The lemma of point 2 in general, and that 5-variable masks read on a diagonal are uniform polynomials.
+2. The lemma of point 2 in general, that 4-variable masks read on a diagonal are uniform polynomials, and the
+   claim that `U` on the mask rows is uniform given the masks.
 3. That HVZK-WHIR's claim covers several opening points of one polynomial, some of them at non-random,
    structured points (the masks' points are mostly zeros and ones), and that the masks and the trace sharing one
    polynomial costs nothing.
@@ -146,6 +158,11 @@ distribution, up to the exceptional challenges of point 1 and the commitment's o
 5. That `prove` draws all randomness from one 32-byte seed from the operating system (`getrandom`), expanded by
    `rand`'s `StdRng` (ChaCha12): the hiding is computational in that generator.
 6. Honest-verifier only: the step to the non-interactive proof is Fiat-Shamir in the random-oracle model.
+7. Not done: the prover does not wipe the seed, the table or the masks from memory, and `proof::verify` (unlike
+   `proof::checks`, which the node uses) does not catch a panic of upstream's verifier on a malformed opening.
+
+A first review was made by a fresh model session with only the code and this file (2026-12-08). It found no
+soundness fault and the mask placement above, now mended. That is not an outside review.
 
 ## What it costs
 

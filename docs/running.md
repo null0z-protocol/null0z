@@ -1,0 +1,66 @@
+# Running a node, mining and the wallet
+
+This is the test network: 5-second blocks, and a reward can be spent 2 blocks after it is mined. Its coins are
+worth nothing. The real rules (2-minute blocks, 200 blocks before a reward can be spent) are the build without
+`--features test-network`.
+
+## Build
+
+Rust, a C compiler and CMake are needed (RandomX is C++).
+
+```
+cargo build --release --features test-network -p node -p wallet --target-dir target/test-network
+```
+
+The two programs are `target/test-network/release/node` and `wallet`.
+
+## A wallet
+
+```
+wallet new > my.words
+wallet address 0 < my.words > my.addr
+```
+
+`my.words` is the 24 words: whoever has them has the coins, and nothing recovers them if they are lost. Every
+command that needs the words reads them from standard input. `my.addr` is an address to be paid at; it is safe
+to give out.
+
+## A node, and mining
+
+```
+node chain 127.0.0.1:18444
+node chain 127.0.0.1:18444 --mine my.addr
+node chain 127.0.0.1:18444 --mine my.addr --threads 4
+node chain2 127.0.0.1:18445 127.0.0.1:18444
+```
+
+`chain` is the directory the node keeps the chain in. The address is where it listens. Any further addresses are
+nodes to connect to. `--mine` pays rewards and fees to the address in the file. Mining uses one thread unless
+`--threads` gives more; each thread takes 256 MB and the node prints its hash rate once a minute and each block
+it mines.
+
+## Wallet commands
+
+`<store>` is a file the wallet keeps its view of the chain in (made if it is not there). `<node>` is a node's
+address, or several with commas between; one honest node among them is enough. Amounts are in coins: `2.5`.
+
+| Command | What it does |
+|---|---|
+| `wallet balance <store> <node>` | What the wallet holds: notes, savings, public coins |
+| `wallet received <store> <node>` | Each note held, with its place and memo |
+| `wallet sent <store> <node>` | Each payment sent, and whether it is mined |
+| `wallet pay <store> <node> <address file> <amount> [memo]` | A private payment; proving takes about 5 seconds |
+| `wallet public-address <index>` | A transparent address, for coins held in the open |
+| `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open |
+| `wallet shield <store> <node>` | Moves every public coin of the wallet into a private note |
+| `wallet disclose <store> <node> <place>` | Prints what shows someone else the note at that place |
+| `wallet report <store> <node>` | The same for every note held, one a line |
+| `wallet check <node> <file> [address file]` | Needs no words: says whether the chain holds each disclosed payment |
+
+Each takes the words on standard input except `check`, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.
+The fee is the fee of the transaction's shape and is printed before proving.
+
+## Not built yet
+
+Savings and recovery commands, swaps, mining in RandomX's fast mode, finding peers without being told their
+addresses. A disclosure opens a note the wallet still holds, not one it has spent.

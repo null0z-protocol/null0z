@@ -13,7 +13,8 @@
 //!
 //! Nodes find each other (provisional): a node that connects says where it takes connections itself, every node
 //! passes on each such place it had not heard of, and a node with fewer than `WANT` peers joins one it knows of.
-//! Nothing checks that a place named is a node until it is tried, and what a node knows is not kept on disk. Not
+//! Nothing checks that a place named is a node until it is tried. What a node knows is kept in the file `peers` of
+//! its directory, one place a line, so it finds the network again without being told. Not
 //! here yet: choosing among peers, the verification budget, and a pruned node fetching a deep fork from an archive
 //! node.
 
@@ -27,7 +28,7 @@ use peer::{Message, Peer, Stopped};
 use state::{Block, Reject};
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
@@ -76,6 +77,8 @@ struct Book {
     own: Vec<SocketAddr>,
     /// Each peer that named its place or was joined at it, and the place: these are not joined again.
     linked: Vec<(SocketAddr, SocketAddr)>,
+    /// The file `known` is kept in.
+    file: PathBuf,
 }
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync> Node<W, P> {
@@ -85,7 +88,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
     /// As for [`Forks::open`].
     pub fn open(dir: &Path, work: W, proof_ok: P) -> io::Result<Self> {
         let forks = Mutex::new(Forks::open(dir, false, now(), &proof_ok)?);
-        let (book, port, id) = (Mutex::default(), AtomicU16::new(0), u64::from_le_bytes(*random()?));
+        // A line that names no place is passed over: the file is only a help to find peers sooner.
+        let file = dir.join("peers");
+        let known = std::fs::read_to_string(&file).unwrap_or_default();
+        let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
+        let book = Mutex::new(Book { known, file, ..Book::default() });
+        let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
         Ok(Node { forks, pool: Mutex::default(), peers: Mutex::default(), book, port, id, work, proof_ok })
     }
 
@@ -163,8 +171,17 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
                 fresh.push(*at);
             }
         }
-        drop(book);
         if !fresh.is_empty() {
+            // If the disk fails the node knows them until it stops, which is all it did before.
+            let known: Vec<String> = book.known.iter().map(ToString::to_string).collect();
+            let _ = std::fs::write(
+                &book.file,
+                known.join(
+                    "
+",
+                ),
+            );
+            drop(book);
             self.send(|to| *to != from, &Message::Peers(fresh).encode());
         }
     }
@@ -546,6 +563,8 @@ mod tests {
         until(|| [&a, &b, &c].iter().all(|node| lock(&node.peers).len() == 2));
         a.connect(a_at);
         until(|| lock(&a.book).own == [a_at] && lock(&a.peers).len() == 2);
+        let kept = std::fs::read_to_string(&lock(&b.book).file).unwrap();
+        assert!(kept.lines().any(|line| line.parse() == Ok(a_at)), "what a node knows is on disk");
         assert!(!lock(&a.book).known.contains(&a_at));
     }
 

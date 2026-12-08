@@ -409,6 +409,7 @@ dependencies = [
  "hash",
  "keys",
  "money",
+ "note",
  "state",
  "store",
  "tx",

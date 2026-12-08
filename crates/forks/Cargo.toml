@@ -18,4 +18,5 @@ tx = { version = "0.1.0", path = "../tx" }
 [dev-dependencies]
 coinbase = { path = "../coinbase" }
 keys = { path = "../keys" }
+note = { path = "../note" }
 money = { path = "../money" }

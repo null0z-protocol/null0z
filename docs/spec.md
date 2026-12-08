@@ -431,6 +431,28 @@ What the protocol does protect holders from, each a rule and not a promise:
   and that a recovery key can pull back in that time. It is a change to the circuit and to consensus.
 - A buyer or seller who does not deliver: the swap and escrow locks (see Swaps).
 
+### Tracing counterfeit coins
+
+Added 2026-12-08 at the owner's wish (read as counterfeit coins; a key cannot be counterfeited, see the last
+point). Provisional. What can be traced depends on where the fault was:
+
+- A fault in the verifier: it accepted proofs that the rules refuse. Every such proof is still on the chain, so
+  the mended verifier run over the past names each forged transaction exactly (built 2026-12-08,
+  `Forks::forged`). This is why archive nodes keep every proof, and why at least a few must always exist: a
+  pruned node has dropped the old blocks and cannot trace.
+- A fault in the circuit: a rule was missing, so the forged proofs are true proofs of too weak a statement and
+  no verifier tells them apart. A trace is possible only where the trick leaves a mark in what is public
+  (a nullifier, a commitment, a shape). Otherwise only the amount is known, the day the pool runs short.
+- What a trace gives: the transactions, their heights and the commitments they made. Not who made them. And only
+  the first step: once a forged note is spent, nothing on the chain says which notes came from it.
+- What to do with a trace is open, for the owner. Refusing the forged notes that are still unspent would take a
+  fork and a check in every spend that its note is not one of those listed (the machinery of proof of clean
+  origin, see Disclosure). Notes that carried where their value entered would let all of it be followed, at the
+  same large cost to the circuit. Without either, the remedy stays a new proof version and the turnstile.
+- Forged signatures. A key cannot be copied without its secret; what a break of ML-DSA would allow is signing as
+  someone else. In the transparent pool every such spend is in the open and traced as in Bitcoin; the switch to
+  SLH-DSA at a height ends it. In the shielded pool the owner tag commits to both keys for the same switch.
+
 ## Consensus
 
 - Monero's RandomX, unchanged, with merge mining. Any CPU miner can point at a CPU proof of work whatever its
@@ -606,3 +628,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | As text an address is `s`, then the ML-KEM key, the owner tag and a 4-byte checksum in hex, the checksum as for a transparent address (provisional) | The miner has to be given an address; 3,273 characters are passed as a file or QR code, so hex costs nothing |
 | 2026-12-08 | Against money laundering: public ways in and out, payment disclosure, view keys; no master key, no freeze (proposed at the owner's wish, provisional) | A chain with no owner has nobody to judge coins or people; it can make honesty provable. Proof of clean origin is open |
 | 2026-12-08 | Protection for holders: no insurance fund in consensus; pool balances against forged coins, a backup wallet by time lock, a vault left open (proposed at the owner's wish, provisional) | A fund needs money that breaks the supply or the miners-only rule, and a judge of claims nobody can check |
+| 2026-12-08 | Tracing counterfeit coins: a mended verifier run over every stored proof names the forged transactions; archive nodes keep proofs for it (at the owner's wish, provisional) | It finds verifier faults exactly; a circuit fault leaves only the pool's shortfall. What to do with the forged notes is open |

@@ -1,4 +1,5 @@
-//! Every block a node knows, and which chain of them is the active one (spec: "Consensus", "Blocks").
+//! Every block a node knows, and which chain of them is the active one (spec: "Consensus", "Blocks", "Tracing
+//! counterfeit coins").
 //!
 //! The active chain is the one with the most work: the largest sum of difficulty. A block is fully checked only when
 //! its chain becomes the heaviest, by taking the active chain back to the fork point and applying the other branch.
@@ -126,6 +127,19 @@ impl Forks {
     #[must_use]
     pub fn block(&self, id: &Digest) -> Option<Block> {
         Some(self.read(self.blocks.get(id)?.at).ok()?.0)
+    }
+
+    /// The transactions of the active chain whose proof `proof_ok` refuses, each as its height and ID. Handed a
+    /// verifier with a fault mended, it finds every transaction that got in through the fault. `None` if a block
+    /// of the chain is no longer held: only an archive node can trace.
+    #[must_use]
+    pub fn forged(&self, proof_ok: impl Fn(&Tx, u64) -> bool) -> Option<Vec<(u64, Digest)>> {
+        let mut forged = vec![];
+        for (height, id) in (0..).zip(&self.active) {
+            let txs = self.block(id)?.txs;
+            forged.extend(txs.iter().filter(|tx| tx.shielded() && !proof_ok(tx, height)).map(|tx| (height, tx.id())));
+        }
+        Some(forged)
     }
 
     /// The end of the chain at block `id`, for checking headers that follow it. Before there is any block, 64 zero
@@ -428,6 +442,11 @@ mod tests {
 
     /// The next block on `state`, told apart from its rivals by `nonce`, paying the miner `extra` too much.
     fn block(state: &State, nonce: u64, extra: u64) -> Block {
+        with(state, nonce, extra, vec![])
+    }
+
+    /// [`block`], holding `txs`.
+    fn with(state: &State, nonce: u64, extra: u64, txs: Vec<Tx>) -> Block {
         let height = state.height();
         let coinbase = coinbase::pay(height, &[(MINER.clone(), money::subsidy(height) + extra)], [1; 32]);
         let header = Header {
@@ -436,11 +455,11 @@ mod tests {
             prev: state.tip(),
             time: 1_000_000 + height * chain::TARGET,
             difficulty: state.next_difficulty(),
-            tree: state.tree_after(&[]).unwrap(),
+            tree: state.tree_after(&txs).unwrap(),
             txs: [0; 64],
             nonce,
         };
-        let mut b = Block { header, coinbase, txs: vec![] };
+        let mut b = Block { header, coinbase, txs };
         b.header.txs = b.txs_root();
         b
     }
@@ -577,6 +596,50 @@ mod tests {
         assert_eq!(stored, 2 * (4 + 32) + (first.encode().len() + third.encode().len()) as u64, "none of those");
         assert_eq!(add(&mut forks, &next), Ok(true));
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_mended_verifier_finds_the_forged_transactions() {
+        let (dir, pruned) = (dir("forged"), dir("forged-pruned"));
+        let mut forks = Forks::open(&dir, true, NOW, |_, _| true).unwrap();
+        let mut state = State::default();
+        let spend = |state: &State, proof: u8| {
+            let note = note::Note { value: 1, rho: [proof; 64], memo: [0; note::MEMO], lock: None };
+            Tx {
+                version: tx::VERSION,
+                anchor: state.tree().root(),
+                not_before: state.height(),
+                reveal: [0; 32],
+                nullifiers: vec![[proof; 64], [proof + 100; 64]],
+                outputs: vec![note::send(&note, &MINER, [3; 32]), note::send(&note, &MINER, [4; 32])],
+                t_inputs: vec![],
+                t_outputs: vec![],
+                fee: 0,
+                proof: vec![proof],
+            }
+        };
+        let mut blocks = mine(&mut state, 2, 0);
+        for proof in [1, 2, 3] {
+            let b = with(&state, 0, 0, vec![spend(&state, proof)]);
+            state.apply(&b, &WORK, NOW, |_, _| true).unwrap();
+            blocks.push(b);
+        }
+        let ids: Vec<Digest> = blocks.iter().map(|b| b.txs.first().map_or([0; 64], Tx::id)).collect();
+        for b in &blocks {
+            assert_eq!(add(&mut forks, b), Ok(true));
+        }
+        assert_eq!(forks.forged(|_, _| true), Some(vec![]));
+        // The fault let proofs of an even first byte through.
+        assert_eq!(forks.forged(|tx, _| tx.proof[0] % 2 == 1), Some(vec![(3, ids[3])]));
+        assert_eq!(forks.forged(|_, height| height != 4), Some(vec![(4, ids[4])]), "the height is the block's");
+
+        let (mut forks, mut state) = start(&pruned, 1);
+        for b in mine(&mut state, 2 * KEEP, 0) {
+            assert_eq!(add(&mut forks, &b), Ok(true));
+        }
+        assert_eq!(forks.forged(|_, _| true), None, "a pruned node has dropped the old blocks");
+        fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&pruned).unwrap();
     }
 
     #[test]

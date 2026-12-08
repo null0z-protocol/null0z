@@ -6,12 +6,12 @@
 
 use hash::{Digest, Tag, hash};
 
-/// Seconds between blocks.
-pub const TARGET: u64 = 300;
+/// Seconds between blocks: 5 on the test network.
+pub const TARGET: u64 = if cfg!(feature = "test-network") { 5 } else { 300 };
 /// Blocks the difficulty averages over. Provisional.
 pub const WINDOW: usize = 60;
 /// How far ahead of a node's clock a block's time may be: `WINDOW * TARGET / 20`, Zawy's advice for LWMA. Provisional.
-pub const FUTURE_LIMIT: u64 = 900;
+pub const FUTURE_LIMIT: u64 = WINDOW as u64 * TARGET / 20;
 /// Blocks whose median time the next block must pass.
 pub const MEDIAN_OF: usize = 11;
 /// Difficulty until there are blocks to average.

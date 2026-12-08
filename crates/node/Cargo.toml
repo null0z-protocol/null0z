@@ -8,6 +8,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# A test network: blocks every 5 seconds and rewards spendable after 2, so a payment can be tried in a minute.
+# Its blocks are not the real network's, whose nodes refuse them.
+test-network = ["chain/test-network", "money/test-network"]
+
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }
 coinbase = { version = "0.1.0", path = "../coinbase" }

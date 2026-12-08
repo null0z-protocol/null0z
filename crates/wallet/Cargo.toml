@@ -8,6 +8,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# A test network: blocks every 5 seconds and rewards spendable after 2, so a payment can be tried in a minute.
+# Its blocks are not the real network's, whose nodes refuse them.
+test-network = ["chain/test-network", "money/test-network"]
+
 [dependencies]
 getrandom = "=0.4.3" # the operating system's randomness, for a new seed
 chain = { version = "0.1.0", path = "../chain" }
@@ -18,6 +23,7 @@ keys = { version = "0.1.0", path = "../keys" }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # view key type
 link = { version = "0.1.0", path = "../link" }
 mempool = { version = "0.1.0", path = "../mempool" }
+money = { version = "0.1.0", path = "../money" }
 note = { version = "0.1.0", path = "../note" }
 peer = { version = "0.1.0", path = "../peer" }
 proof = { version = "0.1.0", path = "../proof" }
@@ -29,4 +35,3 @@ tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes the seed and secrets when dropped
 
 [dev-dependencies]
-money = { path = "../money" }

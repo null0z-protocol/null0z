@@ -21,7 +21,7 @@ pub const T_KEY: usize = 2_592;
 /// Bytes in an ML-DSA-87 signature.
 pub const T_SIGNATURE: usize = 4_627;
 /// ML-DSA context string of a shielded spend, so the signature is good for nothing else.
-const CONTEXT: &[u8] = b"coin-tx";
+pub const CONTEXT: &[u8] = b"coin-tx";
 /// ML-DSA context string of a transparent spend.
 const T_CONTEXT: &[u8] = b"coin-transparent";
 

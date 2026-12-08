@@ -6,7 +6,10 @@
 //! And it hides nothing: Plonky3's zero-knowledge WHIR is not wired into its prover yet. Not for use until both
 //! change.
 
+mod sign;
 mod spend;
+
+pub use sign::signed;
 
 pub use spend::{Input, KEY, MOST, Output, Statement, Witness};
 

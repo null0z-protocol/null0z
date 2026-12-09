@@ -2136,6 +2136,86 @@ index 0000000..81699d9
 +
 +    fn write_output((): &(), _: &mut [u64]) {}
 +}
+diff --git a/flock/src/gadgets/dummy.rs b/flock/src/gadgets/dummy.rs
+new file mode 100644
+index 0000000..aa5d251
+--- /dev/null
++++ b/flock/src/gadgets/dummy.rs
+@@ -0,0 +1,74 @@
++//! A note of value 0: the coin's spec, "Transaction and spend circuit", "A dummy input of value 0 skips the
++//! membership check", and step 5, its nullifier's own name.
++//!
++//! One part an input. It is given the note's value, the root its path ends in, the payment's anchor, and the
++//! difference of the two states a nullifier's hash may start from. It gives the root's difference from the
++//! anchor where the value is not zero, which the caller's wiring fixes to zero, and the states' difference
++//! where the value is zero, which the wiring adds to the nullifier's start. So which name a nullifier has is
++//! the value's doing and nothing the prover picks.
++
++use super::Gadget;
++use super::merkle::DIGEST;
++use crate::circuit::{Builder, Circuit};
++
++/// What one input's part is given.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Dummy {
++    /// The note's value.
++    pub value: u64,
++    /// The root the note's path ends in.
++    pub root: [u64; DIGEST],
++    /// The payment's anchor.
++    pub anchor: [u64; DIGEST],
++    /// The start of a real note's nullifier, added to that of a dummy's.
++    pub other: [u64; 25],
++}
++
++impl Gadget for Dummy {
++    /// The value, the root, the anchor, then the starts' difference.
++    const INPUT_WORDS: usize = 1 + 2 * DIGEST + 25;
++
++    /// The root's difference from the anchor if the note has a value; the starts' difference if it has none.
++    type Output = ([u64; DIGEST], [u64; 25]);
++
++    fn circuit() -> Circuit {
++        let mut c = Builder::new(
++            &[64, 64 * DIGEST, 64 * DIGEST, 64 * 25],
++            &[64 * DIGEST, 64 * 25],
++        );
++        let mut valued = c.input(0)[0];
++        for bit in 1..64 {
++            let next = c.input(0)[bit];
++            valued = c.or(valued, next);
++        }
++        let none = c.not(valued);
++        for bit in 0..64 * DIGEST {
++            let differs = c.xor(c.input(1)[bit], c.input(2)[bit]);
++            c.and_output(0, bit, differs, valued);
++        }
++        for bit in 0..64 * 25 {
++            let other = c.input(3)[bit];
++            c.and_output(1, bit, other, none);
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words[0] = self.value;
++        words[1..=DIGEST].copy_from_slice(&self.root);
++        words[1 + DIGEST..=2 * DIGEST].copy_from_slice(&self.anchor);
++        words[1 + 2 * DIGEST..].copy_from_slice(&self.other);
++    }
++
++    fn decode_output(words: &[u64]) -> Self::Output {
++        (
++            core::array::from_fn(|word| words[word]),
++            core::array::from_fn(|word| words[DIGEST + word]),
++        )
++    }
++
++    fn write_output(output: &Self::Output, words: &mut [u64]) {
++        words[..DIGEST].copy_from_slice(&output.0);
++        words[DIGEST..].copy_from_slice(&output.1);
++    }
++}
 diff --git a/flock/src/gadgets/keccak.rs b/flock/src/gadgets/keccak.rs
 index f8d239f..a55615d 100644
 --- a/flock/src/gadgets/keccak.rs
@@ -2323,10 +2403,10 @@ index 0000000..8960c23
 +}
 diff --git a/flock/src/gadgets/merkle.rs b/flock/src/gadgets/merkle.rs
 new file mode 100644
-index 0000000..5bef5f1
+index 0000000..6e058ec
 --- /dev/null
 +++ b/flock/src/gadgets/merkle.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,323 @@
 +//! A Merkle path of the 512-bit Keccak tree, a level at a time: the node's two children in order, then their hash.
 +//!
 +//! The hash is one permutation over the children and nine zero lanes, its first eight lanes the parent,
@@ -2408,7 +2488,15 @@ index 0000000..5bef5f1
 +#[must_use]
 +pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
 +    let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
-+    links_at(pieces, 0, nodes, 0..1 << nodes.log_copies(), slot, start)
++    links_at(
++        pieces,
++        0,
++        nodes,
++        0..1 << nodes.log_copies(),
++        slot,
++        start,
++        None,
++    )
 +}
 +
 +/// The links of a path whose levels are the nodes `levels` of `nodes`, its permutations from piece `first` of
@@ -2417,6 +2505,8 @@ index 0000000..5bef5f1
 +/// # Panics
 +///
 +/// The parts are not pieces and nodes.
++///
++/// With `plus`, the 25 words from that word of the instance on are added to the start: a start the circuit picks.
 +#[must_use]
 +pub fn links_at(
 +    pieces: &Part,
@@ -2425,8 +2515,16 @@ index 0000000..5bef5f1
 +    levels: core::ops::Range<usize>,
 +    slot: usize,
 +    start: &[u64; 25],
++    plus: Option<usize>,
 +) -> Vec<Link> {
 +    let word = |c: &Circuit, port| c.port(port).expect("a path's circuit").start;
++    // A word of the start: fixed, or `plus`'s word at that lane added to it.
++    let fixed = |word: BlockWord, lane: usize| Link {
++        words: core::iter::once(word)
++            .chain(plus.map(|base| (slot, base + lane)))
++            .collect(),
++        constant: start[lane],
++    };
 +    let (state_in, constants, state_out) = (
 +        word(pieces.kind(), Port::Input(0)),
 +        word(pieces.kind(), Port::Input(1)),
@@ -2447,13 +2545,10 @@ index 0000000..5bef5f1
 +            let to = piece(0, state_in + lane);
 +            links.push(match children.get(lane / DIGEST) {
 +                Some(child) => Link::equal((slot, nodes.word(level, child + lane % DIGEST)), to),
-+                None => Link::fixed(to, start[lane]),
++                None => fixed(to, lane),
 +            });
 +            if lane < 2 * DIGEST {
-+                links.push(Link::fixed(
-+                    (slot, nodes.word(level, before + lane)),
-+                    start[lane],
-+                ));
++                links.push(fixed((slot, nodes.word(level, before + lane)), lane));
 +            }
 +        }
 +        for i in 0..PIECES {
@@ -2636,10 +2731,10 @@ index 0000000..5bef5f1
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..505d4e6 100644
+index 4fa6cf8..fda2ac5 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,19 @@
+@@ -3,11 +3,20 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -2647,6 +2742,7 @@ index 4fa6cf8..505d4e6 100644
  pub mod blake2s;
  pub mod blake3;
 +pub mod blind;
++pub mod dummy;
  pub mod keccak;
 +pub mod keccak_rounds;
 +pub mod merkle;
@@ -2968,12 +3064,12 @@ index 0000000..2e4b0c4
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
-index 0000000..4c09128
+index 0000000..c7d502c
 --- /dev/null
 +++ b/flock/src/gadgets/payment.rs
-@@ -0,0 +1,606 @@
+@@ -0,0 +1,672 @@
 +//! A payment of `N` plain notes in and `N` out: the coin's spec, "Transaction and spend circuit", without the
-+//! signature (step 4), locks (step 6) and notes of value 0.
++//! signature (step 4) and locks (step 6).
 +//!
 +//! For each note spent, from the keys, `nk`, the note's opening and its place in the tree:
 +//!
@@ -2986,8 +3082,11 @@ index 0000000..4c09128
 +//!     nf    = pair(nf, nk, rho)
 +//! ```
 +//!
++//! A note of value 0 need not be in the tree, and its nullifier is `pair(dummy, nk, rho)` ([`Dummy`]). One
++//! wallet spends every input: its keys and `nk` are the first input's.
++//!
 +//! For output `j`: `rho = hash(rho, first nullifier, j)`, `inner` and `cm` as above from the receiver's owner
-+//! tag. Every input has the same root, and the values balance as integers ([`Balance`]).
++//! tag. Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
 +//!
 +//! Each hash is a [`sponge`] or a level of a [`merkle`] path, joined by links; one payment is one instance. The
 +//! root, the nullifiers, the outputs' commitments, the transparent totals and the fee are left free: they are
@@ -2999,6 +3098,7 @@ index 0000000..4c09128
 +use super::Gadget;
 +use super::balance::Balance;
 +use super::blind::{self, Blind};
++use super::dummy::Dummy;
 +use super::keccak_rounds::{KeccakRounds, ROUNDS};
 +use super::merkle::{self, DIGEST, MerkleNode, MerklePath};
 +use super::sponge::{self, Place};
@@ -3034,6 +3134,8 @@ index 0000000..4c09128
 +    pub node: [u64; 25],
 +    /// Of a nullifier.
 +    pub nf: [u64; 25],
++    /// Of the nullifier of a note of value 0.
++    pub dummy: [u64; 25],
 +    /// Of `nk_cm`, the owner tag, `inner`, `cm` and `rho`.
 +    pub hashes: [[u64; 25]; 5],
 +}
@@ -3077,6 +3179,8 @@ index 0000000..4c09128
 +pub struct Payment<const N: usize> {
 +    /// The notes spent.
 +    pub inputs: [Input; N],
++    /// The tree\'s root every input of value is under.
++    pub anchor: [u64; DIGEST],
 +    /// The notes made.
 +    pub outputs: [Output; N],
 +    /// The transparent coins in.
@@ -3090,7 +3194,7 @@ index 0000000..4c09128
 +/// The words of a payment that are its statement.
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct Statement {
-+    /// The tree's root, as the first input has it; the links make every input's the same.
++    /// The anchor: the tree's root, as the first input is given it; the links give every input the same.
 +    pub root: core::ops::Range<usize>,
 +    /// Each input's nullifier.
 +    pub nullifiers: Vec<core::ops::Range<usize>>,
@@ -3152,6 +3256,7 @@ index 0000000..4c09128
 +    }));
 +    kinds.push((Balance::<N>::circuit(), 0));
 +    kinds.push((Blind::circuit(), blind::LOG_COPIES));
++    kinds.push((Dummy::circuit(), log(N)));
 +    let mut order: Vec<usize> = (0..kinds.len()).collect();
 +    order.sort_by_key(|&kind| core::cmp::Reverse(kinds[kind].0.k_log() + kinds[kind].1));
 +    let mut at = vec![0; kinds.len()];
@@ -3175,7 +3280,7 @@ index 0000000..4c09128
 +struct Places<'a, const N: usize> {
 +    /// The pieces' kinds.
 +    pieces: Vec<&'a Part>,
-+    /// The nodes, the five packings, the balance and the random gates.
++    /// The nodes, the five packings, the balance, the random gates and the parts of [`Dummy`].
 +    rest: Vec<&'a Part>,
 +    /// Each item's kind of pieces and its first permutation there.
 +    items: Vec<(usize, usize)>,
@@ -3239,6 +3344,12 @@ index 0000000..4c09128
 +        first..first + DIGEST
 +    }
 +
++    /// Word `word` of port `port` of input `note`'s part of [`Dummy`].
++    fn dummy(&self, note: usize, port: Port, word: usize) -> usize {
++        let part = self.rest[8];
++        part.word(note, part.kind().port(port).expect("a part").start + word)
++    }
++
 +    /// The word of the balance's input `port`.
 +    fn amount(&self, port: usize) -> usize {
 +        self.rest[6].word(0, port)
@@ -3275,6 +3386,7 @@ index 0000000..4c09128
 +            level..level + DEPTH,
 +            slot,
 +            &starts.node,
++            None,
 +        ));
 +        let nf = level + DEPTH;
 +        let (pieces, piece) = places.item(ITEMS * note + 1);
@@ -3285,13 +3397,14 @@ index 0000000..4c09128
 +            nf..nf + 1,
 +            slot,
 +            &starts.nf,
++            Some(places.dummy(note, Port::Output(1), 0)),
 +        ));
 +        let [nk_cm, owner, inner, cm] = core::array::from_fn(|hash| places.input(note, hash));
 +        for (at, place) in [&nk_cm, &owner, &inner, &cm].into_iter().enumerate() {
 +            links.extend(hash(place, at));
 +        }
 +        // Each digest is a part of the next hash; the commitment is the leaf; the nullifier hashes `nk`, `rho`;
-+        // every input has the first's root.
++        // the root goes to the input's part of [`Dummy`], which has the first's anchor.
 +        let joins = [
 +            (nk_cm.digest(HASHES[0]).start, owner.part(2).start),
 +            (owner.digest(HASHES[1]).start, inner.part(0).start),
@@ -3299,7 +3412,16 @@ index 0000000..4c09128
 +            (cm.digest(HASHES[3]).start, nodes.word(level, node(0))),
 +            (nk_cm.part(0).start, nodes.word(nf, node(0))),
 +            (cm.part(1).start, nodes.word(nf, node(1))),
-+            (places.digest(0, 0).start, places.digest(note, 0).start),
++            (
++                places.digest(note, 0).start,
++                places.dummy(note, Port::Input(1), 0),
++            ),
++            (
++                places.dummy(0, Port::Input(2), 0),
++                places.dummy(note, Port::Input(2), 0),
++            ),
++            (places.input(0, 1).part(1).start, owner.part(1).start),
++            (places.input(0, 0).part(0).start, nk_cm.part(0).start),
 +        ];
 +        links.extend(
 +            joins
@@ -3307,7 +3429,24 @@ index 0000000..4c09128
 +                .filter(|(from, to)| from != to)
 +                .flat_map(|(from, to)| equal(slot, from, to, DIGEST)),
 +        );
-+        // One spend key for the whole payment: every input's ML-DSA key is the first's.
++        // A root that differs from the anchor is a note of no value's, whose nullifier starts from the other
++        // name: the part's doing, from the value and the two starts' difference.
++        links.extend(
++            (0..DIGEST)
++                .map(|word| Link::fixed((slot, places.dummy(note, Port::Output(0), word)), 0)),
++        );
++        links.extend((0..25).map(|lane| {
++            Link::fixed(
++                (slot, places.dummy(note, Port::Input(3), lane)),
++                starts.nf[lane] ^ starts.dummy[lane],
++            )
++        }));
++        links.push(Link::equal(
++            (slot, cm.part(0).start),
++            (slot, places.dummy(note, Port::Input(0), 0)),
++        ));
++        // One wallet spends the whole payment: every input's keys and `nk` are the first's (above), and so
++        // is its ML-DSA key.
 +        if note > 0 {
 +            links.extend(equal(
 +                slot,
@@ -3361,7 +3500,7 @@ index 0000000..4c09128
 +pub fn statement<const N: usize>(payment: &Circuit) -> Statement {
 +    let places = Places::<N>::of(payment);
 +    Statement {
-+        root: places.digest(0, 0),
++        root: places.dummy(0, Port::Input(2), 0)..places.dummy(0, Port::Input(2), DIGEST),
 +        nullifiers: (0..N).map(|note| places.digest(note, 1)).collect(),
 +        commitments: (0..N)
 +            .map(|note| places.output(note, 2).digest(HASHES[3]))
@@ -3396,6 +3535,12 @@ index 0000000..4c09128
 +#[cfg(test)]
 +pub(super) fn leaf<const N: usize>(payment: &Circuit, note: usize) -> core::ops::Range<usize> {
 +    Places::<N>::of(payment).input(note, 3).digest(HASHES[3])
++}
++
++/// The words of the root input `note`'s path ends in.
++#[cfg(test)]
++pub(super) fn root<const N: usize>(payment: &Circuit, note: usize) -> core::ops::Range<usize> {
++    Places::<N>::of(payment).digest(note, 0)
 +}
 +
 +/// Bytes of a digest as its lanes.
@@ -3435,7 +3580,7 @@ index 0000000..4c09128
 +        "the random parts"
 +    );
 +    let log_payments = payments.len().ilog2() as usize;
-+    let (mut levels, mut sums) = (Vec::new(), Vec::new());
++    let (mut levels, mut sums, mut dummies) = (Vec::new(), Vec::new(), Vec::new());
 +    let mut rounds: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.pieces.len()];
 +    let mut packed: [Vec<Vec<u64>>; 5] = Default::default();
 +    for of in payments {
@@ -3449,7 +3594,7 @@ index 0000000..4c09128
 +            bytes(out)
 +        };
 +        // The packings of `inner` and `cm` hold the inputs' copies, then the outputs'.
-+        let mut first_nf = Vec::new();
++        let (mut first_nf, of_anchor) = (Vec::new(), of.anchor);
 +        for (at, note) in of.inputs.iter().enumerate() {
 +            assert_eq!(note.siblings.len(), DEPTH, "a sibling per level");
 +            let item = ITEMS * at;
@@ -3480,14 +3625,25 @@ index 0000000..4c09128
 +                index: 0,
 +                siblings: vec![lanes(&note.rho)],
 +            };
-+            for (which, (path, start)) in [(&path, &starts.node), (&nf, &starts.nf)]
-+                .into_iter()
-+                .enumerate()
++            let name = if note.value == 0 {
++                &starts.dummy
++            } else {
++                &starts.nf
++            };
++            for (which, (path, start)) in
++                [(&path, &starts.node), (&nf, name)].into_iter().enumerate()
 +            {
 +                let (of, on, digest) = merkle::rows(piece, path, start);
 +                made[item + which] = of;
 +                levels.extend(on);
-+                if at == 0 && which == 1 {
++                if which == 0 {
++                    dummies.push(Dummy {
++                        value: note.value,
++                        root: digest,
++                        anchor: of_anchor,
++                        other: core::array::from_fn(|lane| starts.nf[lane] ^ starts.dummy[lane]),
++                    });
++                } else if at == 0 {
 +                    first_nf = bytes(digest);
 +                }
 +            }
@@ -3566,6 +3722,12 @@ index 0000000..4c09128
 +        log(places.rest[7]),
 +        blinds,
 +        &blinds[0],
++    ));
++    kinds.push(Dummy::witness(
++        places.rest[8].kind(),
++        log(places.rest[8]),
++        &dummies,
++        &dummies[0],
 +    ));
 +    // In the order of the circuit's parts.
 +    let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();
@@ -3904,7 +4066,7 @@ index 0000000..3d8e861
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..4ff81e1 100644
+index 559d41f..e8f7389 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -3936,7 +4098,7 @@ index 559d41f..4ff81e1 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,604 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,675 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -4245,6 +4407,13 @@ index 559d41f..4ff81e1 100644
 +            0x9e8a60d19129534e, 0xbf025f2be6a24f84, 0x994d5d295f182227, 0x34aa508434e0c609, 0x0585d5c7631dca1c,
 +            0x7c3f36e6c88c21b5, 0x0d37e69c82f5ea30, 0x610d9dc6f615d9e2, 0xe053f517998ca4dc, 0xac7e0ac8422895d7,
 +        ],
++        dummy: [
++            0xcbdb9a9ed1e980b2, 0x6f56b660e13b497f, 0x3799a187ea80316e, 0x00a359a5465346ab, 0xf5190cfeefb64c55,
++            0x390c90fb0119e619, 0xeeb9f03aa38ed425, 0xb092e2da537e7417, 0x3679608a311e5451, 0x4aeb71fbaeebc294,
++            0x5877875ecc0ff2d3, 0x4c436fe31349db6a, 0x73cf2585bba4ae51, 0x49e07900f824fc94, 0x2e73b8d4d4f561d6,
++            0x90c08ff6e7ff34af, 0x4d553f4ce77344e9, 0x5da37f5597a0b8de, 0x02bef2a0674b0267, 0x82483654766b9caa,
++            0xa5e2266b90ee53bc, 0x5b3002e41a713c4d, 0x48a28da8b48af720, 0x2e9fe140c2474bfa, 0x6e801ea92bd1859e,
++        ],
 +        hashes: [
 +        [
 +            0xf14b4c02e5ef787a, 0x0718a5bca9d46acb, 0x7ea9a656a449c5d4, 0x609287f95fce5dfd, 0xf24ff2a6cb21bd6f,
@@ -4286,6 +4455,7 @@ index 559d41f..4ff81e1 100644
 +    // The padding of a pair: cSHAKE's suffix, then the last bit.
 +    starts.node[16] ^= 0x8000_0000_0000_0004;
 +    starts.nf[16] ^= 0x8000_0000_0000_0004;
++    starts.dummy[16] ^= 0x8000_0000_0000_0004;
 +    #[rustfmt::skip]
 +    let root: [u64; 8] = [
 +        0x89fc838900ff01be, 0x14a03263ce5dbed4, 0xc381955e105dabb3, 0x4220e38a59959bd4,
@@ -4346,6 +4516,7 @@ index 559d41f..4ff81e1 100644
 +    };
 +    let paid = Payment::<2> {
 +        inputs: [note(0), note(1)],
++        anchor: root,
 +        outputs: [output(0), output(1)],
 +        t_in: 0,
 +        t_out: 0,
@@ -4442,6 +4613,9 @@ index 559d41f..4ff81e1 100644
 +        .try_into()
 +        .unwrap();
 +    other.inputs[0].siblings[0] = leaf;
++    other.anchor = made(&other).z()[payment::root::<2>(&circuit, 0)]
++        .try_into()
++        .unwrap();
 +    let stated: Vec<u64> = at.words().map(|word| made(&other).z()[word]).collect();
 +    assert!(
 +        prove_wired(
@@ -4459,6 +4633,9 @@ index 559d41f..4ff81e1 100644
 +        .try_into()
 +        .unwrap();
 +    other.inputs[1].siblings[0] = leaf;
++    other.anchor = made(&other).z()[payment::root::<2>(&circuit, 0)]
++        .try_into()
++        .unwrap();
 +    let stated: Vec<u64> = at.words().map(|word| made(&other).z()[word]).collect();
 +    prove_wired(
 +        &config,
@@ -4469,6 +4646,62 @@ index 559d41f..4ff81e1 100644
 +        &mut sponge(),
 +    )
 +    .unwrap();
++
++    // A note of value 0 pads the payment: it is in no tree, and its nullifier has the name of its own
++    // (`pair(dummy, nk, rho)`, as `crates/hash` gives it for the second note's `rho`).
++    #[rustfmt::skip]
++    let (dummy, change): ([u64; 8], [u64; 8]) = ([
++        0xc4b261d0bc89925d, 0x4ce60782ff4c6ba6, 0x3501a6f4ebfc88d3, 0xf77303d50b48473f,
++        0x47d2fb980caea645, 0x67b0f9897853ae35, 0xf660545d830d0034, 0x81128bc881bc9b65,
++    ], [
++        0x0772bd79d6d190bd, 0xcc37fb027bd86fdb, 0x61c2a655dfdc3937, 0xe98cb5a98960ccd9,
++        0x1926f9f859ac7ad9, 0x63d09dc1c69ba6e5, 0x99399749fabc4a20, 0xb0e8c758d1d9687b,
++    ]);
++    let mut padded = paid.clone();
++    padded.inputs[1].value = 0;
++    padded.inputs[1].siblings = vec![[7; 8]; payment::DEPTH];
++    padded.outputs[1].value = 265_433;
++    let witness = made(&padded);
++    assert_eq!(witness.z()[at.root.clone()], root);
++    assert_eq!(witness.z()[at.nullifiers[0].clone()], nullifiers[0]);
++    assert_eq!(witness.z()[at.nullifiers[1].clone()], dummy);
++    assert_eq!(witness.z()[at.commitments[1].clone()], change);
++    let stated: Vec<u64> = at.words().map(|word| witness.z()[word]).collect();
++    let proof = prove_wired(
++        &config,
++        &batch,
++        &public,
++        &wired(&stated),
++        witness,
++        &mut sponge(),
++    )
++    .unwrap();
++    verify_wired(
++        &config,
++        &batch,
++        &public,
++        &wired(&stated),
++        &proof,
++        &mut sponge(),
++    )
++    .unwrap();
++
++    // Invariant: a dummy given a value must be in the tree, and a note of value cannot hide behind a dummy's
++    // name: which name a nullifier has is the value's doing.
++    padded.inputs[1].value = 1;
++    padded.outputs[1].value += 1;
++    let stated: Vec<u64> = at.words().map(|word| made(&padded).z()[word]).collect();
++    assert!(
++        prove_wired(
++            &config,
++            &batch,
++            &public,
++            &wired(&stated),
++            made(&padded),
++            &mut sponge()
++        )
++        .is_err()
++    );
 +
 +    // The same statement hidden: every word beside a random one, the wiring carried over. A first fold of 5
 +    // keeps the pieces, 128 words each, at 8 leaves once padded; at 6 they would be widened to twice that.

@@ -79,7 +79,15 @@ pub fn circuit_with(log_levels: usize, more: Vec<(Circuit, usize)>) -> Circuit {
 #[must_use]
 pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
     let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
-    links_at(pieces, 0, nodes, 0..1 << nodes.log_copies(), slot, start)
+    links_at(
+        pieces,
+        0,
+        nodes,
+        0..1 << nodes.log_copies(),
+        slot,
+        start,
+        None,
+    )
 }
 
 /// The links of a path whose levels are the nodes `levels` of `nodes`, its permutations from piece `first` of
@@ -88,6 +96,8 @@ pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
 /// # Panics
 ///
 /// The parts are not pieces and nodes.
+///
+/// With `plus`, the 25 words from that word of the instance on are added to the start: a start the circuit picks.
 #[must_use]
 pub fn links_at(
     pieces: &Part,
@@ -96,8 +106,16 @@ pub fn links_at(
     levels: core::ops::Range<usize>,
     slot: usize,
     start: &[u64; 25],
+    plus: Option<usize>,
 ) -> Vec<Link> {
     let word = |c: &Circuit, port| c.port(port).expect("a path's circuit").start;
+    // A word of the start: fixed, or `plus`'s word at that lane added to it.
+    let fixed = |word: BlockWord, lane: usize| Link {
+        words: core::iter::once(word)
+            .chain(plus.map(|base| (slot, base + lane)))
+            .collect(),
+        constant: start[lane],
+    };
     let (state_in, constants, state_out) = (
         word(pieces.kind(), Port::Input(0)),
         word(pieces.kind(), Port::Input(1)),
@@ -118,13 +136,10 @@ pub fn links_at(
             let to = piece(0, state_in + lane);
             links.push(match children.get(lane / DIGEST) {
                 Some(child) => Link::equal((slot, nodes.word(level, child + lane % DIGEST)), to),
-                None => Link::fixed(to, start[lane]),
+                None => fixed(to, lane),
             });
             if lane < 2 * DIGEST {
-                links.push(Link::fixed(
-                    (slot, nodes.word(level, before + lane)),
-                    start[lane],
-                ));
+                links.push(fixed((slot, nodes.word(level, before + lane)), lane));
             }
         }
         for i in 0..PIECES {

@@ -281,7 +281,7 @@ balance) is not in these figures.
      | Proof of one payment, 2 in and 2 out | Witness | Size | Prove | Verify |
      |---|---|---|---|---|
      | Plain | 2^24 bits | 397 KiB | 1.4 s | not timed |
-     | Hidden, first fold of 5 | 2^25 bits | 424 KiB | 1.7 s | 46 ms |
+     | Hidden, first fold of 5 | 2^25 bits | 422 KiB | 1.8 s | 46 ms |
 
      Against today's 1.88 MB at 192 bits, with one thing said plainly: the signature is not in it. The
      statement is public: `payment::Statement::public` fixes the root, the nullifiers, the commitments, the
@@ -301,11 +301,19 @@ balance) is not in these figures.
      hash or path whole in one of them, largest placed first: no piece is left over and the witness is half
      the size, which is the table above.
 
+     Notes of value 0 (`gadgets/dummy.rs`): a part an input takes the note's value, the root its path ends
+     in and the anchor. Where the value is not zero the root must be the anchor; where it is zero the
+     nullifier's hash starts from the name `dummy` instead of `nf`, by adding the two starts' difference. So
+     the prover picks neither: a note of value cannot take a dummy's nullifier, and a dummy given a value
+     must be in the tree. Checked against `pair(dummy, nk, rho)` from `crates/hash`. The sizes above include
+     it. One wallet spends the payment, as `crates/spend` has it: every input's SLH-DSA key and `nk` are the
+     first's too.
+
      One spend key for the whole payment: every input's ML-DSA key is linked to the first's, so the one
      signature of step 4 will answer for all. A note in the tree under another key is refused.
 
    Not built: the lock (SHA-256 or Keccak-256 of `reveal`, the height against
-   `not_before`, the choice of nullifier); the dummy note of value 0; and the ML-DSA signature, which is the large one. The tree position is below 2^40 by the path
+   `not_before`, the choice of nullifier); and the ML-DSA signature, which is the large one. The tree position is below 2^40 by the path
    having 40 levels.
    In permutations, a real input costs 40 for its path, 21 for its owner tag, 4 for its two commitments
    and 2 for `nk_cm` and the nullifier; an output 5.

@@ -621,8 +621,9 @@ the 1.97 million rows are now some 30 thousand, and the signed payment verifies 
 The hints and the challenge followed as chains of steps, and the hints' use by sixteens: 376 thousand rows
 now, 0.21 s. The links are 200 thousand, 383 thousand words. So the count stands at some 750 thousand
 multiplications for the rows and 380 thousand for the links, 1.1 million where it was 4.2 million: still 20
-times the estimate. An entry's sampling (70 thousand rows) and the hashes' packings (over 100 thousand) are
-the largest kinds left.
+times the estimate. An entry's sampling followed (sixteen numbers a copy): 311 thousand rows, 204 thousand
+links of 390 thousand words, so about 1.0 million multiplications. The hashes' packings (over 100 thousand
+rows, a row or two for every bit moved) are the largest kinds left; then the links.
 
 With 1 and 2 the signed payment's verifier would be near the unsigned one's; with 3 to 5 that one comes down
 toward the estimate. Until then the capacity figures in `spec.md` (4.9 KB a payment, 3,800 a block) rest on a

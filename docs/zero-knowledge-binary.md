@@ -502,3 +502,8 @@ balance) is not in these figures.
    | Prove | 4.5 s | 3.7 s | 3.6 s |
    | Proof | 573,491 B | 573,123 B | 573,130 B |
    | Verify | 0.82 s | 0.31 s | 0.21 s |
+
+   An entry's sampling by sixteens (`gadgets/expand.rs`): a copy of `Sample` reads the 24 numbers from where
+   its sixteen would stand with none passed over, is told by a link how many the copies before passed over,
+   and tells the next. Sixteen copies an entry, 4,729 gates a copy where the whole was 57,955. The verifier
+   walks 311 thousand rows; its 0.21 s did not move, so the rows are no longer what its time is.

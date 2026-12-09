@@ -10,7 +10,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use super::Gadget;
-use super::expand::{self, BLOCKS, Sample};
+use super::expand::{self, BLOCKS, GIVEN, SAMPLES, Sample};
 use super::keccak_rounds::KeccakRounds;
 use super::mldsa::{Ball, K, PICKED, PICKS, PLACES, Picks, Places, Response, T1, UseHint};
 use super::modq::{
@@ -188,7 +188,7 @@ pub(super) fn kinds() -> Vec<(Circuit, usize)> {
             (Back::circuit(), log(K * N / 4)),
             (Rooted::<false>::circuit(), log((L + 1 + K) * N / 16)),
             (Rooted::<true>::circuit(), log(K * N / 16)),
-            (Sample::circuit(), log(K * L)),
+            (Sample::circuit(), log(K * L * SAMPLES)),
             (UseHint::circuit(), log(K * N / 16)),
             (Response::circuit(), log(L * N / 16)),
             (Places::circuit(), log(PLACES)),
@@ -237,7 +237,7 @@ impl Signature {
             pieces: self.part(ROUNDS),
             first: PIECES * BLOCKS * entry,
             packed: self.part(SAMPLE),
-            copy: entry,
+            copy: SAMPLES * entry,
         }
     }
 
@@ -384,12 +384,17 @@ impl Signature {
                     .map(|(a, b)| equal(a, b)),
             );
         }
+        let entries: Vec<Vec<usize>> = (0..K * L)
+            .map(|entry| expand::words_at(&self.entry(entry)).1)
+            .collect();
         for row in 0..K {
             for at in 0..N {
                 let copy = N * row + at;
                 for column in 0..L {
-                    let entry = expand::words_at(&self.entry(L * row + column)).1.start;
-                    links.push(equal(entry + at, self.input(ROW, copy, column)));
+                    links.push(equal(
+                        entries[L * row + column][at],
+                        self.input(ROW, copy, column),
+                    ));
                     links.push(equal(hat[column][at], self.input(ROW, copy, L + column)));
                 }
                 links.push(equal(hat[L][at], self.input(ROW, copy, 2 * L)));
@@ -489,7 +494,7 @@ impl Signature {
             let (of, sample) =
                 expand::rows(kind(ROUNDS), seed, (entry / L) as u8, (entry % L) as u8);
             rounds.extend(of);
-            samples.push(sample);
+            samples.extend(sample);
         }
         let (samples, matrix) = made(part(SAMPLE), &samples);
 
@@ -549,7 +554,9 @@ impl Signature {
             .map(|copy| {
                 let (row, at) = (copy / N, copy % N);
                 Row {
-                    a: core::array::from_fn(|column| matrix[L * row + column].0[at]),
+                    a: core::array::from_fn(|column| {
+                        matrix[SAMPLES * (L * row + column) + at / GIVEN].0[at % GIVEN]
+                    }),
                     z: core::array::from_fn(|column| hat[column][at]),
                     c: hat[L][at],
                     t: hat[L + 1 + row][at],

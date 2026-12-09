@@ -2401,6 +2401,148 @@ index 0000000..8960c23
 +        words.copy_from_slice(output);
 +    }
 +}
+diff --git a/flock/src/gadgets/lock.rs b/flock/src/gadgets/lock.rs
+new file mode 100644
+index 0000000..4513e29
+--- /dev/null
++++ b/flock/src/gadgets/lock.rs
+@@ -0,0 +1,136 @@
++//! Who may spend a note, and under which key its nullifier is made: the coin's spec, "Transaction and spend
++//! circuit", steps 5 and 6, and "Swaps".
++//!
++//! One part an input. A note without a lock (105 zero bytes) is spent by its owner. A locked one is spent by
++//! its owner if the lock's hash is the hash of the transaction's `reveal`, or by the lock's refund owner once
++//! the transaction's `not_before` has reached the lock's height. `reveal` is public, so its two hashes
++//! (SHA-256, Keccak-256) are the verifier's to work out, and the part only compares. A locked note of value
++//! has its nullifier under `r`, any other under `nk`.
++//!
++//! The lock as the coin writes it: the hash (32 bytes), the height (8, little-endian), the refund owner's tag
++//! (64), then which hash (0 SHA-256, 1 Keccak-256).
++
++use alloc::vec::Vec;
++
++use super::Gadget;
++use super::merkle::DIGEST;
++use crate::circuit::{Builder, Circuit, Wire};
++
++/// Bytes of a lock.
++pub const BYTES: usize = 105;
++
++/// Words of a lock.
++const WORDS: usize = BYTES.div_ceil(8);
++
++/// What one input's part is given.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Lock {
++    /// The note's lock, zero for none.
++    pub lock: [u8; BYTES],
++    /// The spender's owner tag.
++    pub spender: [u64; DIGEST],
++    /// The owner tag the note was paid to.
++    pub owner: [u64; DIGEST],
++    /// SHA-256 and Keccak-256 of the transaction's `reveal`.
++    pub reveal: [[u64; 4]; 2],
++    /// The transaction's `not_before`.
++    pub not_before: u64,
++    /// The spender's nullifier key.
++    pub nk: [u64; DIGEST],
++    /// The note's randomness.
++    pub r: [u64; DIGEST],
++    /// The note's value.
++    pub value: u64,
++}
++
++/// Whether any of `bits` is set.
++fn any(c: &mut Builder, bits: &[Wire]) -> Wire {
++    bits.iter().fold(Wire::ZERO, |any, &bit| c.or(any, bit))
++}
++
++/// Whether `x` and `y` are the same bits.
++fn same(c: &mut Builder, x: &[Wire], y: &[Wire]) -> Wire {
++    let differs = c.xor_word(x, y);
++    let differs = any(c, &differs);
++    c.not(differs)
++}
++
++impl Gadget for Lock {
++    /// The lock, the spender's tag, the note's owner tag, the two hashes of `reveal`, `not_before`, `nk`, `r`,
++    /// then the value.
++    const INPUT_WORDS: usize = WORDS + 2 * DIGEST + 2 * 4 + 1 + 2 * DIGEST + 1;
++
++    /// Whether the spend is refused, which the caller's wiring fixes to zero, and the nullifier's key.
++    type Output = (u64, [u64; DIGEST]);
++
++    fn circuit() -> Circuit {
++        let tag = 64 * DIGEST;
++        let mut c = Builder::new(
++            &[8 * BYTES, tag, tag, 256, 256, 64, tag, tag, 64],
++            &[1, tag],
++        );
++        let port = |c: &Builder, port: usize| c.input(port).to_vec();
++        let (lock, spender, owner) = (port(&c, 0), port(&c, 1), port(&c, 2));
++        let (hash, height, refund, with) =
++            (&lock[..256], &lock[256..320], &lock[320..832], &lock[832..]);
++        let value = port(&c, 8);
++        let (locked, valued) = (any(&mut c, &lock), any(&mut c, &value));
++
++        // The owner's way: the lock's hash is `reveal`'s under the lock's function, one of the two.
++        let (sha, keccak) = (port(&c, 3), port(&c, 4));
++        let opened: Vec<Wire> = (0..256)
++            .map(|bit| c.mux(with[0], keccak[bit], sha[bit]))
++            .collect();
++        let (opened, other) = (same(&mut c, hash, &opened), any(&mut c, &with[1..]));
++        let other = c.not(other);
++        let (mine, opened) = (same(&mut c, &spender, &owner), c.and(opened, other));
++        let claimed = c.and(mine, opened);
++
++        // The refund owner's way: `not_before` is not below the height, compared from the low bit up.
++        let not_before = port(&c, 5);
++        let below = (0..64).fold(Wire::ZERO, |below, bit| {
++            let differs = c.xor(not_before[bit], height[bit]);
++            c.mux(differs, height[bit], below)
++        });
++        let (theirs, reached) = (same(&mut c, &spender, refund), c.not(below));
++        let refunded = c.and(theirs, reached);
++
++        let either = c.or(claimed, refunded);
++        let allowed = c.mux(locked, either, mine);
++        let refused = c.not(allowed);
++        c.output(0, 0, refused);
++
++        let (nk, r, under_r) = (port(&c, 6), port(&c, 7), c.and(locked, valued));
++        for bit in 0..tag {
++            let key = c.mux(under_r, r[bit], nk[bit]);
++            c.output(1, bit, key);
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        let mut lock = [0; 8 * WORDS];
++        lock[..BYTES].copy_from_slice(&self.lock);
++        let lock = lock
++            .chunks_exact(8)
++            .map(|word| u64::from_le_bytes(word.try_into().expect("eight bytes")));
++        let digests = self.spender.into_iter().chain(self.owner);
++        let public = self.reveal.into_iter().flatten().chain([self.not_before]);
++        let keys = self.nk.into_iter().chain(self.r).chain([self.value]);
++        for (word, value) in words
++            .iter_mut()
++            .zip(lock.chain(digests).chain(public).chain(keys))
++        {
++            *word = value;
++        }
++    }
++
++    fn decode_output(words: &[u64]) -> Self::Output {
++        (words[0], core::array::from_fn(|word| words[1 + word]))
++    }
++
++    fn write_output(output: &Self::Output, words: &mut [u64]) {
++        words[0] = output.0;
++        words[1..].copy_from_slice(&output.1);
++    }
++}
 diff --git a/flock/src/gadgets/merkle.rs b/flock/src/gadgets/merkle.rs
 new file mode 100644
 index 0000000..6e058ec
@@ -2731,10 +2873,10 @@ index 0000000..6e058ec
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..fda2ac5 100644
+index 4fa6cf8..b021991 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,20 @@
+@@ -3,11 +3,21 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -2745,6 +2887,7 @@ index 4fa6cf8..fda2ac5 100644
 +pub mod dummy;
  pub mod keccak;
 +pub mod keccak_rounds;
++pub mod lock;
 +pub mod merkle;
 +pub mod mul320;
 +pub mod mul64;
@@ -3064,12 +3207,12 @@ index 0000000..2e4b0c4
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
-index 0000000..c7d502c
+index 0000000..748405d
 --- /dev/null
 +++ b/flock/src/gadgets/payment.rs
-@@ -0,0 +1,672 @@
+@@ -0,0 +1,734 @@
 +//! A payment of `N` plain notes in and `N` out: the coin's spec, "Transaction and spend circuit", without the
-+//! signature (step 4) and locks (step 6).
++//! signature (step 4).
 +//!
 +//! For each note spent, from the keys, `nk`, the note's opening and its place in the tree:
 +//!
@@ -3085,8 +3228,11 @@ index 0000000..c7d502c
 +//! A note of value 0 need not be in the tree, and its nullifier is `pair(dummy, nk, rho)` ([`Dummy`]). One
 +//! wallet spends every input: its keys and `nk` are the first input's.
 +//!
-+//! For output `j`: `rho = hash(rho, first nullifier, j)`, `inner` and `cm` as above from the receiver's owner
-+//! tag. Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
++//! Who may spend a locked note, and that its nullifier is under `r`, is [`Lock`]'s part; the note's owner tag
++//! is then not the spender's and is the prover's to give.
++//!
++//! For output `j`: `rho = hash(rho, first nullifier, j)` and `cm` as above; its `inner` is the prover's to
++//! give, as in the coin's own statement (`crates/spend`), so an output may hold any owner and any lock. Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
 +//!
 +//! Each hash is a [`sponge`] or a level of a [`merkle`] path, joined by links; one payment is one instance. The
 +//! root, the nullifiers, the outputs' commitments, the transparent totals and the fee are left free: they are
@@ -3100,6 +3246,7 @@ index 0000000..c7d502c
 +use super::blind::{self, Blind};
 +use super::dummy::Dummy;
 +use super::keccak_rounds::{KeccakRounds, ROUNDS};
++use super::lock::{self, Lock};
 +use super::merkle::{self, DIGEST, MerkleNode, MerklePath};
 +use super::sponge::{self, Place};
 +use crate::Witness;
@@ -3124,7 +3271,10 @@ index 0000000..c7d502c
 +/// The permutations of an input's path and nullifier, before those of its hashes; and the items of an input.
 +const BEFORE: [usize; 2] = [DEPTH, 1];
 +
-+/// The items of an input: its path, its nullifier and four hashes. An output has three hashes.
++/// The bits a kind is widened to in a hidden proof: `hidden::kind_log_bits` at a first fold of 5.
++pub const HIDDEN: usize = 14;
++
++/// The items of an input: its path, its nullifier and four hashes. An output has two hashes.
 +const ITEMS: usize = 6;
 +
 +/// The states the hashes start from: the coin's `pair_start` with a pair's padding added, and `hash_start`.
@@ -3157,19 +3307,21 @@ index 0000000..c7d502c
 +    pub value: u64,
 +    /// The note's `rho`.
 +    pub rho: [u8; 64],
++    /// The owner tag the note was paid to, if not the spender's own: a locked note spent by its refund owner.
++    pub owner: Option<[u8; 64]>,
++    /// The note's lock, zero for none.
++    pub lock: [u8; lock::BYTES],
 +    /// The leaf's index in the tree.
 +    pub position: u64,
 +    /// A sibling per level, from the leaf up.
 +    pub siblings: Vec<[u64; DIGEST]>,
 +}
 +
-+/// A note made: the receiver's owner tag, the randomness and the value.
++/// A note made: its value, and the hash of its owner tag, randomness and lock.
 +#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct Output {
-+    /// The receiver's owner tag.
-+    pub owner: [u8; 64],
-+    /// The note's randomness.
-+    pub r: [u8; 64],
++    /// `inner = hash(inner, owner tag, r, lock)`.
++    pub inner: [u8; 64],
 +    /// The note's value.
 +    pub value: u64,
 +}
@@ -3179,7 +3331,7 @@ index 0000000..c7d502c
 +pub struct Payment<const N: usize> {
 +    /// The notes spent.
 +    pub inputs: [Input; N],
-+    /// The tree\'s root every input of value is under.
++    /// The tree's root every input of value is under.
 +    pub anchor: [u64; DIGEST],
 +    /// The notes made.
 +    pub outputs: [Output; N],
@@ -3189,6 +3341,10 @@ index 0000000..c7d502c
 +    pub t_out: u64,
 +    /// The fee.
 +    pub fee: u64,
++    /// SHA-256 and Keccak-256 of the transaction's `reveal`, which its verifier works out.
++    pub reveal: [[u64; 4]; 2],
++    /// The transaction's `not_before`.
++    pub not_before: u64,
 +}
 +
 +/// The words of a payment that are its statement.
@@ -3202,16 +3358,18 @@ index 0000000..c7d502c
 +    pub commitments: Vec<core::ops::Range<usize>>,
 +    /// The transparent coins in, the transparent coins out, and the fee.
 +    pub amounts: [usize; 3],
++    /// The two hashes of `reveal`, four words each, then `not_before`.
++    pub locks: core::ops::Range<usize>,
 +}
 +
 +/// Where the permutations stand. The pieces are a kind for each power of two in their number, so that none is
 +/// left over; each item (an input's path, its nullifier, a hash) is whole in one of them, the largest placed
 +/// first. Returns the permutations of each such kind, and each item's kind and first permutation in it: input
-+/// `n`'s items from `ITEMS * n`, then output `n`'s `rho`, `inner` and `cm` from `ITEMS * N + 3 * n`.
++/// `n`'s items from `ITEMS * n`, then output `n`'s `rho` and `cm` from `ITEMS * N + 2 * n`.
 +fn layout<const N: usize>() -> (Vec<usize>, Vec<(usize, usize)>) {
 +    let hash = |hash: usize| sponge::blocks(HASHES[hash]);
 +    let input = BEFORE.into_iter().chain((0..4).map(hash));
-+    let output = [4, 2, 3].into_iter().map(hash);
++    let output = [4, 3].into_iter().map(hash);
 +    let sizes: Vec<usize> = (0..N)
 +        .flat_map(|_| input.clone())
 +        .chain((0..N).flat_map(|_| output.clone()))
@@ -3247,18 +3405,18 @@ index 0000000..c7d502c
 +        .map(|bin| (KeccakRounds::circuit(), log(PIECES * bin)))
 +        .collect();
 +    kinds.push((MerkleNode::circuit(), log(N * (DEPTH + 1))));
-+    // An input has every hash but `rho`, an output `inner`, `cm` and `rho`.
-+    kinds.extend((0..5).map(|hash| {
-+        (
-+            sponge::pack(HASHES[hash]),
-+            log(N) + usize::from(hash == 2 || hash == 3),
-+        )
-+    }));
++    // An input has every hash but `rho`, an output `cm` and `rho`.
++    kinds.extend((0..5).map(|hash| (sponge::pack(HASHES[hash]), log(N) + usize::from(hash == 3))));
 +    kinds.push((Balance::<N>::circuit(), 0));
 +    kinds.push((Blind::circuit(), blind::LOG_COPIES));
 +    kinds.push((Dummy::circuit(), log(N)));
++    kinds.push((Lock::circuit(), log(N)));
 +    let mut order: Vec<usize> = (0..kinds.len()).collect();
-+    order.sort_by_key(|&kind| core::cmp::Reverse(kinds[kind].0.k_log() + kinds[kind].1));
++    // By size in a hidden proof, then by size: a small kind of many copies grows more there than a large one.
++    order.sort_by_key(|&kind| {
++        let (k_log, copies) = (kinds[kind].0.k_log(), kinds[kind].1);
++        core::cmp::Reverse(((k_log + 1).max(HIDDEN) + copies, k_log + copies))
++    });
 +    let mut at = vec![0; kinds.len()];
 +    for (place, &kind) in order.iter().enumerate() {
 +        at[kind] = place;
@@ -3280,7 +3438,7 @@ index 0000000..c7d502c
 +struct Places<'a, const N: usize> {
 +    /// The pieces' kinds.
 +    pieces: Vec<&'a Part>,
-+    /// The nodes, the five packings, the balance, the random gates and the parts of [`Dummy`].
++    /// The nodes, the five packings, the balance, the random gates and the parts of [`Dummy`] and of [`Lock`].
 +    rest: Vec<&'a Part>,
 +    /// Each item's kind of pieces and its first permutation there.
 +    items: Vec<(usize, usize)>,
@@ -3326,14 +3484,10 @@ index 0000000..c7d502c
 +        self.place(ITEMS * note + BEFORE.len() + hash, hash, note)
 +    }
 +
-+    /// The place of output `note`'s `rho` (0), `inner` (1) or `cm` (2).
++    /// The place of output `note`'s `rho` (0) or `cm` (1).
 +    fn output(&self, note: usize, which: usize) -> Place<'a> {
-+        let hash = [4, 2, 3][which];
-+        self.place(
-+            ITEMS * N + 3 * note + which,
-+            hash,
-+            if hash == 4 { note } else { N + note },
-+        )
++        let copy = [note, N + note][which];
++        self.place(ITEMS * N + 2 * note + which, [4, 3][which], copy)
 +    }
 +
 +    /// The words of input `note`'s root (0) or nullifier (1): the digest its last permutation ends in.
@@ -3347,6 +3501,12 @@ index 0000000..c7d502c
 +    /// Word `word` of port `port` of input `note`'s part of [`Dummy`].
 +    fn dummy(&self, note: usize, port: Port, word: usize) -> usize {
 +        let part = self.rest[8];
++        part.word(note, part.kind().port(port).expect("a part").start + word)
++    }
++
++    /// Word `word` of port `port` of input `note`'s part of [`Lock`].
++    fn lock(&self, note: usize, port: Port, word: usize) -> usize {
++        let part = self.rest[9];
 +        part.word(note, part.kind().port(port).expect("a part").start + word)
 +    }
 +
@@ -3403,14 +3563,24 @@ index 0000000..c7d502c
 +        for (at, place) in [&nk_cm, &owner, &inner, &cm].into_iter().enumerate() {
 +            links.extend(hash(place, at));
 +        }
-+        // Each digest is a part of the next hash; the commitment is the leaf; the nullifier hashes `nk`, `rho`;
++        // Each digest is a part of the next hash, but the spender's tag, which [`Lock`] sets against the note's;
++        // the commitment is the leaf; the nullifier hashes the key that part gives, and `rho`;
 +        // the root goes to the input's part of [`Dummy`], which has the first's anchor.
 +        let joins = [
 +            (nk_cm.digest(HASHES[0]).start, owner.part(2).start),
-+            (owner.digest(HASHES[1]).start, inner.part(0).start),
++            (
++                owner.digest(HASHES[1]).start,
++                places.lock(note, Port::Input(1), 0),
++            ),
++            (inner.part(0).start, places.lock(note, Port::Input(2), 0)),
++            (nk_cm.part(0).start, places.lock(note, Port::Input(6), 0)),
++            (inner.part(1).start, places.lock(note, Port::Input(7), 0)),
 +            (inner.digest(HASHES[2]).start, cm.part(2).start),
 +            (cm.digest(HASHES[3]).start, nodes.word(level, node(0))),
-+            (nk_cm.part(0).start, nodes.word(nf, node(0))),
++            (
++                places.lock(note, Port::Output(1), 0),
++                nodes.word(nf, node(0)),
++            ),
 +            (cm.part(1).start, nodes.word(nf, node(1))),
 +            (
 +                places.digest(note, 0).start,
@@ -3455,31 +3625,46 @@ index 0000000..c7d502c
 +                first_key.len(),
 +            ));
 +        }
-+        // A nullifier's children are in order, a plain note has no lock, and the value is one side's.
++        // A nullifier's children are in order; the lock and the value are the part's to read, with what the
++        // transaction opens, which is the first input's; a spend it refuses is none; the value is one side's.
 +        links.push(Link::fixed((slot, nodes.word(nf, node(2))), 0));
-+        links.extend(inner.part(2).map(|word| Link::fixed((slot, word), 0)));
++        let lock = |port, word| places.lock(note, Port::Input(port), word);
++        links.extend(equal(
++            slot,
++            inner.part(2).start,
++            lock(0, 0),
++            inner.part(2).len(),
++        ));
++        links.extend(
++            equal(slot, places.lock(0, Port::Input(3), 0), lock(3, 0), 9).filter(|_| note > 0),
++        );
++        links.push(Link::equal((slot, cm.part(0).start), (slot, lock(8, 0))));
++        links.push(Link::fixed(
++            (slot, places.lock(note, Port::Output(0), 0)),
++            0,
++        ));
 +        links.push(Link::equal(
 +            (slot, cm.part(0).start),
 +            (slot, places.amount(note)),
 +        ));
 +    }
 +    for note in 0..N {
-+        let [rho, inner, cm] = core::array::from_fn(|which| places.output(note, which));
-+        for (place, at) in [(&rho, 4), (&inner, 2), (&cm, 3)] {
-+            links.extend(hash(place, at));
-+        }
-+        let joins = [
-+            (places.digest(0, 1).start, rho.part(0).start),
-+            (rho.digest(HASHES[4]).start, cm.part(1).start),
-+            (inner.digest(HASHES[2]).start, cm.part(2).start),
-+        ];
-+        links.extend(
-+            joins
-+                .into_iter()
-+                .flat_map(|(from, to)| equal(slot, from, to, DIGEST)),
-+        );
++        let [rho, cm] = core::array::from_fn(|which| places.output(note, which));
++        links.extend(hash(&rho, 4));
++        links.extend(hash(&cm, 3));
++        links.extend(equal(
++            slot,
++            places.digest(0, 1).start,
++            rho.part(0).start,
++            DIGEST,
++        ));
++        links.extend(equal(
++            slot,
++            rho.digest(HASHES[4]).start,
++            cm.part(1).start,
++            DIGEST,
++        ));
 +        links.push(Link::fixed((slot, rho.part(1).start), note as u64));
-+        links.extend(inner.part(2).map(|word| Link::fixed((slot, word), 0)));
 +        links.push(Link::equal(
 +            (slot, cm.part(0).start),
 +            (slot, places.amount(N + 1 + note)),
@@ -3503,18 +3688,23 @@ index 0000000..c7d502c
 +        root: places.dummy(0, Port::Input(2), 0)..places.dummy(0, Port::Input(2), DIGEST),
 +        nullifiers: (0..N).map(|note| places.digest(note, 1)).collect(),
 +        commitments: (0..N)
-+            .map(|note| places.output(note, 2).digest(HASHES[3]))
++            .map(|note| places.output(note, 1).digest(HASHES[3]))
 +            .collect(),
 +        amounts: [N, 2 * N + 1, 2 * N + 2].map(|port| places.amount(port)),
++        locks: places.lock(0, Port::Input(3), 0)..places.lock(0, Port::Input(3), 9),
 +    }
 +}
 +
 +impl Statement {
-+    /// The statement's words in order: the root, each nullifier, each commitment, then the three amounts.
++    /// The statement's words in order: the root, each nullifier, each commitment, the three amounts, then the
++    /// hashes of `reveal` and `not_before`.
 +    pub fn words(&self) -> impl Iterator<Item = usize> + '_ {
 +        let digests = self.nullifiers.iter().chain(&self.commitments);
 +        let digests = core::iter::once(&self.root).chain(digests);
-+        digests.flat_map(Clone::clone).chain(self.amounts)
++        digests
++            .flat_map(Clone::clone)
++            .chain(self.amounts)
++            .chain(self.locks.clone())
 +    }
 +
 +    /// The links that make the statement public: each of its words fixed to its value, in the order of
@@ -3580,7 +3770,8 @@ index 0000000..c7d502c
 +        "the random parts"
 +    );
 +    let log_payments = payments.len().ilog2() as usize;
-+    let (mut levels, mut sums, mut dummies) = (Vec::new(), Vec::new(), Vec::new());
++    let (mut levels, mut sums, mut dummies, mut locks) =
++        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
 +    let mut rounds: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.pieces.len()];
 +    let mut packed: [Vec<Vec<u64>>; 5] = Default::default();
 +    for of in payments {
@@ -3593,7 +3784,7 @@ index 0000000..c7d502c
 +            packed[hash].push(input);
 +            bytes(out)
 +        };
-+        // The packings of `inner` and `cm` hold the inputs' copies, then the outputs'.
++        // The packing of `cm` holds the inputs' copies, then the outputs'.
 +        let (mut first_nf, of_anchor) = (Vec::new(), of.anchor);
 +        for (at, note) in of.inputs.iter().enumerate() {
 +            assert_eq!(note.siblings.len(), DEPTH, "a sibling per level");
@@ -3605,11 +3796,24 @@ index 0000000..c7d502c
 +                vec![note.ml_dsa.clone(), note.slh_dsa.clone(), nk_cm, index],
 +                &mut made[item + 3],
 +            );
++            let paid_to = note.owner.map_or(owner.clone(), |owner| owner.to_vec());
 +            let inner = hashed(
 +                2,
-+                vec![owner, note.r.to_vec(), vec![0; 105]],
++                vec![paid_to.clone(), note.r.to_vec(), note.lock.to_vec()],
 +                &mut made[item + 4],
 +            );
++            // A locked note of value has its nullifier under `r`.
++            let under_r = note.value != 0 && note.lock != [0; lock::BYTES];
++            locks.push(Lock {
++                lock: note.lock,
++                spender: lanes(&owner),
++                owner: lanes(&paid_to),
++                reveal: of.reveal,
++                not_before: of.not_before,
++                nk: lanes(&note.nk),
++                r: lanes(&note.r),
++                value: note.value,
++            });
 +            let cm = hashed(
 +                3,
 +                vec![note.value.to_le_bytes().to_vec(), note.rho.to_vec(), inner],
@@ -3621,7 +3825,7 @@ index 0000000..c7d502c
 +                siblings: note.siblings.clone(),
 +            };
 +            let nf = MerklePath {
-+                leaf: lanes(&note.nk),
++                leaf: lanes(if under_r { &note.r } else { &note.nk }),
 +                index: 0,
 +                siblings: vec![lanes(&note.rho)],
 +            };
@@ -3649,21 +3853,16 @@ index 0000000..c7d502c
 +            }
 +        }
 +        for (at, note) in of.outputs.iter().enumerate() {
-+            let item = ITEMS * N + 3 * at;
++            let item = ITEMS * N + 2 * at;
 +            let rho = hashed(
 +                4,
 +                vec![first_nf.clone(), (at as u32).to_le_bytes().to_vec()],
 +                &mut made[item],
 +            );
-+            let inner = hashed(
-+                2,
-+                vec![note.owner.to_vec(), note.r.to_vec(), vec![0; 105]],
-+                &mut made[item + 1],
-+            );
 +            hashed(
 +                3,
-+                vec![note.value.to_le_bytes().to_vec(), rho, inner],
-+                &mut made[item + 2],
++                vec![note.value.to_le_bytes().to_vec(), rho, note.inner.to_vec()],
++                &mut made[item + 1],
 +            );
 +        }
 +        for (bin, rounds) in rounds.iter_mut().enumerate() {
@@ -3728,6 +3927,12 @@ index 0000000..c7d502c
 +        log(places.rest[8]),
 +        &dummies,
 +        &dummies[0],
++    ));
++    kinds.push(Lock::witness(
++        places.rest[9].kind(),
++        log(places.rest[9]),
++        &locks,
++        &locks[0],
 +    ));
 +    // In the order of the circuit's parts.
 +    let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();
@@ -4066,7 +4271,7 @@ index 0000000..3d8e861
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..e8f7389 100644
+index 559d41f..b26f2ad 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -4098,7 +4303,7 @@ index 559d41f..e8f7389 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,675 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,807 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -4498,6 +4703,8 @@ index 559d41f..e8f7389 100644
 +        r: digest(11 + at as u8),
 +        value: [1_000_000, 234_567][at],
 +        rho: digest(13 + at as u8),
++        owner: None,
++        lock: [0; 105],
 +        position: 0x5a_5a5a_5a5a + at as u64,
 +        siblings: (0..payment::DEPTH)
 +            .map(|level| {
@@ -4509,9 +4716,17 @@ index 559d41f..e8f7389 100644
 +            })
 +            .collect(),
 +    };
++    // The outputs' `inner`, for owner tags from 40 and 41 and `r` from 50 and 51, no lock.
++    #[rustfmt::skip]
++    let inners: [[u64; 8]; 2] = [[
++        0x913a3de5220bd40e, 0xd8866bdb91680554, 0x3a9c4d2507cf8605, 0x8d86934b4b885995,
++        0x30626643475a333d, 0x05c216fec6be9e8a, 0xd8ad8b31349d0320, 0xe7749f2cd7907d37,
++    ], [
++        0xa72b855df2196b80, 0xa406805b8eaa9f07, 0x46f309914c75fa0e, 0x8a14a7ac5b9dda36,
++        0xcfcea1bdf736357b, 0x0cad2366a32a7ea4, 0x4198cef2da00d8e5, 0xaad72b2cf7452485,
++    ]];
 +    let output = |at: usize| Output {
-+        owner: digest(40 + at as u8),
-+        r: digest(50 + at as u8),
++        inner: core::array::from_fn(|byte| inners[at][byte / 8].to_le_bytes()[byte % 8]),
 +        value: [700_000, 500_000][at],
 +    };
 +    let paid = Payment::<2> {
@@ -4521,6 +4736,8 @@ index 559d41f..e8f7389 100644
 +        t_in: 0,
 +        t_out: 0,
 +        fee: 34_567,
++        reveal: [[0; 4]; 2],
++        not_before: 0,
 +    };
 +    let mut rng = SmallRng::seed_from_u64(0x9a7);
 +    let blinds: Vec<Blind> = (0..1 << blind::LOG_COPIES)
@@ -4703,11 +4920,131 @@ index 559d41f..e8f7389 100644
 +        .is_err()
 +    );
 +
++    // A locked note (spec: "Swaps"), the second note under a lock on SHA-256 of 32 bytes of 7, height 500. The
++    // commitments and the nullifier `pair(nf, r, rho)` are `crates/note`'s; the spender's tag is `crates/keys`'s.
++    #[rustfmt::skip]
++    let (sha, keccak): ([u64; 4], [u64; 4]) = ([
++        0x15773a4e8e6fb04b, 0x3742aad073d501d2, 0x022c1ad6ab5de562, 0xe094d2c66ca58f27,
++    ], [
++        0x57975a096420067b, 0x1f32dd35f50c0f8a, 0xa18c7ac8eb02f148, 0xa84d6cfcc5b4d46d,
++    ]);
++    #[rustfmt::skip]
++    let (tag, under_r): ([u64; 8], [u64; 8]) = ([
++        0xf4897b212474b486, 0xd3f98f3a4af2a0aa, 0x1f2f4bdd41973382, 0xa3b725e926157c47,
++        0x0cc8fea1aa7c8bd4, 0x2876ab046a50a603, 0x038634296a3bf2ca, 0x8a50ac55121b0f6d,
++    ], [
++        0x70500f3ba3e1539c, 0xb4db78910999e3da, 0xb3eb7756f20c4c04, 0x191a70a2d0944c20,
++        0x2f8a48fdf8f841cd, 0x4ba491f10e221e5d, 0xcd940a84c55ace1f, 0x95810f54d2716121,
++    ]);
++    #[rustfmt::skip]
++    let locked: [[u64; 8]; 3] = [[
++        0xfe6c4492c73688c8, 0x97b7da2720273bee, 0x71e6aaadb03de749, 0x3f8c5e31e3c231ff,
++        0x4083fc56c1eafaa1, 0xc006acbff33ebd8e, 0xd458bef003d71b99, 0x61d3f794abab1c0c,
++    ], [
++        0x4cf842d2ac2e3822, 0x8c38d3d519ea1536, 0x3a67abff1869dd19, 0x9f649cb34841955e,
++        0xa2bfd46a96a6c3f7, 0x70092c73df55b0ec, 0xb8d1fe0e6f7ca0ce, 0xc75565dadb6a526b,
++    ], [
++        0x27591f6966314911, 0xc21d58b03c31decc, 0x1a5c7f035de9b3f4, 0x0c5a2ac1b30932ea,
++        0xebb1fb048b85bc2f, 0x269069b1060a37ad, 0x6f4c07e539a64262, 0x3b6f7cbc49d868a2,
++    ]];
++    let bytes =
++        |lanes: &[u64]| -> Vec<u8> { lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect() };
++    let lock = |hash: &[u64; 4], refund: &[u8], with: u8| -> [u8; 105] {
++        let lock = [&bytes(hash)[..], &500u64.to_le_bytes(), refund, &[with]].concat();
++        lock.try_into().unwrap()
++    };
++    // The payment with its second note so locked, in a tree of the two notes, and its statement.
++    let spent =
++        |lock: [u8; 105], owner: Option<[u8; 64]>, reveal: [[u64; 4]; 2], not_before: u64| {
++            let mut swap = paid.clone();
++            (swap.inputs[1].lock, swap.inputs[1].owner) = (lock, owner);
++            (swap.reveal, swap.not_before) = (reveal, not_before);
++            let leaf: [u64; 8] = made(&swap).z()[payment::leaf::<2>(&circuit, 1)]
++                .try_into()
++                .unwrap();
++            swap.inputs[0].siblings[0] = leaf;
++            swap.anchor = made(&swap).z()[payment::root::<2>(&circuit, 0)]
++                .try_into()
++                .unwrap();
++            let witness = made(&swap);
++            let stated: Vec<u64> = at.words().map(|word| witness.z()[word]).collect();
++            (
++                leaf,
++                prove_wired(
++                    &config,
++                    &batch,
++                    &public,
++                    &wired(&stated),
++                    witness,
++                    &mut sponge(),
++                ),
++                stated,
++            )
++        };
++    // The owner claims with the secret, under either hash function; the nullifier is under `r`.
++    let (leaf, proof, stated) = spent(lock(&sha, &digest(60), 0), None, [sha, keccak], 0);
++    assert_eq!(leaf, locked[0]);
++    assert_eq!(stated[16..24], under_r);
++    verify_wired(
++        &config,
++        &batch,
++        &public,
++        &wired(&stated),
++        &proof.unwrap(),
++        &mut sponge(),
++    )
++    .unwrap();
++    let (leaf, proof, _) = spent(lock(&keccak, &digest(60), 1), None, [sha, keccak], 0);
++    assert_eq!(leaf, locked[1]);
++    proof.unwrap();
++    // Invariant: without the secret the owner does not spend, nor under the other function's hash of it, nor
++    // under a function that is neither.
++    let mut wrong = sha;
++    wrong[0] ^= 1;
++    assert!(
++        spent(lock(&sha, &digest(60), 0), None, [wrong, keccak], 0)
++            .1
++            .is_err()
++    );
++    assert!(
++        spent(lock(&sha, &digest(60), 1), None, [sha, keccak], 0)
++            .1
++            .is_err()
++    );
++    assert!(
++        spent(lock(&sha, &digest(60), 2), None, [sha, sha], 0)
++            .1
++            .is_err()
++    );
++    // The refund owner spends a note paid to another once `not_before` has reached the height, with no secret.
++    let (theirs, mine): ([u8; 64], Vec<u8>) = (digest(70), bytes(&tag));
++    let (leaf, proof, _) = spent(lock(&sha, &mine, 0), Some(theirs), [[0; 4]; 2], 500);
++    assert_eq!(leaf, locked[2]);
++    proof.unwrap();
++    // Invariant: not a block before, and not a note whose owner and refund owner are both someone else.
++    assert!(
++        spent(lock(&sha, &mine, 0), Some(theirs), [[0; 4]; 2], 499)
++            .1
++            .is_err()
++    );
++    assert!(
++        spent(lock(&sha, &digest(60), 0), Some(theirs), [sha, keccak], 500)
++            .1
++            .is_err()
++    );
++    // Invariant: a note with no lock is its owner's alone.
++    assert!(spent([0; 105], Some(theirs), [sha, keccak], 500).1.is_err());
++
 +    // The same statement hidden: every word beside a random one, the wiring carried over. A first fold of 5
 +    // keeps the pieces, 128 words each, at 8 leaves once padded; at 6 they would be widened to twice that.
 +    let mut hiding = FlockConfig::default();
 +    hiding.pcs.first_folding = 5;
 +    let log_bits = crate::hidden::kind_log_bits(&hiding);
++    assert_eq!(
++        log_bits,
++        payment::HIDDEN,
++        "the size the payment's kinds are ordered for"
++    );
 +    let padded = circuit.padded(log_bits);
 +    let hidden_batch = Batch::new(&padded, 0).unwrap();
 +    let hidden_witness = made(&paid).padded(&circuit, log_bits, || rng.next_u64());

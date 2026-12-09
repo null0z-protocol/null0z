@@ -281,7 +281,7 @@ balance) is not in these figures.
      | Proof of one payment, 2 in and 2 out | Witness | Size | Prove | Verify |
      |---|---|---|---|---|
      | Plain | 2^24 bits | 397 KiB | 1.4 s | not timed |
-     | Hidden, first fold of 5 | 2^25 bits | 422 KiB | 1.8 s | 46 ms |
+     | Hidden, first fold of 5 | 2^25 bits | 423 KiB | 1.8 s | 50 ms |
 
      Against today's 1.88 MB at 192 bits, with one thing said plainly: the signature is not in it. The
      statement is public: `payment::Statement::public` fixes the root, the nullifiers, the commitments, the
@@ -309,11 +309,21 @@ balance) is not in these figures.
      it. One wallet spends the payment, as `crates/spend` has it: every input's SLH-DSA key and `nk` are the
      first's too.
 
+     Locks (`gadgets/lock.rs`, spec "Swaps"): a part an input reads the note's lock, the spender's tag,
+     the tag the note was paid to, the two hashes of the transaction's `reveal` (SHA-256 and Keccak-256,
+     public, the verifier's to work out) and `not_before`. A note with no lock is its owner's; a locked
+     one its owner's if the lock's hash is `reveal`'s under the lock's function, or its refund owner's once
+     `not_before` has reached the height. A locked note of value has its nullifier under `r`. Checked
+     against `crates/note` and `crates/keys`: a claim under each function, a refund, and refused: a wrong
+     secret, the other function's hash, a function that is neither, a block too early, a stranger, and a
+     note with no lock spent by another. An output's `inner` is now the prover's to give, as in
+     `crates/spend`, so an output can carry any lock; that is 4 permutations fewer (140 in all). The
+     statement gained the two hashes and `not_before`. The sizes above include all of it.
+
      One spend key for the whole payment: every input's ML-DSA key is linked to the first's, so the one
      signature of step 4 will answer for all. A note in the tree under another key is refused.
 
-   Not built: the lock (SHA-256 or Keccak-256 of `reveal`, the height against
-   `not_before`, the choice of nullifier); and the ML-DSA signature, which is the large one. The tree position is below 2^40 by the path
+   Not built: the ML-DSA signature (step 4), which is the large one. The tree position is below 2^40 by the path
    having 40 levels.
    In permutations, a real input costs 40 for its path, 21 for its owner tag, 4 for its two commitments
-   and 2 for `nk_cm` and the nullifier; an output 5.
+   and 2 for `nk_cm` and the nullifier; an output 3.

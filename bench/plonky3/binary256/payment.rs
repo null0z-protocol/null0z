@@ -1,5 +1,5 @@
 //! A payment of `N` plain notes in and `N` out: the coin's spec, "Transaction and spend circuit", without the
-//! signature (step 4) and locks (step 6).
+//! signature (step 4).
 //!
 //! For each note spent, from the keys, `nk`, the note's opening and its place in the tree:
 //!
@@ -15,8 +15,11 @@
 //! A note of value 0 need not be in the tree, and its nullifier is `pair(dummy, nk, rho)` ([`Dummy`]). One
 //! wallet spends every input: its keys and `nk` are the first input's.
 //!
-//! For output `j`: `rho = hash(rho, first nullifier, j)`, `inner` and `cm` as above from the receiver's owner
-//! tag. Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
+//! Who may spend a locked note, and that its nullifier is under `r`, is [`Lock`]'s part; the note's owner tag
+//! is then not the spender's and is the prover's to give.
+//!
+//! For output `j`: `rho = hash(rho, first nullifier, j)` and `cm` as above; its `inner` is the prover's to
+//! give, as in the coin's own statement (`crates/spend`), so an output may hold any owner and any lock. Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
 //!
 //! Each hash is a [`sponge`] or a level of a [`merkle`] path, joined by links; one payment is one instance. The
 //! root, the nullifiers, the outputs' commitments, the transparent totals and the fee are left free: they are
@@ -30,6 +33,7 @@ use super::balance::Balance;
 use super::blind::{self, Blind};
 use super::dummy::Dummy;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
+use super::lock::{self, Lock};
 use super::merkle::{self, DIGEST, MerkleNode, MerklePath};
 use super::sponge::{self, Place};
 use crate::Witness;
@@ -54,7 +58,10 @@ const HASHES: [&[usize]; 5] = [
 /// The permutations of an input's path and nullifier, before those of its hashes; and the items of an input.
 const BEFORE: [usize; 2] = [DEPTH, 1];
 
-/// The items of an input: its path, its nullifier and four hashes. An output has three hashes.
+/// The bits a kind is widened to in a hidden proof: `hidden::kind_log_bits` at a first fold of 5.
+pub const HIDDEN: usize = 14;
+
+/// The items of an input: its path, its nullifier and four hashes. An output has two hashes.
 const ITEMS: usize = 6;
 
 /// The states the hashes start from: the coin's `pair_start` with a pair's padding added, and `hash_start`.
@@ -87,19 +94,21 @@ pub struct Input {
     pub value: u64,
     /// The note's `rho`.
     pub rho: [u8; 64],
+    /// The owner tag the note was paid to, if not the spender's own: a locked note spent by its refund owner.
+    pub owner: Option<[u8; 64]>,
+    /// The note's lock, zero for none.
+    pub lock: [u8; lock::BYTES],
     /// The leaf's index in the tree.
     pub position: u64,
     /// A sibling per level, from the leaf up.
     pub siblings: Vec<[u64; DIGEST]>,
 }
 
-/// A note made: the receiver's owner tag, the randomness and the value.
+/// A note made: its value, and the hash of its owner tag, randomness and lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
-    /// The receiver's owner tag.
-    pub owner: [u8; 64],
-    /// The note's randomness.
-    pub r: [u8; 64],
+    /// `inner = hash(inner, owner tag, r, lock)`.
+    pub inner: [u8; 64],
     /// The note's value.
     pub value: u64,
 }
@@ -109,7 +118,7 @@ pub struct Output {
 pub struct Payment<const N: usize> {
     /// The notes spent.
     pub inputs: [Input; N],
-    /// The tree\'s root every input of value is under.
+    /// The tree's root every input of value is under.
     pub anchor: [u64; DIGEST],
     /// The notes made.
     pub outputs: [Output; N],
@@ -119,6 +128,10 @@ pub struct Payment<const N: usize> {
     pub t_out: u64,
     /// The fee.
     pub fee: u64,
+    /// SHA-256 and Keccak-256 of the transaction's `reveal`, which its verifier works out.
+    pub reveal: [[u64; 4]; 2],
+    /// The transaction's `not_before`.
+    pub not_before: u64,
 }
 
 /// The words of a payment that are its statement.
@@ -132,16 +145,18 @@ pub struct Statement {
     pub commitments: Vec<core::ops::Range<usize>>,
     /// The transparent coins in, the transparent coins out, and the fee.
     pub amounts: [usize; 3],
+    /// The two hashes of `reveal`, four words each, then `not_before`.
+    pub locks: core::ops::Range<usize>,
 }
 
 /// Where the permutations stand. The pieces are a kind for each power of two in their number, so that none is
 /// left over; each item (an input's path, its nullifier, a hash) is whole in one of them, the largest placed
 /// first. Returns the permutations of each such kind, and each item's kind and first permutation in it: input
-/// `n`'s items from `ITEMS * n`, then output `n`'s `rho`, `inner` and `cm` from `ITEMS * N + 3 * n`.
+/// `n`'s items from `ITEMS * n`, then output `n`'s `rho` and `cm` from `ITEMS * N + 2 * n`.
 fn layout<const N: usize>() -> (Vec<usize>, Vec<(usize, usize)>) {
     let hash = |hash: usize| sponge::blocks(HASHES[hash]);
     let input = BEFORE.into_iter().chain((0..4).map(hash));
-    let output = [4, 2, 3].into_iter().map(hash);
+    let output = [4, 3].into_iter().map(hash);
     let sizes: Vec<usize> = (0..N)
         .flat_map(|_| input.clone())
         .chain((0..N).flat_map(|_| output.clone()))
@@ -177,18 +192,18 @@ fn kinds<const N: usize>() -> (Vec<(Circuit, usize)>, Vec<usize>) {
         .map(|bin| (KeccakRounds::circuit(), log(PIECES * bin)))
         .collect();
     kinds.push((MerkleNode::circuit(), log(N * (DEPTH + 1))));
-    // An input has every hash but `rho`, an output `inner`, `cm` and `rho`.
-    kinds.extend((0..5).map(|hash| {
-        (
-            sponge::pack(HASHES[hash]),
-            log(N) + usize::from(hash == 2 || hash == 3),
-        )
-    }));
+    // An input has every hash but `rho`, an output `cm` and `rho`.
+    kinds.extend((0..5).map(|hash| (sponge::pack(HASHES[hash]), log(N) + usize::from(hash == 3))));
     kinds.push((Balance::<N>::circuit(), 0));
     kinds.push((Blind::circuit(), blind::LOG_COPIES));
     kinds.push((Dummy::circuit(), log(N)));
+    kinds.push((Lock::circuit(), log(N)));
     let mut order: Vec<usize> = (0..kinds.len()).collect();
-    order.sort_by_key(|&kind| core::cmp::Reverse(kinds[kind].0.k_log() + kinds[kind].1));
+    // By size in a hidden proof, then by size: a small kind of many copies grows more there than a large one.
+    order.sort_by_key(|&kind| {
+        let (k_log, copies) = (kinds[kind].0.k_log(), kinds[kind].1);
+        core::cmp::Reverse(((k_log + 1).max(HIDDEN) + copies, k_log + copies))
+    });
     let mut at = vec![0; kinds.len()];
     for (place, &kind) in order.iter().enumerate() {
         at[kind] = place;
@@ -210,7 +225,7 @@ pub fn circuit<const N: usize>() -> Circuit {
 struct Places<'a, const N: usize> {
     /// The pieces' kinds.
     pieces: Vec<&'a Part>,
-    /// The nodes, the five packings, the balance, the random gates and the parts of [`Dummy`].
+    /// The nodes, the five packings, the balance, the random gates and the parts of [`Dummy`] and of [`Lock`].
     rest: Vec<&'a Part>,
     /// Each item's kind of pieces and its first permutation there.
     items: Vec<(usize, usize)>,
@@ -256,14 +271,10 @@ impl<'a, const N: usize> Places<'a, N> {
         self.place(ITEMS * note + BEFORE.len() + hash, hash, note)
     }
 
-    /// The place of output `note`'s `rho` (0), `inner` (1) or `cm` (2).
+    /// The place of output `note`'s `rho` (0) or `cm` (1).
     fn output(&self, note: usize, which: usize) -> Place<'a> {
-        let hash = [4, 2, 3][which];
-        self.place(
-            ITEMS * N + 3 * note + which,
-            hash,
-            if hash == 4 { note } else { N + note },
-        )
+        let copy = [note, N + note][which];
+        self.place(ITEMS * N + 2 * note + which, [4, 3][which], copy)
     }
 
     /// The words of input `note`'s root (0) or nullifier (1): the digest its last permutation ends in.
@@ -277,6 +288,12 @@ impl<'a, const N: usize> Places<'a, N> {
     /// Word `word` of port `port` of input `note`'s part of [`Dummy`].
     fn dummy(&self, note: usize, port: Port, word: usize) -> usize {
         let part = self.rest[8];
+        part.word(note, part.kind().port(port).expect("a part").start + word)
+    }
+
+    /// Word `word` of port `port` of input `note`'s part of [`Lock`].
+    fn lock(&self, note: usize, port: Port, word: usize) -> usize {
+        let part = self.rest[9];
         part.word(note, part.kind().port(port).expect("a part").start + word)
     }
 
@@ -333,14 +350,24 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
         for (at, place) in [&nk_cm, &owner, &inner, &cm].into_iter().enumerate() {
             links.extend(hash(place, at));
         }
-        // Each digest is a part of the next hash; the commitment is the leaf; the nullifier hashes `nk`, `rho`;
+        // Each digest is a part of the next hash, but the spender's tag, which [`Lock`] sets against the note's;
+        // the commitment is the leaf; the nullifier hashes the key that part gives, and `rho`;
         // the root goes to the input's part of [`Dummy`], which has the first's anchor.
         let joins = [
             (nk_cm.digest(HASHES[0]).start, owner.part(2).start),
-            (owner.digest(HASHES[1]).start, inner.part(0).start),
+            (
+                owner.digest(HASHES[1]).start,
+                places.lock(note, Port::Input(1), 0),
+            ),
+            (inner.part(0).start, places.lock(note, Port::Input(2), 0)),
+            (nk_cm.part(0).start, places.lock(note, Port::Input(6), 0)),
+            (inner.part(1).start, places.lock(note, Port::Input(7), 0)),
             (inner.digest(HASHES[2]).start, cm.part(2).start),
             (cm.digest(HASHES[3]).start, nodes.word(level, node(0))),
-            (nk_cm.part(0).start, nodes.word(nf, node(0))),
+            (
+                places.lock(note, Port::Output(1), 0),
+                nodes.word(nf, node(0)),
+            ),
             (cm.part(1).start, nodes.word(nf, node(1))),
             (
                 places.digest(note, 0).start,
@@ -385,31 +412,46 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
                 first_key.len(),
             ));
         }
-        // A nullifier's children are in order, a plain note has no lock, and the value is one side's.
+        // A nullifier's children are in order; the lock and the value are the part's to read, with what the
+        // transaction opens, which is the first input's; a spend it refuses is none; the value is one side's.
         links.push(Link::fixed((slot, nodes.word(nf, node(2))), 0));
-        links.extend(inner.part(2).map(|word| Link::fixed((slot, word), 0)));
+        let lock = |port, word| places.lock(note, Port::Input(port), word);
+        links.extend(equal(
+            slot,
+            inner.part(2).start,
+            lock(0, 0),
+            inner.part(2).len(),
+        ));
+        links.extend(
+            equal(slot, places.lock(0, Port::Input(3), 0), lock(3, 0), 9).filter(|_| note > 0),
+        );
+        links.push(Link::equal((slot, cm.part(0).start), (slot, lock(8, 0))));
+        links.push(Link::fixed(
+            (slot, places.lock(note, Port::Output(0), 0)),
+            0,
+        ));
         links.push(Link::equal(
             (slot, cm.part(0).start),
             (slot, places.amount(note)),
         ));
     }
     for note in 0..N {
-        let [rho, inner, cm] = core::array::from_fn(|which| places.output(note, which));
-        for (place, at) in [(&rho, 4), (&inner, 2), (&cm, 3)] {
-            links.extend(hash(place, at));
-        }
-        let joins = [
-            (places.digest(0, 1).start, rho.part(0).start),
-            (rho.digest(HASHES[4]).start, cm.part(1).start),
-            (inner.digest(HASHES[2]).start, cm.part(2).start),
-        ];
-        links.extend(
-            joins
-                .into_iter()
-                .flat_map(|(from, to)| equal(slot, from, to, DIGEST)),
-        );
+        let [rho, cm] = core::array::from_fn(|which| places.output(note, which));
+        links.extend(hash(&rho, 4));
+        links.extend(hash(&cm, 3));
+        links.extend(equal(
+            slot,
+            places.digest(0, 1).start,
+            rho.part(0).start,
+            DIGEST,
+        ));
+        links.extend(equal(
+            slot,
+            rho.digest(HASHES[4]).start,
+            cm.part(1).start,
+            DIGEST,
+        ));
         links.push(Link::fixed((slot, rho.part(1).start), note as u64));
-        links.extend(inner.part(2).map(|word| Link::fixed((slot, word), 0)));
         links.push(Link::equal(
             (slot, cm.part(0).start),
             (slot, places.amount(N + 1 + note)),
@@ -433,18 +475,23 @@ pub fn statement<const N: usize>(payment: &Circuit) -> Statement {
         root: places.dummy(0, Port::Input(2), 0)..places.dummy(0, Port::Input(2), DIGEST),
         nullifiers: (0..N).map(|note| places.digest(note, 1)).collect(),
         commitments: (0..N)
-            .map(|note| places.output(note, 2).digest(HASHES[3]))
+            .map(|note| places.output(note, 1).digest(HASHES[3]))
             .collect(),
         amounts: [N, 2 * N + 1, 2 * N + 2].map(|port| places.amount(port)),
+        locks: places.lock(0, Port::Input(3), 0)..places.lock(0, Port::Input(3), 9),
     }
 }
 
 impl Statement {
-    /// The statement's words in order: the root, each nullifier, each commitment, then the three amounts.
+    /// The statement's words in order: the root, each nullifier, each commitment, the three amounts, then the
+    /// hashes of `reveal` and `not_before`.
     pub fn words(&self) -> impl Iterator<Item = usize> + '_ {
         let digests = self.nullifiers.iter().chain(&self.commitments);
         let digests = core::iter::once(&self.root).chain(digests);
-        digests.flat_map(Clone::clone).chain(self.amounts)
+        digests
+            .flat_map(Clone::clone)
+            .chain(self.amounts)
+            .chain(self.locks.clone())
     }
 
     /// The links that make the statement public: each of its words fixed to its value, in the order of
@@ -510,7 +557,8 @@ pub fn witness<const N: usize>(
         "the random parts"
     );
     let log_payments = payments.len().ilog2() as usize;
-    let (mut levels, mut sums, mut dummies) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut levels, mut sums, mut dummies, mut locks) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut rounds: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.pieces.len()];
     let mut packed: [Vec<Vec<u64>>; 5] = Default::default();
     for of in payments {
@@ -523,7 +571,7 @@ pub fn witness<const N: usize>(
             packed[hash].push(input);
             bytes(out)
         };
-        // The packings of `inner` and `cm` hold the inputs' copies, then the outputs'.
+        // The packing of `cm` holds the inputs' copies, then the outputs'.
         let (mut first_nf, of_anchor) = (Vec::new(), of.anchor);
         for (at, note) in of.inputs.iter().enumerate() {
             assert_eq!(note.siblings.len(), DEPTH, "a sibling per level");
@@ -535,11 +583,24 @@ pub fn witness<const N: usize>(
                 vec![note.ml_dsa.clone(), note.slh_dsa.clone(), nk_cm, index],
                 &mut made[item + 3],
             );
+            let paid_to = note.owner.map_or(owner.clone(), |owner| owner.to_vec());
             let inner = hashed(
                 2,
-                vec![owner, note.r.to_vec(), vec![0; 105]],
+                vec![paid_to.clone(), note.r.to_vec(), note.lock.to_vec()],
                 &mut made[item + 4],
             );
+            // A locked note of value has its nullifier under `r`.
+            let under_r = note.value != 0 && note.lock != [0; lock::BYTES];
+            locks.push(Lock {
+                lock: note.lock,
+                spender: lanes(&owner),
+                owner: lanes(&paid_to),
+                reveal: of.reveal,
+                not_before: of.not_before,
+                nk: lanes(&note.nk),
+                r: lanes(&note.r),
+                value: note.value,
+            });
             let cm = hashed(
                 3,
                 vec![note.value.to_le_bytes().to_vec(), note.rho.to_vec(), inner],
@@ -551,7 +612,7 @@ pub fn witness<const N: usize>(
                 siblings: note.siblings.clone(),
             };
             let nf = MerklePath {
-                leaf: lanes(&note.nk),
+                leaf: lanes(if under_r { &note.r } else { &note.nk }),
                 index: 0,
                 siblings: vec![lanes(&note.rho)],
             };
@@ -579,21 +640,16 @@ pub fn witness<const N: usize>(
             }
         }
         for (at, note) in of.outputs.iter().enumerate() {
-            let item = ITEMS * N + 3 * at;
+            let item = ITEMS * N + 2 * at;
             let rho = hashed(
                 4,
                 vec![first_nf.clone(), (at as u32).to_le_bytes().to_vec()],
                 &mut made[item],
             );
-            let inner = hashed(
-                2,
-                vec![note.owner.to_vec(), note.r.to_vec(), vec![0; 105]],
-                &mut made[item + 1],
-            );
             hashed(
                 3,
-                vec![note.value.to_le_bytes().to_vec(), rho, inner],
-                &mut made[item + 2],
+                vec![note.value.to_le_bytes().to_vec(), rho, note.inner.to_vec()],
+                &mut made[item + 1],
             );
         }
         for (bin, rounds) in rounds.iter_mut().enumerate() {
@@ -658,6 +714,12 @@ pub fn witness<const N: usize>(
         log(places.rest[8]),
         &dummies,
         &dummies[0],
+    ));
+    kinds.push(Lock::witness(
+        places.rest[9].kind(),
+        log(places.rest[9]),
+        &locks,
+        &locks[0],
     ));
     // In the order of the circuit's parts.
     let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();

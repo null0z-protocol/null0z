@@ -710,14 +710,15 @@ settle (a second or two on sixteen), before the walk is made smaller.
 A start on it: `gadgets/rounds.rs`, the rounds of a product sumcheck as `reduce` runs them. A round takes
 the polynomial at 0 and at infinity and a challenge `r`, and the claim after is
 `q0 + r (running + q_inf + r q_inf)`: two products in GF(2^320), the sums by links. The first claim, the
-messages, the challenges and the last claim are left free for the transcript's part and the rest to link to.
+messages, the challenges and the last claim are held free for the transcript's part and the rest to link to.
 Tested at 27 rounds against the verifier's own arithmetic (`extrapolate_01inf`), proved and verified; any
 changed word of the free values breaks a link.
 
-It uses the whole 320-bit product (`Mul320`), which is 32,768 committed bits a product, not the 16,384 of
-the thirteen 64-bit products the estimate took. At that rate the first part is 55,203 x 32,768 + 6,600 x
-65,536 = 2.2 x 10^9 bits: the estimate's size and its 1.5 s, not the 0.9 s said above. The 0.9 s holds
-only with the 64-bit form, which is the next change to this circuit.
+Each product is the thirteen 64-bit ones (`Mul64`), their factors and sums made by links: 26 links a product,
+1,409 for 27 rounds. It commits what the whole 320-bit product would, 16,384 bits (measured: both forms of
+the 27 rounds are 2^20 bits of products), so the 1.34 x 10^9 bits and 0.9 s above stand. What the 64-bit
+form buys is the walk: who checks this circuit walks one kind of 1,024 bits and 729 gates, not one of 16,384
+and 12,393.
 
 Not built: the rest of the first part (the transcript's permutations and the squeeze of each challenge from
 it, the commitment's opening, the folds); the settlings carried up a tree of merges and bound into the block's

@@ -62,6 +62,18 @@ impl Mul64 {
         })
     }
 
+    /// The coordinates summed into the factors of each of the thirteen products.
+    #[must_use]
+    pub fn factors() -> [Vec<usize>; 13] {
+        FACTORS.map(|factor| (0..5).filter(|i| factor >> i & 1 == 1).collect())
+    }
+
+    /// The products summed into each coordinate of the 320-bit product.
+    #[must_use]
+    pub fn sums() -> [Vec<usize>; 5] {
+        SUMS.map(|sum| (0..13).filter(|p| sum >> p & 1 == 1).collect())
+    }
+
     /// The product whose factors are coordinate `i` of each 320-bit factor alone.
     ///
     /// # Panics

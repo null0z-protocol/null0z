@@ -466,3 +466,23 @@ balance) is not in these figures.
    large kinds, and it is what the merge pays for: `recursion.md`, "What the merge must verify", counts it and
    finds the merge as planned does not hold this proof until the kinds are made small and the links go by
    rule.
+
+   The transforms as butterflies (2026-12-09, `gadgets/modq.rs`). A transform is no longer one circuit of
+   580 thousand rows: it is copies of two small kinds and the links between them. The four layers with eight
+   roots or fewer are `Rooted`, 32 butterflies with their roots built in, 16 copies a transform; the four
+   layers of many roots are `Steps`, 8 butterflies whose root is an input fixed by a link, 64 copies a
+   transform. A root that is an input costs 1,417 gates a butterfly where a built-in one costs 555, which is
+   why only the layers that need it pay it: with every layer so, the spend passed 2^27 bits and would have
+   doubled. The transform's last product by `256^-1` moved into `Row`. Same signature, same tamper cases.
+
+   | A whole spend, hidden, 16 threads | Transforms whole | As butterflies |
+   |---|---|---|
+   | Gates | 63.4 million | 73.9 million |
+   | Bits: plain, hidden | 2^27, 2^28 | 2^27, 2^28 |
+   | Prove | 4.5 s | 3.7 s |
+   | Proof | 573,491 B | 573,123 B |
+   | Verify | 0.82 s | 0.31 s |
+
+   The signature check alone is 68.5 million gates, 3.6 s to prove and 0.26 s to verify. What the verifier
+   still walks is the other large kinds: the hints' unpacking, the challenge's sampling, an entry's sampling,
+   the hints' use and the hashes' packings.

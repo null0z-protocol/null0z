@@ -616,6 +616,11 @@ What brings it back, in the order it would be done, none of it built:
    the 64 bits would be a third of that.
 5. One walk for the pieces' kind where it stands in several bins: the same circuit is walked once for each.
 
+Of 1, the transforms are done (`zero-knowledge-binary.md`, "The transforms as butterflies"): 1.24 million of
+the 1.97 million rows are now some 30 thousand, and the signed payment verifies in 0.31 s where it took 0.82.
+The sampling, the hints and the challenge are still whole, and the links grew by the butterflies' (three a
+butterfly), which makes 2 the larger part of what is left.
+
 With 1 and 2 the signed payment's verifier would be near the unsigned one's; with 3 to 5 that one comes down
 toward the estimate. Until then the capacity figures in `spec.md` (4.9 KB a payment, 3,800 a block) rest on a
 merge that has not been shown to fit.

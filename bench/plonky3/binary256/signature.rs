@@ -13,7 +13,9 @@ use super::Gadget;
 use super::expand::{self, BLOCKS, Sample};
 use super::keccak_rounds::KeccakRounds;
 use super::mldsa::{Ball, Hints, K, Response, T1, UseHint};
-use super::modq::{Intt, L, N, Ntt, Row};
+use super::modq::{
+    Back, Fore, L, N, ROOTED, Rooted, Row, STEPS, Steps, butterflies, butterfly, place,
+};
 use super::payment::HIDDEN;
 use super::sponge::{self, PIECES, Place};
 use crate::Witness;
@@ -37,20 +39,22 @@ const HASHES: [&[usize]; 4] = [
 ];
 
 /// The kinds, as [`Signature::part`] names them: a row of the matrix times the response, the permutations'
-/// pieces, the transform and its inverse, an entry's sampling, the hints' use, the response's unpacking, the
+/// pieces, the transform's butterflies and those of it taken back, an entry's sampling, the hints' use, the response's unpacking, the
 /// hints', the challenge's sampling, the key's unpacking; the hashes' packings follow.
 #[rustfmt::skip]
 const ROW: usize = 0;
 const ROUNDS: usize = 1;
-const NTT: usize = 2;
-const INTT: usize = 3;
-const SAMPLE: usize = 4;
-const USE: usize = 5;
-const RESPONSE: usize = 6;
-const HINTS: usize = 7;
-const BALL: usize = 8;
-const KEYS: usize = 9;
-const PACK: usize = 10;
+const FORE: usize = 2;
+const BACK: usize = 3;
+const FORE_ROOTED: usize = 4;
+const BACK_ROOTED: usize = 5;
+const SAMPLE: usize = 6;
+const USE: usize = 7;
+const RESPONSE: usize = 8;
+const HINTS: usize = 9;
+const BALL: usize = 10;
+const KEYS: usize = 11;
+const PACK: usize = 12;
 
 /// The check's circuit and where each kind is in it.
 #[derive(Clone, Debug)]
@@ -81,6 +85,32 @@ fn lanes(bytes: &[u8]) -> Vec<u64> {
                 .fold(0, |lane, &byte| lane << 8 | u64::from(byte))
         })
         .collect()
+}
+
+/// The witness of a kind of butterflies taking each of `polys` through the transform, and what each comes to.
+fn through<const BACK: bool>(
+    parts: [&Part; 2],
+    mut polys: Vec<[u64; N]>,
+) -> ([Witness; 2], Vec<[u64; N]>) {
+    let (mut steps, mut rooted) = (Vec::new(), Vec::new());
+    for poly in &mut polys {
+        let (mut some, mut most) = ([[[0; 3]; STEPS]; N / 4], [[[0; 2]; ROOTED]; N / 16]);
+        for (step, (x, y, by)) in butterflies(BACK).into_iter().enumerate() {
+            let read = [poly[x], poly[y], by];
+            match place(BACK, step, x, y) {
+                (true, copy, at) => most[copy][at] = [read[0], read[1]],
+                (false, copy, at) => some[copy][at] = read,
+            }
+            [poly[x], poly[y]] = butterfly(BACK, read);
+        }
+        steps.extend(some.map(Steps::<BACK>));
+        rooted.extend(most.map(Rooted::<BACK>));
+    }
+    let made = [
+        Steps::<BACK>::witness(parts[0].kind(), parts[0].log_copies(), &steps, &steps[0]),
+        Rooted::<BACK>::witness(parts[1].kind(), parts[1].log_copies(), &rooted, &rooted[0]),
+    ];
+    (made, polys)
 }
 
 /// A kind's witness over its copies, the first of them `rows`, and what each of those puts out.
@@ -147,8 +177,10 @@ pub(super) fn kinds() -> Vec<(Circuit, usize)> {
         let mut kinds = vec![
             (Row::circuit(), log(K * N)),
             (KeccakRounds::circuit(), log(PIECES * permutations)),
-            (Ntt::circuit(), log(L + 1 + K)),
-            (Intt::circuit(), log(K)),
+            (Fore::circuit(), log((L + 1 + K) * N / 4)),
+            (Back::circuit(), log(K * N / 4)),
+            (Rooted::<false>::circuit(), log((L + 1 + K) * N / 16)),
+            (Rooted::<true>::circuit(), log(K * N / 16)),
             (Sample::circuit(), log(K * L)),
             (UseHint::circuit(), log(K * N / 64)),
             (Response::circuit(), log(L * N / 16)),
@@ -224,6 +256,42 @@ impl Signature {
         }
     }
 
+    /// The links of transform `poly` of a kind of butterflies over the 256 words `from` names: each butterfly
+    /// reads the words that last held its two places and its root, fixed. The words the transform ends in.
+    fn transform(
+        &self,
+        back: bool,
+        poly: usize,
+        slot: usize,
+        from: impl Fn(usize) -> usize,
+        links: &mut Vec<Link>,
+    ) -> Vec<usize> {
+        let mut words: Vec<usize> = (0..N).map(from).collect();
+        for (step, (x, y, by)) in butterflies(back).into_iter().enumerate() {
+            let (rooted, copy, at) = place(back, step, x, y);
+            let (kind, copy, ports) = match (rooted, back) {
+                (true, false) => (FORE_ROOTED, N / 16 * poly + copy, 2),
+                (true, true) => (BACK_ROOTED, N / 16 * poly + copy, 2),
+                (false, false) => (FORE, N / 4 * poly + copy, 3),
+                (false, true) => (BACK, N / 4 * poly + copy, 3),
+            };
+            for (port, word) in [words[x], words[y]].into_iter().enumerate() {
+                links.push(Link::equal(
+                    (slot, word),
+                    (slot, self.input(kind, copy, ports * at + port)),
+                ));
+            }
+            if !rooted {
+                links.push(Link::fixed((slot, self.input(kind, copy, 3 * at + 2)), by));
+            }
+            (words[x], words[y]) = (
+                self.output(kind, copy, 2 * at),
+                self.output(kind, copy, 2 * at + 1),
+            );
+        }
+        words
+    }
+
     /// The links inside the check, an instance at `slot` of a block.
     #[must_use]
     pub fn links(&self, slot: usize) -> Vec<Link> {
@@ -256,25 +324,24 @@ impl Signature {
         links.push(fixed(self.output(BALL, 0, N), 0));
 
         // The transforms take the response, the challenge, then the key.
-        for copy in 0..L * N / 16 {
-            let (poly, first) = (copy / 16, 16 * (copy % 16));
-            links.extend((0..16).map(|at| {
-                equal(
-                    self.output(RESPONSE, copy, at),
-                    self.input(NTT, poly, first + at),
-                )
-            }));
-            links.push(fixed(self.output(RESPONSE, copy, 16), 0));
+        let mut hat = Vec::new();
+        for poly in 0..L {
+            let from = |at: usize| self.output(RESPONSE, 16 * poly + at / 16, at % 16);
+            hat.push(self.transform(false, poly, slot, from, &mut links));
         }
-        links.extend((0..N).map(|at| equal(self.output(BALL, 0, at), self.input(NTT, L, at))));
+        links.extend((0..L * N / 16).map(|copy| fixed(self.output(RESPONSE, copy, 16), 0)));
+        hat.push(self.transform(false, L, slot, |at| self.output(BALL, 0, at), &mut links));
         for row in 0..K {
             links.extend(
                 (0..40).map(|word| equal(t1.start + 40 * row + word, self.input(KEYS, row, word))),
             );
-            links.extend(
-                (0..N)
-                    .map(|at| equal(self.output(KEYS, row, at), self.input(NTT, L + 1 + row, at))),
-            );
+            hat.push(self.transform(
+                false,
+                L + 1 + row,
+                slot,
+                |at| self.output(KEYS, row, at),
+                &mut links,
+            ));
         }
 
         // Each entry of the matrix from the seed, and each coefficient of each row of `A z - c t`.
@@ -299,23 +366,24 @@ impl Signature {
                 for column in 0..L {
                     let entry = expand::words_at(&self.entry(L * row + column)).1.start;
                     links.push(equal(entry + at, self.input(ROW, copy, column)));
-                    links.push(equal(
-                        self.output(NTT, column, at),
-                        self.input(ROW, copy, L + column),
-                    ));
+                    links.push(equal(hat[column][at], self.input(ROW, copy, L + column)));
                 }
-                links.push(equal(self.output(NTT, L, at), self.input(ROW, copy, 2 * L)));
+                links.push(equal(hat[L][at], self.input(ROW, copy, 2 * L)));
                 links.push(equal(
-                    self.output(NTT, L + 1 + row, at),
+                    hat[L + 1 + row][at],
                     self.input(ROW, copy, 2 * L + 1),
                 ));
-                links.push(equal(self.output(ROW, copy, 0), self.input(INTT, row, at)));
-                // Back from the transform, the hints are used on it.
-                links.push(equal(
-                    self.output(INTT, row, at),
-                    self.input(USE, 4 * row + at / 64, at % 64),
-                ));
             }
+            // Back from the transform, the hints are used on it.
+            let w = self.transform(
+                true,
+                row,
+                slot,
+                |at| self.output(ROW, N * row + at, 0),
+                &mut links,
+            );
+            links
+                .extend((0..N).map(|at| equal(w[at], self.input(USE, 4 * row + at / 64, at % 64))));
         }
         links.push(fixed(self.output(HINTS, 0, 4 * K), 0));
         for copy in 0..4 * K {
@@ -406,13 +474,13 @@ impl Signature {
             .collect();
         let (responses, unpacked) = made(part(RESPONSE), &responses);
         let (keys, shifted) = made(part(KEYS), &keys);
-        let mut ntts: Vec<Ntt> = unpacked
+        let mut polys: Vec<[u64; N]> = unpacked
             .chunks(16)
-            .map(|poly| Ntt(core::array::from_fn(|at| poly[at / 16].0[at % 16])))
+            .map(|poly| core::array::from_fn(|at| poly[at / 16].0[at % 16]))
             .collect();
-        ntts.push(Ntt(challenge[0].0));
-        ntts.extend(shifted.into_iter().map(Ntt));
-        let (ntts, hat) = made(part(NTT), &ntts);
+        polys.push(challenge[0].0);
+        polys.extend(shifted);
+        let ([ntts, fore], hat) = through::<false>([part(FORE), part(FORE_ROOTED)], polys);
 
         // `A z - c t`, back from the transform, and the hints used on it.
         let rows: Vec<Row> = (0..K * N)
@@ -427,11 +495,11 @@ impl Signature {
             })
             .collect();
         let (rows, products) = made(part(ROW), &rows);
-        let intts: Vec<Intt> = products
+        let products = products
             .chunks(N)
-            .map(|poly| Intt(core::array::from_fn(|at| poly[at])))
+            .map(|poly| core::array::from_fn(|at| poly[at]))
             .collect();
-        let (intts, w) = made(part(INTT), &intts);
+        let ([intts, back], w) = through::<true>([part(BACK), part(BACK_ROOTED)], products);
         let (hints, hint) = made(part(HINTS), &[Hints(core::array::from_fn(|at| hints[at]))]);
         let uses: Vec<UseHint> = (0..4 * K)
             .map(|copy| UseHint {
@@ -450,7 +518,7 @@ impl Signature {
         let rounds =
             KeccakRounds::witness(kind(ROUNDS), part(ROUNDS).log_copies(), &rounds, &rounds[0]);
         let mut kinds = vec![
-            rows, rounds, ntts, intts, samples, uses, responses, hints, ball, keys,
+            rows, rounds, ntts, intts, fore, back, samples, uses, responses, hints, ball, keys,
         ];
         for (hash, input) in packs.iter().enumerate() {
             let write = |row: &Vec<u64>, words: &mut [u64]| words.copy_from_slice(row);

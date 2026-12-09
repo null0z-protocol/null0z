@@ -3629,10 +3629,10 @@ index 4fa6cf8..bfdc2b8 100644
  mod tests;
 diff --git a/flock/src/gadgets/modq.rs b/flock/src/gadgets/modq.rs
 new file mode 100644
-index 0000000..8dab82d
+index 0000000..00cc1e0
 --- /dev/null
 +++ b/flock/src/gadgets/modq.rs
-@@ -0,0 +1,343 @@
+@@ -0,0 +1,415 @@
 +//! Numbers modulo ML-DSA's prime `q = 2^23 - 2^13 + 1` and its transform (FIPS 204, sections 7.5 and 7.6): the
 +//! arithmetic of the signature the coin's spend proof checks (spec: "Transaction and spend circuit", step 4).
 +//!
@@ -3779,45 +3779,163 @@ index 0000000..8dab82d
 +    (0..power).fold(1, |zeta, _| zeta * 1753 % Q)
 +}
 +
-+/// A polynomial's coefficients, each below `q`.
++/// Butterflies in a copy of [`Steps`].
++pub const STEPS: usize = 8;
++
++/// `256^-1` modulo `q`: what the transform taken back ends by, which [`Row`] takes in instead.
++pub const HALVED: u64 = 8_347_681;
++
++/// A transform's butterflies in FIPS 204's order (algorithm 41, or 42 taken `back`): the two places of the
++/// polynomial each reads and writes, and the root it multiplies by.
++#[must_use]
++pub fn butterflies(back: bool) -> Vec<(usize, usize, u64)> {
++    let (mut steps, mut k) = (Vec::new(), if back { N } else { 0 });
++    for layer in 0..8 {
++        let len = if back { 1 << layer } else { 128 >> layer };
++        for start in (0..N).step_by(2 * len) {
++            k = if back { k - 1 } else { k + 1 };
++            let by = if back { Q - zeta(k) } else { zeta(k) };
++            steps.extend((start..start + len).map(|at| (at, at + len, by)));
++        }
++    }
++    steps
++}
++
++/// Butterflies in a copy of [`Rooted`]: eight of each of the four layers whose roots are fewest.
++pub const ROOTED: usize = 32;
++
++/// Where butterfly `step` of a transform stands, its places `x` and `y`: whether in a copy of [`Rooted`], which
++/// of the transform's copies, and where in the copy. A layer of sixteen places or more a block has eight roots
++/// at most, and a copy of [`Rooted`] has every one of them; the other layers go to [`Steps`] in their order.
++#[must_use]
++pub const fn place(back: bool, step: usize, x: usize, y: usize) -> (bool, usize, usize) {
++    let len = y - x;
++    if len < 16 {
++        let step = if back { step } else { step - 2 * N };
++        return (false, step / STEPS, step % STEPS);
++    }
++    let (per, layer) = (len / 16, len.ilog2() as usize - 4);
++    let layer = if back { layer } else { 3 - layer };
++    let (block, within) = (x / (2 * len), x % (2 * len));
++    (true, within / per, 8 * layer + block * per + within % per)
++}
++
++/// What a butterfly makes of two numbers and its root: `a + by b` and `a - by b`, or back, `a + b` and
++/// `(a - b) by`.
++#[must_use]
++pub const fn butterfly(back: bool, [a, b, by]: [u64; 3]) -> [u64; 2] {
++    if back {
++        return [(a + b) % Q, (a + Q - b) % Q * by % Q];
++    }
++    let t = by * b % Q;
++    [(a + t) % Q, (a + Q - t) % Q]
++}
++
++/// Eight butterflies of a transform, or of one taken back: for each, two numbers and the root.
++///
++/// A transform is 80 copies of two kinds and the links between them, not one circuit: who checks a proof walks
++/// each kind's gates once, and a whole transform's are 580 thousand rows where these are a few thousand. In the
++/// layers of many roots the root is an input for that, fixed by a link, at two and a half times the gates of a
++/// root built in; the layers of few roots are [`Rooted`].
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-+pub struct Ntt(pub [u64; N]);
++pub struct Steps<const BACK: bool>(pub [[u64; 3]; STEPS]);
 +
-+impl Gadget for Ntt {
-+    /// A word a coefficient.
-+    const INPUT_WORDS: usize = N;
++/// Butterflies of the transform.
++pub type Fore = Steps<false>;
++/// Butterflies of the transform taken back, without its last product by [`HALVED`].
++pub type Back = Steps<true>;
 +
-+    /// The transform: FIPS 204, algorithm 41.
-+    type Output = [u64; N];
++impl<const BACK: bool> Gadget for Steps<BACK> {
++    /// A word a number.
++    const INPUT_WORDS: usize = 3 * STEPS;
++
++    /// What each butterfly makes.
++    type Output = [[u64; 2]; STEPS];
 +
 +    fn circuit() -> Circuit {
-+        let mut c = Builder::new(&[BITS; N], &[BITS; N]);
-+        let mut w: Vec<Vec<Wire>> = (0..N).map(|at| c.input(at).to_vec()).collect();
-+        let (mut k, mut len) = (0, N / 2);
-+        while len > 0 {
-+            for start in (0..N).step_by(2 * len) {
-+                k += 1;
-+                for at in start..start + len {
-+                    let t = scale(&mut c, &w[at + len], zeta(k));
-+                    (w[at], w[at + len]) = (add(&mut c, &w[at], &t), sub(&mut c, &w[at], &t));
-+                }
++        let mut c = Builder::new(&[BITS; 3 * STEPS], &[BITS; 2 * STEPS]);
++        let mut out = Vec::new();
++        for step in 0..STEPS {
++            let [a, b, by] = core::array::from_fn(|port| c.input(3 * step + port).to_vec());
++            if BACK {
++                let less = sub(&mut c, &a, &b);
++                out.extend([add(&mut c, &a, &b), mul(&mut c, &less, &by)]);
++            } else {
++                let t = mul(&mut c, &by, &b);
++                out.extend([add(&mut c, &a, &t), sub(&mut c, &a, &t)]);
 +            }
-+            len /= 2;
 +        }
-+        outputs(&mut c, &w);
++        outputs(&mut c, &out);
 +        c.finish()
 +    }
 +
 +    fn write_input(&self, words: &mut [u64]) {
-+        words.copy_from_slice(&self.0);
++        words
++            .iter_mut()
++            .zip(self.0.iter().flatten())
++            .for_each(|(word, &number)| *word = number);
 +    }
 +
-+    fn decode_output(words: &[u64]) -> [u64; N] {
-+        core::array::from_fn(|at| words[at])
++    fn decode_output(words: &[u64]) -> Self::Output {
++        core::array::from_fn(|step| [words[2 * step], words[2 * step + 1]])
 +    }
 +
-+    fn write_output(output: &[u64; N], words: &mut [u64]) {
-+        words.copy_from_slice(output);
++    fn write_output(output: &Self::Output, words: &mut [u64]) {
++        words
++            .iter_mut()
++            .zip(output.iter().flatten())
++            .for_each(|(word, &number)| *word = number);
++    }
++}
++
++/// Thirty-two butterflies with their roots built in, eight of each layer [`place`] gives this kind: for each,
++/// two numbers.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Rooted<const BACK: bool>(pub [[u64; 2]; ROOTED]);
++
++impl<const BACK: bool> Gadget for Rooted<BACK> {
++    /// A word a number.
++    const INPUT_WORDS: usize = 2 * ROOTED;
++
++    /// What each butterfly makes.
++    type Output = [[u64; 2]; ROOTED];
++
++    fn circuit() -> Circuit {
++        let mut c = Builder::new(&[BITS; 2 * ROOTED], &[BITS; 2 * ROOTED]);
++        let mut out = alloc::vec![Vec::new(); 2 * ROOTED];
++        for (step, (x, y, by)) in butterflies(BACK).into_iter().enumerate() {
++            let (true, 0, at) = place(BACK, step, x, y) else {
++                continue;
++            };
++            let [a, b] = core::array::from_fn(|port| c.input(2 * at + port).to_vec());
++            (out[2 * at], out[2 * at + 1]) = if BACK {
++                let less = sub(&mut c, &a, &b);
++                (add(&mut c, &a, &b), scale(&mut c, &less, by))
++            } else {
++                let t = scale(&mut c, &b, by);
++                (add(&mut c, &a, &t), sub(&mut c, &a, &t))
++            };
++        }
++        outputs(&mut c, &out);
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words
++            .iter_mut()
++            .zip(self.0.iter().flatten())
++            .for_each(|(word, &number)| *word = number);
++    }
++
++    fn decode_output(words: &[u64]) -> Self::Output {
++        core::array::from_fn(|step| [words[2 * step], words[2 * step + 1]])
++    }
++
++    fn write_output(output: &Self::Output, words: &mut [u64]) {
++        words
++            .iter_mut()
++            .zip(output.iter().flatten())
++            .for_each(|(word, &number)| *word = number);
 +    }
 +}
 +
@@ -3830,59 +3948,11 @@ index 0000000..8dab82d
 +    }
 +}
 +
-+/// A transform's coefficients, each below `q`, to be taken back.
-+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-+pub struct Intt(pub [u64; N]);
-+
-+impl Gadget for Intt {
-+    /// A word a coefficient.
-+    const INPUT_WORDS: usize = N;
-+
-+    /// The polynomial: FIPS 204, algorithm 42.
-+    type Output = [u64; N];
-+
-+    fn circuit() -> Circuit {
-+        let mut c = Builder::new(&[BITS; N], &[BITS; N]);
-+        let mut w: Vec<Vec<Wire>> = (0..N).map(|at| c.input(at).to_vec()).collect();
-+        let (mut k, mut len) = (N, 1);
-+        while len < N {
-+            for start in (0..N).step_by(2 * len) {
-+                k -= 1;
-+                for at in start..start + len {
-+                    let less = sub(&mut c, &w[at], &w[at + len]);
-+                    w[at] = add(&mut c, &w[at], &w[at + len]);
-+                    w[at + len] = scale(&mut c, &less, Q - zeta(k));
-+                }
-+            }
-+            len *= 2;
-+        }
-+        // By `256^-1`.
-+        let w: Vec<Vec<Wire>> = w
-+            .iter()
-+            .map(|number| scale(&mut c, number, 8_347_681))
-+            .collect();
-+        outputs(&mut c, &w);
-+        c.finish()
-+    }
-+
-+    fn write_input(&self, words: &mut [u64]) {
-+        words.copy_from_slice(&self.0);
-+    }
-+
-+    fn decode_output(words: &[u64]) -> [u64; N] {
-+        core::array::from_fn(|at| words[at])
-+    }
-+
-+    fn write_output(output: &[u64; N], words: &mut [u64]) {
-+        words.copy_from_slice(output);
-+    }
-+}
-+
 +/// Columns of ML-DSA-87's matrix.
 +pub const L: usize = 7;
 +
-+/// One coefficient of `A z - c t` in the transform's domain (FIPS 204, algorithm 8, line 9): a row of the
-+/// matrix and `z` at that coefficient, then the challenge's and the key's.
++/// One coefficient of `A z - c t` in the transform's domain (FIPS 204, algorithm 8, line 9), times [`HALVED`]: a
++/// row of the matrix and `z` at that coefficient, then the challenge's and the key's.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub struct Row {
 +    /// The matrix's row.
@@ -3914,7 +3984,9 @@ index 0000000..8dab82d
 +        terms.push(wide(&less, width).iter().map(|&bit| c.not(bit)).collect());
 +        terms.push(c.literal((Q << BITS) + 1, width).to_vec());
 +        let total = sum(&mut c, &terms, width);
++        // By `256^-1`, which the transform taken back leaves to this.
 +        let out = reduce(&mut c, &total);
++        let out = scale(&mut c, &out, HALVED);
 +        outputs(&mut c, &[out]);
 +        c.finish()
 +    }
@@ -5120,10 +5192,10 @@ index 0000000..117a263
 +}
 diff --git a/flock/src/gadgets/signature.rs b/flock/src/gadgets/signature.rs
 new file mode 100644
-index 0000000..f0740f0
+index 0000000..2ca4f71
 --- /dev/null
 +++ b/flock/src/gadgets/signature.rs
-@@ -0,0 +1,467 @@
+@@ -0,0 +1,535 @@
 +//! ML-DSA-87's check of a signature (FIPS 204, algorithms 7 and 8) as one composite circuit: the matrix from
 +//! the key's seed, the key's and the message's hashes, the challenge, `A z - c t` through the transform, the
 +//! hints, and the hash that must come back to the challenge. The signature the coin's spend proof checks
@@ -5139,7 +5211,9 @@ index 0000000..f0740f0
 +use super::expand::{self, BLOCKS, Sample};
 +use super::keccak_rounds::KeccakRounds;
 +use super::mldsa::{Ball, Hints, K, Response, T1, UseHint};
-+use super::modq::{Intt, L, N, Ntt, Row};
++use super::modq::{
++    Back, Fore, L, N, ROOTED, Rooted, Row, STEPS, Steps, butterflies, butterfly, place,
++};
 +use super::payment::HIDDEN;
 +use super::sponge::{self, PIECES, Place};
 +use crate::Witness;
@@ -5163,20 +5237,22 @@ index 0000000..f0740f0
 +];
 +
 +/// The kinds, as [`Signature::part`] names them: a row of the matrix times the response, the permutations'
-+/// pieces, the transform and its inverse, an entry's sampling, the hints' use, the response's unpacking, the
++/// pieces, the transform's butterflies and those of it taken back, an entry's sampling, the hints' use, the response's unpacking, the
 +/// hints', the challenge's sampling, the key's unpacking; the hashes' packings follow.
 +#[rustfmt::skip]
 +const ROW: usize = 0;
 +const ROUNDS: usize = 1;
-+const NTT: usize = 2;
-+const INTT: usize = 3;
-+const SAMPLE: usize = 4;
-+const USE: usize = 5;
-+const RESPONSE: usize = 6;
-+const HINTS: usize = 7;
-+const BALL: usize = 8;
-+const KEYS: usize = 9;
-+const PACK: usize = 10;
++const FORE: usize = 2;
++const BACK: usize = 3;
++const FORE_ROOTED: usize = 4;
++const BACK_ROOTED: usize = 5;
++const SAMPLE: usize = 6;
++const USE: usize = 7;
++const RESPONSE: usize = 8;
++const HINTS: usize = 9;
++const BALL: usize = 10;
++const KEYS: usize = 11;
++const PACK: usize = 12;
 +
 +/// The check's circuit and where each kind is in it.
 +#[derive(Clone, Debug)]
@@ -5207,6 +5283,32 @@ index 0000000..f0740f0
 +                .fold(0, |lane, &byte| lane << 8 | u64::from(byte))
 +        })
 +        .collect()
++}
++
++/// The witness of a kind of butterflies taking each of `polys` through the transform, and what each comes to.
++fn through<const BACK: bool>(
++    parts: [&Part; 2],
++    mut polys: Vec<[u64; N]>,
++) -> ([Witness; 2], Vec<[u64; N]>) {
++    let (mut steps, mut rooted) = (Vec::new(), Vec::new());
++    for poly in &mut polys {
++        let (mut some, mut most) = ([[[0; 3]; STEPS]; N / 4], [[[0; 2]; ROOTED]; N / 16]);
++        for (step, (x, y, by)) in butterflies(BACK).into_iter().enumerate() {
++            let read = [poly[x], poly[y], by];
++            match place(BACK, step, x, y) {
++                (true, copy, at) => most[copy][at] = [read[0], read[1]],
++                (false, copy, at) => some[copy][at] = read,
++            }
++            [poly[x], poly[y]] = butterfly(BACK, read);
++        }
++        steps.extend(some.map(Steps::<BACK>));
++        rooted.extend(most.map(Rooted::<BACK>));
++    }
++    let made = [
++        Steps::<BACK>::witness(parts[0].kind(), parts[0].log_copies(), &steps, &steps[0]),
++        Rooted::<BACK>::witness(parts[1].kind(), parts[1].log_copies(), &rooted, &rooted[0]),
++    ];
++    (made, polys)
 +}
 +
 +/// A kind's witness over its copies, the first of them `rows`, and what each of those puts out.
@@ -5273,8 +5375,10 @@ index 0000000..f0740f0
 +        let mut kinds = vec![
 +            (Row::circuit(), log(K * N)),
 +            (KeccakRounds::circuit(), log(PIECES * permutations)),
-+            (Ntt::circuit(), log(L + 1 + K)),
-+            (Intt::circuit(), log(K)),
++            (Fore::circuit(), log((L + 1 + K) * N / 4)),
++            (Back::circuit(), log(K * N / 4)),
++            (Rooted::<false>::circuit(), log((L + 1 + K) * N / 16)),
++            (Rooted::<true>::circuit(), log(K * N / 16)),
 +            (Sample::circuit(), log(K * L)),
 +            (UseHint::circuit(), log(K * N / 64)),
 +            (Response::circuit(), log(L * N / 16)),
@@ -5350,6 +5454,42 @@ index 0000000..f0740f0
 +        }
 +    }
 +
++    /// The links of transform `poly` of a kind of butterflies over the 256 words `from` names: each butterfly
++    /// reads the words that last held its two places and its root, fixed. The words the transform ends in.
++    fn transform(
++        &self,
++        back: bool,
++        poly: usize,
++        slot: usize,
++        from: impl Fn(usize) -> usize,
++        links: &mut Vec<Link>,
++    ) -> Vec<usize> {
++        let mut words: Vec<usize> = (0..N).map(from).collect();
++        for (step, (x, y, by)) in butterflies(back).into_iter().enumerate() {
++            let (rooted, copy, at) = place(back, step, x, y);
++            let (kind, copy, ports) = match (rooted, back) {
++                (true, false) => (FORE_ROOTED, N / 16 * poly + copy, 2),
++                (true, true) => (BACK_ROOTED, N / 16 * poly + copy, 2),
++                (false, false) => (FORE, N / 4 * poly + copy, 3),
++                (false, true) => (BACK, N / 4 * poly + copy, 3),
++            };
++            for (port, word) in [words[x], words[y]].into_iter().enumerate() {
++                links.push(Link::equal(
++                    (slot, word),
++                    (slot, self.input(kind, copy, ports * at + port)),
++                ));
++            }
++            if !rooted {
++                links.push(Link::fixed((slot, self.input(kind, copy, 3 * at + 2)), by));
++            }
++            (words[x], words[y]) = (
++                self.output(kind, copy, 2 * at),
++                self.output(kind, copy, 2 * at + 1),
++            );
++        }
++        words
++    }
++
 +    /// The links inside the check, an instance at `slot` of a block.
 +    #[must_use]
 +    pub fn links(&self, slot: usize) -> Vec<Link> {
@@ -5382,25 +5522,24 @@ index 0000000..f0740f0
 +        links.push(fixed(self.output(BALL, 0, N), 0));
 +
 +        // The transforms take the response, the challenge, then the key.
-+        for copy in 0..L * N / 16 {
-+            let (poly, first) = (copy / 16, 16 * (copy % 16));
-+            links.extend((0..16).map(|at| {
-+                equal(
-+                    self.output(RESPONSE, copy, at),
-+                    self.input(NTT, poly, first + at),
-+                )
-+            }));
-+            links.push(fixed(self.output(RESPONSE, copy, 16), 0));
++        let mut hat = Vec::new();
++        for poly in 0..L {
++            let from = |at: usize| self.output(RESPONSE, 16 * poly + at / 16, at % 16);
++            hat.push(self.transform(false, poly, slot, from, &mut links));
 +        }
-+        links.extend((0..N).map(|at| equal(self.output(BALL, 0, at), self.input(NTT, L, at))));
++        links.extend((0..L * N / 16).map(|copy| fixed(self.output(RESPONSE, copy, 16), 0)));
++        hat.push(self.transform(false, L, slot, |at| self.output(BALL, 0, at), &mut links));
 +        for row in 0..K {
 +            links.extend(
 +                (0..40).map(|word| equal(t1.start + 40 * row + word, self.input(KEYS, row, word))),
 +            );
-+            links.extend(
-+                (0..N)
-+                    .map(|at| equal(self.output(KEYS, row, at), self.input(NTT, L + 1 + row, at))),
-+            );
++            hat.push(self.transform(
++                false,
++                L + 1 + row,
++                slot,
++                |at| self.output(KEYS, row, at),
++                &mut links,
++            ));
 +        }
 +
 +        // Each entry of the matrix from the seed, and each coefficient of each row of `A z - c t`.
@@ -5425,23 +5564,24 @@ index 0000000..f0740f0
 +                for column in 0..L {
 +                    let entry = expand::words_at(&self.entry(L * row + column)).1.start;
 +                    links.push(equal(entry + at, self.input(ROW, copy, column)));
-+                    links.push(equal(
-+                        self.output(NTT, column, at),
-+                        self.input(ROW, copy, L + column),
-+                    ));
++                    links.push(equal(hat[column][at], self.input(ROW, copy, L + column)));
 +                }
-+                links.push(equal(self.output(NTT, L, at), self.input(ROW, copy, 2 * L)));
++                links.push(equal(hat[L][at], self.input(ROW, copy, 2 * L)));
 +                links.push(equal(
-+                    self.output(NTT, L + 1 + row, at),
++                    hat[L + 1 + row][at],
 +                    self.input(ROW, copy, 2 * L + 1),
 +                ));
-+                links.push(equal(self.output(ROW, copy, 0), self.input(INTT, row, at)));
-+                // Back from the transform, the hints are used on it.
-+                links.push(equal(
-+                    self.output(INTT, row, at),
-+                    self.input(USE, 4 * row + at / 64, at % 64),
-+                ));
 +            }
++            // Back from the transform, the hints are used on it.
++            let w = self.transform(
++                true,
++                row,
++                slot,
++                |at| self.output(ROW, N * row + at, 0),
++                &mut links,
++            );
++            links
++                .extend((0..N).map(|at| equal(w[at], self.input(USE, 4 * row + at / 64, at % 64))));
 +        }
 +        links.push(fixed(self.output(HINTS, 0, 4 * K), 0));
 +        for copy in 0..4 * K {
@@ -5532,13 +5672,13 @@ index 0000000..f0740f0
 +            .collect();
 +        let (responses, unpacked) = made(part(RESPONSE), &responses);
 +        let (keys, shifted) = made(part(KEYS), &keys);
-+        let mut ntts: Vec<Ntt> = unpacked
++        let mut polys: Vec<[u64; N]> = unpacked
 +            .chunks(16)
-+            .map(|poly| Ntt(core::array::from_fn(|at| poly[at / 16].0[at % 16])))
++            .map(|poly| core::array::from_fn(|at| poly[at / 16].0[at % 16]))
 +            .collect();
-+        ntts.push(Ntt(challenge[0].0));
-+        ntts.extend(shifted.into_iter().map(Ntt));
-+        let (ntts, hat) = made(part(NTT), &ntts);
++        polys.push(challenge[0].0);
++        polys.extend(shifted);
++        let ([ntts, fore], hat) = through::<false>([part(FORE), part(FORE_ROOTED)], polys);
 +
 +        // `A z - c t`, back from the transform, and the hints used on it.
 +        let rows: Vec<Row> = (0..K * N)
@@ -5553,11 +5693,11 @@ index 0000000..f0740f0
 +            })
 +            .collect();
 +        let (rows, products) = made(part(ROW), &rows);
-+        let intts: Vec<Intt> = products
++        let products = products
 +            .chunks(N)
-+            .map(|poly| Intt(core::array::from_fn(|at| poly[at])))
++            .map(|poly| core::array::from_fn(|at| poly[at]))
 +            .collect();
-+        let (intts, w) = made(part(INTT), &intts);
++        let ([intts, back], w) = through::<true>([part(BACK), part(BACK_ROOTED)], products);
 +        let (hints, hint) = made(part(HINTS), &[Hints(core::array::from_fn(|at| hints[at]))]);
 +        let uses: Vec<UseHint> = (0..4 * K)
 +            .map(|copy| UseHint {
@@ -5576,7 +5716,7 @@ index 0000000..f0740f0
 +        let rounds =
 +            KeccakRounds::witness(kind(ROUNDS), part(ROUNDS).log_copies(), &rounds, &rounds[0]);
 +        let mut kinds = vec![
-+            rows, rounds, ntts, intts, samples, uses, responses, hints, ball, keys,
++            rows, rounds, ntts, intts, fore, back, samples, uses, responses, hints, ball, keys,
 +        ];
 +        for (hash, input) in packs.iter().enumerate() {
 +            let write = |row: &Vec<u64>, words: &mut [u64]| words.copy_from_slice(row);
@@ -6005,7 +6145,7 @@ index 0000000..486eaa6
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..2479641 100644
+index 559d41f..4618fe5 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -6037,7 +6177,7 @@ index 559d41f..2479641 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,1426 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,1493 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -6832,7 +6972,7 @@ index 559d41f..2479641 100644
 +    spent.anchor = words(&spent, payment::root::<2>(&circuit, 0));
 +
 +    let signed = payment::signed::<2>();
-+    assert_eq!((signed.k_log(), signed.num_ands()), (27, 63_352_844));
++    assert_eq!((signed.k_log(), signed.num_ands()), (27, 73_937_140));
 +    let at = payment::statement::<2>(&signed);
 +    let sign = |paid: &Payment<2>, id: &[u8; 64], signature: &[u8; 4627]| {
 +        payment::signed_witness(&signed, paid, &blinds, &starts, id, signature)
@@ -6973,43 +7113,110 @@ index 559d41f..2479641 100644
 +/// `1753^(2 brv(i) + 1)` (FIPS 204, section 7.5).
 +#[test]
 +fn the_transform_is_the_polynomial_at_the_roots() {
-+    use super::modq::{Intt, N, Ntt, Q};
++    use super::modq::{
++        Back, Fore, HALVED, N, Q, ROOTED, Rooted, STEPS, Steps, butterflies, butterfly, place,
++    };
 +
-+    let circuit = Ntt::circuit();
-+    // 1,024 steps of a product with a constant, a sum and a difference: 555 gates a step.
-+    assert_eq!((circuit.num_ands(), circuit.k_log()), (568_665, 20));
++    // The butterflies in their order are the transform: the polynomial at the roots, and back again.
 +    let power = |base: u64, exponent: u64| (0..exponent).fold(1, |power, _| power * base % Q);
 +    let mut rng = SmallRng::seed_from_u64(0x17);
-+    let mut polys = vec![
-+        Ntt([Q - 1; N]),
-+        Ntt(core::array::from_fn(|at| u64::from(at == 1))),
-+    ];
-+    polys.push(Ntt(core::array::from_fn(|_| rng.next_u64() % Q)));
-+    let back = Intt::circuit();
-+    assert_eq!((back.num_ands(), back.k_log()), (646_433, 20));
++    let mut polys = vec![[Q - 1; N], core::array::from_fn(|at| u64::from(at == 1))];
++    polys.push(core::array::from_fn(|_| rng.next_u64() % Q));
++    let through = |back: bool, mut poly: [u64; N]| {
++        for (x, y, by) in butterflies(back) {
++            [poly[x], poly[y]] = butterfly(back, [poly[x], poly[y], by]);
++        }
++        poly
++    };
 +    for poly in polys {
-+        let out = run(&circuit, &poly);
-+        assert_eq!(run(&back, &Intt(out)), poly.0, "the transform taken back");
++        let out = through(false, poly);
++        assert_eq!(
++            through(true, out).map(|number| number * HALVED % Q),
++            poly,
++            "the transform taken back"
++        );
 +        for at in (0..N).step_by(17) {
 +            let root = power(1753, 2 * u64::from((at as u8).reverse_bits()) + 1);
 +            let value = poly
-+                .0
 +                .iter()
 +                .rev()
 +                .fold(0, |value, &coefficient| (value * root + coefficient) % Q);
 +            assert_eq!(out[at], value, "coefficient {at}");
 +        }
 +    }
++
++    // Each butterfly has one place in one copy, and a rooted copy's roots are every copy's.
++    for back in [false, true] {
++        let mut seen = std::collections::BTreeMap::new();
++        for (step, (x, y, by)) in butterflies(back).into_iter().enumerate() {
++            let (rooted, copy, at) = place(back, step, x, y);
++            assert!(seen.insert((rooted, copy, at), by).is_none(), "{step}");
++            assert!(
++                copy < if rooted { N / 16 } else { N / 4 }
++                    && at < if rooted { ROOTED } else { STEPS }
++            );
++            if rooted {
++                assert_eq!(
++                    *seen.entry((true, usize::MAX, at)).or_insert(by),
++                    by,
++                    "{step}"
++                );
++            }
++        }
++    }
++    let (set, unset) = (Rooted::<false>::circuit(), Rooted::<true>::circuit());
++    assert_eq!((set.num_ands(), set.k_log()), (17_800, 15));
++    assert_eq!((unset.num_ands(), unset.k_log()), (17_583, 15));
++    for _ in 0..50 {
++        let (mut some, mut most) = ([[0; 2]; ROOTED], [[0; 2]; ROOTED]);
++        let numbers: [[u64; 2]; ROOTED] =
++            core::array::from_fn(|_| core::array::from_fn(|_| rng.next_u64() % Q));
++        for back in [false, true] {
++            for (step, (x, y, by)) in butterflies(back).into_iter().enumerate() {
++                if let (true, 0, at) = place(back, step, x, y) {
++                    let made = butterfly(back, [numbers[at][0], numbers[at][1], by]);
++                    if back {
++                        most[at] = made
++                    } else {
++                        some[at] = made
++                    }
++                }
++            }
++        }
++        assert_eq!(run(&set, &Rooted::<false>(numbers)), some);
++        assert_eq!(run(&unset, &Rooted::<true>(numbers)), most);
++    }
++
++    // And the circuits are the butterflies.
++    let (fore, back) = (Fore::circuit(), Back::circuit());
++    // A butterfly whose root is an input: a product of 23 bits by 23, a sum and a difference, 1,417 gates.
++    assert_eq!((fore.num_ands(), fore.k_log()), (11_336, 14));
++    assert_eq!((back.num_ands(), back.k_log()), (11_336, 14));
++    for round in 0..200 {
++        let steps: [[u64; 3]; STEPS] = core::array::from_fn(|_| {
++            core::array::from_fn(|_| {
++                [0, 1, Q - 1, rng.next_u64() % Q][if round < 3 { round } else { 3 }]
++            })
++        });
++        assert_eq!(
++            run(&fore, &Steps::<false>(steps)),
++            steps.map(|step| butterfly(false, step))
++        );
++        assert_eq!(
++            run(&back, &Steps::<true>(steps)),
++            steps.map(|step| butterfly(true, step))
++        );
++    }
 +}
 +
 +/// One coefficient of `A z - c t`, against the integers.
 +#[test]
 +fn a_row_of_the_matrix_times_the_response_less_the_challenge_times_the_key() {
-+    use super::modq::{L, Q, Row};
++    use super::modq::{HALVED, L, Q, Row};
 +
 +    let circuit = Row::circuit();
-+    // Eight products of 23 bits by 23, summed before one reduction.
-+    assert_eq!((circuit.num_ands(), circuit.k_log()), (8_873, 14));
++    // Eight products of 23 bits by 23, summed before one reduction, and the transform's `256^-1`.
++    assert_eq!((circuit.num_ands(), circuit.k_log()), (9_183, 14));
 +    let mut rng = SmallRng::seed_from_u64(0x87);
 +    let mut rows = vec![
 +        Row {
@@ -7042,7 +7249,7 @@ index 559d41f..2479641 100644
 +        let plus: u64 = (0..L).map(|at| row.a[at] * row.z[at] % Q).sum();
 +        assert_eq!(
 +            run(&circuit, &row),
-+            (plus + Q - row.c * row.t % Q) % Q,
++            (plus + Q - row.c * row.t % Q) % Q * HALVED % Q,
 +            "{row:?}"
 +        );
 +    }
@@ -7394,7 +7601,7 @@ index 559d41f..2479641 100644
 +
 +    let check = Signature::new();
 +    let circuit = check.circuit();
-+    assert_eq!((circuit.k_log(), circuit.num_ands()), (27, 57_888_304));
++    assert_eq!((circuit.k_log(), circuit.num_ands()), (27, 68_472_600));
 +    let (batch, wiring) = (
 +        Batch::new(circuit, 0).unwrap(),
 +        Wiring::new(0, check.links(0)),

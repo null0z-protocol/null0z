@@ -824,10 +824,27 @@ rows of 32 words in a tree of 64, each root the commitment's, each value `Poly::
 A row placed at another index, a changed value, a changed index bit, or a fold at another point breaks a
 link.
 
-Size, and what it shows: the five rows are 5,476,352 products in 2^24 bits. Each kind's copies are padded
-to a power of two a row, and the rows to a power of two: eight row places of 2^21 bits, three of them
-empty. At the real first round (266 rows, 18 levels) the same layout would be 512 places, nearly half
-empty. So the rows of all rounds should share their kinds and be packed without a place a row, before the
-first part is sized again. Not yet joined: the draws that give the index bits, and the point each index
-stands for.
+The indices joined, and the rows packed (later the same day). The round's circuit now holds the draws
+too: the transcript's state before goes in, each row's index bits are the draws' by links, and the state
+after comes out. So a row's place is the transcript's and nothing the prover gives. The test draws eleven
+indices with the verifier's own sponge (`FlockChallenger::sample_bits`), across two of its hashes; a true
+row of the tree shown at a place it does not stand breaks a link. A row's copies now stand one row's after
+another's with no place left empty between rows.
 
+Sizes of the signed spend's four rounds in this layout, each as an instance of its own (the circuits built
+and counted, not proven):
+
+| Round | Rows | Levels | Row | Bits | Products |
+|---|---|---|---|---|---|
+| 0 | 266 | 18 | 32 words | 2^30 | 416.8 million |
+| 1 | 123 | 15 | 16 elements | 2^29 | 182.8 million |
+| 2 | 47 | 14 | 16 elements | 2^27 | 52.1 million |
+| 3 | 30 | 13 | 16 elements | 2^27 | 45.7 million |
+
+Together 1.88 x 10^9 bits and 697 million products, each round padded to a power of two. The estimate
+above was 1.52 x 10^9 bits for the whole first part and the merge was sized for 2.3 x 10^9, so the rows
+alone are within it, with the rounds' sumchecks and the mask still to add (about 0.1 x 10^9 by the
+counts). As one instance the four would pad to 2^31. The time is still reckoned, about 1.2 s a merge at
+the measured rate, not run.
+
+Not yet joined: the point each index stands for, each round's constraint, the final polynomial.

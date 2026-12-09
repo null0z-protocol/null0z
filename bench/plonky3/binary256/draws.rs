@@ -27,7 +27,7 @@ use crate::wiring::Link;
 const PARTS: [usize; 1] = [8 * DIGEST];
 
 /// The kinds, as [`parts`] names them: the permutations' pieces, the hashes' messages, the draws.
-const KINDS: usize = 3;
+pub(super) const KINDS: usize = 3;
 
 /// The circuit of one draw of `bits` bits: a lane in, its bytes turned, the low bits out a word each.
 fn draw(bits: usize) -> Circuit {
@@ -44,6 +44,20 @@ const fn hashes(draws: usize, left: usize) -> usize {
     (draws - left).div_ceil(DIGEST)
 }
 
+/// The circuit of each kind.
+pub(super) fn circuits(bits: usize) -> [Circuit; KINDS] {
+    [
+        KeccakRounds::circuit(),
+        sponge::pack_plain(&PARTS),
+        draw(bits),
+    ]
+}
+
+/// The copies of each kind `draws` draws take.
+pub(super) const fn copies(draws: usize, left: usize) -> [usize; KINDS] {
+    [PIECES * hashes(draws, left), hashes(draws, left), draws]
+}
+
 /// The kinds of `draws` draws of `bits` bits, largest first, and where each came to stand.
 fn kinds(draws: usize, bits: usize, left: usize) -> (Vec<(Circuit, usize)>, [usize; KINDS]) {
     assert!(
@@ -51,11 +65,9 @@ fn kinds(draws: usize, bits: usize, left: usize) -> (Vec<(Circuit, usize)>, [usi
         "draws past the lanes left, of a lane's bits"
     );
     let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
-    let kinds = [
-        (KeccakRounds::circuit(), log(PIECES * hashes(draws, left))),
-        (sponge::pack_plain(&PARTS), log(hashes(draws, left))),
-        (draw(bits), log(draws)),
-    ];
+    let (circuits, copies) = (circuits(bits), copies(draws, left));
+    let kinds: [(Circuit, usize); KINDS] =
+        core::array::from_fn(|kind| (circuits[kind].clone(), log(copies[kind])));
     let mut order: [usize; KINDS] = core::array::from_fn(|kind| kind);
     order.sort_by_key(|&kind| core::cmp::Reverse(kinds[kind].0.k_log() + kinds[kind].1));
     let mut at = [0; KINDS];
@@ -110,11 +122,15 @@ pub struct Words {
 /// The circuit is not [`circuit`]'s of these draws.
 #[must_use]
 pub fn words(circuit: &Circuit, draws: usize, bits: usize, left: usize) -> Words {
-    let parts = parts(circuit, draws, bits, left);
+    words_at(&parts(circuit, draws, bits, left), draws, bits, left)
+}
+
+/// [`words`] of draws whose copies are these parts' first.
+pub(super) fn words_at(parts: &[&Part; KINDS], draws: usize, bits: usize, left: usize) -> Words {
     let out = parts[2].kind().port(Port::Output(0)).expect("a draw").start;
-    let end = place(&parts, hashes(draws, left) - 1).output(&PARTS).start;
+    let end = place(parts, hashes(draws, left) - 1).output(&PARTS).start;
     Words {
-        start: place(&parts, 0).part(0),
+        start: place(parts, 0).part(0),
         bits: (0..draws)
             .map(|draw| parts[2].word(draw, out)..parts[2].word(draw, out + bits))
             .collect(),
@@ -141,20 +157,29 @@ const fn read(draw: usize, left: usize) -> (usize, usize) {
 /// The circuit is not [`circuit`]'s of these draws.
 #[must_use]
 pub fn links(circuit: &Circuit, slot: usize, draws: usize, bits: usize, left: usize) -> Vec<Link> {
-    let parts = parts(circuit, draws, bits, left);
+    links_at(&parts(circuit, draws, bits, left), slot, draws, left)
+}
+
+/// [`links`] of draws whose copies are these parts' first.
+pub(super) fn links_at(
+    parts: &[&Part; KINDS],
+    slot: usize,
+    draws: usize,
+    left: usize,
+) -> Vec<Link> {
     let equal = |from: usize, to: usize| Link::equal((slot, from), (slot, to));
     // The state each hash leaves is the next one's message; state 0 is the first's message.
     let state = |hash: usize| match hash {
-        0 => place(&parts, 0).part(0).start,
-        _ => place(&parts, hash - 1).output(&PARTS).start,
+        0 => place(parts, 0).part(0).start,
+        _ => place(parts, hash - 1).output(&PARTS).start,
     };
     let mut links = Vec::new();
     for hash in 0..hashes(draws, left) {
-        links.extend(sponge::links_plain(&place(&parts, hash), &PARTS, slot));
+        links.extend(sponge::links_plain(&place(parts, hash), &PARTS, slot));
         links.extend(
             (0..DIGEST)
                 .filter(|_| hash > 0)
-                .map(|lane| equal(state(hash) + lane, place(&parts, hash).part(0).start + lane)),
+                .map(|lane| equal(state(hash) + lane, place(parts, hash).part(0).start + lane)),
         );
     }
     let lane = parts[2].kind().port(Port::Input(0)).expect("a draw").start;
@@ -179,24 +204,7 @@ pub fn witness(
     left: usize,
 ) -> (Witness, Vec<usize>, [u64; DIGEST]) {
     let parts = parts(circuit, draws, bits, left);
-    let (mut pieces, mut packed, mut states) = (Vec::new(), Vec::new(), alloc::vec![state]);
-    for hash in 0..hashes(draws, left) {
-        let message: Vec<u8> = states[hash]
-            .iter()
-            .flat_map(|lane| lane.to_le_bytes())
-            .collect();
-        let (rounds, input, out) = sponge::rows_plain(parts[0].kind(), &PARTS, &[message]);
-        pieces.extend(rounds);
-        packed.push(input);
-        states.push(core::array::from_fn(|lane| out[lane]));
-    }
-    let lanes: Vec<Vec<u64>> = (0..draws)
-        .map(|draw| alloc::vec![states[read(draw, left).0][read(draw, left).1]])
-        .collect();
-    let indices = lanes
-        .iter()
-        .map(|lane| (lane[0].swap_bytes() & (u64::MAX >> (64 - bits))) as usize)
-        .collect();
+    let (pieces, packed, lanes, indices, after) = rows(parts[0].kind(), state, draws, bits, left);
     let copy = |part: &Part, rows: &Vec<Vec<u64>>| {
         Witness::generate(
             part.kind(),
@@ -220,9 +228,41 @@ pub fn witness(
                 .expect("each part once")
         })
         .collect();
-    (
-        Witness::composite(circuit, &ordered),
-        indices,
-        states[states.len() - 1],
-    )
+    (Witness::composite(circuit, &ordered), indices, after)
+}
+
+/// The rows of each kind for the draws from `state`, the indices drawn and the state after.
+#[allow(clippy::type_complexity)]
+pub(super) fn rows(
+    piece: &Circuit,
+    state: [u64; DIGEST],
+    draws: usize,
+    bits: usize,
+    left: usize,
+) -> (
+    Vec<KeccakRounds>,
+    Vec<Vec<u64>>,
+    Vec<Vec<u64>>,
+    Vec<usize>,
+    [u64; DIGEST],
+) {
+    let (mut pieces, mut packed, mut states) = (Vec::new(), Vec::new(), alloc::vec![state]);
+    for hash in 0..hashes(draws, left) {
+        let message: Vec<u8> = states[hash]
+            .iter()
+            .flat_map(|lane| lane.to_le_bytes())
+            .collect();
+        let (rounds, input, out) = sponge::rows_plain(piece, &PARTS, &[message]);
+        pieces.extend(rounds);
+        packed.push(input);
+        states.push(core::array::from_fn(|lane| out[lane]));
+    }
+    let lanes: Vec<Vec<u64>> = (0..draws)
+        .map(|draw| alloc::vec![states[read(draw, left).0][read(draw, left).1]])
+        .collect();
+    let indices = lanes
+        .iter()
+        .map(|lane| (lane[0].swap_bytes() & (u64::MAX >> (64 - bits))) as usize)
+        .collect();
+    (pieces, packed, lanes, indices, states[states.len() - 1])
 }

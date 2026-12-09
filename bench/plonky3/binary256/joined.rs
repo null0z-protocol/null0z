@@ -21,6 +21,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::Gadget;
+pub use super::layout::Dealt;
 use super::layout::{Layout, Rows, Run};
 use super::merkle::DIGEST;
 use super::mul64::Mul64;
@@ -324,16 +325,55 @@ impl Opening {
         proof: &Proof<'_>,
         shown: &mut dyn FnMut(usize, &[usize]) -> Vec<Shown>,
     ) -> (Witness, Ran) {
+        let (layout, runs) = self.take();
+        let (filled, ran) = self.filled(&runs, proof, shown);
+        (layout.witness(circuit, &filled), ran)
+    }
+
+    /// The opening dealt over a block of `2^log_block` instances: [`Opening::links`] of the whole circuit go
+    /// through [`Dealt::wiring`].
+    ///
+    /// # Panics
+    ///
+    /// The shape is not an opening's.
+    #[must_use]
+    pub fn dealt(&self, log_block: usize) -> Dealt {
+        self.take().0.deal(log_block)
+    }
+
+    /// [`Opening::witness`] of a block of instances.
+    ///
+    /// # Panics
+    ///
+    /// The proof is not of the opening's shape.
+    #[must_use]
+    pub fn witness_dealt(
+        &self,
+        dealt: &Dealt,
+        proof: &Proof<'_>,
+        shown: &mut dyn FnMut(usize, &[usize]) -> Vec<Shown>,
+    ) -> (Witness, Ran) {
+        let (filled, ran) = self.filled(&self.take().1, proof, shown);
+        (dealt.witness(&filled), ran)
+    }
+
+    /// Each kind's copies, and what the opening comes to.
+    fn filled(
+        &self,
+        runs: &Runs,
+        proof: &Proof<'_>,
+        shown: &mut dyn FnMut(usize, &[usize]) -> Vec<Shown>,
+    ) -> (Rows, Ran) {
         // A round's weights are taken at challenges drawn after it: the transcript is run once to learn them,
         // then again to fill the copies.
-        let ((layout, runs), total) = (self.take(), self.runs().iter().sum());
+        let total = self.runs().iter().sum();
         let mut kept: Vec<Vec<Shown>> = Vec::new();
         let mut keep = |at: usize, indices: &[usize]| {
             kept.push(shown(at, indices));
             kept[at].clone()
         };
         let first = self.pass(
-            &runs,
+            runs,
             &mut Rows::default(),
             proof,
             &mut keep,
@@ -341,13 +381,13 @@ impl Opening {
         );
         let mut filled = Rows::default();
         let ran = self.pass(
-            &runs,
+            runs,
             &mut filled,
             proof,
             &mut |at, _| kept[at].clone(),
             &first.challenges,
         );
-        (layout.witness(circuit, &filled), ran)
+        (filled, ran)
     }
 
     /// The transcript run through, each step's copies into `filled`, the rounds' weights taken at `drawn`.

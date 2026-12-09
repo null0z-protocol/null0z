@@ -16,10 +16,12 @@
 //! One step is one instance. The state before, the root, the point, the answer, the witness and the state
 //! after are left free.
 
+use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::keccak_rounds::KeccakRounds;
+use super::layout::{Layout, Rows, Run};
 use super::merkle::DIGEST;
 use super::rounds::{LIMBS, Read};
 use super::sponge::{self, PIECES, Place};
@@ -35,26 +37,38 @@ const PARTS: [&[usize]; 2] = [&[8 * DIGEST, 8 * DIGEST], &[8 * DIGEST, 8 * LIMBS
 /// that must be zero.
 const KINDS: usize = 5;
 
-/// The kinds for a grind of `bits` bits, largest first as a composite wants them, and where each came to stand.
-fn kinds(bits: usize) -> (Vec<(Circuit, usize)>, [usize; KINDS]) {
+/// The step's run of each kind.
+pub(super) type Runs = [Run; KINDS];
+
+/// A run of each kind in a layout, for a grind of `bits` bits.
+///
+/// # Panics
+///
+/// The bits are not a lane's.
+pub(super) fn take(layout: &mut Layout, bits: usize) -> Runs {
     let pieces = PIECES * (sponge::blocks_plain(PARTS[0]) + sponge::blocks_plain(PARTS[1]));
-    let kinds = [
-        (
-            KeccakRounds::circuit(),
-            pieces.next_power_of_two().ilog2() as usize,
+    [
+        layout.take("keccak", KeccakRounds::circuit, pieces),
+        layout.take(
+            "pack of a state and a root",
+            || sponge::pack_plain(PARTS[0]),
+            1,
         ),
-        (sponge::pack_plain(PARTS[0]), 0),
-        (sponge::pack_plain(PARTS[1]), 0),
-        (Read::circuit(), 0),
-        (draws::draw(bits), 0),
-    ];
-    let mut order: [usize; KINDS] = core::array::from_fn(|kind| kind);
-    order.sort_by_key(|&kind| core::cmp::Reverse(kinds[kind].0.k_log() + kinds[kind].1));
-    let mut at = [0; KINDS];
-    for (place, &kind) in order.iter().enumerate() {
-        at[kind] = place;
-    }
-    (order.iter().map(|&kind| kinds[kind].clone()).collect(), at)
+        layout.take(
+            "pack of a state, an answer and a witness",
+            || sponge::pack_plain(PARTS[1]),
+            1,
+        ),
+        layout.take("read", Read::circuit, 1),
+        layout.take(&format!("draw of {bits}"), || draws::draw(bits), 1),
+    ]
+}
+
+/// A layout of the step alone, and its runs in it.
+fn alone(bits: usize) -> (Layout, Runs) {
+    let mut layout = Layout::default();
+    let runs = take(&mut layout, bits);
+    (layout, runs)
 }
 
 /// The circuit of the step, its grind of `bits` bits.
@@ -64,20 +78,15 @@ fn kinds(bits: usize) -> (Vec<(Circuit, usize)>, [usize; KINDS]) {
 /// The bits are not a lane's.
 #[must_use]
 pub fn circuit(bits: usize) -> Circuit {
-    Circuit::composite(kinds(bits).0)
-}
-
-/// The parts of [`circuit`].
-fn parts(circuit: &Circuit, bits: usize) -> [&Part; KINDS] {
-    kinds(bits).1.map(|place| &circuit.parts()[place])
+    alone(bits).0.circuit()
 }
 
 /// Where hash `hash` is.
-fn place<'a>(parts: &[&'a Part; KINDS], hash: usize) -> Place<'a> {
+fn place<'a>(parts: &'a [Part; KINDS], hash: usize) -> Place<'a> {
     Place {
-        pieces: parts[0],
+        pieces: &parts[0],
         first: PIECES * sponge::blocks_plain(PARTS[0]) * hash,
-        packed: parts[1 + hash],
+        packed: &parts[1 + hash],
         copy: 0,
     }
 }
@@ -112,13 +121,19 @@ fn port(part: &Part, port: Port) -> Range<usize> {
 /// The circuit is not [`circuit`]'s.
 #[must_use]
 pub fn words(circuit: &Circuit, bits: usize) -> Words {
-    let parts = parts(circuit, bits);
+    let (layout, runs) = alone(bits);
+    words_at(&layout, circuit, &runs)
+}
+
+/// [`words`] of a step whose runs in a layout are `runs`.
+pub(super) fn words_at(layout: &Layout, circuit: &Circuit, runs: &Runs) -> Words {
+    let parts = runs.map(|run| layout.part(circuit, run));
     let (first, second) = (place(&parts, 0), place(&parts, 1));
     let end = second.output(PARTS[1]).start;
     Words {
         start: first.part(0),
         root: first.part(1),
-        point: port(parts[3], Port::Output(0)),
+        point: port(&parts[3], Port::Output(0)),
         answer: second.part(1),
         witness: second.part(2),
         end: end..end + DIGEST,
@@ -132,7 +147,19 @@ pub fn words(circuit: &Circuit, bits: usize) -> Words {
 /// The circuit is not [`circuit`]'s.
 #[must_use]
 pub fn links(circuit: &Circuit, slot: usize, bits: usize) -> Vec<Link> {
-    let parts = parts(circuit, bits);
+    let (layout, runs) = alone(bits);
+    links_at(&layout, circuit, &runs, slot, bits)
+}
+
+/// [`links`] of a step whose runs in a layout are `runs`.
+pub(super) fn links_at(
+    layout: &Layout,
+    circuit: &Circuit,
+    runs: &Runs,
+    slot: usize,
+    bits: usize,
+) -> Vec<Link> {
+    let parts = runs.map(|run| layout.part(circuit, run));
     let (first, second) = (place(&parts, 0), place(&parts, 1));
     let equal = |from: usize, to: usize| Link::equal((slot, from), (slot, to));
     let mut links = sponge::links_plain(&first, PARTS[0], slot);
@@ -141,14 +168,14 @@ pub fn links(circuit: &Circuit, slot: usize, bits: usize) -> Vec<Link> {
     // bits that must be zero from the end of the second's.
     let (state, after) = (first.output(PARTS[0]).start, second.output(PARTS[1]).start);
     links.extend((0..DIGEST).map(|lane| equal(state + lane, second.part(0).start + lane)));
-    let read = port(parts[3], Port::Input(0)).start;
+    let read = port(&parts[3], Port::Input(0)).start;
     links.extend((0..LIMBS).map(|limb| equal(state + DIGEST - 1 - limb, read + limb)));
     links.push(equal(
         after + DIGEST - 1,
-        port(parts[4], Port::Input(0)).start,
+        port(&parts[4], Port::Input(0)).start,
     ));
     links.extend(
-        (0..bits).map(|bit| Link::fixed((slot, port(parts[4], Port::Output(bit)).start), 0)),
+        (0..bits).map(|bit| Link::fixed((slot, port(&parts[4], Port::Output(bit)).start), 0)),
     );
     links
 }
@@ -163,11 +190,24 @@ pub fn links(circuit: &Circuit, slot: usize, bits: usize) -> Vec<Link> {
 pub fn witness(
     circuit: &Circuit,
     bits: usize,
-    [state, root]: [[u64; DIGEST]; 2],
+    bound: [[u64; DIGEST]; 2],
     answer: [u64; LIMBS],
     witness: u64,
 ) -> (Witness, [u64; LIMBS], [u64; DIGEST]) {
-    let parts = parts(circuit, bits);
+    let ((layout, runs), mut filled) = (alone(bits), Rows::default());
+    let (point, end) = fill(&runs, &mut filled, bound, answer, witness);
+    (layout.witness(circuit, &filled), point, end)
+}
+
+/// [`witness`] of a step whose runs in a layout are `runs`: the copies of each run, into `filled`.
+pub(super) fn fill(
+    runs: &Runs,
+    filled: &mut Rows,
+    [state, root]: [[u64; DIGEST]; 2],
+    answer: [u64; LIMBS],
+    witness: u64,
+) -> ([u64; LIMBS], [u64; DIGEST]) {
+    let piece = KeccakRounds::circuit();
     let bytes = |lanes: &[u64]| {
         lanes
             .iter()
@@ -175,39 +215,18 @@ pub fn witness(
             .collect::<Vec<u8>>()
     };
     let (mut pieces, first, out) =
-        sponge::rows_plain(parts[0].kind(), PARTS[0], &[bytes(&state), bytes(&root)]);
+        sponge::rows_plain(&piece, PARTS[0], &[bytes(&state), bytes(&root)]);
     let message = [bytes(&out[..DIGEST]), bytes(&answer), bytes(&[witness])];
-    let (rounds, second, after) = sponge::rows_plain(parts[0].kind(), PARTS[1], &message);
+    let (rounds, second, after) = sponge::rows_plain(&piece, PARTS[1], &message);
     pieces.extend(rounds);
     let read = Read(core::array::from_fn(|limb| out[DIGEST - 1 - limb]));
-    let copy = |part: &Part, row: Vec<u64>| {
-        Witness::generate(
-            part.kind(),
-            part.log_copies(),
-            &[row.clone()],
-            &row,
-            |row, words| words.copy_from_slice(row),
-        )
-    };
-    let mut made = [
-        KeccakRounds::witness(parts[0].kind(), parts[0].log_copies(), &pieces, &pieces[0]),
-        copy(parts[1], first),
-        copy(parts[2], second),
-        Read::witness(parts[3].kind(), parts[3].log_copies(), &[read], &read),
-        copy(parts[4], alloc::vec![after[DIGEST - 1]]),
-    ]
-    .map(Some);
-    let at = kinds(bits).1;
-    let ordered: Vec<Witness> = (0..KINDS)
-        .map(|place| {
-            let kind = at.iter().position(|&of| of == place).expect("a part");
-            made[kind].take().expect("each part once")
-        })
-        .collect();
-    let end = core::array::from_fn(|lane| after[lane]);
+    filled.put_all(runs[0], &pieces);
+    filled.put(runs[1], [first]);
+    filled.put(runs[2], [second]);
+    filled.put_all(runs[3], &[read]);
+    filled.put(runs[4], [alloc::vec![after[DIGEST - 1]]]);
     (
-        Witness::composite(circuit, &ordered),
         read.0.map(u64::swap_bytes),
-        end,
+        core::array::from_fn(|lane| after[lane]),
     )
 }

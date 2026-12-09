@@ -1005,3 +1005,28 @@ Still to build for one transcript through the opening: the round's challenge tak
 indices left (it can lie across two states), the folds' rounds with their fifteen fixed lanes, the last
 round's step (the polynomial sent bound in place of a root, then its grind), and the states of all of them
 linked end to end.
+
+### One layout for the opening (2026-12-09)
+
+A circuit's kinds cannot nest, and links join words of one circuit only, so the whole of a verifier has to
+be one composite. `gadgets/layout.rs` is how the pieces share it: a gadget asks for a run of copies of each
+kind it needs by the kind's name, a kind used by several is one kind, and each gadget reads its words
+through a part that starts at its run. The witness is filled the same way, a kind's copies as their input
+words in the order the runs were taken. `query.rs` and `asked.rs` are moved onto it; their sizes fell a
+little, the draws' permutations now being copies of the same kind as the paths' (the spend's rounds:
+509.9, 206.1, 63.7 and 51.5 million products; the bits as before).
+
+**A round through one transcript** (`gadgets/opening.rs`): the step before the rows, the out-of-domain
+point's weight and the rows in one layout, linked: the rows are drawn from the state the grind leaves, under
+the root that was bound; the element read is the point's; its answer and its weight are the first terms of
+the round's two sums, at the challenge's first power, the rows' from the second (the claim carried in has
+the power before: `Constraint::new_with_existing_claim`).
+
+Tested beside the verifier's own objects on a real commitment: its challenger (root, point, answer, grind,
+indices in strata) gives the same eleven indices; and its `Constraint` of the same out-of-domain answer and
+rows gives the same sum into the claim (`combine_evals`) and the same weights at the folding point
+(`eval_constraints_poly`). With what the transcript and the proof give fixed, the round holds; either sum
+changed, or another answer, breaks a link.
+
+Still free in a round, to be bound when the rounds are joined: the round's challenge (read from the lanes
+the indices left), its point and the folding point (the folds' challenges), and the claim the sum goes into.

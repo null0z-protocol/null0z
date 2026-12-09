@@ -19,10 +19,12 @@
 //! All the rows are one instance: a row's copies of each kind stand in a run, one row's after another's, and
 //! the two sums' after the last.
 
+use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::keccak_rounds::KeccakRounds;
+use super::layout::{Layout, Rows, Run};
 use super::merkle::{DIGEST, MerkleNode};
 use super::mul64::Mul64;
 use super::rounds::{Hold, LIMBS};
@@ -37,6 +39,14 @@ const ROWS: usize = 4;
 const POINTS: usize = ROWS + draws::KINDS;
 /// The kinds.
 const KINDS: usize = POINTS + 1;
+
+/// A round's run of each kind.
+pub(super) type Runs = [Run; KINDS];
+
+/// The parts a round's runs start at.
+fn parts(layout: &Layout, circuit: &Circuit, runs: &Runs) -> [Part; KINDS] {
+    runs.map(|run| layout.part(circuit, run))
+}
 
 /// The rows of a round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,8 +63,9 @@ pub struct Shape {
     pub left: usize,
     /// The variables of the polynomial the rows speak of.
     pub variables: usize,
-    /// The powers of the round's challenge used before the rows'.
-    pub shift: usize,
+    /// The values the round asks outside the domain: their answers and their points' weights stand in the sums
+    /// before the rows', from the challenge's first power on (the claim carried in has the power before).
+    pub outside: usize,
     /// Whether the round is the last, its rows held to the polynomial sent.
     pub last: bool,
 }
@@ -87,7 +98,7 @@ impl Shape {
         if self.last {
             [0, 0]
         } else {
-            combine::copies(self.rows, self.shift)
+            combine::copies(self.rows + self.outside, 1)
         }
     }
 
@@ -107,18 +118,8 @@ impl Shape {
         stratum << low | drawn & ((1 << low) - 1)
     }
 
-    /// The kinds, largest first, and where each came to stand.
-    fn kinds(&self) -> (Vec<(Circuit, usize)>, [usize; KINDS]) {
-        let rows = [
-            KeccakRounds::circuit(),
-            MerkleNode::circuit(),
-            Mul64::circuit(),
-            Hold::circuit(),
-        ];
-        let circuits: Vec<Circuit> = (rows.into_iter())
-            .chain(draws::circuits(self.depth))
-            .chain([stands::circuit(self.depth, self.variables)])
-            .collect();
+    /// A run of each kind in a layout, for all the rows.
+    pub(super) fn take(&self, layout: &mut Layout) -> Runs {
         let (runs, sums) = (self.runs().0, self.sum());
         let copies = [runs[0], runs[1], runs[2], runs[3]].map(|run| run * self.rows);
         let copies = [
@@ -127,30 +128,36 @@ impl Shape {
             copies[2] + 2 * sums[0],
             copies[3] + 2 * sums[1],
         ];
-        let copies = (copies.into_iter())
-            .chain(draws::copies(self.rows, self.left))
-            .chain([self.rows]);
-        let logs: Vec<usize> = copies
-            .map(|copies| copies.next_power_of_two().ilog2() as usize)
-            .collect();
-        let mut order: [usize; KINDS] = core::array::from_fn(|kind| kind);
-        order.sort_by_key(|&kind| core::cmp::Reverse(circuits[kind].k_log() + logs[kind]));
-        let mut at = [0; KINDS];
-        for (place, &kind) in order.iter().enumerate() {
-            at[kind] = place;
-        }
-        (
-            order
-                .iter()
-                .map(|&kind| (circuits[kind].clone(), logs[kind]))
-                .collect(),
-            at,
-        )
+        let (drawn, circuits) = (
+            draws::copies(self.rows, self.left),
+            draws::circuits(self.depth),
+        );
+        let (depth, variables) = (self.depth, self.variables);
+        [
+            layout.take("keccak", KeccakRounds::circuit, copies[0]),
+            layout.take("node", MerkleNode::circuit, copies[1]),
+            layout.take("mul64", Mul64::circuit, copies[2]),
+            layout.take("hold", Hold::circuit, copies[3]),
+            layout.take("keccak", KeccakRounds::circuit, drawn[0]),
+            layout.take("pack of a state", || circuits[1].clone(), drawn[1]),
+            layout.take(
+                &format!("draw of {depth}"),
+                || circuits[2].clone(),
+                drawn[2],
+            ),
+            layout.take(
+                &format!("point of {depth} in {variables}"),
+                || stands::circuit(depth, variables),
+                self.rows,
+            ),
+        ]
     }
 
-    /// The parts of [`circuit`], in the kinds' own order.
-    fn parts<'a>(&self, circuit: &'a Circuit) -> [&'a Part; KINDS] {
-        self.kinds().1.map(|place| &circuit.parts()[place])
+    /// A layout of these rows alone, and their runs in it.
+    fn alone(&self) -> (Layout, Runs) {
+        let mut layout = Layout::default();
+        let runs = self.take(&mut layout);
+        (layout, runs)
     }
 
     /// The draws' parts.
@@ -186,7 +193,7 @@ impl Shape {
 #[must_use]
 pub fn circuit(shape: &Shape) -> Circuit {
     assert!(shape.rows > 0, "a row");
-    Circuit::composite(shape.kinds().0)
+    shape.alone().0.circuit()
 }
 
 /// The words of a round's free values.
@@ -203,7 +210,9 @@ pub struct Words {
     /// Each coordinate of the opening's folding point, where the rows' points are weighed; in the last round,
     /// each element of the polynomial sent.
     pub at: Vec<Range<usize>>,
-    /// The rows' values under the powers of the challenge, summed.
+    /// Each answer outside the domain, and each such point's weight: the sums' first terms.
+    pub outside: [Vec<Range<usize>>; 2],
+    /// The answers and the rows' values under the powers of the challenge, summed.
     pub sum: Range<usize>,
     /// The weights of the rows' points under the same powers, summed.
     pub weight: Range<usize>,
@@ -252,7 +261,14 @@ fn each(parts: &[&Part; KINDS], shape: &Shape) -> Vec<Each> {
 /// The circuit is not [`circuit`]'s of this shape.
 #[must_use]
 pub fn words(circuit: &Circuit, shape: &Shape) -> Words {
-    let parts = shape.parts(circuit);
+    let (layout, runs) = shape.alone();
+    words_at(&layout, circuit, &runs, shape)
+}
+
+/// [`words`] of a round whose runs in a layout are `runs`.
+pub(super) fn words_at(layout: &Layout, circuit: &Circuit, runs: &Runs, shape: &Shape) -> Words {
+    let parts = parts(layout, circuit, runs);
+    let parts = parts.each_ref();
     let (each, sums) = (each(&parts, shape), shape.sums(&parts));
     let drawn = draws::words_at(&Shape::draws(&parts), shape.rows, shape.depth, shape.left);
     let [values, weights] = [0, 1].map(|sum| {
@@ -263,10 +279,13 @@ pub fn words(circuit: &Circuit, shape: &Shape) -> Words {
                 sum: 0..0,
             }
         } else {
-            combine::words_at(&sums[sum][1], shape.rows)
+            combine::words_at(&sums[sum][1], shape.rows + shape.outside)
         }
     });
+    let outside =
+        [&values, &weights].map(|sum| sum.values.iter().take(shape.outside).cloned().collect());
     Words {
+        outside,
         transcript: [drawn.start, drawn.end],
         root: each[0].under.root.clone(),
         point: each[0].folded.point.clone(),
@@ -284,7 +303,20 @@ pub fn words(circuit: &Circuit, shape: &Shape) -> Words {
 /// The circuit is not [`circuit`]'s of this shape.
 #[must_use]
 pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
-    let parts = shape.parts(circuit);
+    let (layout, runs) = shape.alone();
+    links_at(&layout, circuit, &runs, slot, shape)
+}
+
+/// [`links`] of a round whose runs in a layout are `runs`.
+pub(super) fn links_at(
+    layout: &Layout,
+    circuit: &Circuit,
+    runs: &Runs,
+    slot: usize,
+    shape: &Shape,
+) -> Vec<Link> {
+    let parts = parts(layout, circuit, runs);
+    let parts = parts.each_ref();
     let (each, sums) = (each(&parts, shape), shape.sums(&parts));
     let equal = |from: usize, to: usize| Link::equal((slot, from), (slot, to));
     let all = |from: &Range<usize>, to: &Range<usize>| {
@@ -300,10 +332,10 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
             links.extend(combine::links_at(
                 [&sums[sum][0], &sums[sum][1]],
                 slot,
-                shape.rows,
-                shape.shift,
+                shape.rows + shape.outside,
+                1,
             ));
-            combine::words_at(&sums[sum][1], shape.rows)
+            combine::words_at(&sums[sum][1], shape.rows + shape.outside)
         });
         links.extend(all(&values.challenge, &weights.challenge));
         [values, weights]
@@ -361,8 +393,11 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
         );
         match &summed {
             Some([values, weights]) => {
-                links.extend(all(&own.folded.value, &values.values[row]));
-                links.extend(all(&own.weighed.weight, &weights.values[row]));
+                links.extend(all(&own.folded.value, &values.values[shape.outside + row]));
+                links.extend(all(
+                    &own.weighed.weight,
+                    &weights.values[shape.outside + row],
+                ));
             }
             None => links.extend(all(&own.folded.value, &own.weighed.weight)),
         }
@@ -385,6 +420,9 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
     }
     links
 }
+
+/// What a round's sums are under: its challenge, and each answer outside the domain with its point's weight.
+pub type Summed<'a> = ([u64; LIMBS], &'a [[[u64; LIMBS]; 2]]);
 
 /// A row as it is shown: its values, and its path from the leaf up.
 pub type Row<'a> = (&'a [[u64; LIMBS]], &'a [[u64; DIGEST]]);
@@ -431,13 +469,32 @@ pub fn witness(
     shape: &Shape,
     state: [u64; DIGEST],
     rows: &[Row<'_>],
-    [point, at]: [&[[u64; LIMBS]]; 2],
-    challenge: [u64; LIMBS],
+    points: [&[[u64; LIMBS]]; 2],
+    summed: Summed<'_>,
 ) -> (Witness, Made) {
-    assert_eq!(rows.len(), shape.rows, "the shape's rows");
-    let (parts, runs) = (shape.parts(circuit), shape.runs().0);
+    let ((layout, runs), mut filled) = (shape.alone(), Rows::default());
+    let made = fill(shape, &runs, &mut filled, state, rows, points, summed);
+    (layout.witness(circuit, &filled), made)
+}
+
+/// [`witness`] of a round whose runs in a layout are `runs`: the copies of each run, into `filled`.
+pub(super) fn fill(
+    shape: &Shape,
+    runs: &Runs,
+    filled: &mut Rows,
+    state: [u64; DIGEST],
+    rows: &[Row<'_>],
+    [point, at]: [&[[u64; LIMBS]]; 2],
+    (challenge, asked): Summed<'_>,
+) -> Made {
+    assert_eq!(
+        (rows.len(), asked.len()),
+        (shape.rows, shape.outside),
+        "the shape's rows and answers"
+    );
+    let (piece, per) = (KeccakRounds::circuit(), shape.runs().0);
     let (hashes, packed, lanes, drawn, _) =
-        draws::rows(parts[0].kind(), state, shape.rows, shape.depth, shape.left);
+        draws::rows(&piece, state, shape.rows, shape.depth, shape.left);
     let indices = shape.strata().into_iter().zip(drawn);
     let indices: Vec<usize> = indices.map(|(of, drawn)| shape.index(of, drawn)).collect();
     let (mut pieces, mut nodes, mut products, mut held) =
@@ -449,7 +506,7 @@ pub fn witness(
             .iter()
             .flat_map(|value| value[..limbs].to_vec())
             .collect();
-        let (rounds, levels, root) = opened::rows(parts[0].kind(), &hashed, index, siblings);
+        let (rounds, levels, root) = opened::rows(&piece, &hashed, index, siblings);
         let (factors, elements, value) = fold::rows(row, point, shape.words);
         let stood = stands::point(index, shape.variables);
         let (weighing, weighed, weight) = if shape.last {
@@ -464,68 +521,44 @@ pub fn witness(
         let run = [pieces.len(), nodes.len(), products.len(), held.len()];
         assert_eq!(
             run,
-            runs.map(|run| run * (roots.len() + 1)),
+            per.map(|run| run * (roots.len() + 1)),
             "a row's run of each kind"
         );
         roots.push(root);
         values.push(value);
         weights.push(weight);
     }
-    let [sum, weight] = [&values, &weights].map(|of| {
+    let [sum, weight] = [(0, &values), (1, &weights)].map(|(which, of)| {
         if shape.last {
             return [0; LIMBS];
         }
-        let (factors, elements, sum) = combine::rows(challenge, of, shape.shift);
+        let terms: Vec<[u64; LIMBS]> = asked
+            .iter()
+            .map(|of| of[which])
+            .chain(of.iter().copied())
+            .collect();
+        let (factors, elements, sum) = combine::rows(challenge, &terms, 1);
         products.extend(factors);
         held.extend(elements);
         sum
     });
-    let copy = |part: &Part, rows: &Vec<Vec<u64>>| {
-        Witness::generate(
-            part.kind(),
-            part.log_copies(),
-            rows,
-            &rows[0],
-            |row, words| words.copy_from_slice(row),
-        )
-    };
-    let stood: Vec<Vec<u64>> = (indices.iter())
-        .map(|&index| {
-            (0..shape.depth)
-                .map(|bit| (index >> bit & 1) as u64)
-                .collect()
-        })
-        .collect();
-    let mut made = [
-        KeccakRounds::witness(parts[0].kind(), parts[0].log_copies(), &pieces, &pieces[0]),
-        MerkleNode::witness(parts[1].kind(), parts[1].log_copies(), &nodes, &nodes[0]),
-        Mul64::witness(
-            parts[2].kind(),
-            parts[2].log_copies(),
-            &products,
-            &products[0],
-        ),
-        Hold::witness(parts[3].kind(), parts[3].log_copies(), &held, &held[0]),
-        KeccakRounds::witness(parts[4].kind(), parts[4].log_copies(), &hashes, &hashes[0]),
-        copy(parts[5], &packed),
-        copy(parts[6], &lanes),
-        copy(parts[POINTS], &stood),
-    ]
-    .map(Some);
-    let place = shape.kinds().1;
-    let ordered: Vec<Witness> = (0..KINDS)
-        .map(|at| {
-            let kind = place.iter().position(|&of| of == at).expect("a part");
-            made[kind].take().expect("each part once")
-        })
-        .collect();
-    (
-        Witness::composite(circuit, &ordered),
-        Made {
-            roots,
-            values,
-            sum,
-            weight,
-        },
-    )
+    let stood = (indices.iter()).map(|&index| {
+        (0..shape.depth)
+            .map(|bit| (index >> bit & 1) as u64)
+            .collect()
+    });
+    filled.put_all(runs[0], &pieces);
+    filled.put_all(runs[1], &nodes);
+    filled.put_all(runs[2], &products);
+    filled.put_all(runs[3], &held);
+    filled.put_all(runs[4], &hashes);
+    filled.put(runs[5], packed);
+    filled.put(runs[6], lanes);
+    filled.put(runs[POINTS], stood);
+    Made {
+        roots,
+        values,
+        sum,
+        weight,
+    }
 }

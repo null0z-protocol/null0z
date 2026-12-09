@@ -4,6 +4,11 @@
 //! spends it alone before the lock's height; after it the payer takes it back. A payment is the payer's signature
 //! over the transaction that closes the channel at a new split. The receiver keeps the newest and proves it to
 //! close. Nothing here touches the network or the chain: these are the checks and the transactions.
+//!
+//! This file is the channel in the shielded pool, which waits on the proof checking the signature. `public` is
+//! the channel in the transparent pool, which waits on nothing.
+
+pub mod public;
 
 use hash::Digest;
 use keys::{Address, Spend, T_KEY, T_SIGNATURE};

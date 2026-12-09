@@ -662,6 +662,7 @@ fn funded(seed: &Seed, coins: &[Public], mut tx: Tx, randomness: [u8; 32]) -> Tx
         key: *keys[&coin.address].ml_dsa.verification_key.as_ref(),
         other: keys::t_other(&keys[&coin.address]),
         signature: [0; keys::T_SIGNATURE],
+        shared: None,
     };
     tx.t_inputs = coins.iter().map(input).collect();
     let id = tx.id();
@@ -1320,7 +1321,7 @@ mod tests {
         let public = [Public { tx: [5; 64], index: 1, address: 3, value: 50 }];
         let shield = Payment { coins: &[], public: &public, to: &[], t_to: vec![], fee: 4, save: None };
         let (tx, witness) = spend(&SEED, shield, [0; 64], 8, [2; 32]).unwrap();
-        assert!(tx.t_inputs[0].authorized(&t_addr, &tx.id()) && tx.nullifiers.len() == 2);
+        assert!(tx.t_inputs[0].authorized(&t_addr, &tx.id(), 0) && tx.nullifiers.len() == 2);
         let found = Viewer::new(&SEED, 1).scan((0u64..).zip(&tx.outputs));
         assert_eq!(found.iter().map(|coin| coin.note.value).collect::<Vec<_>>(), [46, 0]);
         let proven = prove(tx, 50, &witness);
@@ -1366,8 +1367,8 @@ mod tests {
         let (coins, to) = ([coin(0, 40), coin(1, 60)], || vec![TOutput { value: 95, t_addr: [9; 64] }]);
         let tx = pay(&SEED, &coins, to(), 5, 7, [1; 32]).unwrap();
         let back = Tx::decode(&tx.encode()).unwrap();
-        assert!(back.t_inputs[0].authorized(&t_addrs[0], &back.id()));
-        assert!(back.t_inputs[1].authorized(&t_addrs[1], &back.id()));
+        assert!(back.t_inputs[0].authorized(&t_addrs[0], &back.id(), 0));
+        assert!(back.t_inputs[1].authorized(&t_addrs[1], &back.id(), 0));
         assert!(pay(&SEED, &coins, to(), 6, 7, [1; 32]).is_none(), "more than the coins hold");
         assert!(pay(&SEED, &coins, to(), 4, 7, [1; 32]).is_none(), "coins left over");
     }

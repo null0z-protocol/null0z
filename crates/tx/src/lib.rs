@@ -44,7 +44,9 @@ const KEM: usize = 1_568;
 /// Most bytes a block's coinbase and transactions may take, proofs included. Provisional (spec: "Blocks").
 pub const BLOCK: usize = 20_000_000;
 
-const T_INPUT: usize = 64 + 4 + T_KEY + 64 + T_SIGNATURE;
+const T_INPUT: usize = 64 + 4 + SIGNER + 1;
+/// Bytes of a key, the hash of its other key and its signature.
+const SIGNER: usize = T_KEY + 64 + T_SIGNATURE;
 const T_OUTPUT: usize = 8 + 64;
 
 /// A transparent input: the output it spends, and its owner's leave to spend it.
@@ -59,13 +61,44 @@ pub struct TInput {
     pub other: Digest,
     /// By `key`, over the spending transaction's ID.
     pub signature: [u8; T_SIGNATURE],
+    /// The rest of the address, when the output is one two keys share.
+    pub shared: Option<Shared>,
 }
 
+/// What spends an output at a shared address (`keys::t_shared`) besides the payer's key and signature.
+pub struct Shared {
+    /// The height from which the payer spends alone.
+    pub height: u64,
+    /// The receiver's transparent address.
+    pub receiver: Digest,
+    /// The receiver's leave: its ML-DSA-87 key, the hash of its SLH-DSA key and its signature over the ID. Without
+    /// it the payer is taking the coins back.
+    pub second: Option<Box<Second>>,
+}
+
+/// A receiver's ML-DSA-87 key, the hash of its SLH-DSA key and its signature over the spending transaction's ID.
+pub type Second = ([u8; T_KEY], Digest, [u8; T_SIGNATURE]);
+
 impl TInput {
-    /// Whether this input may spend an output paid to `t_addr`, in the transaction with this `id`.
+    /// Whether this input may spend an output paid to `t_addr`, in the transaction with this `id` and `not_before`.
     #[must_use]
-    pub fn authorized(&self, t_addr: &Digest, id: &Digest) -> bool {
-        keys::t_addr(&self.key, &self.other) == *t_addr && keys::t_verify(&self.key, id, &self.signature)
+    pub fn authorized(&self, t_addr: &Digest, id: &Digest, not_before: u64) -> bool {
+        let own = keys::t_addr(&self.key, &self.other);
+        let (paid_to, agreed) = match &self.shared {
+            None => (own, true),
+            Some(shared) => (
+                keys::t_shared(&own, &shared.receiver, shared.height),
+                shared.second.as_deref().map_or(not_before >= shared.height, |(key, other, signature)| {
+                    keys::t_addr(key, other) == shared.receiver && keys::t_verify(key, id, signature)
+                }),
+            ),
+        };
+        paid_to == *t_addr && agreed && keys::t_verify(&self.key, id, &self.signature)
+    }
+
+    /// Its bytes on the wire.
+    fn len(&self) -> usize {
+        T_INPUT + self.shared.as_ref().map_or(0, |shared| 8 + 64 + shared.second.as_ref().map_or(0, |_| SIGNER))
     }
 }
 
@@ -137,7 +170,7 @@ impl Tx {
     /// Bytes of transparent inputs and outputs, which a block may hold only `TRANSPARENT` of.
     #[must_use]
     pub fn transparent(&self) -> usize {
-        self.t_inputs.len() * T_INPUT + self.t_outputs.len() * T_OUTPUT
+        self.t_inputs.iter().map(TInput::len).sum::<usize>() + self.t_outputs.len() * T_OUTPUT
     }
 
     /// `t_out`: the total of the transparent outputs.
@@ -160,6 +193,14 @@ impl Tx {
         for input in &self.t_inputs {
             let index = input.index.to_le_bytes();
             b.extend([&input.tx[..], &index, &input.key, &input.other, &input.signature].concat());
+            // 0 for an address of one key, 1 for a shared one taken back, 2 for one both sign for.
+            b.push(input.shared.as_ref().map_or(0, |shared| 1 + u8::from(shared.second.is_some())));
+            if let Some(shared) = &input.shared {
+                b.extend([&shared.height.to_le_bytes()[..], &shared.receiver].concat());
+                if let Some((key, other, signature)) = shared.second.as_deref() {
+                    b.extend([&key[..], other, signature].concat());
+                }
+            }
         }
         b.extend(count(self.t_outputs.len()).to_le_bytes());
         for out in &self.t_outputs {
@@ -241,7 +282,17 @@ pub fn output(b: &mut &[u8]) -> Option<Output> {
 
 fn t_input(b: &mut &[u8]) -> Option<TInput> {
     let (tx, index) = (*take(b)?, u32::from_le_bytes(*take(b)?));
-    Some(TInput { tx, index, key: *take(b)?, other: *take(b)?, signature: *take(b)? })
+    let (key, other, signature) = (*take(b)?, *take(b)?, *take(b)?);
+    let shared = match take::<1>(b)?[0] {
+        0 => None,
+        kind @ (1 | 2) => {
+            let (height, receiver) = (u64::from_le_bytes(*take(b)?), *take(b)?);
+            let second = if kind == 2 { Some(Box::new((*take(b)?, *take(b)?, *take(b)?))) } else { None };
+            Some(Shared { height, receiver, second })
+        }
+        _ => return None,
+    };
+    Some(TInput { tx, index, key, other, signature, shared })
 }
 
 fn t_output(b: &mut &[u8]) -> Option<TOutput> {
@@ -284,7 +335,7 @@ mod tests {
     }
 
     fn input() -> TInput {
-        TInput { tx: [5; 64], index: 1, key: [0; T_KEY], other: [0; 64], signature: [0; T_SIGNATURE] }
+        TInput { tx: [5; 64], index: 1, key: [0; T_KEY], other: [0; 64], signature: [0; T_SIGNATURE], shared: None }
     }
 
     /// Spends one transparent output of 100 to two addresses, signed by its owner.
@@ -316,7 +367,7 @@ mod tests {
     fn the_spec_size_holds() {
         let without_proof = tx().encode().len() - 4 - 100;
         assert_eq!(without_proof, 2 + 64 + 8 + 32 + 1 + 2 * 64 + 1 + 2 * (64 + KEM + SEALED) + 2 + 2 + 8);
-        assert_eq!(payment().encode().len(), 2 + 64 + 8 + 32 + 1 + 1 + 2 + 7_351 + 2 + 2 * 72 + 8 + 4);
+        assert_eq!(payment().encode().len(), 2 + 64 + 8 + 32 + 1 + 1 + 2 + 7_352 + 2 + 2 * 72 + 8 + 4);
     }
 
     #[test]
@@ -324,11 +375,11 @@ mod tests {
         let (tx, keys) = (payment(), keys::transparent(&[1; 32], 0));
         let back = Tx::decode(&tx.encode()).unwrap();
         assert_eq!((back.id(), back.encode()), (tx.id(), tx.encode()));
-        assert_eq!((back.t_out(), back.transparent(), back.shielded()), (90, 7_351 + 2 * 72, false));
+        assert_eq!((back.t_out(), back.transparent(), back.shielded()), (90, 7_352 + 2 * 72, false));
         let t_addr = keys::t_address(&keys);
-        assert!(back.t_inputs[0].authorized(&t_addr, &tx.id()));
-        assert!(!back.t_inputs[0].authorized(&[0; 64], &tx.id()), "another address");
-        assert!(!back.t_inputs[0].authorized(&t_addr, &[0; 64]), "another transaction");
+        assert!(back.t_inputs[0].authorized(&t_addr, &tx.id(), 0));
+        assert!(!back.t_inputs[0].authorized(&[0; 64], &tx.id(), 0), "another address");
+        assert!(!back.t_inputs[0].authorized(&t_addr, &[0; 64], 0), "another transaction");
 
         let mut resigned = payment();
         resigned.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [6; 32]);
@@ -336,7 +387,7 @@ mod tests {
         let mut redirected = payment();
         redirected.t_outputs[0].t_addr = [0; 64];
         assert_ne!(redirected.id(), tx.id());
-        assert!(!redirected.t_inputs[0].authorized(&t_addr, &redirected.id()), "the outputs are signed");
+        assert!(!redirected.t_inputs[0].authorized(&t_addr, &redirected.id(), 0), "the outputs are signed");
     }
 
     #[test]

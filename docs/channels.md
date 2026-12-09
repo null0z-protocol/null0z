@@ -83,6 +83,30 @@ headers for) would let a channel outlive a payer who is away for days. The cost:
 out as a likely channel close and shows roughly when the last payment was. Ordinary payments would not change,
 since wallets still pick the newest anchor.
 
+## In the transparent pool (built 2026-12-08, the one to use first)
+
+The owner's direction: instant payments in the transparent pool, where opening and closing need no proof.
+
+- A shared address: `t_addr = hash(t_shared, payer's address, receiver's address, height)`. An input spends an
+  output there with both signatures, or with the payer's alone in a transaction whose `not_before` is at least
+  `height`. This is a consensus rule (`tx::Shared`, checked in `TInput::authorized`).
+- Opening: an ordinary transparent payment to the shared address, about 7.5 KB. The receiver checks the output is
+  there with the agreed value and waits 10 blocks.
+- Paying: the payer signs the close that gives the receiver the new total and the payer the rest. The message is
+  the total and the signature, 4,635 bytes. It names no anchor, so it never runs out: no refreshing, and the payer
+  need not come online again.
+- Closing: the receiver adds its signature and broadcasts, about 15 KB. It must do so before `height`.
+- Refund: the payer alone, from `height` on.
+
+Against the shielded channel: it is safe today (nodes check both signatures themselves), about 130 closes fit a
+block's transparent tenth where about 10 shielded transactions fit a block, and a payer can be offline for the
+channel's whole life. The cost is privacy: the channel's size, when it opened and closed and the final split are
+public, and the two addresses are tied together. The payments inside it are seen by nobody else. Coins paid out
+are shielded afterwards like any transparent coins.
+
+Code: `crates/channel/src/public.rs` (`pay`, `paid`, `closed`, `refund`). Not built: the wallet commands, the
+messages over the link, a hub's third output (which needs a hash-locked transparent output: one more rule).
+
 ## Both ways, and through a hub
 
 - Both ways: two channels, one in each direction. When one runs dry it is closed and opened again. A channel that

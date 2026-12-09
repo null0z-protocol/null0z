@@ -54,6 +54,8 @@ pub enum Tag {
     Light,
     /// What an owner tag holds of the nullifier key (`docs/channels.md`).
     NkCm,
+    /// A transparent address two keys share (`docs/channels.md`).
+    TShared,
 }
 
 /// Hashes `parts` under `tag`.
@@ -128,6 +130,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Proof => b"proof",
         Tag::Light => b"light",
         Tag::NkCm  => b"nk_cm",
+        Tag::TShared => b"t_shared",
     }
 }
 

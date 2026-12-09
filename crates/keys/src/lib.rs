@@ -142,6 +142,13 @@ pub fn t_addr(ml_dsa: &[u8; T_KEY], other: &Digest) -> Digest {
     hash(Tag::TAddr, &[&t_key(ml_dsa), other])
 }
 
+/// `hash(t_shared, payer's address, receiver's address, height)`: the transparent address of coins both must sign
+/// to spend, or the payer alone from `height` on. What a payment channel locks (`docs/channels.md`).
+#[must_use]
+pub fn t_shared(payer: &Digest, receiver: &Digest, height: u64) -> Digest {
+    hash(Tag::TShared, &[payer, receiver, &height.to_le_bytes()])
+}
+
 /// Signs transaction `id` for a transparent input of `keys`. `randomness` must be fresh.
 #[must_use]
 pub fn t_sign(keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {

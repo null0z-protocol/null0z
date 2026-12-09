@@ -55,10 +55,17 @@ pub struct MerklePath {
 /// The circuit of a path of `2^log_levels` levels: every permutation's pieces, then the nodes.
 #[must_use]
 pub fn circuit(log_levels: usize) -> Circuit {
-    Circuit::composite(vec![
-        (KeccakRounds::circuit(), 3 + log_levels),
-        (MerkleNode::circuit(), log_levels),
-    ])
+    circuit_with(log_levels, Vec::new())
+}
+
+/// [`circuit`], then `more` kinds of the caller's, each with its copies as a power of two.
+///
+/// The caller's kinds follow the nodes, so all of one kind's copies may not be larger than the nodes are.
+#[must_use]
+pub fn circuit_with(log_levels: usize, more: Vec<(Circuit, usize)>) -> Circuit {
+    let mut kinds = vec![(KeccakRounds::circuit(), 3 + log_levels), (MerkleNode::circuit(), log_levels)];
+    kinds.extend(more);
+    Circuit::composite(kinds)
 }
 
 /// The links inside one path of `path`, an instance of [`circuit`] at `slot` of a block, hashing from `start`.
@@ -143,6 +150,16 @@ pub fn root_words(path: &Circuit) -> core::ops::Range<usize> {
 /// - The circuit is not a path's, the paths are not a power of two, or one has another number of levels.
 #[must_use]
 pub fn witness(path: &Circuit, paths: &[MerklePath], start: &[u64; 25]) -> Witness {
+    witness_with(path, paths, start, Vec::new())
+}
+
+/// [`witness`] for a circuit of [`circuit_with`], given the witnesses of the caller's kinds.
+///
+/// # Panics
+///
+/// As [`witness`], or the caller's witnesses are not the circuit's.
+#[must_use]
+pub fn witness_with(path: &Circuit, paths: &[MerklePath], start: &[u64; 25], more: Vec<Witness>) -> Witness {
     let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
     assert!(paths.len().is_power_of_two(), "a power of two of paths");
     let log_paths = paths.len().ilog2() as usize;
@@ -176,23 +193,12 @@ pub fn witness(path: &Circuit, paths: &[MerklePath], start: &[u64; 25]) -> Witne
             ordered.push(node);
         }
     }
-    Witness::composite(
-        path,
-        &[
-            KeccakRounds::witness(
-                pieces.kind(),
-                log_paths + pieces.log_copies(),
-                &rounds,
-                &rounds[0],
-            ),
-            MerkleNode::witness(
-                nodes.kind(),
-                log_paths + nodes.log_copies(),
-                &ordered,
-                &ordered[0],
-            ),
-        ],
-    )
+    let mut kinds = vec![
+        KeccakRounds::witness(pieces.kind(), log_paths + pieces.log_copies(), &rounds, &rounds[0]),
+        MerkleNode::witness(nodes.kind(), log_paths + nodes.log_copies(), &ordered, &ordered[0]),
+    ];
+    kinds.extend(more);
+    Witness::composite(path, &kinds)
 }
 
 impl MerkleNode {

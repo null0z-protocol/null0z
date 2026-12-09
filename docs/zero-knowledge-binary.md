@@ -133,7 +133,14 @@ permutations goes from 64 ms to 105 ms. The verifier's part is the mask's weight
 about 500 products of 320 bits as written.
 
 The rank test on this layout (no pad in the circuit, one word of random gates an instance): the zerocheck's
-last values with the mask's sumcheck are full rank and inside. The other sections are running.
+last values with the mask's sumcheck are full rank and inside. The lincheck's messages are **not** hidden by
+the words beside the witness: all 32 other statements showed outside. The lincheck ends at the witness's own
+values at one point, a slice for each of the 64 bit places, and the commitment's random words are not in
+them. So random words inside the circuit are still needed, about 360 in a proof (320 for the slices, 40 for
+the rounds before), wherever they sit: the slices are sums over the whole witness. `gadgets/blind.rs` is that
+part: sixteen copies, each with 384 random gates of each kind and 32 unread random words, 512 in all. A tree
+path of sixteen levels with these parts proves and verifies hidden (`hidden.rs`, its second test). The rank
+test with random words in the circuit and beside it together, and on the opening's sections, is running.
 
 Salted leaves are built (`--features salt`: the hiding tree with 256 random bits a leaf). Measured at level
 192, 16 threads:
@@ -169,5 +176,5 @@ balance) is not in these figures.
 4. The payment circuit: tree paths and hashes are built (`gadgets/merkle.rs`, `gadgets/keccak.rs`). The path
    gadget now hashes from any start state, and from the state after the name "node" it is the coin's own
    `pair` (tested against `crates/hash`): so the tree path under the anchor and the nullifier, both `pair`s,
-   are this gadget. The note's two commitments (TupleHash, two blocks), the owner tag, the lock, the balance
-   and a part of random gates are not built.
+   are this gadget. The part of random gates and words is built (`gadgets/blind.rs`). The note's two
+   commitments (TupleHash, two blocks), the owner tag, the lock and the balance are not built.

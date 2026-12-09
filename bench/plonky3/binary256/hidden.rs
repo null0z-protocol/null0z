@@ -320,4 +320,36 @@ mod tests {
         wrong.zerocheck.rounds[0].coeffs[0] += Challenge::ONE;
         assert!(verify(&config, &batch, &public, &wiring, &wrong, &mut challenger()).is_err());
     }
+
+    /// A tree path of sixteen levels with its parts of random gates, proven hidden.
+    #[test]
+    fn a_path_with_random_gates_verifies() {
+        use crate::Gadget;
+        use crate::gadgets::blind::{self, Blind};
+        use crate::gadgets::merkle::{self, MerklePath};
+
+        let mut rng = SmallRng::seed_from_u64(9);
+        let start: [u64; 25] = core::array::from_fn(|_| rng.next_u64());
+        let path = MerklePath {
+            leaf: core::array::from_fn(|_| rng.next_u64()),
+            index: 1,
+            siblings: (0..16).map(|_| core::array::from_fn(|_| rng.next_u64())).collect(),
+        };
+        fn words<const N: usize>() -> [u64; N] {
+            core::array::from_fn(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 1))
+        }
+        let blinds: Vec<Blind> = (0..1 << blind::LOG_COPIES)
+            .map(|_| Blind { left: words(), right: words(), pad: words() })
+            .collect();
+        let circuit = merkle::circuit_with(4, alloc::vec![(Blind::circuit(), blind::LOG_COPIES)]);
+        let random = Blind::witness(circuit.parts()[2].kind(), blind::LOG_COPIES, &blinds, &blinds[0]);
+        let witness = merkle::witness_with(&circuit, core::slice::from_ref(&path), &start, alloc::vec![random]);
+        let batch = Batch::new(&circuit, 0).unwrap();
+        let wiring = Wiring::new(0, merkle::links(&circuit, 0, &start));
+        let pad: Vec<u64> = (0..1 << (batch.log_n() - 6)).map(|_| rng.next_u64()).collect();
+        let (config, public) = (FlockConfig::default(), PublicPorts::default());
+        let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
+        let proof = prove(&config, &batch, &public, &wiring, witness, &pad, &mut challenger()).unwrap();
+        verify(&config, &batch, &public, &wiring, &proof, &mut challenger()).unwrap();
+    }
 }

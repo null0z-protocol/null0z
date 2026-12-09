@@ -794,8 +794,17 @@ a second limb is refused.
 For the signed spend's 466 rows that is 112 thousand 64-bit products, 1.1 x 10^8 bits: small beside the
 paths.
 
-Not built: the rows' indices drawn from the transcript and the points they stand for, the rounds' constraint
-and the last polynomial; and the three pieces joined, a row under the root folded at a drawn index.
+**The rows' indices drawn** (`gadgets/draws.rs`, same day). The verifier's sponge gives eight bytes a draw from
+the end of its state, and an index is their low bits; when the state's eight lanes are spent it becomes
+`SHAKE256(state)`, one permutation. The number of draws does not depend on what is drawn, and repeats are
+kept: the library was written so, for a circuit of fixed shape. The circuit: the chain of hashes, and for
+each draw a kind of no gates that turns a lane's bytes and gives its low bits a word each, as a path takes
+its index. Lanes left over from the challenge before are read first. Tested against the sponge itself
+(`sample_bits`), 266 draws of 18 bits with no lane left and with three: the same indices; a bit fixed to
+another value is refused. 34 permutations for the first round's 266 indices.
+
+Not built: the three pieces joined (a row under the root, at a drawn index, folded), the points the indices
+stand for, the rounds' constraint and the last polynomial.
 
 Not built: the rest of the first part (the transcript before and after the rounds, the commitment's opening,
 the folds); the settlings carried up a tree of merges and bound into the block's

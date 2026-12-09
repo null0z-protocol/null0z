@@ -5220,10 +5220,10 @@ index 0000000..f9c4e56
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
-index 0000000..096140a
+index 0000000..2e9df13
 --- /dev/null
 +++ b/flock/src/gadgets/payment.rs
-@@ -0,0 +1,930 @@
+@@ -0,0 +1,939 @@
 +//! A payment of `N` plain notes in and `N` out: the coin's spec, "Transaction and spend circuit", without the
 +//! signature (step 4).
 +//!
@@ -5231,7 +5231,7 @@ index 0000000..096140a
 +//!
 +//! ```text
 +//!     nk_cm = hash(nk_cm, nk)
-+//!     owner = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index)
++//!     owner = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index, enroll_cm)
 +//!     inner = hash(inner, owner, r, no lock)
 +//!     cm    = hash(cm, value, rho, inner)
 +//!     root  = the tree's, from the leaf cm up 40 levels of pair(node, left, right)
@@ -5276,7 +5276,7 @@ index 0000000..096140a
 +/// The parts of each hash, in bytes: `nk_cm`, the owner tag, `inner`, `cm` and an output's `rho`.
 +const HASHES: [&[usize]; 5] = [
 +    &[64],
-+    &[2592, 64, 64, 4],
++    &[2592, 64, 64, 4, 64],
 +    &[64, 64, 105],
 +    &[8, 64, 64],
 +    &[64, 4],
@@ -5319,6 +5319,8 @@ index 0000000..096140a
 +    pub slh_dsa: Vec<u8>,
 +    /// The address's index.
 +    pub index: u32,
++    /// What the owner tag holds of the wallet's enroll secret, which no spend uses.
++    pub enroll_cm: [u8; 64],
 +    /// The nullifier key.
 +    pub nk: [u8; 64],
 +    /// The note's randomness.
@@ -5675,6 +5677,7 @@ index 0000000..096140a
 +                places.dummy(note, Port::Input(2), 0),
 +            ),
 +            (places.input(0, 1).part(1).start, owner.part(1).start),
++            (places.input(0, 1).part(4).start, owner.part(4).start),
 +            (places.input(0, 0).part(0).start, nk_cm.part(0).start),
 +        ];
 +        links.extend(
@@ -5948,7 +5951,13 @@ index 0000000..096140a
 +            let index = note.index.to_le_bytes().to_vec();
 +            let owner = hashed(
 +                1,
-+                vec![note.ml_dsa.clone(), note.slh_dsa.clone(), nk_cm, index],
++                vec![
++                    note.ml_dsa.clone(),
++                    note.slh_dsa.clone(),
++                    nk_cm,
++                    index,
++                    note.enroll_cm.to_vec(),
++                ],
 +                &mut made[item + 3],
 +            );
 +            let paid_to = note.owner.map_or(owner.clone(), |owner| owner.to_vec());
@@ -7595,7 +7604,7 @@ index 0000000..d48cd28
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..0a203f4 100644
+index 559d41f..53e08f2 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -7627,7 +7636,7 @@ index 559d41f..0a203f4 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,1994 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,1995 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -7990,8 +7999,8 @@ index 559d41f..0a203f4 100644
 +    starts.dummy[16] ^= 0x8000_0000_0000_0004;
 +    #[rustfmt::skip]
 +    let root: [u64; 8] = [
-+        0x89fc838900ff01be, 0x14a03263ce5dbed4, 0xc381955e105dabb3, 0x4220e38a59959bd4,
-+        0x81cd2575c25b37dd, 0x482b95f99dc1907c, 0xdcb64922d842bdfa, 0x6c0dad02d4178803,
++        0x73c03c57077284b4, 0x0890359e02d27a43, 0x2488777363ef801d, 0x99ed97a25415baf5,
++        0xba2639180096e34a, 0x2c4f14865ac64ff6, 0x71bcc9c2a181df8e, 0x653e255155fae74a,
 +    ];
 +    #[rustfmt::skip]
 +    let nullifiers: [[u64; 8]; 2] = [[
@@ -8003,11 +8012,11 @@ index 559d41f..0a203f4 100644
 +    ]];
 +    #[rustfmt::skip]
 +    let leaves: [[u64; 8]; 2] = [[
-+        0xd75e9e4e732c13ab, 0x20867ee39f0ee626, 0x36f743e96c969126, 0xc5f920698a26107f,
-+        0x96c41346723555db, 0x8d43f35418138045, 0xa1fff80c57ffe7e3, 0x35910ac86b811e6a,
++        0xb6ccd2c9fa6e050a, 0xb495ffbad1bbeeff, 0x0ee001a795ff668d, 0x78e0741ec6d79afd,
++        0x90abb29dbd80c7ad, 0xb35aa25fc987bbb5, 0x48bf908ce1b4aff1, 0x2c109bc84a54366b,
 +    ], [
-+        0x4ea0a863b2d923ae, 0x250aca807350bd12, 0xcabb8473011ad5a5, 0x8bcd07a45f0a7ff1,
-+        0x2cb40680584e22ae, 0xe13265d7f1b5c6ff, 0xf5ae40b19599cc9c, 0xeae05939b322c135,
++        0xa6a445e5bad6a97a, 0x3c4134de19b6dc0c, 0xb29b74ac11ae453d, 0x5f750edc524abbed,
++        0x71a12e59b1013f0b, 0x15117b1eb1a34db7, 0x4302af19fe060a51, 0x337860ed5d55826b,
 +    ]];
 +    #[rustfmt::skip]
 +    let commitments: [[u64; 8]; 2] = [[
@@ -8025,6 +8034,7 @@ index 559d41f..0a203f4 100644
 +    let note = |at: usize| Input {
 +        ml_dsa: count(3, 2592),
 +        slh_dsa: count(5, 64),
++        enroll_cm: digest(17),
 +        index: 9 + at as u32,
 +        nk: digest(7),
 +        r: digest(11 + at as u8),
@@ -8257,22 +8267,22 @@ index 559d41f..0a203f4 100644
 +    ]);
 +    #[rustfmt::skip]
 +    let (tag, under_r): ([u64; 8], [u64; 8]) = ([
-+        0xf4897b212474b486, 0xd3f98f3a4af2a0aa, 0x1f2f4bdd41973382, 0xa3b725e926157c47,
-+        0x0cc8fea1aa7c8bd4, 0x2876ab046a50a603, 0x038634296a3bf2ca, 0x8a50ac55121b0f6d,
++        0xe31d9069a00cc4bd, 0x1c68654fbbff9027, 0xec4290fd55e9f960, 0x297e4a7acdcf537c,
++        0xcdb98c338a48065a, 0xc50e9c46de6bafdb, 0x7dcb93f689651c59, 0xc09ed5dfa1f79219,
 +    ], [
 +        0x70500f3ba3e1539c, 0xb4db78910999e3da, 0xb3eb7756f20c4c04, 0x191a70a2d0944c20,
 +        0x2f8a48fdf8f841cd, 0x4ba491f10e221e5d, 0xcd940a84c55ace1f, 0x95810f54d2716121,
 +    ]);
 +    #[rustfmt::skip]
 +    let locked: [[u64; 8]; 3] = [[
-+        0xfe6c4492c73688c8, 0x97b7da2720273bee, 0x71e6aaadb03de749, 0x3f8c5e31e3c231ff,
-+        0x4083fc56c1eafaa1, 0xc006acbff33ebd8e, 0xd458bef003d71b99, 0x61d3f794abab1c0c,
++        0x1cd4a4cca44d28bd, 0x6cdbcfd71f43b52e, 0x86da8648ecc6107f, 0xdcc106327fc277fe,
++        0x9b5c4ff4d6c796ab, 0x5699cc055826333c, 0x82227088962419c1, 0x5ea9bbc64910b929,
 +    ], [
-+        0x4cf842d2ac2e3822, 0x8c38d3d519ea1536, 0x3a67abff1869dd19, 0x9f649cb34841955e,
-+        0xa2bfd46a96a6c3f7, 0x70092c73df55b0ec, 0xb8d1fe0e6f7ca0ce, 0xc75565dadb6a526b,
++        0xd3f1f883d0ec0a46, 0xad8a36091b1768f3, 0xb069d6f589c9e205, 0x8e2dfe9775fc4dcb,
++        0x08e7bb6bdde14618, 0x9e8acb97ee2c0878, 0x7c6f3790e2d4afb5, 0xc16a2c27d67b5af5,
 +    ], [
-+        0x27591f6966314911, 0xc21d58b03c31decc, 0x1a5c7f035de9b3f4, 0x0c5a2ac1b30932ea,
-+        0xebb1fb048b85bc2f, 0x269069b1060a37ad, 0x6f4c07e539a64262, 0x3b6f7cbc49d868a2,
++        0x686ef93380557e4d, 0x7439dc50d7705bf2, 0x449c880729a6f4d4, 0x00ad3d65804ebfac,
++        0x9fe40c77686ce797, 0x2c12f7666b862b9e, 0x5777832fdadc8ddb, 0x195963501887b263,
 +    ]];
 +    let bytes =
 +        |lanes: &[u64]| -> Vec<u8> { lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect() };

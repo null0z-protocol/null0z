@@ -248,8 +248,9 @@ has to be in before genesis.
    Built 2026-12-09 on the owner's word: `s` is drawn from the seed with the spend keys (`keys::Spend::enroll`),
    its commitment is the owner tag's last part and is inside a transparent address's `other`, and the spend
    circuit takes it in the tag's last block with no row more (`crates/proof`, `an_owner_tag_binds_its_enroll_secret`).
-   Every address changed with it. Not built: any proof version that takes `s`, and the same part in the binary
-   prover's payment circuit, whose test vectors are the old tags'.
+   Every address changed with it. The binary prover's payment circuit has the part too, every input's linked
+   to the first's, and gives this crate's new tags, leaves and root (vectors made again from `crates/hash`).
+   Not built: any proof version that takes `s`.
 2. **A number at every place a primitive is used**, so that a new one is a new number and old data still
    reads. By place:
 

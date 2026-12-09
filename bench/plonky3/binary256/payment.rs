@@ -5,7 +5,7 @@
 //!
 //! ```text
 //!     nk_cm = hash(nk_cm, nk)
-//!     owner = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index)
+//!     owner = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index, enroll_cm)
 //!     inner = hash(inner, owner, r, no lock)
 //!     cm    = hash(cm, value, rho, inner)
 //!     root  = the tree's, from the leaf cm up 40 levels of pair(node, left, right)
@@ -50,7 +50,7 @@ const PIECES: usize = 24 / ROUNDS;
 /// The parts of each hash, in bytes: `nk_cm`, the owner tag, `inner`, `cm` and an output's `rho`.
 const HASHES: [&[usize]; 5] = [
     &[64],
-    &[2592, 64, 64, 4],
+    &[2592, 64, 64, 4, 64],
     &[64, 64, 105],
     &[8, 64, 64],
     &[64, 4],
@@ -93,6 +93,8 @@ pub struct Input {
     pub slh_dsa: Vec<u8>,
     /// The address's index.
     pub index: u32,
+    /// What the owner tag holds of the wallet's enroll secret, which no spend uses.
+    pub enroll_cm: [u8; 64],
     /// The nullifier key.
     pub nk: [u8; 64],
     /// The note's randomness.
@@ -449,6 +451,7 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
                 places.dummy(note, Port::Input(2), 0),
             ),
             (places.input(0, 1).part(1).start, owner.part(1).start),
+            (places.input(0, 1).part(4).start, owner.part(4).start),
             (places.input(0, 0).part(0).start, nk_cm.part(0).start),
         ];
         links.extend(
@@ -722,7 +725,13 @@ fn witness_with<const N: usize>(
             let index = note.index.to_le_bytes().to_vec();
             let owner = hashed(
                 1,
-                vec![note.ml_dsa.clone(), note.slh_dsa.clone(), nk_cm, index],
+                vec![
+                    note.ml_dsa.clone(),
+                    note.slh_dsa.clone(),
+                    nk_cm,
+                    index,
+                    note.enroll_cm.to_vec(),
+                ],
                 &mut made[item + 3],
             );
             let paid_to = note.owner.map_or(owner.clone(), |owner| owner.to_vec());

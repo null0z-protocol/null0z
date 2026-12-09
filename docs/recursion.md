@@ -705,7 +705,22 @@ the 2.3 x 10^9 the merge was sized for: about 0.9 s a merge, and it no longer de
 circuit is. A block of 300 payments would carry 1.6 MB of settlings and cost a node 18 s on one thread to
 settle (a second or two on sixteen), before the walk is made smaller.
 
-Not built: the first part as a circuit; the settlings carried up a tree of merges and bound into the block's
+### The first part as a circuit: the rounds (2026-12-09)
+
+A start on it: `gadgets/rounds.rs`, the rounds of a product sumcheck as `reduce` runs them. A round takes
+the polynomial at 0 and at infinity and a challenge `r`, and the claim after is
+`q0 + r (running + q_inf + r q_inf)`: two products in GF(2^320), the sums by links. The first claim, the
+messages, the challenges and the last claim are left free for the transcript's part and the rest to link to.
+Tested at 27 rounds against the verifier's own arithmetic (`extrapolate_01inf`), proved and verified; any
+changed word of the free values breaks a link.
+
+It uses the whole 320-bit product (`Mul320`), which is 32,768 committed bits a product, not the 16,384 of
+the thirteen 64-bit products the estimate took. At that rate the first part is 55,203 x 32,768 + 6,600 x
+65,536 = 2.2 x 10^9 bits: the estimate's size and its 1.5 s, not the 0.9 s said above. The 0.9 s holds
+only with the 64-bit form, which is the next change to this circuit.
+
+Not built: the rest of the first part (the transcript's permutations and the squeeze of each challenge from
+it, the commitment's opening, the folds); the settlings carried up a tree of merges and bound into the block's
 statement; whether a merge's own verifier is settled the same way or walked inside the next merge; the
 block rule.
 

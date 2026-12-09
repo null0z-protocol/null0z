@@ -635,3 +635,51 @@ With 1 and 2 the signed payment's verifier would be near the unsigned one's; wit
 toward the estimate. Until then the capacity figures in `spec.md` (4.9 KB a payment, 3,800 a block) rest on a
 merge that has not been shown to fit.
 
+### Measured, where the counts above were reckoned (2026-12-09)
+
+The counts above reckon a multiplication or two a row and one a linked word. The prover's own counter
+(`--features count`) says what the verifier of the signed spend really did, and it was far more: the tables
+it built, not the rows it walked.
+
+| The signed spend's verifier, hidden proof | Multiplications | Permutations | Time, one thread |
+|---|---|---|---|
+| As it stood after the small kinds | 8,576,714 | 76,518 | 189 ms |
+| The links bound by a digest taken once, not hashed for each proof | 8.58 million | 6,600 | |
+| A linked word's weight from two short tables, not one over every word | 4.38 million | 6,600 | |
+| A kind's walk with a weight a word and a bit, not a table a slot | 3.11 million | 6,600 | |
+| Free rows summed with no product, a column worked out when read | 1.76 million | 6,600 | |
+| The links' weights built once for constants and words | 1,501,496 | 6,600 | 64 ms |
+
+What each was: 70 thousand permutations bound the 204 thousand links into every proof's transcript (a
+`Wiring` now keeps its digest); the links' sum built a table of four million word weights to read 390
+thousand of them; a kind's walk built two tables of its `2^k` slots, and a hidden kind is padded with free
+rows to twice its size, each of which was walked. None of this changed a proof's bytes except the transcript's
+binding of the wiring, and the prover's work is as it was. A distinct kind is also walked once now wherever
+it stands (the pieces' kind stood in four bins), and a hash's part of whole lanes at a lane's place is read
+where it is with no rows (`sponge::whole`): 256 thousand distinct rows.
+
+Of the 1.5 million left, about 55 thousand are the sumchecks, the mask and the opening, which the circuit's
+shape does not move; some 650 thousand are the links (their 2^18 weights, and a product a linked word); the
+rest is the walk. At the estimate's rates (16,384 bits a multiplication, 65,536 a permutation, 2.3 x 10^9 bits
+in 1.5 s) this verifier is 2.5 x 10^10 bits: 11 times the estimate, some 16 s a merge, 18 merges a block from
+one desktop where the plan wants hundreds. Before these changes it was 1.5 x 10^11 bits.
+
+What is left to take, in the order of its size:
+
+1. **Links by rule.** Nearly every link is one of a family over a power of two of copies. A family's sum is a
+   product over the bits of the copy's number, so the 650 thousand become a few thousand.
+2. **The walk.** 256 thousand rows of which the largest kinds are the payment's own packing (44 thousand, the
+   hash format's matter), the rooted butterflies (41 thousand), the hints' places (24 thousand) and the
+   butterflies with a root given (25 thousand).
+3. **Not walking it in the merge at all.** The walk and the links' sum are the only parts of the verifier that
+   read the circuit, and they are functions of the public circuit at the proof's points. A merge can leave
+   both out: it checks the sumchecks and the opening (55 thousand multiplications, 6,600 permutations, under
+   the estimate) and gives out, as public values, the points and what it took the two sums to be. A node then
+   works the two sums out itself for each payment in a block, which is what its 64 ms mostly is. That costs a
+   block the points (some 150 field elements a payment, 6 KB) and a node tens of milliseconds a payment on
+   one thread, and it needs no new proof system. With 1 and 2 done the node's part is smaller still.
+
+Provisional choice: 3, with 1 and 2 to make the node's part cheap. It keeps the merge near the estimate
+whatever the signature's circuit costs, at the price of a larger block and a node that does more than check
+one proof. Not built.
+

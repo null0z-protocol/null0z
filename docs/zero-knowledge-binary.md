@@ -507,3 +507,10 @@ balance) is not in these figures.
    its sixteen would stand with none passed over, is told by a link how many the copies before passed over,
    and tells the next. Sixteen copies an entry, 4,729 gates a copy where the whole was 57,955. The verifier
    walks 311 thousand rows; its 0.21 s did not move, so the rows are no longer what its time is.
+
+   The verifier itself (2026-12-09). Counted with `--features count`, the spend's verifier did 8.6 million
+   field multiplications and 76 thousand permutations, nearly all of them tables it built and the links it
+   hashed for every proof. With the wiring's digest kept, short tables, free rows summed with no product and
+   each distinct kind walked once it does 1.5 million and 6,600, and verifies in 64 ms on one thread where
+   it took 189 (and 820 this morning). `recursion.md`, "Measured, where the counts above were reckoned", has
+   each step and what it means for the merge.

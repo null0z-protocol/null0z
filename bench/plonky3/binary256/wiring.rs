@@ -15,7 +15,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use p3_field::PrimeCharacteristicRing;
+use p3_keccak::Shake256Hash;
 use p3_multilinear_util::poly::Poly;
+use p3_symmetric::CryptographicHasher;
 use p3_util::log2_ceil_usize;
 use thiserror::Error;
 
@@ -58,12 +60,21 @@ impl Link {
 }
 
 /// The links of one block, holding in every block of a batch. The default has none.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Wiring {
     /// Instances per block, as a power of two.
     log_block: usize,
-    /// The links, in the order the transcript binds them.
+    /// The links, in the order the digest binds them.
     links: Vec<Link>,
+    /// SHAKE256 of the block's size and the links, taken once: what a transcript binds, so that who checks a
+    /// proof does not hash the links for each.
+    digest: [u8; 64],
+}
+
+impl Default for Wiring {
+    fn default() -> Self {
+        Self::new(0, Vec::new())
+    }
 }
 
 /// Why a wiring cannot be proved or is rejected.
@@ -97,8 +108,25 @@ pub enum WiringError {
 impl Wiring {
     /// The links of blocks of `2^log_block` instances.
     #[must_use]
-    pub const fn new(log_block: usize, links: Vec<Link>) -> Self {
-        Self { log_block, links }
+    pub fn new(log_block: usize, links: Vec<Link>) -> Self {
+        let mut wiring = Self {
+            log_block,
+            links,
+            digest: [0; 64],
+        };
+        wiring.digest = wiring.hashed();
+        wiring
+    }
+
+    /// The digest of the wiring as numbers.
+    fn hashed(&self) -> [u8; 64] {
+        let bytes: Vec<u8> = self.numbers().flat_map(u64::to_be_bytes).collect();
+        Shake256Hash.hash_slice(&bytes)
+    }
+
+    /// What a transcript binds of the wiring.
+    pub(crate) const fn digest(&self) -> &[u8; 64] {
+        &self.digest
     }
 
     /// The same links for the padded circuit (`Circuit::padded`), the circuit given as it was before.
@@ -113,6 +141,7 @@ impl Wiring {
                 .padded_at(log_bits, *word)
                 .expect("a word of the circuit");
         }
+        self.digest = self.hashed();
         self
     }
 
@@ -152,7 +181,7 @@ impl Wiring {
     }
 
     /// The wiring as numbers, for the transcript to bind.
-    pub(crate) fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
+    fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
         let links = self.links.iter().flat_map(|l| {
             let words = l
                 .words
@@ -210,25 +239,36 @@ impl Wiring {
         weights
     }
 
-    /// The word weights' multilinear extension at a point over the block's words.
+    /// The word weights' multilinear extension at a point over the block's words, `eq` the links' weights.
     ///
     /// The point's equality table is a product of one over the slots and one over an instance's words,
     /// so the work is linear in the slots, the words of one instance and the links.
-    pub(crate) fn evaluate(&self, link_point: &[Challenge], point: &[Challenge]) -> Challenge {
+    pub(crate) fn evaluate(&self, eq: &[Challenge], point: &[Challenge]) -> Challenge {
         let (slot_point, word_point) = point.split_at(self.log_block);
+        // A word's weight is a product of one over its high bits and one over its low: two short tables
+        // and a product a linked word, where one table over the words is a product a word of the instance.
+        let (high_point, low_point) = word_point.split_at(word_point.len() / 2);
         let slots = Poly::new_from_point(slot_point, Challenge::ONE);
-        let words = Poly::new_from_point(word_point, Challenge::ONE);
-        let at = |(slot, word): BlockWord| slots.as_slice()[slot] * words.as_slice()[word];
-        let eq = Poly::new_from_point(link_point, Challenge::ONE);
+        let high = Poly::new_from_point(high_point, Challenge::ONE);
+        let low = Poly::new_from_point(low_point, Challenge::ONE);
+        let at = |(slot, word): BlockWord| {
+            let weight = high.as_slice()[word >> low_point.len()]
+                * low.as_slice()[word & ((1 << low_point.len()) - 1)];
+            if self.log_block == 0 {
+                weight
+            } else {
+                slots.as_slice()[slot] * weight
+            }
+        };
         self.links
             .iter()
-            .zip(eq.as_slice())
+            .zip(eq)
             .map(|(link, &e)| e * link.words.iter().map(|&w| at(w)).sum::<Challenge>())
             .sum()
     }
 
     /// What the weighed sums must add up to: each link's constant at the skip coordinate, by the link's weight.
-    pub(crate) fn target(&self, link_point: &[Challenge], skip: Challenge) -> Challenge {
+    pub(crate) fn target(&self, eq: &[Challenge], skip: Challenge) -> Challenge {
         let lagrange = lagrange_weights(skip, SKIP_SIZE);
         let at = |constant: u64| -> Challenge {
             (0..SKIP_SIZE)
@@ -236,10 +276,9 @@ impl Wiring {
                 .map(|v| lagrange[v])
                 .sum()
         };
-        let eq = Poly::new_from_point(link_point, Challenge::ONE);
         self.links
             .iter()
-            .zip(eq.as_slice())
+            .zip(eq)
             .filter(|(link, _)| link.constant != 0)
             .map(|(link, &e)| e * at(link.constant))
             .sum()

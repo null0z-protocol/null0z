@@ -1415,10 +1415,10 @@ index 3fc892a..8f70322 100644
  }
 diff --git a/flock/src/circuit/composite.rs b/flock/src/circuit/composite.rs
 new file mode 100644
-index 0000000..76e3dea
+index 0000000..dbdd254
 --- /dev/null
 +++ b/flock/src/circuit/composite.rs
-@@ -0,0 +1,182 @@
+@@ -0,0 +1,218 @@
 +//! Composite circuits: copies of several kinds of small circuit in one instance, sharing one constant.
 +//!
 +//! The verifier walks each kind's gate list once, however many copies an instance holds.
@@ -1555,50 +1555,86 @@ index 0000000..76e3dea
 +    /// # Panics
 +    ///
 +    /// - A vector has the wrong length.
-+    pub(crate) fn local_form<V: Field>(&self, u: &[V], w: &[V], alpha: V) -> (V, V) {
-+        assert_eq!(u.len(), 1 << self.k_log, "one weight per row");
-+        assert_eq!(w.len(), u.len(), "one entry per slot");
-+        let (mut own, mut reads_a, mut reads_b) = (V::ZERO, V::ZERO, V::ZERO);
++    pub(crate) fn local_form<V: Field>(&self, u: [&[V]; 2], w: [&[V]; 2], alpha: V) -> (V, V) {
++        let words = 1 << (self.k_log - 6);
++        assert_eq!(
++            (u[0].len(), u[1].len()),
++            (words, 64),
++            "a weight a word, and one a bit of a word"
++        );
++        assert_eq!(
++            (w[0].len(), w[1].len()),
++            (words, 64),
++            "an entry a word, and one a bit of a word"
++        );
++        // Row `64 i + v` weighs `u[0][i] u[1][v]` and column `64 i + v` is `w[0][i] w[1][v]`. So a word's
++        // rows are summed by the second weight and the word taken by the first once, and a free row, which
++        // is its own column by its weight, is a sum with no product at all: what is left is a product a
++        // gate that reads a wire, where tables of the weights and the columns are two a slot.
++        let pairs: Vec<V> = u[1].iter().zip(w[1]).map(|(&u, &w)| u * w).collect();
++        let (mut own, mut free) = (V::zero_vec(words), V::zero_vec(words));
++        let (mut reads_a, mut reads_b) = (V::zero_vec(words), V::zero_vec(words));
 +
-+        // Each wire carries its combination of the copy's columns, and whether the constant is in it.
-+        let mut wires: Vec<(V, bool)> = Vec::with_capacity(self.gates.len());
++        // Each wire carries its combination of the copy's columns, and whether the constant is in it; a
++        // wire that is a slot is that column, worked out when first read.
++        const KNOWN: u32 = u32::MAX;
++        let mut wires: Vec<(V, bool, u32)> = Vec::with_capacity(self.gates.len());
++        let read = |wires: &mut Vec<(V, bool, u32)>, at: u32| -> (V, bool) {
++            let wire = &mut wires[at as usize];
++            if wire.2 != KNOWN {
++                let s = wire.2 as usize;
++                (wire.0, wire.2) = (w[0][s / 64] * w[1][s % 64], KNOWN);
++            }
++            (wire.0, wire.1)
++        };
 +        for &gate in &self.gates {
 +            let wire = match gate {
-+                Gate::Free(s) if s as usize == self.const_pos => (V::ZERO, true),
++                Gate::Free(s) if s as usize == self.const_pos => (V::ZERO, true, KNOWN),
 +                Gate::Free(s) => {
-+                    let s = s as usize;
-+                    own += u[s] * w[s];
-+                    reads_b += u[s];
-+                    (w[s], false)
++                    free[s as usize / 64] += pairs[s as usize % 64];
++                    reads_b[s as usize / 64] += u[1][s as usize % 64];
++                    (V::ZERO, false, s)
 +                }
 +                Gate::Xor(x, y) => {
-+                    let (x, y) = (wires[x as usize], wires[y as usize]);
-+                    (x.0 + y.0, x.1 ^ y.1)
++                    let (x, y) = (read(&mut wires, x), read(&mut wires, y));
++                    (x.0 + y.0, x.1 ^ y.1, KNOWN)
 +                }
 +                Gate::And(x, y, s) => {
-+                    let (x, y, s) = (wires[x as usize], wires[y as usize], s as usize);
-+                    own += u[s] * (x.0 + alpha * y.0);
++                    let (x, y, at) = (read(&mut wires, x), read(&mut wires, y), s as usize);
++                    own[at / 64] += u[1][at % 64] * (x.0 + alpha * y.0);
 +                    if x.1 {
-+                        reads_a += u[s];
++                        reads_a[at / 64] += u[1][at % 64];
 +                    }
 +                    if y.1 {
-+                        reads_b += u[s];
++                        reads_b[at / 64] += u[1][at % 64];
 +                    }
-+                    (w[s], false)
++                    (V::ZERO, false, s)
 +                }
 +                Gate::Copy(x, s) => {
-+                    let (x, s) = (wires[x as usize], s as usize);
-+                    own += u[s] * x.0;
++                    let (x, at) = (read(&mut wires, x), s as usize);
++                    own[at / 64] += u[1][at % 64] * x.0;
 +                    if x.1 {
-+                        reads_a += u[s];
++                        reads_a[at / 64] += u[1][at % 64];
 +                    }
-+                    reads_b += u[s];
-+                    (w[s], false)
++                    reads_b[at / 64] += u[1][at % 64];
++                    (V::ZERO, false, s)
 +                }
 +            };
 +            wires.push(wire);
 +        }
-+        (own, reads_a + alpha * reads_b)
++        // A word with nothing in it is left out.
++        let by_word = |sums: &[V], by: &dyn Fn(usize) -> V| -> V {
++            (0..words)
++                .filter(|&word| sums[word] != V::ZERO)
++                .map(|word| sums[word] * by(word))
++                .sum()
++        };
++        let own =
++            by_word(&own, &|word| u[0][word]) + by_word(&free, &|word| u[0][word] * w[0][word]);
++        (
++            own,
++            by_word(&reads_a, &|word| u[0][word]) + alpha * by_word(&reads_b, &|word| u[0][word]),
++        )
 +    }
 +}
 diff --git a/flock/src/circuit/mod.rs b/flock/src/circuit/mod.rs
@@ -6016,10 +6052,10 @@ index 0000000..1f9cd7f
 +}
 diff --git a/flock/src/gadgets/sponge.rs b/flock/src/gadgets/sponge.rs
 new file mode 100644
-index 0000000..486eaa6
+index 0000000..d48cd28
 --- /dev/null
 +++ b/flock/src/gadgets/sponge.rs
-@@ -0,0 +1,407 @@
+@@ -0,0 +1,433 @@
 +//! The coin's `hash` of parts of fixed length: TupleHash256 with 512 bits out, from the state after its name.
 +//!
 +//! The message is each part behind its length, then the output's length and the padding. Its fixed bytes are
@@ -6111,11 +6147,17 @@ index 0000000..486eaa6
 +}
 +
 +/// The circuit that moves parts to their places in a frame.
++/// Whether a part of `bytes` at byte `start` of the message is whole lanes at a lane's place.
++const fn whole(start: usize, bytes: usize) -> bool {
++    start % 8 == 0 && bytes % 8 == 0
++}
++
 +fn pack_of(parts: &[usize], (starts, fixed): &Frame) -> Circuit {
 +    let bits: Vec<usize> = parts.iter().map(|&part| 8 * part).collect();
 +    let mut c = Builder::new(&bits, &[8 * fixed.len()]);
 +    for (port, (&start, &bits)) in starts.iter().zip(&bits).enumerate() {
-+        for bit in 0..bits {
++        // A part of whole lanes at a lane's place is read where it is: no rows move it.
++        for bit in 0..if whole(start, bits / 8) { 0 } else { bits } {
 +            let wire = c.input(port)[bit];
 +            c.output(0, 8 * start + bit, wire);
 +        }
@@ -6218,17 +6260,23 @@ index 0000000..486eaa6
 +/// The place is not a hash's.
 +#[must_use]
 +pub fn links_at(place: &Place<'_>, parts: &[usize], slot: usize, start: &[u64; 25]) -> Vec<Link> {
-+    links_of(place, &layout(parts).1, slot, start)
++    links_of(place, parts, &layout(parts), slot, start)
 +}
 +
 +/// As [`links_at`] for SHAKE256 of the parts one after another.
 +#[must_use]
 +pub fn links_plain(place: &Place<'_>, parts: &[usize], slot: usize) -> Vec<Link> {
-+    links_of(place, &plain(parts).1, slot, &[0; 25])
++    links_of(place, parts, &plain(parts), slot, &[0; 25])
 +}
 +
 +/// The links of a hash whose message's fixed bytes are `fixed`.
-+fn links_of(place: &Place<'_>, fixed: &[u8], slot: usize, start: &[u64; 25]) -> Vec<Link> {
++fn links_of(
++    place: &Place<'_>,
++    parts: &[usize],
++    (starts, fixed): &Frame,
++    slot: usize,
++    start: &[u64; 25],
++) -> Vec<Link> {
 +    let (pieces, packed) = (place.pieces, place.packed);
 +    let word = |c: &Circuit, port| c.port(port).expect("a hash's circuit").start;
 +    let (state_in, constants, state_out) = (
@@ -6238,6 +6286,20 @@ index 0000000..486eaa6
 +    );
 +    let message = word(packed.kind(), Port::Output(0));
 +    let fixed = lanes(fixed);
++    // Each lane of the message where the packing put it, or where the part it is of came in.
++    let mut message: Vec<usize> = (message..message + fixed.len()).collect();
++    for (part, &at) in starts.iter().enumerate() {
++        let port = packed
++            .kind()
++            .port(Port::Input(part))
++            .expect("a part of the hash");
++        if whole(at, parts[part]) {
++            message[at / 8..][..port.len()]
++                .iter_mut()
++                .zip(port)
++                .for_each(|(lane, word)| *lane = word);
++        }
++    }
 +    let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(place.first + i, word)) };
 +    let mut links = Vec::new();
 +    for i in 0..fixed.len() / RATE * PIECES {
@@ -6257,7 +6319,7 @@ index 0000000..486eaa6
 +            }
 +            if i % PIECES == 0 && lane < RATE {
 +                let at = RATE * block + lane;
-+                words.push((slot, packed.word(place.copy, message + at)));
++                words.push((slot, packed.word(place.copy, message[at])));
 +                constant ^= fixed[at];
 +            }
 +            links.push(Link { words, constant });
@@ -9536,7 +9598,7 @@ index 02d6d1b..696aace 100644
 +    }
 +}
 diff --git a/flock/src/lincheck/transcript.rs b/flock/src/lincheck/transcript.rs
-index 0a1a420..220d135 100644
+index 0a1a420..0dcecd3 100644
 --- a/flock/src/lincheck/transcript.rs
 +++ b/flock/src/lincheck/transcript.rs
 @@ -11,6 +11,7 @@ use p3_challenger::{CanObserve, CanSample};
@@ -9574,8 +9636,8 @@ index 0a1a420..220d135 100644
 +    log_block: usize,
 +    /// Coordinates drawn for the wiring's links.
 +    wire_coordinates: usize,
-+    /// The wiring as numbers.
-+    wiring: Vec<u64>,
++    /// The wiring's digest.
++    wiring: [u8; 64],
  }
  
  impl LincheckShape {
@@ -9591,7 +9653,7 @@ index 0a1a420..220d135 100644
              region_bits: public.region_bits(),
 +            log_block: wiring.log_block(),
 +            wire_coordinates: wiring.coordinates(),
-+            wiring: wiring.numbers().collect(),
++            wiring: *wiring.digest(),
          }
      }
  
@@ -9624,16 +9686,15 @@ index 0a1a420..220d135 100644
          steps.push(algebra(Kind::Challenge, ALPHA, Length::Scalar));
          // Each round sends q(0) and q(inf), then draws its challenge.
          for _ in 0..self.rounds() {
-@@ -134,6 +159,8 @@ impl LincheckShape {
+@@ -134,6 +159,7 @@ impl LincheckShape {
          {
              separator.instance(&(value as u64).to_be_bytes());
          }
-+        let wiring: Vec<u8> = self.wiring.iter().flat_map(|n| n.to_be_bytes()).collect();
-+        separator.instance(&wiring);
++        separator.instance(&self.wiring);
          separator.instance(&self.statement);
          separator.instance(&self.values);
          separator
-@@ -160,7 +187,8 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> ProverTranscript<'a, C> {
+@@ -160,7 +186,8 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> ProverTranscript<'a, C> {
          point: &QuirkyPoint,
          evals: [Challenge; 3],
          ports: usize,
@@ -9643,7 +9704,7 @@ index 0a1a420..220d135 100644
          let coordinates: Vec<Challenge> = point.coordinates().collect();
          let _ = self
              .state
-@@ -177,11 +205,20 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> ProverTranscript<'a, C> {
+@@ -177,11 +204,20 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> ProverTranscript<'a, C> {
                  .map(|c| c.into_inner())
                  .collect()
          };
@@ -9665,7 +9726,7 @@ index 0a1a420..220d135 100644
      }
  
      /// Bind one round's `q(0)` and `q(inf)`, then draw its challenge.
-@@ -235,7 +272,8 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> VerifierTranscript<'a, C> {
+@@ -235,7 +271,8 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> VerifierTranscript<'a, C> {
          point: &QuirkyPoint,
          evals: [Challenge; 3],
          ports: usize,
@@ -9675,7 +9736,7 @@ index 0a1a420..220d135 100644
          let coordinates: Vec<Challenge> = point.coordinates().collect();
          self.state
              .observe_extensions::<Val, Challenge, Codec>(POINT, &coordinates)?;
-@@ -250,11 +288,20 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> VerifierTranscript<'a, C> {
+@@ -250,11 +287,20 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> VerifierTranscript<'a, C> {
                  .map(|c| c.into_inner())
                  .collect()
          };
@@ -9698,7 +9759,7 @@ index 0a1a420..220d135 100644
  
      /// Bind one round's `q(0)` and `q(inf)`, then draw its challenge.
 diff --git a/flock/src/lincheck/verifier.rs b/flock/src/lincheck/verifier.rs
-index 1d32685..8a83496 100644
+index 1d32685..0d0a2dc 100644
 --- a/flock/src/lincheck/verifier.rs
 +++ b/flock/src/lincheck/verifier.rs
 @@ -11,35 +11,41 @@ use tracing::instrument;
@@ -9748,7 +9809,7 @@ index 1d32685..8a83496 100644
      if proof.rounds.len() != rounds {
          return Err(LincheckError::RoundCount {
              expected: rounds,
-@@ -53,19 +59,24 @@ where
+@@ -53,19 +59,28 @@ where
          });
      }
      let mut transcript = VerifierTranscript::new(challenger, &shape);
@@ -9769,13 +9830,17 @@ index 1d32685..8a83496 100644
      if let Some((&skip, region)) = ports.split_first() {
          running += alpha_4 * public.evaluate(outer, skip, region);
      }
-+    if let Some((&skip, link_point)) = wires.split_first() {
-+        running += alpha_5 * wiring.target(link_point, skip);
++    // The links' weights, once for their constants and their words.
++    let links = wires
++        .split_first()
++        .map(|(_, link_point)| Poly::new_from_point(link_point, Challenge::ONE));
++    if let (Some(&skip), Some(links)) = (wires.first(), &links) {
++        running += alpha_5 * wiring.target(links.as_slice(), skip);
 +    }
      let mut point = Vec::with_capacity(rounds);
      for &[q0, q_inf] in &proof.rounds {
          let r = transcript.round([q0, q_inf]);
-@@ -74,42 +85,100 @@ where
+@@ -74,42 +89,107 @@ where
      }
      let skip = transcript.slices(&proof.slices)?;
  
@@ -9825,11 +9890,9 @@ index 1d32685..8a83496 100644
          });
 -    if running != form + alpha_sq * c_term + alpha_cube * pin_term + alpha_4 * port_term {
 +    let instance = form + alpha_sq * c_term + alpha_cube * pin_term + alpha_4 * port_term;
-+    let wire_term = wires
-+        .split_first()
-+        .map_or(Challenge::ZERO, |(&skip, link_point)| {
-+            wiring.evaluate(link_point, block_point) * interpolate(skip, s)
-+        });
++    let wire_term = links.map_or(Challenge::ZERO, |links| {
++        wiring.evaluate(links.as_slice(), block_point) * interpolate(wires[0], s)
++    });
 +    if running != Point::eval_eq(slot, slot_point) * instance + alpha_5 * wire_term {
          transcript.abort();
          return Err(LincheckError::FinalCheck);
@@ -9855,15 +9918,24 @@ index 1d32685..8a83496 100644
 +    constant: Challenge,
 +) -> Challenge {
 +    let lagrange = lagrange_weights(zerocheck.skip, SKIP_SIZE);
-+    let kind = |kind: &Circuit, log_copies: usize, first_word: usize| {
++    // A kind's walk reads the last variables alone, so it is the same wherever the kind stands: taken once.
++    let mut walked: Vec<([u8; 64], (Challenge, Challenge))> = Vec::new();
++    let mut kind = |kind: &Circuit, log_copies: usize, first_word: usize| {
 +        let local = kind.k_log() - K_SKIP;
 +        let prefix = inner.len() - local - log_copies;
-+        let u = zerocheck.eq_weights(local);
-+        let w: Vec<Challenge> = Poly::new_from_point(&point[prefix + log_copies..], Challenge::ONE)
-+            .iter()
-+            .flat_map(|&e| s.iter().map(move |&v| e * v))
-+            .collect();
-+        let (own, reads) = kind.local_form(&u, &w, alpha);
++        let known = walked.iter().find(|(digest, _)| digest == kind.digest());
++        let (own, reads) = known.map_or_else(
++            || {
++                let rest = &zerocheck.rest[zerocheck.rest.len() - local..];
++                let u = Poly::new_from_point(rest, Challenge::ONE);
++                let w = Poly::new_from_point(&point[prefix + log_copies..], Challenge::ONE);
++                kind.local_form([u.as_slice(), &lagrange], [w.as_slice(), s], alpha)
++            },
++            |&(_, form)| form,
++        );
++        if known.is_none() {
++            walked.push((*kind.digest(), (own, reads)));
++        }
 +        let copies = prefix..prefix + log_copies;
 +        let at = first_word >> (local + log_copies);
 +        eq_at(&inner[..prefix], at)
@@ -10787,10 +10859,10 @@ index c7aaa80..c4987ee 100644
 +}
 diff --git a/flock/src/wiring/mod.rs b/flock/src/wiring/mod.rs
 new file mode 100644
-index 0000000..cfa9bac
+index 0000000..8b3dbc9
 --- /dev/null
 +++ b/flock/src/wiring/mod.rs
-@@ -0,0 +1,247 @@
+@@ -0,0 +1,286 @@
 +//! Wires between the instances of a batch: words whose XOR is a constant, the same in every block of instances.
 +//!
 +//! A block is `2^log_block` consecutive instances; a link names words of its instances and the constant they XOR to.
@@ -10808,7 +10880,9 @@ index 0000000..cfa9bac
 +use alloc::vec::Vec;
 +
 +use p3_field::PrimeCharacteristicRing;
++use p3_keccak::Shake256Hash;
 +use p3_multilinear_util::poly::Poly;
++use p3_symmetric::CryptographicHasher;
 +use p3_util::log2_ceil_usize;
 +use thiserror::Error;
 +
@@ -10851,12 +10925,21 @@ index 0000000..cfa9bac
 +}
 +
 +/// The links of one block, holding in every block of a batch. The default has none.
-+#[derive(Clone, Debug, Default, PartialEq, Eq)]
++#[derive(Clone, Debug, PartialEq, Eq)]
 +pub struct Wiring {
 +    /// Instances per block, as a power of two.
 +    log_block: usize,
-+    /// The links, in the order the transcript binds them.
++    /// The links, in the order the digest binds them.
 +    links: Vec<Link>,
++    /// SHAKE256 of the block's size and the links, taken once: what a transcript binds, so that who checks a
++    /// proof does not hash the links for each.
++    digest: [u8; 64],
++}
++
++impl Default for Wiring {
++    fn default() -> Self {
++        Self::new(0, Vec::new())
++    }
 +}
 +
 +/// Why a wiring cannot be proved or is rejected.
@@ -10890,8 +10973,25 @@ index 0000000..cfa9bac
 +impl Wiring {
 +    /// The links of blocks of `2^log_block` instances.
 +    #[must_use]
-+    pub const fn new(log_block: usize, links: Vec<Link>) -> Self {
-+        Self { log_block, links }
++    pub fn new(log_block: usize, links: Vec<Link>) -> Self {
++        let mut wiring = Self {
++            log_block,
++            links,
++            digest: [0; 64],
++        };
++        wiring.digest = wiring.hashed();
++        wiring
++    }
++
++    /// The digest of the wiring as numbers.
++    fn hashed(&self) -> [u8; 64] {
++        let bytes: Vec<u8> = self.numbers().flat_map(u64::to_be_bytes).collect();
++        Shake256Hash.hash_slice(&bytes)
++    }
++
++    /// What a transcript binds of the wiring.
++    pub(crate) const fn digest(&self) -> &[u8; 64] {
++        &self.digest
 +    }
 +
 +    /// The same links for the padded circuit (`Circuit::padded`), the circuit given as it was before.
@@ -10906,6 +11006,7 @@ index 0000000..cfa9bac
 +                .padded_at(log_bits, *word)
 +                .expect("a word of the circuit");
 +        }
++        self.digest = self.hashed();
 +        self
 +    }
 +
@@ -10945,7 +11046,7 @@ index 0000000..cfa9bac
 +    }
 +
 +    /// The wiring as numbers, for the transcript to bind.
-+    pub(crate) fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
++    fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
 +        let links = self.links.iter().flat_map(|l| {
 +            let words = l
 +                .words
@@ -11003,25 +11104,36 @@ index 0000000..cfa9bac
 +        weights
 +    }
 +
-+    /// The word weights' multilinear extension at a point over the block's words.
++    /// The word weights' multilinear extension at a point over the block's words, `eq` the links' weights.
 +    ///
 +    /// The point's equality table is a product of one over the slots and one over an instance's words,
 +    /// so the work is linear in the slots, the words of one instance and the links.
-+    pub(crate) fn evaluate(&self, link_point: &[Challenge], point: &[Challenge]) -> Challenge {
++    pub(crate) fn evaluate(&self, eq: &[Challenge], point: &[Challenge]) -> Challenge {
 +        let (slot_point, word_point) = point.split_at(self.log_block);
++        // A word's weight is a product of one over its high bits and one over its low: two short tables
++        // and a product a linked word, where one table over the words is a product a word of the instance.
++        let (high_point, low_point) = word_point.split_at(word_point.len() / 2);
 +        let slots = Poly::new_from_point(slot_point, Challenge::ONE);
-+        let words = Poly::new_from_point(word_point, Challenge::ONE);
-+        let at = |(slot, word): BlockWord| slots.as_slice()[slot] * words.as_slice()[word];
-+        let eq = Poly::new_from_point(link_point, Challenge::ONE);
++        let high = Poly::new_from_point(high_point, Challenge::ONE);
++        let low = Poly::new_from_point(low_point, Challenge::ONE);
++        let at = |(slot, word): BlockWord| {
++            let weight = high.as_slice()[word >> low_point.len()]
++                * low.as_slice()[word & ((1 << low_point.len()) - 1)];
++            if self.log_block == 0 {
++                weight
++            } else {
++                slots.as_slice()[slot] * weight
++            }
++        };
 +        self.links
 +            .iter()
-+            .zip(eq.as_slice())
++            .zip(eq)
 +            .map(|(link, &e)| e * link.words.iter().map(|&w| at(w)).sum::<Challenge>())
 +            .sum()
 +    }
 +
 +    /// What the weighed sums must add up to: each link's constant at the skip coordinate, by the link's weight.
-+    pub(crate) fn target(&self, link_point: &[Challenge], skip: Challenge) -> Challenge {
++    pub(crate) fn target(&self, eq: &[Challenge], skip: Challenge) -> Challenge {
 +        let lagrange = lagrange_weights(skip, SKIP_SIZE);
 +        let at = |constant: u64| -> Challenge {
 +            (0..SKIP_SIZE)
@@ -11029,10 +11141,9 @@ index 0000000..cfa9bac
 +                .map(|v| lagrange[v])
 +                .sum()
 +        };
-+        let eq = Poly::new_from_point(link_point, Challenge::ONE);
 +        self.links
 +            .iter()
-+            .zip(eq.as_slice())
++            .zip(eq)
 +            .filter(|(link, _)| link.constant != 0)
 +            .map(|(link, &e)| e * at(link.constant))
 +            .sum()

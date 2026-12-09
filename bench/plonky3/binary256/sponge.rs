@@ -89,11 +89,17 @@ pub fn pack_plain(parts: &[usize]) -> Circuit {
 }
 
 /// The circuit that moves parts to their places in a frame.
+/// Whether a part of `bytes` at byte `start` of the message is whole lanes at a lane's place.
+const fn whole(start: usize, bytes: usize) -> bool {
+    start % 8 == 0 && bytes % 8 == 0
+}
+
 fn pack_of(parts: &[usize], (starts, fixed): &Frame) -> Circuit {
     let bits: Vec<usize> = parts.iter().map(|&part| 8 * part).collect();
     let mut c = Builder::new(&bits, &[8 * fixed.len()]);
     for (port, (&start, &bits)) in starts.iter().zip(&bits).enumerate() {
-        for bit in 0..bits {
+        // A part of whole lanes at a lane's place is read where it is: no rows move it.
+        for bit in 0..if whole(start, bits / 8) { 0 } else { bits } {
             let wire = c.input(port)[bit];
             c.output(0, 8 * start + bit, wire);
         }
@@ -196,17 +202,23 @@ pub fn links(hash: &Circuit, parts: &[usize], slot: usize, start: &[u64; 25]) ->
 /// The place is not a hash's.
 #[must_use]
 pub fn links_at(place: &Place<'_>, parts: &[usize], slot: usize, start: &[u64; 25]) -> Vec<Link> {
-    links_of(place, &layout(parts).1, slot, start)
+    links_of(place, parts, &layout(parts), slot, start)
 }
 
 /// As [`links_at`] for SHAKE256 of the parts one after another.
 #[must_use]
 pub fn links_plain(place: &Place<'_>, parts: &[usize], slot: usize) -> Vec<Link> {
-    links_of(place, &plain(parts).1, slot, &[0; 25])
+    links_of(place, parts, &plain(parts), slot, &[0; 25])
 }
 
 /// The links of a hash whose message's fixed bytes are `fixed`.
-fn links_of(place: &Place<'_>, fixed: &[u8], slot: usize, start: &[u64; 25]) -> Vec<Link> {
+fn links_of(
+    place: &Place<'_>,
+    parts: &[usize],
+    (starts, fixed): &Frame,
+    slot: usize,
+    start: &[u64; 25],
+) -> Vec<Link> {
     let (pieces, packed) = (place.pieces, place.packed);
     let word = |c: &Circuit, port| c.port(port).expect("a hash's circuit").start;
     let (state_in, constants, state_out) = (
@@ -216,6 +228,20 @@ fn links_of(place: &Place<'_>, fixed: &[u8], slot: usize, start: &[u64; 25]) -> 
     );
     let message = word(packed.kind(), Port::Output(0));
     let fixed = lanes(fixed);
+    // Each lane of the message where the packing put it, or where the part it is of came in.
+    let mut message: Vec<usize> = (message..message + fixed.len()).collect();
+    for (part, &at) in starts.iter().enumerate() {
+        let port = packed
+            .kind()
+            .port(Port::Input(part))
+            .expect("a part of the hash");
+        if whole(at, parts[part]) {
+            message[at / 8..][..port.len()]
+                .iter_mut()
+                .zip(port)
+                .for_each(|(lane, word)| *lane = word);
+        }
+    }
     let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(place.first + i, word)) };
     let mut links = Vec::new();
     for i in 0..fixed.len() / RATE * PIECES {
@@ -235,7 +261,7 @@ fn links_of(place: &Place<'_>, fixed: &[u8], slot: usize, start: &[u64; 25]) -> 
             }
             if i % PIECES == 0 && lane < RATE {
                 let at = RATE * block + lane;
-                words.push((slot, packed.word(place.copy, message + at)));
+                words.push((slot, packed.word(place.copy, message[at])));
                 constant ^= fixed[at];
             }
             links.push(Link { words, constant });

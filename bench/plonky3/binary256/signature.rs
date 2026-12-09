@@ -102,6 +102,34 @@ impl Signature {
     /// Never: the kinds are fixed.
     #[must_use]
     pub fn new() -> Self {
+        let kinds = kinds();
+        // By size in a hidden proof, then by size, as a payment's kinds are.
+        let mut order: Vec<usize> = (0..kinds.len()).collect();
+        order.sort_by_key(|&kind| {
+            let (k_log, copies) = (kinds[kind].0.k_log(), kinds[kind].1);
+            core::cmp::Reverse(((k_log + 1).max(HIDDEN) + copies, k_log + copies))
+        });
+        let mut at = vec![0; kinds.len()];
+        order
+            .iter()
+            .enumerate()
+            .for_each(|(place, &kind)| at[kind] = place);
+        let circuit = Circuit::composite(order.iter().map(|&kind| kinds[kind].clone()).collect());
+        Self { circuit, at }
+    }
+
+    /// The check inside `circuit`, a composite that has the check's kinds at the parts `at`.
+    pub(super) fn within(circuit: &Circuit, at: Vec<usize>) -> Self {
+        Self {
+            circuit: circuit.clone(),
+            at,
+        }
+    }
+}
+
+/// The check's kinds, in the order [`Signature::part`] names them, each with its copies as a power of two.
+pub(super) fn kinds() -> Vec<(Circuit, usize)> {
+    {
         let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
         let permutations = K * L * BLOCKS
             + HASHES
@@ -121,21 +149,11 @@ impl Signature {
             (T1::circuit(), log(K)),
         ];
         kinds.extend(HASHES.iter().map(|parts| (sponge::pack_plain(parts), 0)));
-        // By size in a hidden proof, then by size, as a payment's kinds are.
-        let mut order: Vec<usize> = (0..kinds.len()).collect();
-        order.sort_by_key(|&kind| {
-            let (k_log, copies) = (kinds[kind].0.k_log(), kinds[kind].1);
-            core::cmp::Reverse(((k_log + 1).max(HIDDEN) + copies, k_log + copies))
-        });
-        let mut at = vec![0; kinds.len()];
-        order
-            .iter()
-            .enumerate()
-            .for_each(|(place, &kind)| at[kind] = place);
-        let circuit = Circuit::composite(order.iter().map(|&kind| kinds[kind].clone()).collect());
-        Self { circuit, at }
+        kinds
     }
+}
 
+impl Signature {
     /// The circuit.
     #[must_use]
     pub const fn circuit(&self) -> &Circuit {
@@ -311,6 +329,27 @@ impl Signature {
     /// the key's leaves a link broken.
     #[must_use]
     pub fn witness(&self, key: &[u8; KEY], id: &[u8; 64], signature: &[u8; SIGNATURE]) -> Witness {
+        let mut order: Vec<usize> = (0..self.at.len()).collect();
+        order.sort_by_key(|&kind| self.at[kind]);
+        let mut kinds: Vec<Option<Witness>> = self
+            .rows(key, id, signature)
+            .into_iter()
+            .map(Some)
+            .collect();
+        let sorted: Vec<Witness> = order
+            .iter()
+            .map(|&kind| kinds[kind].take().expect("each kind once"))
+            .collect();
+        Witness::composite(&self.circuit, &sorted)
+    }
+
+    /// Each kind's witness, in the order of [`kinds`].
+    pub(super) fn rows(
+        &self,
+        key: &[u8; KEY],
+        id: &[u8; 64],
+        signature: &[u8; SIGNATURE],
+    ) -> Vec<Witness> {
         let kind = |kind: usize| self.part(kind).kind();
         let (challenge, rest) = signature.split_at(64);
         let (response, hints) = rest.split_at(L * N * 20 / 8);
@@ -425,13 +464,6 @@ impl Signature {
                 write,
             ));
         }
-        let mut order: Vec<usize> = (0..kinds.len()).collect();
-        order.sort_by_key(|&kind| self.at[kind]);
-        let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();
-        let sorted: Vec<Witness> = order
-            .iter()
-            .map(|&kind| kinds[kind].take().expect("each kind once"))
-            .collect();
-        Witness::composite(&self.circuit, &sorted)
+        kinds
     }
 }

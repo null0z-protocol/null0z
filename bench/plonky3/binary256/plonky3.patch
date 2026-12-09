@@ -4285,10 +4285,10 @@ index 0000000..2e4b0c4
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
-index 0000000..748405d
+index 0000000..117a263
 --- /dev/null
 +++ b/flock/src/gadgets/payment.rs
-@@ -0,0 +1,734 @@
+@@ -0,0 +1,829 @@
 +//! A payment of `N` plain notes in and `N` out: the coin's spec, "Transaction and spend circuit", without the
 +//! signature (step 4).
 +//!
@@ -4326,6 +4326,7 @@ index 0000000..748405d
 +use super::keccak_rounds::{KeccakRounds, ROUNDS};
 +use super::lock::{self, Lock};
 +use super::merkle::{self, DIGEST, MerkleNode, MerklePath};
++use super::signature::{self, Signature};
 +use super::sponge::{self, Place};
 +use crate::Witness;
 +use crate::circuit::{Circuit, Part, Port};
@@ -4438,6 +4439,8 @@ index 0000000..748405d
 +    pub amounts: [usize; 3],
 +    /// The two hashes of `reveal`, four words each, then `not_before`.
 +    pub locks: core::ops::Range<usize>,
++    /// The transaction's id, which the spender signed, in a payment that checks the signature.
++    pub id: Option<core::ops::Range<usize>>,
 +}
 +
 +/// Where the permutations stand. The pieces are a kind for each power of two in their number, so that none is
@@ -4474,7 +4477,7 @@ index 0000000..748405d
 +/// The kinds of a payment, largest first as a composite wants them: the circuit of each with its copies, and
 +/// where each came to stand: the pieces' kinds, then the nodes, each hash's packing, the balance and the random
 +/// gates.
-+fn kinds<const N: usize>() -> (Vec<(Circuit, usize)>, Vec<usize>) {
++fn kinds<const N: usize>(signed: bool) -> (Vec<(Circuit, usize)>, Vec<usize>) {
 +    assert!(N.is_power_of_two(), "a power of two of notes");
 +    let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
 +    let mut kinds: Vec<(Circuit, usize)> = layout::<N>()
@@ -4489,6 +4492,9 @@ index 0000000..748405d
 +    kinds.push((Blind::circuit(), blind::LOG_COPIES));
 +    kinds.push((Dummy::circuit(), log(N)));
 +    kinds.push((Lock::circuit(), log(N)));
++    if signed {
++        kinds.extend(signature::kinds());
++    }
 +    let mut order: Vec<usize> = (0..kinds.len()).collect();
 +    // By size in a hidden proof, then by size: a small kind of many copies grows more there than a large one.
 +    order.sort_by_key(|&kind| {
@@ -4509,7 +4515,18 @@ index 0000000..748405d
 +/// `N` is not a power of two.
 +#[must_use]
 +pub fn circuit<const N: usize>() -> Circuit {
-+    Circuit::composite(kinds::<N>().0)
++    Circuit::composite(kinds::<N>(false).0)
++}
++
++/// The circuit of one payment with the check of its spender's signature over the transaction's id: what a
++/// spend proves. [`circuit`] is a payment's statement without it.
++///
++/// # Panics
++///
++/// `N` is not a power of two.
++#[must_use]
++pub fn signed<const N: usize>() -> Circuit {
++    Circuit::composite(kinds::<N>(true).0)
 +}
 +
 +/// The parts of a payment, and the place of each of its hashes.
@@ -4520,18 +4537,31 @@ index 0000000..748405d
 +    rest: Vec<&'a Part>,
 +    /// Each item's kind of pieces and its first permutation there.
 +    items: Vec<(usize, usize)>,
++    /// The part of each kind, in the order [`kinds`] makes them.
++    at: Vec<usize>,
++    /// The check of the signature, in a payment that has it.
++    check: Option<Signature>,
 +}
 +
 +impl<'a, const N: usize> Places<'a, N> {
 +    /// The parts of `payment`.
 +    fn of(payment: &'a Circuit) -> Self {
-+        let (at, (bins, items)) = (kinds::<N>().1, layout::<N>());
-+        let mut parts: Vec<&Part> = at.iter().map(|&place| &payment.parts()[place]).collect();
++        let (bins, items) = layout::<N>();
++        // A payment's own kinds are its pieces' and ten more; one with more has the check's.
++        let own = bins.len() + 10;
++        let at = kinds::<N>(payment.parts().len() > own).1;
++        let mut parts: Vec<&Part> = at[..own]
++            .iter()
++            .map(|&place| &payment.parts()[place])
++            .collect();
 +        let rest = parts.split_off(bins.len());
++        let check = (at.len() > own).then(|| Signature::within(payment, at[own..].to_vec()));
 +        Self {
 +            pieces: parts,
 +            rest,
 +            items,
++            at,
++            check,
 +        }
 +    }
 +
@@ -4751,6 +4781,18 @@ index 0000000..748405d
 +    // The two sides sum alike.
 +    let differs = balance.kind().port(Port::Output(0)).expect("a balance");
 +    links.extend(differs.map(|word| Link::fixed((slot, balance.word(0, word)), 0)));
++    // The signature is checked under the key the notes' owner tag is of: its seed, then the rest.
++    if let Some(check) = &places.check {
++        links.extend(check.links(slot));
++        let [seed, t1] = check.words().key;
++        links.extend(equal(slot, first_key.start, seed.start, seed.len()));
++        links.extend(equal(
++            slot,
++            first_key.start + seed.len(),
++            t1.start,
++            t1.len(),
++        ));
++    }
 +    links
 +}
 +
@@ -4770,12 +4812,13 @@ index 0000000..748405d
 +            .collect(),
 +        amounts: [N, 2 * N + 1, 2 * N + 2].map(|port| places.amount(port)),
 +        locks: places.lock(0, Port::Input(3), 0)..places.lock(0, Port::Input(3), 9),
++        id: places.check.as_ref().map(|check| check.words().id),
 +    }
 +}
 +
 +impl Statement {
-+    /// The statement's words in order: the root, each nullifier, each commitment, the three amounts, then the
-+    /// hashes of `reveal` and `not_before`.
++    /// The statement's words in order: the root, each nullifier, each commitment, the three amounts, the
++    /// hashes of `reveal` and `not_before`, then the transaction's id if the signature is checked.
 +    pub fn words(&self) -> impl Iterator<Item = usize> + '_ {
 +        let digests = self.nullifiers.iter().chain(&self.commitments);
 +        let digests = core::iter::once(&self.root).chain(digests);
@@ -4783,6 +4826,7 @@ index 0000000..748405d
 +            .flat_map(Clone::clone)
 +            .chain(self.amounts)
 +            .chain(self.locks.clone())
++            .chain(self.id.clone().into_iter().flatten())
 +    }
 +
 +    /// The links that make the statement public: each of its words fixed to its value, in the order of
@@ -4835,6 +4879,41 @@ index 0000000..748405d
 +    payments: &[Payment<N>],
 +    blinds: &[Blind],
 +    starts: &Starts,
++) -> Witness {
++    witness_with(payment, payments, blinds, starts, None)
++}
++
++/// The witness of one payment of [`signed`]: as [`witness`], with the first input's key's `signature` over the
++/// transaction `id`.
++///
++/// # Panics
++///
++/// As [`witness`], or the circuit does not check the signature.
++#[must_use]
++pub fn signed_witness<const N: usize>(
++    payment: &Circuit,
++    of: &Payment<N>,
++    blinds: &[Blind],
++    starts: &Starts,
++    id: &[u8; 64],
++    signature: &[u8; signature::SIGNATURE],
++) -> Witness {
++    witness_with(
++        payment,
++        core::slice::from_ref(of),
++        blinds,
++        starts,
++        Some((id, signature)),
++    )
++}
++
++/// The witness of [`witness`], with the signature's check if the circuit has it.
++fn witness_with<const N: usize>(
++    payment: &Circuit,
++    payments: &[Payment<N>],
++    blinds: &[Blind],
++    starts: &Starts,
++    signature: Option<(&[u8; 64], &[u8; signature::SIGNATURE])>,
 +) -> Witness {
 +    let places = Places::<N>::of(payment);
 +    let (nodes, piece) = (places.nodes(), places.pieces[0].kind());
@@ -5012,12 +5091,28 @@ index 0000000..748405d
 +        &locks,
 +        &locks[0],
 +    ));
++    if let Some((id, signature)) = signature {
++        let check = places
++            .check
++            .as_ref()
++            .expect("a payment that checks the signature");
++        assert_eq!(payments.len(), 1, "one signed payment");
++        let key = payments[0].inputs[0]
++            .ml_dsa
++            .as_slice()
++            .try_into()
++            .expect("a key's length");
++        kinds.extend(check.rows(key, id, signature));
++    }
 +    // In the order of the circuit's parts.
 +    let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();
-+    let at = self::kinds::<N>().1;
-+    let ordered: Vec<Witness> = (0..at.len())
++    let ordered: Vec<Witness> = (0..places.at.len())
 +        .map(|place| {
-+            let kind = at.iter().position(|&of| of == place).expect("a part");
++            let kind = places
++                .at
++                .iter()
++                .position(|&of| of == place)
++                .expect("a part");
 +            kinds[kind].take().expect("each part once")
 +        })
 +        .collect();
@@ -5025,10 +5120,10 @@ index 0000000..748405d
 +}
 diff --git a/flock/src/gadgets/signature.rs b/flock/src/gadgets/signature.rs
 new file mode 100644
-index 0000000..50488eb
+index 0000000..761d6ec
 --- /dev/null
 +++ b/flock/src/gadgets/signature.rs
-@@ -0,0 +1,437 @@
+@@ -0,0 +1,469 @@
 +//! ML-DSA-87's check of a signature (FIPS 204, algorithms 7 and 8) as one composite circuit: the matrix from
 +//! the key's seed, the key's and the message's hashes, the challenge, `A z - c t` through the transform, the
 +//! hints, and the hash that must come back to the challenge. The signature the coin's spend proof checks
@@ -5133,6 +5228,34 @@ index 0000000..50488eb
 +    /// Never: the kinds are fixed.
 +    #[must_use]
 +    pub fn new() -> Self {
++        let kinds = kinds();
++        // By size in a hidden proof, then by size, as a payment's kinds are.
++        let mut order: Vec<usize> = (0..kinds.len()).collect();
++        order.sort_by_key(|&kind| {
++            let (k_log, copies) = (kinds[kind].0.k_log(), kinds[kind].1);
++            core::cmp::Reverse(((k_log + 1).max(HIDDEN) + copies, k_log + copies))
++        });
++        let mut at = vec![0; kinds.len()];
++        order
++            .iter()
++            .enumerate()
++            .for_each(|(place, &kind)| at[kind] = place);
++        let circuit = Circuit::composite(order.iter().map(|&kind| kinds[kind].clone()).collect());
++        Self { circuit, at }
++    }
++
++    /// The check inside `circuit`, a composite that has the check's kinds at the parts `at`.
++    pub(super) fn within(circuit: &Circuit, at: Vec<usize>) -> Self {
++        Self {
++            circuit: circuit.clone(),
++            at,
++        }
++    }
++}
++
++/// The check's kinds, in the order [`Signature::part`] names them, each with its copies as a power of two.
++pub(super) fn kinds() -> Vec<(Circuit, usize)> {
++    {
 +        let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
 +        let permutations = K * L * BLOCKS
 +            + HASHES
@@ -5152,21 +5275,11 @@ index 0000000..50488eb
 +            (T1::circuit(), log(K)),
 +        ];
 +        kinds.extend(HASHES.iter().map(|parts| (sponge::pack_plain(parts), 0)));
-+        // By size in a hidden proof, then by size, as a payment's kinds are.
-+        let mut order: Vec<usize> = (0..kinds.len()).collect();
-+        order.sort_by_key(|&kind| {
-+            let (k_log, copies) = (kinds[kind].0.k_log(), kinds[kind].1);
-+            core::cmp::Reverse(((k_log + 1).max(HIDDEN) + copies, k_log + copies))
-+        });
-+        let mut at = vec![0; kinds.len()];
-+        order
-+            .iter()
-+            .enumerate()
-+            .for_each(|(place, &kind)| at[kind] = place);
-+        let circuit = Circuit::composite(order.iter().map(|&kind| kinds[kind].clone()).collect());
-+        Self { circuit, at }
++        kinds
 +    }
++}
 +
++impl Signature {
 +    /// The circuit.
 +    #[must_use]
 +    pub const fn circuit(&self) -> &Circuit {
@@ -5342,6 +5455,27 @@ index 0000000..50488eb
 +    /// the key's leaves a link broken.
 +    #[must_use]
 +    pub fn witness(&self, key: &[u8; KEY], id: &[u8; 64], signature: &[u8; SIGNATURE]) -> Witness {
++        let mut order: Vec<usize> = (0..self.at.len()).collect();
++        order.sort_by_key(|&kind| self.at[kind]);
++        let mut kinds: Vec<Option<Witness>> = self
++            .rows(key, id, signature)
++            .into_iter()
++            .map(Some)
++            .collect();
++        let sorted: Vec<Witness> = order
++            .iter()
++            .map(|&kind| kinds[kind].take().expect("each kind once"))
++            .collect();
++        Witness::composite(&self.circuit, &sorted)
++    }
++
++    /// Each kind's witness, in the order of [`kinds`].
++    pub(super) fn rows(
++        &self,
++        key: &[u8; KEY],
++        id: &[u8; 64],
++        signature: &[u8; SIGNATURE],
++    ) -> Vec<Witness> {
 +        let kind = |kind: usize| self.part(kind).kind();
 +        let (challenge, rest) = signature.split_at(64);
 +        let (response, hints) = rest.split_at(L * N * 20 / 8);
@@ -5456,14 +5590,7 @@ index 0000000..50488eb
 +                write,
 +            ));
 +        }
-+        let mut order: Vec<usize> = (0..kinds.len()).collect();
-+        order.sort_by_key(|&kind| self.at[kind]);
-+        let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();
-+        let sorted: Vec<Witness> = order
-+            .iter()
-+            .map(|&kind| kinds[kind].take().expect("each kind once"))
-+            .collect();
-+        Witness::composite(&self.circuit, &sorted)
++        kinds
 +    }
 +}
 diff --git a/flock/src/gadgets/sponge.rs b/flock/src/gadgets/sponge.rs
@@ -5880,7 +6007,7 @@ index 0000000..486eaa6
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..b958873 100644
+index 559d41f..2479641 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -5912,7 +6039,7 @@ index 559d41f..b958873 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,1329 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,1426 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -6658,6 +6785,103 @@ index 559d41f..b958873 100644
 +    let hidden_batch = Batch::new(&padded, 0).unwrap();
 +    let hidden_witness = made(&paid).padded(&circuit, log_bits, || rng.next_u64());
 +    let hidden_wiring = wiring.padded(&circuit, log_bits);
++    let proof = crate::hidden::prove(
++        &hiding,
++        &hidden_batch,
++        &public,
++        &hidden_wiring,
++        hidden_witness,
++        &mut sponge(),
++    )
++    .unwrap();
++    crate::hidden::verify(
++        &hiding,
++        &hidden_batch,
++        &public,
++        &hidden_wiring,
++        &proof,
++        &mut sponge(),
++    )
++    .unwrap();
++    // What a spend proves: the same payment under a key of the coin's, with that key's signature over the
++    // transaction's id checked. Each input's leaf is under the other's sibling, and the root is theirs.
++    let mut vector = include_str!("vectors/ml_dsa.txt").lines().map(|line| {
++        (0..line.len() / 2)
++            .map(|at| u8::from_str_radix(&line[2 * at..2 * at + 2], 16).unwrap())
++            .collect::<Vec<u8>>()
++    });
++    let (key, id, signature) = (
++        vector.next().unwrap(),
++        vector.next().unwrap(),
++        vector.next().unwrap(),
++    );
++    let (id, signature): ([u8; 64], [u8; 4627]) =
++        (id.try_into().unwrap(), signature.try_into().unwrap());
++    let mut spent = paid.clone();
++    spent
++        .inputs
++        .iter_mut()
++        .for_each(|input| input.ml_dsa.clone_from(&key));
++    let words = |paid: &Payment<2>, at: core::ops::Range<usize>| -> [u64; 8] {
++        made(paid).z()[at].try_into().unwrap()
++    };
++    let leaves = [0, 1].map(|note| words(&spent, payment::leaf::<2>(&circuit, note)));
++    spent
++        .inputs
++        .iter_mut()
++        .zip([leaves[1], leaves[0]])
++        .for_each(|(input, leaf)| input.siblings[0] = leaf);
++    spent.anchor = words(&spent, payment::root::<2>(&circuit, 0));
++
++    let signed = payment::signed::<2>();
++    assert_eq!((signed.k_log(), signed.num_ands()), (27, 63_352_844));
++    let at = payment::statement::<2>(&signed);
++    let sign = |paid: &Payment<2>, id: &[u8; 64], signature: &[u8; 4627]| {
++        payment::signed_witness(&signed, paid, &blinds, &starts, id, signature)
++    };
++    let witness = sign(&spent, &id, &signature);
++    let stated: Vec<u64> = at.words().map(|word| witness.z()[word]).collect();
++    assert_eq!(
++        stated[stated.len() - 8..],
++        lanes(id),
++        "the id is the statement's last words"
++    );
++    let mut links = payment::links::<2>(&signed, 0, &starts);
++    links.extend(at.public(0, &stated));
++    let (signed_batch, wiring) = (Batch::new(&signed, 0).unwrap(), Wiring::new(0, links));
++    assert!(
++        wiring.broken(&signed_batch, witness.z()).is_none(),
++        "the spend holds"
++    );
++    // Invariant: a spend is its key's alone, over this id alone: a signature over another id, a changed
++    // signature, or notes of another key leave a link broken.
++    let mut other = id;
++    other[0] ^= 1;
++    assert!(
++        wiring
++            .broken(&signed_batch, sign(&spent, &other, &signature).z())
++            .is_some()
++    );
++    let mut other = signature;
++    other[100] ^= 1;
++    assert!(
++        wiring
++            .broken(&signed_batch, sign(&spent, &id, &other).z())
++            .is_some()
++    );
++    let mut theirs = paid.clone();
++    theirs.anchor = spent.anchor;
++    assert!(
++        wiring
++            .broken(&signed_batch, sign(&theirs, &id, &signature).z())
++            .is_some()
++    );
++
++    let padded = signed.padded(log_bits);
++    assert_eq!(padded.k_log(), 28);
++    let hidden_batch = Batch::new(&padded, 0).unwrap();
++    let hidden_witness = witness.padded(&signed, log_bits, || rng.next_u64());
++    let hidden_wiring = wiring.padded(&signed, log_bits);
 +    let proof = crate::hidden::prove(
 +        &hiding,
 +        &hidden_batch,

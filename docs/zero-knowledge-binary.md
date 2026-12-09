@@ -442,7 +442,25 @@ balance) is not in these figures.
    | Peak memory, the whole test | 2.1 GB |
 
    Verifying is slower than a payment's 50 ms: the verifier walks each kind once, and the transforms are
-   large kinds. Left: the check joined to the payment (the owner hash's key words wired to the check's, the
-   transaction's id made public), which shares the pieces' bins and adds 2^25 or so bits to this instance;
-   and `crates/keys` refusing a key whose matrix needs a ninth try, and signing again when a challenge needs
-   a second block.
+   large kinds.
+
+   The check joined to the payment (2026-12-09): `payment::signed` is a payment's kinds and the check's in
+   one composite, the key in the first input's owner hash wired to the check's (its seed, then `t1`), and
+   the transaction's id the last eight words of the public statement. `payment::circuit` stays the statement
+   without the signature, which a move between pools is. Tested on the payment above under the coin's key:
+   every link holds; a signature over another id, a changed signature, or notes of another key break one.
+
+   | A whole spend: 2 in, 2 out, the signature checked, hidden, 16 threads | |
+   |---|---|
+   | Gates | 63.4 million |
+   | Bits: plain, hidden | 2^27, 2^28 |
+   | Witness | 2.7 s |
+   | Prove | 4.5 s |
+   | Proof | 560 KiB |
+   | Verify | 0.82 s |
+
+   So the spend statement of `crates/spend::holds` is whole in the binary prover: 560 KiB and 4.5 seconds,
+   against the prime-field proof's 1.88 MB. Left on this step: `crates/keys` refusing a key whose matrix
+   needs a ninth try, and signing again when a challenge needs a second block; the witness's 2.7 seconds,
+   most of it the transforms run one at a time and then again together; and the verifier's 0.8 seconds,
+   which the merge makes the block's maker's and not every node's.

@@ -35,6 +35,7 @@ use super::dummy::Dummy;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
 use super::lock::{self, Lock};
 use super::merkle::{self, DIGEST, MerkleNode, MerklePath};
+use super::signature::{self, Signature};
 use super::sponge::{self, Place};
 use crate::Witness;
 use crate::circuit::{Circuit, Part, Port};
@@ -147,6 +148,8 @@ pub struct Statement {
     pub amounts: [usize; 3],
     /// The two hashes of `reveal`, four words each, then `not_before`.
     pub locks: core::ops::Range<usize>,
+    /// The transaction's id, which the spender signed, in a payment that checks the signature.
+    pub id: Option<core::ops::Range<usize>>,
 }
 
 /// Where the permutations stand. The pieces are a kind for each power of two in their number, so that none is
@@ -183,7 +186,7 @@ fn layout<const N: usize>() -> (Vec<usize>, Vec<(usize, usize)>) {
 /// The kinds of a payment, largest first as a composite wants them: the circuit of each with its copies, and
 /// where each came to stand: the pieces' kinds, then the nodes, each hash's packing, the balance and the random
 /// gates.
-fn kinds<const N: usize>() -> (Vec<(Circuit, usize)>, Vec<usize>) {
+fn kinds<const N: usize>(signed: bool) -> (Vec<(Circuit, usize)>, Vec<usize>) {
     assert!(N.is_power_of_two(), "a power of two of notes");
     let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
     let mut kinds: Vec<(Circuit, usize)> = layout::<N>()
@@ -198,6 +201,9 @@ fn kinds<const N: usize>() -> (Vec<(Circuit, usize)>, Vec<usize>) {
     kinds.push((Blind::circuit(), blind::LOG_COPIES));
     kinds.push((Dummy::circuit(), log(N)));
     kinds.push((Lock::circuit(), log(N)));
+    if signed {
+        kinds.extend(signature::kinds());
+    }
     let mut order: Vec<usize> = (0..kinds.len()).collect();
     // By size in a hidden proof, then by size: a small kind of many copies grows more there than a large one.
     order.sort_by_key(|&kind| {
@@ -218,7 +224,18 @@ fn kinds<const N: usize>() -> (Vec<(Circuit, usize)>, Vec<usize>) {
 /// `N` is not a power of two.
 #[must_use]
 pub fn circuit<const N: usize>() -> Circuit {
-    Circuit::composite(kinds::<N>().0)
+    Circuit::composite(kinds::<N>(false).0)
+}
+
+/// The circuit of one payment with the check of its spender's signature over the transaction's id: what a
+/// spend proves. [`circuit`] is a payment's statement without it.
+///
+/// # Panics
+///
+/// `N` is not a power of two.
+#[must_use]
+pub fn signed<const N: usize>() -> Circuit {
+    Circuit::composite(kinds::<N>(true).0)
 }
 
 /// The parts of a payment, and the place of each of its hashes.
@@ -229,18 +246,31 @@ struct Places<'a, const N: usize> {
     rest: Vec<&'a Part>,
     /// Each item's kind of pieces and its first permutation there.
     items: Vec<(usize, usize)>,
+    /// The part of each kind, in the order [`kinds`] makes them.
+    at: Vec<usize>,
+    /// The check of the signature, in a payment that has it.
+    check: Option<Signature>,
 }
 
 impl<'a, const N: usize> Places<'a, N> {
     /// The parts of `payment`.
     fn of(payment: &'a Circuit) -> Self {
-        let (at, (bins, items)) = (kinds::<N>().1, layout::<N>());
-        let mut parts: Vec<&Part> = at.iter().map(|&place| &payment.parts()[place]).collect();
+        let (bins, items) = layout::<N>();
+        // A payment's own kinds are its pieces' and ten more; one with more has the check's.
+        let own = bins.len() + 10;
+        let at = kinds::<N>(payment.parts().len() > own).1;
+        let mut parts: Vec<&Part> = at[..own]
+            .iter()
+            .map(|&place| &payment.parts()[place])
+            .collect();
         let rest = parts.split_off(bins.len());
+        let check = (at.len() > own).then(|| Signature::within(payment, at[own..].to_vec()));
         Self {
             pieces: parts,
             rest,
             items,
+            at,
+            check,
         }
     }
 
@@ -460,6 +490,18 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
     // The two sides sum alike.
     let differs = balance.kind().port(Port::Output(0)).expect("a balance");
     links.extend(differs.map(|word| Link::fixed((slot, balance.word(0, word)), 0)));
+    // The signature is checked under the key the notes' owner tag is of: its seed, then the rest.
+    if let Some(check) = &places.check {
+        links.extend(check.links(slot));
+        let [seed, t1] = check.words().key;
+        links.extend(equal(slot, first_key.start, seed.start, seed.len()));
+        links.extend(equal(
+            slot,
+            first_key.start + seed.len(),
+            t1.start,
+            t1.len(),
+        ));
+    }
     links
 }
 
@@ -479,12 +521,13 @@ pub fn statement<const N: usize>(payment: &Circuit) -> Statement {
             .collect(),
         amounts: [N, 2 * N + 1, 2 * N + 2].map(|port| places.amount(port)),
         locks: places.lock(0, Port::Input(3), 0)..places.lock(0, Port::Input(3), 9),
+        id: places.check.as_ref().map(|check| check.words().id),
     }
 }
 
 impl Statement {
-    /// The statement's words in order: the root, each nullifier, each commitment, the three amounts, then the
-    /// hashes of `reveal` and `not_before`.
+    /// The statement's words in order: the root, each nullifier, each commitment, the three amounts, the
+    /// hashes of `reveal` and `not_before`, then the transaction's id if the signature is checked.
     pub fn words(&self) -> impl Iterator<Item = usize> + '_ {
         let digests = self.nullifiers.iter().chain(&self.commitments);
         let digests = core::iter::once(&self.root).chain(digests);
@@ -492,6 +535,7 @@ impl Statement {
             .flat_map(Clone::clone)
             .chain(self.amounts)
             .chain(self.locks.clone())
+            .chain(self.id.clone().into_iter().flatten())
     }
 
     /// The links that make the statement public: each of its words fixed to its value, in the order of
@@ -544,6 +588,41 @@ pub fn witness<const N: usize>(
     payments: &[Payment<N>],
     blinds: &[Blind],
     starts: &Starts,
+) -> Witness {
+    witness_with(payment, payments, blinds, starts, None)
+}
+
+/// The witness of one payment of [`signed`]: as [`witness`], with the first input's key's `signature` over the
+/// transaction `id`.
+///
+/// # Panics
+///
+/// As [`witness`], or the circuit does not check the signature.
+#[must_use]
+pub fn signed_witness<const N: usize>(
+    payment: &Circuit,
+    of: &Payment<N>,
+    blinds: &[Blind],
+    starts: &Starts,
+    id: &[u8; 64],
+    signature: &[u8; signature::SIGNATURE],
+) -> Witness {
+    witness_with(
+        payment,
+        core::slice::from_ref(of),
+        blinds,
+        starts,
+        Some((id, signature)),
+    )
+}
+
+/// The witness of [`witness`], with the signature's check if the circuit has it.
+fn witness_with<const N: usize>(
+    payment: &Circuit,
+    payments: &[Payment<N>],
+    blinds: &[Blind],
+    starts: &Starts,
+    signature: Option<(&[u8; 64], &[u8; signature::SIGNATURE])>,
 ) -> Witness {
     let places = Places::<N>::of(payment);
     let (nodes, piece) = (places.nodes(), places.pieces[0].kind());
@@ -721,12 +800,28 @@ pub fn witness<const N: usize>(
         &locks,
         &locks[0],
     ));
+    if let Some((id, signature)) = signature {
+        let check = places
+            .check
+            .as_ref()
+            .expect("a payment that checks the signature");
+        assert_eq!(payments.len(), 1, "one signed payment");
+        let key = payments[0].inputs[0]
+            .ml_dsa
+            .as_slice()
+            .try_into()
+            .expect("a key's length");
+        kinds.extend(check.rows(key, id, signature));
+    }
     // In the order of the circuit's parts.
     let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();
-    let at = self::kinds::<N>().1;
-    let ordered: Vec<Witness> = (0..at.len())
+    let ordered: Vec<Witness> = (0..places.at.len())
         .map(|place| {
-            let kind = at.iter().position(|&of| of == place).expect("a part");
+            let kind = places
+                .at
+                .iter()
+                .position(|&of| of == place)
+                .expect("a part");
             kinds[kind].take().expect("each part once")
         })
         .collect();

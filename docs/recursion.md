@@ -857,9 +857,25 @@ with no products at all: the cost of this step in a merge is its bits and nothin
 verifier's own point (`BinaryWhirDomain::query_point`) for indices of 18 bits into 14 variables and of 15
 into 10 (`an_index_stands_for_the_verifiers_point`).
 
-What uses the point, read from the verifier and not yet built: a round weighs every row's value by a power
-of one challenge into the running claim, and at the end the weights are worked out at the folding point.
-In a binary field the weight of a point `p` at `r` is the product over the coordinates of `1 + p + r`, so
-a row costs about one product in the field a variable, plus its power of the challenge.
+What uses the point, read from the verifier: a round weighs every row's value by a power of one challenge
+into the running claim, and at the end the weights are worked out at the folding point.
 
-Not yet joined: the points and the rows' values into each round's constraint, and the final polynomial.
+### The weight of a point (2026-12-09)
+
+The weight of a row's point `p` at the folding point `r` is the product over the coordinates of
+`1 + r + r p` (the verifier's `SelectStatement::weights_at`; an earlier note here had `1 + p + r`, which is
+the weight of a corner of the cube and not this one). `gadgets/weigh.rs` is that: a coordinate of `r` by
+one of `p` is five products in `GF(2^64)`, and each factor after the first is thirteen more into the
+product so far. It gives the verifier's own weight for a point of 14 coordinates
+(`a_point_is_weighed_as_the_verifier_weighs_it`), and another weight or another point breaks a link.
+
+Measured: a point of 14 coordinates is 239 products in `GF(2^64)`, padded to 256: 2^19 bits and 186,624
+products as an instance of its own. What that means for a merge: the signed spend's opening shows 466 rows,
+so at 14 coordinates each the weights are about 0.23 x 10^9 bits and 81 million products, unpadded. That is
+more than the 0.1 x 10^9 reckoned above for everything outside the rows. Rows and weights together come to
+about 2.1 x 10^9 bits against the 2.3 x 10^9 the merge was sized for, before the powers of the challenge
+(two whole products a row, a tenth more) and the out-of-domain points. Later rounds have fewer coordinates,
+which takes some back. The room left is thin: the merge's size stays a reckoning until the whole is built.
+
+Not yet joined: the weights and the rows' values into each round's claim by the powers of its challenge, the
+out-of-domain points, and the final polynomial.

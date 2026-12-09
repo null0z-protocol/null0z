@@ -952,3 +952,44 @@ With these every kind of step the opening's verifier takes has its circuit. What
 is joining across rounds: the three out-of-domain weights into the rounds' weight sums, the rounds'
 sumchecks between them (the `rounds` circuit), the closing product `claim = weights x value`, and one
 transcript through all of it.
+
+### The opening's transcript as it really runs (2026-12-09)
+
+To join the rounds the transcript's exact order is needed, so a real verification (the hidden payment, first
+fold 5) was traced: every observe and every sample of the challenger printed, then the probe removed. Lanes
+are 8 bytes; an element is 5.
+
+```text
+    the fold before a round:   a first message of 25 lanes, a challenge; then 10 lanes and a challenge a round
+    the round's commitment:    its root observed
+    the out-of-domain point:   5 lanes sampled
+    its answer:                5 lanes observed
+    a grind:                   1 lane observed, 16 bits sampled, which must be zero
+    the rows' indices:         a lane a row, in strata (below)
+    the round's challenge:     5 lanes sampled
+    the next fold:             25 lanes, a challenge; 10 lanes and a challenge a round
+    ...
+    the last round:            the polynomial sent observed whole, a grind, the indices, the last fold
+```
+
+Two things the circuits above did not have, found by this trace:
+
+**The indices are drawn in strata.** The rows' count is split into powers of two, the largest first; a power
+`2^c` gives one row to each of the `2^c` equal parts of the tree, and the transcript draws only the row's
+place within its part (`assemble_query_indices`). The payment's 266 rows are 256 draws of 7 bits, 8 of 12 and
+2 of 14. `draws.rs` and `query.rs` had every row drawn over the whole tree, checked against `sample_bits`
+alone and not against the verifier's own schedule: wrong for the coin's configuration. Corrected the same
+day in `query.rs`: a row's high index bits are fixed to its stratum by links and the low ones are the
+draw's, and the test now compares with the verifier's stratified draws. A lane a row either way, so no size
+changes.
+
+**A grind before the indices.** Each round's proof carries a witness that must make 16 sampled bits zero
+(`query_pow`). No circuit has it yet. It is one more lane into the hash that the answer already goes into,
+and a check that 16 bits of the result are zero: small, but without it the indices are drawn from the
+wrong state.
+
+Not yet read: why a fold's first message is 25 lanes and not 10.
+
+Still to build for one transcript through the opening: the step between a fold and the indices (root in,
+point out, answer and witness in, sixteen zero bits), the round's challenge taken from the lanes the
+indices left, and the folds' own rounds with their first message.

@@ -2,7 +2,10 @@
 //! does with the rows it asked for (the coin's `docs/recursion.md`, "The opening").
 //!
 //! A row is [`opened`]'s and [`fold`]'s together, on the same lanes, at the index the transcript gives it
-//! ([`draws`]): under the round's root, and folded at the round's point to its value. The index is a point of
+//! ([`draws`]): under the round's root, and folded at the round's point to its value. The indices are drawn in
+//! strata, as the verifier draws them: the rows' count is taken as a sum of powers of two, the largest first,
+//! and a power `2^c` gives a row to each of the `2^c` equal parts of the tree, the transcript drawing only the
+//! row's place within its part. So the high bits of an index are fixed and the low ones the transcript's. The index is a point of
 //! the next polynomial ([`stands`]), and the point has a weight at the opening's folding point ([`weigh`]).
 //! The values, and the weights, are summed under the powers of the round's challenge ([`combine`]): the one
 //! sum goes into the claim, the other into what the claim must come to at the end.
@@ -86,6 +89,22 @@ impl Shape {
         } else {
             combine::copies(self.rows, self.shift)
         }
+    }
+
+    /// Each row's stratum: the bits of its index that are fixed, and what they are.
+    fn strata(&self) -> Vec<(usize, usize)> {
+        let powers = (0..usize::BITS as usize)
+            .rev()
+            .filter(|&power| self.rows >> power & 1 == 1);
+        powers
+            .flat_map(|power| (0..1 << power).map(move |stratum| (power, stratum)))
+            .collect()
+    }
+
+    /// The index of row `row` whose draw is `drawn`.
+    fn index(&self, (fixed, stratum): (usize, usize), drawn: usize) -> usize {
+        let low = self.depth - fixed;
+        stratum << low | drawn & ((1 << low) - 1)
     }
 
     /// The kinds, largest first, and where each came to stand.
@@ -289,7 +308,7 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
         links.extend(all(&values.challenge, &weights.challenge));
         [values, weights]
     });
-    let points = parts[POINTS];
+    let (points, strata) = (parts[POINTS], shape.strata());
     let port = |row: usize, port: Port| {
         points.word(row, points.kind().port(port).expect("a point's port").start)
     };
@@ -313,12 +332,16 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
             weigh::links_at
         };
         links.extend(after([&weight[0], &weight[1]], slot, shape.variables));
-        // A row's place under the root is the index drawn for it, and the index's point is the one weighed.
+        // A row's place under the root is the index drawn for it, its high bits its stratum's; and the index's
+        // point is the one weighed.
+        let (fixed, stratum) = strata[row];
         for (bit, (&under, drawn)) in own.under.index.iter().zip(bits.clone()).enumerate() {
-            links.extend([
-                equal(drawn, under),
-                equal(drawn, port(row, Port::Input(bit))),
-            ]);
+            let stood = port(row, Port::Input(bit));
+            links.extend(match bit.checked_sub(shape.depth - fixed) {
+                None => [equal(drawn, under), equal(drawn, stood)],
+                Some(high) => [under, stood]
+                    .map(|word| Link::fixed((slot, word), (stratum >> high & 1) as u64)),
+            });
         }
         let stood = (0..shape.variables).map(|coordinate| port(row, Port::Output(coordinate)));
         links.extend(
@@ -369,14 +392,18 @@ pub type Row<'a> = (&'a [[u64; LIMBS]], &'a [[u64; DIGEST]]);
 /// The indices the transcript at `state` gives a round's rows, and its state after.
 #[must_use]
 pub fn indices(shape: &Shape, state: [u64; DIGEST]) -> (Vec<usize>, [u64; DIGEST]) {
-    let (.., indices, after) = draws::rows(
+    let (.., drawn, after) = draws::rows(
         &KeccakRounds::circuit(),
         state,
         shape.rows,
         shape.depth,
         shape.left,
     );
-    (indices, after)
+    let indices = shape.strata().into_iter().zip(drawn);
+    (
+        indices.map(|(of, drawn)| shape.index(of, drawn)).collect(),
+        after,
+    )
 }
 
 /// What a round's rows come to.
@@ -409,8 +436,10 @@ pub fn witness(
 ) -> (Witness, Made) {
     assert_eq!(rows.len(), shape.rows, "the shape's rows");
     let (parts, runs) = (shape.parts(circuit), shape.runs().0);
-    let (hashes, packed, lanes, indices, _) =
+    let (hashes, packed, lanes, drawn, _) =
         draws::rows(parts[0].kind(), state, shape.rows, shape.depth, shape.left);
+    let indices = shape.strata().into_iter().zip(drawn);
+    let indices: Vec<usize> = indices.map(|(of, drawn)| shape.index(of, drawn)).collect();
     let (mut pieces, mut nodes, mut products, mut held) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let (mut roots, mut values, mut weights) = (Vec::new(), Vec::new(), Vec::new());

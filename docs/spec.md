@@ -184,6 +184,52 @@ Plonky3, Binius and Stwo; choose the fastest that meets the soundness target.
   version's spends are refused; its remaining coins can only migrate, authorized by SLH-DSA under the new version.
 - This costs some privacy at migration, accepted for inflation detection.
 
+### Changing a primitive quickly (2026-12-09, from the owner's ask; provisional, the gaps not built)
+
+The owner's concern: an attack nobody foresees, found by a machine, against a primitive the coin rests on.
+What matters then is how fast the coin can leave that primitive. The rule this section sets: **the answer to
+a break is a height in a signed release, never new cryptography written under pressure.** Every fallback is
+built, tested and reviewed beforehand and sits in the node unused.
+
+What is in place:
+
+| If this breaks | What the coin has |
+|---|---|
+| The proof system | A pool and a turnstile per proof version; a new version and a move, with no reset |
+| ML-DSA | Every owner tag and transparent address commits to an SLH-DSA key from genesis; a height switches spends to it, with no new keys or addresses |
+| A release key | Releases carry two signatures, ML-DSA and SLH-DSA |
+| A transaction's format | A version in every transaction; miners signal readiness in headers |
+| Moving coins fast | A move needs no signature and nothing from the owner but `nk` (built in the binary prover 2026-12-09: 0.31 s to prove, 15 ms to verify) |
+
+What is not, in order of what a break would cost:
+
+1. **SHAKE256 is under everything, and nothing stands behind it.** Commitments, the tree, nullifiers, owner
+   tags, block ids, the proof system, the key derivations and the fallback signature (SLH-DSA-SHAKE) are all
+   Keccak. A weakness there has no version to move to, and two parts cannot be fixed later: the owner tag and
+   the nullifier are computed alike in every version by design. The hedge is a second hash of another family
+   inside both, so that either hash holding is enough: `tag = SHAKE256(.. , BLAKE3-or-SHA-512(..))` over the
+   same parts. It must be chosen before genesis, as the second key was, since an address made without it
+   cannot gain it. It costs gates in every spend (a second hash of the 2,720-byte owner message), to be
+   measured before it is taken. The fallback signature would then also be wanted over the second hash
+   (SLH-DSA-SHA2-256s).
+2. **ML-KEM alone hides who is paid.** A break gives no coins but opens every payment ever recorded to its
+   reader. The hedge is a second key agreement of another family beside it (NIST chose the code-based HQC in
+   2025), both secrets hashed into the note key. Addresses grow by its key and each output by its ciphertext.
+   This can come in an address version later, but what was sent before stays exposed, so earlier is better.
+3. **Formats that say which primitive.** Transactions carry a version. Addresses, the node handshake and
+   stored wallet files should each carry one too, so that a new primitive is a new number and not a new
+   format. To be checked against the code and added where missing.
+4. **The switch itself.** Signalling by miners is right for a planned change and too slow for a break. For a
+   break: a release that names a height, both signatures on it, and nodes that refuse the old version's
+   spends from there. The 90-day stop of old software (proposed above) bounds how long a node can miss it.
+   The switch should be run on the test network, start to finish, before mainnet and after each change to a
+   fallback.
+5. **The fallbacks built.** The spec says the SLH-DSA proof version is ready before mainnet. It is not built
+   yet in the binary prover; nor is any second hash or key agreement.
+
+RandomX and AES-256-GCM are not in the list: a break of the first changes who mines and is met by a fork, and
+the second is replaced by a note version.
+
 ## Coinbase
 
 - A coinbase output publishes its value, its `rho` and `inner = hash(inner, owner tag, r, lock)`, and its
@@ -865,6 +911,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | The owner tag holds `nk_cm = hash(nk_cm, nk)` where it held `nk`, and the anchor window stays 200 blocks (provisional, chosen without the owner, who asked for instant payments) | A channel's payer must check that the locked note's tag holds their key without being able to spend it. Cost: one more permutation in every proof's shared part (21 for 20), no change in proof size or shape; every earlier test chain is void |
 | 2026-12-08 | Instant payments are channels in the transparent pool first: a shared address two keys sign for, or the payer alone from a height (provisional consensus rule; the owner's direction) | Opening and closing need no proof, about 130 closes fit a block where 10 shielded transactions do, a payment never runs out, and it is safe without the signature check the proof still lacks. Cost: the channel's size, timing and final split are public; a transparent input is one byte longer |
 | 2026-12-09 | Insurance, if any, is a fund outside the coin run by an independent foundation (the owner's choice); a delay and throttle on leaving the pool, software that stops after about 90 days, and a new pool on a schedule are proposed, none built | The owner asked how a young proof system on a chain nobody commands gets fixed in time. Weekly forced updates are not proposed: no release can be reviewed in a week. The pool schedule waits on capacity: 20,000 payments a week today |
+| 2026-12-09 | Crypto agility: every fallback is built beforehand and switched on by a height in a signed release; a second hash inside owner tags and nullifiers and a second key agreement are proposed, provisional, not built | The owner asked that the coin can adapt quickly to attacks nobody foresees. Keccak is under everything with nothing behind it, and the owner tag cannot gain a hedge after genesis |
 | 2026-12-09 | A pool schedule is sketched: a new pool every 4 weeks, three in use, payments land in the newest, notes at rest move alone at random times (provisional, proposed without the owner's word on any number) | The owner asked how to move pools in the best way. Coins in use move by being paid; only coins at rest need a move. It bounds how soon a forgery shows, not who loses |
 | 2026-12-09 | The hold worked through: a failed close pays nothing by share and lets rested notes out by opening them; no allowance; moves need no signature; resting coins as banknotes; the period follows the number of notes (provisional) | Sharing a failed pool pays the forger most; an opened note needs no proof to check; a move that cannot change the owner needs no spend key and is a tenth of a payment; an odd amount moving weekly marks a coin; a week's moves are 1.9 million |
 | 2026-12-09 | Pools turn over weekly and coins leave a pool only at its period's close, all requests settled together (the owner's idea; provisional) | A forgery then shows before any forged coin has left, instead of after the forger is paid. It tests a pool's sum, not a coin: a forgery up to the coins that did not move that week still fits |

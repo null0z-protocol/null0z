@@ -513,4 +513,6 @@ balance) is not in these figures.
    hashed for every proof. With the wiring's digest kept, short tables, free rows summed with no product and
    each distinct kind walked once it does 1.5 million and 6,600, and verifies in 64 ms on one thread where
    it took 189 (and 820 this morning). `recursion.md`, "Measured, where the counts above were reckoned", has
-   each step and what it means for the merge.
+   each step and what it means for the merge. The verifier is also in two parts now (`hidden::reduce`,
+   `Settling::holds`): the proof's own, 55 thousand multiplications and 6,600 permutations with the circuit
+   unread, and the circuit's, 59 ms, which a node does.

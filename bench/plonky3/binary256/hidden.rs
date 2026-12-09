@@ -30,12 +30,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::{FlockChallenger, FlockConfig};
 use crate::error::{ProvingError, VerificationError};
-use crate::lincheck::{self, LincheckProof, eq_at};
+use crate::lincheck::{self, LincheckError, LincheckProof, Settling, eq_at};
 use crate::ports::PublicPorts;
 use crate::skip::{K_SKIP, SKIP_SIZE};
 use crate::wiring::Wiring;
-use crate::zerocheck::{self, ZerocheckProof};
-use crate::{Batch, Challenge, Witness};
+use crate::zerocheck::{self, ZerocheckClaims, ZerocheckProof};
+use crate::{Batch, Challenge, QuirkyClaim, Witness};
 
 /// Words a mask value takes: the challenge field over one word.
 const WIDTH: usize = 5;
@@ -279,8 +279,7 @@ pub fn prove(
     let (_, mut running, weights) =
         zerocheck::verify_masked(batch, &zerocheck, config.pow_bits, &mut replay)?;
 
-    let (lincheck, claim, _) =
-        lincheck::prove_folded(batch, &z, &claims, public, wiring, challenger);
+    let (lincheck, claim) = lincheck::prove_bits(batch, &z, &claims, public, wiring, challenger);
 
     // The mask's sumcheck: the weights against the region's words, top variable first.
     let mut w = Challenge::zero_vec(mask.len());
@@ -368,6 +367,56 @@ pub fn verify(
     proof: &HiddenProof,
     challenger: &mut FlockChallenger,
 ) -> Result<(), VerificationError> {
+    let lincheck = |claims: &ZerocheckClaims, challenger: &mut FlockChallenger| {
+        lincheck::verify(batch, claims, public, wiring, &proof.lincheck, challenger)
+            .map(|claim| (claim, ()))
+    };
+    checked(config, batch, public, proof, challenger, lincheck)
+}
+
+/// [`verify`] with the circuit's gates and links unread: the proof's sumchecks, mask and opening are checked,
+/// and what the circuit, the public words and the links must come to is given back for who has them
+/// ([`Settling::holds`]). `target` is [`lincheck::reduce`]'s. A proof that checks another (a merge) does this
+/// much; the rest is linear in the circuit and is a node's.
+///
+/// # Errors
+///
+/// As [`verify`], but for the circuit's own part.
+pub fn reduce(
+    config: &FlockConfig,
+    batch: &Batch<'_>,
+    public: &PublicPorts,
+    wiring: &Wiring,
+    proof: &HiddenProof,
+    challenger: &mut FlockChallenger,
+    target: impl FnOnce(&[Challenge], &[Challenge], Challenge) -> Challenge,
+) -> Result<Settling, VerificationError> {
+    let lincheck = |claims: &ZerocheckClaims, challenger: &mut FlockChallenger| {
+        lincheck::reduce(
+            batch,
+            claims,
+            public,
+            wiring,
+            &proof.lincheck,
+            challenger,
+            target,
+        )
+    };
+    checked(config, batch, public, proof, challenger, lincheck)
+}
+
+/// A hidden proof's check, the lincheck's own given by `lincheck`, which returns its claim and what it leaves.
+fn checked<T>(
+    config: &FlockConfig,
+    batch: &Batch<'_>,
+    public: &PublicPorts,
+    proof: &HiddenProof,
+    challenger: &mut FlockChallenger,
+    lincheck: impl FnOnce(
+        &ZerocheckClaims,
+        &mut FlockChallenger,
+    ) -> Result<(QuirkyClaim, T), LincheckError>,
+) -> Result<T, VerificationError> {
     public.bind(batch, challenger)?;
     let log_n = batch.log_n();
     let pcs = keccak320::witness_commitment(log_n, &config.pcs, 3)?;
@@ -375,7 +424,7 @@ pub fn verify(
 
     let (claims, mut running, weights) =
         zerocheck::verify_masked(batch, &proof.zerocheck, config.pow_bits, challenger)?;
-    let claim = lincheck::verify(batch, &claims, public, wiring, &proof.lincheck, challenger)?;
+    let (claim, left) = lincheck(&claims, challenger)?;
 
     let log_words = mask_log_bits(log_n) - 6;
     if proof.mask_rounds.len() != log_words - 1 {
@@ -421,7 +470,7 @@ pub fn verify(
         region_claims(batch, cover, proof.cover_sum, point, proof.mask_value);
     let claims = [claim.into_weighted(), cover_claim, value_claim];
     pcs.verify(&proof.commitment, &claims, &proof.opening, challenger)?;
-    Ok(())
+    Ok(left)
 }
 
 #[cfg(test)]

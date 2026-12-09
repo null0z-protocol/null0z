@@ -6490,7 +6490,7 @@ index 0000000..d48cd28
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..4fe3d2a 100644
+index 559d41f..601dbc0 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -6522,7 +6522,7 @@ index 559d41f..4fe3d2a 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,1551 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,1580 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -7383,6 +7383,35 @@ index 559d41f..4fe3d2a 100644
 +        &mut sponge(),
 +    )
 +    .unwrap();
++
++    use p3_field::PrimeCharacteristicRing;
++
++    use crate::Challenge;
++
++    // The check in two: the proof's own part with the circuit unread, which a merge would hold, and what is
++    // left to who has the circuit. Told nothing of the links' constants the first part still runs, and what
++    // it leaves does not hold; told them, it does.
++    let reduce = |target: Challenge| {
++        let told = |_: &[Challenge], _: &[Challenge], _: Challenge| target;
++        crate::hidden::reduce(
++            &hiding,
++            &hidden_batch,
++            &public,
++            &hidden_wiring,
++            &proof,
++            &mut sponge(),
++            told,
++        )
++        .unwrap()
++    };
++    let untold = reduce(Challenge::ZERO);
++    assert!(!untold.holds(&hidden_batch, &public, &hidden_wiring));
++    let target = untold.target(&hidden_batch, &public, &hidden_wiring);
++    let settling = reduce(target);
++    assert!(settling.holds(&hidden_batch, &public, &hidden_wiring));
++    let mut wrong = settling.clone();
++    wrong.slices[5] += Challenge::ONE;
++    assert!(!wrong.holds(&hidden_batch, &public, &hidden_wiring));
 +}
 +
 +/// A payment balances only as integers: a sum that wraps 64 bits is not a balance.
@@ -8085,10 +8114,10 @@ index 0000000..d194bad
 +5ea68ac60f0e324809c4821449fa0b2636665a63d004dcae099efdc409582419ffde783deb97f54c2e9bf8e69e16c1539b45414c1978b4ffbe6817553ae6498e9a0beda719669df7bda79b22a661dc441f86081ec236d3e23a69de18db631ee9725c9624bfa58966d462cba8e32611221f4aef55a0c84ede15a7ed4f9dda94193f42a98acb81f0ec5260a82c651e2915aee5d4bd9856a2cf7c1df081357b081ee3919e979ec73b04ed5df924e68d9e66c64d232fcef3cce576d1ec03ccf30a26cb7212c0b72bec6b67414a89bff88c208d51858a74b6faa5110a4189e84e1e8eecd95e5171d70a2c5eb2c7cfddbda620d8ce00a9f75e1a8b70f5e09d8c41cb264197eb140baccbd961feedbf9a03f8345e97088fc4049c53e49675c9cd6f6fcc89e1806f50c44eb170830bec9071d1ffb21c1e767851904b3bced7bdb1e1e4e64a076d29a87c7099b0b2b8a63314a47943ce8a586f4c70482e8c6c92727a3b76d241954395fa598c741e20d1d4cba45692e8b7c2ab4d5823935689d371ce8a14e49d475462239964cadc05a7644c8eee8984687a89891a605cdebd79e25a080725b4b0725d0ff5db7fc4c5e3cebc524b73b5e36240d699508b7645182c65c2210c0b972b6aaf1f4058a4ba8e04686383b4288fffd272a22604a80bd5fc932f7423783a46125df2f383d6fb1b117d1accbba002e738f2d82a40a98e229940558a6fce11df2eb11c700ee000b530ab8659a7d7b3a3ffe47dbe953f07652dc7b170b4511a96fbe8a7ccab296bda12adacb5039df2711cf799f5a341bda51ee1b6f417a95f3c9d7dd113c348cb5dea3f3dbb564713689a9bbb7ddf948618582c783dd315bf66614ce05e52b589c67a506d5b1dd879b4b02d64f39ebd2e25f24c325c43ca1611802c3b7f2506a482831898e62cb181a826536fc8f12022d27b2e166640ba734783cd096935a0b8397ce8c77884af16be0984ed3bb018f7b102fed526325c2e080fe899096b97835d0ae4ca769732e03d6df20921168a57e604bd672b88f562bb40d8be37966fec1f3be68032923323487fa892d263f6e959485e9542d07fa72877e1eb1c7d5237d1943a0efc9183384688f8b7d535e2ff07fa9017b63d059a61b4bdb91c3a531e0029b971d884baecf7ee84a1c4c3f2ea44d680c87b7de67c64ef2fdd648e321e185edef82ac402b44a5c3126272d726709c07bf3713a0a4c095510c44caf8aaf2a2f965431e369f7af590f0e486060cc58f3c4d0218bad48c32ef675114a4530cfad3ca875d6c9abb23d904e49f3855706b8070c0cd8cd32508d03473fe8d61a3645e0da175efb92a8b460993d3bd82749900ab27f80670587f13ffbf2d46f9e743c166274d46426eb7d6babc2e22506b601e32fbdf9c6d3423543440be3a8a5bdb44e10fdea82ed3b32b21b3a7c18c2332c32cf60e2b03385740a3aca8b2815732d2fec071c3affdf44d47b55a4cbb90f62c2fb2e24cdb88a0470f7e9f4cb4447f7e35be55da57294e8995be47790aa3f2a04602ccab1e6f459bb5328f5ec0463bf8051e43772dd37b8de2d8ad94d13898f8835402c371ff02b67c56c273199388371e2d906c4b9743c38705cb98302f7fc4d3cbf1c843de5474c9003ae2ae7c17393519d3bbb2156d50421b9ab839384e883eebd51df1d9a79520455c8dfddd8c31e775c5c3f43a0269d4ecf1c09f654d63cc3ed1437e76daa4c831c5bc7a5431759dd0aa12da03443ec7f64f4d17fedd0f7a775698645d5d0a6317a802204793a7e5ca0184abfd44dbdd7c4aac38a86a658a45fe0654dfac7ca016ee04fd9db2b4072cc03e96e621c5dce6ce7a9e26f982287918efdfebe53d9bcb858265f3612befe5c84790186cb17f45d7a186df8a376133d417f5fd1c549450274b6a59ddb61d5a2e7bc523f77bfe51b71ec586044f196d5709d489f1f2e2e6674515f58d533b3d7ff349dcc5afe0dbd6f69025778d9fc1248729a67f72027ac3f2166ab8bfa1be9349c1203d0da9dedead92fbc1c7704d110310788b30462cdf62e38af59319e0d008ff0e22cfeda21c78e2a2ba9bda305ce03835ebc487a379fc378dc2a12b12573545197736cd0902a268b0ce0f760f89763466f834d807c45bf2947a75a124c8035f151c13bd8348bcbc2b7edbc9d3cd7d45be1775935726012e5815d5ff94016ce10d34e76f8811256fcddf6bcac331614c23f39edb2babcb7ced5c50fa51353dd3e082d3052c8ca9c62ab65c019157b204130425eb7fd15669c49330b4852a91714373e2825925a14d80ee8c0051bd9bf1bdfbdf22235f96ef70a33d1a7f6c86060cd7ec05a974b9bd97fc12c9563db8c8c8edfb6cf6c77b2c94f08066b7309731e943febab2d2fdd1e0a14ff341f398d6f8a31e66b266f4cb3c9aed64f075a2d4cdd8d0159ebb3cd374c044700fdb40aaf04e62d11c265f63805a495927e58690d4e6a21d48e6a59d9aa785bddc30bf385e96975cae2081e5c066712914e7f28a64aa1d5dea4ed97cddc85d744f15b653d01a67db7744a1ad50f9adab2a60bf06e99afed86dd6f449e0c9367370e982d043c520a06ee99f9f385906a6f7c101248ea9e83dae93ae960c7fca4f0a2e5b17f480a47ca19250f667423e469c89b6e6a376275cb0059095335668b8af3b24fa52c6857c3c0d94db20953004ea58d62945462a508a04e65d3e18f6b86ae141b535122055dc9a7a372b730c49c26b8836029517fb8540c552ba9aaf0aad3dddc853613545da32e3a8d50ce2e0f40d922d18db4cb3aca0b7be9338f41586724d3cac05b0e9a73dd2798f436df135a2f58367bdee965df0b127c91d2a26c77e32fad36210abd9a806b9cf1118771a7ad194c36d62e6e9af15f21a25ecb72d49515a354b6561c504e729facf57a1ef245a39f84ead2b421b4bb46e6e187b7d0e993ba4415bca7512f0b944fb8220f357f68942cdc28db0f4b3019b9b6c569de18e0c8b1b1efa056ca0fc291e6da75e64f38c5dfb354e0ec5c63d0d6f9cf25548596cfc115db26f3f1cd2cfb6c03ece8898e229df9d803c82311cb8a90451bdf95cebe240b690de3cc63042be6a64d4eeebf861632ac5f55e309cec1bf724eb97a0837d8b2a5e7b551d03928d5af78999d234e75726618b52110117f9eed2b1b4e2a6f281aa4ac76ccb42d64d9c00513f8316694a88946c47706bc617119dec1243396bfd36806a327af5d000cc46176388da8ad648c955bccc534c5711f73719b90c362cdc876bce285dc4ccde1ebcb86fac0af43616419c9f3279c0dc8c27ef271802838169b6de99dde2fe079d7635447b870d812ffaa0a410f7f892a3a167bab1c40eab6b3ab34fc9576ddc19c7c5e4f1ae4e49f8361c0596183b07e4ce8d606ba9f51fc6ed583779e1f8592ca15b978f69ea63d7957f7f9b2b9e7eb01a626650950e0025086fc68d4a1a5f63e1c7cc51543afb4299b817cd86faec500997a000e8deb49fb7d918bd63056f353581037e82aa87431d03d41bec65ed3e16aafc145bc4cf98e3cf53d6ec9db9c58ad118848f541e8779ec0b60b0a6ac9f3feadc428171acc27167edf77da109bf810c1a88de83c35c76318fd3e0abfb640c630711d046d6a6fed93e0cdb3f5454ffff68c19521d90e285960ba0df1db4ce90f688ba11a6fd43b279884ea527ef6ed83f648465aba4d2909edcffec0531c1ecdb51fd5241ccbce0349b2dc26c7796bb688f87392d097ca67ca1826925edab1bbb82da0ede3685608d4e163c962d753bb07646035aeeb974060360d814311d0ea9d337f85f45d947cd85557c37e3bcfe58490420d3bca71ac70cd11cebfde367d75a21e25fbad8b5e37f506510dc8ef84ebda220b4e1e503fcf6f0f5d5e22a174f1b34cb682e2e53ba3a43102cb2ce5ab53b9af7b8f8384c6f0494fe8990d027ad724758b89ddba8c571006b08427a308e78c23dec23a28b2f930aa17b4ae0ce71107606ad02719438b606e200b01ee7c7c41199c6a90d79c72db0724c21adb723e26b798fc7a2baad1e70e4d8af4e2ac39f7282a16083cc101478e26129309d5a4038c1b23c60568f743ef5ba8923de5da1a43ec801173e6121bf710046190187de67fe3fd95a075ff51ad48ade779428cf262df730f2998137017563e25164feb2adc0a568ba6c65274219e068f8aa9be7fd7f410019653da6b1d5d301ab48b58965618430c66052a160341322d171f6a360c249ccc0b6fbef363f2b32af4b273504eb5b7372d1849936bbb79330f16f6d8142e947b1b2c3316fb358f9b1f4b15db12ac19141aed9e4d9002caf1652476e9079897c39e0fc0c018686924257969abdb0a6251af26a97c6fb6d892315c4dacadfb581decc61ab63554b01bcfd2ff2055d8f43246e9ec1ae10f91fce74f7f3fecdef693c239548ed4281f6d48679a5e4018580e23534ed5f07f62cc0d8c8b38a5b12db7e1d9d837a228d94c4208c3667de16d4b8d017c1fd58040269a33d9ef852992b36873de95ff1594468bc478e8e1c7bb6eb02754232488a44c3e89edbbbd05f26195fa5f137f2ad6444b1e0e2cf24974db0b25600bee33e2e6199133f25313d936097ecee05fa0884d1fb17d9a8b567e6f9ba1528a9b243292c72af9b3d25168a90887044b3b01cb56800a4f1afcbdc5b07358bce3f6ad830450e442d68647b275429248b80602f27e1584c95454be1542a7baa48f1790b30abddf6b250263026357fb57a9065ecb51654b183030c45ecdaba1affd86d12fb6db1024b34fdaffd89086ce87666448aedda499a39c3f71ac14f33e01a72b72e030a5cef703b93bda684e8c944686b15f3fb4116d4958b159587c9c06002f2b7764d0faa38c4fbdb2a5d47f2848d910a6372b68b577fd7d442fa71cb0417e9af9b48e66555dcb379b980681db73be0b0b148e2502e7233fd16b2b6071fcfb2831268f386e87489f1ce1aad29e776c3ca85a761161dfd8ae9ddd1d2615df7266fc89224d6f086d6f317de17308811f7194fed340e04c2948032114ead3b2f8db15643e5895507b031d17ea7cdd8e5f8ed44e4402f8887290428706e4029d7aec852a1a7c68aa51462d172aae5618cbc5ca2f9ff93b47af27117943a793e6bdd28fbf0a8b12dbb79bf3223e223ab1b326fe21d721a0fb745f85572a94cbf632837df6874f7cf15973364a6d8e8ca6d628a4f31ce95def4381f2827af414b2ad02a641c5a7fa21d101747b98123c3f037d7ee5f2c8785a1661b50f3c728f606f68a78aada5b6723825a028b4f18364d6d5732f99efc05635ad44e257c71d154421dfb3cc3a33e8ad2ef497feb109d7602374243a18282bda8aa0413411dccefdd5249e13c5480731f00a2646953ea0629326536be2feb9b5f55692613ae8f63aa40be6848d9775b8723c777a13701fb0932660fa7efbd68e737d72835f96e85a5b99801e119a90c3c857eba429338d89fa6f69d39fc47ced62b2b6eddd7ae35bce0b48ce7e3cc9a54b0c1d995862a452ee24058fa0ecd8b4fe92afa454abbcef858eaec8206b4e92f3a76e9eff4f6fefac36bf03b60b51cc08b1a79a933138338f0cef70c4851803ec404ece465c229d31367b828580c41cde5df86364b8a56fbc2533945204a1090a8f0995c5349c39cc00c61d3b7ece7a8b67d551b6c43c149312352e6865c342fde239c49a4e03a3fa11c5b72853060eca2e2d4b573bf760fa99d163e143607bbcd08c91814b689d9af55069e771c2caa8d79650a4df32e7a3a31fdb83fec917e135564d1d51c0598c62f98804c498b2317cbcdf55e2c69f13647ebe28a4ef2fbd76a22734c46b9cd7b1f387e00fd8751f5ec9e959c6815d8edc6e6da5fac6e5f69f247cb1e8e32718deabfc563df8765fc3d8bb9548f9c86f9250e854d962f5315ce29c7bfe9a34da4c07aaead31bb7521d20d97a4ac61b7b8781a278cfc976fa2d45e324ac9953cc50ab38b58042c21d607d27cad5fc39b077d92d40c99653186d289f218d8563562fcbc0a5dd17682abf6eb787c70db9744e9ea0487d9af9206e45097c1e970ae8cca37d08223eb8629ee9c373d3b2885f0bc074f16ca287c78475cf8045ed1f7075dcc897f156dce0593eb4a4254a1faa920406b8951212177580ded0aca6c293c41a09cb343123cd52635808314c5a64d7a8b1ac450de2d2d222450a26e36c42afcfd22ac54f372d318617c6635fe9463d06310ce6cb6369c8f565ac96905ac3d864f644a1524e74940e548f1350ca812894c2041a6f19d04438e73a301c8fd749e99ad5cbdfcdae4d4cd81eaebaa37e2e2924049ee13cbdaf538c963a581ab82d36f408983cbe00b14177476b8de4c6897f2ade067a7f10d211a3c478534c88942401a78157f732417c17dfd0b271dc20b8e9e7d8f337818917fbc16c2f407b5164634379b3a6d9fd2f0f6115f7245f14755b6e204146c7584a5abe42f496f97e2ebf3386679def90000000000000000000000000000000000000000000000000000000000000000000000000003090c0e121a2126
 diff --git a/flock/src/hidden.rs b/flock/src/hidden.rs
 new file mode 100644
-index 0000000..b7d11f1
+index 0000000..33b48b5
 --- /dev/null
 +++ b/flock/src/hidden.rs
-@@ -0,0 +1,562 @@
+@@ -0,0 +1,612 @@
 +//! A Flock proof that hides its witness (the coin's `docs/zero-knowledge-binary.md`).
 +//!
 +//! The circuit is the padded one (`Circuit::padded`): every word of the witness has a free random word beside
@@ -8121,12 +8150,12 @@ index 0000000..b7d11f1
 +
 +use crate::config::{FlockChallenger, FlockConfig};
 +use crate::error::{ProvingError, VerificationError};
-+use crate::lincheck::{self, LincheckProof, eq_at};
++use crate::lincheck::{self, LincheckError, LincheckProof, Settling, eq_at};
 +use crate::ports::PublicPorts;
 +use crate::skip::{K_SKIP, SKIP_SIZE};
 +use crate::wiring::Wiring;
-+use crate::zerocheck::{self, ZerocheckProof};
-+use crate::{Batch, Challenge, Witness};
++use crate::zerocheck::{self, ZerocheckClaims, ZerocheckProof};
++use crate::{Batch, Challenge, QuirkyClaim, Witness};
 +
 +/// Words a mask value takes: the challenge field over one word.
 +const WIDTH: usize = 5;
@@ -8458,6 +8487,56 @@ index 0000000..b7d11f1
 +    proof: &HiddenProof,
 +    challenger: &mut FlockChallenger,
 +) -> Result<(), VerificationError> {
++    let lincheck = |claims: &ZerocheckClaims, challenger: &mut FlockChallenger| {
++        lincheck::verify(batch, claims, public, wiring, &proof.lincheck, challenger)
++            .map(|claim| (claim, ()))
++    };
++    checked(config, batch, public, proof, challenger, lincheck)
++}
++
++/// [`verify`] with the circuit's gates and links unread: the proof's sumchecks, mask and opening are checked,
++/// and what the circuit, the public words and the links must come to is given back for who has them
++/// ([`Settling::holds`]). `target` is [`lincheck::reduce`]'s. A proof that checks another (a merge) does this
++/// much; the rest is linear in the circuit and is a node's.
++///
++/// # Errors
++///
++/// As [`verify`], but for the circuit's own part.
++pub fn reduce(
++    config: &FlockConfig,
++    batch: &Batch<'_>,
++    public: &PublicPorts,
++    wiring: &Wiring,
++    proof: &HiddenProof,
++    challenger: &mut FlockChallenger,
++    target: impl FnOnce(&[Challenge], &[Challenge], Challenge) -> Challenge,
++) -> Result<Settling, VerificationError> {
++    let lincheck = |claims: &ZerocheckClaims, challenger: &mut FlockChallenger| {
++        lincheck::reduce(
++            batch,
++            claims,
++            public,
++            wiring,
++            &proof.lincheck,
++            challenger,
++            target,
++        )
++    };
++    checked(config, batch, public, proof, challenger, lincheck)
++}
++
++/// A hidden proof's check, the lincheck's own given by `lincheck`, which returns its claim and what it leaves.
++fn checked<T>(
++    config: &FlockConfig,
++    batch: &Batch<'_>,
++    public: &PublicPorts,
++    proof: &HiddenProof,
++    challenger: &mut FlockChallenger,
++    lincheck: impl FnOnce(
++        &ZerocheckClaims,
++        &mut FlockChallenger,
++    ) -> Result<(QuirkyClaim, T), LincheckError>,
++) -> Result<T, VerificationError> {
 +    public.bind(batch, challenger)?;
 +    let log_n = batch.log_n();
 +    let pcs = keccak320::witness_commitment(log_n, &config.pcs, 3)?;
@@ -8465,7 +8544,7 @@ index 0000000..b7d11f1
 +
 +    let (claims, mut running, weights) =
 +        zerocheck::verify_masked(batch, &proof.zerocheck, config.pow_bits, challenger)?;
-+    let claim = lincheck::verify(batch, &claims, public, wiring, &proof.lincheck, challenger)?;
++    let (claim, left) = lincheck(&claims, challenger)?;
 +
 +    let log_words = mask_log_bits(log_n) - 6;
 +    if proof.mask_rounds.len() != log_words - 1 {
@@ -8511,7 +8590,7 @@ index 0000000..b7d11f1
 +        region_claims(batch, cover, proof.cover_sum, point, proof.mask_value);
 +    let claims = [claim.into_weighted(), cover_claim, value_claim];
 +    pcs.verify(&proof.commitment, &claims, &proof.opening, challenger)?;
-+    Ok(())
++    Ok(left)
 +}
 +
 +#[cfg(test)]
@@ -9013,7 +9092,7 @@ index 0000000..c9bee9e
 +    }
 +}
 diff --git a/flock/src/lincheck/mod.rs b/flock/src/lincheck/mod.rs
-index a909027..45cd527 100644
+index a909027..8ca23fe 100644
 --- a/flock/src/lincheck/mod.rs
 +++ b/flock/src/lincheck/mod.rs
 @@ -2,7 +2,7 @@
@@ -9042,9 +9121,10 @@ index a909027..45cd527 100644
  use thiserror::Error;
  
 -pub use self::prover::{prove, prove_folded};
+-pub use self::verifier::verify;
 +pub use self::prover::{prove, prove_bits, prove_folded};
 +pub(crate) use self::verifier::eq_at;
- pub use self::verifier::verify;
++pub use self::verifier::{Settling, reduce, verify};
  use crate::point::{QuirkyClaim, QuirkyPoint};
  use crate::ports::PortsError;
  use crate::skip::{K_SKIP, interpolate};
@@ -9759,10 +9839,10 @@ index 0a1a420..0dcecd3 100644
  
      /// Bind one round's `q(0)` and `q(inf)`, then draw its challenge.
 diff --git a/flock/src/lincheck/verifier.rs b/flock/src/lincheck/verifier.rs
-index 1d32685..0d0a2dc 100644
+index 1d32685..13f0369 100644
 --- a/flock/src/lincheck/verifier.rs
 +++ b/flock/src/lincheck/verifier.rs
-@@ -11,35 +11,41 @@ use tracing::instrument;
+@@ -11,35 +11,136 @@ use tracing::instrument;
  
  use super::transcript::{LincheckShape, VerifierTranscript};
  use super::{LincheckError, LincheckProof, slice_claim, split_point};
@@ -9777,6 +9857,32 @@ index 1d32685..0d0a2dc 100644
  use crate::{Batch, Challenge, Val};
  
 -/// Check a lincheck, with the batch's public words, and return the claim on `z` the caller must still open.
++/// What a lincheck leaves to who knows the circuit, once its sumcheck is checked: the points, and the two
++/// values taken on trust that the circuit, the public words and the links must come to.
++///
++/// [`reduce`] reads the circuit's digest and sizes and none of its gates or links, so a proof that checks
++/// another's lincheck (a merge) can do that much and give this out; [`Settling::holds`] is the rest, a walk of
++/// the circuit's kinds and a sum over its links, which is linear in the circuit and done by who has it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Settling {
++    /// The zerocheck's point.
++    pub zerocheck: QuirkyPoint,
++    /// The challenge that batches the claims.
++    pub alpha: Challenge,
++    /// The public words' coordinates: the skip, then the region's; or none.
++    pub ports: Vec<Challenge>,
++    /// The links' coordinates: the skip, then the links'; or none.
++    pub wires: Vec<Challenge>,
++    /// The sumcheck's point: the block's slot, then an instance's words.
++    pub point: Vec<Challenge>,
++    /// The witness's slices at the point.
++    pub slices: Vec<Challenge>,
++    /// The public words' sum and the links' constants as the sumcheck's target took them.
++    pub target: Challenge,
++    /// What the sumcheck ends at.
++    pub expected: Challenge,
++}
++
 +/// Check a lincheck, with the batch's public words and wiring, and return the claim on `z` the caller must still open.
  ///
  /// The public words cost work linear in their table.
@@ -9799,17 +9905,88 @@ index 1d32685..0d0a2dc 100644
      C: CanObserve<Val> + CanSample<Val>,
  {
 -    let shape = LincheckShape::new(batch, public);
++    public.check(batch)?;
++    wiring.check(batch)?;
++    // The links' weights, once for their constants and their words.
++    let mut links = None;
++    let target = |ports: &[Challenge], wires: &[Challenge], alpha: Challenge| {
++        links = wires
++            .split_first()
++            .map(|(_, link_point)| Poly::new_from_point(link_point, Challenge::ONE));
++        target(
++            batch,
++            &claims.point,
++            public,
++            wiring,
++            ports,
++            wires,
++            alpha,
++            links.as_ref(),
++        )
++    };
++    let (claim, settling) = reduce(batch, claims, public, wiring, proof, challenger, target)?;
++    if settling.expected != settling.terminal(batch, public, wiring, links.as_ref()) {
++        return Err(LincheckError::FinalCheck);
++    }
++    Ok(claim)
++}
++
++/// The public words' sum and the links' constants, as the sumcheck's target takes them.
++#[allow(clippy::too_many_arguments)]
++fn target(
++    batch: &Batch<'_>,
++    zerocheck: &QuirkyPoint,
++    public: &PublicPorts,
++    wiring: &Wiring,
++    ports: &[Challenge],
++    wires: &[Challenge],
++    alpha: Challenge,
++    links: Option<&Poly<Challenge>>,
++) -> Challenge {
++    let alpha_4 = alpha.square().square();
++    let mut target = Challenge::ZERO;
++    if let (Some((&skip, region)), Ok((outer, _))) =
++        (ports.split_first(), split_point(zerocheck, batch))
++    {
++        target += alpha_4 * public.evaluate(outer, skip, region);
++    }
++    if let (Some(&skip), Some(links)) = (wires.first(), links) {
++        target += alpha_4 * alpha * wiring.target(links.as_slice(), skip);
++    }
++    target
++}
++
++/// A lincheck's sumcheck and transcript, the circuit's gates and links unread: the claim on `z` to open, and
++/// what is left to [`Settling::holds`]. `target` gives the public words' sum and the links' constants at the
++/// coordinates drawn; whoever cannot work it out passes what it is told, and the settling says whether that
++/// was so.
++///
++/// # Errors
++///
++/// A point, round or slice count that does not fit.
++pub fn reduce<C>(
++    batch: &Batch<'_>,
++    claims: &ZerocheckClaims,
++    public: &PublicPorts,
++    wiring: &Wiring,
++    proof: &LincheckProof,
++    challenger: &mut C,
++    target: impl FnOnce(&[Challenge], &[Challenge], Challenge) -> Challenge,
++) -> Result<(QuirkyClaim, Settling), LincheckError>
++where
++    C: CanObserve<Val> + CanSample<Val>,
++{
 +    let shape = LincheckShape::new(batch, public, wiring);
      let rounds = shape.rounds();
      // Every structural check runs before the transcript moves.
-     let (outer, inner) = split_point(&claims.point, batch)?;
-     public.check(batch)?;
-+    wiring.check(batch)?;
-+    let (blocks, slot) = outer.split_at(outer.len() - wiring.log_block());
+-    let (outer, inner) = split_point(&claims.point, batch)?;
+-    public.check(batch)?;
++    let (outer, _) = split_point(&claims.point, batch)?;
++    let blocks = &outer[..outer.len() - wiring.log_block()];
      if proof.rounds.len() != rounds {
          return Err(LincheckError::RoundCount {
              expected: rounds,
-@@ -53,19 +59,28 @@ where
+@@ -53,19 +154,17 @@ where
          });
      }
      let mut transcript = VerifierTranscript::new(challenger, &shape);
@@ -9820,60 +9997,61 @@ index 1d32685..0d0a2dc 100644
          shape.port_coordinates(),
 +        shape.wire_coordinates(),
      )?;
-     let (alpha_sq, alpha_cube) = (alpha.square(), alpha.cube());
-     let alpha_4 = alpha_sq.square();
-+    let alpha_5 = alpha_4 * alpha;
+-    let (alpha_sq, alpha_cube) = (alpha.square(), alpha.cube());
+-    let alpha_4 = alpha_sq.square();
  
 -    // The target: the batched claims, the pin's target one, the public words' sum computed here.
+-    let mut running = claims.a + alpha * claims.b + alpha_sq * claims.c + alpha_cube;
+-    if let Some((&skip, region)) = ports.split_first() {
+-        running += alpha_4 * public.evaluate(outer, skip, region);
+-    }
 +    // The target: the batched claims, the pin's target one, the public words' sum and the links' constants.
-     let mut running = claims.a + alpha * claims.b + alpha_sq * claims.c + alpha_cube;
-     if let Some((&skip, region)) = ports.split_first() {
-         running += alpha_4 * public.evaluate(outer, skip, region);
-     }
-+    // The links' weights, once for their constants and their words.
-+    let links = wires
-+        .split_first()
-+        .map(|(_, link_point)| Poly::new_from_point(link_point, Challenge::ONE));
-+    if let (Some(&skip), Some(links)) = (wires.first(), &links) {
-+        running += alpha_5 * wiring.target(links.as_slice(), skip);
-+    }
++    let target = target(&ports, &wires, alpha);
++    let mut running =
++        claims.a + alpha * claims.b + alpha.square() * claims.c + alpha.cube() + target;
      let mut point = Vec::with_capacity(rounds);
      for &[q0, q_inf] in &proof.rounds {
          let r = transcript.round([q0, q_inf]);
-@@ -74,42 +89,107 @@ where
+@@ -73,43 +172,179 @@ where
+         point.push(r);
      }
      let skip = transcript.slices(&proof.slices)?;
++    transcript.finish();
++    let claim = slice_claim(skip, blocks, &point, &proof.slices);
++    let settling = Settling {
++        zerocheck: claims.point.clone(),
++        alpha,
++        ports,
++        wires,
++        point,
++        slices: proof.slices.clone(),
++        target,
++        expected: running,
++    };
++    Ok((claim, settling))
++}
  
 -    // The terminal identity: the circuit's form, then C and the pin in closed form.
-+    // The terminal identity: the circuit's form, then C, the pin and the public words in closed form,
-+    // all at the point's instance of the block; then the links' weights at the whole point.
-     let s = &proof.slices;
+-    let s = &proof.slices;
 -    let eq_inner = claims.point.eq_weights(inner.len());
 -    let columns: Vec<Challenge> = Poly::new_from_point(&point, Challenge::ONE)
 -        .iter()
 -        .flat_map(|&e| s.iter().map(move |&v| e * v))
 -        .collect();
-+    let (slot_point, block_point) = (&point[..slot.len()], &point[..]);
-+    let point = &point[slot.len()..];
-     let circuit = batch.circuit();
+-    let circuit = batch.circuit();
 -    let mut form = Challenge::ZERO;
 -    circuit.walk_rows(&columns, |row, a, b| {
 -        form += eq_inner[row] * (a + alpha * b);
 -    });
 -    let c_term = Point::eval_eq(inner, &point) * interpolate(claims.point.skip, s);
-+    let const_word = circuit.const_pos() / SKIP_SIZE;
-     // Column `64 i + v` is `eq(point, i) s[v]`, so the pin's column is its term.
+-    // Column `64 i + v` is `eq(point, i) s[v]`, so the pin's column is its term.
 -    let pin_term = columns[circuit.const_pos()];
-+    let pin_term = eq_at(point, const_word) * s[circuit.const_pos() % SKIP_SIZE];
-+    let form = form(circuit, &claims.point, inner, point, s, alpha, pin_term);
-+    let c_term = Point::eval_eq(inner, point) * interpolate(claims.point.skip, s);
-     let port_term = ports
-         .split_first()
-         .map_or(Challenge::ZERO, |(&skip, region)| {
+-    let port_term = ports
+-        .split_first()
+-        .map_or(Challenge::ZERO, |(&skip, region)| {
 -            let lagrange = lagrange_weights(skip, SKIP_SIZE);
 -            public
-+            let words: Challenge = public
-                 .weights(region)
+-                .weights(region)
 -                .map(|(w, weight)| {
 -                    let slots = &columns[SKIP_SIZE * w..][..SKIP_SIZE];
 -                    weight
@@ -9884,22 +10062,98 @@ index 1d32685..0d0a2dc 100644
 -                            .sum::<Challenge>()
 -                })
 -                .sum()
-+                .map(|(w, weight)| weight * eq_at(point, w))
-+                .sum();
-+            words * interpolate(skip, s)
++impl Settling {
++    /// Whether the circuit, the public words and the links come to what the sumcheck took and ended at.
++    #[must_use]
++    pub fn holds(&self, batch: &Batch<'_>, public: &PublicPorts, wiring: &Wiring) -> bool {
++        if public.check(batch).is_err()
++            || wiring.check(batch).is_err()
++            || split_point(&self.zerocheck, batch).is_err()
++        {
++            return false;
++        }
++        let links = self.links();
++        let target = target(
++            batch,
++            &self.zerocheck,
++            public,
++            wiring,
++            &self.ports,
++            &self.wires,
++            self.alpha,
++            links.as_ref(),
++        );
++        target == self.target
++            && self.expected == self.terminal(batch, public, wiring, links.as_ref())
++    }
++
++    /// The public words' sum and the links' constants at the coordinates drawn: what [`reduce`] is to be told
++    /// by who cannot read the circuit.
++    #[must_use]
++    pub fn target(&self, batch: &Batch<'_>, public: &PublicPorts, wiring: &Wiring) -> Challenge {
++        let links = self.links();
++        target(
++            batch,
++            &self.zerocheck,
++            public,
++            wiring,
++            &self.ports,
++            &self.wires,
++            self.alpha,
++            links.as_ref(),
++        )
++    }
++
++    /// The links' weights at their coordinates.
++    fn links(&self) -> Option<Poly<Challenge>> {
++        let wires = self.wires.split_first();
++        wires.map(|(_, link_point)| Poly::new_from_point(link_point, Challenge::ONE))
++    }
++
++    /// The terminal identity: the circuit's form, then C, the pin and the public words in closed form, all at
++    /// the point's instance of the block; then the links' weights at the whole point.
++    fn terminal(
++        &self,
++        batch: &Batch<'_>,
++        public: &PublicPorts,
++        wiring: &Wiring,
++        links: Option<&Poly<Challenge>>,
++    ) -> Challenge {
++        let (alpha, s) = (self.alpha, &self.slices[..]);
++        let (outer, inner) =
++            split_point(&self.zerocheck, batch).expect("a point the reduction split");
++        let slot = &outer[outer.len() - wiring.log_block()..];
++        let (slot_point, block_point) = (&self.point[..slot.len()], &self.point[..]);
++        let point = &self.point[slot.len()..];
++        let circuit = batch.circuit();
++        let const_word = circuit.const_pos() / SKIP_SIZE;
++        // Column `64 i + v` is `eq(point, i) s[v]`, so the pin's column is its term.
++        let pin_term = eq_at(point, const_word) * s[circuit.const_pos() % SKIP_SIZE];
++        let form = form(circuit, &self.zerocheck, inner, point, s, alpha, pin_term);
++        let c_term = Point::eval_eq(inner, point) * interpolate(self.zerocheck.skip, s);
++        let port_term = self
++            .ports
++            .split_first()
++            .map_or(Challenge::ZERO, |(&skip, region)| {
++                let words: Challenge = public
++                    .weights(region)
++                    .map(|(w, weight)| weight * eq_at(point, w))
++                    .sum();
++                words * interpolate(skip, s)
++            });
++        let alpha_4 = alpha.square().square();
++        let instance =
++            form + alpha.square() * c_term + alpha.cube() * pin_term + alpha_4 * port_term;
++        let wire_term = links.map_or(Challenge::ZERO, |links| {
++            wiring.evaluate(links.as_slice(), block_point) * interpolate(self.wires[0], s)
          });
 -    if running != form + alpha_sq * c_term + alpha_cube * pin_term + alpha_4 * port_term {
-+    let instance = form + alpha_sq * c_term + alpha_cube * pin_term + alpha_4 * port_term;
-+    let wire_term = links.map_or(Challenge::ZERO, |links| {
-+        wiring.evaluate(links.as_slice(), block_point) * interpolate(wires[0], s)
-+    });
-+    if running != Point::eval_eq(slot, slot_point) * instance + alpha_5 * wire_term {
-         transcript.abort();
-         return Err(LincheckError::FinalCheck);
+-        transcript.abort();
+-        return Err(LincheckError::FinalCheck);
++        Point::eval_eq(slot, slot_point) * instance + alpha_4 * alpha * wire_term
      }
-     transcript.finish();
+-    transcript.finish();
 -    Ok(slice_claim(skip, outer, &point, s))
-+    Ok(slice_claim(skip, blocks, block_point, s))
 +}
 +
 +/// The circuit's form `u^T (A_0 + alpha B_0) w`: `u` the zerocheck point's weights, column `64 i + v` of `w`

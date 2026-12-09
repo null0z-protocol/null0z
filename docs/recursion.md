@@ -666,8 +666,9 @@ one desktop where the plan wants hundreds. Before these changes it was 1.5 x 10^
 
 What is left to take, in the order of its size:
 
-1. **Links by rule.** Nearly every link is one of a family over a power of two of copies. A family's sum is a
-   product over the bits of the copy's number, so the 650 thousand become a few thousand.
+1. **Links by rule.** Looked at and set down: a family's sum is a product over the bits of the copy's
+   number, but the transforms' links follow the butterflies' order and are families only across the sixteen
+   polynomials, where a rule costs about what the sixteen links do. It would not take the 650 thousand away.
 2. **The walk.** 256 thousand rows of which the largest kinds are the payment's own packing (44 thousand, the
    hash format's matter), the rooted butterflies (41 thousand), the hints' places (24 thousand) and the
    butterflies with a root given (25 thousand).
@@ -679,7 +680,32 @@ What is left to take, in the order of its size:
    block the points (some 150 field elements a payment, 6 KB) and a node tens of milliseconds a payment on
    one thread, and it needs no new proof system. With 1 and 2 done the node's part is smaller still.
 
-Provisional choice: 3, with 1 and 2 to make the node's part cheap. It keeps the merge near the estimate
-whatever the signature's circuit costs, at the price of a larger block and a node that does more than check
-one proof. Not built.
+Provisional choice: 3, with 2 to make the node's part cheap. It keeps the merge near the estimate whatever
+the signature's circuit costs, at the price of a larger block and a node that does more than check one proof.
+
+### The check in two, built and measured (2026-12-09)
+
+`lincheck::reduce` and `hidden::reduce` are the verifier with the circuit's gates and links unread: the
+transcript, the sumchecks, the mask and the opening. They take the one value the circuit gives the sumcheck's
+target (the public words' sum and the links' constants) as told, and give back a `Settling`: the points, the
+slices, that value, and what the sumcheck ended at. `Settling::holds` is the rest, for who has the circuit:
+it works the told value out again, walks the kinds and sums the links. `verify` is the two together, as before.
+
+On the signed spend's hidden proof (`a_payment_has_the_coins_root_nullifiers_and_commitments`): told nothing,
+the first part runs and what it leaves does not hold; told the value, it holds; with a slice changed it does
+not.
+
+| The signed spend's check, one thread | Multiplications | Permutations | Time |
+|---|---|---|---|
+| The proof's own part (`reduce`), a merge's | 55,203 | 6,600 | 7.6 ms |
+| The circuit's part (`Settling::holds`), a node's | 1,446,295 | 0 | 59 ms |
+
+The settling is 131 field elements, 5.2 KB. At the estimate's rates the first part is 1.34 x 10^9 bits, under
+the 2.3 x 10^9 the merge was sized for: about 0.9 s a merge, and it no longer depends on what the payment's
+circuit is. A block of 300 payments would carry 1.6 MB of settlings and cost a node 18 s on one thread to
+settle (a second or two on sixteen), before the walk is made smaller.
+
+Not built: the first part as a circuit; the settlings carried up a tree of merges and bound into the block's
+statement; whether a merge's own verifier is settled the same way or walked inside the next merge; the
+block rule.
 

@@ -2,8 +2,8 @@
 //! asked outside its domain, the grind, the rows drawn and taken into the claim (the coin's
 //! `docs/recursion.md`, "One layout for the opening").
 //!
-//! [`asked`] leaves the transcript where [`query`] draws from it, seven lanes left. The root bound is the one
-//! the rows are under. The element read is the out-of-domain point's, whose weight ([`outside`]) and whose
+//! [`asked`] leaves the transcript where [`query`] draws from it, seven lanes left. The root bound is the next
+//! polynomial's; the rows are under the root before it, which is left free with them. The element read is the out-of-domain point's, whose weight ([`outside`]) and whose
 //! answer are the first terms of the round's two sums, before the rows'.
 //!
 //! The round's challenge, which the sums are under, is the next element the transcript gives after the indices:
@@ -23,7 +23,7 @@ use super::merkle::DIGEST;
 use super::mul64::Mul64;
 use super::rounds::{Hold, LIMBS, Read};
 use super::sponge::{self, PIECES, Place};
-use super::{Gadget, asked, draws, outside, query};
+use super::{Gadget, asked, closing, draws, outside, query};
 use crate::Witness;
 use crate::circuit::{Circuit, Part, Port};
 use crate::wiring::Link;
@@ -141,7 +141,7 @@ pub struct Words {
     /// The transcript's state before the round's commitment is bound, and after the round's challenge is read,
     /// [`Round::left_after`] of its lanes not yet given.
     pub transcript: [Range<usize>; 2],
-    /// The round's root.
+    /// The root the round binds: the next polynomial's. The rows' own root is the one before it.
     pub root: Range<usize>,
     /// The answer outside the domain.
     pub answer: Range<usize>,
@@ -205,11 +205,10 @@ pub fn links(circuit: &Circuit, slot: usize, round: &Round) -> Vec<Link> {
     ));
     links.extend(query::links_at(&layout, circuit, &rows, slot, &round.rows));
     let (step, weight, rows) = each(circuit, round);
-    // The rows are drawn from the state the grind left, under the root bound. The element read is the
+    // The rows are drawn from the state the grind left. The element read is the
     // out-of-domain point's; its answer and its weight at the rows' folding point are the sums' first terms.
     let pairs = [
         (&step.end, &rows.transcript[0]),
-        (&step.root, &rows.root),
         (&step.point, &weight.element),
         (&step.answer, &rows.outside[0][0]),
         (&weight.weight, &rows.outside[1][0]),
@@ -491,3 +490,57 @@ impl Last {
 
 /// What the last round is given: the transcript's state, the polynomial sent, the grind's witness.
 pub type Sent<'a> = ([u64; DIGEST], &'a [[u64; LIMBS]], u64);
+
+/// The circuit of the closing check alone, for a polynomial of `variables` variables ([`closing`]).
+#[must_use]
+pub fn closed(variables: usize) -> Circuit {
+    closed_in(variables).0.circuit()
+}
+
+/// The closing check's layout and runs: the products, the elements held.
+fn closed_in(variables: usize) -> (Layout, [Run; 2]) {
+    let (mut layout, [products, held]) = (Layout::default(), closing::copies(variables));
+    let runs = [
+        layout.take("mul64", Mul64::circuit, products),
+        layout.take("hold", Hold::circuit, held),
+    ];
+    (layout, runs)
+}
+
+/// Where the closing check's free values are, and its links, an instance at `slot` of a block.
+///
+/// # Panics
+///
+/// The circuit is not [`closed`]'s.
+#[must_use]
+pub fn closed_links(
+    circuit: &Circuit,
+    slot: usize,
+    variables: usize,
+) -> (closing::Words, Vec<Link>) {
+    let (layout, runs) = closed_in(variables);
+    let parts = runs.map(|run| layout.part(circuit, run));
+    (
+        closing::words_at(&parts[1], variables),
+        closing::links_at([&parts[0], &parts[1]], slot, variables),
+    )
+}
+
+/// The witness of the closing check, one instance, and the claim it closes on.
+///
+/// # Panics
+///
+/// The circuit is not [`closed`]'s.
+#[must_use]
+pub fn closed_witness(
+    circuit: &Circuit,
+    sent: &[[u64; LIMBS]],
+    point: &[[u64; LIMBS]],
+    weights: [u64; LIMBS],
+) -> (Witness, [u64; LIMBS]) {
+    let ((layout, runs), mut filled) = (closed_in(point.len()), Rows::default());
+    let (products, held, claim) = closing::rows(sent, point, weights);
+    filled.put_all(runs[0], &products);
+    filled.put_all(runs[1], &held);
+    (layout.witness(circuit, &filled), claim)
+}

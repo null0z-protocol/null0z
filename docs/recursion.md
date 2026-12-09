@@ -1064,3 +1064,32 @@ With these, every step of the opening's transcript is a circuit on the shared la
 after are words. What is left of the opening is to take them in the verifier's order into one layout and
 link them: each state to the next, the folds' challenges to the rows' points and to the folding points,
 each round's sum into the claim the next folds start from, and the closing product.
+
+### The order the verifier takes, read from its code, and a correction
+
+Read from `WhirVerifier::replay` (the binary opening binds its variables suffix first):
+
+1. the first folds' rounds, from the claim the opening starts with;
+2. for each round: the next polynomial's root bound, its out-of-domain point asked and answered, the grind,
+   the indices; the rows shown are of the commitment **before**, folded at the last folds' challenges
+   reversed; the round's challenge; the claim takes the round's sum (added to it, the claim's own power
+   being one); then the next folds' rounds;
+3. the last round: the polynomial sent, the grind, the rows of the last commitment held to it;
+4. the last folds' rounds, and the closing product: the claim is the sum of every constraint's weights by
+   the polynomial sent at the last folds' challenges reversed. A constraint of `n` variables is weighed at
+   the last `n` of all the folds' challenges, reversed.
+
+**Correction.** `opening::Round` linked the root a round binds to the root its rows are under. They are two
+roots: the one bound is the next polynomial's, the rows are under the one before. The link is removed and
+the test now binds a root that is not the rows'. The transcript and the sums were right; a merge built on
+the old link would have refused every honest proof.
+
+The proofs carry the rows of a round under one shared Merkle proof, not a path each. The circuit checks a
+path each, so the merger rebuilds each row's path from the shared proof; nothing in the circuit changes.
+
+### The closing product
+
+`gadgets/closing.rs`: the polynomial sent, as its values on the corners, at a point of elements (`v' =
+v[2i] + x (v[2i] + v[2i+1])`, last coordinate first), then the claim equal to the weights' value by it.
+Equal to the library's `eval_ext` for 5 variables and 1; a wrong claim breaks a link. (2^20, 373,248)
+products for the spend's 5 variables.

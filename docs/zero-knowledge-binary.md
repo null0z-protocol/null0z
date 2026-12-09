@@ -207,8 +207,9 @@ The second condition is now a rule of the code (2026-12-09). `Circuit::padded` t
 and fills a smaller kind up to it with free words, the circuit's own words staying in its first half, as the
 random words of the test's 128-word instances did. `hidden::prove` refuses a kind under 8 leaves of the first
 fold or a first fold under 4 (`ProvingError::TooSmall`, tested). At the prover's fold of 6 a kind is at least
-2^15 bits. The rank test of a kind widened this way (`WIDE=13`, to 128 words): the lincheck 0 outside; the other three
-groups were still running when this was written; the hashing's cost does not move (595 KiB, 118 ms for 128 permutations), its kinds being larger
+2^15 bits. The rank test of a kind widened this way (`WIDE=13`, a small circuit filled up to 128 words, fold 4 then 2):
+0 of 32 outside in all four groups, the lincheck (rank 25,600), the opening's messages (32,960), the cells of
+both rounds (30,976) and the ring switch with the mask's sumcheck on one mask (67,520 of 68,160); the hashing's cost does not move (595 KiB, 118 ms for 128 permutations), its kinds being larger
 already.
 
 Built with it: composites, public words and wiring carry over to the padded circuit (`Circuit::padded_at`,

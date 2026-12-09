@@ -207,8 +207,8 @@ The second condition is now a rule of the code (2026-12-09). `Circuit::padded` t
 and fills a smaller kind up to it with free words, the circuit's own words staying in its first half, as the
 random words of the test's 128-word instances did. `hidden::prove` refuses a kind under 8 leaves of the first
 fold or a first fold under 4 (`ProvingError::TooSmall`, tested). At the prover's fold of 6 a kind is at least
-2^15 bits. The rank test of a kind widened this way (16 words to 128, `WIDE=13`) was still running when this
-was written; the hashing's cost does not move (595 KiB, 118 ms for 128 permutations), its kinds being larger
+2^15 bits. The rank test of a kind widened this way (`WIDE=13`, to 128 words): the lincheck 0 outside; the other three
+groups were still running when this was written; the hashing's cost does not move (595 KiB, 118 ms for 128 permutations), its kinds being larger
 already.
 
 Built with it: composites, public words and wiring carry over to the padded circuit (`Circuit::padded_at`,
@@ -267,9 +267,27 @@ balance) is not in these figures.
    - the part of random gates and words (`gadgets/blind.rs`) and the balance (`gadgets/balance.rs`: both sides
      summed over 72 bits, so a sum that wraps 64 bits is refused).
 
-   Not built: one circuit that holds these together for a payment of 2 notes in and 2 out with the links
-   between them (a digest of one hash as a part of the next, the values into the balance, public words); the
+   - one plain note spent, as one circuit (`gadgets/input.rs`, 2026-12-09): `nk_cm`, the owner tag, `inner`,
+     `cm`, the 40 levels up to the root and the nullifier, 67 permutations, each digest linked to the part of
+     the next hash it is. Checked against a root and a nullifier computed by `crates/hash` for the same keys,
+     note and path. Measured at level 256, 16 threads, one input an instance of 2^24 bits:
+
+     | Proof of one note spent | Size | Prove | Verify |
+     |---|---|---|---|
+     | Plain | 397 KiB | 5.4 s | 27 ms |
+     | Hidden, first fold of 5 | 424 KiB | 9.0 s | 49 ms |
+
+     The hidden proof has no random gates yet (`gadgets/blind.rs` is not among its kinds), so it is the size
+     and the time that are measured here, not a proof that hides. A piece of three Keccak rounds is 128 words,
+     256 once padded: 8 leaves at a first fold of 5 and 4 at the prover's 6, where the size rule widens every
+     piece to twice that (2^26 bits, 463 KiB, 20 s). So a payment's proof takes a first fold of 5. The time is
+     far above the hashing benchmark's (128 permutations in 55 ms): one instance of 2^24 bits with 9,000
+     links is the slow case of this prover, and half of its 1,024 pieces are unused. Not looked into yet.
+
+   Not built: the payment around it, 2 notes in and 2 out (the outputs' `rho`, `inner` and `cm`, the values
+   into the balance, the random gates, the public words); the
    lock (SHA-256 or Keccak-256 of `reveal`, the height against `not_before`, the choice of nullifier); the
-   dummy note of value 0; the range of the tree position; and the ML-DSA signature, which is the large one.
-   In permutations, a real input costs about 40 for its path, 21 for its owner tag, 4 for its two commitments
+   dummy note of value 0; and the ML-DSA signature, which is the large one. The tree position is below 2^40
+   by the path having 40 levels.
+   In permutations, a real input costs 40 for its path, 21 for its owner tag, 4 for its two commitments
    and 2 for `nk_cm` and the nullifier; an output 5.

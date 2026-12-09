@@ -2055,6 +2055,308 @@ index 0000000..81699d9
 +
 +    fn write_output((): &(), _: &mut [u64]) {}
 +}
+diff --git a/flock/src/gadgets/input.rs b/flock/src/gadgets/input.rs
+new file mode 100644
+index 0000000..b454945
+--- /dev/null
++++ b/flock/src/gadgets/input.rs
+@@ -0,0 +1,296 @@
++//! One plain note spent: the coin's spec, "Transaction and spend circuit", steps 1, 2, 3 and 5.
++//!
++//! From the keys, `nk`, the note's opening and its place in the tree, one instance computes
++//!
++//! ```text
++//!     nk_cm = hash(nk_cm, nk)
++//!     owner = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index)
++//!     inner = hash(inner, owner, r, no lock)
++//!     cm    = hash(cm, value, rho, inner)
++//!     root  = the tree's, from the leaf cm up 40 levels of pair(node, left, right)
++//!     nf    = pair(nf, nk, rho)
++//! ```
++//!
++//! each hash a [`sponge`] or a level of a [`merkle`] path, joined by links. The root, the nullifier and the
++//! value are left free: what they must equal is the caller's to wire. Not here: the signature (step 4), a lock
++//! (step 6) and a note of value 0.
++
++use alloc::vec;
++use alloc::vec::Vec;
++
++use super::Gadget;
++use super::keccak_rounds::{KeccakRounds, ROUNDS};
++use super::merkle::{self, DIGEST, MerkleNode, MerklePath};
++use super::sponge::{self, Place};
++use crate::Witness;
++use crate::circuit::{Circuit, Part, Port};
++use crate::wiring::Link;
++
++/// Levels of the note tree.
++pub const DEPTH: usize = 40;
++
++/// Instances of [`KeccakRounds`] in one permutation.
++const PIECES: usize = 24 / ROUNDS;
++
++/// The parts of each hash, in bytes: `nk_cm`, the owner tag, `inner` and `cm`, in the order they are computed.
++const HASHES: [&[usize]; 4] = [&[64], &[2592, 64, 64, 4], &[64, 64, 105], &[8, 64, 64]];
++
++/// The states the hashes start from: the coin's `pair_start` with a pair's padding added, and `hash_start`.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Starts {
++    /// Of a tree node.
++    pub node: [u64; 25],
++    /// Of a nullifier.
++    pub nf: [u64; 25],
++    /// Of `nk_cm`, the owner tag, `inner` and `cm`.
++    pub hashes: [[u64; 25]; 4],
++}
++
++/// What the owner of a note knows of it.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Input {
++    /// The ML-DSA public key, the SLH-DSA public key, `nk_cm`'s place left empty, and the address's index.
++    pub ml_dsa: Vec<u8>,
++    /// The SLH-DSA public key.
++    pub slh_dsa: Vec<u8>,
++    /// The address's index.
++    pub index: u32,
++    /// The nullifier key.
++    pub nk: [u8; 64],
++    /// The note's randomness.
++    pub r: [u8; 64],
++    /// The note's value.
++    pub value: u64,
++    /// The note's `rho`.
++    pub rho: [u8; 64],
++    /// The leaf's index in the tree.
++    pub position: u64,
++    /// A sibling per level, from the leaf up.
++    pub siblings: Vec<[u64; DIGEST]>,
++}
++
++/// The first piece of each hash, after the path's and the nullifier's.
++fn first(hash: usize) -> usize {
++    let before: usize = HASHES[..hash]
++        .iter()
++        .map(|parts| sponge::blocks(parts))
++        .sum();
++    PIECES * (DEPTH + 1 + before)
++}
++
++/// The kinds of an input, largest first as a composite wants them: the circuit of each with its copies, and
++/// where the pieces, the nodes and each hash's packing came to stand.
++fn kinds() -> (Vec<(Circuit, usize)>, [usize; 6]) {
++    let pieces = (PIECES * (DEPTH + 1) + first(4) - first(0)).next_power_of_two();
++    let mut kinds = vec![
++        (KeccakRounds::circuit(), pieces.ilog2() as usize),
++        (
++            MerkleNode::circuit(),
++            (DEPTH + 1).next_power_of_two().ilog2() as usize,
++        ),
++    ];
++    kinds.extend(HASHES.map(|parts| (sponge::pack(parts), 0)));
++    let mut order: Vec<usize> = (0..kinds.len()).collect();
++    order.sort_by_key(|&kind| core::cmp::Reverse(kinds[kind].0.k_log() + kinds[kind].1));
++    let mut at = [0; 6];
++    for (place, &kind) in order.iter().enumerate() {
++        at[kind] = place;
++    }
++    (order.iter().map(|&kind| kinds[kind].clone()).collect(), at)
++}
++
++/// The circuit of one note spent.
++#[must_use]
++pub fn circuit() -> Circuit {
++    Circuit::composite(kinds().0)
++}
++
++/// The pieces, the nodes, and the place of each hash.
++fn places(input: &Circuit) -> (&Part, &Part, [Place<'_>; 4]) {
++    let (parts, at) = (input.parts(), kinds().1);
++    let pieces = &parts[at[0]];
++    let place = |hash: usize| Place {
++        pieces,
++        first: first(hash),
++        packed: &parts[at[2 + hash]],
++        copy: 0,
++    };
++    (pieces, &parts[at[1]], core::array::from_fn(place))
++}
++
++/// The links inside one input, an instance of [`circuit`] at `slot` of a block.
++///
++/// # Panics
++///
++/// The circuit is not an input's.
++#[must_use]
++pub fn links(input: &Circuit, slot: usize, starts: &Starts) -> Vec<Link> {
++    let (pieces, nodes, hashes) = places(input);
++    let [nk_cm, owner, inner, cm] = &hashes;
++    let node = |port| nodes.kind().port(Port::Input(port)).expect("a node").start;
++    let mut links = merkle::links_at(pieces, 0, nodes, 0..DEPTH, slot, &starts.node);
++    links.extend(merkle::links_at(
++        pieces,
++        PIECES * DEPTH,
++        nodes,
++        DEPTH..DEPTH + 1,
++        slot,
++        &starts.nf,
++    ));
++    for (hash, place) in hashes.iter().enumerate() {
++        links.extend(sponge::links_at(
++            place,
++            HASHES[hash],
++            slot,
++            &starts.hashes[hash],
++        ));
++    }
++    // Each digest is a part of the next hash; the commitment is the leaf; the nullifier hashes `nk`, then `rho`.
++    let nf = |port| nodes.word(DEPTH, node(port));
++    let joins = [
++        (nk_cm.digest(HASHES[0]).start, owner.part(2).start),
++        (owner.digest(HASHES[1]).start, inner.part(0).start),
++        (inner.digest(HASHES[2]).start, cm.part(2).start),
++        (cm.digest(HASHES[3]).start, nodes.word(0, node(0))),
++        (nk_cm.part(0).start, nf(0)),
++        (cm.part(1).start, nf(1)),
++    ];
++    for (from, to) in joins {
++        links.extend((0..DIGEST).map(|lane| Link::equal((slot, from + lane), (slot, to + lane))));
++    }
++    // A nullifier's children are in order, and a plain note has no lock.
++    links.push(Link::fixed((slot, nf(2)), 0));
++    links.extend(inner.part(2).map(|word| Link::fixed((slot, word), 0)));
++    links
++}
++
++/// The words of an input that hold the tree's root, its nullifier, and its value.
++///
++/// # Panics
++///
++/// The circuit is not an input's.
++#[must_use]
++pub fn words(input: &Circuit) -> [core::ops::Range<usize>; 3] {
++    let (pieces, _, hashes) = places(input);
++    let out = pieces.kind().port(Port::Output(0)).expect("pieces").start;
++    let digest = |permutation: usize| {
++        let first = pieces.word(PIECES * permutation - 1, out);
++        first..first + DIGEST
++    };
++    [digest(DEPTH), digest(DEPTH + 1), hashes[3].part(0)]
++}
++
++/// Bytes of a digest as its lanes, and back.
++fn lanes(bytes: &[u8; 64]) -> [u64; DIGEST] {
++    core::array::from_fn(|lane| {
++        u64::from_le_bytes(core::array::from_fn(|byte| bytes[8 * lane + byte]))
++    })
++}
++
++/// A digest's lanes as its bytes.
++fn bytes(lanes: [u64; DIGEST]) -> Vec<u8> {
++    lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect()
++}
++
++/// The witness of one input per instance.
++///
++/// # Panics
++///
++/// - The circuit is not an input's, the inputs are not a power of two, or a key or a path has another length.
++#[must_use]
++pub fn witness(input: &Circuit, inputs: &[Input], starts: &Starts) -> Witness {
++    let (pieces, nodes, hashes) = places(input);
++    assert!(inputs.len().is_power_of_two(), "a power of two of inputs");
++    let log_inputs = inputs.len().ilog2() as usize;
++    let (mut rounds, mut levels) = (Vec::new(), Vec::new());
++    let mut packed: [Vec<Vec<u64>>; 4] = Default::default();
++    for of in inputs {
++        assert_eq!(of.siblings.len(), DEPTH, "a sibling per level");
++        // The hashes in the order of their pieces' rows, each digest a part of the next.
++        let (mut digest, mut later) = (Vec::new(), Vec::new());
++        for (hash, parts) in HASHES.iter().enumerate() {
++            let message = match hash {
++                0 => vec![of.nk.to_vec()],
++                1 => vec![
++                    of.ml_dsa.clone(),
++                    of.slh_dsa.clone(),
++                    digest,
++                    of.index.to_le_bytes().to_vec(),
++                ],
++                2 => vec![digest, of.r.to_vec(), vec![0; 105]],
++                _ => vec![of.value.to_le_bytes().to_vec(), of.rho.to_vec(), digest],
++            };
++            let (of, input, out) =
++                sponge::rows(pieces.kind(), parts, &message, &starts.hashes[hash]);
++            later.extend(of);
++            packed[hash].push(input);
++            digest = bytes(out);
++        }
++        let leaf: [u8; 64] = digest.try_into().expect("a digest");
++        let path = MerklePath {
++            leaf: lanes(&leaf),
++            index: of.position as usize,
++            siblings: of.siblings.clone(),
++        };
++        let nf = MerklePath {
++            leaf: lanes(&of.nk),
++            index: 0,
++            siblings: vec![lanes(&of.rho)],
++        };
++        for (path, start) in [(&path, &starts.node), (&nf, &starts.nf)] {
++            let (of, on, _) = merkle::rows(pieces.kind(), path, start);
++            rounds.extend(of);
++            levels.extend(on);
++        }
++        rounds.extend(later);
++        rounds.resize(
++            rounds.len().next_multiple_of(1 << pieces.log_copies()),
++            rounds[0],
++        );
++        levels.resize(
++            levels.len().next_multiple_of(1 << nodes.log_copies()),
++            levels[0],
++        );
++    }
++    let rows = |part: &Part, rows: &Vec<Vec<u64>>| {
++        Witness::generate(part.kind(), log_inputs, rows, &rows[0], |row, words| {
++            words.copy_from_slice(row);
++        })
++    };
++    let mut kinds = vec![
++        (
++            pieces,
++            KeccakRounds::witness(
++                pieces.kind(),
++                log_inputs + pieces.log_copies(),
++                &rounds,
++                &rounds[0],
++            ),
++        ),
++        (
++            nodes,
++            MerkleNode::witness(
++                nodes.kind(),
++                log_inputs + nodes.log_copies(),
++                &levels,
++                &levels[0],
++            ),
++        ),
++    ];
++    kinds.extend((0..4).map(|hash| {
++        (
++            hashes[hash].packed,
++            rows(hashes[hash].packed, &packed[hash]),
++        )
++    }));
++    // In the order of the circuit's parts.
++    let ordered: Vec<Witness> = input
++        .parts()
++        .iter()
++        .map(|part| {
++            let at = kinds.iter().position(|(of, _)| core::ptr::eq(*of, part));
++            kinds.swap_remove(at.expect("a part of the input")).1
++        })
++        .collect();
++    Witness::composite(input, &ordered)
++}
 diff --git a/flock/src/gadgets/keccak.rs b/flock/src/gadgets/keccak.rs
 index f8d239f..a55615d 100644
 --- a/flock/src/gadgets/keccak.rs
@@ -2242,10 +2544,10 @@ index 0000000..8960c23
 +}
 diff --git a/flock/src/gadgets/merkle.rs b/flock/src/gadgets/merkle.rs
 new file mode 100644
-index 0000000..d9798b7
+index 0000000..5bef5f1
 --- /dev/null
 +++ b/flock/src/gadgets/merkle.rs
-@@ -0,0 +1,285 @@
+@@ -0,0 +1,308 @@
 +//! A Merkle path of the 512-bit Keccak tree, a level at a time: the node's two children in order, then their hash.
 +//!
 +//! The hash is one permutation over the children and nine zero lanes, its first eight lanes the parent,
@@ -2264,7 +2566,7 @@ index 0000000..d9798b7
 +use super::Gadget;
 +use super::keccak_rounds::{KeccakRounds, ROUNDS};
 +use crate::Witness;
-+use crate::circuit::{Builder, Circuit, Port};
++use crate::circuit::{Builder, Circuit, Part, Port};
 +use crate::wiring::{BlockWord, Link};
 +
 +/// Lanes of a digest.
@@ -2327,6 +2629,24 @@ index 0000000..d9798b7
 +#[must_use]
 +pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
 +    let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
++    links_at(pieces, 0, nodes, 0..1 << nodes.log_copies(), slot, start)
++}
++
++/// The links of a path whose levels are the nodes `levels` of `nodes`, its permutations from piece `first` of
++/// `pieces` on, in the instance at `slot` of a block.
++///
++/// # Panics
++///
++/// The parts are not pieces and nodes.
++#[must_use]
++pub fn links_at(
++    pieces: &Part,
++    first: usize,
++    nodes: &Part,
++    levels: core::ops::Range<usize>,
++    slot: usize,
++    start: &[u64; 25],
++) -> Vec<Link> {
 +    let word = |c: &Circuit, port| c.port(port).expect("a path's circuit").start;
 +    let (state_in, constants, state_out) = (
 +        word(pieces.kind(), Port::Input(0)),
@@ -2338,11 +2658,11 @@ index 0000000..d9798b7
 +        word(nodes.kind(), Port::Input(3)),
 +        [Port::Output(0), Port::Output(1)].map(|port| word(nodes.kind(), port)),
 +    );
-+    let levels = 1usize << nodes.log_copies();
 +    let mut links = Vec::new();
-+    for level in 0..levels {
-+        let piece =
-+            |i: usize, word: usize| -> BlockWord { (slot, pieces.word(PIECES * level + i, word)) };
++    for (at, level) in levels.clone().enumerate() {
++        let piece = |i: usize, word: usize| -> BlockWord {
++            (slot, pieces.word(first + PIECES * at + i, word))
++        };
 +        // The children are added to the first lanes of the start, the node's doing; the rest is the start's.
 +        for lane in 0..25 {
 +            let to = piece(0, state_in + lane);
@@ -2368,7 +2688,7 @@ index 0000000..d9798b7
 +                }));
 +            }
 +        }
-+        if level + 1 < levels {
++        if level + 1 < levels.end {
 +            links.extend((0..DIGEST).map(|lane| {
 +                Link::equal(
 +                    piece(PIECES - 1, state_out + lane),
@@ -2395,6 +2715,30 @@ index 0000000..d9798b7
 +        .start;
 +    let first = pieces.word((1 << pieces.log_copies()) - 1, out);
 +    first..first + DIGEST
++}
++
++/// One path's rows: its pieces in order, its nodes from the leaf up, and the root.
++#[must_use]
++pub fn rows(
++    pieces: &Circuit,
++    path: &MerklePath,
++    start: &[u64; 25],
++) -> (Vec<KeccakRounds>, Vec<MerkleNode>, [u64; DIGEST]) {
++    let (mut rounds, mut nodes, mut below) = (Vec::new(), Vec::new(), path.leaf);
++    for (level, &sibling) in path.siblings.iter().enumerate() {
++        let node = MerkleNode {
++            below,
++            sibling,
++            right: path.index >> level & 1 == 1,
++            start: core::array::from_fn(|lane| start[lane]),
++        };
++        let mut state = *start;
++        MerkleNode::write_output(&node.children(), &mut state[..2 * DIGEST]);
++        state = super::sponge::permute(pieces, state, &mut rounds);
++        below.copy_from_slice(&state[..DIGEST]);
++        nodes.push(node);
++    }
++    (rounds, nodes, below)
 +}
 +
 +/// The witness of one path per instance, hashing from `start`.
@@ -2429,28 +2773,9 @@ index 0000000..d9798b7
 +            1 << nodes.log_copies(),
 +            "a sibling per level"
 +        );
-+        let mut below = p.leaf;
-+        for (level, &sibling) in p.siblings.iter().enumerate() {
-+            let node = MerkleNode {
-+                below,
-+                sibling,
-+                right: p.index >> level & 1 == 1,
-+                start: core::array::from_fn(|lane| start[lane]),
-+            };
-+            let mut state = *start;
-+            MerkleNode::write_output(&node.children(), &mut state[..2 * DIGEST]);
-+            for i in 0..PIECES {
-+                let row = KeccakRounds {
-+                    state,
-+                    constants: KeccakRounds::constants(ROUNDS * i),
-+                };
-+                let one = KeccakRounds::witness(pieces.kind(), 0, &[row], &row);
-+                state = KeccakRounds::decode_output(pieces.kind().output_words(one.z()));
-+                rounds.push(row);
-+            }
-+            below.copy_from_slice(&state[..DIGEST]);
-+            ordered.push(node);
-+        }
++        let (of, levels, _) = rows(pieces.kind(), p, start);
++        rounds.extend(of);
++        ordered.extend(levels);
 +    }
 +    let mut kinds = vec![
 +        KeccakRounds::witness(
@@ -2532,10 +2857,10 @@ index 0000000..d9798b7
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..f28f6d8 100644
+index 4fa6cf8..411a419 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,18 @@
+@@ -3,11 +3,19 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -2543,6 +2868,7 @@ index 4fa6cf8..f28f6d8 100644
  pub mod blake2s;
  pub mod blake3;
 +pub mod blind;
++pub mod input;
  pub mod keccak;
 +pub mod keccak_rounds;
 +pub mod merkle;
@@ -2863,10 +3189,10 @@ index 0000000..2e4b0c4
 +}
 diff --git a/flock/src/gadgets/sponge.rs b/flock/src/gadgets/sponge.rs
 new file mode 100644
-index 0000000..12f2a1b
+index 0000000..3d8e861
 --- /dev/null
 +++ b/flock/src/gadgets/sponge.rs
-@@ -0,0 +1,250 @@
+@@ -0,0 +1,319 @@
 +//! The coin's `hash` of parts of fixed length: TupleHash256 with 512 bits out, from the state after its name.
 +//!
 +//! The message is each part behind its length, then the output's length and the padding. Its fixed bytes are
@@ -2883,7 +3209,7 @@ index 0000000..12f2a1b
 +use super::keccak_rounds::{KeccakRounds, ROUNDS};
 +use super::merkle::DIGEST;
 +use crate::Witness;
-+use crate::circuit::{Builder, Circuit, Port};
++use crate::circuit::{Builder, Circuit, Part, Port};
 +use crate::wiring::{BlockWord, Link};
 +
 +/// Lanes of a block: cSHAKE256's rate.
@@ -2918,7 +3244,7 @@ index 0000000..12f2a1b
 +}
 +
 +/// The blocks a hash of `parts` bytes takes.
-+fn blocks(parts: &[usize]) -> usize {
++pub(super) fn blocks(parts: &[usize]) -> usize {
 +    layout(parts).1.len() / (8 * RATE)
 +}
 +
@@ -2955,6 +3281,54 @@ index 0000000..12f2a1b
 +    Circuit::composite(kinds)
 +}
 +
++/// Where one hash sits in a composite circuit: its pieces from `first` on, and the copy of its packing.
++#[derive(Clone, Copy, Debug)]
++pub struct Place<'a> {
++    /// The part of [`KeccakRounds`].
++    pub pieces: &'a Part,
++    /// The hash's first piece.
++    pub first: usize,
++    /// The part of [`pack`].
++    pub packed: &'a Part,
++    /// The hash's copy of the packing.
++    pub copy: usize,
++}
++
++impl Place<'_> {
++    /// The words that hold part `part` of the message.
++    ///
++    /// # Panics
++    ///
++    /// The packing has no such part.
++    #[must_use]
++    pub fn part(&self, part: usize) -> core::ops::Range<usize> {
++        let port = self.packed.kind().port(Port::Input(part));
++        let port = port.expect("a part of the hash");
++        self.packed.word(self.copy, port.start)..self.packed.word(self.copy, port.end)
++    }
++
++    /// The words that hold the digest of a hash of `parts` bytes: the last permutation's first lanes.
++    #[must_use]
++    pub fn digest(&self, parts: &[usize]) -> core::ops::Range<usize> {
++        let out = self.pieces.kind().port(Port::Output(0));
++        let out = out.expect("pieces of a permutation").start;
++        let first = self
++            .pieces
++            .word(self.first + blocks(parts) * PIECES - 1, out);
++        first..first + DIGEST
++    }
++}
++
++/// The place of the one hash of [`circuit`].
++fn alone(hash: &Circuit) -> Place<'_> {
++    Place {
++        pieces: &hash.parts()[0],
++        first: 0,
++        packed: &hash.parts()[1],
++        copy: 0,
++    }
++}
++
 +/// The links inside one hash, an instance of [`circuit`] at `slot` of a block, hashing from `start`.
 +///
 +/// # Panics
@@ -2962,7 +3336,17 @@ index 0000000..12f2a1b
 +/// The circuit is not this hash's.
 +#[must_use]
 +pub fn links(hash: &Circuit, parts: &[usize], slot: usize, start: &[u64; 25]) -> Vec<Link> {
-+    let (pieces, packed) = (&hash.parts()[0], &hash.parts()[1]);
++    links_at(&alone(hash), parts, slot, start)
++}
++
++/// The links inside the hash at `place` of the instance at `slot` of a block, hashing from `start`.
++///
++/// # Panics
++///
++/// The place is not a hash's.
++#[must_use]
++pub fn links_at(place: &Place<'_>, parts: &[usize], slot: usize, start: &[u64; 25]) -> Vec<Link> {
++    let (pieces, packed) = (place.pieces, place.packed);
 +    let word = |c: &Circuit, port| c.port(port).expect("a hash's circuit").start;
 +    let (state_in, constants, state_out) = (
 +        word(pieces.kind(), Port::Input(0)),
@@ -2971,7 +3355,7 @@ index 0000000..12f2a1b
 +    );
 +    let message = word(packed.kind(), Port::Output(0));
 +    let fixed = lanes(&layout(parts).1);
-+    let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(i, word)) };
++    let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(place.first + i, word)) };
 +    let mut links = Vec::new();
 +    for i in 0..fixed.len() / RATE * PIECES {
 +        links.push(Link::fixed(
@@ -2989,8 +3373,9 @@ index 0000000..12f2a1b
 +                words.push(piece(i - 1, state_out + lane));
 +            }
 +            if i % PIECES == 0 && lane < RATE {
-+                words.push((slot, packed.word(0, message + RATE * block + lane)));
-+                constant ^= fixed[RATE * block + lane];
++                let at = RATE * block + lane;
++                words.push((slot, packed.word(place.copy, message + at)));
++                constant ^= fixed[at];
 +            }
 +            links.push(Link { words, constant });
 +        }
@@ -3005,12 +3390,7 @@ index 0000000..12f2a1b
 +/// The circuit is not a hash's, or has no such part.
 +#[must_use]
 +pub fn part_words(hash: &Circuit, part: usize) -> core::ops::Range<usize> {
-+    let packed = &hash.parts()[1];
-+    let port = packed
-+        .kind()
-+        .port(Port::Input(part))
-+        .expect("a part of the hash");
-+    packed.word(0, port.start)..packed.word(0, port.end)
++    alone(hash).part(part)
 +}
 +
 +/// The words of a hash that hold its digest: the last permutation's first lanes.
@@ -3020,14 +3400,54 @@ index 0000000..12f2a1b
 +/// The circuit is not a hash's.
 +#[must_use]
 +pub fn digest_words(hash: &Circuit, parts: &[usize]) -> core::ops::Range<usize> {
-+    let pieces = &hash.parts()[0];
-+    let out = pieces
-+        .kind()
-+        .port(Port::Output(0))
-+        .expect("a hash's circuit")
-+        .start;
-+    let first = pieces.word(blocks(parts) * PIECES - 1, out);
-+    first..first + DIGEST
++    alone(hash).digest(parts)
++}
++
++/// One hash's rows: its pieces in order, the packing's input words, and the digest.
++///
++/// # Panics
++///
++/// A part has another length than `parts` gives it.
++#[must_use]
++pub fn rows(
++    pieces: &Circuit,
++    parts: &[usize],
++    message: &[Vec<u8>],
++    start: &[u64; 25],
++) -> (Vec<KeccakRounds>, Vec<u64>, [u64; DIGEST]) {
++    assert!(
++        message.iter().map(Vec::len).eq(parts.iter().copied()),
++        "the parts' lengths"
++    );
++    let (starts, mut bytes) = layout(parts);
++    for (&at, part) in starts.iter().zip(message) {
++        bytes[at..at + part.len()].copy_from_slice(part);
++    }
++    let (mut state, mut rounds) = (*start, Vec::new());
++    for block in lanes(&bytes).chunks(RATE) {
++        state.iter_mut().zip(block).for_each(|(s, b)| *s ^= b);
++        state = permute(pieces, state, &mut rounds);
++    }
++    let input = message.iter().flat_map(|part| lanes(part)).collect();
++    (rounds, input, core::array::from_fn(|lane| state[lane]))
++}
++
++/// One permutation of `state`, its pieces' rows added to `rounds`.
++pub(super) fn permute(
++    pieces: &Circuit,
++    mut state: [u64; 25],
++    rounds: &mut Vec<KeccakRounds>,
++) -> [u64; 25] {
++    for i in 0..PIECES {
++        let row = KeccakRounds {
++            state,
++            constants: KeccakRounds::constants(ROUNDS * i),
++        };
++        let one = KeccakRounds::witness(pieces, 0, &[row], &row);
++        state = KeccakRounds::decode_output(pieces.output_words(one.z()));
++        rounds.push(row);
++    }
++    state
 +}
 +
 +/// Bytes as lanes, low byte first, the last lane filled with zeros.
@@ -3062,40 +3482,15 @@ index 0000000..12f2a1b
 +        "a power of two of messages"
 +    );
 +    let log_messages = messages.len().ilog2() as usize;
-+    let (starts, fixed) = layout(parts);
 +    let (mut rounds, mut inputs) = (Vec::new(), Vec::new());
 +    for message in messages {
-+        assert!(
-+            message.iter().map(Vec::len).eq(parts.iter().copied()),
-+            "the parts' lengths"
-+        );
-+        let mut bytes = fixed.clone();
-+        for (&at, part) in starts.iter().zip(message) {
-+            bytes[at..at + part.len()].copy_from_slice(part);
-+        }
-+        let mut state = *start;
-+        for block in lanes(&bytes).chunks(RATE) {
-+            state.iter_mut().zip(block).for_each(|(s, b)| *s ^= b);
-+            for i in 0..PIECES {
-+                let row = KeccakRounds {
-+                    state,
-+                    constants: KeccakRounds::constants(ROUNDS * i),
-+                };
-+                let one = KeccakRounds::witness(pieces.kind(), 0, &[row], &row);
-+                state = KeccakRounds::decode_output(pieces.kind().output_words(one.z()));
-+                rounds.push(row);
-+            }
-+        }
++        let (of, input, _) = rows(pieces.kind(), parts, message, start);
++        rounds.extend(of);
 +        rounds.resize(
-+            rounds.len().next_multiple_of(1 << log_pieces(parts)),
++            rounds.len().next_multiple_of(1 << pieces.log_copies()),
 +            rounds[0],
 +        );
-+        inputs.push(
-+            message
-+                .iter()
-+                .flat_map(|part| lanes(part))
-+                .collect::<Vec<u64>>(),
-+        );
++        inputs.push(input);
 +    }
 +    let mut kinds = vec![
 +        KeccakRounds::witness(
@@ -3118,7 +3513,7 @@ index 0000000..12f2a1b
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..4c77699 100644
+index 559d41f..df5e377 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -3150,7 +3545,7 @@ index 559d41f..4c77699 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,319 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,465 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -3428,6 +3823,152 @@ index 559d41f..4c77699 100644
 +    }
 +}
 +
++/// One note spent, against the coin's own hashes (`crates/hash`, `crates/keys`, `crates/note`): keys of bytes
++/// counting up from 3 and 5, `nk` from 7, index 9, `r` from 11, value 1,234,567, `rho` from 13, the leaf at
++/// 0x5a5a5a5a5a under siblings counting up from 100 and the level.
++#[test]
++fn a_note_spent_has_the_coins_root_and_nullifier() {
++    use super::input::{self, Input, Starts};
++    use crate::{Wiring, prove_wired, verify_wired};
++
++    let count = |from: u8, len: usize| -> Vec<u8> {
++        (0..len).map(|i| from.wrapping_add(i as u8)).collect()
++    };
++    let digest = |from: u8| -> [u8; 64] { core::array::from_fn(|i| from.wrapping_add(i as u8)) };
++    #[rustfmt::skip]
++    let mut starts = Starts {
++        node: [
++            0xe46d8d1e717c1135, 0x0f3490d80dce5275, 0x3de67d721b8bd5a4, 0x19bc9e9120893153, 0x409e84088c72c9c7,
++            0x69a04a0fe7458e5b, 0x51cae9239bb13ad6, 0xd7c2801f9e222a24, 0x54372cb2a4886053, 0xaa1257f7218faa3b,
++            0xb3717d798368d7da, 0xaf14eecf2fc65260, 0x5fff1b683f7cf4f0, 0x0bc7a7ec5822530a, 0xa03109f31ba2dedf,
++            0xd1fac030f896f50c, 0x9ee8853be1cb15e3, 0x5d7ab4c4587dc115, 0x672800a11364d10c, 0xf64e287bff5cc102,
++            0x888ffdf7be79715b, 0x59b7dd6dccd9171b, 0xd7b55c46b5787f0d, 0x9a07040bc3b9d2ed, 0x3f1f371bfcd61c11,
++        ],
++        nf: [
++            0x74277302b6eaf76f, 0x6883e2186a246bd2, 0xa9625b54e3d4b3e2, 0x6a8eda2d2349e5b9, 0x421fbd129a4c2d4d,
++            0x94560781c19700ac, 0x3d5c4b3d4fcc5207, 0xc648382c16ad015e, 0x89923713a201e303, 0xc0faccabf41d65e5,
++            0xe521be7d1410c961, 0x26836b88ebf289a9, 0x9bfb35d1caa69592, 0xb811a1ad49700093, 0x002cf318ed20040d,
++            0x9e8a60d19129534e, 0xbf025f2be6a24f84, 0x994d5d295f182227, 0x34aa508434e0c609, 0x0585d5c7631dca1c,
++            0x7c3f36e6c88c21b5, 0x0d37e69c82f5ea30, 0x610d9dc6f615d9e2, 0xe053f517998ca4dc, 0xac7e0ac8422895d7,
++        ],
++        hashes: [
++        [
++            0xf14b4c02e5ef787a, 0x0718a5bca9d46acb, 0x7ea9a656a449c5d4, 0x609287f95fce5dfd, 0xf24ff2a6cb21bd6f,
++            0x9ffa0e5da8900b0e, 0xbbcc90780d409e5e, 0x1c36abe5382824dc, 0x4f5c3462b4f8389f, 0xcce90bc11df4f755,
++            0x56cb5608e5969993, 0x33f7fdb8c72660ae, 0x690dc4814ebb1d94, 0x1ab58920a658386d, 0x1fccd9b419681e9b,
++            0x81f10546414b030d, 0x6141bb138f4e6b14, 0xc1f084a18e38d337, 0xebc36f738a0df598, 0x4583dae762ba4dc3,
++            0xb62fd16cc0dab0de, 0x8d72759d6fef4880, 0xb27cee2e5eef222c, 0x26bef56f134ad1a5, 0x1f6789975b26f877,
++        ],
++        [
++            0x409300dad8cddb2f, 0xe80b914aa8f009b2, 0x11abbfd36dbdb525, 0xc88da70ca9b110c1, 0x88586da0ffc563d7,
++            0x23d80ebffc48f14b, 0x18b5b469605b83d1, 0x86cb66ffce6e5e5d, 0xcdc3d79e96493871, 0x0824bb1148987c98,
++            0x1271bdf719404cb7, 0x78eff25d65399c5a, 0xb6fa8ddcbfd62725, 0xfffc5c4ab0d36b9a, 0xbb46fd1ef55004f4,
++            0x1d7e6f566ce8459e, 0x4604d7f259c0960b, 0xcec8681f0ae3c5f8, 0x8d62d40554c0cbd8, 0xe8c070fe8015e074,
++            0xe2c49306d50daa4d, 0x87d97fd808bf07ec, 0x43055b536c7ef86c, 0x496d065957d98108, 0x0f2b89928e1d7893,
++        ],
++        [
++            0x2b7d46d9847fd42e, 0x4cea150125d0800a, 0xcdf0e17de0a00fd7, 0x6daf8d991bbce52d, 0xa28852666865051a,
++            0xf6374ab72905bfd9, 0xf78ea8397482e4bb, 0x6822398ec61f3fa0, 0x95d095dbb33e60ca, 0xb06e64807e49e40b,
++            0x91e737a35ae13370, 0xca7af815bae1b448, 0x418b0344e73d739a, 0x8d9afa686ddefb9d, 0xbe00802c3c6da446,
++            0x002492464a6bd531, 0xf7ed747933b750b0, 0x77fd5733b57080c1, 0x4a7d04dd429c69b7, 0x0e575acfc4421fb9,
++            0xedd21702ff934db8, 0xc5249894cbf5bf61, 0xdb8386d759a6189e, 0xb066d8d396bd2280, 0x88ff22ddcbf56821,
++        ],
++        [
++            0x3ee64781b0854ec2, 0xef0b0561ac26d53a, 0xd59a59cb39434012, 0xfaa2f9e6340d36e4, 0xfea5464849605849,
++            0x142edf3fb71aa4d3, 0x2ac4f8e56d69be05, 0xedcf260dd4c5f9bf, 0x8d00fbd1df86dfeb, 0xb8a19d6a08b63358,
++            0xebfc8a4d6e4c1fdf, 0xcfb742009e16d68b, 0x82722f36de848eec, 0xc624172c5b5c49eb, 0x90d04e371b897e43,
++            0x43d16177af17364b, 0x6a9386bdf58bf08a, 0x7990b761af9107fd, 0x4826b93abb8022ff, 0x99db620d94a19d18,
++            0xdf8e07997e552cc7, 0xfb9ec66e8368d32a, 0x8050548cd36ceb81, 0x2c24cdd19ae16b9c, 0x908387df30fb5334,
++        ],
++        ],
++    };
++    // The padding of a pair: cSHAKE's suffix, then the last bit.
++    starts.node[16] ^= 0x8000_0000_0000_0004;
++    starts.nf[16] ^= 0x8000_0000_0000_0004;
++    #[rustfmt::skip]
++    let (root, nf): ([u64; 8], [u64; 8]) = ([
++        0x80adb5325a6f8fac, 0x614c91a59e66ce85, 0xff023af3cd93afa0, 0x78d8e5052055239d,
++        0x21f041327c8028c2, 0xbe688022e2aece92, 0xef49a07c10aa8bda, 0xf996255d11e2f56a,
++    ], [
++        0xf332ce7e6f18839b, 0x231cccf1781819c9, 0x207deac7a09dc18a, 0xed14a6d2c417e491,
++        0x1d66d1babeb08e82, 0x23682efd943efe55, 0x02a5a062a92e510f, 0x6d8bbccc6ed1b8e4,
++    ]);
++    let note = Input {
++        ml_dsa: count(3, 2592),
++        slh_dsa: count(5, 64),
++        index: 9,
++        nk: digest(7),
++        r: digest(11),
++        value: 1_234_567,
++        rho: digest(13),
++        position: 0x5a_5a5a_5a5a,
++        siblings: (0..input::DEPTH)
++            .map(|level| {
++                let bytes = digest(100 + level as u8);
++                core::array::from_fn(|lane| {
++                    u64::from_le_bytes(core::array::from_fn(|byte| bytes[8 * lane + byte]))
++                })
++            })
++            .collect(),
++    };
++    let circuit = input::circuit();
++    let made = |note: &Input| input::witness(&circuit, core::slice::from_ref(note), &starts);
++    let [root_at, nf_at, value_at] = input::words(&circuit);
++    let witness = made(&note);
++    assert_eq!(witness.z()[root_at.clone()], root);
++    assert_eq!(witness.z()[nf_at.clone()], nf);
++    assert_eq!(witness.z()[value_at], [1_234_567]);
++
++    let batch = Batch::new(&circuit, 0).unwrap();
++    let wiring = Wiring::new(0, input::links(&circuit, 0, &starts));
++    let (config, public) = (FlockConfig::default(), PublicPorts::default());
++    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
++    let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
++    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++
++    // The same statement hidden: every word beside a random one, the wiring carried over. A first fold of 5
++    // keeps the pieces, 128 words each, at 8 leaves once padded; at 6 they would be widened to twice that.
++    let mut hiding = FlockConfig::default();
++    hiding.pcs.first_folding = 5;
++    let log_bits = crate::hidden::kind_log_bits(&hiding);
++    let padded = circuit.padded(log_bits);
++    assert_eq!(padded.k_log(), circuit.k_log() + 1);
++    let hidden_batch = Batch::new(&padded, 0).unwrap();
++    let mut rng = SmallRng::seed_from_u64(0x1297);
++    let hidden_witness = made(&note).padded(&circuit, log_bits, || rng.next_u64());
++    let hidden_wiring = wiring.clone().padded(&circuit, log_bits);
++    let proof = crate::hidden::prove(
++        &hiding,
++        &hidden_batch,
++        &public,
++        &hidden_wiring,
++        hidden_witness,
++        &mut sponge(),
++    )
++    .unwrap();
++    crate::hidden::verify(
++        &hiding,
++        &hidden_batch,
++        &public,
++        &hidden_wiring,
++        &proof,
++        &mut sponge(),
++    )
++    .unwrap();
++
++    // Invariant: another address of the same keys has another commitment and the same nullifier.
++    let other = made(&Input {
++        index: 10,
++        ..note.clone()
++    });
++    assert!(other.z()[nf_at] == nf && other.z()[root_at] != root);
++
++    // Invariant: the witness of one set of names does not pass the links of another.
++    starts.nf[0] ^= 1;
++    let renamed = Wiring::new(0, input::links(&circuit, 0, &starts));
++    assert!(prove_wired(&config, &batch, &public, &renamed, other, &mut sponge()).is_err());
++}
++
 +/// A payment balances only as integers: a sum that wraps 64 bits is not a balance.
 +#[test]
 +fn a_balance_is_zero_only_when_both_sides_sum_alike() {
@@ -3472,7 +4013,7 @@ index 559d41f..4c77699 100644
 +}
 diff --git a/flock/src/hidden.rs b/flock/src/hidden.rs
 new file mode 100644
-index 0000000..a749607
+index 0000000..e024225
 --- /dev/null
 +++ b/flock/src/hidden.rs
 @@ -0,0 +1,563 @@
@@ -3665,7 +4206,7 @@ index 0000000..a749607
 +        .map(|bit| Challenge::from(Poly64::new(1 << bit)))
 +        .collect();
 +    let [instances, copies, pairs] = region(batch);
-+    let (kind, log_copies) = first_kind(batch);
++    let (kind, _) = first_kind(batch);
 +    let (copy, pair) = point[instances..].split_at(copies);
 +    let mut high = Challenge::zero_vec(batch.log_instances() - instances);
 +    high.extend(&point[..instances]);

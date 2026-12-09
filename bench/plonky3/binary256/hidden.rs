@@ -187,7 +187,7 @@ fn region_claim(
         .map(|bit| Challenge::from(Poly64::new(1 << bit)))
         .collect();
     let [instances, copies, pairs] = region(batch);
-    let (kind, log_copies) = first_kind(batch);
+    let (kind, _) = first_kind(batch);
     let (copy, pair) = point[instances..].split_at(copies);
     let mut high = Challenge::zero_vec(batch.log_instances() - instances);
     high.extend(&point[..instances]);

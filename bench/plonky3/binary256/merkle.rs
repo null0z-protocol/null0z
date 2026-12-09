@@ -16,7 +16,7 @@ use alloc::vec::Vec;
 use super::Gadget;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
 use crate::Witness;
-use crate::circuit::{Builder, Circuit, Port};
+use crate::circuit::{Builder, Circuit, Part, Port};
 use crate::wiring::{BlockWord, Link};
 
 /// Lanes of a digest.
@@ -79,6 +79,24 @@ pub fn circuit_with(log_levels: usize, more: Vec<(Circuit, usize)>) -> Circuit {
 #[must_use]
 pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
     let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
+    links_at(pieces, 0, nodes, 0..1 << nodes.log_copies(), slot, start)
+}
+
+/// The links of a path whose levels are the nodes `levels` of `nodes`, its permutations from piece `first` of
+/// `pieces` on, in the instance at `slot` of a block.
+///
+/// # Panics
+///
+/// The parts are not pieces and nodes.
+#[must_use]
+pub fn links_at(
+    pieces: &Part,
+    first: usize,
+    nodes: &Part,
+    levels: core::ops::Range<usize>,
+    slot: usize,
+    start: &[u64; 25],
+) -> Vec<Link> {
     let word = |c: &Circuit, port| c.port(port).expect("a path's circuit").start;
     let (state_in, constants, state_out) = (
         word(pieces.kind(), Port::Input(0)),
@@ -90,11 +108,11 @@ pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
         word(nodes.kind(), Port::Input(3)),
         [Port::Output(0), Port::Output(1)].map(|port| word(nodes.kind(), port)),
     );
-    let levels = 1usize << nodes.log_copies();
     let mut links = Vec::new();
-    for level in 0..levels {
-        let piece =
-            |i: usize, word: usize| -> BlockWord { (slot, pieces.word(PIECES * level + i, word)) };
+    for (at, level) in levels.clone().enumerate() {
+        let piece = |i: usize, word: usize| -> BlockWord {
+            (slot, pieces.word(first + PIECES * at + i, word))
+        };
         // The children are added to the first lanes of the start, the node's doing; the rest is the start's.
         for lane in 0..25 {
             let to = piece(0, state_in + lane);
@@ -120,7 +138,7 @@ pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
                 }));
             }
         }
-        if level + 1 < levels {
+        if level + 1 < levels.end {
             links.extend((0..DIGEST).map(|lane| {
                 Link::equal(
                     piece(PIECES - 1, state_out + lane),
@@ -147,6 +165,30 @@ pub fn root_words(path: &Circuit) -> core::ops::Range<usize> {
         .start;
     let first = pieces.word((1 << pieces.log_copies()) - 1, out);
     first..first + DIGEST
+}
+
+/// One path's rows: its pieces in order, its nodes from the leaf up, and the root.
+#[must_use]
+pub fn rows(
+    pieces: &Circuit,
+    path: &MerklePath,
+    start: &[u64; 25],
+) -> (Vec<KeccakRounds>, Vec<MerkleNode>, [u64; DIGEST]) {
+    let (mut rounds, mut nodes, mut below) = (Vec::new(), Vec::new(), path.leaf);
+    for (level, &sibling) in path.siblings.iter().enumerate() {
+        let node = MerkleNode {
+            below,
+            sibling,
+            right: path.index >> level & 1 == 1,
+            start: core::array::from_fn(|lane| start[lane]),
+        };
+        let mut state = *start;
+        MerkleNode::write_output(&node.children(), &mut state[..2 * DIGEST]);
+        state = super::sponge::permute(pieces, state, &mut rounds);
+        below.copy_from_slice(&state[..DIGEST]);
+        nodes.push(node);
+    }
+    (rounds, nodes, below)
 }
 
 /// The witness of one path per instance, hashing from `start`.
@@ -181,28 +223,9 @@ pub fn witness_with(
             1 << nodes.log_copies(),
             "a sibling per level"
         );
-        let mut below = p.leaf;
-        for (level, &sibling) in p.siblings.iter().enumerate() {
-            let node = MerkleNode {
-                below,
-                sibling,
-                right: p.index >> level & 1 == 1,
-                start: core::array::from_fn(|lane| start[lane]),
-            };
-            let mut state = *start;
-            MerkleNode::write_output(&node.children(), &mut state[..2 * DIGEST]);
-            for i in 0..PIECES {
-                let row = KeccakRounds {
-                    state,
-                    constants: KeccakRounds::constants(ROUNDS * i),
-                };
-                let one = KeccakRounds::witness(pieces.kind(), 0, &[row], &row);
-                state = KeccakRounds::decode_output(pieces.kind().output_words(one.z()));
-                rounds.push(row);
-            }
-            below.copy_from_slice(&state[..DIGEST]);
-            ordered.push(node);
-        }
+        let (of, levels, _) = rows(pieces.kind(), p, start);
+        rounds.extend(of);
+        ordered.extend(levels);
     }
     let mut kinds = vec![
         KeccakRounds::witness(

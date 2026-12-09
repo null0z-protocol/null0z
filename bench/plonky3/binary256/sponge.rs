@@ -14,7 +14,7 @@ use super::Gadget;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
 use super::merkle::DIGEST;
 use crate::Witness;
-use crate::circuit::{Builder, Circuit, Port};
+use crate::circuit::{Builder, Circuit, Part, Port};
 use crate::wiring::{BlockWord, Link};
 
 /// Lanes of a block: cSHAKE256's rate.
@@ -49,7 +49,7 @@ fn layout(parts: &[usize]) -> (Vec<usize>, Vec<u8>) {
 }
 
 /// The blocks a hash of `parts` bytes takes.
-fn blocks(parts: &[usize]) -> usize {
+pub(super) fn blocks(parts: &[usize]) -> usize {
     layout(parts).1.len() / (8 * RATE)
 }
 
@@ -86,6 +86,54 @@ pub fn circuit(parts: &[usize], more: Vec<(Circuit, usize)>) -> Circuit {
     Circuit::composite(kinds)
 }
 
+/// Where one hash sits in a composite circuit: its pieces from `first` on, and the copy of its packing.
+#[derive(Clone, Copy, Debug)]
+pub struct Place<'a> {
+    /// The part of [`KeccakRounds`].
+    pub pieces: &'a Part,
+    /// The hash's first piece.
+    pub first: usize,
+    /// The part of [`pack`].
+    pub packed: &'a Part,
+    /// The hash's copy of the packing.
+    pub copy: usize,
+}
+
+impl Place<'_> {
+    /// The words that hold part `part` of the message.
+    ///
+    /// # Panics
+    ///
+    /// The packing has no such part.
+    #[must_use]
+    pub fn part(&self, part: usize) -> core::ops::Range<usize> {
+        let port = self.packed.kind().port(Port::Input(part));
+        let port = port.expect("a part of the hash");
+        self.packed.word(self.copy, port.start)..self.packed.word(self.copy, port.end)
+    }
+
+    /// The words that hold the digest of a hash of `parts` bytes: the last permutation's first lanes.
+    #[must_use]
+    pub fn digest(&self, parts: &[usize]) -> core::ops::Range<usize> {
+        let out = self.pieces.kind().port(Port::Output(0));
+        let out = out.expect("pieces of a permutation").start;
+        let first = self
+            .pieces
+            .word(self.first + blocks(parts) * PIECES - 1, out);
+        first..first + DIGEST
+    }
+}
+
+/// The place of the one hash of [`circuit`].
+fn alone(hash: &Circuit) -> Place<'_> {
+    Place {
+        pieces: &hash.parts()[0],
+        first: 0,
+        packed: &hash.parts()[1],
+        copy: 0,
+    }
+}
+
 /// The links inside one hash, an instance of [`circuit`] at `slot` of a block, hashing from `start`.
 ///
 /// # Panics
@@ -93,7 +141,17 @@ pub fn circuit(parts: &[usize], more: Vec<(Circuit, usize)>) -> Circuit {
 /// The circuit is not this hash's.
 #[must_use]
 pub fn links(hash: &Circuit, parts: &[usize], slot: usize, start: &[u64; 25]) -> Vec<Link> {
-    let (pieces, packed) = (&hash.parts()[0], &hash.parts()[1]);
+    links_at(&alone(hash), parts, slot, start)
+}
+
+/// The links inside the hash at `place` of the instance at `slot` of a block, hashing from `start`.
+///
+/// # Panics
+///
+/// The place is not a hash's.
+#[must_use]
+pub fn links_at(place: &Place<'_>, parts: &[usize], slot: usize, start: &[u64; 25]) -> Vec<Link> {
+    let (pieces, packed) = (place.pieces, place.packed);
     let word = |c: &Circuit, port| c.port(port).expect("a hash's circuit").start;
     let (state_in, constants, state_out) = (
         word(pieces.kind(), Port::Input(0)),
@@ -102,7 +160,7 @@ pub fn links(hash: &Circuit, parts: &[usize], slot: usize, start: &[u64; 25]) ->
     );
     let message = word(packed.kind(), Port::Output(0));
     let fixed = lanes(&layout(parts).1);
-    let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(i, word)) };
+    let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(place.first + i, word)) };
     let mut links = Vec::new();
     for i in 0..fixed.len() / RATE * PIECES {
         links.push(Link::fixed(
@@ -120,8 +178,9 @@ pub fn links(hash: &Circuit, parts: &[usize], slot: usize, start: &[u64; 25]) ->
                 words.push(piece(i - 1, state_out + lane));
             }
             if i % PIECES == 0 && lane < RATE {
-                words.push((slot, packed.word(0, message + RATE * block + lane)));
-                constant ^= fixed[RATE * block + lane];
+                let at = RATE * block + lane;
+                words.push((slot, packed.word(place.copy, message + at)));
+                constant ^= fixed[at];
             }
             links.push(Link { words, constant });
         }
@@ -136,12 +195,7 @@ pub fn links(hash: &Circuit, parts: &[usize], slot: usize, start: &[u64; 25]) ->
 /// The circuit is not a hash's, or has no such part.
 #[must_use]
 pub fn part_words(hash: &Circuit, part: usize) -> core::ops::Range<usize> {
-    let packed = &hash.parts()[1];
-    let port = packed
-        .kind()
-        .port(Port::Input(part))
-        .expect("a part of the hash");
-    packed.word(0, port.start)..packed.word(0, port.end)
+    alone(hash).part(part)
 }
 
 /// The words of a hash that hold its digest: the last permutation's first lanes.
@@ -151,14 +205,54 @@ pub fn part_words(hash: &Circuit, part: usize) -> core::ops::Range<usize> {
 /// The circuit is not a hash's.
 #[must_use]
 pub fn digest_words(hash: &Circuit, parts: &[usize]) -> core::ops::Range<usize> {
-    let pieces = &hash.parts()[0];
-    let out = pieces
-        .kind()
-        .port(Port::Output(0))
-        .expect("a hash's circuit")
-        .start;
-    let first = pieces.word(blocks(parts) * PIECES - 1, out);
-    first..first + DIGEST
+    alone(hash).digest(parts)
+}
+
+/// One hash's rows: its pieces in order, the packing's input words, and the digest.
+///
+/// # Panics
+///
+/// A part has another length than `parts` gives it.
+#[must_use]
+pub fn rows(
+    pieces: &Circuit,
+    parts: &[usize],
+    message: &[Vec<u8>],
+    start: &[u64; 25],
+) -> (Vec<KeccakRounds>, Vec<u64>, [u64; DIGEST]) {
+    assert!(
+        message.iter().map(Vec::len).eq(parts.iter().copied()),
+        "the parts' lengths"
+    );
+    let (starts, mut bytes) = layout(parts);
+    for (&at, part) in starts.iter().zip(message) {
+        bytes[at..at + part.len()].copy_from_slice(part);
+    }
+    let (mut state, mut rounds) = (*start, Vec::new());
+    for block in lanes(&bytes).chunks(RATE) {
+        state.iter_mut().zip(block).for_each(|(s, b)| *s ^= b);
+        state = permute(pieces, state, &mut rounds);
+    }
+    let input = message.iter().flat_map(|part| lanes(part)).collect();
+    (rounds, input, core::array::from_fn(|lane| state[lane]))
+}
+
+/// One permutation of `state`, its pieces' rows added to `rounds`.
+pub(super) fn permute(
+    pieces: &Circuit,
+    mut state: [u64; 25],
+    rounds: &mut Vec<KeccakRounds>,
+) -> [u64; 25] {
+    for i in 0..PIECES {
+        let row = KeccakRounds {
+            state,
+            constants: KeccakRounds::constants(ROUNDS * i),
+        };
+        let one = KeccakRounds::witness(pieces, 0, &[row], &row);
+        state = KeccakRounds::decode_output(pieces.output_words(one.z()));
+        rounds.push(row);
+    }
+    state
 }
 
 /// Bytes as lanes, low byte first, the last lane filled with zeros.
@@ -193,40 +287,15 @@ pub fn witness(
         "a power of two of messages"
     );
     let log_messages = messages.len().ilog2() as usize;
-    let (starts, fixed) = layout(parts);
     let (mut rounds, mut inputs) = (Vec::new(), Vec::new());
     for message in messages {
-        assert!(
-            message.iter().map(Vec::len).eq(parts.iter().copied()),
-            "the parts' lengths"
-        );
-        let mut bytes = fixed.clone();
-        for (&at, part) in starts.iter().zip(message) {
-            bytes[at..at + part.len()].copy_from_slice(part);
-        }
-        let mut state = *start;
-        for block in lanes(&bytes).chunks(RATE) {
-            state.iter_mut().zip(block).for_each(|(s, b)| *s ^= b);
-            for i in 0..PIECES {
-                let row = KeccakRounds {
-                    state,
-                    constants: KeccakRounds::constants(ROUNDS * i),
-                };
-                let one = KeccakRounds::witness(pieces.kind(), 0, &[row], &row);
-                state = KeccakRounds::decode_output(pieces.kind().output_words(one.z()));
-                rounds.push(row);
-            }
-        }
+        let (of, input, _) = rows(pieces.kind(), parts, message, start);
+        rounds.extend(of);
         rounds.resize(
-            rounds.len().next_multiple_of(1 << log_pieces(parts)),
+            rounds.len().next_multiple_of(1 << pieces.log_copies()),
             rounds[0],
         );
-        inputs.push(
-            message
-                .iter()
-                .flat_map(|part| lanes(part))
-                .collect::<Vec<u64>>(),
-        );
+        inputs.push(input);
     }
     let mut kinds = vec![
         KeccakRounds::witness(

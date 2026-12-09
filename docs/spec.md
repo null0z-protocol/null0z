@@ -596,7 +596,10 @@ Choices made here, all provisional:
   week. It is also the payment circuit as built without the signature, a tenth of a payment's gates.
 - Coins at rest are kept as banknotes. A move shows its amount, and the same odd amount moving every week
   marks a coin for as long as it rests. The wallet keeps resting coins in notes of 1, 2 or 5 times a power
-  of ten, made as change in ordinary payments, so a moving note is one of many of its size. Hiding the
+  of ten, made as change in ordinary payments, so a moving note is one of many of its size. To keep
+  the count down the wallet keeps only the two or three leading digits as banknotes (three to six notes) and
+  the rest as one small note it pays from first, whose amount so changes with every payment; notes are
+  joined by a payment to oneself, sixteen into one at the largest shape. Hiding the
   amounts of moves outright would need commitments that add (lattice-based), a new assumption; not proposed.
 - The moves' share and the period. A quarter of a week's room after the merged proof is 1.9 million moves.
   Banknotes make a holder some five to fifteen notes, so a weekly period serves a few hundred thousand

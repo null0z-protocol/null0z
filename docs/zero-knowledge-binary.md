@@ -349,3 +349,18 @@ balance) is not in these figures.
    seen from the other side. Parts to build, in order: numbers modulo q and the transform; the matrix from the
    seed, whose rejection sampling a circuit must do with a fixed number of tries; the challenge's sampling, the
    hints, the norm bounds and the packing of `w1`; then the whole against `crates/keys`' own check.
+
+   Built 2026-12-09, the first part (`gadgets/modq.rs`): numbers modulo q as 23 bits (sum, difference,
+   product, product with a constant written in digits 1, 0 and -1), the transform and its inverse as one
+   circuit each with the constants built in, and one coefficient of `A z - c t` as a circuit (eight products
+   summed before one reduction). Tested against the integers at the edges and at random, the transform
+   against its definition (the polynomial at the roots), and the inverse against the transform. Counted:
+
+   | Circuit | AND gates | Copies in one signature | Gates in all |
+   |---|---|---|---|
+   | Transform | 568,665 | 16 | 9.1 million |
+   | Inverse transform | 646,433 | 8 | 5.2 million |
+   | A coefficient of `A z - c t` | 8,873 | 2,048 | 18.2 million |
+
+   The arithmetic is so 32.4 million gates, against the 34 million estimated above. None of it is proved in
+   a proof yet, and the hashing parts are not begun.

@@ -1415,10 +1415,10 @@ index 3fc892a..8f70322 100644
  }
 diff --git a/flock/src/circuit/composite.rs b/flock/src/circuit/composite.rs
 new file mode 100644
-index 0000000..dbdd254
+index 0000000..f9c3b26
 --- /dev/null
 +++ b/flock/src/circuit/composite.rs
-@@ -0,0 +1,218 @@
+@@ -0,0 +1,227 @@
 +//! Composite circuits: copies of several kinds of small circuit in one instance, sharing one constant.
 +//!
 +//! The verifier walks each kind's gate list once, however many copies an instance holds.
@@ -1458,6 +1458,15 @@ index 0000000..dbdd254
 +    #[must_use]
 +    pub const fn first_word(&self) -> usize {
 +        self.offset / 64
++    }
++
++    /// The copies from `copy` on as a part of their own, for what is laid out in runs of copies.
++    #[must_use]
++    pub fn from(&self, copy: usize) -> Self {
++        Self {
++            offset: self.offset + (copy << self.kind.k_log),
++            ..self.clone()
++        }
 +    }
 +
 +    /// A word of one copy, as a word of the composite.
@@ -2941,10 +2950,10 @@ index 0000000..95cb636
 +}
 diff --git a/flock/src/gadgets/fold.rs b/flock/src/gadgets/fold.rs
 new file mode 100644
-index 0000000..c27884c
+index 0000000..290c0fe
 --- /dev/null
 +++ b/flock/src/gadgets/fold.rs
-@@ -0,0 +1,197 @@
+@@ -0,0 +1,236 @@
 +//! A row an opening shows, folded to its value: the row's multilinear extension at the round's folding point,
 +//! as who checks an opening works it out for each row (the coin's `docs/recursion.md`, "The opening").
 +//!
@@ -2977,10 +2986,18 @@ index 0000000..c27884c
 +/// The products in `GF(2^64)` of a whole product.
 +const WHOLE: usize = 13;
 +
-+/// The copies of [`Mul64`] a row of `2^log_width` values takes: of words, or of elements.
-+const fn products(log_width: usize, words: bool) -> usize {
++/// The copies of [`Mul64`] a row of `2^log_width` values takes, of words or of elements, and the elements held.
++///
++/// # Panics
++///
++/// The row is one value.
++pub(super) const fn copies(log_width: usize, words: bool) -> [usize; 2] {
++    assert!(log_width > 0, "a row to fold");
 +    let (first, rest) = (1 << (log_width - 1), (1 << (log_width - 1)) - 1);
-+    (if words { LIMBS } else { WHOLE }) * first + WHOLE * rest
++    [
++        (if words { LIMBS } else { WHOLE }) * first + WHOLE * rest,
++        (1 << log_width) + log_width + 1,
++    ]
 +}
 +
 +/// The circuit of a row of `2^log_width` values folded: the products, then an element held for each value of
@@ -2991,11 +3008,10 @@ index 0000000..c27884c
 +/// The row is one value.
 +#[must_use]
 +pub fn circuit(log_width: usize, words: bool) -> Circuit {
-+    assert!(log_width > 0, "a row to fold");
 +    let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
-+    let held = (1 << log_width) + log_width + 1;
++    let [products, held] = copies(log_width, words);
 +    Circuit::composite(vec![
-+        (Mul64::circuit(), log(products(log_width, words))),
++        (Mul64::circuit(), log(products)),
 +        (Hold::circuit(), log(held)),
 +    ])
 +}
@@ -3018,7 +3034,11 @@ index 0000000..c27884c
 +/// The circuit is not [`circuit`]'s.
 +#[must_use]
 +pub fn words(circuit: &Circuit, log_width: usize, words: bool) -> Words {
-+    let held = &circuit.parts()[1];
++    words_at(&circuit.parts()[1], log_width, words)
++}
++
++/// [`words`] of a row whose held elements are this part's first copies.
++pub(super) fn words_at(held: &Part, log_width: usize, words: bool) -> Words {
 +    let at = |copy: usize, limbs: usize| held.word(copy, 0)..held.word(copy, limbs);
 +    let width = 1 << log_width;
 +    Words {
@@ -3039,8 +3059,22 @@ index 0000000..c27884c
 +/// The circuit is not [`circuit`]'s.
 +#[must_use]
 +pub fn links(circuit: &Circuit, slot: usize, log_width: usize, words: bool) -> Vec<Link> {
-+    let (products, held) = (&circuit.parts()[0], &circuit.parts()[1]);
-+    let free = self::words(circuit, log_width, words);
++    links_at(
++        [&circuit.parts()[0], &circuit.parts()[1]],
++        slot,
++        log_width,
++        words,
++    )
++}
++
++/// [`links`] of a row whose products and held elements are these parts' first copies.
++pub(super) fn links_at(
++    [products, held]: [&Part; 2],
++    slot: usize,
++    log_width: usize,
++    words: bool,
++) -> Vec<Link> {
++    let free = words_at(held, log_width, words);
 +    let word = |copy: usize, port: Port| {
 +        products.word(copy, products.kind().port(port).expect("a product").start)
 +    };
@@ -3108,8 +3142,26 @@ index 0000000..c27884c
 +    point: &[[u64; LIMBS]],
 +    words: bool,
 +) -> (Witness, [u64; LIMBS]) {
-+    assert_eq!(row.len(), 1 << point.len(), "a value for each corner");
 +    let (products, held): (&Part, &Part) = (&circuit.parts()[0], &circuit.parts()[1]);
++    let (rows, holds, value) = rows(row, point, words);
++    let made = [
++        Mul64::witness(products.kind(), products.log_copies(), &rows, &rows[0]),
++        Hold::witness(held.kind(), held.log_copies(), &holds, &holds[0]),
++    ];
++    (Witness::composite(circuit, &made), value)
++}
++
++/// The products and the held elements of one row folded at `point`, and its value.
++///
++/// # Panics
++///
++/// The row is not of `2^point.len()` values.
++pub(super) fn rows(
++    row: &[[u64; LIMBS]],
++    point: &[[u64; LIMBS]],
++    words: bool,
++) -> (Vec<Mul64>, Vec<Hold>, [u64; LIMBS]) {
++    assert_eq!(row.len(), 1 << point.len(), "a value for each corner");
 +    let element = |limbs: [u64; LIMBS]| Poly320::new(limbs.map(Poly64::new));
 +    let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
 +    let (mut rows, mut values) = (
@@ -3136,11 +3188,7 @@ index 0000000..c27884c
 +        .chain([&value])
 +        .map(|&of| Hold(of))
 +        .collect();
-+    let made = [
-+        Mul64::witness(products.kind(), products.log_copies(), &rows, &rows[0]),
-+        Hold::witness(held.kind(), held.log_copies(), &holds, &holds[0]),
-+    ];
-+    (Witness::composite(circuit, &made), value)
++    (rows, holds, value)
 +}
 diff --git a/flock/src/gadgets/keccak.rs b/flock/src/gadgets/keccak.rs
 index f8d239f..a55615d 100644
@@ -4295,10 +4343,10 @@ index 0000000..e999759
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..1ef615b 100644
+index 4fa6cf8..cf073c7 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,31 @@
+@@ -3,11 +3,32 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -4320,6 +4368,7 @@ index 4fa6cf8..1ef615b 100644
 +pub mod mul64;
 +pub mod opened;
 +pub mod payment;
++pub mod query;
 +pub mod rounds;
  mod rows;
  pub mod sha256;
@@ -5072,10 +5121,10 @@ index 0000000..037d4ef
 +}
 diff --git a/flock/src/gadgets/opened.rs b/flock/src/gadgets/opened.rs
 new file mode 100644
-index 0000000..f9c4e56
+index 0000000..30d5584
 --- /dev/null
 +++ b/flock/src/gadgets/opened.rs
-@@ -0,0 +1,166 @@
+@@ -0,0 +1,204 @@
 +//! A row of the commitment's tree under its root: what who checks an opening does for each row it is shown
 +//! (spec: "Scalability"; the plan is the coin's `docs/recursion.md`, "The first part as a circuit").
 +//!
@@ -5106,13 +5155,22 @@ index 0000000..f9c4e56
 +/// There is no lane or no level.
 +#[must_use]
 +pub fn circuit(lanes: usize, depth: usize) -> Circuit {
-+    assert!(lanes > 0 && depth > 0, "a row and a path");
 +    let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
-+    let pieces = PIECES * (lanes.div_ceil(RATE) + depth);
++    let [pieces, nodes] = copies(lanes, depth);
 +    Circuit::composite(vec![
 +        (KeccakRounds::circuit(), log(pieces)),
-+        (MerkleNode::circuit(), log(depth)),
++        (MerkleNode::circuit(), log(nodes)),
 +    ])
++}
++
++/// The pieces and the nodes of one row.
++///
++/// # Panics
++///
++/// There is no lane or no level.
++pub(super) const fn copies(lanes: usize, depth: usize) -> [usize; 2] {
++    assert!(lanes > 0 && depth > 0, "a row and a path");
++    [PIECES * (lanes.div_ceil(RATE) + depth), depth]
 +}
 +
 +/// The words of a row's free values.
@@ -5140,7 +5198,11 @@ index 0000000..f9c4e56
 +/// The circuit is not [`circuit`]'s.
 +#[must_use]
 +pub fn words(circuit: &Circuit, lanes: usize, depth: usize) -> Words {
-+    let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
++    words_at([&circuit.parts()[0], &circuit.parts()[1]], lanes, depth)
++}
++
++/// [`words`] of a row whose pieces and nodes are these parts' first copies.
++pub(super) fn words_at([pieces, nodes]: [&Part; 2], lanes: usize, depth: usize) -> Words {
 +    let state = word(pieces, Port::Input(0));
 +    let (sibling, bit) = (word(nodes, Port::Input(1)), word(nodes, Port::Input(2)));
 +    let root = pieces.word(
@@ -5166,7 +5228,21 @@ index 0000000..f9c4e56
 +/// The circuit is not [`circuit`]'s.
 +#[must_use]
 +pub fn links(circuit: &Circuit, slot: usize, lanes: usize, depth: usize) -> Vec<Link> {
-+    let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
++    links_at(
++        [&circuit.parts()[0], &circuit.parts()[1]],
++        slot,
++        lanes,
++        depth,
++    )
++}
++
++/// [`links`] of a row whose pieces and nodes are these parts' first copies.
++pub(super) fn links_at(
++    [pieces, nodes]: [&Part; 2],
++    slot: usize,
++    lanes: usize,
++    depth: usize,
++) -> Vec<Link> {
 +    let (state_in, constants, state_out) = (
 +        word(pieces, Port::Input(0)),
 +        word(pieces, Port::Input(1)),
@@ -5224,23 +5300,34 @@ index 0000000..f9c4e56
 +    siblings: &[[u64; DIGEST]],
 +) -> (Witness, [u64; DIGEST]) {
 +    let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
++    let (rounds, levels, root) = rows(pieces.kind(), row, index, siblings);
++    let made = [
++        KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]),
++        MerkleNode::witness(nodes.kind(), nodes.log_copies(), &levels, &levels[0]),
++    ];
++    (Witness::composite(circuit, &made), root)
++}
++
++/// The pieces and the nodes of one row with their values, and the root it is under.
++pub(super) fn rows(
++    piece: &Circuit,
++    row: &[u64],
++    index: usize,
++    siblings: &[[u64; DIGEST]],
++) -> (Vec<KeccakRounds>, Vec<MerkleNode>, [u64; DIGEST]) {
 +    let (mut rounds, mut state) = (Vec::new(), [0; 25]);
 +    for block in row.chunks(RATE) {
 +        state[..block.len()].copy_from_slice(block);
-+        state = sponge::permute(pieces.kind(), state, &mut rounds);
++        state = sponge::permute(piece, state, &mut rounds);
 +    }
 +    let path = MerklePath {
 +        leaf: core::array::from_fn(|lane| state[lane]),
 +        index,
 +        siblings: siblings.to_vec(),
 +    };
-+    let (more, levels, root) = merkle::rows(pieces.kind(), &path, &PLAIN);
++    let (more, levels, root) = merkle::rows(piece, &path, &PLAIN);
 +    rounds.extend(more);
-+    let made = [
-+        KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]),
-+        MerkleNode::witness(nodes.kind(), nodes.log_copies(), &levels, &levels[0]),
-+    ];
-+    (Witness::composite(circuit, &made), root)
++    (rounds, levels, root)
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
@@ -6231,6 +6318,261 @@ index 0000000..d1a34f4
 +        })
 +        .collect();
 +    Witness::composite(payment, &ordered)
++}
+diff --git a/flock/src/gadgets/query.rs b/flock/src/gadgets/query.rs
+new file mode 100644
+index 0000000..6843ab2
+--- /dev/null
++++ b/flock/src/gadgets/query.rs
+@@ -0,0 +1,249 @@
++//! The rows an opening shows in one of its rounds, each under the round's root and folded at the round's point:
++//! what who checks an opening does with the rows it asked for (the coin's `docs/recursion.md`, "The opening").
++//!
++//! A row is [`opened`]'s and [`fold`]'s together, on the same lanes. Every row has the one root and the one
++//! point. The root, the point, each row's index bits and each row's value are left free: the root is the
++//! commitment's, the point and the indices the transcript's, the values the next round's to use.
++//!
++//! All the rows are one instance: a row's copies of each kind stand in a run of a power of two.
++
++use alloc::vec::Vec;
++use core::ops::Range;
++
++use super::keccak_rounds::KeccakRounds;
++use super::merkle::{DIGEST, MerkleNode};
++use super::mul64::Mul64;
++use super::rounds::{Hold, LIMBS};
++use super::{Gadget, fold, opened};
++use crate::Witness;
++use crate::circuit::{Circuit, Part};
++use crate::wiring::Link;
++
++/// The kinds: a permutation's pieces, a path's nodes, the products, the elements held.
++const KINDS: usize = 4;
++
++/// The rows of a round.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Shape {
++    /// The rows shown.
++    pub rows: usize,
++    /// The levels from a row's leaf to the root.
++    pub depth: usize,
++    /// The values of a row, as a power of two.
++    pub log_width: usize,
++    /// Whether a value is a word, as in the first round, or an element.
++    pub words: bool,
++}
++
++impl Shape {
++    /// The lanes of a row.
++    const fn lanes(&self) -> usize {
++        (if self.words { 1 } else { LIMBS }) << self.log_width
++    }
++
++    /// The copies of each kind a row's run has.
++    fn runs(&self) -> [usize; KINDS] {
++        let ([pieces, nodes], [products, held]) = (
++            opened::copies(self.lanes(), self.depth),
++            fold::copies(self.log_width, self.words),
++        );
++        [pieces, nodes, products, held].map(usize::next_power_of_two)
++    }
++
++    /// The kinds, largest first, and where each came to stand.
++    fn kinds(&self) -> (Vec<(Circuit, usize)>, [usize; KINDS]) {
++        let circuits = [
++            KeccakRounds::circuit(),
++            MerkleNode::circuit(),
++            Mul64::circuit(),
++            Hold::circuit(),
++        ];
++        let rows = self.rows.next_power_of_two().ilog2() as usize;
++        let logs = self.runs().map(|run| run.ilog2() as usize + rows);
++        let mut order: [usize; KINDS] = core::array::from_fn(|kind| kind);
++        order.sort_by_key(|&kind| core::cmp::Reverse(circuits[kind].k_log() + logs[kind]));
++        let mut at = [0; KINDS];
++        for (place, &kind) in order.iter().enumerate() {
++            at[kind] = place;
++        }
++        (
++            order
++                .iter()
++                .map(|&kind| (circuits[kind].clone(), logs[kind]))
++                .collect(),
++            at,
++        )
++    }
++
++    /// The parts of [`circuit`], in the kinds' own order.
++    fn parts<'a>(&self, circuit: &'a Circuit) -> [&'a Part; KINDS] {
++        self.kinds().1.map(|place| &circuit.parts()[place])
++    }
++
++    /// Row `row`'s run of each kind.
++    fn row(&self, parts: &[&Part; KINDS], row: usize) -> [Part; KINDS] {
++        let runs = self.runs();
++        core::array::from_fn(|kind| parts[kind].from(row * runs[kind]))
++    }
++}
++
++/// The circuit of a round's rows.
++///
++/// # Panics
++///
++/// There is no row, no level, or a row of one value.
++#[must_use]
++pub fn circuit(shape: &Shape) -> Circuit {
++    assert!(shape.rows > 0, "a row");
++    Circuit::composite(shape.kinds().0)
++}
++
++/// The words of a round's free values.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Words {
++    /// The root every row is under.
++    pub root: Range<usize>,
++    /// Each coordinate of the point every row is folded at.
++    pub point: Vec<Range<usize>>,
++    /// Each row's index bits, from the leaf up.
++    pub indices: Vec<Vec<usize>>,
++    /// Each row's value.
++    pub values: Vec<Range<usize>>,
++}
++
++/// Each row's own words: its place under the root, and its fold.
++fn each(circuit: &Circuit, shape: &Shape) -> Vec<([Part; KINDS], opened::Words, fold::Words)> {
++    let parts = shape.parts(circuit);
++    (0..shape.rows)
++        .map(|row| {
++            let of = shape.row(&parts, row);
++            let under = opened::words_at([&of[0], &of[1]], shape.lanes(), shape.depth);
++            let folded = fold::words_at(&of[3], shape.log_width, shape.words);
++            (of, under, folded)
++        })
++        .collect()
++}
++
++/// Where the free values of a round's rows are.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s of this shape.
++#[must_use]
++pub fn words(circuit: &Circuit, shape: &Shape) -> Words {
++    let each = each(circuit, shape);
++    Words {
++        root: each[0].1.root.clone(),
++        point: each[0].2.point.clone(),
++        indices: each
++            .iter()
++            .map(|(_, under, _)| under.index.clone())
++            .collect(),
++        values: each
++            .iter()
++            .map(|(.., folded)| folded.value.clone())
++            .collect(),
++    }
++}
++
++/// The links of a round's rows, an instance at `slot` of a block.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s of this shape.
++#[must_use]
++pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
++    let each = each(circuit, shape);
++    let equal = |from: usize, to: usize| Link::equal((slot, from), (slot, to));
++    let mut links = Vec::new();
++    for (of, under, folded) in &each {
++        links.extend(opened::links_at(
++            [&of[0], &of[1]],
++            slot,
++            shape.lanes(),
++            shape.depth,
++        ));
++        links.extend(fold::links_at(
++            [&of[2], &of[3]],
++            slot,
++            shape.log_width,
++            shape.words,
++        ));
++        // The lanes hashed are the values folded; the root and the point are the first row's.
++        let folded_lanes = folded.row.iter().flat_map(Clone::clone);
++        links.extend(
++            under
++                .row
++                .iter()
++                .zip(folded_lanes)
++                .map(|(&lane, word)| equal(lane, word)),
++        );
++        let shared = (under.root.clone()).chain(folded.point.iter().flat_map(Clone::clone));
++        let first = (each[0].1.root.clone()).chain(each[0].2.point.iter().flat_map(Clone::clone));
++        links.extend(
++            first
++                .zip(shared)
++                .filter(|(from, to)| from != to)
++                .map(|(from, to)| equal(from, to)),
++        );
++    }
++    links
++}
++
++/// A row as it is shown: its values, its index, and its path from the leaf up.
++pub type Row<'a> = (&'a [[u64; LIMBS]], usize, &'a [[u64; DIGEST]]);
++
++/// The witness of a round's rows folded at `point`, one instance; the root of each row and each row's value.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s of these rows.
++#[must_use]
++pub fn witness(
++    circuit: &Circuit,
++    shape: &Shape,
++    rows: &[Row<'_>],
++    point: &[[u64; LIMBS]],
++) -> (Witness, Vec<[u64; DIGEST]>, Vec<[u64; LIMBS]>) {
++    assert_eq!(rows.len(), shape.rows, "the shape's rows");
++    let (parts, runs) = (shape.parts(circuit), shape.runs());
++    let (mut pieces, mut nodes, mut products, mut held) =
++        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
++    let (mut roots, mut values) = (Vec::new(), Vec::new());
++    for &(row, index, siblings) in rows {
++        let limbs = if shape.words { 1 } else { LIMBS };
++        let lanes: Vec<u64> = row
++            .iter()
++            .flat_map(|value| value[..limbs].to_vec())
++            .collect();
++        let (rounds, levels, root) = opened::rows(parts[0].kind(), &lanes, index, siblings);
++        let (factors, elements, value) = fold::rows(row, point, shape.words);
++        // Each kind's copies fill the row's run, the rest of it the first again.
++        pieces.extend((0..runs[0]).map(|copy| rounds[copy % rounds.len()]));
++        nodes.extend((0..runs[1]).map(|copy| levels[copy % levels.len()]));
++        products.extend((0..runs[2]).map(|copy| factors[copy % factors.len()]));
++        held.extend((0..runs[3]).map(|copy| elements[copy % elements.len()]));
++        roots.push(root);
++        values.push(value);
++    }
++    let mut made = [
++        KeccakRounds::witness(parts[0].kind(), parts[0].log_copies(), &pieces, &pieces[0]),
++        MerkleNode::witness(parts[1].kind(), parts[1].log_copies(), &nodes, &nodes[0]),
++        Mul64::witness(
++            parts[2].kind(),
++            parts[2].log_copies(),
++            &products,
++            &products[0],
++        ),
++        Hold::witness(parts[3].kind(), parts[3].log_copies(), &held, &held[0]),
++    ]
++    .map(Some);
++    let at = shape.kinds().1;
++    let ordered: Vec<Witness> = (0..KINDS)
++        .map(|place| {
++            let kind = at.iter().position(|&of| of == place).expect("a part");
++            made[kind].take().expect("each part once")
++        })
++        .collect();
++    (Witness::composite(circuit, &ordered), roots, values)
 +}
 diff --git a/flock/src/gadgets/rounds.rs b/flock/src/gadgets/rounds.rs
 new file mode 100644
@@ -7888,7 +8230,7 @@ index 0000000..d48cd28
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..4b15363 100644
+index 559d41f..a142dd7 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -7992,7 +8334,7 @@ index 559d41f..4b15363 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,1998 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,2124 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -9990,6 +10332,132 @@ index 559d41f..4b15363 100644
 +        // 34 hashes of one permutation, or 33 with three lanes left.
 +        assert_eq!(circuit.num_ands(), 2_457_600);
 +    }
++}
++
++/// A round's rows, each under the commitment's root at its index and folded to the verifier's value.
++#[test]
++fn a_rounds_rows_are_under_one_root_and_folded_at_one_point() {
++    use p3_binary_field::{Poly64, Poly320};
++    use p3_binary_pcs::whir::preset::keccak320::{Mmcs, Sponge};
++    use p3_commit::Mmcs as _;
++    use p3_keccak::KeccakF;
++    use p3_matrix::dense::RowMajorMatrix;
++    use p3_multilinear_util::point::Point;
++    use p3_multilinear_util::poly::Poly;
++    use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
++
++    use super::query::{self, Shape};
++    use super::rounds::LIMBS;
++    use crate::Wiring;
++    use crate::wiring::Link;
++
++    // Five rows of 32 words, as the opening's first round has them, in a tree of 64.
++    let shape = Shape {
++        rows: 5,
++        depth: 6,
++        log_width: 5,
++        words: true,
++    };
++    let mut rng = SmallRng::seed_from_u64(0x9E7);
++    let values: Vec<Poly64> = (0..32 << shape.depth)
++        .map(|_| Poly64::new(rng.random()))
++        .collect();
++    let sponge = Sponge::new(KeccakF {});
++    let mmcs = Mmcs::new(
++        SerializingHasher::new(sponge),
++        CompressionFunctionFromHasher::new(sponge),
++        0,
++    );
++    let (commitment, data) = mmcs.commit_matrix(RowMajorMatrix::new(values, 32));
++    let point: Vec<[u64; LIMBS]> = (0..shape.log_width).map(|_| rng.random()).collect();
++    let at_point = Point::new(
++        point
++            .iter()
++            .map(|x| Poly320::new(x.map(Poly64::new)))
++            .collect(),
++    );
++    let indices = [0b10_1101, 0, 63, 0b01_0010, 0b10_1101];
++    let shown: Vec<(Vec<[u64; LIMBS]>, Vec<[u64; 8]>, [u64; LIMBS])> = indices
++        .iter()
++        .map(|&index| {
++            let opening = mmcs.open_batch(index, &data);
++            let value = Poly::new(opening.opened_values[0].clone()).eval_base(&at_point);
++            let row = opening.opened_values[0]
++                .iter()
++                .map(|word| [word.to_bits(), 0, 0, 0, 0])
++                .collect();
++            (
++                row,
++                opening.opening_proof,
++                value.coefficients().map(Poly64::to_bits),
++            )
++        })
++        .collect();
++    let rows = |indices: &[usize]| -> Vec<query::Row<'_>> {
++        shown
++            .iter()
++            .zip(indices)
++            .map(|((row, path, _), &index)| (&row[..], index, &path[..]))
++            .collect()
++    };
++
++    let circuit = query::circuit(&shape);
++    let (witness, roots, folded) = query::witness(&circuit, &shape, &rows(&indices), &point);
++    let at = query::words(&circuit, &shape);
++    for (row, (.., value)) in shown.iter().enumerate() {
++        assert_eq!(roots[row], commitment.roots()[0]);
++        assert_eq!(folded[row], *value);
++        assert_eq!(witness.z()[at.values[row].clone()], *value);
++        let bits: Vec<u64> = (0..shape.depth)
++            .map(|bit| (indices[row] >> bit & 1) as u64)
++            .collect();
++        let read: Vec<u64> = at.indices[row]
++            .iter()
++            .map(|&word| witness.z()[word])
++            .collect();
++        assert_eq!(read, bits);
++    }
++
++    // With the root and the point fixed, the rows hold; a row shown at another index, a row of another
++    // tree, a value or an index bit changed does not.
++    let fixed = |more: Vec<(usize, u64)>| {
++        let mut links = query::links(&circuit, 0, &shape);
++        let root = at.root.clone().zip(commitment.roots()[0]);
++        let coordinates =
++            (at.point.iter().flat_map(Clone::clone)).zip(point.iter().flatten().copied());
++        links.extend(
++            root.chain(coordinates)
++                .chain(more)
++                .map(|(word, value)| Link::fixed((0, word), value)),
++        );
++        Wiring::new(0, links)
++    };
++    let batch = Batch::new(&circuit, 0).unwrap();
++    assert!(fixed(Vec::new()).broken(&batch, witness.z()).is_none());
++    let mut elsewhere = indices;
++    elsewhere[3] ^= 1;
++    let (moved, ..) = query::witness(&circuit, &shape, &rows(&elsewhere), &point);
++    assert!(fixed(Vec::new()).broken(&batch, moved.z()).is_some());
++    for row in [0, 4] {
++        let value = at.values[row].start;
++        assert!(
++            fixed(vec![(value, witness.z()[value] ^ 1)])
++                .broken(&batch, witness.z())
++                .is_some()
++        );
++        let bit = at.indices[row][1];
++        assert!(
++            fixed(vec![(bit, witness.z()[bit] ^ 1)])
++                .broken(&batch, witness.z())
++                .is_some()
++        );
++    }
++    // A row's word changed after it was hashed: the fold reads the lanes the leaf hashed.
++    let mut other = point.clone();
++    other[0][0] ^= 1;
++    let (unfolded, ..) = query::witness(&circuit, &shape, &rows(&indices), &other);
++    assert!(fixed(Vec::new()).broken(&batch, unfolded.z()).is_some());
++    assert_eq!((circuit.k_log(), circuit.num_ands()), (24, 5_476_352));
 +}
 diff --git a/flock/src/gadgets/vectors/ml_dsa.txt b/flock/src/gadgets/vectors/ml_dsa.txt
 new file mode 100644

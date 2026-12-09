@@ -28,13 +28,22 @@ use crate::wiring::Link;
 /// There is no lane or no level.
 #[must_use]
 pub fn circuit(lanes: usize, depth: usize) -> Circuit {
-    assert!(lanes > 0 && depth > 0, "a row and a path");
     let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
-    let pieces = PIECES * (lanes.div_ceil(RATE) + depth);
+    let [pieces, nodes] = copies(lanes, depth);
     Circuit::composite(vec![
         (KeccakRounds::circuit(), log(pieces)),
-        (MerkleNode::circuit(), log(depth)),
+        (MerkleNode::circuit(), log(nodes)),
     ])
+}
+
+/// The pieces and the nodes of one row.
+///
+/// # Panics
+///
+/// There is no lane or no level.
+pub(super) const fn copies(lanes: usize, depth: usize) -> [usize; 2] {
+    assert!(lanes > 0 && depth > 0, "a row and a path");
+    [PIECES * (lanes.div_ceil(RATE) + depth), depth]
 }
 
 /// The words of a row's free values.
@@ -62,7 +71,11 @@ fn word(part: &Part, port: Port) -> usize {
 /// The circuit is not [`circuit`]'s.
 #[must_use]
 pub fn words(circuit: &Circuit, lanes: usize, depth: usize) -> Words {
-    let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
+    words_at([&circuit.parts()[0], &circuit.parts()[1]], lanes, depth)
+}
+
+/// [`words`] of a row whose pieces and nodes are these parts' first copies.
+pub(super) fn words_at([pieces, nodes]: [&Part; 2], lanes: usize, depth: usize) -> Words {
     let state = word(pieces, Port::Input(0));
     let (sibling, bit) = (word(nodes, Port::Input(1)), word(nodes, Port::Input(2)));
     let root = pieces.word(
@@ -88,7 +101,21 @@ pub fn words(circuit: &Circuit, lanes: usize, depth: usize) -> Words {
 /// The circuit is not [`circuit`]'s.
 #[must_use]
 pub fn links(circuit: &Circuit, slot: usize, lanes: usize, depth: usize) -> Vec<Link> {
-    let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
+    links_at(
+        [&circuit.parts()[0], &circuit.parts()[1]],
+        slot,
+        lanes,
+        depth,
+    )
+}
+
+/// [`links`] of a row whose pieces and nodes are these parts' first copies.
+pub(super) fn links_at(
+    [pieces, nodes]: [&Part; 2],
+    slot: usize,
+    lanes: usize,
+    depth: usize,
+) -> Vec<Link> {
     let (state_in, constants, state_out) = (
         word(pieces, Port::Input(0)),
         word(pieces, Port::Input(1)),
@@ -146,21 +173,32 @@ pub fn witness(
     siblings: &[[u64; DIGEST]],
 ) -> (Witness, [u64; DIGEST]) {
     let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
+    let (rounds, levels, root) = rows(pieces.kind(), row, index, siblings);
+    let made = [
+        KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]),
+        MerkleNode::witness(nodes.kind(), nodes.log_copies(), &levels, &levels[0]),
+    ];
+    (Witness::composite(circuit, &made), root)
+}
+
+/// The pieces and the nodes of one row with their values, and the root it is under.
+pub(super) fn rows(
+    piece: &Circuit,
+    row: &[u64],
+    index: usize,
+    siblings: &[[u64; DIGEST]],
+) -> (Vec<KeccakRounds>, Vec<MerkleNode>, [u64; DIGEST]) {
     let (mut rounds, mut state) = (Vec::new(), [0; 25]);
     for block in row.chunks(RATE) {
         state[..block.len()].copy_from_slice(block);
-        state = sponge::permute(pieces.kind(), state, &mut rounds);
+        state = sponge::permute(piece, state, &mut rounds);
     }
     let path = MerklePath {
         leaf: core::array::from_fn(|lane| state[lane]),
         index,
         siblings: siblings.to_vec(),
     };
-    let (more, levels, root) = merkle::rows(pieces.kind(), &path, &PLAIN);
+    let (more, levels, root) = merkle::rows(piece, &path, &PLAIN);
     rounds.extend(more);
-    let made = [
-        KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]),
-        MerkleNode::witness(nodes.kind(), nodes.log_copies(), &levels, &levels[0]),
-    ];
-    (Witness::composite(circuit, &made), root)
+    (rounds, levels, root)
 }

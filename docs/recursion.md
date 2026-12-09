@@ -811,3 +811,23 @@ the folds); the settlings carried up a tree of merges and bound into the block's
 statement; whether a merge's own verifier is settled the same way or walked inside the next merge; the
 block rule.
 
+### The opening: a round's rows joined (2026-12-09)
+
+`gadgets/query.rs` puts the pieces above together for one round: every row shown is hashed to its leaf,
+taken up its path to the root, and the same lanes folded at the round's point. All rows share the one root
+and the one point by links; each row's index bits and value are left free, for the draws and the next
+round. The three pieces now stand in runs of copies inside a larger circuit (`Part::from`), where each was
+a circuit of its own.
+
+Tested on a real `keccak320` commitment (`a_rounds_rows_are_under_one_root_and_folded_at_one_point`): five
+rows of 32 words in a tree of 64, each root the commitment's, each value `Poly::eval_base` at the point.
+A row placed at another index, a changed value, a changed index bit, or a fold at another point breaks a
+link.
+
+Size, and what it shows: the five rows are 5,476,352 products in 2^24 bits. Each kind's copies are padded
+to a power of two a row, and the rows to a power of two: eight row places of 2^21 bits, three of them
+empty. At the real first round (266 rows, 18 levels) the same layout would be 512 places, nearly half
+empty. So the rows of all rounds should share their kinds and be packed without a place a row, before the
+first part is sized again. Not yet joined: the draws that give the index bits, and the point each index
+stands for.
+

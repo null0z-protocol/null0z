@@ -30,10 +30,18 @@ use crate::wiring::Link;
 /// The products in `GF(2^64)` of a whole product.
 const WHOLE: usize = 13;
 
-/// The copies of [`Mul64`] a row of `2^log_width` values takes: of words, or of elements.
-const fn products(log_width: usize, words: bool) -> usize {
+/// The copies of [`Mul64`] a row of `2^log_width` values takes, of words or of elements, and the elements held.
+///
+/// # Panics
+///
+/// The row is one value.
+pub(super) const fn copies(log_width: usize, words: bool) -> [usize; 2] {
+    assert!(log_width > 0, "a row to fold");
     let (first, rest) = (1 << (log_width - 1), (1 << (log_width - 1)) - 1);
-    (if words { LIMBS } else { WHOLE }) * first + WHOLE * rest
+    [
+        (if words { LIMBS } else { WHOLE }) * first + WHOLE * rest,
+        (1 << log_width) + log_width + 1,
+    ]
 }
 
 /// The circuit of a row of `2^log_width` values folded: the products, then an element held for each value of
@@ -44,11 +52,10 @@ const fn products(log_width: usize, words: bool) -> usize {
 /// The row is one value.
 #[must_use]
 pub fn circuit(log_width: usize, words: bool) -> Circuit {
-    assert!(log_width > 0, "a row to fold");
     let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
-    let held = (1 << log_width) + log_width + 1;
+    let [products, held] = copies(log_width, words);
     Circuit::composite(vec![
-        (Mul64::circuit(), log(products(log_width, words))),
+        (Mul64::circuit(), log(products)),
         (Hold::circuit(), log(held)),
     ])
 }
@@ -71,7 +78,11 @@ pub struct Words {
 /// The circuit is not [`circuit`]'s.
 #[must_use]
 pub fn words(circuit: &Circuit, log_width: usize, words: bool) -> Words {
-    let held = &circuit.parts()[1];
+    words_at(&circuit.parts()[1], log_width, words)
+}
+
+/// [`words`] of a row whose held elements are this part's first copies.
+pub(super) fn words_at(held: &Part, log_width: usize, words: bool) -> Words {
     let at = |copy: usize, limbs: usize| held.word(copy, 0)..held.word(copy, limbs);
     let width = 1 << log_width;
     Words {
@@ -92,8 +103,22 @@ pub fn words(circuit: &Circuit, log_width: usize, words: bool) -> Words {
 /// The circuit is not [`circuit`]'s.
 #[must_use]
 pub fn links(circuit: &Circuit, slot: usize, log_width: usize, words: bool) -> Vec<Link> {
-    let (products, held) = (&circuit.parts()[0], &circuit.parts()[1]);
-    let free = self::words(circuit, log_width, words);
+    links_at(
+        [&circuit.parts()[0], &circuit.parts()[1]],
+        slot,
+        log_width,
+        words,
+    )
+}
+
+/// [`links`] of a row whose products and held elements are these parts' first copies.
+pub(super) fn links_at(
+    [products, held]: [&Part; 2],
+    slot: usize,
+    log_width: usize,
+    words: bool,
+) -> Vec<Link> {
+    let free = words_at(held, log_width, words);
     let word = |copy: usize, port: Port| {
         products.word(copy, products.kind().port(port).expect("a product").start)
     };
@@ -161,8 +186,26 @@ pub fn witness(
     point: &[[u64; LIMBS]],
     words: bool,
 ) -> (Witness, [u64; LIMBS]) {
-    assert_eq!(row.len(), 1 << point.len(), "a value for each corner");
     let (products, held): (&Part, &Part) = (&circuit.parts()[0], &circuit.parts()[1]);
+    let (rows, holds, value) = rows(row, point, words);
+    let made = [
+        Mul64::witness(products.kind(), products.log_copies(), &rows, &rows[0]),
+        Hold::witness(held.kind(), held.log_copies(), &holds, &holds[0]),
+    ];
+    (Witness::composite(circuit, &made), value)
+}
+
+/// The products and the held elements of one row folded at `point`, and its value.
+///
+/// # Panics
+///
+/// The row is not of `2^point.len()` values.
+pub(super) fn rows(
+    row: &[[u64; LIMBS]],
+    point: &[[u64; LIMBS]],
+    words: bool,
+) -> (Vec<Mul64>, Vec<Hold>, [u64; LIMBS]) {
+    assert_eq!(row.len(), 1 << point.len(), "a value for each corner");
     let element = |limbs: [u64; LIMBS]| Poly320::new(limbs.map(Poly64::new));
     let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
     let (mut rows, mut values) = (
@@ -189,9 +232,5 @@ pub fn witness(
         .chain([&value])
         .map(|&of| Hold(of))
         .collect();
-    let made = [
-        Mul64::witness(products.kind(), products.log_copies(), &rows, &rows[0]),
-        Hold::witness(held.kind(), held.log_copies(), &holds, &holds[0]),
-    ];
-    (Witness::composite(circuit, &made), value)
+    (rows, holds, value)
 }

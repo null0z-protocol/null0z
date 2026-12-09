@@ -1,0 +1,19 @@
+[package]
+name = "channel"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hash = { version = "0.1.0", path = "../hash" }
+keys = { version = "0.1.0", path = "../keys" }
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # the view key's type, to open what a payment pays
+note = { version = "0.1.0", path = "../note" }
+spend = { version = "0.1.0", path = "../spend" }
+tree = { version = "0.1.0", path = "../tree" }
+tx = { version = "0.1.0", path = "../tx" }
+zeroize = "=1.9.2" # wipes the channel note's randomness when dropped

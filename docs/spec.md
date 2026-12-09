@@ -412,7 +412,8 @@ payments, not transactions.
   a larger block, a lower proven level, or a proof system with a smaller hiding proof (`zero-knowledge.md`).
 - Payment channels (later, its own design): two parties lock coins once with the existing hash and time locks, pay
   each other off chain as often as they like, and settle once. A design is in `channels.md`: shielded. Its one
-  change to the owner tag (`nk_cm`) is in the circuit; the channel itself is being built.
+  change to the owner tag (`nk_cm`) is in the circuit, and `crates/channel` makes and checks the payments. Not yet
+  in the wallet, and not safe before the proof checks the signature (`channels.md`).
 - The proof-version upgrade path lets a smaller proof system replace this one later without a reset.
 
 ## Governance and funding

@@ -109,7 +109,19 @@ since wallets still pick the newest anchor.
 
 1. Done, provisionally: the `nk_cm` change is in; the anchor window stays 200 blocks.
 2. Done: the statement in `spend::holds` and the circuit (one hash).
-3. The messages between the two wallets, parsed as untrusted input, over the encrypted link (`link`).
+3. Partly done: `crates/channel` has the channel's lock and tag, the payment message (9,429 bytes, parsed as
+   untrusted input), the payer's `pay`, the receiver's `opened` and `paid` (which gives the close and its witness),
+   tested against `spend::holds` with the refund. Not done: sending them over the encrypted link (`link`), the
+   wallet commands, the refresh timer, routing through a hub.
+
+   What it settled: a close has the shape of any payment, so it spends a second note of no value, whose nullifier
+   comes from the receiver's `nk`. The receiver gives the payer that nullifier at opening. The opening note is
+   sealed to the receiver's view key under the channel's tag, so the receiver reads it from the chain and no
+   opening message carries secrets.
+
+   NOT SAFE YET: the proof does not check the ML-DSA signature (`spec.md`, step 4 of the circuit, not built).
+   Until it does, the chain takes a close at any split from whoever holds `nk`, so a receiver could take the
+   whole channel. Channels must not hold value before that is built.
 4. Wallet rules: when to refresh, when to close, fees for a close when fee steps change, backups of channel state.
 5. Review by the external cryptographers with the rest of the circuit: the 2-of-2 rests on `nk` staying with the
    receiver and on the hash that hides it.

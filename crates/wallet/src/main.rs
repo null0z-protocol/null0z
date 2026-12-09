@@ -10,7 +10,8 @@
 //! - `wallet received <store> <node>` lists the notes it holds, each with its place in the tree.
 //! - `wallet sent <store> <node>` lists the payments the wallet sent, and whether each is mined.
 //! - `wallet pay <store> <node> <file> <amount> [memo]` pays the address whose text is in the file, with the fee
-//!   of the transaction's shape. Proving takes seconds.
+//!   of the transaction's shape. Proving takes seconds. `wallet pay <store> <node> <list file>` pays several in one
+//!   transaction, with one proof: the list has a line for each, written as those words are.
 //! - `wallet unshield <store> <node> <file> <amount>` pays the transparent address in the file, in the open.
 //! - `wallet shield <store> <node>` moves every transparent coin paid to the wallet into a note.
 //! - `wallet save <store> <node> <file> <amount>` saves that much: the note is the wallet's to take back at any
@@ -81,6 +82,7 @@ fn usage<T>() -> io::Result<T> {
         "usage: wallet new | address <index> | public-address <index> | check <node> <file> [address file]\n       \
          wallet balance | received | sent | shield | report <store> <node>\n       \
          wallet pay <store> <node> <file> <amount> [memo] | unshield <store> <node> <file> <amount>\n       \
+         wallet pay <store> <node> <list file>\n       \
          wallet save <store> <node> <backup address file> <amount> | renew <store> <node> <backup address file> <place>\n       \
          wallet take | disclose <store> <node> <place>"
     );
@@ -195,12 +197,21 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
             (backup, spent) = (Some(address(file)?), Some((coin, path)));
             (0, own)
         }
+        ("pay", [list]) => {
+            // One proof for all of them: a line for each, written as the command's own words are.
+            for line in std::fs::read_to_string(list)?.lines().filter(|line| !line.trim().is_empty()) {
+                let mut words = line.trim().splitn(3, char::is_whitespace);
+                let (Some(file), Some(amount)) = (words.next(), words.next()) else { return usage() };
+                to.push(payee(file, amount, words.next().unwrap_or_default().trim())?);
+            }
+            let total = to.iter().try_fold(0u64, |sum, (_, amount, _)| sum.checked_add(*amount));
+            let Some((first, ..)) = to.first() else { return usage() };
+            (total.ok_or(ErrorKind::InvalidInput)?, first.owner)
+        }
         ("pay", [file, amount, text @ ..]) if text.len() <= 1 => {
-            let text = text.first().map_or(&[][..], |text| text.as_bytes());
-            memo.get_mut(..text.len()).ok_or(ErrorKind::InvalidInput)?.copy_from_slice(text);
-            let (address, amount) = (address(file)?, units(amount)?);
+            let (address, amount, text) = payee(file, amount, text.first().copied().unwrap_or_default())?;
             let owner = address.owner;
-            to.push((address, amount, memo));
+            (to, memo) = (vec![(address, amount, text)], text);
             (amount, owner)
         }
         ("unshield", [file, amount]) => {
@@ -242,6 +253,12 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     println!("paying {} and a fee of {}; proving", wallet::coins(amount), wallet::coins(fee));
     let (spent, at) = (tx.nullifiers.clone(), height);
     let paid = Paid { nullifier: spent[0], owner, amount, fee, at, mined: None, memo };
+    // Paid to several, it is listed once for each, the fee with the first.
+    let each = to.iter().zip(0..).map(|((address, amount, memo), i)| {
+        let fee = if i == 0 { fee } else { 0 };
+        Paid { owner: address.owner, amount: *amount, fee, memo: *memo, ..paid }
+    });
+    let paid: Vec<Paid> = if to.len() > 1 { each.collect() } else { vec![paid] };
     node.send(wallet::prove(tx, t_in, &witness))?;
     // The store is of an earlier block, or of none yet; it learns of the payment so the next run leaves
     // these notes alone and lists it.
@@ -250,7 +267,7 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     let mut kept = kept.unwrap_or_else(|| Ledger::new(viewer()));
     kept.t_addrs.clone_from(&ledger.t_addrs);
     kept.sent.extend(spent.into_iter().map(|nullifier| (nullifier, at)));
-    kept.paid.push(paid);
+    kept.paid.extend(paid);
     save(seed, store, &kept.encode())?;
     println!("sent; the balance shows it once it is mined");
     Ok(())
@@ -286,6 +303,13 @@ fn number<T: std::str::FromStr>(text: &str) -> io::Result<T> {
 /// An amount written in coins as an argument, in the smallest units.
 fn units(text: &str) -> io::Result<u64> {
     wallet::amount(text).ok_or_else(|| Error::other("not an amount in coins"))
+}
+
+/// One paid: the address whose text is in `file`, the amount in coins and the memo.
+fn payee(file: &str, amount: &str, text: &str) -> io::Result<(keys::Address, u64, [u8; note::MEMO])> {
+    let mut memo = [0; note::MEMO];
+    memo.get_mut(..text.len()).ok_or(ErrorKind::InvalidInput)?.copy_from_slice(text.as_bytes());
+    Ok((address(file)?, units(amount)?, memo))
 }
 
 /// The address whose text is in `file`.

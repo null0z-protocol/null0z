@@ -67,6 +67,7 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet received <store> <node>` | Each note held, with its place and memo |
 | `wallet sent <store> <node>` | Each payment sent, and whether it is mined |
 | `wallet pay <store> <node> <address file> <amount> [memo]` | A private payment; proving takes about 5 seconds |
+| `wallet pay <store> <node> <list file>` | Pays up to 15 people in one payment, with one proof: the list has a line for each, `<address file> <amount> [memo]` |
 | `wallet public-address <index>` | A transparent address, for coins held in the open |
 | `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open |
 | `wallet shield <store> <node>` | Moves every public coin of the wallet into a private note |

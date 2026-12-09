@@ -452,7 +452,7 @@ fn snapshot(mut b: &[u8]) -> Option<Snapshot> {
     let undos = (0..number(b)?).map(|_| Undo::decode(part(b)?)).collect::<Option<_>>()?;
     let mut blocks = HashMap::new();
     while !b.is_empty() {
-        let header = Header::decode(take(b)?);
+        let header = Header::decode(b)?;
         let total = u128::from_le_bytes(*take(b)?);
         let at = (u32::from_le_bytes(*take(b)?), number(b)?);
         blocks.insert(header.id(), Known { header, total, at });
@@ -496,6 +496,7 @@ mod tests {
         let height = state.height();
         let coinbase = coinbase::pay(height, &[(MINER.clone(), money::subsidy(height) + extra)], [1; 32]);
         let header = Header {
+            aux: vec![],
             version: state::VERSION,
             height,
             prev: state.tip(),

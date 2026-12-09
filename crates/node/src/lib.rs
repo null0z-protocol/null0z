@@ -229,7 +229,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(false) };
         let (version, prev, difficulty) = (state::VERSION, state.tip(), state.next_difficulty());
         drop(forks);
-        let header = Header { version, height, prev, time: now(), difficulty, tree, txs: [0; 64], nonce: 0 };
+        let header =
+            Header { aux: vec![], version, height, prev, time: now(), difficulty, tree, txs: [0; 64], nonce: 0 };
         let coinbase = pay(money::subsidy(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
         let mut block = Block { header, coinbase, txs };
         block.header.txs = block.txs_root();
@@ -460,6 +461,7 @@ mod tests {
         let mined = (0..blocks).map(|_| {
             let height = state.height();
             let header = Header {
+                aux: vec![],
                 version: state::VERSION,
                 height,
                 prev: state.tip(),

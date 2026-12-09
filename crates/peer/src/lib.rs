@@ -93,13 +93,17 @@ impl Message {
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Message> {
         let (&kind, body) = b.split_first()?;
-        let (ids, headers, nodes) = (body.as_chunks::<64>(), body.as_chunks::<HEADER>(), body.as_chunks::<NODE>());
+        let (ids, nodes) = (body.as_chunks::<64>(), body.as_chunks::<NODE>());
+        let headers = |mut b: &[u8]| -> Option<Vec<Header>> {
+            let most = b.len() / HEADER;
+            let headers =
+                (0..most).map_while(|_| (!b.is_empty()).then(|| Header::decode(&mut b))).collect::<Option<_>>();
+            headers.filter(|_| b.is_empty())
+        };
         Some(match kind {
             0 if ids.1.is_empty() && ids.0.len() <= LOCATOR => Message::GetHeaders(ids.0.to_vec()),
-            1 if headers.1.is_empty() && headers.0.len() <= BATCH => {
-                Message::Headers(headers.0.iter().map(Header::decode).collect())
-            }
-            2 => Message::Tip(Header::decode(body.try_into().ok()?)),
+            1 => Message::Headers(headers(body).filter(|headers| headers.len() <= BATCH)?),
+            2 => Message::Tip(headers(body).filter(|headers| headers.len() == 1)?.pop()?),
             3 => Message::GetBlock(body.try_into().ok()?),
             4 if body.len() <= tx::BLOCK => Message::Block(Box::new(Block::decode(body)?)),
             5 => Message::Missing(body.try_into().ok()?),
@@ -365,6 +369,7 @@ mod tests {
         let mined = (0..blocks).map(|_| {
             let height = state.height();
             let header = Header {
+                aux: vec![],
                 version: state::VERSION,
                 height,
                 prev: state.tip(),

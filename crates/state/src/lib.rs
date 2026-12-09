@@ -72,7 +72,7 @@ impl Block {
     /// rules is for [`State::apply`] to judge.
     #[must_use]
     pub fn decode(mut b: &[u8]) -> Option<Block> {
-        let header = Header::decode(tx::take(&mut b)?);
+        let header = Header::decode(&mut b)?;
         let coinbase = Coinbase::decode(part(&mut b)?)?;
         let mut txs = vec![];
         while !b.is_empty() {
@@ -385,6 +385,7 @@ mod tests {
         let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
         let coinbase = coinbase::pay(height, &[(MINER_ADDRESS.clone(), subsidy(height) + fees)], [1; 32]);
         let header = Header {
+            aux: vec![],
             version: VERSION,
             height,
             prev: state.tip(),

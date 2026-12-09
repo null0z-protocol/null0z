@@ -22,7 +22,10 @@ pub const EPOCH: u64 = 2_048;
 pub const LAG: u64 = 64;
 
 /// Bytes of a header on the wire.
-pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8;
+pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8 + 2;
+
+/// The most bytes of a header's merge-mining proof (provisional; no proof is accepted yet).
+pub const AUX: usize = 4096;
 
 /// What a miner commits to. The block ID is its hash; the proof of work is RandomX over its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -43,6 +46,10 @@ pub struct Header {
     pub txs: Digest,
     /// Varied by the miner.
     pub nonce: u64,
+    /// Reserved for the proof that a parent chain's block commits to this one (merge mining, spec: "Consensus"):
+    /// its length is on the wire from the first block so that turning it on changes no format. Not in the ID,
+    /// which is what the parent commits to. It must be empty until a rule says what it holds.
+    pub aux: Vec<u8>,
 }
 
 impl Header {
@@ -55,21 +62,26 @@ impl Header {
         hash(Tag::Block, &[&version, &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce])
     }
 
-    /// The wire bytes: the fields in order, numbers little-endian.
+    /// The wire bytes: the fields in order, numbers little-endian, `aux` after its length in two bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let n = |x: u64| x.to_le_bytes();
         let (height, time, difficulty, nonce) = (n(self.height), n(self.time), n(self.difficulty), n(self.nonce));
         let version = self.version.to_le_bytes();
-        [&version[..], &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce].concat()
+        let aux = u16::try_from(self.aux.len()).unwrap_or(u16::MAX).to_le_bytes();
+        [&version[..], &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce, &aux, &self.aux].concat()
     }
 
-    /// A header from its wire bytes. Any bytes are some header; whether it is a valid one is for the block rules.
+    /// The header at the front of `bytes`, which are moved past it, or `None` if they are too few or its `aux`
+    /// is over [`AUX`]. Whether it is a valid one is for the block rules.
     #[must_use]
-    pub fn decode(b: &[u8; HEADER]) -> Header {
+    pub fn decode(bytes: &mut &[u8]) -> Option<Header> {
+        let (b, rest) = bytes.split_first_chunk::<HEADER>()?;
         let n = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| b[at + i]));
         let digest = |at: usize| std::array::from_fn(|i| b[at + i]);
-        Header {
+        let (aux, rest) = rest.split_at_checked(usize::from(u16::from_le_bytes([b[226], b[227]])).min(AUX + 1))?;
+        *bytes = rest;
+        (aux.len() <= AUX).then(|| Header {
             version: u16::from_le_bytes([b[0], b[1]]),
             height: n(2),
             prev: digest(10),
@@ -78,7 +90,8 @@ impl Header {
             tree: digest(90),
             txs: digest(154),
             nonce: n(218),
-        }
+            aux: aux.to_vec(),
+        })
     }
 }
 
@@ -141,7 +154,8 @@ impl End {
     /// for the caller to check.
     pub fn push(&mut self, h: &Header, now: u64) -> bool {
         let times: Vec<u64> = self.past.iter().map(|&(time, _)| time).collect();
-        let fits = h.prev == self.id
+        let fits = h.aux.is_empty()
+            && h.prev == self.id
             && h.height == self.height
             && h.difficulty == next_difficulty(&self.past)
             && time_ok(h.time, &times, now);
@@ -269,7 +283,17 @@ mod tests {
         assert_eq!(end.key(), [0; 32]);
         for height in 0..2 * EPOCH + 2 * LAG {
             let (prev, time, difficulty) = (end.id, 1_000_000 + height * TARGET, next_difficulty(&end.past));
-            let header = Header { version: 0, height, prev, time, difficulty, tree: [0; 64], txs: [0; 64], nonce: 0 };
+            let header = Header {
+                aux: vec![],
+                version: 0,
+                height,
+                prev,
+                time,
+                difficulty,
+                tree: [0; 64],
+                txs: [0; 64],
+                nonce: 0,
+            };
             assert!(end.push(&header, time));
             ids.push(header.id());
             let id = |height: u64| ids[usize::try_from(height).unwrap()];
@@ -302,8 +326,40 @@ mod tests {
     }
 
     #[test]
+    fn the_merge_mining_field_is_reserved_and_must_be_empty() {
+        let header = |aux: Vec<u8>| Header {
+            aux,
+            version: 0,
+            height: 0,
+            prev: [0; 64],
+            time: TARGET,
+            difficulty: 1,
+            tree: [0; 64],
+            txs: [0; 64],
+            nonce: 0,
+        };
+        let (plain, held) = (header(vec![]), header(vec![7; AUX]));
+        // It travels with the header and is not in the ID, which a parent chain's block is to commit to.
+        for h in [&plain, &held] {
+            let bytes = [h.encode(), vec![9]].concat();
+            let mut rest = &bytes[..];
+            assert!(Header::decode(&mut rest).as_ref() == Some(h) && rest == [9]);
+        }
+        assert_eq!(plain.id(), held.id());
+        assert_eq!(plain.encode().len(), HEADER);
+        // Invariant: bytes cut short or a field over the limit are no header, and no header with the field
+        // filled joins a chain while no rule says what it holds.
+        let long = header(vec![7; AUX + 1]).encode();
+        assert!(Header::decode(&mut &long[..]).is_none());
+        assert!(Header::decode(&mut &held.encode()[..HEADER + AUX - 1]).is_none());
+        let end = End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]);
+        assert!(end.clone().push(&plain, TARGET) && !end.clone().push(&held, TARGET));
+    }
+
+    #[test]
     fn the_id_covers_every_field() {
         let h = Header {
+            aux: vec![],
             version: 1,
             height: 2,
             prev: [3; 64],

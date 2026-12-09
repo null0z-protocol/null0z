@@ -356,9 +356,9 @@ that way already (`tx`, `state`, `channel`, `node` against `note`, `tree`, `spen
 
 What must differ so the two cannot be confused: the transaction ID's tag and the key derivation labels (a
 signature or key of one chain means nothing on the other), the network's handshake name, the address text.
-Open, provisional choices: one node program with a chain parameter, not a second code base; and the
-smaller chain mined together with the larger (merged mining), since two chains on one proof of work
-otherwise leave the smaller open to the larger's miners. A swap between the two shows its public half on
+Decided by the owner (2026-12-09), if it is built: one node program with a chain parameter, not a second
+code base; and the two chains mined together (merged mining), since two chains on one proof of work
+otherwise split the hashrate and leave the smaller open to the larger's miners. A swap between the two shows its public half on
 the public chain, amount included; the wallet should say so.
 
 ## Coinbase
@@ -1047,6 +1047,11 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-09 | Crypto agility: every fallback is built beforehand and switched on by a height in a signed release; a second hash inside owner tags and nullifiers and a second key agreement are proposed, provisional, not built | The owner asked that the coin can adapt quickly to attacks nobody foresees. Keccak is under everything with nothing behind it, and the owner tag cannot gain a hedge after genesis |
 | 2026-12-09 | An enroll secret in every owner tag and transparent address, built; the second hash is a shadow commitment beside `cm` under SHA-512, not a hash nested in the tag (corrected; designed and measured, not built) | The owner said to go ahead with the two parts that cannot be added after genesis. A nested second hash fails with the outer one; a second chain beside the first does not |
 | 2026-12-09 | Tripwire coins under each primitive alone that switch the fallback on by themselves; an address needing both signatures; a second, separate public coin traded only by swap (the owner's decision; all provisional, not built) | The owner asked for every defence against attackers not yet known, and for a public coin that is its own coin |
+| 2026-12-09 | The binary prover replaces the running one outright once it is in the node and wallet; the old prover is then removed (the owner's decision) | Two proof systems in consensus are twice the surface to attack and to audit, for no gain |
+| 2026-12-09 | Merge mining: the header carries a reserved field from the first block, empty until a rule turns it on; whether to turn it on is decided later (the owner's decision; the field built, 4,096 bytes at most, provisional) | Reserving is cheap before genesis and a format change after. Against turning it on: where Tari merge-mined with Monero one pool soon held most of its RandomX hashrate (the owner's note, not checked here) |
+| 2026-12-09 | The public coin, if built: one node program with a chain setting, mined together with this coin (the owner's decision) | One code base cannot drift; mining together does not split early hashrate |
+| 2026-12-09 | The proof stays at 192 bits and the 20 MB block limit stays provisional until the whole merge runs on real spends (the owner's decision) | Only measured merge times say what room 256 bits would have |
+| 2026-12-09 | Before any public test network: the seed words encrypted at rest; yanked dependency pins moved at once (the owner's decision; `serde` moved to 1.0.230) | Hygiene before anyone else touches the wallet |
 | 2026-12-09 | A pool schedule is sketched: a new pool every 4 weeks, three in use, payments land in the newest, notes at rest move alone at random times (provisional, proposed without the owner's word on any number) | The owner asked how to move pools in the best way. Coins in use move by being paid; only coins at rest need a move. It bounds how soon a forgery shows, not who loses |
 | 2026-12-09 | The hold worked through: a failed close pays nothing by share and lets rested notes out by opening them; no allowance; moves need no signature; resting coins as banknotes; the period follows the number of notes (provisional) | Sharing a failed pool pays the forger most; an opened note needs no proof to check; a move that cannot change the owner needs no spend key and is a tenth of a payment; an odd amount moving weekly marks a coin; a week's moves are 1.9 million |
 | 2026-12-09 | Pools turn over weekly and coins leave a pool only at its period's close, all requests settled together (the owner's idea; provisional) | A forgery then shows before any forged coin has left, instead of after the forger is paid. It tests a pool's sum, not a coin: a forgery up to the coins that did not move that week still fits |

@@ -1151,6 +1151,7 @@ mod tests {
         let height = state.height();
         let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
         let header = chain::Header {
+            aux: vec![],
             version: state::VERSION,
             height,
             prev: state.tip(),

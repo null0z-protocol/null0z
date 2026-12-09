@@ -569,6 +569,49 @@ Not settled before this note; nothing here is measured. It waits on the merged p
   habit; the least value of a free move; the length of the period; the part of the subsidy and the moves a
   block is paid for.
 
+#### The hold, worked through (2026-12-09; the hold is the owner's idea, the points below are proposals, none built)
+
+What the hold gives and does not. It keeps forged coins inside the pool they were made in: nothing leaves a
+pool but through its close, so the supply outside is never inflated and a forgery shows within a week. It does
+not stop a forger being paid. Payments inside a pool are not held, so a forger can sell forged coins there (a
+swap for another chain's coin, a purchase) before the close; the loss then lies with whoever holds coins of
+that pool at the close. So a coin received inside a pool is as a bank's uncollected funds: cleared once it has
+passed a close. A seller who wants certainty waits for the close; most will not, as with any payment.
+
+Choices made here, all provisional:
+
+- When a close fails, nothing is paid by share. Paying each request in proportion would hand a forger who
+  asks for a hundred times the pool nearly all of it. The pool is held, with one way out that needs no proof:
+  a note that came into the pool by a public move or deposit and has not been spent since is claimed by
+  opening it (its value, `rho`, `inner`, the owner's keys and `nk`) with a plain signature; nodes recompute
+  the commitment and the nullifier and check both themselves. Such claims cannot exceed what the pool was
+  paid in and are paid in full. So a holder whose coins only rested loses nothing to a forgery, whatever the
+  proof's fault; what is left belongs to the notes made inside the pool that week, real and forged alike, and
+  waits for a repair. The claim shows that note's keys and amount; it is for the day of a failure only.
+- No allowance for leaving at once. Whatever leaves before the close is what a forger takes; a hub or a swap
+  partner can pay a waiting request early for a fee and carry the risk, as a bank's float does.
+- A move needs no signature. It pays the same owner tag the same value under the same lock, proves `nk`, and
+  takes its new `r` from `nk` and the old nullifier, so nothing has to reach the owner. It cannot take a
+  coin anywhere, so the computer that holds `nk` makes it and a hardware wallet need not be plugged in every
+  week. It is also the payment circuit as built without the signature, a tenth of a payment's gates.
+- Coins at rest are kept as banknotes. A move shows its amount, and the same odd amount moving every week
+  marks a coin for as long as it rests. The wallet keeps resting coins in notes of 1, 2 or 5 times a power
+  of ten, made as change in ordinary payments, so a moving note is one of many of its size. Hiding the
+  amounts of moves outright would need commitments that add (lattice-based), a new assumption; not proposed.
+- The moves' share and the period. A quarter of a week's room after the merged proof is 1.9 million moves.
+  Banknotes make a holder some five to fifteen notes, so a weekly period serves a few hundred thousand
+  holders. Past that the period lengthens or the share grows: the period is a consensus number set from the
+  count of notes moved the period before, not fixed at a week for ever.
+- A miner is paid for a move only of a note of 0.01 coin or more (fifty times the pay); a smaller note
+  pays the ordinary fee to move. Miners moving their own notes for the pay cannot be stopped; all the paid
+  moves of a block are 0.19 coin, under 1 percent of a 25-coin subsidy, which bounds it.
+- The move is a rule, not a habit: a pool two periods old refuses payments and only moves out.
+
+One thing would do more than any of this: a second proof by a different prover on every move and exit, so
+that a forgery needs a fault in both. The coin has two provers (prime field and binary). It covers a fault
+in one prover's code or mathematics, not a fault in the statement both are built from. To be decided when
+the binary prover is whole.
+
 ### Tracing counterfeit coins
 
 Added 2026-12-08 at the owner's wish (read as counterfeit coins; a key cannot be counterfeited, see the last
@@ -817,6 +860,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | Instant payments are channels in the transparent pool first: a shared address two keys sign for, or the payer alone from a height (provisional consensus rule; the owner's direction) | Opening and closing need no proof, about 130 closes fit a block where 10 shielded transactions do, a payment never runs out, and it is safe without the signature check the proof still lacks. Cost: the channel's size, timing and final split are public; a transparent input is one byte longer |
 | 2026-12-09 | Insurance, if any, is a fund outside the coin run by an independent foundation (the owner's choice); a delay and throttle on leaving the pool, software that stops after about 90 days, and a new pool on a schedule are proposed, none built | The owner asked how a young proof system on a chain nobody commands gets fixed in time. Weekly forced updates are not proposed: no release can be reviewed in a week. The pool schedule waits on capacity: 20,000 payments a week today |
 | 2026-12-09 | A pool schedule is sketched: a new pool every 4 weeks, three in use, payments land in the newest, notes at rest move alone at random times (provisional, proposed without the owner's word on any number) | The owner asked how to move pools in the best way. Coins in use move by being paid; only coins at rest need a move. It bounds how soon a forgery shows, not who loses |
+| 2026-12-09 | The hold worked through: a failed close pays nothing by share and lets rested notes out by opening them; no allowance; moves need no signature; resting coins as banknotes; the period follows the number of notes (provisional) | Sharing a failed pool pays the forger most; an opened note needs no proof to check; a move that cannot change the owner needs no spend key and is a tenth of a payment; an odd amount moving weekly marks a coin; a week's moves are 1.9 million |
 | 2026-12-09 | Pools turn over weekly and coins leave a pool only at its period's close, all requests settled together (the owner's idea; provisional) | A forgery then shows before any forged coin has left, instead of after the forger is paid. It tests a pool's sum, not a coin: a forgery up to the coins that did not move that week still fits |
 | 2026-12-09 | Moves between pools pay no fee, and miners earn 20,000 units a move, twice an ordinary fee, out of the subsidy, inside the 21 million (the owner's decision; the moves a block is paid for not chosen) | A fee every period is a cost of holding; without pay a miner has no reason to merge a move. The part unearned carries forward, so supply is unchanged and only the timing of a small part moves. Miners can earn it with moves of their own coins: wasteful, bounded, not inflation |
 | 2026-12-09 | The binary prover hides by a free random word beside every circuit word inside the witness, the side set by the word's top index bit, and a mask region of 2,048 words (`zero-knowledge-binary.md`; provisional, chosen without the owner) | A pad outside the circuit left the lincheck and the opened cells showing the witness. Measured on small instances: nothing outside in any section, under three conditions (first fold of 4 or more, instances of 8 leaves or more, three random words a mask word). Not proven, not reviewed. Cost: 75 to 80 KiB and twice the proving time |

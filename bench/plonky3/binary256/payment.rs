@@ -19,7 +19,8 @@
 //! is then not the spender's and is the prover's to give.
 //!
 //! For output `j`: `rho = hash(rho, first nullifier, j)` and `cm` as above; its `inner` is the prover's to
-//! give, as in the coin's own statement (`crates/spend`), so an output may hold any owner and any lock. Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
+//! give, as in the coin's own statement (`crates/spend`), so an output may hold any owner and any lock. Beside
+//! it stands `cm2`, the same value and `rho` under SHA-512 with an `inner2` the prover gives ([`Shadow`]). Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
 //!
 //! Each hash is a [`sponge`] or a level of a [`merkle`] path, joined by links; one payment is one instance. The
 //! root, the nullifiers, the outputs' commitments, the transparent totals and the fee are left free: they are
@@ -35,6 +36,7 @@ use super::dummy::Dummy;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
 use super::lock::{self, Lock};
 use super::merkle::{self, DIGEST, MerkleNode, MerklePath};
+use super::shadow::Shadow;
 use super::signature::{self, Signature};
 use super::sponge::{self, Place};
 use crate::Witness;
@@ -82,6 +84,8 @@ pub struct Starts {
     pub hashes: [[u64; 25]; 5],
     /// Of the `r` of a note moved to a new pool.
     pub moved: [u64; 25],
+    /// Of an output's second commitment: SHA-512's state after the name's block.
+    pub shadow: [u64; DIGEST],
 }
 
 /// What the owner of a note knows of it.
@@ -118,6 +122,8 @@ pub struct Input {
 pub struct Output {
     /// `inner = hash(inner, owner tag, r, lock)`.
     pub inner: [u8; 64],
+    /// The same under the second hash, of the second owner tag.
+    pub inner2: [u8; 64],
     /// The note's value.
     pub value: u64,
 }
@@ -152,6 +158,8 @@ pub struct Statement {
     pub nullifiers: Vec<core::ops::Range<usize>>,
     /// Each output's commitment.
     pub commitments: Vec<core::ops::Range<usize>>,
+    /// Each output's second commitment.
+    pub shadows: Vec<core::ops::Range<usize>>,
     /// The transparent coins in, the transparent coins out, and the fee.
     pub amounts: [usize; 3],
     /// The two hashes of `reveal`, four words each, then `not_before`.
@@ -211,6 +219,7 @@ fn kinds<const N: usize>(signed: bool, moved: bool) -> (Vec<(Circuit, usize)>, V
     kinds.push((Blind::circuit(), blind::LOG_COPIES));
     kinds.push((Dummy::circuit(), log(N)));
     kinds.push((Lock::circuit(), log(N)));
+    kinds.push((Shadow::circuit(), log(N)));
     if signed {
         kinds.extend(signature::kinds());
     }
@@ -282,8 +291,8 @@ impl<'a, const N: usize> Places<'a, N> {
     /// The parts of `payment`.
     fn of(payment: &'a Circuit) -> Self {
         let (bins, items) = layout::<N>();
-        // A payment's own kinds are its pieces' and ten more; one with more has the check's.
-        let own = bins.len() + 10;
+        // A payment's own kinds are its pieces' and eleven more; one with more has the check's.
+        let own = bins.len() + 11;
         // A move has three more.
         let moved = payment.parts().len() == own + MOVED.len() + 1;
         let at = kinds::<N>(payment.parts().len() > own && !moved, moved).1;
@@ -355,6 +364,12 @@ impl<'a, const N: usize> Places<'a, N> {
     /// Word `word` of port `port` of input `note`'s part of [`Lock`].
     fn lock(&self, note: usize, port: Port, word: usize) -> usize {
         let part = self.rest[9];
+        part.word(note, part.kind().port(port).expect("a part").start + word)
+    }
+
+    /// Word `word` of port `port` of output `note`'s part of [`Shadow`].
+    fn shadow(&self, note: usize, port: Port, word: usize) -> usize {
+        let part = self.rest[10];
         part.word(note, part.kind().port(port).expect("a part").start + word)
     }
 
@@ -526,6 +541,13 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
             DIGEST,
         ));
         links.push(Link::fixed((slot, rho.part(1).start), note as u64));
+        // The second commitment is of the same value and `rho`, from its own name.
+        let shadow = |port, word| (slot, places.shadow(note, Port::Input(port), word));
+        links.extend((0..DIGEST).map(|word| Link::fixed(shadow(0, word), starts.shadow[word])));
+        links.push(Link::equal((slot, cm.part(0).start), shadow(1, 0)));
+        links.extend(
+            (0..DIGEST).map(|word| Link::equal((slot, cm.part(1).start + word), shadow(2, word))),
+        );
         links.push(Link::equal(
             (slot, cm.part(0).start),
             (slot, places.amount(N + 1 + note)),
@@ -582,6 +604,12 @@ pub fn statement<const N: usize>(payment: &Circuit) -> Statement {
         commitments: (0..N)
             .map(|note| places.output(note, 1).digest(HASHES[3]))
             .collect(),
+        shadows: (0..N)
+            .map(|note| {
+                places.shadow(note, Port::Output(0), 0)
+                    ..places.shadow(note, Port::Output(0), DIGEST)
+            })
+            .collect(),
         amounts: [N, 2 * N + 1, 2 * N + 2].map(|port| places.amount(port)),
         locks: places.lock(0, Port::Input(3), 0)..places.lock(0, Port::Input(3), 9),
         id: places.check.as_ref().map(|check| check.words().id),
@@ -590,10 +618,14 @@ pub fn statement<const N: usize>(payment: &Circuit) -> Statement {
 }
 
 impl Statement {
-    /// The statement's words in order: the root, each nullifier, each commitment, the three amounts, the
+    /// The statement's words in order: the root, each nullifier, each commitment and second commitment, the three amounts, the
     /// hashes of `reveal` and `not_before`, then the transaction's id if the signature is checked.
     pub fn words(&self) -> impl Iterator<Item = usize> + '_ {
-        let digests = self.nullifiers.iter().chain(&self.commitments);
+        let digests = self
+            .nullifiers
+            .iter()
+            .chain(&self.commitments)
+            .chain(&self.shadows);
         let digests = core::iter::once(&self.root).chain(digests);
         digests
             .flat_map(Clone::clone)
@@ -706,6 +738,7 @@ fn witness_with<const N: usize>(
     let mut rounds: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.pieces.len()];
     let mut packed: [Vec<Vec<u64>>; 5] = Default::default();
     let (mut moved, mut remade): (Vec<KeccakRounds>, [Vec<Vec<u64>>; 2]) = Default::default();
+    let mut shadows = Vec::new();
     for of in payments {
         // Each item's pieces, then every item at its place.
         let mut made: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.items.len()];
@@ -822,6 +855,12 @@ fn witness_with<const N: usize>(
                 vec![first_nf.clone(), (at as u32).to_le_bytes().to_vec()],
                 &mut made[item],
             );
+            shadows.push(Shadow {
+                start: starts.shadow,
+                value: note.value,
+                rho: lanes(&rho),
+                inner: lanes(&note.inner2),
+            });
             hashed(
                 3,
                 vec![
@@ -900,6 +939,12 @@ fn witness_with<const N: usize>(
         log(places.rest[9]),
         &locks,
         &locks[0],
+    ));
+    kinds.push(Shadow::witness(
+        places.rest[10].kind(),
+        log(places.rest[10]),
+        &shadows,
+        &shadows[0],
     ));
     if let Some((id, signature)) = signature {
         let check = places

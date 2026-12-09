@@ -227,16 +227,22 @@ What is not, in order of what a break would cost:
    H2 is SHA-512, provisionally: 512 bits out as the coin's own digests are, of another family (not a sponge),
    and already a dependency (`sha2`, for swap locks). BLAKE3 is half the products but its 256-bit strength is
    under the coin's level, and it would be a new dependency.
-   Cost, measured where it can be: one SHA-512 block is 57,572 products and 2^16 bits in the binary prover
-   (`flock/src/gadgets/sha512.rs`, checked against `sha2`), the size of one Keccak permutation there. `cm2`
-   is 136 bytes and a tag, two blocks: 115,144 products an output, 8% on a payment of two notes
-   (2,892,046). On chain 64 bytes an output; 64 bytes an address. Not measured: the same in the running
-   prover, which has no SHA-512 and would need one written.
+   Cost, measured in the binary prover: one SHA-512 block is 57,572 products and 2^16 bits
+   (`flock/src/gadgets/sha512.rs`, checked against `sha2`). `cm2` is the name's block, whose state is a
+   constant, then 136 bytes in two blocks: 111,801 products and 2^17 bits an output (`shadow.rs`, checked
+   against `sha2`). Built into the payment circuit 2026-12-09 with the value and `rho` linked to the first
+   commitment's: a signed payment of two notes goes from 75,229,948 products to 75,453,550 (0.3%) and stays
+   2^27 bits; a move from 2,892,046 to 3,003,847 (3.9%) and stays 2^23. (An earlier line here said 8% of a
+   payment: that set the cost against a move's size, not a payment's.) On chain 64 bytes an output; 64
+   bytes an address. Not measured: the same in the running prover, which has no SHA-512.
+   Open: a move makes its output itself, but `inner2` it must be given, since the tree's leaf is `cm` alone
+   and nothing in a spend can read the old note's `cm2`. A wrong one harms only the note's own holder, and
+   only after a break. Binding it would need the leaf to be of both commitments, one permutation more an input.
    Limits, said plainly: (a) it must be in at genesis, since a note made without `cm2` has no H2 chain;
    (b) between a break of SHAKE and the switch, proofs can be forged, and forged notes would carry good
    `cm2`; the weekly pool close and the turnstile bound that to the pool and show it, they do not undo it;
    (c) transparent addresses need the same, `t_addr2` beside `t_addr`.
-   Designed and measured, not built in the coin.
+   In the binary prover's payment circuit; not in the coin's crates or its running prover.
 2. **ML-KEM alone hides who is paid.** A break gives no coins but opens every payment ever recorded to its
    reader. The hedge is a second key agreement of another family beside it (NIST chose the code-based HQC in
    2025), both secrets hashed into the note key. Addresses grow by its key and each output by its ciphertext.

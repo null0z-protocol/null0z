@@ -4295,10 +4295,10 @@ index 0000000..e999759
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..d42e1c6 100644
+index 4fa6cf8..1ef615b 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,30 @@
+@@ -3,11 +3,31 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -4324,6 +4324,7 @@ index 4fa6cf8..d42e1c6 100644
  mod rows;
  pub mod sha256;
 +pub mod sha512;
++pub mod shadow;
 +pub mod signature;
 +pub mod sponge;
  
@@ -5243,10 +5244,10 @@ index 0000000..f9c4e56
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
-index 0000000..2e9df13
+index 0000000..d1a34f4
 --- /dev/null
 +++ b/flock/src/gadgets/payment.rs
-@@ -0,0 +1,939 @@
+@@ -0,0 +1,984 @@
 +//! A payment of `N` plain notes in and `N` out: the coin's spec, "Transaction and spend circuit", without the
 +//! signature (step 4).
 +//!
@@ -5268,7 +5269,8 @@ index 0000000..2e9df13
 +//! is then not the spender's and is the prover's to give.
 +//!
 +//! For output `j`: `rho = hash(rho, first nullifier, j)` and `cm` as above; its `inner` is the prover's to
-+//! give, as in the coin's own statement (`crates/spend`), so an output may hold any owner and any lock. Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
++//! give, as in the coin's own statement (`crates/spend`), so an output may hold any owner and any lock. Beside
++//! it stands `cm2`, the same value and `rho` under SHA-512 with an `inner2` the prover gives ([`Shadow`]). Every input of value has the anchor as its root, and the values balance as integers ([`Balance`]).
 +//!
 +//! Each hash is a [`sponge`] or a level of a [`merkle`] path, joined by links; one payment is one instance. The
 +//! root, the nullifiers, the outputs' commitments, the transparent totals and the fee are left free: they are
@@ -5284,6 +5286,7 @@ index 0000000..2e9df13
 +use super::keccak_rounds::{KeccakRounds, ROUNDS};
 +use super::lock::{self, Lock};
 +use super::merkle::{self, DIGEST, MerkleNode, MerklePath};
++use super::shadow::Shadow;
 +use super::signature::{self, Signature};
 +use super::sponge::{self, Place};
 +use crate::Witness;
@@ -5331,6 +5334,8 @@ index 0000000..2e9df13
 +    pub hashes: [[u64; 25]; 5],
 +    /// Of the `r` of a note moved to a new pool.
 +    pub moved: [u64; 25],
++    /// Of an output's second commitment: SHA-512's state after the name's block.
++    pub shadow: [u64; DIGEST],
 +}
 +
 +/// What the owner of a note knows of it.
@@ -5367,6 +5372,8 @@ index 0000000..2e9df13
 +pub struct Output {
 +    /// `inner = hash(inner, owner tag, r, lock)`.
 +    pub inner: [u8; 64],
++    /// The same under the second hash, of the second owner tag.
++    pub inner2: [u8; 64],
 +    /// The note's value.
 +    pub value: u64,
 +}
@@ -5401,6 +5408,8 @@ index 0000000..2e9df13
 +    pub nullifiers: Vec<core::ops::Range<usize>>,
 +    /// Each output's commitment.
 +    pub commitments: Vec<core::ops::Range<usize>>,
++    /// Each output's second commitment.
++    pub shadows: Vec<core::ops::Range<usize>>,
 +    /// The transparent coins in, the transparent coins out, and the fee.
 +    pub amounts: [usize; 3],
 +    /// The two hashes of `reveal`, four words each, then `not_before`.
@@ -5460,6 +5469,7 @@ index 0000000..2e9df13
 +    kinds.push((Blind::circuit(), blind::LOG_COPIES));
 +    kinds.push((Dummy::circuit(), log(N)));
 +    kinds.push((Lock::circuit(), log(N)));
++    kinds.push((Shadow::circuit(), log(N)));
 +    if signed {
 +        kinds.extend(signature::kinds());
 +    }
@@ -5531,8 +5541,8 @@ index 0000000..2e9df13
 +    /// The parts of `payment`.
 +    fn of(payment: &'a Circuit) -> Self {
 +        let (bins, items) = layout::<N>();
-+        // A payment's own kinds are its pieces' and ten more; one with more has the check's.
-+        let own = bins.len() + 10;
++        // A payment's own kinds are its pieces' and eleven more; one with more has the check's.
++        let own = bins.len() + 11;
 +        // A move has three more.
 +        let moved = payment.parts().len() == own + MOVED.len() + 1;
 +        let at = kinds::<N>(payment.parts().len() > own && !moved, moved).1;
@@ -5604,6 +5614,12 @@ index 0000000..2e9df13
 +    /// Word `word` of port `port` of input `note`'s part of [`Lock`].
 +    fn lock(&self, note: usize, port: Port, word: usize) -> usize {
 +        let part = self.rest[9];
++        part.word(note, part.kind().port(port).expect("a part").start + word)
++    }
++
++    /// Word `word` of port `port` of output `note`'s part of [`Shadow`].
++    fn shadow(&self, note: usize, port: Port, word: usize) -> usize {
++        let part = self.rest[10];
 +        part.word(note, part.kind().port(port).expect("a part").start + word)
 +    }
 +
@@ -5775,6 +5791,13 @@ index 0000000..2e9df13
 +            DIGEST,
 +        ));
 +        links.push(Link::fixed((slot, rho.part(1).start), note as u64));
++        // The second commitment is of the same value and `rho`, from its own name.
++        let shadow = |port, word| (slot, places.shadow(note, Port::Input(port), word));
++        links.extend((0..DIGEST).map(|word| Link::fixed(shadow(0, word), starts.shadow[word])));
++        links.push(Link::equal((slot, cm.part(0).start), shadow(1, 0)));
++        links.extend(
++            (0..DIGEST).map(|word| Link::equal((slot, cm.part(1).start + word), shadow(2, word))),
++        );
 +        links.push(Link::equal(
 +            (slot, cm.part(0).start),
 +            (slot, places.amount(N + 1 + note)),
@@ -5831,6 +5854,12 @@ index 0000000..2e9df13
 +        commitments: (0..N)
 +            .map(|note| places.output(note, 1).digest(HASHES[3]))
 +            .collect(),
++        shadows: (0..N)
++            .map(|note| {
++                places.shadow(note, Port::Output(0), 0)
++                    ..places.shadow(note, Port::Output(0), DIGEST)
++            })
++            .collect(),
 +        amounts: [N, 2 * N + 1, 2 * N + 2].map(|port| places.amount(port)),
 +        locks: places.lock(0, Port::Input(3), 0)..places.lock(0, Port::Input(3), 9),
 +        id: places.check.as_ref().map(|check| check.words().id),
@@ -5839,10 +5868,14 @@ index 0000000..2e9df13
 +}
 +
 +impl Statement {
-+    /// The statement's words in order: the root, each nullifier, each commitment, the three amounts, the
++    /// The statement's words in order: the root, each nullifier, each commitment and second commitment, the three amounts, the
 +    /// hashes of `reveal` and `not_before`, then the transaction's id if the signature is checked.
 +    pub fn words(&self) -> impl Iterator<Item = usize> + '_ {
-+        let digests = self.nullifiers.iter().chain(&self.commitments);
++        let digests = self
++            .nullifiers
++            .iter()
++            .chain(&self.commitments)
++            .chain(&self.shadows);
 +        let digests = core::iter::once(&self.root).chain(digests);
 +        digests
 +            .flat_map(Clone::clone)
@@ -5955,6 +5988,7 @@ index 0000000..2e9df13
 +    let mut rounds: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.pieces.len()];
 +    let mut packed: [Vec<Vec<u64>>; 5] = Default::default();
 +    let (mut moved, mut remade): (Vec<KeccakRounds>, [Vec<Vec<u64>>; 2]) = Default::default();
++    let mut shadows = Vec::new();
 +    for of in payments {
 +        // Each item's pieces, then every item at its place.
 +        let mut made: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.items.len()];
@@ -6071,6 +6105,12 @@ index 0000000..2e9df13
 +                vec![first_nf.clone(), (at as u32).to_le_bytes().to_vec()],
 +                &mut made[item],
 +            );
++            shadows.push(Shadow {
++                start: starts.shadow,
++                value: note.value,
++                rho: lanes(&rho),
++                inner: lanes(&note.inner2),
++            });
 +            hashed(
 +                3,
 +                vec![
@@ -6149,6 +6189,12 @@ index 0000000..2e9df13
 +        log(places.rest[9]),
 +        &locks,
 +        &locks[0],
++    ));
++    kinds.push(Shadow::witness(
++        places.rest[10].kind(),
++        log(places.rest[10]),
++        &shadows,
++        &shadows[0],
 +    ));
 +    if let Some((id, signature)) = signature {
 +        let check = places
@@ -6567,11 +6613,13 @@ index 0000000..a2e8e53
 +}
 diff --git a/flock/src/gadgets/sha512.rs b/flock/src/gadgets/sha512.rs
 new file mode 100644
-index 0000000..436bcca
+index 0000000..1cf4ed1
 --- /dev/null
 +++ b/flock/src/gadgets/sha512.rs
-@@ -0,0 +1,111 @@
+@@ -0,0 +1,121 @@
 +//! The SHA-512 compression function (FIPS 180-4, Section 6.4.2): the message schedule, 80 rounds and the feed-forward.
++
++use alloc::vec::Vec;
 +
 +use super::Gadget;
 +use crate::circuit::{Builder, Circuit, Word};
@@ -6631,37 +6679,8 @@ index 0000000..436bcca
 +
 +    fn circuit() -> Circuit {
 +        let mut c = Builder::new(&[512, 1024], &[512]);
-+        let state = Word::split_u64(c.input(0));
-+        let mut w = Word::split_u64(c.input(1));
-+
-+        // The schedule: one four-operand sum per word.
-+        for t in 16..80 {
-+            let s0 = sigma3(&mut c, &w[t - 15], [1, 8, 7], true);
-+            let s1 = sigma3(&mut c, &w[t - 2], [19, 61, 6], true);
-+            let next = c.wrapping_sum(&[&s1, &w[t - 7], &s0, &w[t - 16]]);
-+            w.push(next);
-+        }
-+
-+        // Rounds: `T1` feeds both new words.
-+        let mut v: [Word; 8] = core::array::from_fn(|i| state[i].clone());
-+        for (t, &k) in K.iter().enumerate() {
-+            let [a, b, cc, d, e, f, g, h] = &v;
-+            let s1 = sigma3(&mut c, e, [14, 18, 41], false);
-+            let ch = c.ch(e, f, g);
-+            let k = c.literal(k, 64);
-+            let t1 = c.wrapping_sum(&[h, &s1, &ch, &k, &w[t]]);
-+            let s0 = sigma3(&mut c, a, [28, 34, 39], false);
-+            let maj = c.maj(a, b, cc);
-+            let new_e = c.wrapping_sum(&[d, &t1]);
-+            let new_a = c.wrapping_sum(&[&t1, &s0, &maj]);
-+            // The words shift down a place; `a` and `e` take the new values.
-+            v.rotate_right(1);
-+            (v[0], v[4]) = (new_a, new_e);
-+        }
-+
-+        // The feed-forward.
-+        for (i, (s, x)) in state.iter().zip(&v).enumerate() {
-+            let out = c.wrapping_sum(&[s, x]);
++        let (state, block) = (Word::split_u64(c.input(0)), Word::split_u64(c.input(1)));
++        for (i, out) in compress(&mut c, &state, block).iter().enumerate() {
 +            for (bit, &wire) in out.iter().enumerate() {
 +                c.output(0, 64 * i + bit, wire);
 +            }
@@ -6680,6 +6699,131 @@ index 0000000..436bcca
 +
 +    fn write_output(output: &[u64; 8], words: &mut [u64]) {
 +        words[..8].copy_from_slice(output);
++    }
++}
++
++/// The chaining value after `block`, from `state`.
++pub(crate) fn compress(c: &mut Builder, state: &[Word], mut w: Vec<Word>) -> Vec<Word> {
++    {
++        // The schedule: one four-operand sum per word.
++        for t in 16..80 {
++            let s0 = sigma3(c, &w[t - 15], [1, 8, 7], true);
++            let s1 = sigma3(c, &w[t - 2], [19, 61, 6], true);
++            let next = c.wrapping_sum(&[&s1, &w[t - 7], &s0, &w[t - 16]]);
++            w.push(next);
++        }
++
++        // Rounds: `T1` feeds both new words.
++        let mut v: [Word; 8] = core::array::from_fn(|i| state[i].clone());
++        for (t, &k) in K.iter().enumerate() {
++            let [a, b, cc, d, e, f, g, h] = &v;
++            let s1 = sigma3(c, e, [14, 18, 41], false);
++            let ch = c.ch(e, f, g);
++            let k = c.literal(k, 64);
++            let t1 = c.wrapping_sum(&[h, &s1, &ch, &k, &w[t]]);
++            let s0 = sigma3(c, a, [28, 34, 39], false);
++            let maj = c.maj(a, b, cc);
++            let new_e = c.wrapping_sum(&[d, &t1]);
++            let new_a = c.wrapping_sum(&[&t1, &s0, &maj]);
++            // The words shift down a place; `a` and `e` take the new values.
++            v.rotate_right(1);
++            (v[0], v[4]) = (new_a, new_e);
++        }
++
++        // The feed-forward.
++        state
++            .iter()
++            .zip(&v)
++            .map(|(s, x)| c.wrapping_sum(&[s, x]))
++            .collect()
++    }
++}
+diff --git a/flock/src/gadgets/shadow.rs b/flock/src/gadgets/shadow.rs
+new file mode 100644
+index 0000000..c0cf221
+--- /dev/null
++++ b/flock/src/gadgets/shadow.rs
+@@ -0,0 +1,82 @@
++//! An output's second commitment: the coin's spec, "Changing a primitive quickly", the shadow commitment.
++//!
++//! ```text
++//!     cm2 = SHA-512(the name's block, value, rho, inner2)
++//! ```
++//!
++//! One part an output: two blocks of SHA-512 from the state the name's block leaves, which the caller's wiring
++//! fixes. The value and `rho` are the wires the first commitment hashes, so the two commit to one note.
++
++use alloc::vec::Vec;
++
++use super::Gadget;
++use super::merkle::DIGEST;
++use super::sha512::compress;
++use crate::circuit::{Builder, Circuit, Word};
++
++/// The bytes hashed before the message: one block, which holds the name.
++pub const NAMED: usize = 128;
++
++/// What one output's part is given: lanes are bytes in order, low byte first, as the coin's hashes have them.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Shadow {
++    /// The state after the name's block.
++    pub start: [u64; DIGEST],
++    /// The note's value.
++    pub value: u64,
++    /// The note's `rho`.
++    pub rho: [u64; DIGEST],
++    /// `inner2`, the prover's to give.
++    pub inner: [u64; DIGEST],
++}
++
++/// A lane as the big-endian word SHA-512 reads, or back: its bytes turned, which needs no gate.
++fn turned(lane: &[crate::circuit::Wire]) -> Word {
++    lane.chunks(8).rev().flatten().copied().collect()
++}
++
++impl Gadget for Shadow {
++    /// The start, the value, `rho`, then `inner2`.
++    const INPUT_WORDS: usize = 1 + 3 * DIGEST;
++
++    /// The second commitment, as lanes.
++    type Output = [u64; DIGEST];
++
++    fn circuit() -> Circuit {
++        let mut c = Builder::new(&[512, 64, 512, 512], &[512]);
++        let state = Word::split_u64(c.input(0));
++        let message: Vec<Word> = (1..4)
++            .flat_map(|port| c.input(port).chunks(64).map(turned).collect::<Vec<_>>())
++            .collect();
++        // The 17 words, the padding's first bit, and the length in bits of all that was hashed.
++        let bits = 8 * (NAMED + 8 * message.len()) as u64;
++        let mut last: Vec<Word> = (0..16).map(|_| c.literal(0, 64)).collect();
++        (last[0], last[1], last[15]) = (
++            message[16].clone(),
++            c.literal(1 << 63, 64),
++            c.literal(bits, 64),
++        );
++        let first = compress(&mut c, &state, message[..16].to_vec());
++        for (i, out) in compress(&mut c, &first, last).iter().enumerate() {
++            for (bit, &wire) in turned(out).iter().enumerate() {
++                c.output(0, 64 * i + bit, wire);
++            }
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words[..DIGEST].copy_from_slice(&self.start);
++        words[DIGEST] = self.value;
++        words[DIGEST + 1..=2 * DIGEST].copy_from_slice(&self.rho);
++        words[2 * DIGEST + 1..].copy_from_slice(&self.inner);
++    }
++
++    fn decode_output(words: &[u64]) -> Self::Output {
++        core::array::from_fn(|i| words[i])
++    }
++
++    fn write_output(output: &Self::Output, words: &mut [u64]) {
++        words[..DIGEST].copy_from_slice(output);
 +    }
 +}
 diff --git a/flock/src/gadgets/signature.rs b/flock/src/gadgets/signature.rs
@@ -7744,7 +7888,7 @@ index 0000000..d48cd28
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..db56750 100644
+index 559d41f..4b15363 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -7756,7 +7900,7 @@ index 559d41f..db56750 100644
  use proptest::prelude::*;
  use rand::rngs::SmallRng;
  use rand::{Rng, RngExt, SeedableRng};
-@@ -16,7 +16,12 @@ use super::arx::{G_LANES, IV};
+@@ -16,7 +16,13 @@ use super::arx::{G_LANES, IV};
  use super::blake2s::{Blake2sCompress, SIGMA};
  use super::blake3::{Blake3Compress, MSG_PERMUTATION};
  use super::keccak::KeccakF1600;
@@ -7766,10 +7910,11 @@ index 559d41f..db56750 100644
 +use super::mul320::Mul320;
  use super::sha256::Sha256Compress;
 +use super::sha512::Sha512Compress;
++use super::shadow::{self, Shadow};
  use crate::tests::satisfies;
  use crate::zerocheck::MIN_LOG_N;
  use crate::{
-@@ -242,6 +247,29 @@ fn sha256_matches_the_reference_on_a_batch() {
+@@ -242,6 +248,68 @@ fn sha256_matches_the_reference_on_a_batch() {
      check_batch(&rows, &random_sha256(&mut rng), sha256_reference);
  }
  
@@ -7796,10 +7941,49 @@ index 559d41f..db56750 100644
 +    assert_eq!((circuit.num_ands(), circuit.k_log()), (57_572, 16));
 +}
 +
++/// SHA-512's state after the block that holds `name`: what a second commitment starts from.
++fn shadow_start(name: &[u8]) -> [u64; 8] {
++    #[rustfmt::skip]
++    let mut state = [0x6a09e667f3bcc908, 0xbb67ae8584caa73b, 0x3c6ef372fe94f82b, 0xa54ff53a5f1d36f1, 0x510e527fade682d1, 0x9b05688c2b3e6c1f, 0x1f83d9abfb41bd6b, 0x5be0cd19137e2179];
++    let mut block = [0u8; shadow::NAMED];
++    block[..name.len()].copy_from_slice(name);
++    sha2::block_api::compress512(&mut state, &[block]);
++    state
++}
++
++#[test]
++fn a_second_commitment_is_sha512_of_the_note_under_its_name() {
++    use sha2::Digest;
++    let mut rng = SmallRng::seed_from_u64(0x5ad0);
++    let lanes = |bytes: &[u8]| -> [u64; 8] {
++        core::array::from_fn(|lane| u64::from_le_bytes(bytes[8 * lane..][..8].try_into().unwrap()))
++    };
++    let circuit = Shadow::circuit();
++    for _ in 0..4 {
++        let (value, rho, inner): (u64, [u8; 64], [u8; 64]) =
++            (rng.random(), rng.random(), rng.random());
++        let mut hashed = sha2::Sha512::new();
++        let mut name = [0u8; shadow::NAMED];
++        name[..3].copy_from_slice(b"cm2");
++        for part in [&name[..], &value.to_le_bytes(), &rho, &inner] {
++            hashed.update(part);
++        }
++        let of = Shadow {
++            start: shadow_start(b"cm2"),
++            value,
++            rho: lanes(&rho),
++            inner: lanes(&inner),
++        };
++        assert_eq!(run(&circuit, &of), lanes(&hashed.finalize()));
++    }
++    // Two blocks of SHA-512 an output.
++    assert_eq!((circuit.num_ands(), circuit.k_log()), (111_801, 17));
++}
++
  #[test]
  fn keccak_matches_the_reference_on_a_batch() {
      let mut rng = SmallRng::seed_from_u64(0x1600);
-@@ -598,7 +626,7 @@ fn keccak_matches_the_xkcp_intermediate_values() {
+@@ -598,7 +666,7 @@ fn keccak_matches_the_xkcp_intermediate_values() {
  
  /// A fresh sponge.
  fn sponge() -> FlockChallenger {
@@ -7808,7 +7992,7 @@ index 559d41f..db56750 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +971,1995 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,1998 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -8162,6 +8346,7 @@ index 559d41f..db56750 100644
 +        ],
 +        ],
 +        moved: [0; 25],
++        shadow: shadow_start(b"cm2"),
 +    };
 +    // The coin has not named the hash of a moved note's `r` yet: any start of its own stands for it here.
 +    starts.moved = starts.hashes[4].map(|lane| lane.rotate_left(1));
@@ -8236,6 +8421,7 @@ index 559d41f..db56750 100644
 +    ]];
 +    let output = |at: usize| Output {
 +        inner: core::array::from_fn(|byte| inners[at][byte / 8].to_le_bytes()[byte % 8]),
++        inner2: digest(21 + at as u8),
 +        value: [700_000, 500_000][at],
 +    };
 +    let paid = Payment::<2> {
@@ -8607,7 +8793,7 @@ index 559d41f..db56750 100644
 +    spent.anchor = words(&spent, payment::root::<2>(&circuit, 0));
 +
 +    let signed = payment::signed::<2>();
-+    assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_229_948));
++    assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_453_550));
 +    let at = payment::statement::<2>(&signed);
 +    let sign = |paid: &Payment<2>, id: &[u8; 64], signature: &[u8; 4627]| {
 +        payment::signed_witness(&signed, paid, &blinds, &starts, id, signature)
@@ -8706,12 +8892,13 @@ index 559d41f..db56750 100644
 +    // A move: the first note alone to a new pool, with no signature. The circuit makes the note again, the
 +    // same owner tag, value and lock under `r = hash(moved, nk, nullifier)`; the prover chooses nothing of it.
 +    let moving = payment::moved();
-+    assert_eq!((moving.k_log(), moving.num_ands()), (23, 2_892_046));
++    assert_eq!((moving.k_log(), moving.num_ands()), (23, 3_003_847));
 +    let moved = Payment::<1> {
 +        inputs: [note(0)],
 +        anchor: root,
 +        outputs: [Output {
 +            inner: [0; 64],
++            inner2: [0; 64],
 +            value: 1_000_000,
 +        }],
 +        t_in: 0,

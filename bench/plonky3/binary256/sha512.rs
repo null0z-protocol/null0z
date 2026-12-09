@@ -1,5 +1,7 @@
 //! The SHA-512 compression function (FIPS 180-4, Section 6.4.2): the message schedule, 80 rounds and the feed-forward.
 
+use alloc::vec::Vec;
+
 use super::Gadget;
 use crate::circuit::{Builder, Circuit, Word};
 
@@ -58,37 +60,8 @@ impl Gadget for Sha512Compress {
 
     fn circuit() -> Circuit {
         let mut c = Builder::new(&[512, 1024], &[512]);
-        let state = Word::split_u64(c.input(0));
-        let mut w = Word::split_u64(c.input(1));
-
-        // The schedule: one four-operand sum per word.
-        for t in 16..80 {
-            let s0 = sigma3(&mut c, &w[t - 15], [1, 8, 7], true);
-            let s1 = sigma3(&mut c, &w[t - 2], [19, 61, 6], true);
-            let next = c.wrapping_sum(&[&s1, &w[t - 7], &s0, &w[t - 16]]);
-            w.push(next);
-        }
-
-        // Rounds: `T1` feeds both new words.
-        let mut v: [Word; 8] = core::array::from_fn(|i| state[i].clone());
-        for (t, &k) in K.iter().enumerate() {
-            let [a, b, cc, d, e, f, g, h] = &v;
-            let s1 = sigma3(&mut c, e, [14, 18, 41], false);
-            let ch = c.ch(e, f, g);
-            let k = c.literal(k, 64);
-            let t1 = c.wrapping_sum(&[h, &s1, &ch, &k, &w[t]]);
-            let s0 = sigma3(&mut c, a, [28, 34, 39], false);
-            let maj = c.maj(a, b, cc);
-            let new_e = c.wrapping_sum(&[d, &t1]);
-            let new_a = c.wrapping_sum(&[&t1, &s0, &maj]);
-            // The words shift down a place; `a` and `e` take the new values.
-            v.rotate_right(1);
-            (v[0], v[4]) = (new_a, new_e);
-        }
-
-        // The feed-forward.
-        for (i, (s, x)) in state.iter().zip(&v).enumerate() {
-            let out = c.wrapping_sum(&[s, x]);
+        let (state, block) = (Word::split_u64(c.input(0)), Word::split_u64(c.input(1)));
+        for (i, out) in compress(&mut c, &state, block).iter().enumerate() {
             for (bit, &wire) in out.iter().enumerate() {
                 c.output(0, 64 * i + bit, wire);
             }
@@ -107,5 +80,42 @@ impl Gadget for Sha512Compress {
 
     fn write_output(output: &[u64; 8], words: &mut [u64]) {
         words[..8].copy_from_slice(output);
+    }
+}
+
+/// The chaining value after `block`, from `state`.
+pub(crate) fn compress(c: &mut Builder, state: &[Word], mut w: Vec<Word>) -> Vec<Word> {
+    {
+        // The schedule: one four-operand sum per word.
+        for t in 16..80 {
+            let s0 = sigma3(c, &w[t - 15], [1, 8, 7], true);
+            let s1 = sigma3(c, &w[t - 2], [19, 61, 6], true);
+            let next = c.wrapping_sum(&[&s1, &w[t - 7], &s0, &w[t - 16]]);
+            w.push(next);
+        }
+
+        // Rounds: `T1` feeds both new words.
+        let mut v: [Word; 8] = core::array::from_fn(|i| state[i].clone());
+        for (t, &k) in K.iter().enumerate() {
+            let [a, b, cc, d, e, f, g, h] = &v;
+            let s1 = sigma3(c, e, [14, 18, 41], false);
+            let ch = c.ch(e, f, g);
+            let k = c.literal(k, 64);
+            let t1 = c.wrapping_sum(&[h, &s1, &ch, &k, &w[t]]);
+            let s0 = sigma3(c, a, [28, 34, 39], false);
+            let maj = c.maj(a, b, cc);
+            let new_e = c.wrapping_sum(&[d, &t1]);
+            let new_a = c.wrapping_sum(&[&t1, &s0, &maj]);
+            // The words shift down a place; `a` and `e` take the new values.
+            v.rotate_right(1);
+            (v[0], v[4]) = (new_a, new_e);
+        }
+
+        // The feed-forward.
+        state
+            .iter()
+            .zip(&v)
+            .map(|(s, x)| c.wrapping_sum(&[s, x]))
+            .collect()
     }
 }

@@ -3836,10 +3836,10 @@ index 0000000..e999759
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..b9487aa 100644
+index 4fa6cf8..deeea99 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,26 @@
+@@ -3,11 +3,27 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -3857,6 +3857,7 @@ index 4fa6cf8..b9487aa 100644
 +pub mod modq;
 +pub mod mul320;
 +pub mod mul64;
++pub mod opened;
 +pub mod payment;
 +pub mod rounds;
  mod rows;
@@ -4605,6 +4606,178 @@ index 0000000..037d4ef
 +    fn write_output(output: &u64, words: &mut [u64]) {
 +        words[0] = *output;
 +    }
++}
+diff --git a/flock/src/gadgets/opened.rs b/flock/src/gadgets/opened.rs
+new file mode 100644
+index 0000000..f9c4e56
+--- /dev/null
++++ b/flock/src/gadgets/opened.rs
+@@ -0,0 +1,166 @@
++//! A row of the commitment's tree under its root: what who checks an opening does for each row it is shown
++//! (spec: "Scalability"; the plan is the coin's `docs/recursion.md`, "The first part as a circuit").
++//!
++//! The row's leaf is the `keccak320` commitment's hash of its lanes: from the zero state, 17 lanes at a time
++//! put over the state's first lanes and the state permuted, the digest the first eight lanes. The path from the
++//! leaf to the root is [`merkle`]'s, a permutation a level.
++//!
++//! One row is one instance of a composite circuit. The row, the index bits, the siblings and the root are left
++//! free: what they must equal is the caller's to wire.
++
++use alloc::vec;
++use alloc::vec::Vec;
++use core::ops::Range;
++
++use super::Gadget;
++use super::keccak_rounds::{KeccakRounds, ROUNDS};
++use super::merkle::{self, DIGEST, MerkleNode, MerklePath, PLAIN};
++use super::sponge::{self, PIECES, RATE};
++use crate::Witness;
++use crate::circuit::{Circuit, Part, Port};
++use crate::wiring::Link;
++
++/// The circuit of a row of `lanes` lanes under a root `depth` levels up: every permutation's pieces, the
++/// leaf's then the path's, then the path's nodes.
++///
++/// # Panics
++///
++/// There is no lane or no level.
++#[must_use]
++pub fn circuit(lanes: usize, depth: usize) -> Circuit {
++    assert!(lanes > 0 && depth > 0, "a row and a path");
++    let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
++    let pieces = PIECES * (lanes.div_ceil(RATE) + depth);
++    Circuit::composite(vec![
++        (KeccakRounds::circuit(), log(pieces)),
++        (MerkleNode::circuit(), log(depth)),
++    ])
++}
++
++/// The words of a row's free values.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Words {
++    /// The row's lanes.
++    pub row: Vec<usize>,
++    /// The index bit of each level, from the leaf up.
++    pub index: Vec<usize>,
++    /// The sibling of each level.
++    pub siblings: Vec<Range<usize>>,
++    /// The root.
++    pub root: Range<usize>,
++}
++
++/// The first word of port `port` of a part's kind.
++fn word(part: &Part, port: Port) -> usize {
++    part.kind().port(port).expect("a port of the part").start
++}
++
++/// Where the free values of a row of `lanes` lanes under `depth` levels are.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s.
++#[must_use]
++pub fn words(circuit: &Circuit, lanes: usize, depth: usize) -> Words {
++    let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
++    let state = word(pieces, Port::Input(0));
++    let (sibling, bit) = (word(nodes, Port::Input(1)), word(nodes, Port::Input(2)));
++    let root = pieces.word(
++        PIECES * (lanes.div_ceil(RATE) + depth) - 1,
++        word(pieces, Port::Output(0)),
++    );
++    Words {
++        row: (0..lanes)
++            .map(|lane| pieces.word(PIECES * (lane / RATE), state + lane % RATE))
++            .collect(),
++        index: (0..depth).map(|level| nodes.word(level, bit)).collect(),
++        siblings: (0..depth)
++            .map(|level| nodes.word(level, sibling)..nodes.word(level, sibling + DIGEST))
++            .collect(),
++        root: root..root + DIGEST,
++    }
++}
++
++/// The links of a row of `lanes` lanes under `depth` levels, an instance at `slot` of a block.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s.
++#[must_use]
++pub fn links(circuit: &Circuit, slot: usize, lanes: usize, depth: usize) -> Vec<Link> {
++    let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
++    let (state_in, constants, state_out) = (
++        word(pieces, Port::Input(0)),
++        word(pieces, Port::Input(1)),
++        word(pieces, Port::Output(0)),
++    );
++    let piece = |i: usize, word: usize| (slot, pieces.word(i, word));
++    let blocks = lanes.div_ceil(RATE);
++    let mut links = Vec::new();
++    for i in 0..PIECES * blocks {
++        links.push(Link::fixed(
++            piece(i, constants),
++            KeccakRounds::constants(ROUNDS * (i % PIECES)),
++        ));
++        // A block's lanes are put over the state: the lanes past them are the state's as the last block left
++        // it, or zero in the first; the pieces of a permutation follow one another.
++        let taken = if i % PIECES == 0 {
++            (lanes - RATE * (i / PIECES)).min(RATE)
++        } else {
++            0
++        };
++        links.extend((taken..25).map(|lane| match i {
++            0 => Link::fixed(piece(i, state_in + lane), 0),
++            _ => Link::equal(piece(i - 1, state_out + lane), piece(i, state_in + lane)),
++        }));
++    }
++    let (leaf, below) = (PIECES * blocks - 1, word(nodes, Port::Input(0)));
++    links.extend((0..DIGEST).map(|lane| {
++        Link::equal(
++            piece(leaf, state_out + lane),
++            (slot, nodes.word(0, below + lane)),
++        )
++    }));
++    links.extend(merkle::links_at(
++        pieces,
++        PIECES * blocks,
++        nodes,
++        0..depth,
++        slot,
++        &PLAIN,
++        None,
++    ));
++    links
++}
++
++/// The witness of one row, `index` its place and `siblings` its path from the leaf up; and the root it is under.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s of this row and path.
++#[must_use]
++pub fn witness(
++    circuit: &Circuit,
++    row: &[u64],
++    index: usize,
++    siblings: &[[u64; DIGEST]],
++) -> (Witness, [u64; DIGEST]) {
++    let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
++    let (mut rounds, mut state) = (Vec::new(), [0; 25]);
++    for block in row.chunks(RATE) {
++        state[..block.len()].copy_from_slice(block);
++        state = sponge::permute(pieces.kind(), state, &mut rounds);
++    }
++    let path = MerklePath {
++        leaf: core::array::from_fn(|lane| state[lane]),
++        index,
++        siblings: siblings.to_vec(),
++    };
++    let (more, levels, root) = merkle::rows(pieces.kind(), &path, &PLAIN);
++    rounds.extend(more);
++    let made = [
++        KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]),
++        MerkleNode::witness(nodes.kind(), nodes.log_copies(), &levels, &levels[0]),
++    ];
++    (Witness::composite(circuit, &made), root)
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
@@ -6953,7 +7126,7 @@ index 0000000..d48cd28
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..bf06f1a 100644
+index 559d41f..50d88d1 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -6985,7 +7158,7 @@ index 559d41f..bf06f1a 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,1739 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,1835 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -8724,6 +8897,102 @@ index 559d41f..bf06f1a 100644
 +    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +    let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
 +    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++}
++
++/// A row the commitment's own tree opens is under its root by the circuit too, and no other row is.
++#[test]
++fn a_row_of_the_commitments_tree_is_under_its_root() {
++    use p3_binary_field::Poly64;
++    use p3_binary_pcs::whir::preset::keccak320::{Mmcs, Sponge};
++    use p3_commit::Mmcs as _;
++    use p3_keccak::KeccakF;
++    use p3_matrix::dense::RowMajorMatrix;
++    use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
++
++    use super::opened;
++    use crate::Wiring;
++
++    // Rows of 32 words, as the opening's first round has them: two blocks, the second not full.
++    const LANES: usize = 32;
++    const DEPTH: usize = 6;
++    let mut rng = SmallRng::seed_from_u64(0x0BE);
++    let values: Vec<Poly64> = (0..LANES << DEPTH)
++        .map(|_| Poly64::new(rng.random()))
++        .collect();
++    let sponge = Sponge::new(KeccakF {});
++    let mmcs = Mmcs::new(
++        SerializingHasher::new(sponge),
++        CompressionFunctionFromHasher::new(sponge),
++        0,
++    );
++    let (commitment, data) = mmcs.commit_matrix(RowMajorMatrix::new(values, LANES));
++    let index = 0b10_1101;
++    let opening = mmcs.open_batch(index, &data);
++    let row: Vec<u64> = opening.opened_values[0]
++        .iter()
++        .map(|word| word.to_bits())
++        .collect();
++
++    let circuit = opened::circuit(LANES, DEPTH);
++    let (witness, root) = opened::witness(&circuit, &row, index, &opening.opening_proof);
++    assert_eq!(root, commitment.roots()[0]);
++    let at = opened::words(&circuit, LANES, DEPTH);
++    assert_eq!(witness.z()[at.root.clone()], root);
++    assert_eq!(
++        at.row
++            .iter()
++            .map(|&word| witness.z()[word])
++            .collect::<Vec<_>>(),
++        row
++    );
++
++    // With the root fixed, the row at this index holds; a changed lane, bit or sibling does not.
++    let fixed = |words: Vec<(usize, u64)>| {
++        let mut links = opened::links(&circuit, 0, LANES, DEPTH);
++        links.extend(
++            at.root
++                .clone()
++                .zip(root)
++                .map(|(word, value)| crate::wiring::Link::fixed((0, word), value)),
++        );
++        links.extend(
++            words
++                .into_iter()
++                .map(|(word, value)| crate::wiring::Link::fixed((0, word), value)),
++        );
++        Wiring::new(0, links)
++    };
++    let batch = Batch::new(&circuit, 0).unwrap();
++    assert!(fixed(Vec::new()).broken(&batch, witness.z()).is_none());
++    let other = |row: &[u64], index: usize, siblings: &[[u64; 8]]| {
++        let (witness, _) = opened::witness(&circuit, row, index, siblings);
++        fixed(Vec::new()).broken(&batch, witness.z()).is_some()
++    };
++    for lane in [0, 16, 17, 31] {
++        let mut changed = row.clone();
++        changed[lane] ^= 1;
++        assert!(
++            other(&changed, index, &opening.opening_proof),
++            "lane {lane}"
++        );
++    }
++    assert!(other(&row, index ^ 4, &opening.opening_proof));
++    let mut siblings = opening.opening_proof.clone();
++    siblings[3][0] ^= 1;
++    assert!(other(&row, index, &siblings));
++    // The index is the circuit's to read: a bit fixed to another value is refused with the true path.
++    assert!(
++        fixed(vec![(at.index[2], 0)])
++            .broken(&batch, witness.z())
++            .is_some()
++    );
++    assert!(
++        fixed(vec![(at.index[2], 1)])
++            .broken(&batch, witness.z())
++            .is_none()
++    );
++    // Two permutations of the leaf and six of the path.
++    assert_eq!((circuit.k_log(), circuit.num_ands()), (20, 311_296));
 +}
 diff --git a/flock/src/gadgets/vectors/ml_dsa.txt b/flock/src/gadgets/vectors/ml_dsa.txt
 new file mode 100644

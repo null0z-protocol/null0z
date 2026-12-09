@@ -756,6 +756,32 @@ The sumchecks, which the rounds' circuit is the pattern for, are a seventh of th
 the permutations. The opening is the rest: its Merkle paths are nearly all the permutations and its folds
 most of the multiplications. It is the next piece and the large one.
 
+### The opening: a row under the root (2026-12-09)
+
+`gadgets/opened.rs`: one row the opening shows, hashed as the commitment's tree hashes a leaf (from the zero
+state, 17 lanes at a time put over the state, a permutation a block) and carried up its path (`merkle`, a
+permutation a level) to the root. The row, the index bits, the siblings and the root are free. Tested against
+the tree itself (`keccak320::Mmcs`, 64 rows of 32 words): the circuit's root is the commitment's; a changed
+lane, index bit or sibling is refused.
+
+The signed spend's opening shows these rows (printed from the verifier):
+
+| Round | Rows shown | Tree's leaves | A row | Permutations a row: leaf + path |
+|---|---|---|---|---|
+| 0 | 266 | 2^18 | 32 words of 64 bits | 2 + 18 |
+| 1 | 123 | 2^15 | 16 elements, 80 words | 5 + 15 |
+| 2 | 47 | 2^14 | 16 elements | 5 + 14 |
+| 3 | 30 | 2^13 | 16 elements | 5 + 13 |
+
+A circuit's shape cannot follow which rows a proof happens to show, so it checks each row by a whole path of
+its own, where the proof shares the paths' common nodes: 9,213 permutations for the rows, against the 6,403
+the verifier does for the whole opening. With the 200 of the sumchecks the first part is about 9,400
+permutations and 55,203 multiplications: 1.52 x 10^9 bits, not 1.34 x 10^9, and about 1.0 s a merge. It is
+still under the 2.3 x 10^9 the merge was sized for.
+
+Not built: the rows' indices drawn from the transcript, each row folded to its value, the rounds' constraint
+and the last polynomial: the rest of the opening.
+
 Not built: the rest of the first part (the transcript before and after the rounds, the commitment's opening,
 the folds); the settlings carried up a tree of merges and bound into the block's
 statement; whether a merge's own verifier is settled the same way or walked inside the next merge; the

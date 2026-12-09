@@ -594,6 +594,9 @@ Choices made here, all provisional:
   takes its new `r` from `nk` and the old nullifier, so nothing has to reach the owner. It cannot take a
   coin anywhere, so the computer that holds `nk` makes it and a hardware wallet need not be plugged in every
   week. It is also the payment circuit as built without the signature, a tenth of a payment's gates.
+  Built in the binary prover (2026-12-09, `zero-knowledge-binary.md`, "A move"): `r = hash(moved, nk,
+  nullifier)` under a name of its own, the output made by the circuit and not chosen; 2.9 million gates,
+  0.31 s to prove, 15 ms to verify. Not built: the name in `crates/hash`, the transaction and the rule.
 - Coins at rest are kept as banknotes. A move shows its amount, and the same odd amount moving every week
   marks a coin for as long as it rests. The wallet keeps resting coins in notes of 1, 2 or 5 times a power
   of ten, made as change in ordinary payments, so a moving note is one of many of its size. To keep

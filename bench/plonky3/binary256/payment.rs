@@ -56,6 +56,10 @@ const HASHES: [&[usize]; 5] = [
     &[64, 4],
 ];
 
+/// The parts of the two hashes a move adds: the new note's `r`, from `nk` and the old note's nullifier, and
+/// its `inner`.
+const MOVED: [&[usize]; 2] = [&[64, 64], HASHES[2]];
+
 /// The permutations of an input's path and nullifier, before those of its hashes; and the items of an input.
 const BEFORE: [usize; 2] = [DEPTH, 1];
 
@@ -76,6 +80,8 @@ pub struct Starts {
     pub dummy: [u64; 25],
     /// Of `nk_cm`, the owner tag, `inner`, `cm` and `rho`.
     pub hashes: [[u64; 25]; 5],
+    /// Of the `r` of a note moved to a new pool.
+    pub moved: [u64; 25],
 }
 
 /// What the owner of a note knows of it.
@@ -150,6 +156,8 @@ pub struct Statement {
     pub locks: core::ops::Range<usize>,
     /// The transaction's id, which the spender signed, in a payment that checks the signature.
     pub id: Option<core::ops::Range<usize>>,
+    /// The value moved, which a move shows.
+    pub value: Option<usize>,
 }
 
 /// Where the permutations stand. The pieces are a kind for each power of two in their number, so that none is
@@ -186,7 +194,7 @@ fn layout<const N: usize>() -> (Vec<usize>, Vec<(usize, usize)>) {
 /// The kinds of a payment, largest first as a composite wants them: the circuit of each with its copies, and
 /// where each came to stand: the pieces' kinds, then the nodes, each hash's packing, the balance and the random
 /// gates.
-fn kinds<const N: usize>(signed: bool) -> (Vec<(Circuit, usize)>, Vec<usize>) {
+fn kinds<const N: usize>(signed: bool, moved: bool) -> (Vec<(Circuit, usize)>, Vec<usize>) {
     assert!(N.is_power_of_two(), "a power of two of notes");
     let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
     let mut kinds: Vec<(Circuit, usize)> = layout::<N>()
@@ -203,6 +211,11 @@ fn kinds<const N: usize>(signed: bool) -> (Vec<(Circuit, usize)>, Vec<usize>) {
     kinds.push((Lock::circuit(), log(N)));
     if signed {
         kinds.extend(signature::kinds());
+    }
+    if moved {
+        let blocks: usize = MOVED.iter().map(|parts| sponge::blocks(parts)).sum();
+        kinds.push((KeccakRounds::circuit(), log(PIECES * blocks)));
+        kinds.extend(MOVED.iter().map(|parts| (sponge::pack(parts), 0)));
     }
     let mut order: Vec<usize> = (0..kinds.len()).collect();
     // By size in a hidden proof, then by size: a small kind of many copies grows more there than a large one.
@@ -224,7 +237,7 @@ fn kinds<const N: usize>(signed: bool) -> (Vec<(Circuit, usize)>, Vec<usize>) {
 /// `N` is not a power of two.
 #[must_use]
 pub fn circuit<const N: usize>() -> Circuit {
-    Circuit::composite(kinds::<N>(false).0)
+    Circuit::composite(kinds::<N>(false, false).0)
 }
 
 /// The circuit of one payment with the check of its spender's signature over the transaction's id: what a
@@ -235,7 +248,16 @@ pub fn circuit<const N: usize>() -> Circuit {
 /// `N` is not a power of two.
 #[must_use]
 pub fn signed<const N: usize>() -> Circuit {
-    Circuit::composite(kinds::<N>(true).0)
+    Circuit::composite(kinds::<N>(true, false).0)
+}
+
+/// The circuit of a move: one note spent and one made in a new pool with no signature (spec: "The pool
+/// schedule"). It is a payment of one note whose output the circuit makes and the prover does not choose: the
+/// same owner tag, value and lock, and `r = hash(moved, nk, nullifier)`, so that nothing has to reach the
+/// owner and whoever holds `nk` can make it.
+#[must_use]
+pub fn moved() -> Circuit {
+    Circuit::composite(kinds::<1>(false, true).0)
 }
 
 /// The parts of a payment, and the place of each of its hashes.
@@ -250,6 +272,8 @@ struct Places<'a, const N: usize> {
     at: Vec<usize>,
     /// The check of the signature, in a payment that has it.
     check: Option<Signature>,
+    /// A move's own parts: the pieces of its two hashes, and their packings.
+    moved: Option<[&'a Part; 3]>,
 }
 
 impl<'a, const N: usize> Places<'a, N> {
@@ -258,19 +282,24 @@ impl<'a, const N: usize> Places<'a, N> {
         let (bins, items) = layout::<N>();
         // A payment's own kinds are its pieces' and ten more; one with more has the check's.
         let own = bins.len() + 10;
-        let at = kinds::<N>(payment.parts().len() > own).1;
+        // A move has three more.
+        let moved = payment.parts().len() == own + MOVED.len() + 1;
+        let at = kinds::<N>(payment.parts().len() > own && !moved, moved).1;
         let mut parts: Vec<&Part> = at[..own]
             .iter()
             .map(|&place| &payment.parts()[place])
             .collect();
         let rest = parts.split_off(bins.len());
-        let check = (at.len() > own).then(|| Signature::within(payment, at[own..].to_vec()));
+        let check =
+            (at.len() > own && !moved).then(|| Signature::within(payment, at[own..].to_vec()));
+        let moved = moved.then(|| core::array::from_fn(|part| &payment.parts()[at[own + part]]));
         Self {
             pieces: parts,
             rest,
             items,
             at,
             check,
+            moved,
         }
     }
 
@@ -325,6 +354,18 @@ impl<'a, const N: usize> Places<'a, N> {
     fn lock(&self, note: usize, port: Port, word: usize) -> usize {
         let part = self.rest[9];
         part.word(note, part.kind().port(port).expect("a part").start + word)
+    }
+
+    /// The places of a move's two hashes: the new `r`, then the new `inner`.
+    fn moved(&self) -> Option<[Place<'a>; 2]> {
+        let [pieces, fresh, inner] = self.moved?;
+        let place = |first: usize, packed| Place {
+            pieces,
+            first: PIECES * first,
+            packed,
+            copy: 0,
+        };
+        Some([place(0, fresh), place(sponge::blocks(MOVED[0]), inner)])
     }
 
     /// The word of the balance's input `port`.
@@ -487,6 +528,25 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
             (slot, places.amount(N + 1 + note)),
         ));
     }
+    // A move makes its one output itself: `r` from `nk` and the nullifier, the owner tag and the lock the
+    // old note's, the value the old note's.
+    if let Some([fresh, made]) = places.moved() {
+        links.extend(sponge::links_at(&fresh, MOVED[0], slot, &starts.moved));
+        links.extend(sponge::links_at(&made, MOVED[1], slot, &starts.hashes[2]));
+        let (old, old_cm, new_cm) = (places.input(0, 2), places.input(0, 3), places.output(0, 1));
+        let same = [
+            (places.input(0, 0).part(0), fresh.part(0)),
+            (places.digest(0, 1), fresh.part(1)),
+            (old.part(0), made.part(0)),
+            (fresh.digest(MOVED[0]), made.part(1)),
+            (old.part(2), made.part(2)),
+            (made.digest(MOVED[1]), new_cm.part(2)),
+            (old_cm.part(0), new_cm.part(0)),
+        ];
+        for (from, to) in same {
+            links.extend(equal(slot, from.start, to.start, to.len()));
+        }
+    }
     // The two sides sum alike.
     let differs = balance.kind().port(Port::Output(0)).expect("a balance");
     links.extend(differs.map(|word| Link::fixed((slot, balance.word(0, word)), 0)));
@@ -522,6 +582,7 @@ pub fn statement<const N: usize>(payment: &Circuit) -> Statement {
         amounts: [N, 2 * N + 1, 2 * N + 2].map(|port| places.amount(port)),
         locks: places.lock(0, Port::Input(3), 0)..places.lock(0, Port::Input(3), 9),
         id: places.check.as_ref().map(|check| check.words().id),
+        value: places.moved.map(|_| places.input(0, 3).part(0).start),
     }
 }
 
@@ -536,6 +597,7 @@ impl Statement {
             .chain(self.amounts)
             .chain(self.locks.clone())
             .chain(self.id.clone().into_iter().flatten())
+            .chain(self.value)
     }
 
     /// The links that make the statement public: each of its words fixed to its value, in the order of
@@ -640,6 +702,7 @@ fn witness_with<const N: usize>(
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let mut rounds: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.pieces.len()];
     let mut packed: [Vec<Vec<u64>>; 5] = Default::default();
+    let (mut moved, mut remade): (Vec<KeccakRounds>, [Vec<Vec<u64>>; 2]) = Default::default();
     for of in payments {
         // Each item's pieces, then every item at its place.
         let mut made: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.items.len()];
@@ -651,7 +714,7 @@ fn witness_with<const N: usize>(
             bytes(out)
         };
         // The packing of `cm` holds the inputs' copies, then the outputs'.
-        let (mut first_nf, of_anchor) = (Vec::new(), of.anchor);
+        let (mut first_nf, mut paid, of_anchor) = (Vec::new(), Vec::new(), of.anchor);
         for (at, note) in of.inputs.iter().enumerate() {
             assert_eq!(note.siblings.len(), DEPTH, "a sibling per level");
             let item = ITEMS * at;
@@ -663,6 +726,9 @@ fn witness_with<const N: usize>(
                 &mut made[item + 3],
             );
             let paid_to = note.owner.map_or(owner.clone(), |owner| owner.to_vec());
+            if at == 0 {
+                paid.clone_from(&paid_to);
+            }
             let inner = hashed(
                 2,
                 vec![paid_to.clone(), note.r.to_vec(), note.lock.to_vec()],
@@ -718,6 +784,28 @@ fn witness_with<const N: usize>(
                 }
             }
         }
+        // A move's output is the old note again under a new `r`.
+        let mut again = None;
+        if let Some([pieces, ..]) = places.moved {
+            let old = &of.inputs[0];
+            let (rounds, fresh, r) = sponge::rows(
+                piece,
+                MOVED[0],
+                &[old.nk.to_vec(), first_nf.clone()],
+                &starts.moved,
+            );
+            let message = [paid.clone(), bytes(r), old.lock.to_vec()];
+            let (more, inner, out) = sponge::rows(piece, MOVED[1], &message, &starts.hashes[2]);
+            let filler = rounds[0];
+            moved.extend(rounds.into_iter().chain(more));
+            moved.resize(
+                moved.len().next_multiple_of(1 << pieces.log_copies()),
+                filler,
+            );
+            remade[0].push(fresh);
+            remade[1].push(inner);
+            again = Some(bytes(out));
+        }
         for (at, note) in of.outputs.iter().enumerate() {
             let item = ITEMS * N + 2 * at;
             let rho = hashed(
@@ -727,7 +815,11 @@ fn witness_with<const N: usize>(
             );
             hashed(
                 3,
-                vec![note.value.to_le_bytes().to_vec(), rho, note.inner.to_vec()],
+                vec![
+                    note.value.to_le_bytes().to_vec(),
+                    rho,
+                    again.clone().unwrap_or_else(|| note.inner.to_vec()),
+                ],
                 &mut made[item + 1],
             );
         }
@@ -812,6 +904,15 @@ fn witness_with<const N: usize>(
             .try_into()
             .expect("a key's length");
         kinds.extend(check.rows(key, id, signature));
+    }
+    if let Some([pieces, fresh, inner]) = places.moved {
+        kinds.push(KeccakRounds::witness(
+            pieces.kind(),
+            log(pieces),
+            &moved,
+            &moved[0],
+        ));
+        kinds.extend([rows(fresh, &remade[0]), rows(inner, &remade[1])]);
     }
     // In the order of the circuit's parts.
     let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();

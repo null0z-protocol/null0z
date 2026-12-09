@@ -516,3 +516,22 @@ balance) is not in these figures.
    each step and what it means for the merge. The verifier is also in two parts now (`hidden::reduce`,
    `Settling::holds`): the proof's own, 55 thousand multiplications and 6,600 permutations with the circuit
    unread, and the circuit's, 59 ms, which a node does.
+
+   A move (2026-12-09, `payment::moved`): one note spent and made again in a new pool, no signature. It is
+   the payment of one note with two hashes more: the new `r = hash(moved, nk, nullifier)` and the new
+   `inner` of the old note's owner tag, that `r` and the old lock, which links hold to the output's
+   commitment; the value out is linked to the value in, and is a word of the statement, which a move shows.
+   The prover chooses nothing of the new note. Tested on the first note of the payment above: the statement
+   is the tree's root, the note's own nullifier and its value; another value, another `nk`, another note, or
+   an `r` from another hash breaks a link.
+
+   | A move, one hidden instance, 16 threads | |
+   |---|---|
+   | Gates | 2.9 million |
+   | Bits: plain, hidden | 2^23, 2^24 |
+   | Prove | 0.31 s |
+   | Proof | 390 KiB |
+   | Verify | 15 ms |
+
+   The hash that names a moved note's `r` is not in `crates/hash` yet: the circuit takes its start as it
+   takes the others' (`Starts::moved`), and the test gives it one of its own.

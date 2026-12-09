@@ -324,6 +324,9 @@ audit. The period is a range of places in the tree, and locked notes are left ou
   `light`). A block with a corrupted proof has a different ID from the honest one and cannot get the honest block
   refused, and a block is still its header's without its proofs: each proof's hash stands where the proof was.
   A proof is never 64 bytes, so a hash is never taken for one.
+- A waiting transaction is told of by its ID (`Have`) and sent only to a peer that asks (`GetTx`), so its proof
+  comes to a node once, not once from each peer that holds it. A node asks one peer; if nothing comes it asks
+  the next peer that tells of it after 60 seconds, and a block that holds it is fetched whole.
 - A proof crosses the network once. A node asks for a new block without its proofs (`GetLight`), puts back the
   ones it holds from relaying the transactions, and asks for the whole block only if one is missing. A proof
   checked when its transaction was relayed is not checked again in the block. A wallet reads blocks without
@@ -699,3 +702,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | The prover's randomness is 32 bytes from the operating system, drawn inside `proof::prove` (provisional, chosen without the owner) | Callers stay as they were; a caller cannot pass a weak or repeated seed |
 | 2026-12-08 | OPEN: a private proof is 4.4 MB, so a 20 MB block holds 4 payments' transactions | Owner to choose: larger blocks, a lower proven level, or another proof system; nothing was changed |
 | 2026-12-08 | A block's root takes each proof as its hash; blocks are fetched and stored without proofs; a pruned node keeps proofs one to two days (provisional, chosen without the owner, who asked for more payments without more storage) | A proof crossed the network twice and sat on disk a week. Now once, and a day or two: the same block size costs half the traffic and about a quarter of the disk. Cost: only archive nodes and nodes up to two days behind can hand a block to a node that must check it. The block size is unchanged, the owner's to set |
+| 2026-12-08 | A waiting transaction is relayed by its ID and fetched once (`Have`, `GetTx`) (provisional, chosen without the owner) | Each of a node's peers sent it the whole transaction, 1.87 MB of proof each time: with 8 peers, up to 8 times the traffic. Cost: one more message each way before a payment moves on, and a peer that tells of one and never sends it holds it back from a node for 60 seconds |

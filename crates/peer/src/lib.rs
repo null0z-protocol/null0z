@@ -52,6 +52,11 @@ pub enum Message {
     /// A transaction for the next block, and the nonce that stamps it for relay. The node takes it into its
     /// mempool; it is no part of the conversation about the chain.
     Tx(Box<Tx>, u64),
+    /// The sender holds a waiting transaction with this ID. A node without it asks for it, so a transaction's
+    /// bytes come to a node once however many of its peers hold it.
+    Have(Digest),
+    /// Asks for the waiting transaction with this ID, which comes as `Tx` if it still waits.
+    GetTx(Digest),
     /// Nothing to say: the sender is still there. A node drops a peer it hears nothing from.
     Quiet,
     /// The sender takes connections at this port, and the number is its own for as long as it runs: a node that
@@ -78,6 +83,8 @@ impl Message {
             Message::Peers(nodes) => (9, nodes.iter().flat_map(node).collect()),
             Message::GetLight(id) => (10, id.to_vec()),
             Message::Light(block) => (11, block.light()),
+            Message::Have(id) => (12, id.to_vec()),
+            Message::GetTx(id) => (13, id.to_vec()),
         };
         [&[kind][..], &body].concat()
     }
@@ -110,6 +117,8 @@ impl Message {
             }
             10 => Message::GetLight(body.try_into().ok()?),
             11 if body.len() <= tx::BLOCK => Message::Light(Box::new(Block::decode(body)?)),
+            12 => Message::Have(body.try_into().ok()?),
+            13 => Message::GetTx(body.try_into().ok()?),
             _ => return None,
         })
     }

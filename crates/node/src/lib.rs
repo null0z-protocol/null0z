@@ -48,6 +48,10 @@ const DIAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const WAIT: Duration = Duration::from_secs(30);
 /// How long a peer may say nothing before it is dropped. Provisional.
 const SILENT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 1_200 });
+/// Seconds before a transaction asked of one peer is asked of another. Provisional.
+const ASK: u64 = 60;
+/// The most transactions asked for and not yet come. Provisional.
+const ASKED: usize = 1_024;
 /// How often a node tells its peers it is still there.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
 
@@ -60,6 +64,8 @@ pub struct Node<W, P> {
     peers: Mutex<Vec<(SocketAddr, Seal, TcpStream)>>,
     /// Locked alone.
     book: Mutex<Book>,
+    /// Transactions asked of a peer and when, at most `ASKED`. Locked alone.
+    asked: Mutex<Vec<([u8; 64], u64)>>,
     /// The port it takes connections at, or 0 while it takes none.
     port: AtomicU16,
     /// Its own number for as long as it runs, by which it knows a link to itself.
@@ -94,7 +100,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
-        Ok(Node { forks, pool: Mutex::default(), peers: Mutex::default(), book, port, id, work, proof_ok })
+        let (pool, peers, asked) = Default::default();
+        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok })
     }
 
     /// The number of blocks in the active chain.
@@ -186,7 +193,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         }
     }
 
-    /// Takes a transaction stamped with `nonce` into the mempool and sends it to every peer.
+    /// Takes a transaction stamped with `nonce` into the mempool and tells every peer it waits here.
     ///
     /// # Errors
     /// The relay rule it breaks.
@@ -194,14 +201,15 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         self.take(Message::Tx(Box::new(tx), nonce), |_| true)
     }
 
-    /// Takes the transaction of `message` into the mempool and sends the message to the peers `to` picks.
+    /// Takes the transaction of `message` into the mempool and tells the peers `to` picks that it waits here: its
+    /// ID, not its bytes, which a proof makes megabytes and a peer may hold already.
     fn take(&self, message: Message, to: impl Fn(&SocketAddr) -> bool) -> Result<(), mempool::Refused> {
-        let bytes = message.encode();
         let Message::Tx(tx, nonce) = message else { return Ok(()) };
+        let id = tx.id();
         let forks = lock(&self.forks);
         lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
         drop(forks);
-        self.send(to, &bytes);
+        self.send(to, &Message::Have(id).encode());
         Ok(())
     }
 
@@ -312,6 +320,27 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
                     Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
                     _ => Ok(()),
                 };
+            }
+            Message::Have(id) => {
+                if lock(&self.pool).held(&id).is_none() {
+                    // One peer is asked. If it does not send, the next to say it holds this is asked after `ASK`,
+                    // and a block with the transaction is fetched whole.
+                    let (now, mut asked) = (now(), lock(&self.asked));
+                    asked.retain(|(_, at)| at + ASK > now);
+                    if asked.len() < ASKED && asked.iter().all(|(asked, _)| *asked != id) {
+                        asked.push((id, now));
+                        drop(asked);
+                        self.send(|to| *to == at, &Message::GetTx(id).encode());
+                    }
+                }
+                return Ok(());
+            }
+            Message::GetTx(id) => {
+                let held = lock(&self.pool).held(&id);
+                if let Some((tx, nonce)) = held {
+                    self.send(|to| *to == at, &Message::Tx(Box::new(tx), nonce).encode());
+                }
+                return Ok(());
             }
             Message::At(port, id) => {
                 let place = SocketAddr::new(at.ip(), port);
@@ -509,6 +538,7 @@ mod tests {
         assert_eq!(a.submit(tx, nonce), Ok(()));
         let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK).len();
         until(|| waiting(&b) == 1);
+        assert_eq!((lock(&a.asked).len(), lock(&b.asked).len()), (0, 1), "told of it, the peer asked for it once");
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
         until(|| a.height() == 3);
         let forks = lock(&a.forks);

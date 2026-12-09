@@ -47,6 +47,8 @@ pub struct Mempool {
 
 struct Held {
     tx: Tx,
+    /// The nonce that stamps it, sent on with it.
+    nonce: u64,
     /// Its bytes on the wire.
     size: usize,
 }
@@ -92,7 +94,7 @@ impl Mempool {
         check(!clash && !self.txs.contains_key(&tx.id()), Refused::Clash)?;
         state.admits(&tx, proof_ok).map_err(Refused::Invalid)?;
 
-        let new = Held { tx, size: wire.len() };
+        let new = Held { tx, nonce, size: wire.len() };
         let mut cheapest: Vec<(&Digest, &Held)> = self.txs.iter().filter(|(_, held)| new.rate(held).is_gt()).collect();
         cheapest.sort_by(|(_, a), (_, b)| a.rate(b));
         let (mut over, mut out) = ((self.bytes + new.size).saturating_sub(ROOM), vec![]);
@@ -112,6 +114,13 @@ impl Mempool {
         self.bytes += new.size;
         self.txs.insert(new.tx.id(), new);
         Ok(())
+    }
+
+    /// The waiting transaction with this ID and the nonce that stamps it, for a peer that asks for it.
+    #[must_use]
+    pub fn held(&self, id: &Digest) -> Option<(Tx, u64)> {
+        let held = self.txs.get(id)?;
+        Some((Tx::decode(&held.tx.encode())?, held.nonce))
     }
 
     /// The proof of the waiting transaction that `pruned` is with its proof dropped, for a block that came
@@ -160,7 +169,7 @@ impl Mempool {
     }
 
     fn remove(&mut self, id: &Digest) {
-        let Some(Held { tx, size }) = self.txs.remove(id) else { return };
+        let Some(Held { tx, size, .. }) = self.txs.remove(id) else { return };
         for nf in &tx.nullifiers {
             self.nullifiers.remove(nf);
         }

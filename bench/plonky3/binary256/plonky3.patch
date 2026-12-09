@@ -956,7 +956,7 @@ index e7855b5..568c03e 100644
  
  fn bench_zerocheck(c: &mut Criterion) {
 diff --git a/flock/examples/prove_hash.rs b/flock/examples/prove_hash.rs
-index 3fc892a..81d7595 100644
+index 3fc892a..3c23ca7 100644
 --- a/flock/examples/prove_hash.rs
 +++ b/flock/examples/prove_hash.rs
 @@ -8,12 +8,20 @@
@@ -1011,7 +1011,7 @@ index 3fc892a..81d7595 100644
  
 +        // HIDDEN=1: the masked zerocheck of `hidden`, with a fresh mask a run.
 +        if std::env::var("HIDDEN").is_ok() {
-+            let mask: Vec<u64> = (0..1 << (hidden::mask_log_bits(batch.log_n()) - 6)).map(|_| rng.next_u64()).collect();
++            let mask: Vec<u64> = (0..1usize << (batch.log_n() - 6)).map(|_| rng.next_u64()).collect();
 +            let t = Instant::now();
 +            let proof = hidden::prove(&config, &batch, &statement, &Wiring::default(), witness, &mask, &mut sponge()).expect("prove");
 +            pro.push(t.elapsed());
@@ -1212,14 +1212,14 @@ index 3fc892a..81d7595 100644
 +            siblings: (0..1 << log_levels).map(|_| rng.random()).collect(),
 +        })
 +        .collect();
-+    let links = merkle::links(&circuit, 0);
++    let links = merkle::links(&circuit, 0, &merkle::PLAIN);
 +    measure(
 +        "merkle paths",
 +        log_paths,
 +        0,
 +        runs,
 +        &circuit,
-+        || merkle::witness(&circuit, &made),
++        || merkle::witness(&circuit, &made, &merkle::PLAIN),
 +        links,
 +    );
 +}
@@ -1277,7 +1277,7 @@ index 3fc892a..81d7595 100644
 +        // HIDDEN=1: the same wired proof with the masked zerocheck.
 +        if std::env::var("HIDDEN").is_ok() {
 +            let mut rng = SmallRng::seed_from_u64(0x4A5C);
-+            let mask: Vec<u64> = (0..1 << (hidden::mask_log_bits(batch.log_n()) - 6)).map(|_| rng.next_u64()).collect();
++            let mask: Vec<u64> = (0..1usize << (batch.log_n() - 6)).map(|_| rng.next_u64()).collect();
 +            let t = Instant::now();
 +            let proof = hidden::prove(&config, &batch, &statement, &wiring, witness(), &mask, &mut sponge()).expect("prove hidden");
 +            let took = t.elapsed();
@@ -1701,7 +1701,7 @@ index 4fa6cf8..c55a1ef 100644
  pub mod sha256;
  
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..8420653 100644
+index 559d41f..5ca59f9 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -1733,7 +1733,7 @@ index 559d41f..8420653 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,151 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,188 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -1859,18 +1859,18 @@ index 559d41f..8420653 100644
 +            .map(|path| path[merkle::root_words(&circuit)].to_vec())
 +            .collect()
 +    };
-+    let witness = merkle::witness(&circuit, &paths);
++    let witness = merkle::witness(&circuit, &paths, &merkle::PLAIN);
 +    assert!(roots(&witness).iter().all(|r| r[..] == root));
 +
 +    let batch = Batch::new(&circuit, 2).unwrap();
-+    let wiring = Wiring::new(0, merkle::links(&circuit, 0));
++    let wiring = Wiring::new(0, merkle::links(&circuit, 0, &merkle::PLAIN));
 +    let (config, public) = (FlockConfig::default(), PublicPorts::default());
 +    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +    let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
 +    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
 +
 +    // An index bit turned after the fact leaves the children out of order: refused.
-+    let mut forged = merkle::witness(&circuit, &paths);
++    let mut forged = merkle::witness(&circuit, &paths, &merkle::PLAIN);
 +    let bit = node.port(Port::Input(2)).unwrap().start;
 +    forged.tables_mut()[0][circuit.parts()[1].word(1, bit)] ^= 1;
 +    let refused = prove_wired(&config, &batch, &public, &wiring, forged, &mut sponge())
@@ -1882,8 +1882,45 @@ index 559d41f..8420653 100644
 +    // Another sibling, or the other side, ends at another root.
 +    paths[1].siblings[2][0] ^= 1;
 +    paths[2].index ^= 4;
-+    let other = roots(&merkle::witness(&circuit, &paths));
++    let other = roots(&merkle::witness(&circuit, &paths, &merkle::PLAIN));
 +    assert!(other[0][..] == root && other[1][..] != root && other[2][..] != root);
++}
++
++/// The coin's `pair` under the name "node" (`crates/hash`): cSHAKE256 of two digests, one permutation from the
++/// state after the name. The vector is that crate's, for the bytes 0 to 63 and 64 to 127.
++#[test]
++fn a_path_from_a_named_start_is_the_coins_pair_hash() {
++    use crate::{Wiring, prove_wired, verify_wired};
++
++    #[rustfmt::skip]
++    let mut start: [u64; 25] = [
++        0xe46d8d1e717c1135, 0x0f3490d80dce5275, 0x3de67d721b8bd5a4, 0x19bc9e9120893153, 0x409e84088c72c9c7,
++        0x69a04a0fe7458e5b, 0x51cae9239bb13ad6, 0xd7c2801f9e222a24, 0x54372cb2a4886053, 0xaa1257f7218faa3b,
++        0xb3717d798368d7da, 0xaf14eecf2fc65260, 0x5fff1b683f7cf4f0, 0x0bc7a7ec5822530a, 0xa03109f31ba2dedf,
++        0xd1fac030f896f50c, 0x9ee8853be1cb15e3, 0x5d7ab4c4587dc115, 0x672800a11364d10c, 0xf64e287bff5cc102,
++        0x888ffdf7be79715b, 0x59b7dd6dccd9171b, 0xd7b55c46b5787f0d, 0x9a07040bc3b9d2ed, 0x3f1f371bfcd61c11,
++    ];
++    // The padding of a message that ends 8 bytes before the rate does: cSHAKE's suffix, then the last bit.
++    start[16] ^= 0x8000_0000_0000_0004;
++    #[rustfmt::skip]
++    let hashed: [u64; 8] = [
++        0x72f09aa36fff4b1b, 0x5909a1be429dd2af, 0x8cf5ebce9ba4ee05, 0xc9ba0449d24fb382,
++        0x8ae47a403ca89bf5, 0x17ee1d97e23bd06f, 0xc4e1bb17e488ff26, 0x7234f9427cd69932,
++    ];
++    let digest = |from: u8| -> [u64; 8] {
++        core::array::from_fn(|lane| u64::from_le_bytes(core::array::from_fn(|byte| from + (8 * lane + byte) as u8)))
++    };
++    let path = MerklePath { leaf: digest(0), index: 0, siblings: vec![digest(64)] };
++    let circuit = merkle::circuit(0);
++    let witness = merkle::witness(&circuit, core::slice::from_ref(&path), &start);
++    assert_eq!(witness.z()[merkle::root_words(&circuit)], hashed);
++
++    let batch = Batch::new(&circuit, 0).unwrap();
++    let wiring = Wiring::new(0, merkle::links(&circuit, 0, &start));
++    let (config, public) = (FlockConfig::default(), PublicPorts::default());
++    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
++    let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
++    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
 +}
 diff --git a/flock/src/lib.rs b/flock/src/lib.rs
 index a100f24..958c093 100644

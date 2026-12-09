@@ -6,6 +6,9 @@
 //! A path of `2^log_levels` levels is one instance of a composite circuit; links carry each parent up a level.
 //!
 //! The leaf, the index bits, the siblings and the root are left free: what they must equal is the caller's to wire.
+//!
+//! The sponge may start from any state, to which the children are added: [`PLAIN`] for the commitment's tree, or
+//! a hash's state after its name with the padding of a two-digest message added, for a named pair hash.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -19,6 +22,9 @@ use crate::wiring::{BlockWord, Link};
 /// Lanes of a digest.
 pub const DIGEST: usize = 8;
 
+/// The start of the commitment's own tree hash: nothing before the children, no padding.
+pub const PLAIN: [u64; 25] = [0; 25];
+
 /// Instances of [`KeccakRounds`] in one permutation.
 const PIECES: usize = 24 / ROUNDS;
 
@@ -31,6 +37,8 @@ pub struct MerkleNode {
     pub sibling: [u64; DIGEST],
     /// The path's index bit at this level.
     pub right: bool,
+    /// The sponge's first lanes before the children are added.
+    pub start: [u64; 2 * DIGEST],
 }
 
 /// A leaf's digest, its index, and the siblings from the leaf up.
@@ -53,13 +61,13 @@ pub fn circuit(log_levels: usize) -> Circuit {
     ])
 }
 
-/// The links inside one path of `path`, an instance of [`circuit`] at `slot` of a block.
+/// The links inside one path of `path`, an instance of [`circuit`] at `slot` of a block, hashing from `start`.
 ///
 /// # Panics
 ///
 /// The circuit is not a path's.
 #[must_use]
-pub fn links(path: &Circuit, slot: usize) -> Vec<Link> {
+pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
     let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
     let word = |c: &Circuit, port| c.port(port).expect("a path's circuit").start;
     let (state_in, constants, state_out) = (
@@ -67,8 +75,9 @@ pub fn links(path: &Circuit, slot: usize) -> Vec<Link> {
         word(pieces.kind(), Port::Input(1)),
         word(pieces.kind(), Port::Output(0)),
     );
-    let (below, children) = (
+    let (below, before, children) = (
         word(nodes.kind(), Port::Input(0)),
+        word(nodes.kind(), Port::Input(3)),
         [Port::Output(0), Port::Output(1)].map(|port| word(nodes.kind(), port)),
     );
     let levels = 1usize << nodes.log_copies();
@@ -76,13 +85,16 @@ pub fn links(path: &Circuit, slot: usize) -> Vec<Link> {
     for level in 0..levels {
         let piece =
             |i: usize, word: usize| -> BlockWord { (slot, pieces.word(PIECES * level + i, word)) };
-        // The children fill the first lanes of the permutation, zeros the rest.
+        // The children are added to the first lanes of the start, the node's doing; the rest is the start's.
         for lane in 0..25 {
             let to = piece(0, state_in + lane);
             links.push(match children.get(lane / DIGEST) {
                 Some(child) => Link::equal((slot, nodes.word(level, child + lane % DIGEST)), to),
-                None => Link::fixed(to, 0),
+                None => Link::fixed(to, start[lane]),
             });
+            if lane < 2 * DIGEST {
+                links.push(Link::fixed((slot, nodes.word(level, before + lane)), start[lane]));
+            }
         }
         for i in 0..PIECES {
             links.push(Link::fixed(
@@ -124,13 +136,13 @@ pub fn root_words(path: &Circuit) -> core::ops::Range<usize> {
     first..first + DIGEST
 }
 
-/// The witness of one path per instance.
+/// The witness of one path per instance, hashing from `start`.
 ///
 /// # Panics
 ///
 /// - The circuit is not a path's, the paths are not a power of two, or one has another number of levels.
 #[must_use]
-pub fn witness(path: &Circuit, paths: &[MerklePath]) -> Witness {
+pub fn witness(path: &Circuit, paths: &[MerklePath], start: &[u64; 25]) -> Witness {
     let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
     assert!(paths.len().is_power_of_two(), "a power of two of paths");
     let log_paths = paths.len().ilog2() as usize;
@@ -147,8 +159,9 @@ pub fn witness(path: &Circuit, paths: &[MerklePath]) -> Witness {
                 below,
                 sibling,
                 right: p.index >> level & 1 == 1,
+                start: core::array::from_fn(|lane| start[lane]),
             };
-            let mut state = [0; 25];
+            let mut state = *start;
             MerkleNode::write_output(&node.children(), &mut state[..2 * DIGEST]);
             for i in 0..PIECES {
                 let row = KeccakRounds {
@@ -183,7 +196,7 @@ pub fn witness(path: &Circuit, paths: &[MerklePath]) -> Witness {
 }
 
 impl MerkleNode {
-    /// The left child, then the right.
+    /// The left child, then the right, added to the start.
     #[must_use]
     pub fn children(&self) -> [u64; 2 * DIGEST] {
         let (left, right) = if self.right {
@@ -191,32 +204,27 @@ impl MerkleNode {
         } else {
             (self.below, self.sibling)
         };
-        core::array::from_fn(|i| {
-            if i < DIGEST {
-                left[i]
-            } else {
-                right[i - DIGEST]
-            }
-        })
+        core::array::from_fn(|i| self.start[i] ^ if i < DIGEST { left[i] } else { right[i - DIGEST] })
     }
 }
 
 impl Gadget for MerkleNode {
-    /// The node, its sibling, then the index bit.
-    const INPUT_WORDS: usize = 2 * DIGEST + 1;
+    /// The node, its sibling, the index bit, then the start.
+    const INPUT_WORDS: usize = 4 * DIGEST + 1;
 
-    /// The left child, then the right.
+    /// The left child, then the right, each added to its lanes of the start.
     type Output = [u64; 2 * DIGEST];
 
     fn circuit() -> Circuit {
         let bits = 64 * DIGEST;
-        let mut c = Builder::new(&[bits, bits, 1], &[bits, bits]);
+        let mut c = Builder::new(&[bits, bits, 1, 2 * bits], &[bits, bits]);
         let right = c.input(2)[0];
         for bit in 0..bits {
             let (below, sibling) = (c.input(0)[bit], c.input(1)[bit]);
             let first = c.mux(right, sibling, below);
             let both = c.xor(below, sibling);
             let second = c.xor(first, both);
+            let (first, second) = (c.xor(first, c.input(3)[bit]), c.xor(second, c.input(3)[bits + bit]));
             c.output(0, bit, first);
             c.output(1, bit, second);
         }
@@ -227,6 +235,7 @@ impl Gadget for MerkleNode {
         words[..DIGEST].copy_from_slice(&self.below);
         words[DIGEST..2 * DIGEST].copy_from_slice(&self.sibling);
         words[2 * DIGEST] = u64::from(self.right);
+        words[2 * DIGEST + 1..].copy_from_slice(&self.start);
     }
 
     fn decode_output(words: &[u64]) -> [u64; 2 * DIGEST] {

@@ -165,9 +165,10 @@ fn zk_rank() {
         let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| words.copy_from_slice(row));
         BLIND.store(1, Relaxed);
         let mut challenger = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
+        let mask_words = 1 << (hidden::mask_log_bits(batch.log_n()) - 6);
         // The mask's words from the statement's side, the words that cover them from the random side.
-        let mask: Vec<u64> = (0..1 << (hidden::mask_log_bits(batch.log_n()) - 6))
-            .map(|word| if word % 2 == 0 { real.next_u64() } else { random.next_u64() })
+        let mask: Vec<u64> = (0..1usize << (batch.log_n() - 6))
+            .map(|word| if word % 2 == 0 && word < mask_words { real.next_u64() } else { random.next_u64() })
             .collect();
         let proof = hidden::prove(&config, &batch, &PublicPorts::default(), &crate::Wiring::default(), witness, &mask, &mut challenger).unwrap();
         BLIND.store(0, Relaxed);

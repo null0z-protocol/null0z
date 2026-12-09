@@ -27,16 +27,18 @@ are fixed. That is what makes this cheaper than it was in the prime field.
 
 ## The design
 
-1. **Pad.** Every instance gets input words the prover draws at random and no gate reads, spread through the
-   instance and not kept in one region (the test below shows why). If the linear part of the view is the same
+1. **Pad.** Every word of the witness gets a random word beside it that no gate reads: the commitment is twice
+   the witness, the circuit's words at the even places and random words at the odd (built, `hidden.rs`). The
+   test below shows why the pad cannot be kept in one region. A pad inside the instances would be smaller, but
+   the gadgets fill an instance's words in order and their fast witness code would have to change. If the linear part of the view is the same
    set of values with the payment fixed as with it free, that part of the view tells nothing of the payment.
 2. **Random rows.** The three values the zerocheck ends in pass through the gates, which the pad does not. So
    the circuit gets `3·K` gates of its own, `K = 384` (320 and a margin): `K` of the form `(s, 0, 0)`, `K` of
    `(0, s, 0)` and `K` of `(1, t, t)`, with `s`, `t` fresh random bits. Each holds as `a·b = c`. They move
    `Az(r)`, `Bz(r)` and `Cz(r)` by three sums that are uniform and independent when the weights `eq(r, ·)` of
    each `K` rows span GF(2^320) over GF(2).
-3. **Masked zerocheck** (built: `bench/plonky3/binary256/hidden.rs`). The commitment holds, beside the
-   witness, a small region of random words. Its even words are the mask: one 320-bit value for each value the
+3. **Masked zerocheck** (built: `bench/plonky3/binary256/hidden.rs`). The first 1,024 of the pad's words are
+   the mask's region. Its even words are the mask: one 320-bit value for each value the
    zerocheck sends (64 for the first round, the prover's univariate skip, then two a round). The prover adds
    them to what it sends. The verifier's last check then leaves a remainder `u`, which must be the mask's values
    weighed by the challenges. No challenge `ρ` and no sum sent first, as `zero-knowledge.md` has them, are
@@ -124,9 +126,14 @@ Measured at level 192 with salted leaves, 16 threads, another job running beside
 | 256 permutations | 562 KiB | 635 KiB |
 | Two tree paths of 64 levels, wired | 590 KiB, 2.4 s | 639 KiB, 2.8 s |
 
-The mask costs 50 to 73 KiB. Most of it is that the region, of 1,024 words, makes the commitment one variable
-larger; a layout that puts the region in the witness's spare words would take most of that back. The verifier's
-part is the mask's weights at the sumcheck's point, about 500 products of 320 bits as written.
+Those are with the mask in a region of its own. With the pad at every other word and the mask inside it, as
+the code now stands, the sizes are the same within a few KiB (597, 642 and 643 KiB) and the pad is whole: so
+hiding costs about 75 KiB over the salted proof and 100 KiB over the plain one, and the prover's time for 128
+permutations goes from 64 ms to 105 ms. The verifier's part is the mask's weights at the sumcheck's point,
+about 500 products of 320 bits as written.
+
+The rank test on this layout (no pad in the circuit, one word of random gates an instance): the zerocheck's
+last values with the mask's sumcheck are full rank and inside. The other sections are running.
 
 Salted leaves are built (`--features salt`: the hiding tree with 256 random bits a leaf). Measured at level
 192, 16 threads:
@@ -157,8 +164,10 @@ balance) is not in these figures.
 ## Order of building
 
 1. A test of the rank on a small instance: the view's map on the pad, by elimination over GF(2).
-2. Pad and salts in the commitment; the measured size. Salts are built. The pad is in the test circuit only:
-   a real instance fills its words in order, so the builder must place random words through the instance.
+2. Pad and salts in the commitment; the measured size. Both built.
 3. Random rows and the masked zerocheck. Built (`hidden.rs`), with a wiring.
-4. The payment circuit: tree paths and hashes are built (`gadgets/merkle.rs`, `gadgets/keccak.rs`); the note,
-   the nullifier, the lock and the balance are not.
+4. The payment circuit: tree paths and hashes are built (`gadgets/merkle.rs`, `gadgets/keccak.rs`). The path
+   gadget now hashes from any start state, and from the state after the name "node" it is the coin's own
+   `pair` (tested against `crates/hash`): so the tree path under the anchor and the nullifier, both `pair`s,
+   are this gadget. The note's two commitments (TupleHash, two blocks), the owner tag, the lock, the balance
+   and a part of random gates are not built.

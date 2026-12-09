@@ -443,6 +443,9 @@ the subsidy or the fees breaks "nothing to anyone but miners") and someone to ju
 power the rest of the design refuses to give anyone. With private notes a claim of theft could not even be
 checked. The owner may decide otherwise; the smallest form would be a voluntary fund outside consensus, paid by
 donations and run by named people under the law of some country.
+The owner chose that form on 2026-12-09: a fund outside the coin, run by a foundation independent of it, paid by
+donations (miners', for one), optional, paying a claim only once the claimant is identified and the loss shown.
+It needs no rule here and costs no privacy to anyone who makes no claim. Nothing in this repository builds it.
 
 What the protocol does protect holders from, each a rule and not a promise:
 
@@ -466,6 +469,32 @@ What the protocol does protect holders from, each a rule and not a promise:
 - Theft (open, for the owner). A vault needs a new kind of lock: a spend that waits a day or a week in the open
   and that a recovery key can pull back in that time. It is a change to the circuit and to consensus.
 - A buyer or seller who does not deliver: the swap and escrow locks (see Swaps).
+
+### Finding a proof bug sooner (proposed 2026-12-09 from the owner's ideas; none built)
+
+The owner's concern: the proof system is young, tools that find bugs get better every month for attackers too,
+and a chain nobody commands is slow to fix. The pool balance above caps a forgery at what the pool holds, but
+it shows nothing until the pool runs short, and until then the forger can take out other people's coins.
+
+- A delay and a throttle on leaving the pool. A transparent output paid from a shielded spend could be spent
+  only 576 blocks (48 hours) later, and no more than a set share of the pool's balance could leave in any 288
+  blocks; what is over waits its turn. A forger then drains slowly and in the open, with no one having to act.
+  Payments inside the pool are not touched. A consensus rule, small; the share is not chosen.
+- Software that stops. A node refuses to follow the chain about 90 days after its release unless updated, and
+  rule changes take effect at heights set on a calendar. A fix then reaches every node within weeks. Updates
+  forced every week were considered and are not proposed: nobody can review a release a week, every release
+  can add a bug, and whoever publishes it would in effect hold the coin. Cost, said plainly: the coin then
+  depends on someone publishing releases.
+- A new pool on a schedule. Moving every coin through the turnstile is an audit: if the old pool runs short
+  while notes are still in it, a forgery is proven within one period. Each note costs one payment a period.
+  Today a day holds about 2,880 payments (10 a block), 20,000 a week, so not even a yearly move of a million
+  notes fits. With one merged proof a block (`zero-knowledge-binary.md`; planned, not built) a payment is
+  4.9 KB and a block holds about 3,800: 1.1 million a day, 7.6 million a week. A weekly move of a million notes
+  would then take an eighth of the chain, a daily one nearly all of it. Costs: every move shows its amount; a
+  wallet must come online each period (a late note can still move, the old pool stays open for that); and a
+  new pool on the same code has the same bug, so this finds a forgery and only a fix ends it.
+- Limit of all three: a forger need not leave the pool. Forged notes can be paid to someone inside it, in a
+  swap for another coin, and the loss then falls on whoever leaves last. The fund above is for that.
 
 ### Tracing counterfeit coins
 
@@ -713,3 +742,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | Zero knowledge for the binary prover is designed as a random pad in the commitment, random gates, a masked zerocheck and salted leaves (`zero-knowledge-binary.md`; provisional, chosen without the owner) | The owner needs hundreds of payments a block, which only the merged proof gives, and the merged proof needs the wallet's proof in this prover. All of the opening's messages are linear in the witness, so a pad hides them at the cost of one more variable. The rank it rests on is not proven: test it before building on it |
 | 2026-12-08 | The owner tag holds `nk_cm = hash(nk_cm, nk)` where it held `nk`, and the anchor window stays 200 blocks (provisional, chosen without the owner, who asked for instant payments) | A channel's payer must check that the locked note's tag holds their key without being able to spend it. Cost: one more permutation in every proof's shared part (21 for 20), no change in proof size or shape; every earlier test chain is void |
 | 2026-12-08 | Instant payments are channels in the transparent pool first: a shared address two keys sign for, or the payer alone from a height (provisional consensus rule; the owner's direction) | Opening and closing need no proof, about 130 closes fit a block where 10 shielded transactions do, a payment never runs out, and it is safe without the signature check the proof still lacks. Cost: the channel's size, timing and final split are public; a transparent input is one byte longer |
+| 2026-12-09 | Insurance, if any, is a fund outside the coin run by an independent foundation (the owner's choice); a delay and throttle on leaving the pool, software that stops after about 90 days, and a new pool on a schedule are proposed, none built | The owner asked how a young proof system on a chain nobody commands gets fixed in time. Weekly forced updates are not proposed: no release can be reviewed in a week. The pool schedule waits on capacity: 20,000 payments a week today |

@@ -2216,6 +2216,218 @@ index 0000000..aa5d251
 +        words[DIGEST..].copy_from_slice(&output.1);
 +    }
 +}
+diff --git a/flock/src/gadgets/expand.rs b/flock/src/gadgets/expand.rs
+new file mode 100644
+index 0000000..0f8f1eb
+--- /dev/null
++++ b/flock/src/gadgets/expand.rs
+@@ -0,0 +1,206 @@
++//! An entry of ML-DSA's matrix from the key's seed (FIPS 204, algorithms 30 and 32): SHAKE128 of the seed and
++//! the entry's column and row, its output read three bytes a number, those not below `q` passed over, the
++//! first 256 kept. Part of the signature the coin's spend proof checks (spec: "Transaction and spend circuit",
++//! step 4).
++//!
++//! A circuit cannot pass over as many as it meets. It reads the first `256 + TRIES` numbers and drops up to
++//! [`TRIES`] of them; an entry that would need more cannot be proved. A number is not below `q` once in 1,024,
++//! so an entry has a ninth with a chance near `10^-11`, and a key with such an entry is one the wallet must
++//! not make.
++//!
++//! One entry is one instance of a composite circuit: five permutations in pieces of three rounds, each ending
++//! in 168 bytes of output, and the part that samples. The seed and the entry's numbers are left free.
++
++use alloc::vec;
++use alloc::vec::Vec;
++
++use super::Gadget;
++use super::keccak_rounds::{KeccakRounds, ROUNDS};
++use super::modq::{BITS, N};
++use super::sponge;
++use crate::Witness;
++use crate::circuit::{Builder, Circuit, Port, Wire};
++use crate::wiring::Link;
++
++/// Numbers not below `q` an entry may pass over.
++pub const TRIES: usize = 8;
++
++/// Lanes of a block: SHAKE128's rate.
++const RATE: usize = 21;
++
++/// Blocks of output read: 840 bytes, 280 numbers.
++const BLOCKS: usize = 5;
++
++/// Instances of [`KeccakRounds`] in one permutation.
++const PIECES: usize = 24 / ROUNDS;
++
++/// The output of SHAKE128 an entry is sampled from.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Sample(pub [u64; BLOCKS * RATE]);
++
++impl Gadget for Sample {
++    /// The blocks of output.
++    const INPUT_WORDS: usize = BLOCKS * RATE;
++
++    /// The entry's 256 numbers, and whether they were too few, which the caller's wiring fixes to zero.
++    type Output = ([u64; N], u64);
++
++    fn circuit() -> Circuit {
++        let outputs: Vec<usize> = core::iter::repeat_n(BITS, N).chain([1]).collect();
++        let mut c = Builder::new(&[64 * BLOCKS * RATE], &outputs);
++        let stream = c.input(0).to_vec();
++        // Three bytes a number, the top bit of the third dropped; not below `q = 2^23 - 2^13 + 1` when the
++        // ten high bits are all set and the thirteen low are not all clear.
++        let mut numbers: Vec<(Vec<Wire>, Wire)> = (0..N + TRIES)
++            .map(|at| {
++                let number = stream[24 * at..][..BITS].to_vec();
++                let high = number[13..]
++                    .iter()
++                    .fold(c.one(), |all, &bit| c.and(all, bit));
++                let low = number[..13]
++                    .iter()
++                    .fold(Wire::ZERO, |any, &bit| c.or(any, bit));
++                (number, c.and(high, low))
++            })
++            .collect();
++        // Drop the first number that is passed over, as many times as may be: each takes the place of the one
++        // before it from there on.
++        for _ in 0..TRIES {
++            let mut seen = Wire::ZERO;
++            numbers = (0..numbers.len() - 1)
++                .map(|at| {
++                    seen = c.or(seen, numbers[at].1);
++                    let ((here, over), (next, next_over)) = (&numbers[at], &numbers[at + 1]);
++                    let number = (0..BITS)
++                        .map(|bit| c.mux(seen, next[bit], here[bit]))
++                        .collect();
++                    (number, c.mux(seen, *next_over, *over))
++                })
++                .collect();
++        }
++        let mut short = Wire::ZERO;
++        for (port, (number, over)) in numbers.iter().enumerate() {
++            for (bit, &wire) in number.iter().enumerate() {
++                c.output(port, bit, wire);
++            }
++            short = c.or(short, *over);
++        }
++        c.output(N, 0, short);
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words.copy_from_slice(&self.0);
++    }
++
++    fn decode_output(words: &[u64]) -> Self::Output {
++        (core::array::from_fn(|at| words[at]), words[N])
++    }
++
++    fn write_output(output: &Self::Output, words: &mut [u64]) {
++        words[..N].copy_from_slice(&output.0);
++        words[N] = output.1;
++    }
++}
++
++/// The circuit of one entry: the pieces of its permutations, then the sampling.
++#[must_use]
++pub fn circuit() -> Circuit {
++    let pieces = (PIECES * BLOCKS).next_power_of_two().ilog2() as usize;
++    Circuit::composite(vec![
++        (KeccakRounds::circuit(), pieces),
++        (Sample::circuit(), 0),
++    ])
++}
++
++/// The state SHAKE128 starts from for the entry at `row` and `column`, the seed's four lanes left zero: the
++/// column, the row, the function's suffix, and the last bit of the block.
++fn start(row: u8, column: u8) -> [u64; 25] {
++    let mut state = [0; 25];
++    state[4] = u64::from(column) | u64::from(row) << 8 | 0x1f << 16;
++    state[RATE - 1] = 0x80 << 56;
++    state
++}
++
++/// The links inside the entry at `row` and `column`, an instance of [`circuit`] at `slot` of a block.
++///
++/// # Panics
++///
++/// The circuit is not an entry's.
++#[must_use]
++pub fn links(entry: &Circuit, slot: usize, row: u8, column: u8) -> Vec<Link> {
++    let (pieces, sample) = (&entry.parts()[0], &entry.parts()[1]);
++    let port = |port| pieces.kind().port(port).expect("pieces").start;
++    let (state_in, constants, state_out) = (
++        port(Port::Input(0)),
++        port(Port::Input(1)),
++        port(Port::Output(0)),
++    );
++    let (start, mut links) = (start(row, column), Vec::new());
++    for piece in 0..PIECES * BLOCKS {
++        let word = |piece: usize, word: usize| (slot, pieces.word(piece, word));
++        links.push(Link::fixed(
++            word(piece, constants),
++            KeccakRounds::constants(ROUNDS * (piece % PIECES)),
++        ));
++        links.extend(
++            (0..25)
++                .filter(|&lane| piece > 0 || lane >= 4)
++                .map(|lane| match piece {
++                    0 => Link::fixed(word(0, state_in + lane), start[lane]),
++                    _ => Link::equal(
++                        word(piece - 1, state_out + lane),
++                        word(piece, state_in + lane),
++                    ),
++                }),
++        );
++        // A block of output is the state's first lanes after a permutation.
++        if piece % PIECES == PIECES - 1 {
++            let block = RATE * (piece / PIECES);
++            links.extend((0..RATE).map(|lane| {
++                Link::equal(
++                    word(piece, state_out + lane),
++                    (slot, sample.word(0, block + lane)),
++                )
++            }));
++        }
++    }
++    let short = sample.kind().port(Port::Output(N)).expect("a sample").start;
++    links.push(Link::fixed((slot, sample.word(0, short)), 0));
++    links
++}
++
++/// The words of an entry that hold the seed, and those that hold its numbers.
++///
++/// # Panics
++///
++/// The circuit is not an entry's.
++#[must_use]
++pub fn words(entry: &Circuit) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
++    let (pieces, sample) = (&entry.parts()[0], &entry.parts()[1]);
++    let seed = pieces.word(0, pieces.kind().port(Port::Input(0)).expect("pieces").start);
++    let numbers = sample.word(
++        0,
++        sample.kind().port(Port::Output(0)).expect("a sample").start,
++    );
++    (seed..seed + 4, numbers..numbers + N)
++}
++
++/// The witness of the entry at `row` and `column` under `seed`, one instance.
++///
++/// # Panics
++///
++/// The circuit is not an entry's.
++#[must_use]
++pub fn witness(entry: &Circuit, seed: [u64; 4], row: u8, column: u8) -> Witness {
++    let (pieces, sample) = (&entry.parts()[0], &entry.parts()[1]);
++    let (mut state, mut rounds, mut stream) = (start(row, column), Vec::new(), [0; BLOCKS * RATE]);
++    state[..4].copy_from_slice(&seed);
++    for block in stream.chunks_exact_mut(RATE) {
++        state = sponge::permute(pieces.kind(), state, &mut rounds);
++        block.copy_from_slice(&state[..RATE]);
++    }
++    let rounds = KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]);
++    let sample = Sample::witness(sample.kind(), 0, &[Sample(stream)], &Sample(stream));
++    Witness::composite(entry, &[rounds, sample])
++}
 diff --git a/flock/src/gadgets/keccak.rs b/flock/src/gadgets/keccak.rs
 index f8d239f..a55615d 100644
 --- a/flock/src/gadgets/keccak.rs
@@ -2873,10 +3085,10 @@ index 0000000..6e058ec
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..7bfb430 100644
+index 4fa6cf8..18af770 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,22 @@
+@@ -3,11 +3,23 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -2885,6 +3097,7 @@ index 4fa6cf8..7bfb430 100644
  pub mod blake3;
 +pub mod blind;
 +pub mod dummy;
++pub mod expand;
  pub mod keccak;
 +pub mod keccak_rounds;
 +pub mod lock;
@@ -4621,7 +4834,7 @@ index 0000000..3d8e861
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..6b4d506 100644
+index 559d41f..ecf27ff 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -4653,7 +4866,7 @@ index 559d41f..6b4d506 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,912 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,994 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -5565,6 +5778,88 @@ index 559d41f..6b4d506 100644
 +            "{row:?}"
 +        );
 +    }
++}
++
++/// An entry of ML-DSA's matrix against SHAKE128 run on the permutation and the sampling written out (FIPS
++/// 204, algorithms 14 and 30), and proved from its seed.
++#[test]
++fn an_entry_of_the_matrix_is_sampled_from_the_seed() {
++    use p3_keccak::KeccakF;
++    use p3_symmetric::Permutation;
++
++    use super::expand::{self, Sample, TRIES};
++    use super::modq::{N, Q};
++    use crate::{Wiring, prove_wired, verify_wired};
++
++    let sampler = Sample::circuit();
++    assert_eq!((sampler.num_ands(), sampler.k_log()), (57_955, 17));
++    // The first 256 numbers below `q` of a stream of bytes, three bytes a number.
++    let sampled = |bytes: &[u8]| -> Vec<u64> {
++        let number =
++            |b: &[u8]| u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2] & 0x7f) << 16;
++        bytes
++            .chunks_exact(3)
++            .map(number)
++            .filter(|&number| number < Q)
++            .take(N)
++            .collect()
++    };
++    let lanes = |bytes: &[u8]| -> [u64; 105] {
++        core::array::from_fn(|lane| u64::from_le_bytes(bytes[8 * lane..][..8].try_into().unwrap()))
++    };
++
++    // Numbers passed over at the start, in the middle and at the last place read: 0x7fe001 is `q`.
++    let mut rng = SmallRng::seed_from_u64(0xA);
++    let mut bytes: Vec<u8> = (0..840).map(|_| rng.random()).collect();
++    for at in [0, 1, 100, 101, 102, 200, N + TRIES - 1] {
++        bytes[3 * at..][..3].copy_from_slice(&[0x01, 0xe0, 0xff]);
++    }
++    let passed = bytes
++        .chunks_exact(3)
++        .take(N + TRIES)
++        .filter(|b| sampled(b).is_empty())
++        .count();
++    assert!(
++        (7..=TRIES).contains(&passed),
++        "the stream passes over {passed}"
++    );
++    let (numbers, short) = run(&sampler, &Sample(lanes(&bytes)));
++    assert_eq!((numbers.to_vec(), short), (sampled(&bytes), 0));
++    // Invariant: an entry that would pass over more than the circuit can is not sampled wrongly but refused.
++    for at in 0..TRIES + 1 - passed {
++        bytes[3 * (10 + at)..][..3].copy_from_slice(&[0xff, 0xff, 0xff]);
++    }
++    assert_eq!(run(&sampler, &Sample(lanes(&bytes))).1, 1);
++
++    // The entry of row 5, column 3 under a seed, and its proof with the seed public.
++    let seed: [u64; 4] = rng.random();
++    let mut state = [0u64; 25];
++    state[..4].copy_from_slice(&seed);
++    (state[4], state[20]) = (3 | 5 << 8 | 0x1f << 16, 0x80 << 56);
++    let mut stream = Vec::new();
++    for _ in 0..5 {
++        KeccakF {}.permute_mut(&mut state);
++        stream.extend(state[..21].iter().flat_map(|lane| lane.to_le_bytes()));
++    }
++    let circuit = expand::circuit();
++    let witness = expand::witness(&circuit, seed, 5, 3);
++    let (at_seed, at_numbers) = expand::words(&circuit);
++    assert_eq!(witness.z()[at_numbers], sampled(&stream));
++    let mut links = expand::links(&circuit, 0, 5, 3);
++    links.extend(
++        at_seed
++            .zip(seed)
++            .map(|(word, lane)| crate::wiring::Link::fixed((0, word), lane)),
++    );
++    let (batch, wiring) = (Batch::new(&circuit, 0).unwrap(), Wiring::new(0, links));
++    let (config, public) = (FlockConfig::default(), PublicPorts::default());
++    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
++    let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
++    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++    // Invariant: the entry is its own row's and column's: another's links do not hold.
++    let other = Wiring::new(0, expand::links(&circuit, 0, 3, 5));
++    let witness = expand::witness(&circuit, seed, 5, 3);
++    assert!(prove_wired(&config, &batch, &public, &other, witness, &mut sponge()).is_err());
 +}
 diff --git a/flock/src/hidden.rs b/flock/src/hidden.rs
 new file mode 100644

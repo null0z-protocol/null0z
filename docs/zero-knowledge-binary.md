@@ -363,4 +363,14 @@ balance) is not in these figures.
    | A coefficient of `A z - c t` | 8,873 | 2,048 | 18.2 million |
 
    The arithmetic is so 32.4 million gates, against the 34 million estimated above. None of it is proved in
-   a proof yet, and the hashing parts are not begun.
+   a proof yet.
+
+   The second part, an entry of the matrix from the key's seed (`gadgets/expand.rs`): SHAKE128 of the seed,
+   the column and the row, five permutations, and a part that reads the first 264 numbers of its output and
+   drops up to 8 that are not below q (57,955 gates). An entry that would need a ninth is refused, not
+   sampled wrongly; that is a chance near 10^-11 an entry, and a key with such an entry is one the wallet must
+   not make: a check `crates/keys` does not have yet. Tested against the sampling written out, with numbers
+   passed over at the start, the middle and the last place read, and one entry proved from a public seed (its
+   links for another row and column refused). The 56 entries are 280 permutations and 14.0 million gates.
+   Left: the challenge's sampling, the hints, the norm bounds, the packing of `w1` and its hash, the key's and
+   the message's hashes, and the whole assembled.

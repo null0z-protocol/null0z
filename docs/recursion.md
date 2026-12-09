@@ -847,4 +847,19 @@ alone are within it, with the rounds' sumchecks and the mask still to add (about
 counts). As one instance the four would pad to 2^31. The time is still reckoned, about 1.2 s a merge at
 the measured rate, not run.
 
-Not yet joined: the point each index stands for, each round's constraint, the final polynomial.
+### The point an index stands for (2026-12-09)
+
+A row shown at an index says something about the next round's polynomial at one point: the verifier takes
+the index to an element of the domain (a basis element for each bit set) and that element down the
+subspace polynomials, `x -> x^2 + x`, a coordinate each. Both steps are linear over GF(2) in the index's
+bits, so each bit of each coordinate is a fixed sum of index bits. `gadgets/stands.rs` is that as a kind
+with no products at all: the cost of this step in a merge is its bits and nothing else. It gives the
+verifier's own point (`BinaryWhirDomain::query_point`) for indices of 18 bits into 14 variables and of 15
+into 10 (`an_index_stands_for_the_verifiers_point`).
+
+What uses the point, read from the verifier and not yet built: a round weighs every row's value by a power
+of one challenge into the running claim, and at the end the weights are worked out at the folding point.
+In a binary field the weight of a point `p` at `r` is the product over the coordinates of `1 + p + r`, so
+a row costs about one product in the field a variable, plus its power of the challenge.
+
+Not yet joined: the points and the rows' values into each round's constraint, and the final polynomial.

@@ -4383,10 +4383,10 @@ index 0000000..e999759
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..cf073c7 100644
+index 4fa6cf8..072e7b1 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,32 @@
+@@ -3,11 +3,33 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -4416,6 +4416,7 @@ index 4fa6cf8..cf073c7 100644
 +pub mod shadow;
 +pub mod signature;
 +pub mod sponge;
++pub mod stands;
  
  #[cfg(test)]
  mod tests;
@@ -8332,8 +8333,75 @@ index 0000000..d48cd28
 +    kinds.extend(more);
 +    Witness::composite(hash, &kinds)
 +}
+diff --git a/flock/src/gadgets/stands.rs b/flock/src/gadgets/stands.rs
+new file mode 100644
+index 0000000..6af10a0
+--- /dev/null
++++ b/flock/src/gadgets/stands.rs
+@@ -0,0 +1,61 @@
++//! The point an index stands for: where in the next round's polynomial a row the opening showed says
++//! something (the coin's `docs/recursion.md`, "The opening").
++//!
++//! The verifier takes the index to an element of the round's domain, the sum of a basis element for each
++//! bit set, and that element down the domain's subspace polynomials, a coordinate each:
++//!
++//! ```text
++//!     x[n-1] = the sum of basis(bit) over the index's bits
++//!     x[j-1] = x[j]^2 + x[j]
++//! ```
++//!
++//! Both steps are linear over GF(2) in the index's bits, so every bit of every coordinate is a sum of index
++//! bits fixed beforehand: a kind of no gates. The index's bits come in a word each, as the draws give them.
++
++use alloc::vec;
++use alloc::vec::Vec;
++
++use p3_binary_dft::domain_point;
++use p3_binary_field::Poly64;
++use p3_field::PrimeCharacteristicRing;
++
++use crate::circuit::{Builder, Circuit, Wire};
++
++/// The coordinates of the point `index` stands for in a polynomial of `variables` variables, the first first.
++///
++/// # Panics
++///
++/// The index is not a word's.
++#[must_use]
++pub fn point(index: usize, variables: usize) -> Vec<u64> {
++    let mut value: Poly64 = domain_point(index);
++    let mut coordinates: Vec<u64> = (0..variables)
++        .map(|_| {
++            let coordinate = value.to_bits();
++            value = value.square() + value;
++            coordinate
++        })
++        .collect();
++    coordinates.reverse();
++    coordinates
++}
++
++/// The circuit of the point an index of `bits` bits stands for among `variables` variables: the bits in, a
++/// word each, and the coordinates out.
++#[must_use]
++pub fn circuit(bits: usize, variables: usize) -> Circuit {
++    let mut c = Builder::new(&vec![1; bits], &vec![64; variables]);
++    // Each bit's own point: the sum of those of the bits set is the index's.
++    let of: Vec<Vec<u64>> = (0..bits).map(|bit| point(1 << bit, variables)).collect();
++    for coordinate in 0..variables {
++        for at in 0..64 {
++            let set = (0..bits).filter(|&bit| of[bit][coordinate] >> at & 1 == 1);
++            let wire = set.fold(Wire::ZERO, |sum, bit| {
++                let wire = c.input(bit)[0];
++                c.xor(sum, wire)
++            });
++            c.output(coordinate, at, wire);
++        }
++    }
++    c.finish()
++}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..7a54d66 100644
+index 559d41f..be4f5e5 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -8437,7 +8505,7 @@ index 559d41f..7a54d66 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,2156 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,2198 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -10593,6 +10661,48 @@ index 559d41f..7a54d66 100644
 +            (27, 45_709_312)
 +        ]
 +    );
++}
++
++/// An index's point by the circuit is the one the opening's verifier takes it to.
++#[test]
++fn an_index_stands_for_the_verifiers_point() {
++    use p3_binary_field::{Poly64, Poly320};
++    use p3_binary_pcs::whir::BinaryWhirDomain;
++    use p3_whir::{WhirDomain, WhirQueryPoint};
++
++    use super::stands;
++    use crate::Witness;
++
++    let mut rng = SmallRng::seed_from_u64(0x57A);
++    let domain: BinaryWhirDomain<Poly64> = BinaryWhirDomain::default();
++    // The first round's indices of 18 bits, into a polynomial of 14 variables; and a later round's.
++    for (bits, variables) in [(18, 14), (15, 10)] {
++        let circuit = stands::circuit(bits, variables);
++        assert_eq!(circuit.num_ands(), 0);
++        let indices: Vec<usize> = [0, 1, (1 << bits) - 1]
++            .into_iter()
++            .chain((0..13).map(|_| rng.random_range(0..1 << bits)))
++            .collect();
++        let rows: Vec<Vec<u64>> = indices
++            .iter()
++            .map(|&index| (0..bits).map(|bit| (index >> bit & 1) as u64).collect())
++            .collect();
++        let witness = Witness::generate(&circuit, 4, &rows, &rows[0], |row, words| {
++            words.copy_from_slice(row);
++        });
++        let out = circuit.port(crate::circuit::Port::Output(0)).unwrap().start;
++        for (copy, &index) in indices.iter().enumerate() {
++            let expected =
++                match WhirDomain::<Poly64, Poly320>::query_point(&domain, bits, variables, index) {
++                    WhirQueryPoint::Multilinear(point) => point,
++                    WhirQueryPoint::Univariate(_) => panic!("a point of coordinates"),
++                };
++            let expected: Vec<u64> = expected.as_slice().iter().map(|x| x.to_bits()).collect();
++            assert_eq!(stands::point(index, variables), expected);
++            let words = (copy << circuit.k_log()) / 64 + out;
++            assert_eq!(witness.z()[words..words + variables], expected);
++        }
++    }
 +}
 diff --git a/flock/src/gadgets/vectors/ml_dsa.txt b/flock/src/gadgets/vectors/ml_dsa.txt
 new file mode 100644

@@ -207,12 +207,36 @@ What is not, in order of what a break would cost:
 1. **SHAKE256 is under everything, and nothing stands behind it.** Commitments, the tree, nullifiers, owner
    tags, block ids, the proof system, the key derivations and the fallback signature (SLH-DSA-SHAKE) are all
    Keccak. A weakness there has no version to move to, and two parts cannot be fixed later: the owner tag and
-   the nullifier are computed alike in every version by design. The hedge is a second hash of another family
-   inside both, so that either hash holding is enough: `tag = SHAKE256(.. , BLAKE3-or-SHA-512(..))` over the
-   same parts. It must be chosen before genesis, as the second key was, since an address made without it
-   cannot gain it. It costs gates in every spend (a second hash of the 2,720-byte owner message), to be
-   measured before it is taken. The fallback signature would then also be wanted over the second hash
-   (SLH-DSA-SHA2-256s).
+   the nullifier are computed alike in every version by design. The hedge is a second hash of another family.
+   **Corrected 2026-12-09:** this section first put the second hash *inside* the tag,
+   `tag = SHAKE256(.., H2(..))`. That is not a hedge: the outer hash is still SHAKE, and so are `inner`, the
+   commitment and the tree above the tag, so a break of SHAKE breaks the nest too. What works is a second
+   chain beside the first, a **shadow commitment**:
+
+       owner2 = H2(owner, ML-DSA key, SLH-DSA key, H2(nk), index, H2(s))    in every address, beside the owner tag
+       inner2 = H2(inner, owner2, r, lock)                                  given by the payer, as `inner` is
+       cm2    = H2(cm, value, rho, inner2)                                  in every output, beside `cm`
+
+   The spend circuit computes `cm2` from the same `value` and `rho` as `cm`, so no value exists under one
+   hash that does not under the other. The receiver's wallet checks `inner2` against its own `owner2` when it
+   reads the note, as it checks `inner`. Nothing reads `cm2` today. If SHAKE falls, a proof version built on
+   H2 builds its tree from the `cm2` already on chain and opens only the H2 chain: owner, value and the
+   enroll secret are all bound there without SHAKE. The nullifier stays as it is: what stops a double spend
+   is that it is one fixed function of `nk` and `rho`, which holds for a broken hash too. The tree needs no
+   hedge either, since it is built from public leaves and can be built again.
+   H2 is SHA-512, provisionally: 512 bits out as the coin's own digests are, of another family (not a sponge),
+   and already a dependency (`sha2`, for swap locks). BLAKE3 is half the products but its 256-bit strength is
+   under the coin's level, and it would be a new dependency.
+   Cost, measured where it can be: one SHA-512 block is 57,572 products and 2^16 bits in the binary prover
+   (`flock/src/gadgets/sha512.rs`, checked against `sha2`), the size of one Keccak permutation there. `cm2`
+   is 136 bytes and a tag, two blocks: 115,144 products an output, 8% on a payment of two notes
+   (2,892,046). On chain 64 bytes an output; 64 bytes an address. Not measured: the same in the running
+   prover, which has no SHA-512 and would need one written.
+   Limits, said plainly: (a) it must be in at genesis, since a note made without `cm2` has no H2 chain;
+   (b) between a break of SHAKE and the switch, proofs can be forged, and forged notes would carry good
+   `cm2`; the weekly pool close and the turnstile bound that to the pool and show it, they do not undo it;
+   (c) transparent addresses need the same, `t_addr2` beside `t_addr`.
+   Designed and measured, not built in the coin.
 2. **ML-KEM alone hides who is paid.** A break gives no coins but opens every payment ever recorded to its
    reader. The hedge is a second key agreement of another family beside it (NIST chose the code-based HQC in
    2025), both secrets hashed into the note key. Addresses grow by its key and each output by its ciphertext.
@@ -240,7 +264,7 @@ has to be in before genesis.
    transparent address: `enroll_cm = hash(enroll, s)`, where `s` is a secret from the seed, kept with the
    spend keys on the offline device and never used in ordinary spending. A later proof version can then
    accept: "I know `s` under this tag, and I bind this new key", for a key of any scheme, written years
-   after the address was made. It rests on the hash alone, and with the second hash inside the tag, on
+   after the address was made. It rests on the hash alone, and with the shadow commitment (above), on
    either of two hashes. `nk` is already a hash-only secret every spend needs, but it lives on the computer;
    `s` is the cold one. Cost: 67 bytes more in the owner hash, which still fits its 21 blocks, so no
    permutation more in a spend (reckoned from the message's length: 2,739 bytes becomes 2,806 of 2,856).
@@ -258,7 +282,7 @@ has to be in before genesis.
    |---|---|---|
    | Spend authorization | A proof version that takes `s` and enrolls the new key | Yes: `enroll_cm` in the tag |
    | Proof system, tree hash, commitments | A proof version with its own pool and tree | No |
-   | Owner tag, nullifier | Cannot change for coins that exist; hedged by the second hash inside | Yes |
+   | Owner tag, commitment | Cannot change for coins that exist; hedged by the shadow commitment under a second hash | Yes |
    | Who is paid (key agreement) | An address version with the new key; wallets hand out new addresses | No, but what was sent stays exposed |
    | Note encryption | A note version | No |
    | Node transport | A handshake that names what each side speaks, the strongest common one taken | No |
@@ -277,6 +301,59 @@ for it.
 
 RandomX and AES-256-GCM are not in the list: a break of the first changes who mines and is met by a fork, and
 the second is replaced by a note version.
+
+#### Defences for attackers not yet known (2026-12-09, the owner's ask; proposals, provisional, not built)
+
+An attacker far better at finding flaws than people are is most likely to find, in this order: a bug in the
+code, a flaw in the newest mathematics (the proof system, then lattices), and last a flaw in an old
+primitive. The coin should notice each, bound it, and switch. Beyond the switches above:
+
+1. **Tripwires.** At genesis, coins are locked under each primitive alone, with no one holding a key: a
+   SHAKE256 image and a SHA-512 image taken from a public constant (preimage), an ML-DSA public key whose
+   `t1` is a public constant (forgery), an ML-KEM ciphertext to a key from a public constant whose shared
+   secret unlocks (decryption). Anyone who breaks one can take the coins, in public, and is paid to. Nodes
+   treat the spend as proof of the break: wallets warn at once, and the matching fallback switches on at a
+   set number of blocks later with no release needed. This is the fastest adaptation there is, since it waits
+   on no person. The reward grows with the subsidy so that claiming stays worth more than hiding.
+2. **Both keys at once, for those who want it.** Today a spend needs ML-DSA, and SLH-DSA only after a
+   switch, so a silent break of ML-DSA steals until the switch. A transparent address version that needs
+   both signatures in every spend (about 34 KB) cannot be robbed by a break of one. For cold savings, by
+   choice. In the shielded pool it would need SLH-DSA verified in the circuit, which is not sized.
+3. **Loss bounded by time.** Already here: a pool and turnstile per proof version, the weekly pool close,
+   the 90-day stop of old software. To add: a ceiling on what the tripwire's fallback period lets leave a
+   pool, so a break found by an attacker first cannot empty it in the blocks before the switch.
+4. **The code, where a flaw is likeliest.** Consensus code kept small and in one language with no unsafe
+   code (as now); every parser fuzzed; a second, independent implementation of block and transaction
+   validity run against the first on every block of the test network; releases built reproducibly and
+   signed by both schemes; and before each release, the strongest AI models available set to attack the
+   code and the circuits, their findings fixed first. The last is the direct answer to an AI attacker: the
+   same tools, used earlier.
+5. **No silent downgrade.** Where two sides choose a primitive (the node handshake, an address version a
+   payer picks), the choice is inside what is signed or hashed, so a party in the middle cannot push both
+   to the weaker one.
+6. **Less to break.** Every primitive added is one more that can fail in a way that matters. The rule: a
+   second primitive is added only as a hedge beside a first (either holding is enough), never as one more
+   that must hold.
+
+#### A second coin, public and separate (2026-12-09, the owner's decision; recorded, not built)
+
+A second coin with the same defences and no privacy: its own chain, genesis, supply and name. The two are
+not interchangeable and no coin of one becomes a coin of the other. They trade only by swap, as any two
+chains do, with the hash and time locks this coin already has (see "Swaps").
+
+What it is, in terms of this code: the transparent pool and its channels alone. Kept: both spend keys and
+the enroll secret in every address, the tripwires, versions at every primitive, dual-signed releases, the
+node, the store, the proof of work. Dropped: notes, the tree, nullifiers, the spend proof, the pools and
+their turnstiles, ML-KEM. A payment is one ML-DSA-87 signature and key, about 7 KB, checked without any
+proof; instant payments are the channels already built. Most of the work is removal, and the crates split
+that way already (`tx`, `state`, `channel`, `node` against `note`, `tree`, `spend`, `proof`).
+
+What must differ so the two cannot be confused: the transaction ID's tag and the key derivation labels (a
+signature or key of one chain means nothing on the other), the network's handshake name, the address text.
+Open, provisional choices: one node program with a chain parameter, not a second code base; and the
+smaller chain mined together with the larger (merged mining), since two chains on one proof of work
+otherwise leave the smaller open to the larger's miners. A swap between the two shows its public half on
+the public chain, amount included; the wallet should say so.
 
 ## Coinbase
 
@@ -962,6 +1039,8 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-09 | Insurance, if any, is a fund outside the coin run by an independent foundation (the owner's choice); a delay and throttle on leaving the pool, software that stops after about 90 days, and a new pool on a schedule are proposed, none built | The owner asked how a young proof system on a chain nobody commands gets fixed in time. Weekly forced updates are not proposed: no release can be reviewed in a week. The pool schedule waits on capacity: 20,000 payments a week today |
 | 2026-12-09 | A third switch: a hash-only cold secret committed in every owner tag and transparent address (`enroll_cm`) lets a later proof version enroll a key of any scheme; a number at every place a primitive is used; release keys chained by hash. Provisional, not built | The owner: two switches are not enough if both break; a new one must be addable later wherever cryptography is used. Only what an owner tag holds cannot be added after genesis |
 | 2026-12-09 | Crypto agility: every fallback is built beforehand and switched on by a height in a signed release; a second hash inside owner tags and nullifiers and a second key agreement are proposed, provisional, not built | The owner asked that the coin can adapt quickly to attacks nobody foresees. Keccak is under everything with nothing behind it, and the owner tag cannot gain a hedge after genesis |
+| 2026-12-09 | An enroll secret in every owner tag and transparent address, built; the second hash is a shadow commitment beside `cm` under SHA-512, not a hash nested in the tag (corrected; designed and measured, not built) | The owner said to go ahead with the two parts that cannot be added after genesis. A nested second hash fails with the outer one; a second chain beside the first does not |
+| 2026-12-09 | Tripwire coins under each primitive alone that switch the fallback on by themselves; an address needing both signatures; a second, separate public coin traded only by swap (the owner's decision; all provisional, not built) | The owner asked for every defence against attackers not yet known, and for a public coin that is its own coin |
 | 2026-12-09 | A pool schedule is sketched: a new pool every 4 weeks, three in use, payments land in the newest, notes at rest move alone at random times (provisional, proposed without the owner's word on any number) | The owner asked how to move pools in the best way. Coins in use move by being paid; only coins at rest need a move. It bounds how soon a forgery shows, not who loses |
 | 2026-12-09 | The hold worked through: a failed close pays nothing by share and lets rested notes out by opening them; no allowance; moves need no signature; resting coins as banknotes; the period follows the number of notes (provisional) | Sharing a failed pool pays the forger most; an opened note needs no proof to check; a move that cannot change the owner needs no spend key and is a tenth of a payment; an odd amount moving weekly marks a coin; a week's moves are 1.9 million |
 | 2026-12-09 | Pools turn over weekly and coins leave a pool only at its period's close, all requests settled together (the owner's idea; provisional) | A forgery then shows before any forged coin has left, instead of after the forger is paid. It tests a pool's sum, not a coin: a forgery up to the coins that did not move that week still fits |

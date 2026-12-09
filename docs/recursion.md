@@ -625,6 +625,12 @@ times the estimate. An entry's sampling followed (sixteen numbers a copy): 311 t
 links of 390 thousand words, so about 1.0 million multiplications. The hashes' packings (over 100 thousand
 rows, a row or two for every bit moved) are the largest kinds left; then the links.
 
+Where the verifier's time is after these, one thread, the signed spend: 189 ms in all; the walk of the kinds'
+gates 101 ms, the links 41 ms, the rest of the sum's check 38 ms, the opening of the commitment 7 ms. So the
+order of what is left: the packings (the key's hash and the hash of `w1` take whole words at a word's place,
+and can go by links with no rows: 59 thousand; the payment's own, 44 thousand, is the hash format's matter),
+the links by rule, and the pieces' kind walked once where it stands in several bins.
+
 With 1 and 2 the signed payment's verifier would be near the unsigned one's; with 3 to 5 that one comes down
 toward the estimate. Until then the capacity figures in `spec.md` (4.9 KB a payment, 3,800 a block) rest on a
 merge that has not been shown to fit.

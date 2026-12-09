@@ -327,3 +327,25 @@ balance) is not in these figures.
    having 40 levels.
    In permutations, a real input costs 40 for its path, 21 for its owner tag, 4 for its two commitments
    and 2 for `nk_cm` and the nullifier; an output 3.
+
+   The signature, sized up (2026-12-09; an estimate from gate counts, nothing built). ML-DSA-87's check is
+   about 315 Keccak permutations (the matrix from the key's seed is 280 of them) and arithmetic modulo
+   8,380,417: 24 transforms of 256 values (24,576 products with a constant) and 16,384 products of two
+   unknowns. In this prover a gate is an AND of bits, so a product of two 23-bit numbers with its reduction is
+   about 1,400 gates, and one with a constant about 450.
+
+   | Part | AND gates, about |
+   |---|---|
+   | The payment as built, 140 permutations | 5.4 million |
+   | The signature's hashing, 315 permutations | 12 million |
+   | Its transforms | 11 million |
+   | Its products of unknowns | 23 million |
+   | Sampling, hints, norms, packing | 2 million |
+
+   So a payment with its signature is about 53 million gates against 5.4 million: a witness of 2^27 bits hidden
+   in place of 2^25, some four times the proving time if it stays in proportion (about 7 s here, more on a
+   laptop), and a proof a few KiB larger, since its size grows with the logarithm. The prime-field prover does
+   these products natively and pays for the hashing instead; this is the "proof field" question of the spec,
+   seen from the other side. Parts to build, in order: numbers modulo q and the transform; the matrix from the
+   seed, whose rejection sampling a circuit must do with a fixed number of tries; the challenge's sampling, the
+   hints, the norm bounds and the packing of `w1`; then the whole against `crates/keys`' own check.

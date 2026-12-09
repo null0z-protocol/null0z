@@ -17,7 +17,7 @@ use alloc::vec::Vec;
 use super::Gadget;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
 use super::modq::{BITS, N};
-use super::sponge;
+use super::sponge::{self, Place};
 use crate::Witness;
 use crate::circuit::{Builder, Circuit, Port, Wire};
 use crate::wiring::Link;
@@ -29,10 +29,10 @@ pub const TRIES: usize = 8;
 const RATE: usize = 21;
 
 /// Blocks of output read: 840 bytes, 280 numbers.
-const BLOCKS: usize = 5;
+pub(super) const BLOCKS: usize = 5;
 
 /// Instances of [`KeccakRounds`] in one permutation.
-const PIECES: usize = 24 / ROUNDS;
+pub(super) const PIECES: usize = 24 / ROUNDS;
 
 /// The output of SHAKE128 an entry is sampled from.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,6 +122,16 @@ fn start(row: u8, column: u8) -> [u64; 25] {
     state
 }
 
+/// The place of the one entry of [`circuit`].
+fn alone(entry: &Circuit) -> Place<'_> {
+    Place {
+        pieces: &entry.parts()[0],
+        first: 0,
+        packed: &entry.parts()[1],
+        copy: 0,
+    }
+}
+
 /// The links inside the entry at `row` and `column`, an instance of [`circuit`] at `slot` of a block.
 ///
 /// # Panics
@@ -129,7 +139,18 @@ fn start(row: u8, column: u8) -> [u64; 25] {
 /// The circuit is not an entry's.
 #[must_use]
 pub fn links(entry: &Circuit, slot: usize, row: u8, column: u8) -> Vec<Link> {
-    let (pieces, sample) = (&entry.parts()[0], &entry.parts()[1]);
+    links_at(&alone(entry), slot, row, column)
+}
+
+/// The links inside the entry at `row` and `column` whose pieces and sampling are at `place` of the instance
+/// at `slot` of a block.
+///
+/// # Panics
+///
+/// The place is not an entry's.
+#[must_use]
+pub fn links_at(place: &Place<'_>, slot: usize, row: u8, column: u8) -> Vec<Link> {
+    let (pieces, sample) = (place.pieces, place.packed);
     let port = |port| pieces.kind().port(port).expect("pieces").start;
     let (state_in, constants, state_out) = (
         port(Port::Input(0)),
@@ -138,7 +159,7 @@ pub fn links(entry: &Circuit, slot: usize, row: u8, column: u8) -> Vec<Link> {
     );
     let (start, mut links) = (start(row, column), Vec::new());
     for piece in 0..PIECES * BLOCKS {
-        let word = |piece: usize, word: usize| (slot, pieces.word(piece, word));
+        let word = |piece: usize, word: usize| (slot, pieces.word(place.first + piece, word));
         links.push(Link::fixed(
             word(piece, constants),
             KeccakRounds::constants(ROUNDS * (piece % PIECES)),
@@ -160,14 +181,33 @@ pub fn links(entry: &Circuit, slot: usize, row: u8, column: u8) -> Vec<Link> {
             links.extend((0..RATE).map(|lane| {
                 Link::equal(
                     word(piece, state_out + lane),
-                    (slot, sample.word(0, block + lane)),
+                    (slot, sample.word(place.copy, block + lane)),
                 )
             }));
         }
     }
     let short = sample.kind().port(Port::Output(N)).expect("a sample").start;
-    links.push(Link::fixed((slot, sample.word(0, short)), 0));
+    links.push(Link::fixed((slot, sample.word(place.copy, short)), 0));
     links
+}
+
+/// The words at `place` that hold an entry's seed, and those that hold its numbers.
+///
+/// # Panics
+///
+/// The place is not an entry's.
+#[must_use]
+pub fn words_at(place: &Place<'_>) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
+    let (pieces, sample) = (place.pieces, place.packed);
+    let seed = pieces.word(
+        place.first,
+        pieces.kind().port(Port::Input(0)).expect("pieces").start,
+    );
+    let numbers = sample.word(
+        place.copy,
+        sample.kind().port(Port::Output(0)).expect("a sample").start,
+    );
+    (seed..seed + 4, numbers..numbers + N)
 }
 
 /// The words of an entry that hold the seed, and those that hold its numbers.
@@ -177,13 +217,19 @@ pub fn links(entry: &Circuit, slot: usize, row: u8, column: u8) -> Vec<Link> {
 /// The circuit is not an entry's.
 #[must_use]
 pub fn words(entry: &Circuit) -> (core::ops::Range<usize>, core::ops::Range<usize>) {
-    let (pieces, sample) = (&entry.parts()[0], &entry.parts()[1]);
-    let seed = pieces.word(0, pieces.kind().port(Port::Input(0)).expect("pieces").start);
-    let numbers = sample.word(
-        0,
-        sample.kind().port(Port::Output(0)).expect("a sample").start,
-    );
-    (seed..seed + 4, numbers..numbers + N)
+    words_at(&alone(entry))
+}
+
+/// The rows of the entry at `row` and `column` under `seed`: its pieces in order, and its sampling.
+#[must_use]
+pub fn rows(pieces: &Circuit, seed: [u64; 4], row: u8, column: u8) -> (Vec<KeccakRounds>, Sample) {
+    let (mut state, mut rounds, mut stream) = (start(row, column), Vec::new(), [0; BLOCKS * RATE]);
+    state[..4].copy_from_slice(&seed);
+    for block in stream.chunks_exact_mut(RATE) {
+        state = sponge::permute(pieces, state, &mut rounds);
+        block.copy_from_slice(&state[..RATE]);
+    }
+    (rounds, Sample(stream))
 }
 
 /// The witness of the entry at `row` and `column` under `seed`, one instance.
@@ -194,13 +240,8 @@ pub fn words(entry: &Circuit) -> (core::ops::Range<usize>, core::ops::Range<usiz
 #[must_use]
 pub fn witness(entry: &Circuit, seed: [u64; 4], row: u8, column: u8) -> Witness {
     let (pieces, sample) = (&entry.parts()[0], &entry.parts()[1]);
-    let (mut state, mut rounds, mut stream) = (start(row, column), Vec::new(), [0; BLOCKS * RATE]);
-    state[..4].copy_from_slice(&seed);
-    for block in stream.chunks_exact_mut(RATE) {
-        state = sponge::permute(pieces.kind(), state, &mut rounds);
-        block.copy_from_slice(&state[..RATE]);
-    }
+    let (rounds, stream) = rows(pieces.kind(), seed, row, column);
     let rounds = KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]);
-    let sample = Sample::witness(sample.kind(), 0, &[Sample(stream)], &Sample(stream));
+    let sample = Sample::witness(sample.kind(), 0, &[stream], &stream);
     Witness::composite(entry, &[rounds, sample])
 }

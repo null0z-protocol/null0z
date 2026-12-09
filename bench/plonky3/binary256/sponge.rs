@@ -18,10 +18,13 @@ use crate::circuit::{Builder, Circuit, Part, Port};
 use crate::wiring::{BlockWord, Link};
 
 /// Lanes of a block: cSHAKE256's rate.
-const RATE: usize = 17;
+pub(super) const RATE: usize = 17;
 
 /// Instances of [`KeccakRounds`] in one permutation.
-const PIECES: usize = 24 / ROUNDS;
+pub(super) const PIECES: usize = 24 / ROUNDS;
+
+/// Where each part starts in a message, and the message with the parts left zero.
+type Frame = (Vec<usize>, Vec<u8>);
 
 /// `x` as its shortest big-endian bytes, at least one.
 fn bytes_of(x: usize) -> Vec<u8> {
@@ -33,7 +36,7 @@ fn bytes_of(x: usize) -> Vec<u8> {
 ///
 /// The message: `left_encode` of each part's bits and the part, `right_encode(512)`, cSHAKE's suffix, zeros to
 /// the end of the block, the last bit.
-fn layout(parts: &[usize]) -> (Vec<usize>, Vec<u8>) {
+fn layout(parts: &[usize]) -> Frame {
     let (mut starts, mut fixed) = (Vec::new(), Vec::new());
     for &part in parts {
         let bits = bytes_of(8 * part);
@@ -48,6 +51,26 @@ fn layout(parts: &[usize]) -> (Vec<usize>, Vec<u8>) {
     (starts, fixed)
 }
 
+/// As [`layout`] for SHAKE256 of the parts one after another, which ML-DSA hashes with: the parts, the
+/// function's suffix, zeros to the end of the block, the last bit.
+fn plain(parts: &[usize]) -> Frame {
+    let mut starts = Vec::new();
+    let mut fixed = vec![0; parts.iter().sum()];
+    parts.iter().fold(0, |at, &part| {
+        starts.push(at);
+        at + part
+    });
+    fixed.push(0x1f);
+    fixed.resize(fixed.len().next_multiple_of(8 * RATE), 0);
+    *fixed.last_mut().expect("a block") ^= 0x80;
+    (starts, fixed)
+}
+
+/// The blocks SHAKE256 of `parts` bytes one after another takes.
+pub(super) fn blocks_plain(parts: &[usize]) -> usize {
+    plain(parts).1.len() / (8 * RATE)
+}
+
 /// The blocks a hash of `parts` bytes takes.
 pub(super) fn blocks(parts: &[usize]) -> usize {
     layout(parts).1.len() / (8 * RATE)
@@ -56,7 +79,17 @@ pub(super) fn blocks(parts: &[usize]) -> usize {
 /// The circuit that moves parts of `parts` bytes to their places in the blocks: a port a part, one port out.
 #[must_use]
 pub fn pack(parts: &[usize]) -> Circuit {
-    let (starts, fixed) = layout(parts);
+    pack_of(parts, &layout(parts))
+}
+
+/// As [`pack`] for SHAKE256 of the parts one after another.
+#[must_use]
+pub fn pack_plain(parts: &[usize]) -> Circuit {
+    pack_of(parts, &plain(parts))
+}
+
+/// The circuit that moves parts to their places in a frame.
+fn pack_of(parts: &[usize], (starts, fixed): &Frame) -> Circuit {
     let bits: Vec<usize> = parts.iter().map(|&part| 8 * part).collect();
     let mut c = Builder::new(&bits, &[8 * fixed.len()]);
     for (port, (&start, &bits)) in starts.iter().zip(&bits).enumerate() {
@@ -115,12 +148,24 @@ impl Place<'_> {
     /// The words that hold the digest of a hash of `parts` bytes: the last permutation's first lanes.
     #[must_use]
     pub fn digest(&self, parts: &[usize]) -> core::ops::Range<usize> {
-        let out = self.pieces.kind().port(Port::Output(0));
-        let out = out.expect("pieces of a permutation").start;
-        let first = self
-            .pieces
-            .word(self.first + blocks(parts) * PIECES - 1, out);
+        let first = self.out(blocks(parts));
         first..first + DIGEST
+    }
+
+    /// The words that hold the first block of output of SHAKE256 of `parts` bytes one after another.
+    #[must_use]
+    pub fn output(&self, parts: &[usize]) -> core::ops::Range<usize> {
+        let first = self.out(blocks_plain(parts));
+        first..first + RATE
+    }
+
+    /// The first word of the state after the hash's permutation `blocks`.
+    fn out(&self, blocks: usize) -> usize {
+        let out = self.pieces.kind().port(Port::Output(0));
+        self.pieces.word(
+            self.first + blocks * PIECES - 1,
+            out.expect("pieces of a permutation").start,
+        )
     }
 }
 
@@ -151,6 +196,17 @@ pub fn links(hash: &Circuit, parts: &[usize], slot: usize, start: &[u64; 25]) ->
 /// The place is not a hash's.
 #[must_use]
 pub fn links_at(place: &Place<'_>, parts: &[usize], slot: usize, start: &[u64; 25]) -> Vec<Link> {
+    links_of(place, &layout(parts).1, slot, start)
+}
+
+/// As [`links_at`] for SHAKE256 of the parts one after another.
+#[must_use]
+pub fn links_plain(place: &Place<'_>, parts: &[usize], slot: usize) -> Vec<Link> {
+    links_of(place, &plain(parts).1, slot, &[0; 25])
+}
+
+/// The links of a hash whose message's fixed bytes are `fixed`.
+fn links_of(place: &Place<'_>, fixed: &[u8], slot: usize, start: &[u64; 25]) -> Vec<Link> {
     let (pieces, packed) = (place.pieces, place.packed);
     let word = |c: &Circuit, port| c.port(port).expect("a hash's circuit").start;
     let (state_in, constants, state_out) = (
@@ -159,7 +215,7 @@ pub fn links_at(place: &Place<'_>, parts: &[usize], slot: usize, start: &[u64; 2
         word(pieces.kind(), Port::Output(0)),
     );
     let message = word(packed.kind(), Port::Output(0));
-    let fixed = lanes(&layout(parts).1);
+    let fixed = lanes(fixed);
     let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(place.first + i, word)) };
     let mut links = Vec::new();
     for i in 0..fixed.len() / RATE * PIECES {
@@ -224,7 +280,36 @@ pub fn rows(
         message.iter().map(Vec::len).eq(parts.iter().copied()),
         "the parts' lengths"
     );
-    let (starts, mut bytes) = layout(parts);
+    let (rounds, input, state) = rows_of(pieces, layout(parts), message, start);
+    (rounds, input, core::array::from_fn(|lane| state[lane]))
+}
+
+/// As [`rows`] for SHAKE256 of the parts one after another, with its first block of output.
+///
+/// # Panics
+///
+/// A part has another length than `parts` gives it.
+#[must_use]
+pub fn rows_plain(
+    pieces: &Circuit,
+    parts: &[usize],
+    message: &[Vec<u8>],
+) -> (Vec<KeccakRounds>, Vec<u64>, [u64; RATE]) {
+    assert!(
+        message.iter().map(Vec::len).eq(parts.iter().copied()),
+        "the parts' lengths"
+    );
+    let (rounds, input, state) = rows_of(pieces, plain(parts), message, &[0; 25]);
+    (rounds, input, core::array::from_fn(|lane| state[lane]))
+}
+
+/// The rows of a hash of `message` in a frame, and the state it ends in.
+fn rows_of(
+    pieces: &Circuit,
+    (starts, mut bytes): Frame,
+    message: &[Vec<u8>],
+    start: &[u64; 25],
+) -> (Vec<KeccakRounds>, Vec<u64>, [u64; 25]) {
     for (&at, part) in starts.iter().zip(message) {
         bytes[at..at + part.len()].copy_from_slice(part);
     }
@@ -233,8 +318,11 @@ pub fn rows(
         state.iter_mut().zip(block).for_each(|(s, b)| *s ^= b);
         state = permute(pieces, state, &mut rounds);
     }
-    let input = message.iter().flat_map(|part| lanes(part)).collect();
-    (rounds, input, core::array::from_fn(|lane| state[lane]))
+    (
+        rounds,
+        message.iter().flat_map(|part| lanes(part)).collect(),
+        state,
+    )
 }
 
 /// One permutation of `state`, its pieces' rows added to `rounds`.

@@ -418,3 +418,31 @@ balance) is not in these figures.
    size_of_a_signed_payment`, ignored, run by name). It says a signed payment is some 3 seconds and 1.5 GB
    to prove and 561 KiB, where the estimate above was 7 seconds. The proofs that do not hide still use the
    tables; only tests make them.
+
+   The signature assembled and proved (2026-12-09, `gadgets/signature.rs`). One composite circuit is the
+   whole of ML-DSA-87's check of a transaction's id under `coin-tx`: the 56 entries of the matrix from the
+   key's seed, the key's hash, the message's, the challenge sampled from the hash the signature gives, the
+   response and the key unpacked, 16 transforms, the 2,048 coefficients of `A z - c t`, 8 transforms back,
+   the hints unpacked and used, and the hash of the result, which a link holds equal to the signature's. The
+   hash gadget learned SHAKE256 of plain bytes for it. The key (its seed and `t1`) and the id are left free
+   for a caller to wire; the signature is the prover's alone.
+
+   Tested on a key, an id and a signature made by the coin's own `crates/keys` (`gadgets/vectors/ml_dsa.txt`):
+   every link holds; with a bit of the id, of the key (seed or `t1`) or of the signature (challenge, response
+   or hints) changed, a link is broken. Then proved hidden and verified:
+
+   | The signature check alone, one hidden instance, 16 threads | |
+   |---|---|
+   | Gates (with the unused copies of each kind) | 57.9 million |
+   | Bits: plain, hidden | 2^27, 2^28 |
+   | Witness from the signature | 2.0 s |
+   | Prove | 4.2 s |
+   | Proof | 561 KiB |
+   | Verify | 0.72 s |
+   | Peak memory, the whole test | 2.1 GB |
+
+   Verifying is slower than a payment's 50 ms: the verifier walks each kind once, and the transforms are
+   large kinds. Left: the check joined to the payment (the owner hash's key words wired to the check's, the
+   transaction's id made public), which shares the pieces' bins and adds 2^25 or so bits to this instance;
+   and `crates/keys` refusing a key whose matrix needs a ninth try, and signing again when a challenge needs
+   a second block.

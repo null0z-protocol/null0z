@@ -350,3 +350,36 @@ impl Gadget for Ball {
         words[N] = output.1;
     }
 }
+
+/// A polynomial of the key's `t1` as the key packs it, 10 bits a coefficient (algorithm 23).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct T1(pub [u64; 40]);
+
+impl Gadget for T1 {
+    /// The packed bits.
+    const INPUT_WORDS: usize = 40;
+
+    /// The coefficients times `2^13`, which are below `q` as they stand.
+    type Output = [u64; N];
+
+    fn circuit() -> Circuit {
+        let mut c = Builder::new(&[10 * N], &[BITS; N]);
+        for at in 0..10 * N {
+            let wire = c.input(0)[at];
+            c.output(at / 10, 13 + at % 10, wire);
+        }
+        c.finish()
+    }
+
+    fn write_input(&self, words: &mut [u64]) {
+        words.copy_from_slice(&self.0);
+    }
+
+    fn decode_output(words: &[u64]) -> [u64; N] {
+        core::array::from_fn(|at| words[at])
+    }
+
+    fn write_output(output: &[u64; N], words: &mut [u64]) {
+        words.copy_from_slice(output);
+    }
+}

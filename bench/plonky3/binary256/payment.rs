@@ -331,6 +331,28 @@ pub fn statement<const N: usize>(payment: &Circuit) -> Statement {
     }
 }
 
+impl Statement {
+    /// The statement's words in order: the root, each nullifier, each commitment, then the three amounts.
+    pub fn words(&self) -> impl Iterator<Item = usize> + '_ {
+        let digests = self.nullifiers.iter().chain(&self.commitments);
+        let digests = core::iter::once(&self.root).chain(digests);
+        digests.flat_map(Clone::clone).chain(self.amounts)
+    }
+
+    /// The links that make the statement public: each of its words fixed to its value, in the order of
+    /// [`Self::words`]. The wiring is bound into the proof, so these are what the proof is of.
+    ///
+    /// # Panics
+    ///
+    /// There is not a value for each word.
+    #[must_use]
+    pub fn public(&self, slot: usize, values: &[u64]) -> Vec<Link> {
+        assert_eq!(values.len(), self.words().count(), "a value for each word");
+        let fixed = |(word, &value)| Link::fixed((slot, word), value);
+        self.words().zip(values).map(fixed).collect()
+    }
+}
+
 /// Bytes of a digest as its lanes.
 fn lanes(bytes: &[u8]) -> [u64; DIGEST] {
     core::array::from_fn(|lane| {

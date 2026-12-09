@@ -280,19 +280,25 @@ balance) is not in these figures.
 
      | Proof of one payment, 2 in and 2 out | Witness | Size | Prove | Verify |
      |---|---|---|---|---|
-     | Plain | 2^25 bits | 426 KiB | 9.5 s | not timed |
-     | Hidden, first fold of 5 | 2^26 bits | 490 KiB | 17.0 s | 69 ms |
+     | Plain | 2^25 bits | 426 KiB | 2.8 s | not timed |
+     | Hidden, first fold of 5 | 2^26 bits | 488 KiB | 3.4 s | 61 ms |
 
-     Against today's 1.88 MB at 192 bits, with two things said plainly: the signature is not in it, and the
-     words that should be public are not yet made so (`PublicPorts`), so this is not a payment's whole
-     statement. A piece of three Keccak rounds is 128 words, 256 once padded: 8 leaves at a first fold of 5
-     and 4 at the prover's 6, where the size rule would widen every piece to twice that. So a payment's
-     proof takes a first fold of 5. The time is far above the hashing benchmark's (128 permutations in 55
-     ms for 144 here): one instance of 2^25 bits with some 20,000 links is the slow case of this prover, and
-     nearly half of its 2,048 pieces are unused. Not looked into yet; it is the next thing to measure, since
-     a wallet waits this long to pay.
+     Against today's 1.88 MB at 192 bits, with one thing said plainly: the signature is not in it. The
+     statement is public: `payment::Statement::public` fixes the root, the nullifiers, the commitments, the
+     transparent totals and the fee by links, which the proof's transcript binds; a proof checked against
+     another fee or another nullifier is refused. A piece of three Keccak rounds is 128 words, 256 once
+     padded: 8 leaves at a first fold of 5 and 4 at the prover's 6, where the size rule would widen every
+     piece to twice that. So a payment's proof takes a first fold of 5.
 
-   Not built: the public words; the lock (SHA-256 or Keccak-256 of `reveal`, the height against
+     The first measurement was 9.5 s plain and 17.0 s hidden. One instance of 2^25 bits is not the case the
+     prover was written for (many small instances): its lincheck ran over the whole instance on one thread.
+     Changed 2026-12-09: the equality table, the weights' sums and the links' weights run on all threads
+     (and a word in no link is skipped), and the backward walk of a composite walks each copy of a kind
+     apart, in parallel, the copies sharing only the constant. No change to what is proved: the walk's
+     test against the forward walk and every other test pass. Nearly half of the 2,048 pieces are still
+     unused (144 permutations fill 1,152), since a kind's copies are a power of two.
+
+   Not built: the lock (SHA-256 or Keccak-256 of `reveal`, the height against
    `not_before`, the choice of nullifier); the dummy note of value 0; that every input's keys are the
    signer's; and the ML-DSA signature, which is the large one. The tree position is below 2^40 by the path
    having 40 levels.

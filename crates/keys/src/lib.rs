@@ -7,7 +7,7 @@
 //! spend keys, so a transparent payment says nothing about the wallet's notes. Not here yet: signing transparent
 //! spends with SLH-DSA, which a consensus height turns on if ML-DSA is ever broken.
 
-use hash::{Digest, Tag, hash};
+use hash::{Digest, Tag, hash, shake};
 use libcrux_ml_dsa::ml_dsa_87::{self, MLDSA87KeyPair, MLDSA87Signature, MLDSA87VerificationKey};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
 use slh_dsa::{Shake256s, SigningKey, VerifyingKey};
@@ -112,15 +112,57 @@ pub fn owner_tag_of(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, index: u32) -
 }
 
 /// Signs transaction `id` with the shielded spend key, for the spend proof to check. `randomness` must be fresh.
+///
+/// A signature the proof cannot check ([`sampled`]) is made again, with randomness drawn from the last.
 #[must_use]
-pub fn sign(keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
-    sign_as(CONTEXT, keys, id, randomness)
+pub fn sign(keys: &Spend, id: &Digest, mut randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+    loop {
+        let signature = sign_as(CONTEXT, keys, id, randomness);
+        if sampled(&signature) {
+            return signature;
+        }
+        let again = hash(Tag::Key, &[b"sign again", &randomness]);
+        randomness.copy_from_slice(&again[..32]);
+    }
+}
+
+/// Whether the spend proof can check signatures of `ml_dsa`: each of the 56 polynomials of its matrix is found
+/// in the first 264 numbers of its hash, at most 8 of them passed over for not being below the modulus (FIPS
+/// 204, Algorithm 30). A circuit reads a fixed count where the standard reads on. One key in two billion fails,
+/// and [`spend`] draws another.
+#[must_use]
+pub fn provable(ml_dsa: &[u8; T_KEY]) -> bool {
+    let entry = |row: u8, column: u8| found(shake(168, &[&ml_dsa[..32], &[column, row][..]].concat()));
+    (0..8).all(|row| (0..7).all(|column| entry(row, column)))
+}
+
+/// Whether 256 numbers below the modulus are among the first 264 of `bytes`, three bytes a number.
+fn found(mut bytes: impl Iterator<Item = u8>) -> bool {
+    let number = |_| {
+        let [low, mid, high] = std::array::from_fn(|_| bytes.next().unwrap_or(0));
+        u32::from_le_bytes([low, mid, high & 127, 0])
+    };
+    (0..264).map(number).filter(|number| *number >= 8_380_417).count() <= 8
+}
+
+/// Whether the spend proof can check `signature`: its challenge's 60 places are found in the first block of its
+/// hash, 128 bytes after the signs (FIPS 204, Algorithm 29). Next to none fails, and [`sign`] signs again.
+#[must_use]
+pub fn sampled(signature: &[u8; T_SIGNATURE]) -> bool {
+    placed(shake(136, &signature[..64]).skip(8).take(128))
+}
+
+/// Whether `bytes` hold a place for each of the challenge's coefficients: for the one at `i`, a byte not above it.
+fn placed(mut bytes: impl Iterator<Item = u8>) -> bool {
+    (196..=255).all(|i| bytes.by_ref().any(|j| j <= i))
 }
 
 /// Whether `signature` is `ml_dsa`'s over transaction `id` as a shielded spend: what the spend proof shows.
+///
+/// A key or a signature the proof's circuit cannot read ([`provable`], [`sampled`]) is refused here as there.
 #[must_use]
 pub fn verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
-    verify_as(CONTEXT, ml_dsa, id, signature)
+    provable(ml_dsa) && sampled(signature) && verify_as(CONTEXT, ml_dsa, id, signature)
 }
 
 /// The transparent address of `keys`: what a payer is given, 64 bytes, public on chain.
@@ -176,15 +218,28 @@ fn t_key(key: &[u8]) -> Digest {
 }
 
 fn pair(seed: &Seed, labels: [&[u8]; 3], index: u32) -> Spend {
-    let [ml_dsa, slh_dsa, pk_seed] = labels.map(|label| derive(seed, label, index));
+    let [slh_dsa, pk_seed] = [labels[1], labels[2]].map(|label| derive(seed, label, index));
+    // The first draw whose key the spend proof can check: the first, but for one wallet in two billion.
+    let ml_dsa = |again| {
+        let drawn = draw(seed, labels[0], index, again);
+        let pair = ml_dsa_87::generate_key_pair(std::array::from_fn(|i| drawn[i]));
+        provable(pair.verification_key.as_ref()).then_some(pair)
+    };
     Spend {
-        ml_dsa: ml_dsa_87::generate_key_pair(std::array::from_fn(|i| ml_dsa[i])),
+        ml_dsa: (0..).find_map(ml_dsa).expect("draws do not run out"),
         slh_dsa: SigningKey::slh_keygen_internal(&slh_dsa[..32], &slh_dsa[32..], &pk_seed[..32]),
     }
 }
 
 fn derive(seed: &Seed, label: &[u8], index: u32) -> Zeroizing<Digest> {
-    Zeroizing::new(hash(Tag::Key, &[label, seed, &index.to_le_bytes()]))
+    draw(seed, label, index, 0)
+}
+
+/// Draw `again` of a key: the first is `hash(key, label, seed, index)`, a later one has its number as a last part.
+fn draw(seed: &Seed, label: &[u8], index: u32, again: u32) -> Zeroizing<Digest> {
+    let (index, again) = (index.to_le_bytes(), again.to_le_bytes());
+    let parts: [&[u8]; 4] = [label, seed, &index, &again];
+    Zeroizing::new(hash(Tag::Key, &parts[..if again == [0; 4] { 3 } else { 4 }]))
 }
 
 #[cfg(test)]
@@ -192,6 +247,28 @@ mod tests {
     use super::*;
 
     const SEED: Seed = [7; 32];
+
+    /// The spend proof's circuit reads a fixed count of what ML-DSA samples from: 264 numbers for a polynomial of
+    /// the matrix, one block for the challenge.
+    #[test]
+    fn what_the_proof_cannot_read_is_told_apart() {
+        let numbers = |over: usize| std::iter::repeat_n(255, 3 * over).chain(std::iter::repeat(0));
+        assert!(found(numbers(0)) && found(numbers(8)) && !found(numbers(9)));
+        // A number not below the modulus anywhere in the 264 counts, the last one too; one after them does not.
+        let last = |at: usize| std::iter::repeat_n(0, 3 * at).chain(numbers(9));
+        assert!(!found(last(255)) && found(last(256)));
+        // The modulus itself is passed over; one below it is not.
+        let at_modulus = |low: u8| std::iter::repeat_n([low, 0xe0, 0x7f], 9).flatten().chain(numbers(0));
+        assert!(!found(at_modulus(1)) && found(at_modulus(0)));
+
+        assert!(placed(std::iter::repeat_n(0, 60)) && !placed(std::iter::repeat_n(0, 59)));
+        assert!(placed((196..=255).rev().chain(196..=255)) && !placed(std::iter::repeat_n(255, 128)));
+
+        let (keys, id) = (spend(&SEED), [3; 64]);
+        let (key, signature) = (public(&keys).0, sign(&keys, &id, [4; 32]));
+        assert!(provable(&key) && sampled(&signature) && verify(&key, &id, &signature));
+        assert_ne!(*draw(&SEED, b"ml-dsa", 0, 0), *draw(&SEED, b"ml-dsa", 0, 1));
+    }
 
     #[test]
     fn same_seed_same_wallet() {

@@ -3,9 +3,7 @@
 //! mod 8,380,417 for the rest. Not constraints yet. It is tested against the library that signs, so the circuit's
 //! table can be filled from it and checked against it.
 
-use hash::Digest;
-use p3_keccak::KeccakF;
-use p3_symmetric::Permutation;
+use hash::{Digest, shake};
 use std::array::from_fn;
 
 /// The modulus.
@@ -77,27 +75,6 @@ pub fn signed(key: &[u8; crate::KEY], context: &[u8], id: &Digest, signature: &[
     let tr: Vec<u8> = shake(RATE, key).take(64).collect();
     let mu: Vec<u8> = shake(RATE, &[&tr[..], &[0, length], context, id].concat()).take(64).collect();
     within && shake(RATE, &[mu, w1].concat()).take(64).eq(c_tilde.iter().copied())
-}
-
-/// SHAKE: `input` taken in `rate` bytes a permutation, then given out for as long as it is read.
-fn shake(rate: usize, input: &[u8]) -> impl Iterator<Item = u8> + use<> {
-    let (mut state, mut padded) = ([0u64; 25], [input, &[0x1f]].concat());
-    padded.resize(padded.len().next_multiple_of(rate), 0);
-    if let Some(last) = padded.last_mut() {
-        *last ^= 0x80;
-    }
-    for block in padded.chunks(rate) {
-        for (i, byte) in block.iter().enumerate() {
-            state[i / 8] ^= u64::from(*byte) << (8 * (i % 8));
-        }
-        KeccakF.permute_mut(&mut state);
-    }
-    std::iter::repeat_with(move || {
-        let out: Vec<u8> = state.iter().flat_map(|word| word.to_le_bytes()).take(rate).collect();
-        KeccakF.permute_mut(&mut state);
-        out
-    })
-    .flatten()
 }
 
 /// The numbers packed in `bytes` at `bits` each, lowest bit first.

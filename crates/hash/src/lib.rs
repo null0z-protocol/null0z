@@ -106,6 +106,29 @@ fn start(function: &[u8], tag: Tag) -> [u64; 25] {
     state
 }
 
+/// SHAKE128 (`rate` 168) or SHAKE256 (136): `input` taken in `rate` bytes a permutation, then given out for as long
+/// as it is read. ML-DSA's own hash, which the spend circuit follows step by step (spec: "Transaction and spend
+/// circuit", statement 4); the coin's hashes are [`hash`] and [`pair`].
+pub fn shake(rate: usize, input: &[u8]) -> impl Iterator<Item = u8> + use<> {
+    let (mut state, mut padded) = ([0u64; 25], [input, &[0x1f]].concat());
+    padded.resize(padded.len().next_multiple_of(rate), 0);
+    if let Some(last) = padded.last_mut() {
+        *last ^= 0x80;
+    }
+    for block in padded.chunks(rate) {
+        for (i, byte) in block.iter().enumerate() {
+            state[i / 8] ^= u64::from(*byte) << (8 * (i % 8));
+        }
+        Keccak::new().with_f1600(|f| f(&mut state));
+    }
+    std::iter::repeat_with(move || {
+        let out: Vec<u8> = state.iter().flat_map(|word| word.to_le_bytes()).take(rate).collect();
+        Keccak::new().with_f1600(|f| f(&mut state));
+        out
+    })
+    .flatten()
+}
+
 /// The tag as the customization string. `hash` and `pair` also differ in cSHAKE's function name, so they never meet.
 #[rustfmt::skip]
 fn name(tag: Tag) -> &'static [u8] {

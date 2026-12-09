@@ -1167,3 +1167,36 @@ instances of a block (a link already names an instance and a word, so links acro
 gadgets do not change: they take their words through the layout's parts. The layout has to deal each
 kind's copies over the instances and turn each word into an instance and a word in it. No merge time is
 known until that is built and run.
+
+### Dealt over small instances, proved: the first measured figures, and where the time goes
+
+`layout::Dealt`: each kind's copies dealt over the `2^b` instances of a block in order; a word of the whole
+circuit becomes an instance and a word in it; the same links, now across instances
+(`Opening::dealt`, `Dealt::wiring`, `Opening::witness_dealt`). The gadgets are unchanged.
+
+The real proof's circuit above, dealt over 256 instances of 2^20 bits (341,248 products each), is proved
+and the proof checked (`FLOCK_PROVE_MERGE=1`). Measured on this PC:
+
+| | time |
+|---|---|
+| the circuit alone, no links | 0.35 s |
+| with its 240,733 links across the block | 56 s |
+| checking the proof | 0.6 to 0.7 s |
+
+So the circuit's own cost is what the bits promised (0.35 s for 2^28 bits), and nearly all the time is the
+links. The reason is in the prover's linear check (`lincheck/prover.rs`): for a block it builds two tables
+of one challenge-field element for every bit of the **block** (`comb` spread over the slots, and the
+witness lifted from bits), 2^28 elements of 40 bytes each here, and runs its product sumcheck over them.
+The prover was built for blocks of a few instances; a merge whose every part is linked to every other is
+one block the size of the whole.
+
+At the spend's opening (2^31 bits) this would be eight times the memory and time: not possible on this PC.
+What it rules out is this way of proving the links, not the circuits. The ways out, to be weighed next:
+
+1. a linear check that does not spread over the block: the circuit's part is the same for every instance
+   and can be folded over the slots as it is over blocks; the links' part is sparse (240,733 words of
+   4 million) and needs the witness only at linked words;
+2. or parts that do not share a block: each row's path and fold as its own small block, what crosses
+   between parts made public words and matched outside, at a cost in proof size and checking.
+
+No merge time for a payment is known until one of these is built.

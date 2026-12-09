@@ -11363,7 +11363,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..6e7895d 100644
+index 559d41f..fe0a9ee 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11467,7 +11467,7 @@ index 559d41f..6e7895d 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3790 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3795 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15219,10 +15219,15 @@ index 559d41f..6e7895d 100644
 +    let block = Batch::new(dealt.circuit(), dealt.log_block()).unwrap();
 +    assert!(wires(start).broken(&block, small.z()).is_none());
 +    assert!(wires(other).broken(&block, small.z()).is_some());
-+    std::eprintln!(
-+        "SIZE dealt {:?}",
-+        (dealt.circuit().k_log(), dealt.circuit().num_ands())
++    assert_eq!(
++        (dealt.circuit().k_log(), dealt.circuit().num_ands()),
++        (20, 341_248)
 +    );
++    // Proving it takes about a minute and 21 GB as the prover stands (its linear check is dense over a
++    // block): run only when asked, `FLOCK_PROVE_MERGE=1`.
++    if std::env::var_os("FLOCK_PROVE_MERGE").is_none() {
++        return;
++    }
 +    let (config, public) = (FlockConfig::default(), PublicPorts::default());
 +    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +    let (plain, _) = joined.witness_dealt(&dealt, &given(state, start, weight), &mut shown);

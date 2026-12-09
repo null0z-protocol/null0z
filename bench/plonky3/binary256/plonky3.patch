@@ -644,6 +644,19 @@ index 4013f6e..96886cf 100644
  pub(crate) use selected::*;
  #[cfg(all(
      target_arch = "x86_64",
+diff --git a/binary-pcs/Cargo.toml b/binary-pcs/Cargo.toml
+index c3ed500..0eda4b5 100644
+--- a/binary-pcs/Cargo.toml
++++ b/binary-pcs/Cargo.toml
+@@ -17,6 +17,8 @@ rand = { workspace = true, features = ["sys_rng"] }
+ [features]
+ parallel = ["p3-maybe-rayon/parallel"]
+ test-utils = []
++# Salt every Merkle leaf of the coin's preset (zero knowledge).
++salt = ["rand/sys_rng"]
+ 
+ [dependencies]
+ p3-air.workspace = true
 diff --git a/binary-pcs/src/fold.rs b/binary-pcs/src/fold.rs
 index 0689a40..a84990c 100644
 --- a/binary-pcs/src/fold.rs
@@ -682,10 +695,10 @@ index 143268c..5b4f895 100644
  pub use mixed_trace::{
      MixedTraceCommitment, MixedTraceData, MixedTracePcs, committed_shapes, coordinate_basis,
 diff --git a/binary-pcs/src/whir/preset.rs b/binary-pcs/src/whir/preset.rs
-index c5ba782..ea949d2 100644
+index c5ba782..f067b23 100644
 --- a/binary-pcs/src/whir/preset.rs
 +++ b/binary-pcs/src/whir/preset.rs
-@@ -62,3 +62,71 @@ pub mod keccak64 {
+@@ -62,3 +62,89 @@ pub mod keccak64 {
          })
      }
  }
@@ -713,6 +726,7 @@ index c5ba782..ea949d2 100644
 +    pub type Sponge = PaddingFreeSponge<KeccakF, 25, 17, 8>;
 +
 +    /// Merkle commitment to committed elements.
++    #[cfg(not(feature = "salt"))]
 +    pub type Mmcs = MerkleTreeMmcs<
 +        Val,
 +        u64,
@@ -720,6 +734,20 @@ index c5ba782..ea949d2 100644
 +        CompressionFunctionFromHasher<Sponge, 2, 8>,
 +        2,
 +        8,
++    >;
++
++    /// Merkle commitment to committed elements, each leaf hashed with 256 random bits of its own: an unopened
++    /// leaf's hash shows nothing of it.
++    #[cfg(feature = "salt")]
++    pub type Mmcs = p3_merkle_tree::MerkleTreeHidingMmcs<
++        Val,
++        u64,
++        SerializingHasher<Sponge>,
++        CompressionFunctionFromHasher<Sponge, 2, 8>,
++        rand::rngs::StdRng,
++        2,
++        8,
++        4,
 +    >;
 +
 +    /// The Fiat-Shamir sponge: SHAKE256 with 512-bit outputs.
@@ -753,6 +781,9 @@ index c5ba782..ea949d2 100644
 +                SerializingHasher::new(sponge),
 +                CompressionFunctionFromHasher::new(sponge),
 +                cap_height,
++                #[cfg(feature = "salt")]
++                rand::SeedableRng::try_from_rng(&mut rand::rngs::SysRng)
++                    .expect("the operating system gives randomness"),
 +            )
 +        })
 +    }
@@ -815,18 +846,38 @@ index c9db2b8..e8ff11a 100644
 +    EXTENSION_MULS[kind].fetch_add(1, core::sync::atomic::Ordering::Relaxed);
 +}
 diff --git a/flock/Cargo.toml b/flock/Cargo.toml
-index f1a8604..59016c1 100644
+index f1a8604..0785f25 100644
 --- a/flock/Cargo.toml
 +++ b/flock/Cargo.toml
-@@ -18,6 +18,8 @@ criterion.workspace = true
+@@ -18,6 +18,12 @@ criterion.workspace = true
  
  [features]
  parallel = ["p3-maybe-rayon/parallel"]
 +# Print what the verifier does (permutations, field multiplications) in `prove_hash`.
 +count = ["p3-keccak/count", "p3-binary-field/count"]
++# Fix the transcript's challenges, to test what a proof shows (`zk_rank`).
++blind = ["p3-keccak/blind"]
++# Salt every Merkle leaf (zero knowledge).
++salt = ["p3-binary-pcs/salt"]
  
  [dependencies]
  hex-literal.workspace = true
+@@ -40,10 +46,15 @@ tracing.workspace = true
+ [dev-dependencies]
+ p3-binary-field = { path = "../binary-field", features = ["test-utils"] }
+ 
++p3-commit.workspace = true
++p3-matrix.workspace = true
++
+ blake2.workspace = true
+ blake3.workspace = true
+ postcard = { workspace = true, features = ["alloc"] }
+ proptest.workspace = true
++serde_json.workspace = true
++p3-whir.workspace = true
+ rand = { workspace = true, features = ["std_rng"] }
+ sha2.workspace = true
+ tiny-keccak = { workspace = true, features = ["keccak"] }
 diff --git a/flock/benches/lincheck.rs b/flock/benches/lincheck.rs
 index 30a1fd5..684c37b 100644
 --- a/flock/benches/lincheck.rs
@@ -905,10 +956,10 @@ index e7855b5..568c03e 100644
  
  fn bench_zerocheck(c: &mut Criterion) {
 diff --git a/flock/examples/prove_hash.rs b/flock/examples/prove_hash.rs
-index 3fc892a..eb53472 100644
+index 3fc892a..54d9496 100644
 --- a/flock/examples/prove_hash.rs
 +++ b/flock/examples/prove_hash.rs
-@@ -8,12 +8,19 @@
+@@ -8,12 +8,20 @@
  
  use std::time::{Duration, Instant};
  
@@ -917,6 +968,7 @@ index 3fc892a..eb53472 100644
  use p3_flock::gadgets::blake3::Blake3Compress;
  use p3_flock::gadgets::keccak::KeccakF1600;
 +use p3_flock::gadgets::keccak_rounds::{KeccakRounds, ROUNDS};
++use p3_flock::gadgets::merkle::{self, MerklePath};
 +use p3_flock::gadgets::mul64::{Mul64, SLOTS};
 +use p3_flock::gadgets::mul320::Mul320;
  use p3_flock::gadgets::sha256::Sha256Compress;
@@ -930,7 +982,7 @@ index 3fc892a..eb53472 100644
  use rand::rngs::SmallRng;
  use rand::{Rng, RngExt, SeedableRng};
  use tracing_forest::ForestLayer;
-@@ -34,7 +41,7 @@ pub static malloc_conf: &[u8] = b"dirty_decay_ms:-1,thp:always,metadata_thp:alwa
+@@ -34,7 +42,7 @@ pub static malloc_conf: &[u8] = b"dirty_decay_ms:-1,thp:always,metadata_thp:alwa
  
  /// A fresh sponge.
  fn sponge() -> FlockChallenger {
@@ -939,7 +991,7 @@ index 3fc892a..eb53472 100644
  }
  
  /// Median of a run.
-@@ -55,7 +62,12 @@ fn run<G: Gadget + Sync>(
+@@ -55,7 +63,12 @@ fn run<G: Gadget + Sync>(
      let rows: Vec<G> = (0..1usize << log_n).map(|_| random(&mut rng)).collect();
      let circuit = G::circuit();
      let batch = Batch::new(&circuit, log_n).expect("a batch the zerocheck takes");
@@ -953,7 +1005,7 @@ index 3fc892a..eb53472 100644
      let (mut wit, mut pro, mut ver) = (vec![], vec![], vec![]);
      let mut size = 0;
      let mut statement = PublicPorts::default();
-@@ -89,9 +101,21 @@ fn run<G: Gadget + Sync>(
+@@ -89,9 +102,21 @@ fn run<G: Gadget + Sync>(
          let proof = prove(&config, &batch, &statement, witness, &mut sponge()).expect("prove");
          pro.push(t.elapsed());
  
@@ -975,7 +1027,7 @@ index 3fc892a..eb53472 100644
          size = postcard_len(&proof);
      }
      let (w, p, v) = (median(wit), median(pro), median(ver));
-@@ -111,6 +135,243 @@ fn run<G: Gadget + Sync>(
+@@ -111,6 +136,270 @@ fn run<G: Gadget + Sync>(
      );
  }
  
@@ -1129,6 +1181,33 @@ index 3fc892a..eb53472 100644
 +    measure("mixed", log_blocks, 0, runs, &circuit, witness, links);
 +}
 +
++/// Time Merkle paths of `2^LEVELS` levels of the commitment's tree, one path an instance, on random siblings.
++fn paths(log_paths: usize, runs: usize) {
++    let log_levels: usize = std::env::var("LEVELS")
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(4);
++    let circuit = merkle::circuit(log_levels);
++    let mut rng = SmallRng::seed_from_u64(0xF10C);
++    let made: Vec<MerklePath> = (0..1usize << log_paths)
++        .map(|_| MerklePath {
++            leaf: rng.random(),
++            index: rng.next_u64() as usize,
++            siblings: (0..1 << log_levels).map(|_| rng.random()).collect(),
++        })
++        .collect();
++    let links = merkle::links(&circuit, 0);
++    measure(
++        "merkle paths",
++        log_paths,
++        0,
++        runs,
++        &circuit,
++        || merkle::witness(&circuit, &made),
++        links,
++    );
++}
++
 +/// Time the plain and the wired proof of a witness in blocks of `2^log_block` under `links`.
 +fn measure(
 +    name: &str,
@@ -1219,7 +1298,7 @@ index 3fc892a..eb53472 100644
  /// Serialized proof size in bytes.
  fn postcard_len(proof: &p3_flock::FlockProof) -> usize {
      postcard::to_allocvec(proof).expect("serialize").len()
-@@ -152,6 +413,77 @@ fn main() {
+@@ -152,6 +441,78 @@ fn main() {
          "keccak" => run("keccak", log_n, runs, public, |rng| {
              KeccakF1600(core::array::from_fn(|_| rng.next_u64()))
          }),
@@ -1272,6 +1351,7 @@ index 3fc892a..eb53472 100644
 +            );
 +        }
 +        "mixed" => mixed(log_n, runs),
++        "merkle" => paths(log_n, runs),
 +        "chainkeccak" => run_chain(
 +            "keccak",
 +            log_n,
@@ -1573,21 +1653,22 @@ index f8d239f..a55615d 100644
      /// One instance's `A z` and `B z`, computed on lanes.
      fn rows(&self, az: &mut [u64], bz: &mut [u64]) {
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..8f385bc 100644
+index 4fa6cf8..c55a1ef 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -6,6 +6,9 @@ mod arx;
+@@ -6,6 +6,10 @@ mod arx;
  pub mod blake2s;
  pub mod blake3;
  pub mod keccak;
 +pub mod keccak_rounds;
++pub mod merkle;
 +pub mod mul320;
 +pub mod mul64;
  mod rows;
  pub mod sha256;
  
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..682a041 100644
+index 559d41f..8420653 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -1599,17 +1680,18 @@ index 559d41f..682a041 100644
  use proptest::prelude::*;
  use rand::rngs::SmallRng;
  use rand::{Rng, RngExt, SeedableRng};
-@@ -16,6 +16,9 @@ use super::arx::{G_LANES, IV};
+@@ -16,6 +16,10 @@ use super::arx::{G_LANES, IV};
  use super::blake2s::{Blake2sCompress, SIGMA};
  use super::blake3::{Blake3Compress, MSG_PERMUTATION};
  use super::keccak::KeccakF1600;
 +use super::keccak_rounds::{KeccakRounds, ROUNDS};
++use super::merkle::{self, MerkleNode, MerklePath};
 +use super::mul64::Mul64;
 +use super::mul320::Mul320;
  use super::sha256::Sha256Compress;
  use crate::tests::satisfies;
  use crate::zerocheck::MIN_LOG_N;
-@@ -598,7 +601,7 @@ fn keccak_matches_the_xkcp_intermediate_values() {
+@@ -598,7 +602,7 @@ fn keccak_matches_the_xkcp_intermediate_values() {
  
  /// A fresh sponge.
  fn sponge() -> FlockChallenger {
@@ -1618,7 +1700,7 @@ index 559d41f..682a041 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +946,69 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,151 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -1688,8 +1770,90 @@ index 559d41f..682a041 100644
 +        assert_eq!(Mul64::product(&products), mul320_reference(&m));
 +    }
 +}
++
++#[test]
++fn paths_of_the_commitment_tree_prove_and_end_at_its_root() {
++    use p3_binary_field::Poly64;
++    use p3_binary_pcs::whir::preset::keccak320;
++    use p3_commit::Mmcs;
++    use p3_keccak::KeccakF;
++    use p3_matrix::dense::RowMajorMatrix;
++    use p3_symmetric::{CompressionFunctionFromHasher, Permutation, SerializingHasher};
++
++    use crate::{Wiring, prove_wired, verify_wired};
++
++    const LOG_LEVELS: usize = 2;
++    let node = MerkleNode::circuit();
++    assert_eq!(node.num_ands(), 512);
++
++    // The tree the witness commitment builds, over sixteen leaves of three words.
++    let sponge = keccak320::Sponge::new(KeccakF {});
++    let mmcs = keccak320::Mmcs::new(
++        SerializingHasher::new(sponge),
++        CompressionFunctionFromHasher::new(sponge),
++        0,
++    );
++    let mut rng = SmallRng::seed_from_u64(0x3E);
++    let leaves: Vec<Poly64> = (0..3 << (1 << LOG_LEVELS))
++        .map(|_| Poly64::new(rng.next_u64()))
++        .collect();
++    let (commitment, data) = mmcs.commit_matrix(RowMajorMatrix::new(leaves, 3));
++    let root = commitment.roots()[0];
++    let mut paths: Vec<MerklePath> = [0, 5, 10, 15]
++        .into_iter()
++        .map(|index| {
++            let opening = mmcs.open_batch(index, &data);
++            // A leaf of at most seventeen words is hashed by one permutation over them and zeros.
++            let mut state = [0u64; 25];
++            for (lane, value) in state.iter_mut().zip(&opening.opened_values[0]) {
++                *lane = value.to_bits();
++            }
++            KeccakF {}.permute_mut(&mut state);
++            MerklePath {
++                leaf: core::array::from_fn(|i| state[i]),
++                index,
++                siblings: opening.opening_proof,
++            }
++        })
++        .collect();
++
++    let circuit = merkle::circuit(LOG_LEVELS);
++    let words = (1 << circuit.k_log()) / 64;
++    let roots = |witness: &Witness| -> Vec<Vec<u64>> {
++        witness
++            .z()
++            .chunks(words)
++            .map(|path| path[merkle::root_words(&circuit)].to_vec())
++            .collect()
++    };
++    let witness = merkle::witness(&circuit, &paths);
++    assert!(roots(&witness).iter().all(|r| r[..] == root));
++
++    let batch = Batch::new(&circuit, 2).unwrap();
++    let wiring = Wiring::new(0, merkle::links(&circuit, 0));
++    let (config, public) = (FlockConfig::default(), PublicPorts::default());
++    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
++    let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
++    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++
++    // An index bit turned after the fact leaves the children out of order: refused.
++    let mut forged = merkle::witness(&circuit, &paths);
++    let bit = node.port(Port::Input(2)).unwrap().start;
++    forged.tables_mut()[0][circuit.parts()[1].word(1, bit)] ^= 1;
++    let refused = prove_wired(&config, &batch, &public, &wiring, forged, &mut sponge())
++        .map_or(true, |proof| {
++            verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).is_err()
++        });
++    assert!(refused);
++
++    // Another sibling, or the other side, ends at another root.
++    paths[1].siblings[2][0] ^= 1;
++    paths[2].index ^= 4;
++    let other = roots(&merkle::witness(&circuit, &paths));
++    assert!(other[0][..] == root && other[1][..] != root && other[2][..] != root);
++}
 diff --git a/flock/src/lib.rs b/flock/src/lib.rs
-index a100f24..4c77e43 100644
+index a100f24..bb5ce73 100644
 --- a/flock/src/lib.rs
 +++ b/flock/src/lib.rs
 @@ -7,7 +7,7 @@
@@ -1701,7 +1865,7 @@ index a100f24..4c77e43 100644
  extern crate std;
  
  mod batch;
-@@ -25,6 +25,7 @@ mod prover;
+@@ -25,26 +25,30 @@ mod prover;
  mod skip;
  mod stream;
  mod verifier;
@@ -1709,8 +1873,10 @@ index a100f24..4c77e43 100644
  mod witness;
  pub mod zerocheck;
  
-@@ -32,19 +33,20 @@ pub mod zerocheck;
+ #[cfg(test)]
  mod tests;
++#[cfg(all(test, feature = "blind"))]
++mod zk_rank;
  
  pub use batch::{Batch, BatchError};
 -pub use circuit::{Builder, Circuit, Port, Wire, Word};
@@ -4962,16 +5128,18 @@ index 57bdcf9..47ff288 100644
  p3-baby-bear = { path = "../baby-bear" }
  p3-binary-field = { path = "../binary-field" }
 diff --git a/keccak/Cargo.toml b/keccak/Cargo.toml
-index 284afdc..75b3df9 100644
+index 284afdc..14c2b65 100644
 --- a/keccak/Cargo.toml
 +++ b/keccak/Cargo.toml
-@@ -17,11 +17,15 @@ criterion.workspace = true
+@@ -17,11 +17,17 @@ criterion.workspace = true
  [target.'cfg(target_arch = "x86_64")'.dependencies]
  cpufeatures.workspace = true
  
 +[features]
 +# Count scalar permutations, to size a verifier circuit.
 +count = []
++# Fix the transcript's challenges, to test what a proof shows.
++blind = []
 +
  [dependencies]
  p3-symmetric.workspace = true
@@ -4983,7 +5151,7 @@ index 284afdc..75b3df9 100644
  [dev-dependencies]
  p3-field = { path = "../field" }
 diff --git a/keccak/src/lib.rs b/keccak/src/lib.rs
-index 96583e3..7a766e8 100644
+index 96583e3..10695e4 100644
 --- a/keccak/src/lib.rs
 +++ b/keccak/src/lib.rs
 @@ -6,7 +6,7 @@
@@ -4995,13 +5163,25 @@ index 96583e3..7a766e8 100644
  
  mod batch;
  
-@@ -94,12 +94,25 @@ mod fallback;
+@@ -94,12 +94,37 @@ mod fallback;
  )))]
  pub use fallback::*;
  
 +/// Scalar Keccak-f permutations run so far (Merkle checks and SHAKE256), for sizing a verifier circuit.
 +#[cfg(feature = "count")]
 +pub static PERMUTATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++
++/// When not zero, SHAKE256 forgets its input and gives the hash of this counter, which it then steps: a
++/// transcript whose challenges do not depend on the prover's messages, for tests of what a proof shows.
++#[cfg(feature = "blind")]
++pub static BLIND: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
++
++#[cfg(feature = "blind")]
++fn blind() -> Option<[u8; 64]> {
++    use core::sync::atomic::Ordering::Relaxed;
++    (BLIND.load(Relaxed) != 0)
++        .then(|| finalize_iter(Shake::v256(), BLIND.fetch_add(1, Relaxed).to_le_bytes()))
++}
 +
 +/// Add `n` to the count.
 +#[inline(always)]
@@ -5021,7 +5201,7 @@ index 96583e3..7a766e8 100644
          keccakf(input);
      }
  }
-@@ -125,26 +138,29 @@ impl CryptographicPermutation<[u8; 200]> for KeccakF {}
+@@ -125,26 +150,29 @@ impl CryptographicPermutation<[u8; 200]> for KeccakF {}
  
  /// Feed a byte stream to a one-message sponge and return its 256-bit digest.
  #[inline]
@@ -5056,7 +5236,7 @@ index 96583e3..7a766e8 100644
      sponge.finalize(&mut output);
      output
  }
-@@ -176,6 +192,33 @@ impl CryptographicHasher<u8, [u8; 32]> for Keccak256Hash {
+@@ -176,6 +204,42 @@ impl CryptographicHasher<u8, [u8; 32]> for Keccak256Hash {
      }
  }
  
@@ -5070,6 +5250,11 @@ index 96583e3..7a766e8 100644
 +    where
 +        I: IntoIterator<Item = u8>,
 +    {
++        #[cfg(feature = "blind")]
++        if let Some(out) = blind() {
++            input.into_iter().for_each(drop);
++            return out;
++        }
 +        let mut len = 0;
 +        let out = finalize_iter(Shake::v256(), input.into_iter().inspect(|_| len += 1));
 +        tally(len / 136 + 1);
@@ -5080,6 +5265,10 @@ index 96583e3..7a766e8 100644
 +    where
 +        I: IntoIterator<Item = &'a [u8]>,
 +    {
++        #[cfg(feature = "blind")]
++        if let Some(out) = blind() {
++            return out;
++        }
 +        let mut len = 0;
 +        let out = finalize_slices(Shake::v256(), input.into_iter().inspect(|s| len += s.len()));
 +        tally(len / 136 + 1);
@@ -5090,7 +5279,7 @@ index 96583e3..7a766e8 100644
  /// The SHA3-256 hash function of [FIPS 202](https://doi.org/10.6028/NIST.FIPS.202).
  ///
  /// It runs the same sponge as Keccak-256, at the same cost.
-@@ -431,6 +474,22 @@ mod tests {
+@@ -431,6 +495,22 @@ mod tests {
              }
          }
  

@@ -39,6 +39,11 @@ Programs behind `docs/benchmarks.md`. They live inside a Plonky3 checkout to use
   `composite.rs` -> `Plonky3/flock/src/circuit/`: several kinds of instance in one circuit, sharing a constant
   (`docs/recursion.md`, "Two kinds of instance in one proof"): `prove_hash mixed 11`, `MULS` sets the
   multiplications per block as a power of two (at most 2).
+  `zk_rank.rs` -> `Plonky3/flock/src/`: the hiding test of `docs/zero-knowledge-binary.md` (the patch adds the
+  `blind` feature it needs, which fixes the transcript's challenges, and `salt`, the hiding tree with 256 random
+  bits a leaf). `cargo test --release -p p3-flock --features blind zk_rank -- --nocapture`; env `PAD GATES LOGN
+  SEC FOLD`, and `ONLY`, a bit mask of the view's sections, which keeps a run to minutes. Salted sizes:
+  `--features parallel,salt` on `prove_hash`.
   `--features parallel,count` on `prove_hash` and on `coin_count` also prints the verifier's permutations and field
   multiplications (the patch adds the counters to `keccak`, `binary-field` and `field`).
 

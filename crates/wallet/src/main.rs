@@ -26,6 +26,18 @@
 //! - `wallet check <node> <file> [address file]` needs no words: it reads the chain for each disclosure in the
 //!   file and says whether the chain holds that payment, and whether it paid the address given.
 //!
+//! - `wallet channel-open <store> <node> <file> <amount> <blocks> <channel file>` opens a channel in the
+//!   transparent pool to the transparent address in the file: it pays that much, in the open, to an address the
+//!   two wallets sign for together, and writes the channel to hand the receiver. After that many blocks the coins
+//!   are this wallet's alone again.
+//! - `wallet channel-pay <channel file> <total> <payment file>` pays in the channel: it writes the payer's word
+//!   that the receiver has `total` of the channel so far. Nothing goes to the chain, so it takes no time.
+//! - `wallet channel-check <node> <channel file> [payment file]` is the receiver's: it says whether the chain
+//!   holds the channel, unspent and paying this wallet, and whether the payment is good.
+//! - `wallet channel-close <node> <channel file> <payment file>` is the receiver's: it sends the chain the last
+//!   payment, which pays the receiver its total and the payer the rest. It must be mined before the channel ends.
+//! - `wallet channel-refund <node> <channel file>` is the payer's, once the channel has ended with no close.
+//!
 //! `<node>` is one network address or several with commas between: each is asked for the chain, and the wallet
 //! takes the one with the most work, as a node does. One honest node among them is enough to see the real chain.
 //!
@@ -34,6 +46,7 @@
 //! is not the one it followed. The wallet checks each header's proof of work (which takes 256 MB) and watches
 //! addresses 0 to 3 of each kind.
 
+use channel::public::Channel;
 use hash::Digest;
 use keys::Seed;
 use std::io::{self, Error, ErrorKind, Read};
@@ -52,8 +65,20 @@ const ADDRESSES: u32 = 4;
 /// How long the node may take over one message.
 const WAIT: Duration = Duration::from_secs(60);
 /// The commands that follow a node's chain with the wallet's words.
-const FOLLOWING: [&str; 11] =
-    ["balance", "received", "sent", "pay", "unshield", "shield", "save", "take", "renew", "disclose", "report"];
+const FOLLOWING: [&str; 12] = [
+    "balance",
+    "received",
+    "sent",
+    "pay",
+    "unshield",
+    "shield",
+    "save",
+    "take",
+    "renew",
+    "disclose",
+    "report",
+    "channel-open",
+];
 
 fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -64,6 +89,30 @@ fn main() -> io::Result<()> {
             println!("{}", wallet::t_text(&keys::t_address(&keys::transparent(&*seed()?, number(index)?))));
         }
         ["check", node, file, address @ ..] if address.len() <= 1 => check(node, file, address.first().copied())?,
+        ["channel-pay", channel, total, file] => {
+            let (seed, channel) = (seed()?, channel_in(channel)?);
+            let signed = channel.pay(&own(&seed, &channel.payer())?, units(total)?, *random()?);
+            let signed = signed.ok_or_else(|| Error::other("more than the channel holds less the fee"))?;
+            std::fs::write(file, wallet::payment_text(units(total)?, &signed))?;
+        }
+        ["channel-check", node, channel, payment @ ..] if payment.len() <= 1 => {
+            channel_check(node, &channel_in(channel)?, payment.first().copied())?;
+        }
+        ["channel-close", node, channel, payment] => {
+            let (seed, channel, (total, signed)) = (seed()?, channel_in(channel)?, payment_in(payment)?);
+            if !channel.paid(total, &signed) {
+                return Err(Error::other("the payment is not the payer's word for that total"));
+            }
+            let tx = channel.closed(total, signed, &own(&seed, &channel.receiver)?, *random()?);
+            connect(node)?.send(tx.ok_or(ErrorKind::InvalidInput)?)?;
+            println!("sent; {} is this wallet's in the open once it is mined: shield it", coins(total));
+        }
+        ["channel-refund", node, channel] => {
+            let (seed, channel) = (seed()?, channel_in(channel)?);
+            let tx = channel.refund(&own(&seed, &channel.payer())?, *random()?).ok_or(ErrorKind::InvalidInput)?;
+            connect(node)?.send(tx)?;
+            println!("sent; a node takes it from block {} on, if the channel was not closed", channel.height);
+        }
         [command, store, node, rest @ ..] if FOLLOWING.contains(command) => {
             let (seed, store) = (seed()?, Path::new(store));
             let followed = chain(&seed, store, node)?;
@@ -84,7 +133,10 @@ fn usage<T>() -> io::Result<T> {
          wallet pay <store> <node> <file> <amount> [memo] | unshield <store> <node> <file> <amount>\n       \
          wallet pay <store> <node> <list file>\n       \
          wallet save <store> <node> <backup address file> <amount> | renew <store> <node> <backup address file> <place>\n       \
-         wallet take | disclose <store> <node> <place>"
+         wallet take | disclose <store> <node> <place>\n       \
+         wallet channel-open <store> <node> <address file> <amount> <blocks> <channel file>\n       \
+         wallet channel-pay <channel file> <total> <payment file> | channel-check <node> <channel file> [payment file]\n       \
+         wallet channel-close <node> <channel file> <payment file> | channel-refund <node> <channel file>"
     );
     Err(ErrorKind::InvalidInput.into())
 }
@@ -215,10 +267,14 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
             (amount, owner)
         }
         ("unshield", [file, amount]) => {
-            let t_addr = wallet::t_parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?;
-            let amount = units(amount)?;
-            t_to.push(TOutput { value: amount, t_addr });
-            (amount, t_addr)
+            t_to.push(TOutput { value: units(amount)?, t_addr: t_address(file)? });
+            (t_to[0].value, t_to[0].t_addr)
+        }
+        ("channel-open", [file, amount, blocks, _]) => {
+            let (receiver, payer) = (t_address(file)?, ledger.t_addrs.first().ok_or(ErrorKind::Other)?);
+            let t_addr = keys::t_shared(payer, &receiver, height.saturating_add(number(blocks)?));
+            t_to.push(TOutput { value: units(amount)?, t_addr });
+            (t_to[0].value, t_addr)
         }
         ("shield", []) => {
             // A second shielding would spend the same public coins, and the node would refuse it. A saving waiting
@@ -250,6 +306,10 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
         .ok_or_else(|| Error::other("the coins do not make this payment"))?;
     // What a shielding moves is what is left of the public coins once the fee is paid.
     let amount = if public.is_empty() { amount } else { amount.saturating_sub(fee) };
+    if let ("channel-open", [file, _, blocks, channel]) = (command, rest) {
+        // The channel is written before the payment is sent: without it the coins wait for the refund.
+        opened(seed, &tx, &owner, t_address(file)?, height.saturating_add(number(blocks)?), channel)?;
+    }
     println!("paying {} and a fee of {}; proving", wallet::coins(amount), wallet::coins(fee));
     let (spent, at) = (tx.nullifiers.clone(), height);
     let paid = Paid { nullifier: spent[0], owner, amount, fee, at, mined: None, memo };
@@ -260,17 +320,42 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     });
     let paid: Vec<Paid> = if to.len() > 1 { each.collect() } else { vec![paid] };
     node.send(wallet::prove(tx, t_in, &witness))?;
-    // The store is of an earlier block, or of none yet; it learns of the payment so the next run leaves
-    // these notes alone and lists it.
+    remember(seed, store, saved, &ledger.t_addrs, spent.into_iter().map(|nullifier| (nullifier, at)), paid)?;
+    println!("sent; the balance shows it once it is mined");
+    Ok(())
+}
+
+/// Tells the store of a payment sent, so that the next run leaves its notes alone and lists it. The store is of
+/// an earlier block, or of none yet.
+fn remember(
+    seed: &Seed,
+    store: &Path,
+    saved: Option<Zeroizing<Vec<u8>>>,
+    t_addrs: &[Digest],
+    sent: impl Iterator<Item = (Digest, u64)>,
+    paid: Vec<Paid>,
+) -> io::Result<()> {
     let viewer = || Viewer::new(seed, ADDRESSES);
     let kept = saved.and_then(|saved| Ledger::decode(viewer(), &saved));
     let mut kept = kept.unwrap_or_else(|| Ledger::new(viewer()));
-    kept.t_addrs.clone_from(&ledger.t_addrs);
-    kept.sent.extend(spent.into_iter().map(|nullifier| (nullifier, at)));
+    kept.t_addrs = t_addrs.to_vec();
+    kept.sent.extend(sent);
     kept.paid.extend(paid);
-    save(seed, store, &kept.encode())?;
-    println!("sent; the balance shows it once it is mined");
-    Ok(())
+    save(seed, store, &kept.encode())
+}
+
+/// Writes in `file` the channel that `tx` opens: its output to `t_addr`, shared by the wallet's transparent
+/// address 0 and `receiver` until `height`.
+fn opened(seed: &Seed, tx: &tx::Tx, t_addr: &Digest, receiver: Digest, height: u64, file: &str) -> io::Result<()> {
+    let (out, keys) = ((0u32..).zip(&tx.t_outputs).find(|(_, out)| out.t_addr == *t_addr), keys::transparent(seed, 0));
+    let (index, value) = out.map(|(index, out)| (index, out.value)).ok_or(ErrorKind::Other)?;
+    let (key, other) = (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(&keys));
+    std::fs::write(file, wallet::channel_text(&Channel { tx: tx.id(), index, value, key, other, receiver, height }))
+}
+
+/// The transparent address whose text is in `file`.
+fn t_address(file: &str) -> io::Result<Digest> {
+    Ok(wallet::t_parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
 }
 
 /// Reads the chain of the node at `node` for the payments the disclosures in `file` show, one a line, and says
@@ -293,6 +378,48 @@ fn check(node: &str, file: &str, address: Option<&str>) -> io::Result<()> {
     }
     println!("read to block {}", ledger.end.height);
     Ok(())
+}
+
+/// Says, for the receiver whose words are on standard input, whether the chain of the node at `node` holds
+/// `channel` unspent, and whether the payment in `payment` is the payer's word for its total.
+fn channel_check(node: &str, channel: &Channel, payment: Option<&str>) -> io::Result<()> {
+    own(&*seed()?, &channel.receiver)?;
+    // No wallet's notes are looked for, only the channel's output.
+    let mut ledger = Ledger::new(Viewer::new(&[0; 32], 0));
+    ledger.t_addrs = vec![channel.address()];
+    let (ledger, _, settled) = follow(ledger, false, node, randomx::work())?;
+    let holds = |ledger: &Ledger| {
+        ledger.public.iter().any(|coin| (coin.tx, coin.index, coin.value) == (channel.tx, channel.index, channel.value))
+    };
+    let settled = settled.and_then(|settled| Ledger::decode(Viewer::new(&[0; 32], 0), &settled));
+    let (height, ends) = (ledger.end.height, channel.height);
+    match (holds(&ledger), settled.as_ref().is_some_and(holds)) {
+        (false, _) => println!("the chain does not hold this channel unspent at block {height}: take no payment"),
+        (true, false) => println!("the channel is on the chain but not yet {} blocks deep: wait", wallet::SETTLED),
+        (true, true) => println!("the channel holds {} for this wallet to block {ends}", coins(channel.value)),
+    }
+    if let Some(payment) = payment {
+        let (total, signed) = payment_in(payment)?;
+        let good = if channel.paid(total, &signed) { "good" } else { "NOT the payer's word" };
+        println!("the payment of {} in all is {good}; close before block {ends} (now {height})", coins(total));
+    }
+    Ok(())
+}
+
+/// The channel whose text is in `file`.
+fn channel_in(file: &str) -> io::Result<Channel> {
+    Ok(wallet::channel_parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
+}
+
+/// The payment in a channel whose text is in `file`: the total and the payer's signature.
+fn payment_in(file: &str) -> io::Result<(u64, [u8; keys::T_SIGNATURE])> {
+    Ok(wallet::payment_parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
+}
+
+/// The keys of the watched transparent address `t_addr`, which is slow.
+fn own(seed: &Seed, t_addr: &Digest) -> io::Result<keys::Spend> {
+    let keys = (0..ADDRESSES).map(|index| keys::transparent(seed, index)).find(|keys| keys::t_address(keys) == *t_addr);
+    keys.ok_or_else(|| Error::other("the channel is not this wallet's"))
 }
 
 /// A number written as an argument.
@@ -384,10 +511,7 @@ fn follow(
     at: &str,
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
 ) -> io::Result<Followed> {
-    let stream = TcpStream::connect(at)?;
-    stream.set_read_timeout(Some(WAIT))?;
-    stream.set_write_timeout(Some(WAIT))?;
-    let mut node = Node::connect(stream, *random()?)?;
+    let mut node = connect(at)?;
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let mut settled = node.follow(&mut ledger, now, &work);
     if stored && settled.as_ref().is_err_and(|e| e.kind() == ErrorKind::InvalidData) {
@@ -396,6 +520,14 @@ fn follow(
         settled = node.follow(&mut ledger, now, &work);
     }
     Ok((ledger, node, settled?))
+}
+
+/// The link to the node at `at`.
+fn connect(at: &str) -> io::Result<Node<TcpStream>> {
+    let stream = TcpStream::connect(at)?;
+    stream.set_read_timeout(Some(WAIT))?;
+    stream.set_write_timeout(Some(WAIT))?;
+    Node::connect(stream, *random()?)
 }
 
 /// Fresh bytes from the operating system.

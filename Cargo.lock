@@ -1809,6 +1809,7 @@ dependencies = [
  "aes-gcm",
  "bip39",
  "chain",
+ "channel",
  "coinbase",
  "getrandom",
  "hash",

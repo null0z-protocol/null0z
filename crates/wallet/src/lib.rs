@@ -10,6 +10,7 @@ use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
 use bip39::Mnemonic;
 use chain::End;
+use channel::public::{CHANNEL, Channel};
 use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed};
@@ -894,6 +895,33 @@ pub fn t_text(t_addr: &Digest) -> String {
 #[must_use]
 pub fn t_parse(text: &str) -> Option<Digest> {
     decoded('t', 64, text)?.try_into().ok()
+}
+
+/// A channel in the transparent pool as text, for its payer to hand its receiver: `c`, then the channel and a
+/// checksum in hex. Nothing in it is secret.
+#[must_use]
+pub fn channel_text(channel: &Channel) -> String {
+    coded('c', &channel.encode())
+}
+
+/// The channel in `text`, or `None` if it is not one or its checksum fails.
+#[must_use]
+pub fn channel_parse(text: &str) -> Option<Channel> {
+    Channel::decode(&decoded('c', CHANNEL, text)?)
+}
+
+/// A payment in a channel as text: `p`, then the total paid so far, the payer's signature and a checksum in hex.
+#[must_use]
+pub fn payment_text(total: u64, signature: &[u8; keys::T_SIGNATURE]) -> String {
+    coded('p', &[&total.to_le_bytes()[..], signature].concat())
+}
+
+/// The total and the signature in `text`, or `None` if it is not a payment or its checksum fails.
+#[must_use]
+pub fn payment_parse(text: &str) -> Option<(u64, [u8; keys::T_SIGNATURE])> {
+    let bytes = decoded('p', 8 + keys::T_SIGNATURE, text)?;
+    let b = &mut &bytes[..];
+    Some((u64::from_le_bytes(*take(b)?), *take(b)?))
 }
 
 /// `kind`, then `bytes` and their checksum in hex.

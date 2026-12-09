@@ -6,7 +6,10 @@
 
 use hash::Digest;
 use keys::{Spend, T_KEY, T_SIGNATURE};
-use tx::{Shared, TInput, TOutput, Tx};
+use tx::{Shared, TInput, TOutput, Tx, take};
+
+/// Bytes of a channel as [`Channel::encode`] writes it.
+pub const CHANNEL: usize = 64 + 4 + 8 + T_KEY + 64 + 64 + 8;
 
 /// What both ends know of an open channel.
 pub struct Channel {
@@ -27,8 +30,25 @@ pub struct Channel {
 }
 
 impl Channel {
+    /// The channel as bytes, for the payer to hand the receiver. Nothing in it is secret.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let (index, value, height) = (self.index.to_le_bytes(), self.value.to_le_bytes(), self.height.to_le_bytes());
+        [&self.tx[..], &index, &value, &self.key, &self.other, &self.receiver, &height].concat()
+    }
+
+    /// The channel [`Channel::encode`] wrote, or `None` if the bytes are not one.
+    #[must_use]
+    pub fn decode(mut b: &[u8]) -> Option<Channel> {
+        let b = &mut b;
+        let (tx, index, value) = (*take(b)?, u32::from_le_bytes(*take(b)?), u64::from_le_bytes(*take(b)?));
+        let (key, other, receiver, height) = (*take(b)?, *take(b)?, *take(b)?, u64::from_le_bytes(*take(b)?));
+        b.is_empty().then_some(Channel { tx, index, value, key, other, receiver, height })
+    }
+
     /// The payer's own address, which the change of a close and a refund go to.
-    fn payer(&self) -> Digest {
+    #[must_use]
+    pub fn payer(&self) -> Digest {
         keys::t_addr(&self.key, &self.other)
     }
 
@@ -123,6 +143,9 @@ mod tests {
         let (channel, payer, receiver) = open();
         let payment = channel.pay(&payer, 700, [6; 32]).unwrap();
         assert!(channel.paid(700, &payment) && !channel.paid(701, &payment), "for that total and no other");
+        let bytes = channel.encode();
+        assert!(bytes.len() == CHANNEL && Channel::decode(&bytes).unwrap().address() == channel.address());
+        assert!(Channel::decode(&bytes[1..]).is_none());
         let tx = channel.closed(700, payment, &receiver, [7; 32]).unwrap();
         assert!(spends(&channel, &tx) && tx.t_outputs[0].value == 700 && tx.t_outputs[0].t_addr == channel.receiver);
         assert!(channel.pay(&payer, VALUE, [6; 32]).is_none(), "no more than the channel holds less the fee");

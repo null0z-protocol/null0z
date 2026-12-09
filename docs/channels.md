@@ -104,8 +104,13 @@ channel's whole life. The cost is privacy: the channel's size, when it opened an
 public, and the two addresses are tied together. The payments inside it are seen by nobody else. Coins paid out
 are shielded afterwards like any transparent coins.
 
-Code: `crates/channel/src/public.rs` (`pay`, `paid`, `closed`, `refund`). Not built: the wallet commands, the
-messages over the link, a hub's third output (which needs a hash-locked transparent output: one more rule).
+Code: `crates/channel/src/public.rs` (`pay`, `paid`, `closed`, `refund`) and the wallet's `channel-open`,
+`channel-pay`, `channel-check`, `channel-close` and `channel-refund` (`running.md`). The wallet opens a channel
+from its notes, as `unshield` pays, so opening takes one proof and does not show where the coins came from. The
+two wallets pass the channel and each payment as files. `channel-check` reads the whole chain each time.
+
+Not built: passing those files over the link, the wallet keeping its channels and totals itself, a hub's third
+output (which needs a hash-locked transparent output: one more rule).
 
 ## Both ways, and through a hub
 

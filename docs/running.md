@@ -71,6 +71,11 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet public-address <index>` | A transparent address, for coins held in the open |
 | `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open |
 | `wallet shield <store> <node>` | Moves every public coin of the wallet into a private note |
+| `wallet channel-open <store> <node> <address file> <amount> <blocks> <channel file>` | Opens a payment channel to that transparent address, in the open, for that many blocks, and writes the channel file to hand the receiver |
+| `wallet channel-pay <channel file> <total> <payment file>` | Pays in the channel at once, with nothing sent to the chain: `total` is all the receiver has been paid so far. Hand the receiver the payment file |
+| `wallet channel-check <node> <channel file> [payment file]` | The receiver's: is the channel on the chain, unspent and 20 blocks deep, and is the payment good |
+| `wallet channel-close <node> <channel file> <payment file>` | The receiver's: sends the chain the last payment before the channel ends. The coins arrive in the open: shield them |
+| `wallet channel-refund <node> <channel file>` | The payer's: takes the coins back once the channel has ended without a close |
 | `wallet save <store> <node> <backup address file> <amount>` | Saves that much: the wallet's to take back at any time, the backup wallet's too once the lock opens |
 | `wallet take <store> <node> <place>` | Moves the saved note at that place into a plain note |
 | `wallet renew <store> <node> <backup address file> <place>` | Saves a saved note again, with a new lock |

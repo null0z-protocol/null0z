@@ -618,8 +618,11 @@ What brings it back, in the order it would be done, none of it built:
 
 Of 1, the transforms are done (`zero-knowledge-binary.md`, "The transforms as butterflies"): 1.24 million of
 the 1.97 million rows are now some 30 thousand, and the signed payment verifies in 0.31 s where it took 0.82.
-The sampling, the hints and the challenge are still whole, and the links grew by the butterflies' (three a
-butterfly), which makes 2 the larger part of what is left.
+The hints and the challenge followed as chains of steps, and the hints' use by sixteens: 376 thousand rows
+now, 0.21 s. The links are 200 thousand, 383 thousand words. So the count stands at some 750 thousand
+multiplications for the rows and 380 thousand for the links, 1.1 million where it was 4.2 million: still 20
+times the estimate. An entry's sampling (70 thousand rows) and the hashes' packings (over 100 thousand) are
+the largest kinds left.
 
 With 1 and 2 the signed payment's verifier would be near the unsigned one's; with 3 to 5 that one comes down
 toward the estimate. Until then the capacity figures in `spec.md` (4.9 KB a payment, 3,800 a block) rest on a

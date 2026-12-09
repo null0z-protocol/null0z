@@ -12,7 +12,7 @@ use alloc::vec::Vec;
 use super::Gadget;
 use super::expand::{self, BLOCKS, Sample};
 use super::keccak_rounds::KeccakRounds;
-use super::mldsa::{Ball, Hints, K, Response, T1, UseHint};
+use super::mldsa::{Ball, K, PICKED, PICKS, PLACES, Picks, Places, Response, T1, UseHint};
 use super::modq::{
     Back, Fore, L, N, ROOTED, Rooted, Row, STEPS, Steps, butterflies, butterfly, place,
 };
@@ -54,7 +54,8 @@ const RESPONSE: usize = 8;
 const HINTS: usize = 9;
 const BALL: usize = 10;
 const KEYS: usize = 11;
-const PACK: usize = 12;
+const TAKE: usize = 12;
+const PACK: usize = 13;
 
 /// The check's circuit and where each kind is in it.
 #[derive(Clone, Debug)]
@@ -111,6 +112,12 @@ fn through<const BACK: bool>(
         Rooted::<BACK>::witness(parts[1].kind(), parts[1].log_copies(), &rooted, &rooted[0]),
     ];
     (made, polys)
+}
+
+/// What one copy of a kind puts out.
+fn one<G: Gadget + Sync>(part: &Part, row: &G) -> G::Output {
+    let witness = G::witness(part.kind(), 0, core::slice::from_ref(row), row);
+    G::decode_output(part.kind().output_words(witness.z()))
 }
 
 /// A kind's witness over its copies, the first of them `rows`, and what each of those puts out.
@@ -182,11 +189,12 @@ pub(super) fn kinds() -> Vec<(Circuit, usize)> {
             (Rooted::<false>::circuit(), log((L + 1 + K) * N / 16)),
             (Rooted::<true>::circuit(), log(K * N / 16)),
             (Sample::circuit(), log(K * L)),
-            (UseHint::circuit(), log(K * N / 64)),
+            (UseHint::circuit(), log(K * N / 16)),
             (Response::circuit(), log(L * N / 16)),
-            (Hints::circuit(), 0),
+            (Places::circuit(), log(PLACES)),
             (Ball::circuit(), 0),
             (T1::circuit(), log(K)),
+            (Picks::circuit(), log(PICKS)),
         ];
         kinds.extend(HASHES.iter().map(|parts| (sponge::pack_plain(parts), 0)));
         kinds
@@ -316,12 +324,28 @@ impl Signature {
         links.extend(digest(1).zip(hashes[3].part(0)).map(|(a, b)| equal(a, b)));
         // The challenge is sampled from the hash the signature gives, which the last hash must come back to.
         links.extend(digest(3).zip(hashes[2].part(0)).map(|(a, b)| equal(a, b)));
-        links.extend(
-            digest(2)
-                .enumerate()
-                .map(|(lane, word)| equal(word, self.input(BALL, 0, lane))),
-        );
-        links.push(fixed(self.output(BALL, 0, N), 0));
+        let block: Vec<usize> = digest(2).collect();
+        for copy in 0..PICKS {
+            links.extend((0..9).map(|word| match copy.checked_sub(1) {
+                Some(before) => equal(
+                    self.output(TAKE, before, word),
+                    self.input(TAKE, copy, word),
+                ),
+                None => fixed(
+                    self.input(TAKE, 0, word),
+                    if word == 8 { PICKED[0] } else { 0 },
+                ),
+            }));
+            links.push(equal(block[0], self.input(TAKE, copy, 9)));
+            links.push(equal(block[1 + copy], self.input(TAKE, copy, 10)));
+        }
+        links.push(fixed(self.output(TAKE, PICKS - 1, 8), PICKED[1]));
+        links.extend((0..8).map(|word| {
+            equal(
+                self.output(TAKE, PICKS - 1, word),
+                self.input(BALL, 0, word),
+            )
+        }));
 
         // The transforms take the response, the challenge, then the key.
         let mut hat = Vec::new();
@@ -382,21 +406,47 @@ impl Signature {
                 |at| self.output(ROW, N * row + at, 0),
                 &mut links,
             );
-            links
-                .extend((0..N).map(|at| equal(w[at], self.input(USE, 4 * row + at / 64, at % 64))));
+            links.extend(
+                (0..N).map(|at| equal(w[at], self.input(USE, 16 * row + at / 16, at % 16))),
+            );
         }
-        links.push(fixed(self.output(HINTS, 0, 4 * K), 0));
-        for copy in 0..4 * K {
-            links.push(equal(
-                self.output(HINTS, 0, copy),
-                self.input(USE, copy, 64),
-            ));
-            links.extend((0..4).map(|at| {
-                equal(
-                    self.output(USE, copy, at),
-                    hashes[3].part(1).start + 4 * copy + at,
-                )
+        // The hints' places a word a copy, each with the rows the one before made, the word before its own,
+        // and the two words of the counts.
+        for copy in 0..PLACES {
+            links.extend((0..4 * K).map(|word| match copy.checked_sub(1) {
+                Some(before) => equal(
+                    self.output(HINTS, before, word),
+                    self.input(HINTS, copy, word),
+                ),
+                None => fixed(self.input(HINTS, 0, word), 0),
             }));
+            if let Some(before) = copy.checked_sub(1) {
+                links.push(equal(
+                    self.input(HINTS, before, 4 * K),
+                    self.input(HINTS, copy, 4 * K + 1),
+                ));
+                links.push(equal(
+                    self.input(HINTS, 0, 4 * K + 3),
+                    self.input(HINTS, copy, 4 * K + 3),
+                ));
+            }
+            links.push(equal(
+                self.input(HINTS, PLACES - 1, 4 * K),
+                self.input(HINTS, copy, 4 * K + 2),
+            ));
+            links.push(fixed(self.input(HINTS, copy, 4 * K + 4), copy as u64));
+            links.push(fixed(self.output(HINTS, copy, 4 * K), 0));
+        }
+        for copy in 0..K * N / 16 {
+            links.push(equal(
+                self.output(HINTS, PLACES - 1, copy / 4),
+                self.input(USE, copy, 16),
+            ));
+            links.push(fixed(self.input(USE, copy, 17), copy as u64 % 4));
+            links.push(equal(
+                self.output(USE, copy, 0),
+                hashes[3].part(1).start + copy,
+            ));
         }
         links
     }
@@ -459,7 +509,19 @@ impl Signature {
         };
         let of_key = hash(vec![key[..32].to_vec(), key[32..].to_vec()]);
         let of_message = hash(vec![bytes(&of_key), PREFIX.to_vec(), id.to_vec()]);
-        let (ball, challenge) = made(part(BALL), &[Ball(hash(vec![challenge.to_vec()]))]);
+        let block = hash(vec![challenge.to_vec()]);
+        let (mut state, mut picks) = (([[0; 4]; 2], PICKED[0]), Vec::new());
+        for copy in 0..PICKS {
+            picks.push(Picks {
+                filled: state.0,
+                step: state.1,
+                signs: block[0],
+                places: block[1 + copy],
+            });
+            state = one(part(TAKE), &picks[copy]);
+        }
+        let (picks, _) = made(part(TAKE), &picks);
+        let (ball, challenge) = made(part(BALL), &[Ball(state.0)]);
 
         // The response, the challenge and the key through the transform.
         let packed =
@@ -478,7 +540,7 @@ impl Signature {
             .chunks(16)
             .map(|poly| core::array::from_fn(|at| poly[at / 16].0[at % 16]))
             .collect();
-        polys.push(challenge[0].0);
+        polys.push(challenge[0]);
         polys.extend(shifted);
         let ([ntts, fore], hat) = through::<false>([part(FORE), part(FORE_ROOTED)], polys);
 
@@ -500,25 +562,37 @@ impl Signature {
             .map(|poly| core::array::from_fn(|at| poly[at]))
             .collect();
         let ([intts, back], w) = through::<true>([part(BACK), part(BACK_ROOTED)], products);
-        let (hints, hint) = made(part(HINTS), &[Hints(core::array::from_fn(|at| hints[at]))]);
-        let uses: Vec<UseHint> = (0..4 * K)
+        let packed: Vec<u64> = hints.chunks(8).map(|bytes| lanes(bytes)[0]).collect();
+        let (mut hint, mut places) = ([[0; 4]; K], Vec::new());
+        for copy in 0..PLACES {
+            places.push(Places {
+                rows: hint,
+                word: [
+                    packed[copy],
+                    copy.checked_sub(1).map_or(0, |before| packed[before]),
+                ],
+                counts: [packed[PLACES - 1], packed[PLACES]],
+                copy: copy as u64,
+            });
+            hint = one(part(HINTS), &places[copy]).0;
+        }
+        let (hints, _) = made(part(HINTS), &places);
+        let uses: Vec<UseHint> = (0..K * N / 16)
             .map(|copy| UseHint {
-                w: core::array::from_fn(|at| w[copy / 4][64 * (copy % 4) + at]),
-                hints: hint[0].0[copy / 4][copy % 4],
+                w: core::array::from_fn(|at| w[copy / 16][16 * (copy % 16) + at]),
+                hints: hint[copy / 16][copy / 4 % 4],
+                quarter: copy as u64 % 4,
             })
             .collect();
         let (uses, w1) = made(part(USE), &uses);
-        let w1: Vec<u8> = w1
-            .into_iter()
-            .flatten()
-            .flat_map(u64::to_le_bytes)
-            .collect();
+        let w1: Vec<u8> = w1.into_iter().flat_map(u64::to_le_bytes).collect();
         let _ = hash(vec![bytes(&of_message), w1]);
 
         let rounds =
             KeccakRounds::witness(kind(ROUNDS), part(ROUNDS).log_copies(), &rounds, &rounds[0]);
         let mut kinds = vec![
             rows, rounds, ntts, intts, fore, back, samples, uses, responses, hints, ball, keys,
+            picks,
         ];
         for (hash, input) in packs.iter().enumerate() {
             let write = |row: &Vec<u64>, words: &mut [u64]| words.copy_from_slice(row);

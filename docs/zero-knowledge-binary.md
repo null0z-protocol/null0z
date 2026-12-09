@@ -486,3 +486,19 @@ balance) is not in these figures.
    The signature check alone is 68.5 million gates, 3.6 s to prove and 0.26 s to verify. What the verifier
    still walks is the other large kinds: the hints' unpacking, the challenge's sampling, an entry's sampling,
    the hints' use and the hashes' packings.
+
+   The hints and the challenge as steps (2026-12-09, `gadgets/mldsa.rs`). The hints' unpacking is `Places`,
+   eight places a copy and ten copies, each taking the rows the one before made, the word before its own and
+   the two words of the counts; the challenge's sampling is `Picks`, eight bytes of the block a copy and
+   sixteen copies, each taking the coefficients and the step the one before left, the last held to the step
+   that says all sixty are filled; `Ball` is left the writing of the coefficients as numbers, with no
+   products. The hints' use is sixteen coefficients a copy where it was sixty-four. Tested as before against
+   FIPS 204's algorithms and their refusals, and on the coin's signature.
+
+   | A whole spend, hidden, 16 threads | Transforms whole | Butterflies | And these steps |
+   |---|---|---|---|
+   | Rows the verifier walks | 1.97 million | 793 thousand | 376 thousand |
+   | Gates | 63.4 million | 73.9 million | 74.1 million |
+   | Prove | 4.5 s | 3.7 s | 3.6 s |
+   | Proof | 573,491 B | 573,123 B | 573,130 B |
+   | Verify | 0.82 s | 0.31 s | 0.21 s |

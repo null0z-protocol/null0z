@@ -109,50 +109,98 @@ impl Gadget for Response {
     }
 }
 
-/// The hints as the signature packs them (algorithm 21): 75 places, then each row's count so far.
+/// Copies of [`Places`] the hints' 75 places take, eight a copy.
+pub const PLACES: usize = OMEGA.div_ceil(8);
+
+/// Copies of [`Picks`] a block's 128 bytes of places take.
+pub const PICKS: usize = 16;
+
+/// The step [`Picks`] starts at, and the one it must end at: all sixty coefficients filled.
+pub const PICKED: [u64; 2] = [1, 1 << TAU];
+
+/// Eight places of the hints as the signature packs them (algorithm 21): 75 places, then each row's count so
+/// far. A copy a word of the packing, each taking the rows the one before made, so that who checks a proof
+/// walks eight places' gates and not 75's.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Hints(pub [u8; OMEGA + K]);
+pub struct Places {
+    /// A bit a coefficient, a row after another, as the copies before left them.
+    pub rows: [[u64; 4]; K],
+    /// This copy's word of the packing, and the word before it.
+    pub word: [u64; 2],
+    /// The packing's last two words, which hold the counts.
+    pub counts: [u64; 2],
+    /// Which copy this is.
+    pub copy: u64,
+}
 
-impl Gadget for Hints {
-    /// The 83 bytes.
-    const INPUT_WORDS: usize = (OMEGA + K).div_ceil(8);
+impl Gadget for Places {
+    /// The rows, then the five words.
+    const INPUT_WORDS: usize = 4 * K + 5;
 
-    /// A bit a coefficient, a row after another, and whether the packing is malformed.
+    /// The rows with this copy's hints, and whether the packing is malformed.
     type Output = ([[u64; 4]; K], u64);
 
     fn circuit() -> Circuit {
+        let inputs: Vec<usize> = core::iter::repeat_n(N, K)
+            .chain([64, 64, 64, 24, 4])
+            .collect();
         let outputs: Vec<usize> = core::iter::repeat_n(N, K).chain([1]).collect();
-        let mut c = Builder::new(&[8 * (OMEGA + K)], &outputs);
-        let bytes: Vec<Vec<Wire>> = c.input(0).chunks(8).map(<[Wire]>::to_vec).collect();
-        let (places, counts) = bytes.split_at(OMEGA);
+        let mut c = Builder::new(&inputs, &outputs);
+        let mut rows: Vec<Vec<Wire>> = (0..K).map(|row| c.input(row).to_vec()).collect();
+        let (word, last) = (c.input(K).to_vec(), c.input(K + 1)[56..].to_vec());
+        let counts: Vec<Vec<Wire>> = c.input(K + 2)[8 * (OMEGA % 8)..]
+            .chunks(8)
+            .chain(c.input(K + 3).chunks(8))
+            .map(<[Wire]>::to_vec)
+            .collect();
+        let copy = c.input(K + 4).to_vec();
+        let which = one_hot(&mut c, &copy);
         // The counts do not fall, and end at no more than the places there are.
         let mut bad = above(&mut c, &counts[K - 1], OMEGA as u64);
         for row in 1..K {
             let falls = below(&mut c, &counts[row], &counts[row - 1]);
             bad = c.or(bad, falls);
         }
-        let mut rows = [[Wire::ZERO; N]; K];
-        let mut before = [Wire::ZERO; K];
-        for (at, place) in places.iter().enumerate() {
-            // Place `at` is a row's whose count is above it and the row before's is not.
-            let under: [Wire; K] =
-                core::array::from_fn(|row| above(&mut c, &counts[row], at as u64));
-            let used = under[K - 1];
-            // A place not used is zero; one that goes on a row is above the place before it.
-            let set = any(&mut c, place);
-            let idle = c.not(used);
+        for byte in 0..8 {
+            // The last copy's word runs on into the counts.
+            let (place, there) = (&word[8 * byte..][..8], byte < OMEGA % 8);
+            let at: Vec<Wire> = c
+                .literal(byte as u64, 3)
+                .iter()
+                .chain(&copy)
+                .copied()
+                .chain([Wire::ZERO])
+                .collect();
+            // The place is a row's whose count is above it and the row before's is not.
+            let under: Vec<Wire> = (0..K).map(|row| below(&mut c, &at, &counts[row])).collect();
+            // A place not used is zero; one that goes on a row is above the place before it, and a row
+            // starts where a count is the place's number.
+            let (set, idle) = (any(&mut c, place), c.not(under[K - 1]));
             let stray = c.and(idle, set);
+            let stray = if there {
+                stray
+            } else {
+                let past = c.not(which[PLACES - 1]);
+                c.and(stray, past)
+            };
             bad = c.or(bad, stray);
-            if at > 0 {
-                let starts = (0..K).fold(Wire::ZERO, |starts, row| {
-                    let here = c.xor(under[row], before[row]);
-                    c.or(starts, here)
-                });
-                let (goes_on, rises) = (c.not(starts), below(&mut c, &places[at - 1], place));
-                let (goes_on, falls) = (c.and(used, goes_on), c.not(rises));
-                let wrong = c.and(goes_on, falls);
-                bad = c.or(bad, wrong);
+            let mut starts = if byte == 0 { which[0] } else { Wire::ZERO };
+            for count in &counts {
+                let differs: Vec<Wire> =
+                    count.iter().zip(&at).map(|(&a, &b)| c.xor(a, b)).collect();
+                let differs = any(&mut c, &differs);
+                let same = c.not(differs);
+                starts = c.or(starts, same);
             }
+            let before = if byte == 0 {
+                &last[..]
+            } else {
+                &word[8 * (byte - 1)..][..8]
+            };
+            let (goes_on, rises) = (c.not(starts), below(&mut c, before, place));
+            let (goes_on, falls) = (c.and(under[K - 1], goes_on), c.not(rises));
+            let wrong = c.and(goes_on, falls);
+            bad = c.or(bad, wrong);
             let hot = one_hot(&mut c, place);
             for row in 0..K {
                 let mine = if row == 0 {
@@ -165,21 +213,28 @@ impl Gadget for Hints {
                     *bit = c.xor(*bit, hint);
                 }
             }
-            before = under;
         }
-        let mut out: Vec<Vec<Wire>> = rows.iter().map(|row| row.to_vec()).collect();
-        out.push([bad].to_vec());
-        modq::outputs(&mut c, &out);
+        rows.push([bad].to_vec());
+        for (port, row) in rows.iter().enumerate() {
+            for (bit, &wire) in row.iter().enumerate() {
+                c.output(port, bit, wire);
+            }
+        }
         c.finish()
     }
 
     fn write_input(&self, words: &mut [u64]) {
-        for (word, bytes) in words.iter_mut().zip(self.0.chunks(8)) {
-            *word = bytes
-                .iter()
-                .rev()
-                .fold(0, |word, &byte| word << 8 | u64::from(byte));
-        }
+        let all = self
+            .rows
+            .iter()
+            .flatten()
+            .chain(&self.word)
+            .chain(&self.counts)
+            .chain([&self.copy]);
+        words
+            .iter_mut()
+            .zip(all)
+            .for_each(|(word, &value)| *word = value);
     }
 
     fn decode_output(words: &[u64]) -> Self::Output {
@@ -190,36 +245,43 @@ impl Gadget for Hints {
     }
 
     fn write_output(output: &Self::Output, words: &mut [u64]) {
-        for (word, &value) in words
+        let all = output.0.iter().flatten().chain([&output.1]);
+        words
             .iter_mut()
-            .zip(output.0.iter().flatten().chain([&output.1]))
-        {
-            *word = value;
-        }
+            .zip(all)
+            .for_each(|(word, &value)| *word = value);
     }
 }
 
-/// Sixty-four coefficients of `w` with their hints: the high bits the hints correct (algorithm 40).
+/// Sixteen coefficients of `w` with their hints: the high bits the hints correct (algorithm 40).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct UseHint {
     /// The coefficients, below `q`.
-    pub w: [u64; 64],
-    /// A hint a coefficient.
+    pub w: [u64; 16],
+    /// A hint a coefficient, for sixty-four of them.
     pub hints: u64,
+    /// Which sixteen of the hints are these coefficients'.
+    pub quarter: u64,
 }
 
 impl Gadget for UseHint {
-    /// The coefficients, then the hints.
-    const INPUT_WORDS: usize = 65;
+    /// The coefficients, the hints, and the quarter.
+    const INPUT_WORDS: usize = 18;
 
     /// `w1`, four bits a coefficient, as the challenge's hash reads it (algorithm 28).
-    type Output = [u64; 4];
+    type Output = u64;
 
     fn circuit() -> Circuit {
-        let inputs: Vec<usize> = core::iter::repeat_n(BITS, 64).chain([64]).collect();
-        let mut c = Builder::new(&inputs, &[256]);
-        for at in 0..64 {
-            let (w, hint) = (c.input(at).to_vec(), c.input(64)[at]);
+        let inputs: Vec<usize> = core::iter::repeat_n(BITS, 16).chain([64, 2]).collect();
+        let mut c = Builder::new(&inputs, &[64]);
+        let quarter = c.input(17).to_vec();
+        let quarter = one_hot(&mut c, &quarter);
+        for at in 0..16 {
+            let w = c.input(at).to_vec();
+            let hint = (0..4).fold(Wire::ZERO, |hint, part| {
+                let mine = c.and(quarter[part], c.input(16)[16 * part + at]);
+                c.xor(hint, mine)
+            });
             // How many multiples of `GAMMA2` the number is above, from zero up: the high bits are half of
             // that, and the low part is above zero when it is odd.
             let over: Vec<Wire> = (0..32)
@@ -245,41 +307,45 @@ impl Gadget for UseHint {
     }
 
     fn write_input(&self, words: &mut [u64]) {
-        words[..64].copy_from_slice(&self.w);
-        words[64] = self.hints;
+        words[..16].copy_from_slice(&self.w);
+        (words[16], words[17]) = (self.hints, self.quarter);
     }
 
-    fn decode_output(words: &[u64]) -> [u64; 4] {
-        core::array::from_fn(|at| words[at])
+    fn decode_output(words: &[u64]) -> u64 {
+        words[0]
     }
 
-    fn write_output(output: &[u64; 4], words: &mut [u64]) {
-        words.copy_from_slice(output);
+    fn write_output(output: &u64, words: &mut [u64]) {
+        words[0] = *output;
     }
 }
 
-/// The first block of SHAKE256 of the challenge's hash: the signs, then the places (algorithm 29).
+/// Eight bytes of places from the first block of SHAKE256 of the challenge's hash (algorithm 29), a copy a
+/// word of the block after its signs, each taking what the one before left.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Ball(pub [u64; 17]);
+pub struct Picks {
+    /// Whether each coefficient is set, and whether it is -1.
+    pub filled: [[u64; 4]; 2],
+    /// The step, one bit set: step `k` fills coefficient `256 - TAU + k`, and bit `TAU` says all are filled.
+    pub step: u64,
+    /// The block's signs.
+    pub signs: u64,
+    /// The eight places.
+    pub places: u64,
+}
 
-impl Gadget for Ball {
-    /// The block.
-    const INPUT_WORDS: usize = 17;
+impl Gadget for Picks {
+    /// The coefficients, the step, the signs and the places.
+    const INPUT_WORDS: usize = 11;
 
-    /// The challenge's coefficients modulo `q`, and whether the block was too short for them.
-    type Output = ([u64; N], u64);
+    /// The coefficients and the step after these places.
+    type Output = ([[u64; 4]; 2], u64);
 
     fn circuit() -> Circuit {
-        let outputs: Vec<usize> = core::iter::repeat_n(BITS, N).chain([1]).collect();
-        let mut c = Builder::new(&[64 * 17], &outputs);
-        let block = c.input(0).to_vec();
-        let (signs, places) = block.split_at(64);
-        // Each coefficient as whether it is set and whether it is -1; and the step, one wire set: step `k`
-        // fills coefficient `256 - TAU + k`, and the last wire says all are filled.
-        let (mut set, mut minus) = ([Wire::ZERO; N], [Wire::ZERO; N]);
-        let mut step: Vec<Wire> = core::iter::once(c.one())
-            .chain(core::iter::repeat_n(Wire::ZERO, TAU))
-            .collect();
+        let mut c = Builder::new(&[N, N, 64, 64, 64], &[N, N, 64]);
+        let (mut set, mut minus) = (c.input(0).to_vec(), c.input(1).to_vec());
+        let (mut step, signs) = (c.input(2)[..=TAU].to_vec(), c.input(3).to_vec());
+        let places = c.input(4).to_vec();
         for place in places.chunks(8) {
             let hot = one_hot(&mut c, place);
             // The byte is taken if it is not above the coefficient being filled.
@@ -315,39 +381,78 @@ impl Gadget for Ball {
                 })
                 .collect();
         }
-        // 1 is the low bit alone; -1 is `q - 1 = 2^23 - 2^13`, the ten high bits.
-        let mut out: Vec<Vec<Wire>> = (0..N)
-            .map(|at| {
-                let plus = c.xor(set[at], minus[at]);
-                (0..BITS)
-                    .map(|bit| {
-                        if bit == 0 {
-                            plus
-                        } else if bit >= 13 {
-                            minus[at]
-                        } else {
-                            Wire::ZERO
-                        }
-                    })
-                    .collect()
-            })
-            .collect();
-        out.push([c.not(step[TAU])].to_vec());
-        modq::outputs(&mut c, &out);
+        for (port, wires) in [set, minus, step].iter().enumerate() {
+            for (bit, &wire) in wires.iter().enumerate() {
+                c.output(port, bit, wire);
+            }
+        }
         c.finish()
     }
 
     fn write_input(&self, words: &mut [u64]) {
-        words.copy_from_slice(&self.0);
+        let all = self
+            .filled
+            .iter()
+            .flatten()
+            .chain([&self.step, &self.signs, &self.places]);
+        words
+            .iter_mut()
+            .zip(all)
+            .for_each(|(word, &value)| *word = value);
     }
 
     fn decode_output(words: &[u64]) -> Self::Output {
-        (core::array::from_fn(|at| words[at]), words[N])
+        (
+            core::array::from_fn(|half| core::array::from_fn(|word| words[4 * half + word])),
+            words[8],
+        )
     }
 
     fn write_output(output: &Self::Output, words: &mut [u64]) {
-        words[..N].copy_from_slice(&output.0);
-        words[N] = output.1;
+        let all = output.0.iter().flatten().chain([&output.1]);
+        words
+            .iter_mut()
+            .zip(all)
+            .for_each(|(word, &value)| *word = value);
+    }
+}
+
+/// The challenge as [`Picks`] leaves it: whether each coefficient is set, and whether it is -1.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Ball(pub [[u64; 4]; 2]);
+
+impl Gadget for Ball {
+    /// A bit a coefficient, twice.
+    const INPUT_WORDS: usize = 8;
+
+    /// The challenge's coefficients modulo `q`.
+    type Output = [u64; N];
+
+    fn circuit() -> Circuit {
+        let mut c = Builder::new(&[N, N], &[BITS; N]);
+        // 1 is the low bit alone; -1 is `q - 1 = 2^23 - 2^13`, the ten high bits.
+        for at in 0..N {
+            let (set, minus) = (c.input(0)[at], c.input(1)[at]);
+            let plus = c.xor(set, minus);
+            c.output(at, 0, plus);
+            (13..BITS).for_each(|bit| c.output(at, bit, minus));
+        }
+        c.finish()
+    }
+
+    fn write_input(&self, words: &mut [u64]) {
+        words
+            .iter_mut()
+            .zip(self.0.iter().flatten())
+            .for_each(|(word, &value)| *word = value);
+    }
+
+    fn decode_output(words: &[u64]) -> [u64; N] {
+        core::array::from_fn(|at| words[at])
+    }
+
+    fn write_output(output: &[u64; N], words: &mut [u64]) {
+        words.copy_from_slice(output);
     }
 }
 

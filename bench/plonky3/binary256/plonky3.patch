@@ -3208,10 +3208,10 @@ index 0000000..6e058ec
 +}
 diff --git a/flock/src/gadgets/mldsa.rs b/flock/src/gadgets/mldsa.rs
 new file mode 100644
-index 0000000..b62f9a4
+index 0000000..e999759
 --- /dev/null
 +++ b/flock/src/gadgets/mldsa.rs
-@@ -0,0 +1,385 @@
+@@ -0,0 +1,490 @@
 +//! The parts of ML-DSA-87's check that are neither hashing nor the transform (FIPS 204, algorithm 8): the
 +//! response unpacked and bounded, the hints unpacked, the hints used and `w1` packed, and the challenge sampled.
 +//! Part of the signature the coin's spend proof checks (spec: "Transaction and spend circuit", step 4).
@@ -3323,50 +3323,98 @@ index 0000000..b62f9a4
 +    }
 +}
 +
-+/// The hints as the signature packs them (algorithm 21): 75 places, then each row's count so far.
++/// Copies of [`Places`] the hints' 75 places take, eight a copy.
++pub const PLACES: usize = OMEGA.div_ceil(8);
++
++/// Copies of [`Picks`] a block's 128 bytes of places take.
++pub const PICKS: usize = 16;
++
++/// The step [`Picks`] starts at, and the one it must end at: all sixty coefficients filled.
++pub const PICKED: [u64; 2] = [1, 1 << TAU];
++
++/// Eight places of the hints as the signature packs them (algorithm 21): 75 places, then each row's count so
++/// far. A copy a word of the packing, each taking the rows the one before made, so that who checks a proof
++/// walks eight places' gates and not 75's.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-+pub struct Hints(pub [u8; OMEGA + K]);
++pub struct Places {
++    /// A bit a coefficient, a row after another, as the copies before left them.
++    pub rows: [[u64; 4]; K],
++    /// This copy's word of the packing, and the word before it.
++    pub word: [u64; 2],
++    /// The packing's last two words, which hold the counts.
++    pub counts: [u64; 2],
++    /// Which copy this is.
++    pub copy: u64,
++}
 +
-+impl Gadget for Hints {
-+    /// The 83 bytes.
-+    const INPUT_WORDS: usize = (OMEGA + K).div_ceil(8);
++impl Gadget for Places {
++    /// The rows, then the five words.
++    const INPUT_WORDS: usize = 4 * K + 5;
 +
-+    /// A bit a coefficient, a row after another, and whether the packing is malformed.
++    /// The rows with this copy's hints, and whether the packing is malformed.
 +    type Output = ([[u64; 4]; K], u64);
 +
 +    fn circuit() -> Circuit {
++        let inputs: Vec<usize> = core::iter::repeat_n(N, K)
++            .chain([64, 64, 64, 24, 4])
++            .collect();
 +        let outputs: Vec<usize> = core::iter::repeat_n(N, K).chain([1]).collect();
-+        let mut c = Builder::new(&[8 * (OMEGA + K)], &outputs);
-+        let bytes: Vec<Vec<Wire>> = c.input(0).chunks(8).map(<[Wire]>::to_vec).collect();
-+        let (places, counts) = bytes.split_at(OMEGA);
++        let mut c = Builder::new(&inputs, &outputs);
++        let mut rows: Vec<Vec<Wire>> = (0..K).map(|row| c.input(row).to_vec()).collect();
++        let (word, last) = (c.input(K).to_vec(), c.input(K + 1)[56..].to_vec());
++        let counts: Vec<Vec<Wire>> = c.input(K + 2)[8 * (OMEGA % 8)..]
++            .chunks(8)
++            .chain(c.input(K + 3).chunks(8))
++            .map(<[Wire]>::to_vec)
++            .collect();
++        let copy = c.input(K + 4).to_vec();
++        let which = one_hot(&mut c, &copy);
 +        // The counts do not fall, and end at no more than the places there are.
 +        let mut bad = above(&mut c, &counts[K - 1], OMEGA as u64);
 +        for row in 1..K {
 +            let falls = below(&mut c, &counts[row], &counts[row - 1]);
 +            bad = c.or(bad, falls);
 +        }
-+        let mut rows = [[Wire::ZERO; N]; K];
-+        let mut before = [Wire::ZERO; K];
-+        for (at, place) in places.iter().enumerate() {
-+            // Place `at` is a row's whose count is above it and the row before's is not.
-+            let under: [Wire; K] =
-+                core::array::from_fn(|row| above(&mut c, &counts[row], at as u64));
-+            let used = under[K - 1];
-+            // A place not used is zero; one that goes on a row is above the place before it.
-+            let set = any(&mut c, place);
-+            let idle = c.not(used);
++        for byte in 0..8 {
++            // The last copy's word runs on into the counts.
++            let (place, there) = (&word[8 * byte..][..8], byte < OMEGA % 8);
++            let at: Vec<Wire> = c
++                .literal(byte as u64, 3)
++                .iter()
++                .chain(&copy)
++                .copied()
++                .chain([Wire::ZERO])
++                .collect();
++            // The place is a row's whose count is above it and the row before's is not.
++            let under: Vec<Wire> = (0..K).map(|row| below(&mut c, &at, &counts[row])).collect();
++            // A place not used is zero; one that goes on a row is above the place before it, and a row
++            // starts where a count is the place's number.
++            let (set, idle) = (any(&mut c, place), c.not(under[K - 1]));
 +            let stray = c.and(idle, set);
++            let stray = if there {
++                stray
++            } else {
++                let past = c.not(which[PLACES - 1]);
++                c.and(stray, past)
++            };
 +            bad = c.or(bad, stray);
-+            if at > 0 {
-+                let starts = (0..K).fold(Wire::ZERO, |starts, row| {
-+                    let here = c.xor(under[row], before[row]);
-+                    c.or(starts, here)
-+                });
-+                let (goes_on, rises) = (c.not(starts), below(&mut c, &places[at - 1], place));
-+                let (goes_on, falls) = (c.and(used, goes_on), c.not(rises));
-+                let wrong = c.and(goes_on, falls);
-+                bad = c.or(bad, wrong);
++            let mut starts = if byte == 0 { which[0] } else { Wire::ZERO };
++            for count in &counts {
++                let differs: Vec<Wire> =
++                    count.iter().zip(&at).map(|(&a, &b)| c.xor(a, b)).collect();
++                let differs = any(&mut c, &differs);
++                let same = c.not(differs);
++                starts = c.or(starts, same);
 +            }
++            let before = if byte == 0 {
++                &last[..]
++            } else {
++                &word[8 * (byte - 1)..][..8]
++            };
++            let (goes_on, rises) = (c.not(starts), below(&mut c, before, place));
++            let (goes_on, falls) = (c.and(under[K - 1], goes_on), c.not(rises));
++            let wrong = c.and(goes_on, falls);
++            bad = c.or(bad, wrong);
 +            let hot = one_hot(&mut c, place);
 +            for row in 0..K {
 +                let mine = if row == 0 {
@@ -3379,21 +3427,28 @@ index 0000000..b62f9a4
 +                    *bit = c.xor(*bit, hint);
 +                }
 +            }
-+            before = under;
 +        }
-+        let mut out: Vec<Vec<Wire>> = rows.iter().map(|row| row.to_vec()).collect();
-+        out.push([bad].to_vec());
-+        modq::outputs(&mut c, &out);
++        rows.push([bad].to_vec());
++        for (port, row) in rows.iter().enumerate() {
++            for (bit, &wire) in row.iter().enumerate() {
++                c.output(port, bit, wire);
++            }
++        }
 +        c.finish()
 +    }
 +
 +    fn write_input(&self, words: &mut [u64]) {
-+        for (word, bytes) in words.iter_mut().zip(self.0.chunks(8)) {
-+            *word = bytes
-+                .iter()
-+                .rev()
-+                .fold(0, |word, &byte| word << 8 | u64::from(byte));
-+        }
++        let all = self
++            .rows
++            .iter()
++            .flatten()
++            .chain(&self.word)
++            .chain(&self.counts)
++            .chain([&self.copy]);
++        words
++            .iter_mut()
++            .zip(all)
++            .for_each(|(word, &value)| *word = value);
 +    }
 +
 +    fn decode_output(words: &[u64]) -> Self::Output {
@@ -3404,36 +3459,43 @@ index 0000000..b62f9a4
 +    }
 +
 +    fn write_output(output: &Self::Output, words: &mut [u64]) {
-+        for (word, &value) in words
++        let all = output.0.iter().flatten().chain([&output.1]);
++        words
 +            .iter_mut()
-+            .zip(output.0.iter().flatten().chain([&output.1]))
-+        {
-+            *word = value;
-+        }
++            .zip(all)
++            .for_each(|(word, &value)| *word = value);
 +    }
 +}
 +
-+/// Sixty-four coefficients of `w` with their hints: the high bits the hints correct (algorithm 40).
++/// Sixteen coefficients of `w` with their hints: the high bits the hints correct (algorithm 40).
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub struct UseHint {
 +    /// The coefficients, below `q`.
-+    pub w: [u64; 64],
-+    /// A hint a coefficient.
++    pub w: [u64; 16],
++    /// A hint a coefficient, for sixty-four of them.
 +    pub hints: u64,
++    /// Which sixteen of the hints are these coefficients'.
++    pub quarter: u64,
 +}
 +
 +impl Gadget for UseHint {
-+    /// The coefficients, then the hints.
-+    const INPUT_WORDS: usize = 65;
++    /// The coefficients, the hints, and the quarter.
++    const INPUT_WORDS: usize = 18;
 +
 +    /// `w1`, four bits a coefficient, as the challenge's hash reads it (algorithm 28).
-+    type Output = [u64; 4];
++    type Output = u64;
 +
 +    fn circuit() -> Circuit {
-+        let inputs: Vec<usize> = core::iter::repeat_n(BITS, 64).chain([64]).collect();
-+        let mut c = Builder::new(&inputs, &[256]);
-+        for at in 0..64 {
-+            let (w, hint) = (c.input(at).to_vec(), c.input(64)[at]);
++        let inputs: Vec<usize> = core::iter::repeat_n(BITS, 16).chain([64, 2]).collect();
++        let mut c = Builder::new(&inputs, &[64]);
++        let quarter = c.input(17).to_vec();
++        let quarter = one_hot(&mut c, &quarter);
++        for at in 0..16 {
++            let w = c.input(at).to_vec();
++            let hint = (0..4).fold(Wire::ZERO, |hint, part| {
++                let mine = c.and(quarter[part], c.input(16)[16 * part + at]);
++                c.xor(hint, mine)
++            });
 +            // How many multiples of `GAMMA2` the number is above, from zero up: the high bits are half of
 +            // that, and the low part is above zero when it is odd.
 +            let over: Vec<Wire> = (0..32)
@@ -3459,41 +3521,45 @@ index 0000000..b62f9a4
 +    }
 +
 +    fn write_input(&self, words: &mut [u64]) {
-+        words[..64].copy_from_slice(&self.w);
-+        words[64] = self.hints;
++        words[..16].copy_from_slice(&self.w);
++        (words[16], words[17]) = (self.hints, self.quarter);
 +    }
 +
-+    fn decode_output(words: &[u64]) -> [u64; 4] {
-+        core::array::from_fn(|at| words[at])
++    fn decode_output(words: &[u64]) -> u64 {
++        words[0]
 +    }
 +
-+    fn write_output(output: &[u64; 4], words: &mut [u64]) {
-+        words.copy_from_slice(output);
++    fn write_output(output: &u64, words: &mut [u64]) {
++        words[0] = *output;
 +    }
 +}
 +
-+/// The first block of SHAKE256 of the challenge's hash: the signs, then the places (algorithm 29).
++/// Eight bytes of places from the first block of SHAKE256 of the challenge's hash (algorithm 29), a copy a
++/// word of the block after its signs, each taking what the one before left.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-+pub struct Ball(pub [u64; 17]);
++pub struct Picks {
++    /// Whether each coefficient is set, and whether it is -1.
++    pub filled: [[u64; 4]; 2],
++    /// The step, one bit set: step `k` fills coefficient `256 - TAU + k`, and bit `TAU` says all are filled.
++    pub step: u64,
++    /// The block's signs.
++    pub signs: u64,
++    /// The eight places.
++    pub places: u64,
++}
 +
-+impl Gadget for Ball {
-+    /// The block.
-+    const INPUT_WORDS: usize = 17;
++impl Gadget for Picks {
++    /// The coefficients, the step, the signs and the places.
++    const INPUT_WORDS: usize = 11;
 +
-+    /// The challenge's coefficients modulo `q`, and whether the block was too short for them.
-+    type Output = ([u64; N], u64);
++    /// The coefficients and the step after these places.
++    type Output = ([[u64; 4]; 2], u64);
 +
 +    fn circuit() -> Circuit {
-+        let outputs: Vec<usize> = core::iter::repeat_n(BITS, N).chain([1]).collect();
-+        let mut c = Builder::new(&[64 * 17], &outputs);
-+        let block = c.input(0).to_vec();
-+        let (signs, places) = block.split_at(64);
-+        // Each coefficient as whether it is set and whether it is -1; and the step, one wire set: step `k`
-+        // fills coefficient `256 - TAU + k`, and the last wire says all are filled.
-+        let (mut set, mut minus) = ([Wire::ZERO; N], [Wire::ZERO; N]);
-+        let mut step: Vec<Wire> = core::iter::once(c.one())
-+            .chain(core::iter::repeat_n(Wire::ZERO, TAU))
-+            .collect();
++        let mut c = Builder::new(&[N, N, 64, 64, 64], &[N, N, 64]);
++        let (mut set, mut minus) = (c.input(0).to_vec(), c.input(1).to_vec());
++        let (mut step, signs) = (c.input(2)[..=TAU].to_vec(), c.input(3).to_vec());
++        let places = c.input(4).to_vec();
 +        for place in places.chunks(8) {
 +            let hot = one_hot(&mut c, place);
 +            // The byte is taken if it is not above the coefficient being filled.
@@ -3529,39 +3595,78 @@ index 0000000..b62f9a4
 +                })
 +                .collect();
 +        }
-+        // 1 is the low bit alone; -1 is `q - 1 = 2^23 - 2^13`, the ten high bits.
-+        let mut out: Vec<Vec<Wire>> = (0..N)
-+            .map(|at| {
-+                let plus = c.xor(set[at], minus[at]);
-+                (0..BITS)
-+                    .map(|bit| {
-+                        if bit == 0 {
-+                            plus
-+                        } else if bit >= 13 {
-+                            minus[at]
-+                        } else {
-+                            Wire::ZERO
-+                        }
-+                    })
-+                    .collect()
-+            })
-+            .collect();
-+        out.push([c.not(step[TAU])].to_vec());
-+        modq::outputs(&mut c, &out);
++        for (port, wires) in [set, minus, step].iter().enumerate() {
++            for (bit, &wire) in wires.iter().enumerate() {
++                c.output(port, bit, wire);
++            }
++        }
 +        c.finish()
 +    }
 +
 +    fn write_input(&self, words: &mut [u64]) {
-+        words.copy_from_slice(&self.0);
++        let all = self
++            .filled
++            .iter()
++            .flatten()
++            .chain([&self.step, &self.signs, &self.places]);
++        words
++            .iter_mut()
++            .zip(all)
++            .for_each(|(word, &value)| *word = value);
 +    }
 +
 +    fn decode_output(words: &[u64]) -> Self::Output {
-+        (core::array::from_fn(|at| words[at]), words[N])
++        (
++            core::array::from_fn(|half| core::array::from_fn(|word| words[4 * half + word])),
++            words[8],
++        )
 +    }
 +
 +    fn write_output(output: &Self::Output, words: &mut [u64]) {
-+        words[..N].copy_from_slice(&output.0);
-+        words[N] = output.1;
++        let all = output.0.iter().flatten().chain([&output.1]);
++        words
++            .iter_mut()
++            .zip(all)
++            .for_each(|(word, &value)| *word = value);
++    }
++}
++
++/// The challenge as [`Picks`] leaves it: whether each coefficient is set, and whether it is -1.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Ball(pub [[u64; 4]; 2]);
++
++impl Gadget for Ball {
++    /// A bit a coefficient, twice.
++    const INPUT_WORDS: usize = 8;
++
++    /// The challenge's coefficients modulo `q`.
++    type Output = [u64; N];
++
++    fn circuit() -> Circuit {
++        let mut c = Builder::new(&[N, N], &[BITS; N]);
++        // 1 is the low bit alone; -1 is `q - 1 = 2^23 - 2^13`, the ten high bits.
++        for at in 0..N {
++            let (set, minus) = (c.input(0)[at], c.input(1)[at]);
++            let plus = c.xor(set, minus);
++            c.output(at, 0, plus);
++            (13..BITS).for_each(|bit| c.output(at, bit, minus));
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words
++            .iter_mut()
++            .zip(self.0.iter().flatten())
++            .for_each(|(word, &value)| *word = value);
++    }
++
++    fn decode_output(words: &[u64]) -> [u64; N] {
++        core::array::from_fn(|at| words[at])
++    }
++
++    fn write_output(output: &[u64; N], words: &mut [u64]) {
++        words.copy_from_slice(output);
 +    }
 +}
 +
@@ -5192,10 +5297,10 @@ index 0000000..117a263
 +}
 diff --git a/flock/src/gadgets/signature.rs b/flock/src/gadgets/signature.rs
 new file mode 100644
-index 0000000..2ca4f71
+index 0000000..4958055
 --- /dev/null
 +++ b/flock/src/gadgets/signature.rs
-@@ -0,0 +1,535 @@
+@@ -0,0 +1,609 @@
 +//! ML-DSA-87's check of a signature (FIPS 204, algorithms 7 and 8) as one composite circuit: the matrix from
 +//! the key's seed, the key's and the message's hashes, the challenge, `A z - c t` through the transform, the
 +//! hints, and the hash that must come back to the challenge. The signature the coin's spend proof checks
@@ -5210,7 +5315,7 @@ index 0000000..2ca4f71
 +use super::Gadget;
 +use super::expand::{self, BLOCKS, Sample};
 +use super::keccak_rounds::KeccakRounds;
-+use super::mldsa::{Ball, Hints, K, Response, T1, UseHint};
++use super::mldsa::{Ball, K, PICKED, PICKS, PLACES, Picks, Places, Response, T1, UseHint};
 +use super::modq::{
 +    Back, Fore, L, N, ROOTED, Rooted, Row, STEPS, Steps, butterflies, butterfly, place,
 +};
@@ -5252,7 +5357,8 @@ index 0000000..2ca4f71
 +const HINTS: usize = 9;
 +const BALL: usize = 10;
 +const KEYS: usize = 11;
-+const PACK: usize = 12;
++const TAKE: usize = 12;
++const PACK: usize = 13;
 +
 +/// The check's circuit and where each kind is in it.
 +#[derive(Clone, Debug)]
@@ -5309,6 +5415,12 @@ index 0000000..2ca4f71
 +        Rooted::<BACK>::witness(parts[1].kind(), parts[1].log_copies(), &rooted, &rooted[0]),
 +    ];
 +    (made, polys)
++}
++
++/// What one copy of a kind puts out.
++fn one<G: Gadget + Sync>(part: &Part, row: &G) -> G::Output {
++    let witness = G::witness(part.kind(), 0, core::slice::from_ref(row), row);
++    G::decode_output(part.kind().output_words(witness.z()))
 +}
 +
 +/// A kind's witness over its copies, the first of them `rows`, and what each of those puts out.
@@ -5380,11 +5492,12 @@ index 0000000..2ca4f71
 +            (Rooted::<false>::circuit(), log((L + 1 + K) * N / 16)),
 +            (Rooted::<true>::circuit(), log(K * N / 16)),
 +            (Sample::circuit(), log(K * L)),
-+            (UseHint::circuit(), log(K * N / 64)),
++            (UseHint::circuit(), log(K * N / 16)),
 +            (Response::circuit(), log(L * N / 16)),
-+            (Hints::circuit(), 0),
++            (Places::circuit(), log(PLACES)),
 +            (Ball::circuit(), 0),
 +            (T1::circuit(), log(K)),
++            (Picks::circuit(), log(PICKS)),
 +        ];
 +        kinds.extend(HASHES.iter().map(|parts| (sponge::pack_plain(parts), 0)));
 +        kinds
@@ -5514,12 +5627,28 @@ index 0000000..2ca4f71
 +        links.extend(digest(1).zip(hashes[3].part(0)).map(|(a, b)| equal(a, b)));
 +        // The challenge is sampled from the hash the signature gives, which the last hash must come back to.
 +        links.extend(digest(3).zip(hashes[2].part(0)).map(|(a, b)| equal(a, b)));
-+        links.extend(
-+            digest(2)
-+                .enumerate()
-+                .map(|(lane, word)| equal(word, self.input(BALL, 0, lane))),
-+        );
-+        links.push(fixed(self.output(BALL, 0, N), 0));
++        let block: Vec<usize> = digest(2).collect();
++        for copy in 0..PICKS {
++            links.extend((0..9).map(|word| match copy.checked_sub(1) {
++                Some(before) => equal(
++                    self.output(TAKE, before, word),
++                    self.input(TAKE, copy, word),
++                ),
++                None => fixed(
++                    self.input(TAKE, 0, word),
++                    if word == 8 { PICKED[0] } else { 0 },
++                ),
++            }));
++            links.push(equal(block[0], self.input(TAKE, copy, 9)));
++            links.push(equal(block[1 + copy], self.input(TAKE, copy, 10)));
++        }
++        links.push(fixed(self.output(TAKE, PICKS - 1, 8), PICKED[1]));
++        links.extend((0..8).map(|word| {
++            equal(
++                self.output(TAKE, PICKS - 1, word),
++                self.input(BALL, 0, word),
++            )
++        }));
 +
 +        // The transforms take the response, the challenge, then the key.
 +        let mut hat = Vec::new();
@@ -5580,21 +5709,47 @@ index 0000000..2ca4f71
 +                |at| self.output(ROW, N * row + at, 0),
 +                &mut links,
 +            );
-+            links
-+                .extend((0..N).map(|at| equal(w[at], self.input(USE, 4 * row + at / 64, at % 64))));
++            links.extend(
++                (0..N).map(|at| equal(w[at], self.input(USE, 16 * row + at / 16, at % 16))),
++            );
 +        }
-+        links.push(fixed(self.output(HINTS, 0, 4 * K), 0));
-+        for copy in 0..4 * K {
-+            links.push(equal(
-+                self.output(HINTS, 0, copy),
-+                self.input(USE, copy, 64),
-+            ));
-+            links.extend((0..4).map(|at| {
-+                equal(
-+                    self.output(USE, copy, at),
-+                    hashes[3].part(1).start + 4 * copy + at,
-+                )
++        // The hints' places a word a copy, each with the rows the one before made, the word before its own,
++        // and the two words of the counts.
++        for copy in 0..PLACES {
++            links.extend((0..4 * K).map(|word| match copy.checked_sub(1) {
++                Some(before) => equal(
++                    self.output(HINTS, before, word),
++                    self.input(HINTS, copy, word),
++                ),
++                None => fixed(self.input(HINTS, 0, word), 0),
 +            }));
++            if let Some(before) = copy.checked_sub(1) {
++                links.push(equal(
++                    self.input(HINTS, before, 4 * K),
++                    self.input(HINTS, copy, 4 * K + 1),
++                ));
++                links.push(equal(
++                    self.input(HINTS, 0, 4 * K + 3),
++                    self.input(HINTS, copy, 4 * K + 3),
++                ));
++            }
++            links.push(equal(
++                self.input(HINTS, PLACES - 1, 4 * K),
++                self.input(HINTS, copy, 4 * K + 2),
++            ));
++            links.push(fixed(self.input(HINTS, copy, 4 * K + 4), copy as u64));
++            links.push(fixed(self.output(HINTS, copy, 4 * K), 0));
++        }
++        for copy in 0..K * N / 16 {
++            links.push(equal(
++                self.output(HINTS, PLACES - 1, copy / 4),
++                self.input(USE, copy, 16),
++            ));
++            links.push(fixed(self.input(USE, copy, 17), copy as u64 % 4));
++            links.push(equal(
++                self.output(USE, copy, 0),
++                hashes[3].part(1).start + copy,
++            ));
 +        }
 +        links
 +    }
@@ -5657,7 +5812,19 @@ index 0000000..2ca4f71
 +        };
 +        let of_key = hash(vec![key[..32].to_vec(), key[32..].to_vec()]);
 +        let of_message = hash(vec![bytes(&of_key), PREFIX.to_vec(), id.to_vec()]);
-+        let (ball, challenge) = made(part(BALL), &[Ball(hash(vec![challenge.to_vec()]))]);
++        let block = hash(vec![challenge.to_vec()]);
++        let (mut state, mut picks) = (([[0; 4]; 2], PICKED[0]), Vec::new());
++        for copy in 0..PICKS {
++            picks.push(Picks {
++                filled: state.0,
++                step: state.1,
++                signs: block[0],
++                places: block[1 + copy],
++            });
++            state = one(part(TAKE), &picks[copy]);
++        }
++        let (picks, _) = made(part(TAKE), &picks);
++        let (ball, challenge) = made(part(BALL), &[Ball(state.0)]);
 +
 +        // The response, the challenge and the key through the transform.
 +        let packed =
@@ -5676,7 +5843,7 @@ index 0000000..2ca4f71
 +            .chunks(16)
 +            .map(|poly| core::array::from_fn(|at| poly[at / 16].0[at % 16]))
 +            .collect();
-+        polys.push(challenge[0].0);
++        polys.push(challenge[0]);
 +        polys.extend(shifted);
 +        let ([ntts, fore], hat) = through::<false>([part(FORE), part(FORE_ROOTED)], polys);
 +
@@ -5698,25 +5865,37 @@ index 0000000..2ca4f71
 +            .map(|poly| core::array::from_fn(|at| poly[at]))
 +            .collect();
 +        let ([intts, back], w) = through::<true>([part(BACK), part(BACK_ROOTED)], products);
-+        let (hints, hint) = made(part(HINTS), &[Hints(core::array::from_fn(|at| hints[at]))]);
-+        let uses: Vec<UseHint> = (0..4 * K)
++        let packed: Vec<u64> = hints.chunks(8).map(|bytes| lanes(bytes)[0]).collect();
++        let (mut hint, mut places) = ([[0; 4]; K], Vec::new());
++        for copy in 0..PLACES {
++            places.push(Places {
++                rows: hint,
++                word: [
++                    packed[copy],
++                    copy.checked_sub(1).map_or(0, |before| packed[before]),
++                ],
++                counts: [packed[PLACES - 1], packed[PLACES]],
++                copy: copy as u64,
++            });
++            hint = one(part(HINTS), &places[copy]).0;
++        }
++        let (hints, _) = made(part(HINTS), &places);
++        let uses: Vec<UseHint> = (0..K * N / 16)
 +            .map(|copy| UseHint {
-+                w: core::array::from_fn(|at| w[copy / 4][64 * (copy % 4) + at]),
-+                hints: hint[0].0[copy / 4][copy % 4],
++                w: core::array::from_fn(|at| w[copy / 16][16 * (copy % 16) + at]),
++                hints: hint[copy / 16][copy / 4 % 4],
++                quarter: copy as u64 % 4,
 +            })
 +            .collect();
 +        let (uses, w1) = made(part(USE), &uses);
-+        let w1: Vec<u8> = w1
-+            .into_iter()
-+            .flatten()
-+            .flat_map(u64::to_le_bytes)
-+            .collect();
++        let w1: Vec<u8> = w1.into_iter().flat_map(u64::to_le_bytes).collect();
 +        let _ = hash(vec![bytes(&of_message), w1]);
 +
 +        let rounds =
 +            KeccakRounds::witness(kind(ROUNDS), part(ROUNDS).log_copies(), &rounds, &rounds[0]);
 +        let mut kinds = vec![
 +            rows, rounds, ntts, intts, fore, back, samples, uses, responses, hints, ball, keys,
++            picks,
 +        ];
 +        for (hash, input) in packs.iter().enumerate() {
 +            let write = |row: &Vec<u64>, words: &mut [u64]| words.copy_from_slice(row);
@@ -6145,7 +6324,7 @@ index 0000000..486eaa6
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..4618fe5 100644
+index 559d41f..51aac5c 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -6177,7 +6356,7 @@ index 559d41f..4618fe5 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,1493 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,1538 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -6972,7 +7151,7 @@ index 559d41f..4618fe5 100644
 +    spent.anchor = words(&spent, payment::root::<2>(&circuit, 0));
 +
 +    let signed = payment::signed::<2>();
-+    assert_eq!((signed.k_log(), signed.num_ands()), (27, 73_937_140));
++    assert_eq!((signed.k_log(), signed.num_ands()), (27, 74_096_572));
 +    let at = payment::statement::<2>(&signed);
 +    let sign = |paid: &Payment<2>, id: &[u8; 64], signature: &[u8; 4627]| {
 +        payment::signed_witness(&signed, paid, &blinds, &starts, id, signature)
@@ -7341,7 +7520,7 @@ index 559d41f..4618fe5 100644
 +/// written out.
 +#[test]
 +fn the_signatures_response_hints_and_challenge_are_unpacked_as_fips_204_has_them() {
-+    use super::mldsa::{Ball, Hints, Response, UseHint};
++    use super::mldsa::{Ball, PICKED, PICKS, PLACES, Picks, Places, Response, UseHint};
 +    use super::modq::{N, Q};
 +
 +    let mut rng = SmallRng::seed_from_u64(0x204);
@@ -7388,8 +7567,33 @@ index 559d41f..4618fe5 100644
 +    }
 +
 +    // The hints (algorithm 21).
-+    let hints = Hints::circuit();
-+    assert_eq!(shape(&hints), (182_107, 18));
++    let places = Places::circuit();
++    assert_eq!(shape(&places), (20_090, 15));
++    // A copy a word of the packing, each with the rows of the one before; malformed if any copy says so.
++    let hinted = |y: &[u8; 83]| -> ([[u64; 4]; 8], u64) {
++        let packed: Vec<u64> = y
++            .chunks(8)
++            .map(|bytes| {
++                bytes
++                    .iter()
++                    .rev()
++                    .fold(0, |word, &byte| word << 8 | u64::from(byte))
++            })
++            .collect();
++        (0..PLACES).fold(([[0; 4]; 8], 0), |(rows, bad), copy| {
++            let step = Places {
++                rows,
++                word: [
++                    packed[copy],
++                    copy.checked_sub(1).map_or(0, |before| packed[before]),
++                ],
++                counts: [packed[PLACES - 1], packed[PLACES]],
++                copy: copy as u64,
++            };
++            let (rows, wrong) = run(&places, &step);
++            (rows, bad | wrong)
++        })
++    };
 +    let unpacked = |y: &[u8; 83]| -> Option<[[u64; 4]; 8]> {
 +        let (mut h, mut index) = ([[0u64; 4]; 8], 0usize);
 +        for row in 0..8 {
@@ -7432,7 +7636,7 @@ index 559d41f..4618fe5 100644
 +    ];
 +    for y in good {
 +        let h = unpacked(&y).expect("well formed");
-+        assert_eq!(run(&hints, &Hints(y)), (h, 0));
++        assert_eq!(hinted(&y), (h, 0));
 +    }
 +    // Invariant: a packing FIPS 204 refuses is refused: places that do not rise, a count that falls, a count
 +    // past the places, a place set past the last count.
@@ -7448,12 +7652,12 @@ index 559d41f..4618fe5 100644
 +        let mut y = base;
 +        change(&mut y);
 +        assert!(unpacked(&y).is_none());
-+        assert_eq!(run(&hints, &Hints(y)).1, 1);
++        assert_eq!(hinted(&y).1, 1);
 +    }
 +
 +    // The hints used (algorithms 36 and 40) and `w1` packed four bits a coefficient.
 +    let use_hint = UseHint::circuit();
-+    assert_eq!(shape(&use_hint), (45_312, 16));
++    assert_eq!(shape(&use_hint), (11_396, 14));
 +    let gamma2 = (Q as i64 - 1) / 32;
 +    let high = |r: u64, hint: bool| -> u64 {
 +        let r = r as i64;
@@ -7501,12 +7705,32 @@ index 559d41f..4618fe5 100644
 +        for at in 0..64 {
 +            expected[at / 16] |= high(w[at], hints >> at & 1 == 1) << (4 * (at % 16));
 +        }
-+        assert_eq!(run(&use_hint, &UseHint { w, hints }), expected);
++        for (quarter, expected) in expected.into_iter().enumerate() {
++            let step = UseHint {
++                w: core::array::from_fn(|at| w[16 * quarter + at]),
++                hints,
++                quarter: quarter as u64,
++            };
++            assert_eq!(run(&use_hint, &step), expected);
++        }
 +    }
 +
 +    // The challenge (algorithm 29) from the block's signs and places.
-+    let ball = Ball::circuit();
-+    assert_eq!(shape(&ball), (237_565, 18));
++    let (picks, ball) = (Picks::circuit(), Ball::circuit());
++    assert_eq!((shape(&picks), shape(&ball)), ((15_560, 15), (0, 15)));
++    // A copy a word of the block's places; the step it ends at says whether all sixty were filled.
++    let picked = |block: &[u64; 17]| -> ([u64; N], bool) {
++        let (filled, step) = (0..PICKS).fold(([[0; 4]; 2], PICKED[0]), |(filled, step), copy| {
++            let step = Picks {
++                filled,
++                step,
++                signs: block[0],
++                places: block[1 + copy],
++            };
++            run(&picks, &step)
++        });
++        (run(&ball, &Ball(filled)), step == PICKED[1])
++    };
 +    let sampled = |block: &[u64; 17]| -> Option<[u64; N]> {
 +        let bytes: Vec<u8> = block[1..]
 +            .iter()
@@ -7533,13 +7757,13 @@ index 559d41f..4618fe5 100644
 +        let block: [u64; 17] = rng.random();
 +        let c = sampled(&block).expect("a block is enough");
 +        assert_eq!(c.iter().filter(|&&number| number != 0).count(), 60);
-+        assert_eq!(run(&ball, &Ball(block)), (c, 0));
++        assert_eq!(picked(&block), (c, true));
 +    }
 +    // Invariant: a block whose places run out leaves the challenge unfilled, and says so.
 +    let mut block: [u64; 17] = rng.random();
 +    block[5..].fill(u64::MAX);
 +    assert!(sampled(&block).is_none());
-+    assert_eq!(run(&ball, &Ball(block)).1, 1);
++    assert!(!picked(&block).1);
 +}
 +
 +/// A hidden proof of one instance the size a payment with its signature will be: `2^28` bits once padded,
@@ -7601,7 +7825,7 @@ index 559d41f..4618fe5 100644
 +
 +    let check = Signature::new();
 +    let circuit = check.circuit();
-+    assert_eq!((circuit.k_log(), circuit.num_ands()), (27, 68_472_600));
++    assert_eq!((circuit.k_log(), circuit.num_ands()), (27, 68_632_032));
 +    let (batch, wiring) = (
 +        Batch::new(circuit, 0).unwrap(),
 +        Wiring::new(0, check.links(0)),

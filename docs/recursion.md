@@ -1148,3 +1148,22 @@ at the folding point as a circuit), and the check's other half (the zerocheck an
 
 The Merkle cap: the test builds its trees with one root. The library asks for a cap height by the
 parameters; a cap of more than one root would need the row's cap entry chosen by the index's top bits.
+
+### One instance cannot be proved at this size: the merge has to be many small instances (2026-12-09)
+
+Proving the joined circuit of the real proof above (one instance of 2^28 bits) stopped on a single
+allocation of 10.7 GB. The prover's linear check keeps two vectors of one challenge-field element for
+every bit of an instance (`Circuit::add_fold_transpose`: `u` and `m`, each `2^k_log` elements of 40
+bytes): 80 bytes a bit of an instance, whatever the number of instances. At 2^28 bits that is 21 GB; at
+the spend's opening, 2^31 bits, 172 GB. This PC has 32 GB.
+
+So the size counted in bits was right but the time reckoned from it (about 1.2 s, as if a bit of one great
+instance cost what a bit of many small instances costs) was not a measurement and does not stand. The
+prover is built for instances of 2^17 to about 2^24 bits repeated many times, which is how the spend is
+proved.
+
+What follows: the merge's circuit must be a small instance repeated, its copies wired across the
+instances of a block (a link already names an instance and a word, so links across instances exist). The
+gadgets do not change: they take their words through the layout's parts. The layout has to deal each
+kind's copies over the instances and turn each word into an instance and a word in it. No merge time is
+known until that is built and run.

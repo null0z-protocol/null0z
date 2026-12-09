@@ -543,3 +543,29 @@ Standing: a forged proof here needs a break of SHAKE256. A lattice proof would a
 construction to what counterfeiting rests on. Worth measuring at 192 bits (it means fetching and building the
 code above, which needs the owner's word), and worth using only beside the hash proof, not in place of it,
 until it has zero knowledge and review.
+
+## A payment-sized proof in the binary prover (measured 2026-12-08)
+
+A payment is 117 Keccak permutations, 80 of them two tree paths (`benchmarks.md`). The same amount of hashing in
+the binary prover (`prove_hash`, AVX-512, 16 threads, the 320-bit field, median of 3), without zero knowledge and
+without the payment's arithmetic (values, the balance, the signature):
+
+| Work | Level | Prove | Verify | Proof |
+|---|---|---|---|---|
+| 128 permutations (`keccak 7`) | 192 | 52 ms | 15 ms | 498 KiB |
+| 256 permutations (`keccak 8`) | 192 | 86 ms | 16 ms | 538 KiB |
+| 2 tree paths of 64 levels, wired (`LEVELS=6 merkle 1`) | 192 | 2.4 s | 12 ms | 567 KiB |
+| 128 permutations | 256 | 56 ms | 16 ms | 661 KiB |
+| 256 permutations | 256 | 70 ms | 16 ms | 723 KiB |
+| 2 tree paths of 64 levels, wired | 256 | 2.3 s | 13 ms | 757 KiB |
+
+Against the payment proof in use (prime field, with zero knowledge, level 192): about 5 s and 1.87 MB. So before
+zero knowledge the binary prover gives a proof about a quarter of the size at the same level, or under half the
+size at 256 bits. The wired tree paths are slow for their size (one instance of 2^23 bits); plain permutations
+of the same count take a twentieth of a second.
+
+Zero knowledge is not in these figures and not in the library: `p3_binary_pcs::zk` is a reference protocol for
+tables of at most 256 rows and 16 columns at up to 120 bits, by its own README not for production. Hiding this
+prover means designing it here, as `zero-knowledge.md` did for the prime field (where hiding took the proof
+from 1.34 to 2.3 MB at the settings then measured): random padding of the committed bits, masked sumchecks, a
+hiding commitment at 192 or 256 bits. Unbuilt, and it would be unreviewed.

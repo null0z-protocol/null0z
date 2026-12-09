@@ -392,3 +392,14 @@ balance) is not in these figures.
    permutations, 1.2 million). About 50 million with the payment's own 5.4. Left: SHAKE256 of plain bytes in
    the sponge gadget (it only knows the coin's named hashes), and the whole assembled and checked against a
    signature made by `crates/keys`.
+
+   Found before assembling (2026-12-09): memory. The payment's test, whose largest proof is the hidden one of
+   2^25 bits, peaks at 7.4 GB. The prover's lincheck holds several tables of one 320-bit value for every bit of
+   an instance (40 bytes a bit, four of them: the equality table, the weights, the witness as field values and
+   its copy). It was written for many small instances, where those tables are an instance's size; a payment is
+   one instance. The signature makes the instance some 90 million bits, 2^27 plain and 2^28 hidden: about 30
+   and 60 GB by the same count, on a machine of 32. So the signature cannot be assembled, nor a wallet asked
+   to prove even today's payment, until the lincheck of a composite works by kind: the weights of a kind's
+   copies are one table of a copy's size times the copies' equality weights, and the witness need not be
+   field values until the copies' variables are bound. The proof would be the same bits; only how the prover
+   computes it changes. That is the next piece of work, ahead of the assembly.

@@ -522,8 +522,17 @@ Not settled before this note; nothing here is measured. It waits on the merged p
   is paid in full, and the shortfall falls on whoever moves last: the schedule sets how soon that shows (at
   most three periods), not who loses. Coins nobody will ever move (lost wallets) hide a forgery of up to
   their sum in each pool. And every pool on the same code has the same bug.
+- A move pays no fee (the owner's wish, 2026-12-09; provisional). What makes that safe: a note can move once
+  a period, and making a note cost a fee, so free moves cannot be made out of nothing. Limits it needs: free
+  only for a move of one note to one note (or several joined into one), only in the moves' share of the
+  block, oldest pool first, and not for a note under a least value, since one paid transaction of sixteen
+  dust outputs would else buy sixteen free moves a period for ever. The weak point: a miner earns nothing for
+  a move and merging it costs work. The share cannot be used for anything else, so leaving it empty gains
+  nothing either, and the default software fills it; no rule can force a miner to, because what waits is not
+  something consensus sees. If miners leave moves out, the fallback is a fee after all, or a part of it
+  prepaid when the note is made.
 - Open: whether the move is a rule (old pools refuse payments after two periods, as above) or only a wallet's
-  habit; the fee of a move; the length of the period.
+  habit; the least value of a free move; the length of the period.
 
 ### Tracing counterfeit coins
 

@@ -502,8 +502,8 @@ impl<S: Read + Write> Node<S> {
                 if left == SETTLED {
                     settled = Some(ledger.encode());
                 }
-                let block = self.ask(&Message::GetBlock(header.id()), |answer| match answer {
-                    Message::Block(block) => Some(Some(block)),
+                let block = self.ask(&Message::GetLight(header.id()), |answer| match answer {
+                    Message::Light(block) => Some(Some(block)),
                     Message::Missing(_) => Some(None),
                     _ => None,
                 })?;

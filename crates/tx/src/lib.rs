@@ -171,6 +171,25 @@ impl Tx {
         b
     }
 
+    /// The wire bytes with the proof's hash where the proof is. A block commits to these, so a block is still its
+    /// header's once its proofs are dropped, and a transaction read from these bytes is `pruned`.
+    #[must_use]
+    pub fn light(&self) -> Vec<u8> {
+        let mut b = self.encode();
+        if !self.proof.is_empty() && !self.pruned() {
+            b.truncate(b.len() - self.proof.len() - 4);
+            b.extend(64u32.to_le_bytes());
+            b.extend(hash(Tag::Light, &[&self.proof]));
+        }
+        b
+    }
+
+    /// Whether the proof's hash stands where the proof was. No proof is this short, so none is taken for one.
+    #[must_use]
+    pub fn pruned(&self) -> bool {
+        self.proof.len() == 64
+    }
+
     /// A transaction from wire bytes, or `None` unless every byte is used and every shape rule holds.
     #[must_use]
     pub fn decode(mut b: &[u8]) -> Option<Tx> {

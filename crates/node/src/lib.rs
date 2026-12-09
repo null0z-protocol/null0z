@@ -230,7 +230,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
             let work = work(&end.key(), &block.header.encode());
             if chain::meets(&work, difficulty) {
                 let mut forks = lock(&self.forks);
-                let added = forks.add(&block, |_, _| work, now(), &self.proof_ok);
+                let added = forks.add(&block, |_, _| work, now(), |tx, t_in| self.proven(tx, t_in));
                 lock(&self.pool).settle(forks.state());
                 return match added {
                     Ok(true) => {
@@ -339,7 +339,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         }
         let mut forks = lock(&self.forks);
         let before = forks.state().tip();
-        let reply = peer.receive(message, &mut forks, now(), &self.work, &self.proof_ok);
+        let held = |tx: &Tx| lock(&self.pool).proof(tx);
+        let reply = peer.receive(message, &mut forks, now(), &self.work, |tx, t_in| self.proven(tx, t_in), held);
         let tip = if forks.state().tip() == before { None } else { peer::tip(&forks) };
         if tip.is_some() {
             lock(&self.pool).settle(forks.state());
@@ -356,6 +357,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
             self.send(|to| *to != at, &tip.encode());
         }
         Ok(())
+    }
+
+    /// Whether a block's transaction has a proof that holds: one checked when the transaction was taken into the
+    /// mempool is not checked again.
+    fn proven(&self, tx: &Tx, t_in: u64) -> bool {
+        lock(&self.pool).holds(tx) || (self.proof_ok)(tx, t_in)
     }
 
     /// Sends a message's bytes to the peers at the addresses `to` picks.

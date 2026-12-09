@@ -114,6 +114,21 @@ impl Mempool {
         Ok(())
     }
 
+    /// The proof of the waiting transaction that `pruned` is with its proof dropped, for a block that came
+    /// without its proofs.
+    #[must_use]
+    pub fn proof(&self, pruned: &Tx) -> Option<Vec<u8>> {
+        let held = &self.txs.get(&pruned.id())?.tx;
+        (held.light() == pruned.encode()).then(|| held.proof.clone())
+    }
+
+    /// Whether `tx` waits here with this very proof, which was checked when it was taken in: a block that holds it
+    /// need not check the proof again.
+    #[must_use]
+    pub fn holds(&self, tx: &Tx) -> bool {
+        self.txs.get(&tx.id()).is_some_and(|held| held.tx.proof == tx.proof)
+    }
+
     /// Transactions for the next block, the best paying per byte first, in at most `room` bytes of block.
     #[must_use]
     pub fn template(&self, mut room: usize) -> Vec<&Tx> {

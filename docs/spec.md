@@ -320,8 +320,14 @@ audit. The period is a range of places in the tree, and locked notes are left ou
 
 ## Blocks
 
-- `Header.txs` commits to the full wire bytes of every transaction, proofs included, so a block with a corrupted
-  proof has a different ID from the honest one and cannot get the honest block refused.
+- `Header.txs` commits to the wire bytes of the coinbase and every transaction, each proof as its hash (tag
+  `light`). A block with a corrupted proof has a different ID from the honest one and cannot get the honest block
+  refused, and a block is still its header's without its proofs: each proof's hash stands where the proof was.
+  A proof is never 64 bytes, so a hash is never taken for one.
+- A proof crosses the network once. A node asks for a new block without its proofs (`GetLight`), puts back the
+  ones it holds from relaying the transactions, and asks for the whole block only if one is missing. A proof
+  checked when its transaction was relayed is not checked again in the block. A wallet reads blocks without
+  proofs: it checks none.
 - 20,000,000 bytes per block on the wire, header and proofs included (provisional): 10 times Bitcoin's data rate, about 67 KB/s per peer,
   2.1 TB a year with every proof kept. Set again once the real spend circuit is proven in zero knowledge.
 - A block must verify (every proof in it) in a small fraction of the 300 seconds, or slow verification raises the
@@ -333,11 +339,16 @@ audit. The period is a range of places in the tree, and locked notes are left ou
 - A block on the wire: the header's fields in order (226 B), then the coinbase and each transaction, each after
   its length as a `u32`. A node keeps blocks in numbered files that only grow, each block after its RandomX hash.
 - A node prunes by default. A block it has verified is needed again only to undo a reorganization or to serve a
-  peer, so a node keeps the last 2,016 blocks (about a week; at most about 40 GB when every block is full) and,
+  peer, so a node keeps the last 2,016 blocks (about a week) and,
   for older ones, only what they left behind: the state, and the headers of the active chain. About once a day
   (every 288 blocks) it writes a snapshot (state, the undo data of the last 2,016 blocks, the headers it holds),
   then deletes the block files with nothing newer than that. Restarting reads the snapshot and checks only the
-  blocks after it. An archive node (a setting) deletes nothing; a new node needs one to verify the chain from
+  blocks after it. Proofs are kept apart from the rest of each block and for less time: those of the blocks
+  since the snapshot before the last, 288 to 576 blocks (one to two days; 6 to 12 GB when every block is full,
+  where keeping them a week took 40 GB). The rest of a week of full blocks is about 0.1 GB. A block without its
+  proofs can go back on the chain it was taken off and be read by a wallet; a node that must check it (a new
+  node, or one switching to a branch it stored more than a day ago) needs it whole, from a node that still has
+  the proofs. An archive node (a setting) deletes nothing; a new node needs one to verify the chain from
   its first block, so the network depends on some existing, as Bitcoin's and Monero's do. Without pruning, full
   blocks would add about 2.1 TB a year, nearly all of it proofs. Open: the state itself (the nullifier set
   above all) is held in memory and written whole, which needs a database before it is large.
@@ -687,3 +698,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | The spend proof is proven to 192 bits, not 256: the Johnson bound, level 208, the rest as before (provisional, chosen without the owner, who asked for faster and lighter payments) | A payment is 1.87 MB where it was 4.39 MB, and a 20 MB block holds 10 where it held 4. The cost: forging coins is a category 3 problem, not category 5; keys, signatures, encryption and hashes stay at 5. Going back is `BITS` and one word in `crates/proof`. Proving time is the same at every level (about 5 s) |
 | 2026-12-08 | The prover's randomness is 32 bytes from the operating system, drawn inside `proof::prove` (provisional, chosen without the owner) | Callers stay as they were; a caller cannot pass a weak or repeated seed |
 | 2026-12-08 | OPEN: a private proof is 4.4 MB, so a 20 MB block holds 4 payments' transactions | Owner to choose: larger blocks, a lower proven level, or another proof system; nothing was changed |
+| 2026-12-09 | A block's root takes each proof as its hash; blocks are fetched and stored without proofs; a pruned node keeps proofs one to two days (provisional, chosen without the owner, who asked for more payments without more storage) | A proof crossed the network twice and sat on disk a week. Now once, and a day or two: the same block size costs half the traffic and about a quarter of the disk. Cost: only archive nodes and nodes up to two days behind can hand a block to a node that must check it. The block size is unchanged, the owner's to set |

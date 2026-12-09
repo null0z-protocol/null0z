@@ -36,7 +36,7 @@ pub enum Tag {
     Tx,
     /// The hidden half of a commitment: owner tag, `r` and lock.
     Inner,
-    /// Commitment to a block's coinbase and transactions, proofs included.
+    /// Commitment to a block's coinbase and transactions, each proof by its hash.
     Txs,
     /// Transparent address `t_addr`, from the hashes of its two public keys.
     TAddr,
@@ -50,6 +50,8 @@ pub enum Tag {
     Link,
     /// The transcript of a proof: what its challenges are drawn from.
     Proof,
+    /// A proof as a block commits to it: what stands where the proof has been dropped.
+    Light,
 }
 
 /// Hashes `parts` under `tag`.
@@ -122,6 +124,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Stamp => b"stamp",
         Tag::Link  => b"link",
         Tag::Proof => b"proof",
+        Tag::Light => b"light",
     }
 }
 

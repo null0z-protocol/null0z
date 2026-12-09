@@ -19,3 +19,4 @@ tx = { version = "0.1.0", path = "../tx" }
 coinbase = { path = "../coinbase" }
 keys = { path = "../keys" }
 money = { path = "../money" }
+note = { path = "../note" }

@@ -44,6 +44,11 @@ pub enum Message {
     Block(Box<Block>),
     /// The sender does not hold the block asked for: it never saw it, or has pruned it.
     Missing(Digest),
+    /// Asks for a block without its proofs: by a wallet, which checks none, or by a node that may hold them
+    /// already, having relayed the block's transactions.
+    GetLight(Digest),
+    /// The block asked for, each proof as its hash.
+    Light(Box<Block>),
     /// A transaction for the next block, and the nonce that stamps it for relay. The node takes it into its
     /// mempool; it is no part of the conversation about the chain.
     Tx(Box<Tx>, u64),
@@ -71,6 +76,8 @@ impl Message {
             Message::Quiet => (7, vec![]),
             Message::At(port, id) => (8, [&port.to_le_bytes()[..], &id.to_le_bytes()].concat()),
             Message::Peers(nodes) => (9, nodes.iter().flat_map(node).collect()),
+            Message::GetLight(id) => (10, id.to_vec()),
+            Message::Light(block) => (11, block.light()),
         };
         [&[kind][..], &body].concat()
     }
@@ -101,6 +108,8 @@ impl Message {
             9 if nodes.1.is_empty() && (1..=NAMED).contains(&nodes.0.len()) => {
                 Message::Peers(nodes.0.iter().map(named).collect::<Option<_>>()?)
             }
+            10 => Message::GetLight(body.try_into().ok()?),
+            11 if body.len() <= tx::BLOCK => Message::Light(Box::new(Block::decode(body)?)),
             _ => return None,
         })
     }
@@ -157,7 +166,8 @@ impl Peer {
     }
 
     /// Takes a message from the peer and gives the one to send back, if any. `work`, `proof_ok` and `now` are as
-    /// for [`Forks::add`].
+    /// for [`Forks::add`]. `held` gives the proof this node holds for a transaction that came without its own:
+    /// a new block is asked for without its proofs, and whole only if one of them is not held.
     ///
     /// # Errors
     /// Why nothing more should be taken from this peer.
@@ -168,11 +178,23 @@ impl Peer {
         now: u64,
         work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
         proof_ok: impl Fn(&Tx, u64) -> bool,
+        held: impl Fn(&Tx) -> Option<Vec<u8>>,
     ) -> Result<Option<Message>, Stopped> {
+        let wanted = |want: &VecDeque<Digest>, block: &Block| want.front() == Some(&block.header.id());
         match (message, &mut self.0) {
             (Message::GetHeaders(locator), _) => Ok(Some(Message::Headers(forks.after(&locator, BATCH)))),
             (Message::GetBlock(id), _) => {
                 Ok(Some(forks.block(&id).map_or(Message::Missing(id), |block| Message::Block(Box::new(block)))))
+            }
+            (Message::GetLight(id), _) => {
+                Ok(Some(forks.light(&id).map_or(Message::Missing(id), |block| Message::Light(Box::new(block)))))
+            }
+            (Message::Light(mut block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
+                for tx in block.txs.iter_mut().filter(|tx| tx.pruned()) {
+                    let Some(proof) = held(tx) else { return Ok(Some(Message::GetBlock(block.header.id()))) };
+                    tx.proof = proof;
+                }
+                self.add(&block, forks, now, work, proof_ok)
             }
             (Message::Tip(header), Stage::Idle) if forks.header(&header.id()).is_none() => {
                 self.0 = Stage::Measuring(None, vec![]);
@@ -194,18 +216,30 @@ impl Peer {
                 (*from, *want) = (at, headers.iter().map(Header::id).collect());
                 Ok(Some(self.next(forks)))
             }
-            (Message::Block(block), Stage::Fetching { want, .. }) if want.front() == Some(&block.header.id()) => {
-                match forks.add(&block, work, now, proof_ok) {
-                    Ok(_) => Ok(Some(self.next(forks))),
-                    Err(Refused::Deep) => self.stop(Stopped::Deep),
-                    Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
-                    Err(_) => self.stop(Stopped::Bad),
-                }
+            (Message::Block(block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
+                self.add(&block, forks, now, work, proof_ok)
             }
             (Message::Missing(id), Stage::Fetching { want, .. }) if want.front() == Some(&id) => {
                 Ok(self.idle()) // for another peer to serve
             }
             _ => self.stop(Stopped::Bad),
+        }
+    }
+
+    /// Takes in the block that was asked for and asks for the next.
+    fn add(
+        &mut self,
+        block: &Block,
+        forks: &mut Forks,
+        now: u64,
+        work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
+        proof_ok: impl Fn(&Tx, u64) -> bool,
+    ) -> Result<Option<Message>, Stopped> {
+        match forks.add(block, work, now, proof_ok) {
+            Ok(_) => Ok(Some(self.next(forks))),
+            Err(Refused::Deep) => self.stop(Stopped::Deep),
+            Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
+            Err(_) => self.stop(Stopped::Bad),
         }
     }
 
@@ -249,13 +283,15 @@ impl Peer {
     }
 
     /// Asks for the next block this node does not have, then for the next batch of headers, then for what the
-    /// peer has beyond those.
+    /// peer has beyond those. The last block before the peer is asked what more it has goes without its
+    /// proofs: it is most often the new one, whose transactions this node has relayed.
     fn next(&mut self, forks: &Forks) -> Message {
         let Stage::Fetching { from, marks, want } = &mut self.0 else { return self.again(forks) };
         while want.front().is_some_and(|id| forks.header(id).is_some()) {
             want.pop_front();
         }
         match want.front() {
+            Some(id) if want.len() == 1 && marks.is_empty() => Message::GetLight(*id),
             Some(id) => Message::GetBlock(*id),
             None if marks.is_empty() => self.again(forks),
             None => Message::GetHeaders(vec![*from]),
@@ -346,7 +382,7 @@ mod tests {
             let bytes = message.encode();
             from.2.push(bytes[0]);
             let message = Message::decode(&bytes).unwrap();
-            let reply = to.1.receive(message, &mut to.0, NOW, |_, _| [0; 32], |_, _| true)?;
+            let reply = to.1.receive(message, &mut to.0, NOW, |_, _| [0; 32], |_, _| true, |_| None)?;
             waiting.extend(reply.map(|reply| (!to_b, reply)));
         }
         Ok(())
@@ -366,12 +402,9 @@ mod tests {
         let ((mut a, a_asks), (mut b, b_asks)) = (node("full", &blocks), node("new", &[]));
         talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
         assert!(*b.0.state() == chain);
-        assert!(!a.2.contains(&3), "the node with the chain asked for no block");
-        assert_eq!(
-            b.2.iter().map(|kind| usize::from(*kind == 3)).sum::<usize>(),
-            blocks.len(),
-            "each block asked for once"
-        );
+        assert!(!a.2.contains(&3) && !a.2.contains(&10), "the node with the chain asked for no block");
+        let asked = |kind: u8| b.2.iter().map(|sent| usize::from(*sent == kind)).sum::<usize>();
+        assert_eq!((asked(3), asked(10)), (blocks.len() - 2, 2), "each block asked for once, two without proofs");
 
         let next = mine(&mut chain, 1, 0).remove(0);
         a.0.add(&next, |_, _| [0; 32], NOW, |_, _| true).unwrap();
@@ -379,8 +412,51 @@ mod tests {
         let news = tip(&a.0).unwrap();
         talk(&mut a, &mut b, vec![(true, news)]).unwrap();
         assert!(*b.0.state() == chain);
-        assert_eq!(b.2, [3, 0], "the block, then whether there is more");
+        assert_eq!(b.2, [10, 0], "the block, then whether there is more");
         close(vec![a, b]);
+    }
+
+    #[test]
+    fn a_new_block_comes_without_its_proofs_and_whole_only_if_one_is_not_held() {
+        let mut chain = State::default();
+        let blocks = mine(&mut chain, 2, 0);
+        let ((mut a, a_asks), (mut b, b_asks), (mut c, c_asks)) =
+            (node("has", &blocks), node("held", &blocks), node("lacks", &blocks));
+        talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
+        talk(&mut a, &mut c, vec![(false, c_asks)]).unwrap();
+        (a.2, b.2, c.2) = (vec![], vec![], vec![]);
+        let note = note::Note { value: 1, rho: [1; 64], memo: [0; note::MEMO], lock: None };
+        let paid = Tx {
+            version: tx::VERSION,
+            anchor: chain.tree().root(),
+            not_before: 0,
+            reveal: [0; 32],
+            nullifiers: vec![[1; 64], [2; 64]],
+            outputs: vec![note::send(&note, &MINER, [3; 32]), note::send(&note, &MINER, [4; 32])],
+            t_inputs: vec![],
+            t_outputs: vec![],
+            fee: 0,
+            proof: vec![7; 100],
+        };
+        let mut next = mine(&mut chain.clone(), 1, 0).remove(0);
+        (next.header.tree, next.txs) = (chain.tree_after(std::slice::from_ref(&paid)).unwrap(), vec![paid]);
+        next.header.txs = next.txs_root();
+        chain.apply(&next, &[0; 32], NOW, |_, _| true).unwrap();
+        a.0.add(&next, |_, _| [0; 32], NOW, |_, _| true).unwrap();
+
+        let mut said = tip(&a.0).unwrap();
+        for held in [None, None, Some(vec![7; 100])] {
+            let (from, to) = if matches!(said, Message::GetLight(_)) { (&mut b, &mut a) } else { (&mut a, &mut b) };
+            from.2.push(said.encode()[0]);
+            let heard = Message::decode(&said.encode()).unwrap();
+            said = to.1.receive(heard, &mut to.0, NOW, |_, _| [0; 32], |_, _| true, |_| held.clone()).unwrap().unwrap();
+        }
+        assert!(*b.0.state() == chain && a.2 == [2, 11] && b.2 == [10], "the proof it held was put back");
+        let news = tip(&a.0).unwrap();
+        talk(&mut a, &mut c, vec![(true, news)]).unwrap();
+        assert!(*c.0.state() == chain);
+        assert_eq!(c.2, [10, 3, 0], "without proofs, then whole, then whether there is more");
+        close(vec![a, b, c]);
     }
 
     #[test]
@@ -406,14 +482,21 @@ mod tests {
         let (mut a, _) = node("strict", &[]);
         let Node(forks, peer, ..) = &mut a;
 
-        assert_eq!(peer.receive(headers(), forks, NOW, |_, _| [0xff; 32], |_, _| true).err(), Some(Stopped::Bad));
-        assert_eq!(peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_, _| true).err(), Some(Stopped::Bad), "idle");
+        assert_eq!(
+            peer.receive(headers(), forks, NOW, |_, _| [0xff; 32], |_, _| true, |_| None).err(),
+            Some(Stopped::Bad)
+        );
+        assert_eq!(
+            peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_, _| true, |_| None).err(),
+            Some(Stopped::Bad),
+            "idle"
+        );
 
         *peer = Peer::new(forks).0;
-        let ask = peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_, _| true).unwrap().unwrap();
+        let ask = peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_, _| true, |_| None).unwrap().unwrap();
         assert_eq!(ask.encode(), Message::GetBlock(blocks[0].header.id()).encode());
         let wrong = Message::Block(Box::new(mine(&mut State::default(), 1, 7).remove(0)));
-        assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_, _| true).err(), Some(Stopped::Bad));
+        assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_, _| true, |_| None).err(), Some(Stopped::Bad));
         assert_eq!(forks.state().height(), 0, "nothing was stored");
         close(vec![a]);
     }

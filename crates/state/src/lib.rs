@@ -37,19 +37,31 @@ pub struct Block {
 }
 
 impl Block {
-    /// What `Header.txs` must be: a hash of the full wire bytes of the coinbase and every transaction, proofs
-    /// included, so a block with one corrupted proof has a different ID from the honest one.
+    /// What `Header.txs` must be: a hash of the wire bytes of the coinbase and every transaction, each proof as
+    /// its hash. A block with one corrupted proof has a different ID from the honest one, and a block whose
+    /// proofs were dropped has the same.
     #[must_use]
     pub fn txs_root(&self) -> Digest {
-        root(&self.wire())
+        hash(Tag::Txs, &self.parts(Tx::light).iter().map(Vec::as_slice).collect::<Vec<_>>())
     }
 
     /// The wire bytes: the header's fields in order, then the coinbase and each transaction, each after its length
     /// as a `u32`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        self.written(Tx::encode)
+    }
+
+    /// The wire bytes with each proof's hash where the proof is: a block that decodes with its transactions
+    /// `pruned`, and is still its header's.
+    #[must_use]
+    pub fn light(&self) -> Vec<u8> {
+        self.written(Tx::light)
+    }
+
+    fn written(&self, tx: fn(&Tx) -> Vec<u8>) -> Vec<u8> {
         let mut b = self.header.encode();
-        for part in self.wire() {
+        for part in self.parts(tx) {
             b.extend(u32::try_from(part.len()).unwrap_or(u32::MAX).to_le_bytes());
             b.extend(part);
         }
@@ -69,8 +81,9 @@ impl Block {
         Some(Block { header, coinbase, txs })
     }
 
-    fn wire(&self) -> Vec<Vec<u8>> {
-        std::iter::once(self.coinbase.encode()).chain(self.txs.iter().map(Tx::encode)).collect()
+    /// The coinbase's wire bytes, then each transaction's as `tx` writes them.
+    fn parts(&self, tx: fn(&Tx) -> Vec<u8>) -> Vec<Vec<u8>> {
+        std::iter::once(self.coinbase.encode()).chain(self.txs.iter().map(tx)).collect()
     }
 }
 
@@ -291,9 +304,9 @@ impl State {
         check(chain::time_ok(h.time, &times, now), Reject::Time)?;
         check(h.difficulty == self.next_difficulty(), Reject::Difficulty)?;
         check(chain::meets(work, h.difficulty), Reject::Work)?;
-        let wire = block.wire();
+        let wire = block.parts(Tx::encode);
         check(chain::HEADER + wire.iter().map(|part| 4 + part.len()).sum::<usize>() <= tx::BLOCK, Reject::Size)?;
-        check(h.txs == root(&wire), Reject::Txs)?;
+        check(h.txs == block.txs_root(), Reject::Txs)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
@@ -343,10 +356,6 @@ impl State {
         self.height += 1;
         Ok(undo)
     }
-}
-
-fn root(wire: &[Vec<u8>]) -> Digest {
-    hash(Tag::Txs, &wire.iter().map(Vec::as_slice).collect::<Vec<_>>())
 }
 
 fn check(holds: bool, otherwise: Reject) -> Result<(), Reject> {

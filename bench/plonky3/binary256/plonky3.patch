@@ -12027,10 +12027,10 @@ index 0000000..8b3dbc9
 +}
 diff --git a/flock/src/wiring/tests.rs b/flock/src/wiring/tests.rs
 new file mode 100644
-index 0000000..867b17e
+index 0000000..ef8aabd
 --- /dev/null
 +++ b/flock/src/wiring/tests.rs
-@@ -0,0 +1,434 @@
+@@ -0,0 +1,555 @@
 +use alloc::vec::Vec;
 +
 +use p3_binary_field::{Poly64, Poly320};
@@ -12464,6 +12464,127 @@ index 0000000..867b17e
 +        prove_wired(&config, &batch, &public, &wiring, witness(&mul_rows), &mut sponge()),
 +        Err(ProvingError::Wiring(WiringError::Broken { block: 1, link })) if link == across
 +    ));
++}
++
++/// The verifier's sponge as the rounds' circuit takes it: what it has bound since it last gave bytes, which
++/// after a draw is its state alone.
++struct Seen {
++    /// What the next hash takes.
++    input: Vec<u8>,
++    /// The last hash, and how many of its bytes are not yet given.
++    out: ([u8; 64], usize),
++    /// `input` as it stood at each step, for who cannot reach the sponge.
++    shown: alloc::rc::Rc<core::cell::RefCell<Vec<u8>>>,
++}
++
++impl p3_challenger::CanObserve<Poly64> for Seen {
++    fn observe(&mut self, value: Poly64) {
++        self.out.1 = 0;
++        self.input.extend(value.to_bits().to_le_bytes());
++        self.shown.replace(self.input.clone());
++    }
++}
++
++impl p3_challenger::CanSample<Poly64> for Seen {
++    fn sample(&mut self) -> Poly64 {
++        use p3_symmetric::CryptographicHasher;
++        let bytes = core::array::from_fn(|_| {
++            if self.out.1 == 0 {
++                self.out = (Shake256Hash.hash_iter(self.input.iter().copied()), 64);
++                self.input = self.out.0.to_vec();
++            }
++            self.out.1 -= 1;
++            self.out.0[self.out.1]
++        });
++        self.shown.replace(self.input.clone());
++        Poly64::new(u64::from_le_bytes(bytes))
++    }
++}
++
++/// The rounds' circuit runs a real proof's rounds: from the sponge's state and the claim the lincheck starts
++/// at, with the proof's messages, it draws the verifier's challenges and ends at the verifier's claim.
++#[test]
++fn the_rounds_circuit_runs_a_proofs_own_rounds() {
++    use p3_challenger::{CanObserve, CanSample};
++    use p3_field::PrimeCharacteristicRing;
++
++    use crate::gadgets::rounds;
++
++    let (circuit, rows, wiring) = setup(31);
++    let (batch, public) = (Batch::new(&circuit, LOG_N).unwrap(), PublicPorts::default());
++    let witness: Witness = Mul320::witness(&circuit, LOG_N, &rows, &rows[0]);
++    // Both sides bind a word and draw the sponge's whole state before the lincheck, so that the test has it.
++    let drawn = |challenger: &mut FlockChallenger| -> Vec<u8> {
++        challenger.observe(Poly64::new(0));
++        let words: [Poly64; 8] = core::array::from_fn(|_| challenger.sample());
++        let mut state: Vec<u8> = words
++            .iter()
++            .flat_map(|word| word.to_bits().to_le_bytes())
++            .collect();
++        state.reverse();
++        state
++    };
++    let mut prover = sponge();
++    let (zerocheck, claims) = zerocheck::prove(&batch, &witness, 0, &mut prover);
++    drawn(&mut prover);
++    let (proof, _) = lincheck::prove(&batch, &witness, &claims, &public, &wiring, &mut prover);
++
++    let mut verifier = sponge();
++    let claims = zerocheck::verify(&batch, &zerocheck, 0, &mut verifier).unwrap();
++    let state = drawn(&mut verifier);
++    let seen = |shown: &alloc::rc::Rc<core::cell::RefCell<Vec<u8>>>| Seen {
++        input: state.clone(),
++        out: ([0; 64], 0),
++        shown: shown.clone(),
++    };
++    // Once for the target, which is the circuit's to give; once with it, the sponge's state kept as the rounds
++    // start.
++    let shown = alloc::rc::Rc::default();
++    let reduce = |told: &dyn Fn() -> Challenge| {
++        lincheck::reduce(
++            &batch,
++            &claims,
++            &public,
++            &wiring,
++            &proof,
++            &mut seen(&shown),
++            |_, _, _| told(),
++        )
++        .unwrap()
++        .1
++    };
++    let target = reduce(&|| Challenge::ZERO).target(&batch, &public, &wiring);
++    let before = core::cell::RefCell::new(Vec::new());
++    let settling = reduce(&|| {
++        before.replace(shown.borrow().clone());
++        target
++    });
++    assert!(
++        settling.holds(&batch, &public, &wiring),
++        "the sponge as the test has it is the proof's"
++    );
++
++    let limbs = |element: Challenge| element.coefficients().map(Poly64::to_bits);
++    let alpha = settling.alpha;
++    let start = claims.a + alpha * claims.b + alpha.square() * claims.c + alpha.cube() + target;
++    let messages: Vec<[[u64; 5]; 2]> = proof.rounds.iter().map(|round| round.map(limbs)).collect();
++    let before = before.into_inner();
++    let state = core::array::from_fn(|lane| {
++        u64::from_le_bytes(core::array::from_fn(|byte| before[8 * lane + byte]))
++    });
++    let rounds = rounds::circuit(messages.len());
++    let (made, ran) = rounds::witness(&rounds, state, limbs(start), &messages);
++    assert_eq!(
++        ran.challenges,
++        settling.point.iter().map(|&r| limbs(r)).collect::<Vec<_>>()
++    );
++    assert_eq!(ran.claim, limbs(settling.expected));
++    let links = rounds::links(&rounds, 0, messages.len());
++    assert!(
++        Wiring::new(0, links)
++            .broken(&Batch::new(&rounds, 0).unwrap(), made.z())
++            .is_none()
++    );
 +}
 diff --git a/flock/src/witness/mod.rs b/flock/src/witness/mod.rs
 index 27ca850..665bee0 100644

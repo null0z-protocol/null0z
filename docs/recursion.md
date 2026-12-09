@@ -734,8 +734,16 @@ state): the same 27 challenges and the same last claim; a challenge fixed to ano
 | Links | 12,984 |
 | Prove, not hidden, 16 threads | 0.70 s |
 
+**On a real proof** (`wiring/tests.rs`, `the_rounds_circuit_runs_a_proofs_own_rounds`). A proof of 128 chained
+multiplications is made and its lincheck reduced; the circuit is given the sponge's state and the claim as
+the rounds start, and the proof's messages. It draws the verifier's own challenges (`Settling::point`) and
+ends at the verifier's claim (`Settling::expected`), and its links hold. To have the sponge's state the test
+has both sides bind a word and draw 64 bytes before the lincheck, and follows the sponge from there with a
+model of it that `reduce` runs on; the settling it gives holds against the circuit, so the model is the
+proof's sponge.
+
 Not built: the rest of the first part (the transcript before and after the rounds, the commitment's opening,
-the folds); the rounds joined to a real proof's `reduce`; the settlings carried up a tree of merges and bound into the block's
+the folds); the settlings carried up a tree of merges and bound into the block's
 statement; whether a merge's own verifier is settled the same way or walked inside the next merge; the
 block rule.
 

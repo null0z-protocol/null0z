@@ -900,5 +900,29 @@ reckoning at 14 coordinates each was right in sum. With the sums (0.01 x 10^9) t
 2.12 x 10^9 bits of the 2.3 x 10^9, counted from built circuits, before the three out-of-domain weights,
 the last 30 rows against the polynomial sent, and the sumchecks (0.03 x 10^9 by the counts).
 
-Not yet joined: a round's rows, points, weights and sums as one circuit; the out-of-domain points; the
-final polynomial.
+### A round taken into the claim, one circuit (2026-12-09)
+
+`gadgets/query.rs` now holds a whole round's use of its rows: the draws, each row under the root and
+folded, the point its index stands for, that point's weight at the folding point, and the two sums under
+the round's challenge, of the values and of the weights. Free: the transcript's state before and after,
+the root, the round's point, the challenge, the folding point, the two sums. The test builds the
+verifier's own `SelectStatement` from the same rows and compares both sums (`combine_evals`, and
+`weights_at` under the same powers): equal; a row shown elsewhere, either sum changed, or another point
+breaks a link.
+
+Sizes of the signed spend's three rounds that speak of a next polynomial, each an instance of its own:
+
+| Round | Rows | Variables | Bits | Products | Products before the weights |
+|---|---|---|---|---|---|
+| 0 | 266 | 17 | 2^30 | 512.3 million | 416.8 million |
+| 1 | 123 | 13 | 2^29 | 206.7 million | 182.8 million |
+| 2 | 47 | 9 | 2^27 | 64.0 million | 52.1 million |
+
+The bits did not rise: the weights and sums went into the room each round's padding to a power of two
+already left. So the count above of 2.12 x 10^9, which added the weights to padded rounds, was too high:
+the opening with its weights is still 1.88 x 10^9 bits with the last round's rows as they stood, and 829
+million products where it was 697 million. A merge is then about 1.2 s by its bits; the products rose by
+a fifth, which the rate measured on other circuits does not separate out. Still a reckoning.
+
+Not yet joined: the out-of-domain points, the last round's rows against the polynomial sent, and the
+rounds to each other and to the sumchecks.

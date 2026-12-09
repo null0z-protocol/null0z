@@ -1,12 +1,17 @@
-//! The rows an opening shows in one of its rounds, each under the round's root and folded at the round's point:
-//! what who checks an opening does with the rows it asked for (the coin's `docs/recursion.md`, "The opening").
+//! The rows an opening shows in one of its rounds, taken into the round's claim: what who checks an opening
+//! does with the rows it asked for (the coin's `docs/recursion.md`, "The opening").
 //!
 //! A row is [`opened`]'s and [`fold`]'s together, on the same lanes, at the index the transcript gives it
-//! ([`draws`]). Every row has the one root and the one point. The transcript's state before and after the
-//! draws, the root, the point and each row's value are left free: the root is the commitment's, the point the
-//! transcript's, the values the next round's to use.
+//! ([`draws`]): under the round's root, and folded at the round's point to its value. The index is a point of
+//! the next polynomial ([`stands`]), and the point has a weight at the opening's folding point ([`weigh`]).
+//! The values, and the weights, are summed under the powers of the round's challenge ([`combine`]): the one
+//! sum goes into the claim, the other into what the claim must come to at the end.
 //!
-//! All the rows are one instance: a row's copies of each kind stand in a run, one row's after another's.
+//! The transcript's state before and after the draws, the root, the round's point, the challenge, the folding
+//! point and the two sums are left free: what they must equal is the caller's to wire.
+//!
+//! All the rows are one instance: a row's copies of each kind stand in a run, one row's after another's, and
+//! the two sums' after the last.
 
 use alloc::vec::Vec;
 use core::ops::Range;
@@ -15,15 +20,17 @@ use super::keccak_rounds::KeccakRounds;
 use super::merkle::{DIGEST, MerkleNode};
 use super::mul64::Mul64;
 use super::rounds::{Hold, LIMBS};
-use super::{Gadget, draws, fold, opened};
+use super::{Gadget, combine, draws, fold, opened, stands, weigh};
 use crate::Witness;
-use crate::circuit::{Circuit, Part};
+use crate::circuit::{Circuit, Part, Port};
 use crate::wiring::Link;
 
 /// The kinds of the rows: a permutation's pieces, a path's nodes, the products, the elements held.
 const ROWS: usize = 4;
-/// The kinds: the rows', then the draws'.
-const KINDS: usize = ROWS + draws::KINDS;
+/// The kind of the rows' points, after the rows' and the draws'.
+const POINTS: usize = ROWS + draws::KINDS;
+/// The kinds.
+const KINDS: usize = POINTS + 1;
 
 /// The rows of a round.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,6 +45,10 @@ pub struct Shape {
     pub words: bool,
     /// The lanes of the transcript's state not yet given when the indices are drawn.
     pub left: usize,
+    /// The variables of the polynomial the rows speak of.
+    pub variables: usize,
+    /// The powers of the round's challenge used before the rows'.
+    pub shift: usize,
 }
 
 impl Shape {
@@ -46,13 +57,17 @@ impl Shape {
         (if self.words { 1 } else { LIMBS }) << self.log_width
     }
 
-    /// The copies of each of the rows' kinds a row's run has.
-    const fn runs(&self) -> [usize; ROWS] {
-        let ([pieces, nodes], [products, held]) = (
+    /// The copies of each of the rows' kinds a row's fold has, and its weight after.
+    const fn runs(&self) -> ([usize; ROWS], [usize; 2]) {
+        let ([pieces, nodes], [products, held], weight) = (
             opened::copies(self.lanes(), self.depth),
             fold::copies(self.log_width, self.words),
+            weigh::copies(self.variables),
         );
-        [pieces, nodes, products, held]
+        (
+            [pieces, nodes, products + weight[0], held + weight[1]],
+            [products, held],
+        )
     }
 
     /// The kinds, largest first, and where each came to stand.
@@ -63,12 +78,21 @@ impl Shape {
             Mul64::circuit(),
             Hold::circuit(),
         ];
-        let circuits: Vec<Circuit> = rows
-            .into_iter()
+        let circuits: Vec<Circuit> = (rows.into_iter())
             .chain(draws::circuits(self.depth))
+            .chain([stands::circuit(self.depth, self.variables)])
             .collect();
-        let copies = (self.runs().into_iter().map(|run| run * self.rows))
-            .chain(draws::copies(self.rows, self.left));
+        let (runs, sums) = (self.runs().0, combine::copies(self.rows, self.shift));
+        let copies = [runs[0], runs[1], runs[2], runs[3]].map(|run| run * self.rows);
+        let copies = [
+            copies[0],
+            copies[1],
+            copies[2] + 2 * sums[0],
+            copies[3] + 2 * sums[1],
+        ];
+        let copies = (copies.into_iter())
+            .chain(draws::copies(self.rows, self.left))
+            .chain([self.rows]);
         let logs: Vec<usize> = copies
             .map(|copies| copies.next_power_of_two().ilog2() as usize)
             .collect();
@@ -97,10 +121,23 @@ impl Shape {
         core::array::from_fn(|kind| parts[ROWS + kind])
     }
 
-    /// Row `row`'s run of each of the rows' kinds.
-    fn row(&self, parts: &[&Part; KINDS], row: usize) -> [Part; ROWS] {
-        let runs = self.runs();
-        core::array::from_fn(|kind| parts[kind].from(row * runs[kind]))
+    /// Row `row`'s run of each of the rows' kinds, and its weight's products and elements.
+    fn row(&self, parts: &[&Part; KINDS], row: usize) -> ([Part; ROWS], [Part; 2]) {
+        let (runs, fold) = self.runs();
+        (
+            core::array::from_fn(|kind| parts[kind].from(row * runs[kind])),
+            core::array::from_fn(|kind| parts[2 + kind].from(row * runs[2 + kind] + fold[kind])),
+        )
+    }
+
+    /// The products and the elements of the sum of the values, and of the weights.
+    fn sums(&self, parts: &[&Part; KINDS]) -> [[Part; 2]; 2] {
+        let (runs, sums) = (self.runs().0, combine::copies(self.rows, self.shift));
+        core::array::from_fn(|sum| {
+            core::array::from_fn(|kind| {
+                parts[2 + kind].from(self.rows * runs[2 + kind] + sum * sums[kind])
+            })
+        })
     }
 }
 
@@ -108,7 +145,7 @@ impl Shape {
 ///
 /// # Panics
 ///
-/// There is no row, no level, or a row of one value.
+/// There is no row, no level, no variable, or a row of one value.
 #[must_use]
 pub fn circuit(shape: &Shape) -> Circuit {
     assert!(shape.rows > 0, "a row");
@@ -124,19 +161,39 @@ pub struct Words {
     pub root: Range<usize>,
     /// Each coordinate of the point every row is folded at.
     pub point: Vec<Range<usize>>,
-    /// Each row's value.
-    pub values: Vec<Range<usize>>,
+    /// The round's challenge.
+    pub challenge: Range<usize>,
+    /// Each coordinate of the opening's folding point, where the rows' points are weighed.
+    pub at: Vec<Range<usize>>,
+    /// The rows' values under the powers of the challenge, summed.
+    pub sum: Range<usize>,
+    /// The weights of the rows' points under the same powers, summed.
+    pub weight: Range<usize>,
 }
 
-/// Each row's own words: its place under the root, and its fold.
-fn each(circuit: &Circuit, shape: &Shape) -> Vec<([Part; ROWS], opened::Words, fold::Words)> {
-    let parts = shape.parts(circuit);
+/// A row's own words: its place under the root, its fold, and its point's weight.
+struct Each {
+    /// The row's run of each kind, and its weight's products and elements.
+    of: ([Part; ROWS], [Part; 2]),
+    /// The row under the root.
+    under: opened::Words,
+    /// The row folded.
+    folded: fold::Words,
+    /// The row's point weighed.
+    weighed: weigh::Words,
+}
+
+/// Each row's own words.
+fn each(parts: &[&Part; KINDS], shape: &Shape) -> Vec<Each> {
     (0..shape.rows)
         .map(|row| {
-            let of = shape.row(&parts, row);
-            let under = opened::words_at([&of[0], &of[1]], shape.lanes(), shape.depth);
-            let folded = fold::words_at(&of[3], shape.log_width, shape.words);
-            (of, under, folded)
+            let of = shape.row(parts, row);
+            Each {
+                under: opened::words_at([&of.0[0], &of.0[1]], shape.lanes(), shape.depth),
+                folded: fold::words_at(&of.0[3], shape.log_width, shape.words),
+                weighed: weigh::words_at([&of.1[0], &of.1[1]], shape.variables),
+                of,
+            }
         })
         .collect()
 }
@@ -148,21 +205,18 @@ fn each(circuit: &Circuit, shape: &Shape) -> Vec<([Part; ROWS], opened::Words, f
 /// The circuit is not [`circuit`]'s of this shape.
 #[must_use]
 pub fn words(circuit: &Circuit, shape: &Shape) -> Words {
-    let each = each(circuit, shape);
-    let drawn = draws::words_at(
-        &Shape::draws(&shape.parts(circuit)),
-        shape.rows,
-        shape.depth,
-        shape.left,
-    );
+    let parts = shape.parts(circuit);
+    let (each, sums) = (each(&parts, shape), shape.sums(&parts));
+    let drawn = draws::words_at(&Shape::draws(&parts), shape.rows, shape.depth, shape.left);
+    let [values, weights] = [0, 1].map(|sum| combine::words_at(&sums[sum][1], shape.rows));
     Words {
         transcript: [drawn.start, drawn.end],
-        root: each[0].1.root.clone(),
-        point: each[0].2.point.clone(),
-        values: each
-            .iter()
-            .map(|(.., folded)| folded.value.clone())
-            .collect(),
+        root: each[0].under.root.clone(),
+        point: each[0].folded.point.clone(),
+        challenge: values.challenge,
+        at: each[0].weighed.at.clone(),
+        sum: values.sum,
+        weight: weights.sum,
     }
 }
 
@@ -173,12 +227,33 @@ pub fn words(circuit: &Circuit, shape: &Shape) -> Words {
 /// The circuit is not [`circuit`]'s of this shape.
 #[must_use]
 pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
-    let each = each(circuit, shape);
+    let parts = shape.parts(circuit);
+    let (each, sums) = (each(&parts, shape), shape.sums(&parts));
     let equal = |from: usize, to: usize| Link::equal((slot, from), (slot, to));
-    let drawn = Shape::draws(&shape.parts(circuit));
+    let all = |from: &Range<usize>, to: &Range<usize>| {
+        from.clone()
+            .zip(to.clone())
+            .map(|(from, to)| equal(from, to))
+    };
+    let drawn = Shape::draws(&parts);
     let mut links = draws::links_at(&drawn, slot, shape.rows, shape.left);
     let drawn = draws::words_at(&drawn, shape.rows, shape.depth, shape.left);
-    for ((of, under, folded), bits) in each.iter().zip(&drawn.bits) {
+    let [values, weights] = [0, 1].map(|sum| {
+        links.extend(combine::links_at(
+            [&sums[sum][0], &sums[sum][1]],
+            slot,
+            shape.rows,
+            shape.shift,
+        ));
+        combine::words_at(&sums[sum][1], shape.rows)
+    });
+    links.extend(all(&values.challenge, &weights.challenge));
+    let points = parts[POINTS];
+    let port = |row: usize, port: Port| {
+        points.word(row, points.kind().port(port).expect("a point's port").start)
+    };
+    for (row, (own, bits)) in each.iter().zip(&drawn.bits).enumerate() {
+        let (of, weight) = (&own.of.0, &own.of.1);
         links.extend(opened::links_at(
             [&of[0], &of[1]],
             slot,
@@ -191,28 +266,48 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
             shape.log_width,
             shape.words,
         ));
-        // A row's place under the root is the index drawn for it; the lanes hashed are the values folded; the
-        // root and the point are the first row's.
+        links.extend(weigh::links_at(
+            [&weight[0], &weight[1]],
+            slot,
+            shape.variables,
+        ));
+        // A row's place under the root is the index drawn for it, and the index's point is the one weighed.
+        for (bit, (&under, drawn)) in own.under.index.iter().zip(bits.clone()).enumerate() {
+            links.extend([
+                equal(drawn, under),
+                equal(drawn, port(row, Port::Input(bit))),
+            ]);
+        }
+        let stood = (0..shape.variables).map(|coordinate| port(row, Port::Output(coordinate)));
         links.extend(
-            under
-                .index
-                .iter()
-                .zip(bits.clone())
-                .map(|(&bit, drawn)| equal(drawn, bit)),
+            stood
+                .zip(&own.weighed.point)
+                .map(|(stood, &weighed)| equal(stood, weighed)),
         );
-        let folded_lanes = folded.row.iter().flat_map(Clone::clone);
+        // The lanes hashed are the values folded; the value and the weight are the sums' own.
+        let folded_lanes = own.folded.row.iter().flat_map(Clone::clone);
         links.extend(
-            under
+            own.under
                 .row
                 .iter()
                 .zip(folded_lanes)
                 .map(|(&lane, word)| equal(lane, word)),
         );
-        let shared = (under.root.clone()).chain(folded.point.iter().flat_map(Clone::clone));
-        let first = (each[0].1.root.clone()).chain(each[0].2.point.iter().flat_map(Clone::clone));
+        links.extend(all(&own.folded.value, &values.values[row]));
+        links.extend(all(&own.weighed.weight, &weights.values[row]));
+        // The root, the round's point and the folding point are the first row's.
+        let shared = |own: &Each| {
+            let points = own
+                .folded
+                .point
+                .iter()
+                .chain(&own.weighed.at)
+                .flat_map(Clone::clone);
+            own.under.root.clone().chain(points).collect::<Vec<usize>>()
+        };
+        let pairs = shared(&each[0]).into_iter().zip(shared(own));
         links.extend(
-            first
-                .zip(shared)
+            pairs
                 .filter(|(from, to)| from != to)
                 .map(|(from, to)| equal(from, to)),
         );
@@ -236,8 +331,21 @@ pub fn indices(shape: &Shape, state: [u64; DIGEST]) -> (Vec<usize>, [u64; DIGEST
     (indices, after)
 }
 
-/// The witness of a round's rows, shown at the [`indices`] of the transcript at `state` and folded at `point`,
-/// one instance; the root of each row and each row's value.
+/// What a round's rows come to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Made {
+    /// The root each row's path ends at.
+    pub roots: Vec<[u64; DIGEST]>,
+    /// Each row's value.
+    pub values: Vec<[u64; LIMBS]>,
+    /// The values under the powers of the challenge, summed.
+    pub sum: [u64; LIMBS],
+    /// The weights of the rows' points under the same powers, summed.
+    pub weight: [u64; LIMBS],
+}
+
+/// The witness of a round's rows, one instance: shown at the [`indices`] of the transcript at `state`, folded
+/// at `point`, their points weighed at `at`, and summed under `challenge`.
 ///
 /// # Panics
 ///
@@ -248,15 +356,16 @@ pub fn witness(
     shape: &Shape,
     state: [u64; DIGEST],
     rows: &[Row<'_>],
-    point: &[[u64; LIMBS]],
-) -> (Witness, Vec<[u64; DIGEST]>, Vec<[u64; LIMBS]>) {
+    [point, at]: [&[[u64; LIMBS]]; 2],
+    challenge: [u64; LIMBS],
+) -> (Witness, Made) {
     assert_eq!(rows.len(), shape.rows, "the shape's rows");
-    let (parts, runs) = (shape.parts(circuit), shape.runs());
+    let (parts, runs) = (shape.parts(circuit), shape.runs().0);
     let (hashes, packed, lanes, indices, _) =
         draws::rows(parts[0].kind(), state, shape.rows, shape.depth, shape.left);
     let (mut pieces, mut nodes, mut products, mut held) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut roots, mut values) = (Vec::new(), Vec::new());
+    let (mut roots, mut values, mut weights) = (Vec::new(), Vec::new(), Vec::new());
     for (&(row, siblings), &index) in rows.iter().zip(&indices) {
         let limbs = if shape.words { 1 } else { LIMBS };
         let hashed: Vec<u64> = row
@@ -265,18 +374,27 @@ pub fn witness(
             .collect();
         let (rounds, levels, root) = opened::rows(parts[0].kind(), &hashed, index, siblings);
         let (factors, elements, value) = fold::rows(row, point, shape.words);
-        assert_eq!(
-            [rounds.len(), levels.len(), factors.len(), elements.len()],
-            runs,
-            "a row's run of each kind"
-        );
+        let (weighing, weighed, weight) = weigh::rows(&stands::point(index, shape.variables), at);
         pieces.extend(rounds);
         nodes.extend(levels);
-        products.extend(factors);
-        held.extend(elements);
+        products.extend(factors.into_iter().chain(weighing));
+        held.extend(elements.into_iter().chain(weighed));
+        let run = [pieces.len(), nodes.len(), products.len(), held.len()];
+        assert_eq!(
+            run,
+            runs.map(|run| run * (roots.len() + 1)),
+            "a row's run of each kind"
+        );
         roots.push(root);
         values.push(value);
+        weights.push(weight);
     }
+    let [sum, weight] = [&values, &weights].map(|of| {
+        let (factors, elements, sum) = combine::rows(challenge, of, shape.shift);
+        products.extend(factors);
+        held.extend(elements);
+        sum
+    });
     let copy = |part: &Part, rows: &Vec<Vec<u64>>| {
         Witness::generate(
             part.kind(),
@@ -286,6 +404,13 @@ pub fn witness(
             |row, words| words.copy_from_slice(row),
         )
     };
+    let stood: Vec<Vec<u64>> = (indices.iter())
+        .map(|&index| {
+            (0..shape.depth)
+                .map(|bit| (index >> bit & 1) as u64)
+                .collect()
+        })
+        .collect();
     let mut made = [
         KeccakRounds::witness(parts[0].kind(), parts[0].log_copies(), &pieces, &pieces[0]),
         MerkleNode::witness(parts[1].kind(), parts[1].log_copies(), &nodes, &nodes[0]),
@@ -299,14 +424,23 @@ pub fn witness(
         KeccakRounds::witness(parts[4].kind(), parts[4].log_copies(), &hashes, &hashes[0]),
         copy(parts[5], &packed),
         copy(parts[6], &lanes),
+        copy(parts[POINTS], &stood),
     ]
     .map(Some);
-    let at = shape.kinds().1;
+    let place = shape.kinds().1;
     let ordered: Vec<Witness> = (0..KINDS)
-        .map(|place| {
-            let kind = at.iter().position(|&of| of == place).expect("a part");
+        .map(|at| {
+            let kind = place.iter().position(|&of| of == at).expect("a part");
             made[kind].take().expect("each part once")
         })
         .collect();
-    (Witness::composite(circuit, &ordered), roots, values)
+    (
+        Witness::composite(circuit, &ordered),
+        Made {
+            roots,
+            values,
+            sum,
+            weight,
+        },
+    )
 }

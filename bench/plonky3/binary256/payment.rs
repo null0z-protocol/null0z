@@ -47,11 +47,11 @@ const HASHES: [&[usize]; 5] = [
     &[64, 4],
 ];
 
-/// The permutation an input's hash starts at, after its path's 40 and its nullifier's one; and all of an input's.
-const INPUT: [usize; 5] = [41, 42, 63, 65, 67];
+/// The permutations of an input's path and nullifier, before those of its hashes; and the items of an input.
+const BEFORE: [usize; 2] = [DEPTH, 1];
 
-/// The permutation each of an output's hashes starts at, `rho` first; and all of an output's.
-const OUTPUT: [usize; 4] = [0, 1, 3, 5];
+/// The items of an input: its path, its nullifier and four hashes. An output has three hashes.
+const ITEMS: usize = 6;
 
 /// The states the hashes start from: the coin's `pair_start` with a pair's padding added, and `hash_start`.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -126,18 +126,49 @@ pub struct Statement {
     pub amounts: [usize; 3],
 }
 
+/// Where the permutations stand. The pieces are a kind for each power of two in their number, so that none is
+/// left over; each item (an input's path, its nullifier, a hash) is whole in one of them, the largest placed
+/// first. Returns the permutations of each such kind, and each item's kind and first permutation in it: input
+/// `n`'s items from `ITEMS * n`, then output `n`'s `rho`, `inner` and `cm` from `ITEMS * N + 3 * n`.
+fn layout<const N: usize>() -> (Vec<usize>, Vec<(usize, usize)>) {
+    let hash = |hash: usize| sponge::blocks(HASHES[hash]);
+    let input = BEFORE.into_iter().chain((0..4).map(hash));
+    let output = [4, 2, 3].into_iter().map(hash);
+    let sizes: Vec<usize> = (0..N)
+        .flat_map(|_| input.clone())
+        .chain((0..N).flat_map(|_| output.clone()))
+        .collect();
+    let all: usize = sizes.iter().sum();
+    let bins: Vec<usize> = (0..usize::BITS)
+        .rev()
+        .map(|bit| all & (1 << bit))
+        .filter(|&bin| bin > 0)
+        .collect();
+    let (mut used, mut at) = (vec![0; bins.len()], vec![(0, 0); sizes.len()]);
+    let mut order: Vec<usize> = (0..sizes.len()).collect();
+    order.sort_by_key(|&item| core::cmp::Reverse(sizes[item]));
+    for item in order {
+        let bin = (0..bins.len())
+            .find(|&bin| used[bin] + sizes[item] <= bins[bin])
+            .expect("the items fill the pieces");
+        at[item] = (bin, used[bin]);
+        used[bin] += sizes[item];
+    }
+    (bins, at)
+}
+
 /// The kinds of a payment, largest first as a composite wants them: the circuit of each with its copies, and
-/// where the pieces, the nodes, each hash's packing, the balance and the random gates came to stand.
-fn kinds<const N: usize>() -> (Vec<(Circuit, usize)>, [usize; 9]) {
+/// where each came to stand: the pieces' kinds, then the nodes, each hash's packing, the balance and the random
+/// gates.
+fn kinds<const N: usize>() -> (Vec<(Circuit, usize)>, Vec<usize>) {
     assert!(N.is_power_of_two(), "a power of two of notes");
     let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
-    let mut kinds = vec![
-        (
-            KeccakRounds::circuit(),
-            log(PIECES * N * (INPUT[4] + OUTPUT[3])),
-        ),
-        (MerkleNode::circuit(), log(N * (DEPTH + 1))),
-    ];
+    let mut kinds: Vec<(Circuit, usize)> = layout::<N>()
+        .0
+        .into_iter()
+        .map(|bin| (KeccakRounds::circuit(), log(PIECES * bin)))
+        .collect();
+    kinds.push((MerkleNode::circuit(), log(N * (DEPTH + 1))));
     // An input has every hash but `rho`, an output `inner`, `cm` and `rho`.
     kinds.extend((0..5).map(|hash| {
         (
@@ -149,7 +180,7 @@ fn kinds<const N: usize>() -> (Vec<(Circuit, usize)>, [usize; 9]) {
     kinds.push((Blind::circuit(), blind::LOG_COPIES));
     let mut order: Vec<usize> = (0..kinds.len()).collect();
     order.sort_by_key(|&kind| core::cmp::Reverse(kinds[kind].0.k_log() + kinds[kind].1));
-    let mut at = [0; 9];
+    let mut at = vec![0; kinds.len()];
     for (place, &kind) in order.iter().enumerate() {
         at[kind] = place;
     }
@@ -168,57 +199,81 @@ pub fn circuit<const N: usize>() -> Circuit {
 
 /// The parts of a payment, and the place of each of its hashes.
 struct Places<'a, const N: usize> {
-    /// The parts, in the order of [`kinds`]' list before it was sorted.
-    parts: [&'a Part; 9],
+    /// The pieces' kinds.
+    pieces: Vec<&'a Part>,
+    /// The nodes, the five packings, the balance and the random gates.
+    rest: Vec<&'a Part>,
+    /// Each item's kind of pieces and its first permutation there.
+    items: Vec<(usize, usize)>,
 }
 
 impl<'a, const N: usize> Places<'a, N> {
     /// The parts of `payment`.
     fn of(payment: &'a Circuit) -> Self {
-        let at = kinds::<N>().1;
+        let (at, (bins, items)) = (kinds::<N>().1, layout::<N>());
+        let mut parts: Vec<&Part> = at.iter().map(|&place| &payment.parts()[place]).collect();
+        let rest = parts.split_off(bins.len());
         Self {
-            parts: at.map(|place| &payment.parts()[place]),
+            pieces: parts,
+            rest,
+            items,
+        }
+    }
+
+    /// The nodes.
+    fn nodes(&self) -> &'a Part {
+        self.rest[0]
+    }
+
+    /// The pieces `item` is in, and its first piece there.
+    fn item(&self, item: usize) -> (&'a Part, usize) {
+        let (bin, first) = self.items[item];
+        (self.pieces[bin], PIECES * first)
+    }
+
+    /// The place of hash `hash` of item `item`, packed in copy `copy`.
+    fn place(&self, item: usize, hash: usize, copy: usize) -> Place<'a> {
+        let (pieces, first) = self.item(item);
+        Place {
+            pieces,
+            first,
+            packed: self.rest[1 + hash],
+            copy,
         }
     }
 
     /// The place of hash `hash` of input `note`.
     fn input(&self, note: usize, hash: usize) -> Place<'a> {
-        Place {
-            pieces: self.parts[0],
-            first: PIECES * (INPUT[4] * note + INPUT[hash]),
-            packed: self.parts[2 + hash],
-            copy: note,
-        }
+        self.place(ITEMS * note + BEFORE.len() + hash, hash, note)
     }
 
     /// The place of output `note`'s `rho` (0), `inner` (1) or `cm` (2).
     fn output(&self, note: usize, which: usize) -> Place<'a> {
         let hash = [4, 2, 3][which];
-        Place {
-            pieces: self.parts[0],
-            first: PIECES * (INPUT[4] * N + OUTPUT[3] * note + OUTPUT[which]),
-            packed: self.parts[2 + hash],
-            copy: if hash == 4 { note } else { N + note },
-        }
+        self.place(
+            ITEMS * N + 3 * note + which,
+            hash,
+            if hash == 4 { note } else { N + note },
+        )
     }
 
-    /// The words of the digest that permutation `last` of input `note` ends in: 40 its root, 41 its nullifier.
-    fn digest(&self, note: usize, last: usize) -> core::ops::Range<usize> {
-        let pieces = self.parts[0];
+    /// The words of input `note`'s root (0) or nullifier (1): the digest its last permutation ends in.
+    fn digest(&self, note: usize, which: usize) -> core::ops::Range<usize> {
+        let (pieces, first) = self.item(ITEMS * note + which);
         let out = pieces.kind().port(Port::Output(0)).expect("pieces").start;
-        let first = pieces.word(PIECES * (INPUT[4] * note + last) - 1, out);
+        let first = pieces.word(first + PIECES * BEFORE[which] - 1, out);
         first..first + DIGEST
     }
 
     /// The word of the balance's input `port`.
     fn amount(&self, port: usize) -> usize {
-        self.parts[7].word(0, port)
+        self.rest[6].word(0, port)
     }
 }
 
 /// The links of words `to` each to the word of `from` at its place.
-fn equal(slot: usize, from: usize, to: usize) -> impl Iterator<Item = Link> {
-    (0..DIGEST).map(move |lane| Link::equal((slot, from + lane), (slot, to + lane)))
+fn equal(slot: usize, from: usize, to: usize, words: usize) -> impl Iterator<Item = Link> {
+    (0..words).map(move |word| Link::equal((slot, from + word), (slot, to + word)))
 }
 
 /// The links inside one payment, an instance of [`circuit`] at `slot` of a block.
@@ -229,14 +284,16 @@ fn equal(slot: usize, from: usize, to: usize) -> impl Iterator<Item = Link> {
 #[must_use]
 pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) -> Vec<Link> {
     let places = Places::<N>::of(payment);
-    let (pieces, nodes, balance) = (places.parts[0], places.parts[1], places.parts[7]);
+    let (nodes, balance) = (places.nodes(), places.rest[6]);
     let node = |port| nodes.kind().port(Port::Input(port)).expect("a node").start;
     let hash = |place: &Place<'_>, hash: usize| {
         sponge::links_at(place, HASHES[hash], slot, &starts.hashes[hash])
     };
+    let first_key = places.input(0, 1).part(0);
     let mut links = Vec::new();
     for note in 0..N {
-        let (piece, level) = (PIECES * INPUT[4] * note, (DEPTH + 1) * note);
+        let level = (DEPTH + 1) * note;
+        let (pieces, piece) = places.item(ITEMS * note);
         links.extend(merkle::links_at(
             pieces,
             piece,
@@ -246,9 +303,10 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
             &starts.node,
         ));
         let nf = level + DEPTH;
+        let (pieces, piece) = places.item(ITEMS * note + 1);
         links.extend(merkle::links_at(
             pieces,
-            piece + PIECES * DEPTH,
+            piece,
             nodes,
             nf..nf + 1,
             slot,
@@ -258,7 +316,8 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
         for (at, place) in [&nk_cm, &owner, &inner, &cm].into_iter().enumerate() {
             links.extend(hash(place, at));
         }
-        // Each digest is a part of the next hash; the commitment is the leaf; the nullifier hashes `nk`, `rho`.
+        // Each digest is a part of the next hash; the commitment is the leaf; the nullifier hashes `nk`, `rho`;
+        // every input has the first's root.
         let joins = [
             (nk_cm.digest(HASHES[0]).start, owner.part(2).start),
             (owner.digest(HASHES[1]).start, inner.part(0).start),
@@ -266,17 +325,23 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
             (cm.digest(HASHES[3]).start, nodes.word(level, node(0))),
             (nk_cm.part(0).start, nodes.word(nf, node(0))),
             (cm.part(1).start, nodes.word(nf, node(1))),
-            (
-                places.digest(0, DEPTH).start,
-                places.digest(note, DEPTH).start,
-            ),
+            (places.digest(0, 0).start, places.digest(note, 0).start),
         ];
         links.extend(
             joins
                 .into_iter()
-                .flat_map(|(from, to)| equal(slot, from, to))
-                .filter(|link| link.words[0] != link.words[1]),
+                .filter(|(from, to)| from != to)
+                .flat_map(|(from, to)| equal(slot, from, to, DIGEST)),
         );
+        // One spend key for the whole payment: every input's ML-DSA key is the first's.
+        if note > 0 {
+            links.extend(equal(
+                slot,
+                first_key.start,
+                owner.part(0).start,
+                first_key.len(),
+            ));
+        }
         // A nullifier's children are in order, a plain note has no lock, and the value is one side's.
         links.push(Link::fixed((slot, nodes.word(nf, node(2))), 0));
         links.extend(inner.part(2).map(|word| Link::fixed((slot, word), 0)));
@@ -291,14 +356,14 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
             links.extend(hash(place, at));
         }
         let joins = [
-            (places.digest(0, DEPTH + 1).start, rho.part(0).start),
+            (places.digest(0, 1).start, rho.part(0).start),
             (rho.digest(HASHES[4]).start, cm.part(1).start),
             (inner.digest(HASHES[2]).start, cm.part(2).start),
         ];
         links.extend(
             joins
                 .into_iter()
-                .flat_map(|(from, to)| equal(slot, from, to)),
+                .flat_map(|(from, to)| equal(slot, from, to, DIGEST)),
         );
         links.push(Link::fixed((slot, rho.part(1).start), note as u64));
         links.extend(inner.part(2).map(|word| Link::fixed((slot, word), 0)));
@@ -322,8 +387,8 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
 pub fn statement<const N: usize>(payment: &Circuit) -> Statement {
     let places = Places::<N>::of(payment);
     Statement {
-        root: places.digest(0, DEPTH),
-        nullifiers: (0..N).map(|note| places.digest(note, DEPTH + 1)).collect(),
+        root: places.digest(0, 0),
+        nullifiers: (0..N).map(|note| places.digest(note, 1)).collect(),
         commitments: (0..N)
             .map(|note| places.output(note, 2).digest(HASHES[3]))
             .collect(),
@@ -353,6 +418,12 @@ impl Statement {
     }
 }
 
+/// The words of input `note`'s commitment, the leaf.
+#[cfg(test)]
+pub(super) fn leaf<const N: usize>(payment: &Circuit, note: usize) -> core::ops::Range<usize> {
+    Places::<N>::of(payment).input(note, 3).digest(HASHES[3])
+}
+
 /// Bytes of a digest as its lanes.
 fn lanes(bytes: &[u8]) -> [u64; DIGEST] {
     core::array::from_fn(|lane| {
@@ -379,7 +450,7 @@ pub fn witness<const N: usize>(
     starts: &Starts,
 ) -> Witness {
     let places = Places::<N>::of(payment);
-    let (pieces, nodes) = (places.parts[0], places.parts[1]);
+    let (nodes, piece) = (places.nodes(), places.pieces[0].kind());
     assert!(
         payments.len().is_power_of_two(),
         "a power of two of payments"
@@ -390,33 +461,40 @@ pub fn witness<const N: usize>(
         "the random parts"
     );
     let log_payments = payments.len().ilog2() as usize;
-    let (mut rounds, mut levels, mut sums) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut levels, mut sums) = (Vec::new(), Vec::new());
+    let mut rounds: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.pieces.len()];
     let mut packed: [Vec<Vec<u64>>; 5] = Default::default();
     for of in payments {
+        // Each item's pieces, then every item at its place.
+        let mut made: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.items.len()];
         let mut hashed = |hash: usize, message: Vec<Vec<u8>>, rounds: &mut Vec<KeccakRounds>| {
             let (of, input, out) =
-                sponge::rows(pieces.kind(), HASHES[hash], &message, &starts.hashes[hash]);
-            rounds.extend(of);
+                sponge::rows(piece, HASHES[hash], &message, &starts.hashes[hash]);
+            *rounds = of;
             packed[hash].push(input);
             bytes(out)
         };
         // The packings of `inner` and `cm` hold the inputs' copies, then the outputs'.
-        let (mut first_nf, mut late) = (Vec::new(), Vec::new());
-        for note in &of.inputs {
+        let mut first_nf = Vec::new();
+        for (at, note) in of.inputs.iter().enumerate() {
             assert_eq!(note.siblings.len(), DEPTH, "a sibling per level");
-            let mut after = Vec::new();
-            let nk_cm = hashed(0, vec![note.nk.to_vec()], &mut after);
+            let item = ITEMS * at;
+            let nk_cm = hashed(0, vec![note.nk.to_vec()], &mut made[item + 2]);
             let index = note.index.to_le_bytes().to_vec();
             let owner = hashed(
                 1,
                 vec![note.ml_dsa.clone(), note.slh_dsa.clone(), nk_cm, index],
-                &mut after,
+                &mut made[item + 3],
             );
-            let inner = hashed(2, vec![owner, note.r.to_vec(), vec![0; 105]], &mut after);
+            let inner = hashed(
+                2,
+                vec![owner, note.r.to_vec(), vec![0; 105]],
+                &mut made[item + 4],
+            );
             let cm = hashed(
                 3,
                 vec![note.value.to_le_bytes().to_vec(), note.rho.to_vec(), inner],
-                &mut after,
+                &mut made[item + 5],
             );
             let path = MerklePath {
                 leaf: lanes(&cm),
@@ -428,38 +506,47 @@ pub fn witness<const N: usize>(
                 index: 0,
                 siblings: vec![lanes(&note.rho)],
             };
-            for (path, start) in [(&path, &starts.node), (&nf, &starts.nf)] {
-                let (of, on, digest) = merkle::rows(pieces.kind(), path, start);
-                rounds.extend(of);
+            for (which, (path, start)) in [(&path, &starts.node), (&nf, &starts.nf)]
+                .into_iter()
+                .enumerate()
+            {
+                let (of, on, digest) = merkle::rows(piece, path, start);
+                made[item + which] = of;
                 levels.extend(on);
-                if first_nf.is_empty() && core::ptr::eq(start, &starts.nf) {
+                if at == 0 && which == 1 {
                     first_nf = bytes(digest);
                 }
             }
-            rounds.extend(after);
         }
-        for (index, note) in of.outputs.iter().enumerate() {
+        for (at, note) in of.outputs.iter().enumerate() {
+            let item = ITEMS * N + 3 * at;
             let rho = hashed(
                 4,
-                vec![first_nf.clone(), (index as u32).to_le_bytes().to_vec()],
-                &mut late,
+                vec![first_nf.clone(), (at as u32).to_le_bytes().to_vec()],
+                &mut made[item],
             );
             let inner = hashed(
                 2,
                 vec![note.owner.to_vec(), note.r.to_vec(), vec![0; 105]],
-                &mut late,
+                &mut made[item + 1],
             );
             hashed(
                 3,
                 vec![note.value.to_le_bytes().to_vec(), rho, inner],
-                &mut late,
+                &mut made[item + 2],
             );
         }
-        rounds.extend(late);
-        rounds.resize(
-            rounds.len().next_multiple_of(1 << pieces.log_copies()),
-            rounds[0],
-        );
+        for (bin, rounds) in rounds.iter_mut().enumerate() {
+            let from = rounds.len();
+            rounds.resize(from + (1 << places.pieces[bin].log_copies()), made[0][0]);
+            for (item, of) in made
+                .iter()
+                .enumerate()
+                .filter(|&(item, _)| places.items[item].0 == bin)
+            {
+                rounds[from + PIECES * places.items[item].1..][..of.len()].copy_from_slice(of);
+            }
+        }
         levels.resize(
             levels.len().next_multiple_of(1 << nodes.log_copies()),
             levels[0],
@@ -484,27 +571,32 @@ pub fn witness<const N: usize>(
         )
     };
     let log = |part: &Part| log_payments + part.log_copies();
-    let mut kinds = vec![
-        KeccakRounds::witness(pieces.kind(), log(pieces), &rounds, &rounds[0]),
-        MerkleNode::witness(nodes.kind(), log(nodes), &levels, &levels[0]),
-    ];
-    kinds.extend((0..5).map(|hash| rows(places.parts[2 + hash], &packed[hash])));
+    let mut kinds: Vec<Witness> = (places.pieces.iter().zip(&rounds))
+        .map(|(part, rounds)| KeccakRounds::witness(part.kind(), log(part), rounds, &rounds[0]))
+        .collect();
+    kinds.push(MerkleNode::witness(
+        nodes.kind(),
+        log(nodes),
+        &levels,
+        &levels[0],
+    ));
+    kinds.extend((0..5).map(|hash| rows(places.rest[1 + hash], &packed[hash])));
     kinds.push(Balance::witness(
-        places.parts[7].kind(),
+        places.rest[6].kind(),
         log_payments,
         &sums,
         &sums[0],
     ));
     kinds.push(Blind::witness(
-        places.parts[8].kind(),
-        log(places.parts[8]),
+        places.rest[7].kind(),
+        log(places.rest[7]),
         blinds,
         &blinds[0],
     ));
     // In the order of the circuit's parts.
     let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();
     let at = self::kinds::<N>().1;
-    let ordered: Vec<Witness> = (0..9)
+    let ordered: Vec<Witness> = (0..at.len())
         .map(|place| {
             let kind = at.iter().position(|&of| of == place).expect("a part");
             kinds[kind].take().expect("each part once")

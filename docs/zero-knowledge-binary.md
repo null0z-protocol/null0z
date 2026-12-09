@@ -280,8 +280,8 @@ balance) is not in these figures.
 
      | Proof of one payment, 2 in and 2 out | Witness | Size | Prove | Verify |
      |---|---|---|---|---|
-     | Plain | 2^25 bits | 426 KiB | 2.8 s | not timed |
-     | Hidden, first fold of 5 | 2^26 bits | 488 KiB | 3.4 s | 61 ms |
+     | Plain | 2^24 bits | 397 KiB | 1.4 s | not timed |
+     | Hidden, first fold of 5 | 2^25 bits | 424 KiB | 1.7 s | 46 ms |
 
      Against today's 1.88 MB at 192 bits, with one thing said plainly: the signature is not in it. The
      statement is public: `payment::Statement::public` fixes the root, the nullifiers, the commitments, the
@@ -295,12 +295,17 @@ balance) is not in these figures.
      Changed 2026-12-09: the equality table, the weights' sums and the links' weights run on all threads
      (and a word in no link is skipped), and the backward walk of a composite walks each copy of a kind
      apart, in parallel, the copies sharing only the constant. No change to what is proved: the walk's
-     test against the forward walk and every other test pass. Nearly half of the 2,048 pieces are still
-     unused (144 permutations fill 1,152), since a kind's copies are a power of two.
+     test against the forward walk and every other test pass. That gave 2.8 s plain and 3.4 s hidden at
+     488 KiB, with nearly half of 2,048 pieces unused, a kind's copies being a power of two. Then the
+     pieces were made a kind for each power of two in their number (144 permutations are 128 and 16), each
+     hash or path whole in one of them, largest placed first: no piece is left over and the witness is half
+     the size, which is the table above.
+
+     One spend key for the whole payment: every input's ML-DSA key is linked to the first's, so the one
+     signature of step 4 will answer for all. A note in the tree under another key is refused.
 
    Not built: the lock (SHA-256 or Keccak-256 of `reveal`, the height against
-   `not_before`, the choice of nullifier); the dummy note of value 0; that every input's keys are the
-   signer's; and the ML-DSA signature, which is the large one. The tree position is below 2^40 by the path
+   `not_before`, the choice of nullifier); the dummy note of value 0; and the ML-DSA signature, which is the large one. The tree position is below 2^40 by the path
    having 40 levels.
    In permutations, a real input costs 40 for its path, 21 for its owner tag, 4 for its two commitments
    and 2 for `nk_cm` and the nullifier; an output 5.

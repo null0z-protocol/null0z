@@ -520,3 +520,26 @@ against the `keccak320` commitment's own tree: four real paths prove and end at 
 index bit is refused; another sibling ends at another root. `merkle 6` with 16 levels (64 paths, 1,024 nodes,
 2^27 bits): 0.67 s to prove, 10 ms to verify, 1,001 KiB. Open: paths of unequal depth, and binding leaf, index
 and root to the rest of the verifier.
+
+## Lattice proofs and a proof-friendly hash, looked at again (2026-12-08)
+
+The owner asked whether either would raise capacity. Nothing was built or run; the figures are the authors'.
+
+- **A proof-friendly hash inside the circuit** would not shrink a payment's proof much: `benchmarks.md` ("Small
+  circuits") measured a circuit 16 times smaller as 13 times faster to prove and 24% smaller. The size is the
+  commitment's queries, not the circuit. Poseidon2 stays rejected (option 4 above).
+- **LaBinius** (ePrint 2026/2103, code at github.com/osdnk/labinius, no licence file seen) is a lattice commitment
+  under Flock, the binary prover this study builds on. Authors' figures for 131,072 BLAKE3 compressions on one
+  AVX-512 core: Flock 490 KiB and 27 ms to verify; LaBinius with LaBRADOR 96 KiB and 729 ms. They are at 100 bits,
+  and the authors say zero knowledge is not done. So it cannot carry a payment's proof (which must hide), and at
+  192 bits its size is unmeasured. It could carry a block's merged proof, which hides nothing.
+- **Akita** (ePrint 2026/1983, github.com/LayerZero-Labs/akita): 58 to 68 KB, a commitment over large prime fields
+  inside the Jolt virtual machine; its level and zero knowledge are not stated in the abstract.
+- **LEASH** (ePrint 2026/2898) reports that LaBRADOR's published parameter choice can fail for honest proofs and
+  that the bounds in its extraction analysis are inaccurate, and proposes repairs. LaBRADOR is what makes the
+  proofs above small.
+
+Standing: a forged proof here needs a break of SHAKE256. A lattice proof would add Module-SIS and a young
+construction to what counterfeiting rests on. Worth measuring at 192 bits (it means fetching and building the
+code above, which needs the owner's word), and worth using only beside the hash proof, not in place of it,
+until it has zero knowledge and review.

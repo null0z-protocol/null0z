@@ -227,6 +227,47 @@ What is not, in order of what a break would cost:
 5. **The fallbacks built.** The spec says the SLH-DSA proof version is ready before mainnet. It is not built
    yet in the binary prover; nor is any second hash or key agreement.
 
+#### A third switch, and any after it (2026-12-09, the owner's point; provisional, not built)
+
+Two switches prepared beforehand are not enough if both fail. The coin must be able to take a primitive that
+does not exist today, everywhere it uses one, after genesis. Three things make that possible, and the first
+has to be in before genesis.
+
+1. **An authorization that names no scheme.** Moving coins to a new signature needs their owner to prove the
+   coins are theirs with something still unbroken. Today that is one of two signatures: if both fall, nothing
+   in an owner tag says who may enroll a third. The fix is one more part in the owner tag and in the
+   transparent address: `enroll_cm = hash(enroll, s)`, where `s` is a secret from the seed, kept with the
+   spend keys on the offline device and never used in ordinary spending. A later proof version can then
+   accept: "I know `s` under this tag, and I bind this new key", for a key of any scheme, written years
+   after the address was made. It rests on the hash alone, and with the second hash inside the tag, on
+   either of two hashes. `nk` is already a hash-only secret every spend needs, but it lives on the computer;
+   `s` is the cold one. Cost: 67 bytes more in the owner hash, which still fits its 21 blocks, so no
+   permutation more in a spend (reckoned from the message's length: 2,739 bytes becomes 2,806 of 2,856).
+   A coin whose `s` is used this way moves once, to a tag under the new scheme.
+2. **A number at every place a primitive is used**, so that a new one is a new number and old data still
+   reads. By place:
+
+   | Place | How a new primitive comes in | Bound at genesis? |
+   |---|---|---|
+   | Spend authorization | A proof version that takes `s` and enrolls the new key | Yes: `enroll_cm` in the tag |
+   | Proof system, tree hash, commitments | A proof version with its own pool and tree | No |
+   | Owner tag, nullifier | Cannot change for coins that exist; hedged by the second hash inside | Yes |
+   | Who is paid (key agreement) | An address version with the new key; wallets hand out new addresses | No, but what was sent stays exposed |
+   | Note encryption | A note version | No |
+   | Node transport | A handshake that names what each side speaks, the strongest common one taken | No |
+   | Release signing | Each release names the hash of the keys that sign the next: a new scheme is enrolled by the old ones while they hold, or by a hash-only secret of the signers if they do not | No, but from the first release |
+   | Block ids, proof of work | A fork at a height, the old chain's last id carried in the new format | No |
+   | Wallet files and backups | A version in the file; the seed stays, the keys are derived again | No |
+
+3. **The switch rehearsed for a scheme not yet written.** The test network should carry a dummy third
+   scheme end to end: enrolled by `s`, activated by a height, coins moved. Then adding a real one later is
+   filling in a slot whose every step has run before.
+
+The limit, said plainly: every path above rests on a hash. If every hash the coin uses is broken at once,
+no secret can be proven and the chain's own history can be rewritten; no design survives that, and none
+claims to. Two unrelated hash families inside the parts that cannot change is the most that can be done
+for it.
+
 RandomX and AES-256-GCM are not in the list: a break of the first changes who mines and is met by a fork, and
 the second is replaced by a note version.
 
@@ -911,6 +952,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | The owner tag holds `nk_cm = hash(nk_cm, nk)` where it held `nk`, and the anchor window stays 200 blocks (provisional, chosen without the owner, who asked for instant payments) | A channel's payer must check that the locked note's tag holds their key without being able to spend it. Cost: one more permutation in every proof's shared part (21 for 20), no change in proof size or shape; every earlier test chain is void |
 | 2026-12-08 | Instant payments are channels in the transparent pool first: a shared address two keys sign for, or the payer alone from a height (provisional consensus rule; the owner's direction) | Opening and closing need no proof, about 130 closes fit a block where 10 shielded transactions do, a payment never runs out, and it is safe without the signature check the proof still lacks. Cost: the channel's size, timing and final split are public; a transparent input is one byte longer |
 | 2026-12-09 | Insurance, if any, is a fund outside the coin run by an independent foundation (the owner's choice); a delay and throttle on leaving the pool, software that stops after about 90 days, and a new pool on a schedule are proposed, none built | The owner asked how a young proof system on a chain nobody commands gets fixed in time. Weekly forced updates are not proposed: no release can be reviewed in a week. The pool schedule waits on capacity: 20,000 payments a week today |
+| 2026-12-09 | A third switch: a hash-only cold secret committed in every owner tag and transparent address (`enroll_cm`) lets a later proof version enroll a key of any scheme; a number at every place a primitive is used; release keys chained by hash. Provisional, not built | The owner: two switches are not enough if both break; a new one must be addable later wherever cryptography is used. Only what an owner tag holds cannot be added after genesis |
 | 2026-12-09 | Crypto agility: every fallback is built beforehand and switched on by a height in a signed release; a second hash inside owner tags and nullifiers and a second key agreement are proposed, provisional, not built | The owner asked that the coin can adapt quickly to attacks nobody foresees. Keccak is under everything with nothing behind it, and the owner tag cannot gain a hedge after genesis |
 | 2026-12-09 | A pool schedule is sketched: a new pool every 4 weeks, three in use, payments land in the newest, notes at rest move alone at random times (provisional, proposed without the owner's word on any number) | The owner asked how to move pools in the best way. Coins in use move by being paid; only coins at rest need a move. It bounds how soon a forgery shows, not who loses |
 | 2026-12-09 | The hold worked through: a failed close pays nothing by share and lets rested notes out by opening them; no allowance; moves need no signature; resting coins as banknotes; the period follows the number of notes (provisional) | Sharing a failed pool pays the forger most; an opened note needs no proof to check; a move that cannot change the owner needs no spend key and is a tenth of a payment; an odd amount moving weekly marks a coin; a week's moves are 1.9 million |

@@ -779,8 +779,23 @@ the verifier does for the whole opening. With the 200 of the sumchecks the first
 permutations and 55,203 multiplications: 1.52 x 10^9 bits, not 1.34 x 10^9, and about 1.0 s a merge. It is
 still under the 2.3 x 10^9 the merge was sized for.
 
-Not built: the rows' indices drawn from the transcript, each row folded to its value, the rounds' constraint
-and the last polynomial: the rest of the opening.
+**A row folded** (`gadgets/fold.rs`, same day). The row's multilinear extension at the round's folding point,
+the last coordinate folding neighbours first: `v' = v0 + x (v0 + v1)`. A product is thirteen 64-bit ones
+joined by links, taken thirteen and not sixteen to a product; in the first round the row is of words and the
+first fold is a coordinate by a word, five products. Tested against the verifier's own `eval_base` and
+`eval_ext`: the same value; a changed word of the row, the point or the value breaks a link, and a word with
+a second limb is refused.
+
+| A row folded | 64-bit products | Gates | Links |
+|---|---|---|---|
+| 32 words, round 0 | 275 | 200 thousand | 683 |
+| 16 elements, later rounds | 195 | 142 thousand | 395 |
+
+For the signed spend's 466 rows that is 112 thousand 64-bit products, 1.1 x 10^8 bits: small beside the
+paths.
+
+Not built: the rows' indices drawn from the transcript and the points they stand for, the rounds' constraint
+and the last polynomial; and the three pieces joined, a row under the root folded at a drawn index.
 
 Not built: the rest of the first part (the transcript before and after the rounds, the commitment's opening,
 the folds); the settlings carried up a tree of merges and bound into the block's

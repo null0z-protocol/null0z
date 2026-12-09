@@ -189,7 +189,57 @@ pub fn words(circuit: &Circuit, rounds: usize) -> Words {
 }
 
 /// An element as links read it: the words that sum to each of its limbs.
-type Element = Vec<Vec<usize>>;
+pub(super) type Element = Vec<Vec<usize>>;
+
+/// The element in the words `of`.
+pub(super) fn held(of: &Range<usize>) -> Element {
+    of.clone().map(|word| vec![word]).collect()
+}
+
+/// The sum of elements.
+pub(super) fn sum(terms: &[&Element]) -> Element {
+    (0..LIMBS)
+        .map(|limb| terms.iter().flat_map(|term| term[limb].clone()).collect())
+        .collect()
+}
+
+/// The link that `words` of the instance at `slot` sum to zero.
+pub(super) fn zero(slot: usize, words: Vec<usize>) -> Link {
+    Link {
+        words: words.into_iter().map(|word| (slot, word)).collect(),
+        constant: 0,
+    }
+}
+
+/// The product of two elements in the thirteen copies of `products` from copy `at` on: its links are added to
+/// `links`, each of the thirteen having the sums of the factors' limbs for its own.
+pub(super) fn product(
+    links: &mut Vec<Link>,
+    slot: usize,
+    products: &Part,
+    at: usize,
+    factors: [&Element; 2],
+) -> Element {
+    let word = |copy: usize, port: Port| {
+        products.word(copy, products.kind().port(port).expect("a product").start)
+    };
+    for (p, limbs) in Mul64::factors().into_iter().enumerate() {
+        for (port, factor) in factors.into_iter().enumerate() {
+            let of = limbs.iter().flat_map(|&limb| factor[limb].clone());
+            links.push(zero(
+                slot,
+                of.chain([word(at + p, Port::Input(port))]).collect(),
+            ));
+        }
+    }
+    (Mul64::sums().into_iter())
+        .map(|sum| {
+            sum.into_iter()
+                .map(|p| word(at + p, Port::Output(0)))
+                .collect()
+        })
+        .collect()
+}
 
 /// The links of `rounds` rounds, an instance at `slot` of a block.
 ///
@@ -199,20 +249,6 @@ type Element = Vec<Vec<usize>>;
 #[must_use]
 pub fn links(circuit: &Circuit, slot: usize, rounds: usize) -> Vec<Link> {
     let (parts, free) = (parts(circuit, rounds), words(circuit, rounds));
-    let products = parts[1];
-    let word = |copy: usize, port: Port| {
-        products.word(copy, products.kind().port(port).expect("a product").start)
-    };
-    let held = |of: &Range<usize>| -> Element { of.clone().map(|word| vec![word]).collect() };
-    let sum = |terms: &[&Element]| -> Element {
-        (0..LIMBS)
-            .map(|limb| terms.iter().flat_map(|term| term[limb].clone()).collect())
-            .collect()
-    };
-    let zero = |words: Vec<usize>| Link {
-        words: words.into_iter().map(|word| (slot, word)).collect(),
-        constant: 0,
-    };
     let equal = |from: usize, to: usize| Link::equal((slot, from), (slot, to));
     let mut links = Vec::new();
     // The transcript: each round's hash takes the state the last one left, and its challenge is read from the
@@ -230,36 +266,30 @@ pub fn links(circuit: &Circuit, slot: usize, rounds: usize) -> Vec<Link> {
             links.extend((0..DIGEST).map(|lane| equal(before + lane, hash.part(0).start + lane)));
         }
     }
-    // Product `at` of two factors: each of its thirteen has the sums of their limbs for factors.
-    let mut product = |at: usize, factors: [&Element; 2]| -> Element {
-        for (p, limbs) in Mul64::factors().into_iter().enumerate() {
-            for (port, factor) in factors.into_iter().enumerate() {
-                let of = limbs.iter().flat_map(|&limb| factor[limb].clone());
-                links.push(zero(
-                    of.chain([word(SLOTS * at + p, Port::Input(port))])
-                        .collect(),
-                ));
-            }
-        }
-        (Mul64::sums().into_iter())
-            .map(|sum| {
-                sum.into_iter()
-                    .map(|p| word(SLOTS * at + p, Port::Output(0)))
-                    .collect()
-            })
-            .collect()
-    };
     let mut running = held(&free.start[1]);
     for round in 0..rounds {
         let [at_zero, at_infinity] = free.messages[round].each_ref().map(held);
         let r = held(&free.challenges[round]);
         // `r q_inf`, then `r (running + q_inf + r q_inf)`.
-        let inner = product(2 * round, [&r, &at_infinity]);
-        let outer = product(2 * round + 1, [&r, &sum(&[&running, &at_infinity, &inner])]);
+        let inner = product(
+            &mut links,
+            slot,
+            parts[1],
+            2 * SLOTS * round,
+            [&r, &at_infinity],
+        );
+        let by = sum(&[&running, &at_infinity, &inner]);
+        let outer = product(
+            &mut links,
+            slot,
+            parts[1],
+            2 * SLOTS * round + SLOTS,
+            [&r, &by],
+        );
         running = sum(&[&at_zero, &outer]);
     }
     let end = sum(&[&running, &held(&free.end[1])]);
-    links.extend(end.into_iter().map(zero));
+    links.extend(end.into_iter().map(|words| zero(slot, words)));
     links
 }
 

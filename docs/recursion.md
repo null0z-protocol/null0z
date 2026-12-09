@@ -720,8 +720,22 @@ the 27 rounds are 2^20 bits of products), so the 1.34 x 10^9 bits and 0.9 s abov
 form buys is the walk: who checks this circuit walks one kind of 1,024 bits and 729 gates, not one of 16,384
 and 12,393.
 
-Not built: the rest of the first part (the transcript's permutations and the squeeze of each challenge from
-it, the commitment's opening, the folds); the settlings carried up a tree of merges and bound into the block's
+**With the transcript** (2026-12-09, same file). The circuit now draws each round's challenge itself, as the
+verifier's sponge does: `state' = SHAKE256(state, q0, q_inf)` at 512 bits, two permutations, and `r` is the
+last 40 bytes of `state'` read backwards (lanes 7 down to 3, each with its bytes turned: a kind of no gates).
+The state and the claim before the rounds, the messages, and the state and the claim after are free; the
+challenges are not the prover's to give. Tested against the real sponge (`FlockChallenger` from the same
+state): the same 27 challenges and the same last claim; a challenge fixed to another value breaks a link.
+
+| 27 rounds with their transcript, one instance | |
+|---|---|
+| Gates | 3.2 million |
+| Bits | 2^22 of permutations, 2^20 of products |
+| Links | 12,984 |
+| Prove, not hidden, 16 threads | 0.70 s |
+
+Not built: the rest of the first part (the transcript before and after the rounds, the commitment's opening,
+the folds); the rounds joined to a real proof's `reduce`; the settlings carried up a tree of merges and bound into the block's
 statement; whether a merge's own verifier is settled the same way or walked inside the next merge; the
 block rule.
 

@@ -17,6 +17,7 @@ test-network = ["chain/test-network", "money/test-network"]
 getrandom = "=0.4.3" # the operating system's randomness, for a new seed
 chain = { version = "0.1.0", path = "../chain" }
 channel = { version = "0.1.0", path = "../channel" }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] } # Argon2id (RFC 9106): the key a passphrase gives for the seed at rest
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] } # AES-256-GCM for the wallet's own file; NCC-audited line (2020)
 bip39 = { version = "=3.0.0", default-features = false, features = ["zeroize"] } # the standard 2,048-word list and checksum for the 24-word backup
 coinbase = { version = "0.1.0", path = "../coinbase" }

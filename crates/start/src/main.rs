@@ -2,13 +2,13 @@
 //! programs beside it: makes a wallet the first time, starts a node that mines to it on one thread and prints
 //! its log here, and takes a letter for each thing to do.
 //!
-//! All it keeps is in the directory `data` where it is started: `words` (the 24 words, as plain text: whoever
-//! reads that file has the coins), `address`, `store`, `chain`, and `peers` if the person wrote one: the
+//! All it keeps is in the directory `data` where it is started: `words` (the 24 words sealed under a passphrase the person chooses; a file from
+//! before that holds them as plain text until `l` seals it, and whoever reads such a file has the coins), `address`, `store`, `chain`, and `peers` if the person wrote one: the
 //! addresses of other computers' nodes to join, one a line. Closing
 //! the window stops the node.
 
 use std::env::current_exe;
-use std::fs::{self, File};
+use std::fs;
 use std::io::{self, BufRead, Error, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
@@ -26,20 +26,24 @@ const LISTEN: &str = "0.0.0.0:18444";
 const START: Duration = Duration::from_secs(2);
 
 /// What may be typed.
-const HELP: &str = "type a letter and Enter: b balance, a my address, p pay, s sent, r received, q stop and close";
+const HELP: &str = "type a letter and Enter: b balance, a my address, p pay, s sent, r received, l lock the words with a passphrase, q stop and close";
 
 fn main() -> io::Result<()> {
     let data = Path::new("data");
     let (words, address) = (data.join("words"), data.join("address"));
+    // The passphrase, once typed, for as long as the window is open.
+    let mut passphrase = None;
     if !words.exists() {
         fs::create_dir_all(data)?;
-        fs::write(&words, wallet(&["new"], None)?)?;
-        println!(
-            "A new wallet. Its 24 words are in {}: keep a copy, nothing else recovers the coins.",
-            words.display()
-        );
+        let new = wallet(&["new"], None)?;
+        println!("A new wallet. Write these 24 words down and keep them: nothing else recovers the coins.\n{new}");
+        let chosen = chosen()?;
+        fs::write(&words, wallet(&["lock"], Some(format!("{chosen}\n{new}")))?)?;
+        passphrase = Some(chosen);
     }
-    fs::write(&address, wallet(&["address", "0"], Some(&words))?)?;
+    if !address.exists() {
+        fs::write(&address, wallet(&["address", "0"], Some(given(&words, &mut passphrase)?))?)?;
+    }
     // The file `peers` names other computers' nodes to join, one a line.
     let peers = fs::read_to_string(data.join("peers")).unwrap_or_default();
     let mut node = beside("node")?;
@@ -56,21 +60,34 @@ fn main() -> io::Result<()> {
     println!("{HELP}");
     loop {
         let shown = match &*asked("")? {
-            "b" => wallet(&["balance", &store, NODE], Some(&words)),
+            "b" => wallet(&["balance", &store, NODE], Some(given(&words, &mut passphrase)?)),
             "a" => fs::read_to_string(&address).map(|text| format!("{text}it is in the file {}", address.display())),
             "p" => {
                 let their = asked("their address, or the file it is in: ")?;
                 let to = if Path::new(&their).is_file() { &their } else { fs::write(&to, &their).map(|()| &to)? };
                 let (amount, memo) = (asked("coins to pay: ")?, asked("a note to them, or nothing: ")?);
                 println!("proving, about ten seconds");
-                wallet(&["pay", &store, NODE, to, &amount, &memo], Some(&words))
+                wallet(&["pay", &store, NODE, to, &amount, &memo], Some(given(&words, &mut passphrase)?))
             }
-            "s" => wallet(&["sent", &store, NODE], Some(&words)),
-            "r" => wallet(&["received", &store, NODE], Some(&words)),
+            "s" => wallet(&["sent", &store, NODE], Some(given(&words, &mut passphrase)?)),
+            "r" => wallet(&["received", &store, NODE], Some(given(&words, &mut passphrase)?)),
+            "l" if sealed(&fs::read_to_string(&words)?) => Ok("the words are sealed already".to_owned()),
+            "l" => {
+                let (plain, chosen) = (fs::read_to_string(&words)?, chosen()?);
+                // By way of a second file, so that a crash leaves the words. The plain text may still lie in
+                // the disk's unused space: a disk that held it is best treated as having held the coins.
+                let beside = words.with_extension("new");
+                fs::write(&beside, wallet(&["lock"], Some(format!("{chosen}\n{plain}")))?)?;
+                fs::rename(&beside, &words).map(|()| "the words are sealed: the passphrase opens them".to_owned())
+            }
             "q" => break,
             _ => Ok(HELP.to_owned()),
         };
         // A command that fails says why and the menu comes back: a mistyped amount must not stop the node.
+        if shown.is_err() {
+            // A wrong passphrase is asked for again.
+            passphrase = None;
+        }
         println!("{}", shown.unwrap_or_else(|e| format!("that did not work: {e}")).trim_end());
     }
     node.kill()
@@ -81,10 +98,42 @@ fn beside(name: &str) -> io::Result<Command> {
     Ok(Command::new(current_exe()?.with_file_name(name).with_extension(std::env::consts::EXE_EXTENSION)))
 }
 
-/// What the wallet program prints for these arguments, given the words in the file if it needs them.
-fn wallet(args: &[&str], words: Option<&Path>) -> io::Result<String> {
-    let input = words.map_or(Ok(Stdio::null()), |words| File::open(words).map(Stdio::from))?;
-    let out = beside("wallet")?.args(args).stdin(input).stderr(Stdio::piped()).output()?;
+/// Whether the words file's `text` is the sealed kind: one run of letters and digits, not words apart.
+fn sealed(text: &str) -> bool {
+    !text.trim().contains(char::is_whitespace)
+}
+
+/// A passphrase the person chooses. It shows as it is typed.
+fn chosen() -> io::Result<String> {
+    loop {
+        let typed = asked("choose a passphrase to seal the words on this computer (it shows as you type): ")?;
+        if !typed.is_empty() {
+            return Ok(typed);
+        }
+    }
+}
+
+/// What a wallet command is given to read: the words file, after the passphrase if the file is sealed, which
+/// is asked for the first time.
+fn given(words: &Path, passphrase: &mut Option<String>) -> io::Result<String> {
+    let text = fs::read_to_string(words)?;
+    if !sealed(&text) {
+        return Ok(text);
+    }
+    if passphrase.is_none() {
+        *passphrase = Some(asked("passphrase (it shows as you type): ")?);
+    }
+    Ok(format!("{}\n{text}", passphrase.as_deref().unwrap_or_default()))
+}
+
+/// What the wallet program prints for these arguments, given `input` to read if it needs the words.
+fn wallet(args: &[&str], input: Option<String>) -> io::Result<String> {
+    let piped = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    let mut child = beside("wallet")?.args(args).stdin(piped).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    if let (Some(input), Some(mut to)) = (input, child.stdin.take()) {
+        to.write_all(input.as_bytes())?;
+    }
+    let out = child.wait_with_output()?;
     if out.status.success() {
         return String::from_utf8(out.stdout).map_err(Error::other);
     }

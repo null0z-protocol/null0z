@@ -3,6 +3,9 @@
 //! running programs. Amounts are in coins, as `2.5` is.
 //!
 //! - `wallet new` prints 24 new words.
+//! - `wallet lock` prints the words sealed under a passphrase, to keep on a disk in their place: it reads the
+//!   passphrase on the first line and the words after it. Every command that reads the words takes a
+//!   passphrase line and that sealed text instead.
 //! - `wallet address <index>` prints that address as text, and `wallet public-address <index>` that transparent
 //!   address.
 //! - `wallet balance <store> <node>` follows the chain of the node at that network address and prints what the
@@ -84,6 +87,12 @@ fn main() -> io::Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["new"] => println!("{}", *wallet::words(&*random()?)),
+        ["lock"] => {
+            let given = given()?;
+            let (passphrase, words) = given.split_once('\n').ok_or(ErrorKind::InvalidInput)?;
+            let seed = wallet::seed(words).filter(|_| !passphrase.trim().is_empty()).ok_or(ErrorKind::InvalidInput)?;
+            println!("{}", wallet::lock(&seed, passphrase.trim(), *random()?));
+        }
         ["address", index] => println!("{}", wallet::text(&keys::address(&*seed()?, number(index)?))),
         ["public-address", index] => {
             println!("{}", wallet::t_text(&keys::t_address(&keys::transparent(&*seed()?, number(index)?))));
@@ -454,11 +463,22 @@ fn written(memo: &[u8]) -> String {
     String::from_utf8_lossy(memo.split(|byte| *byte == 0).next().unwrap_or(&[])).into_owned()
 }
 
-/// The seed of the 24 words on standard input.
+/// All of standard input.
+fn given() -> io::Result<Zeroizing<String>> {
+    let mut text = Zeroizing::new(String::new());
+    io::stdin().read_to_string(&mut text)?;
+    Ok(text)
+}
+
+/// The seed on standard input: its 24 words, or a passphrase on the first line and after it the seed sealed
+/// under it (`wallet lock`).
 fn seed() -> io::Result<Zeroizing<Seed>> {
-    let mut words = Zeroizing::new(String::new());
-    io::stdin().read_to_string(&mut words)?;
-    Ok(wallet::seed(&words).ok_or(ErrorKind::InvalidInput)?)
+    let given = given()?;
+    let seed = match given.split_once('\n').filter(|(_, sealed)| !sealed.trim().is_empty()) {
+        Some((passphrase, sealed)) => wallet::unlock(sealed.trim(), passphrase.trim()),
+        None => wallet::seed(&given),
+    };
+    Ok(seed.ok_or(ErrorKind::InvalidInput)?)
 }
 
 /// The view in `store`, sealed, by way of a second file so that a crash leaves the old one whole.

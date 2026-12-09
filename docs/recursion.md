@@ -1121,3 +1121,30 @@ the second commitment's rows are all one value so that an honest last round exis
 
 **The spend's opening as one circuit**: 2^31 bits (2.15 x 10^9), 824,442,880 products, all but the first
 constraint. This is the built size the earlier sum of rounds (1.88 x 10^9) stood for.
+
+### The opening on a real proof (2026-12-09)
+
+`gadgets/paths.rs` deals every row its own path from the one pruned proof a round's rows share: the shared
+nodes are worked out level by level and the proof's siblings taken in its order.
+
+Test `a_real_opening_is_checked_by_the_joined_circuit`: the library's prover commits 2^20 bits and opens
+one claim (security 32 bits to keep it small; first fold 6, one round of 40 rows, last round of 12 rows,
+folds of 4 and 4); the library's verifier accepts it on a challenger that keeps every byte it binds and
+draws. Then, from the proof alone:
+
+- the transcript's bytes, run again as the circuits take them, agree draw for draw, and give the state
+  before the opening's first folds and the state at the end;
+- the claim the opening starts from is the one the reduction before it leaves
+  (`BitRingSwitchClaims::verify_deferred`, `claimed_sum`); with no out-of-domain sample on the first
+  commitment (the parameters' default) the first constraint is that reduction's weight alone, at every
+  fold's challenge, the last first (`weight_at`);
+- the joined circuit's witness is made from the proof's messages, roots, answers, grind witnesses, rows and
+  rebuilt paths. Every link holds; the end state is the verifier's; the product closes on the verifier's
+  weights. Another starting claim breaks a link.
+
+(2^28, 87,359,488) products. This is the first time the merge's verifier of the opening has checked a
+proof it did not make up. Still outside it: the reduction before the opening (its sumcheck, and its weight
+at the folding point as a circuit), and the check's other half (the zerocheck and its sumchecks).
+
+The Merkle cap: the test builds its trees with one root. The library asks for a cap height by the
+parameters; a cap of more than one root would need the row's cap entry chosen by the index's top bits.

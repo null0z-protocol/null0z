@@ -5837,10 +5837,10 @@ index 0000000..e999759
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..3019511 100644
+index 4fa6cf8..f38e61e 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,43 @@
+@@ -3,11 +3,44 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -5869,6 +5869,7 @@ index 4fa6cf8..3019511 100644
 +pub mod opened;
 +pub mod opening;
 +pub mod outside;
++pub mod paths;
 +pub mod payment;
 +pub mod query;
 +pub mod rounds;
@@ -7655,6 +7656,72 @@ index 0000000..240f240
 +        .map(|&of| Hold(of))
 +        .collect();
 +    (rows, holds, weight)
++}
+diff --git a/flock/src/gadgets/paths.rs b/flock/src/gadgets/paths.rs
+new file mode 100644
+index 0000000..ec68fb2
+--- /dev/null
++++ b/flock/src/gadgets/paths.rs
+@@ -0,0 +1,60 @@
++//! Each row's own path from the one proof an opening's rows share (the coin's `docs/recursion.md`, "The
++//! opening on a real proof").
++//!
++//! A proof carries a round's rows under one pruned proof: the siblings no row's path can work out, level by
++//! level from the leaves, by rising place. The circuit checks a path a row, so who merges works the shared
++//! nodes out and deals every row its siblings.
++
++use alloc::collections::BTreeMap;
++use alloc::vec::Vec;
++
++use p3_keccak::KeccakF;
++use p3_symmetric::{CryptographicHasher, PaddingFreeSponge};
++
++use super::merkle::DIGEST;
++
++/// The path of each row, its siblings from the leaf up, in a tree of `depth` levels: each row is its place
++/// and its lanes, and `shared` the proof's siblings. `None` when the siblings are not as many as the rows
++/// need.
++#[must_use]
++pub fn restore(
++    depth: usize,
++    rows: &[(usize, Vec<u64>)],
++    shared: &[[u64; DIGEST]],
++) -> Option<Vec<Vec<[u64; DIGEST]>>> {
++    let sponge = PaddingFreeSponge::<KeccakF, 25, 17, DIGEST>::new(KeccakF {});
++    let hash = |lanes: &mut dyn Iterator<Item = u64>| -> [u64; DIGEST] { sponge.hash_iter(lanes) };
++    let mut level: BTreeMap<usize, [u64; DIGEST]> = rows
++        .iter()
++        .map(|(place, row)| (*place, hash(&mut row.iter().copied())))
++        .collect();
++    let (mut levels, mut shared) = (Vec::new(), shared.iter());
++    for _ in 0..depth {
++        let (mut all, mut above) = (level.clone(), BTreeMap::new());
++        for (&place, &node) in &level {
++            let beside = match level.get(&(place ^ 1)) {
++                Some(&beside) => beside,
++                None => *all.entry(place ^ 1).or_insert(*shared.next()?),
++            };
++            let [left, right] = if place & 1 == 0 {
++                [node, beside]
++            } else {
++                [beside, node]
++            };
++            above
++                .entry(place >> 1)
++                .or_insert_with(|| hash(&mut left.into_iter().chain(right)));
++        }
++        levels.push(all);
++        level = above;
++    }
++    let path = |place: usize| {
++        (0..depth)
++            .map(|up| levels[up][&(place >> up ^ 1)])
++            .collect()
++    };
++    shared
++        .next()
++        .is_none()
++        .then(|| rows.iter().map(|&(place, _)| path(place)).collect())
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
@@ -11128,7 +11195,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..ea30f0a 100644
+index 559d41f..bf688be 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11232,7 +11299,7 @@ index 559d41f..ea30f0a 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3383 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3743 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -14615,6 +14682,366 @@ index 559d41f..ea30f0a 100644
 +    }
 +    .circuit();
 +    assert_eq!((spends.k_log(), spends.num_ands()), (31, 824_442_880));
++}
++
++/// A real opening, made by the library's prover and accepted by its verifier, checked by the joined circuit:
++/// the transcript is the verifier's own byte for byte, the rows are under the proof's roots by paths rebuilt
++/// from its shared proofs, and the product closes on the weights the verifier takes.
++#[test]
++fn a_real_opening_is_checked_by_the_joined_circuit() {
++    use std::sync::{Arc, Mutex};
++
++    use p3_binary_field::{BinaryChallenger, Poly64, Poly320};
++    use p3_binary_pcs::whir::preset::keccak320::{Mmcs, Sponge};
++    use p3_binary_pcs::whir::{BitCommitment, CommitmentParams, WeightedClaim, WeightedOpening};
++    use p3_challenger::{CanObserve, CanSample, HashChallenger};
++    use p3_field::PrimeCharacteristicRing;
++    use p3_keccak::KeccakF;
++    use p3_multilinear_util::point::Point;
++    use p3_multilinear_util::poly::Poly;
++    use p3_sumcheck::SumcheckData;
++    use p3_sumcheck::ring_switch::bits::{BitRingSwitch, BitRingSwitchClaims};
++    use p3_symmetric::{CompressionFunctionFromHasher, CryptographicHasher, SerializingHasher};
++    use p3_whir::pcs::proof::QueryOpenings;
++
++    use super::joined::{Opening, Proof, Shown};
++    use super::opening::{self, Last, Round};
++    use super::query::Shape;
++    use super::rounds::LIMBS;
++    use super::{folds, paths};
++    use crate::Wiring;
++    use crate::wiring::Link;
++
++    /// The transcript's bytes, kept as the verifier binds and draws them.
++    struct Seen {
++        inner: HashChallenger<u8, Shake256Hash, 64>,
++        log: Option<Arc<Mutex<Vec<(bool, u8)>>>>,
++    }
++    // A copy is a grind's trial: it keeps nothing.
++    impl Clone for Seen {
++        fn clone(&self) -> Self {
++            Self {
++                inner: self.inner.clone(),
++                log: None,
++            }
++        }
++    }
++    impl CanObserve<u8> for Seen {
++        fn observe(&mut self, byte: u8) {
++            if let Some(log) = &self.log {
++                log.lock().unwrap().push((true, byte));
++            }
++            self.inner.observe(byte);
++        }
++    }
++    impl CanSample<u8> for Seen {
++        fn sample(&mut self) -> u8 {
++            let byte = self.inner.sample();
++            if let Some(log) = &self.log {
++                log.lock().unwrap().push((false, byte));
++            }
++            byte
++        }
++    }
++    type Kept = BinaryChallenger<Poly64, Seen>;
++    let fresh = |log| {
++        Kept::new(Seen {
++            inner: HashChallenger::new(Vec::new(), Shake256Hash),
++            log,
++        })
++    };
++
++    const N: usize = 20;
++    let params = CommitmentParams {
++        security_bits: 32,
++        ..CommitmentParams::default()
++    };
++    let sponge = Sponge::new(KeccakF {});
++    let commitment = BitCommitment::<Poly64, Poly320, Mmcs, Kept>::new(N, &params, 1, |_| {
++        Mmcs::new(
++            SerializingHasher::new(sponge),
++            CompressionFunctionFromHasher::new(sponge),
++            0,
++        )
++    })
++    .unwrap();
++    let mut rng = SmallRng::seed_from_u64(0x2EA1);
++    let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
++    let words: Vec<u64> = (0..1 << (N - 6)).map(|_| rng.random()).collect();
++    let at = Point::new(
++        (0..N)
++            .map(|_| Poly320::new(rng.random::<[u64; LIMBS]>().map(Poly64::new)))
++            .collect(),
++    );
++    let asked = WeightedOpening::at_point(&at, 6);
++    let weights = Poly::new_from_point(asked.high.as_slice(), Poly320::ONE);
++    let value: Poly320 = (words.iter().zip(weights.as_slice()))
++        .map(|(&word, &weight)| {
++            let bits: Poly320 = (0..64)
++                .filter(|bit| word >> bit & 1 == 1)
++                .map(|bit| asked.low_weights[bit])
++                .sum();
++            weight * bits
++        })
++        .sum();
++    let claims = [WeightedClaim {
++        opening: asked,
++        value,
++    }];
++    let mut prover = fresh(None);
++    let (root, data) = commitment.commit(words, &mut prover).unwrap();
++    let proof = commitment.open(data, &claims, &[], &mut prover).unwrap();
++
++    // The real verifier accepts it, its transcript kept.
++    let log = Arc::new(Mutex::new(Vec::new()));
++    let mut verifier = fresh(Some(log.clone()));
++    commitment.observe(&root, &mut verifier);
++    commitment
++        .verify(&root, &claims, &proof, &mut verifier)
++        .unwrap();
++    // What the opening starts from: the claim the reduction before it leaves.
++    let mut again = fresh(None);
++    commitment.observe(&root, &mut again);
++    let reduced = BitRingSwitch::<Poly64, Poly320>::with_low_weights(
++        &claims[0].opening.high,
++        &claims[0].opening.low_weights,
++    );
++    let batch = BitRingSwitchClaims::new(vec![reduced.unwrap()]).unwrap();
++    let closing = batch
++        .verify_deferred(&proof.reduction, &[value], &mut again)
++        .unwrap();
++    let start = limbs(closing.claimed_sum());
++
++    // The opening's shape, read from the proof and the parameters.
++    let whir = &proof.opening;
++    let count = |data: &SumcheckData<Poly64, Poly320>| data.polynomial_evaluations.len();
++    let messages = |data: &SumcheckData<Poly64, Poly320>| -> Vec<[[u64; LIMBS]; 2]> {
++        data.polynomial_evaluations
++            .iter()
++            .map(|pair| pair.map(limbs))
++            .collect()
++    };
++    let last_folds = whir.final_sumcheck.as_ref().unwrap();
++    let runs: Vec<usize> = [&whir.initial_sumcheck]
++        .into_iter()
++        .chain(whir.rounds.iter().map(|round| &round.sumcheck))
++        .map(count)
++        .collect();
++    let n = whir.rounds.len();
++    let opened: Vec<(bool, Vec<Vec<[u64; LIMBS]>>, &[[u64; 8]])> =
++        (whir.rounds.iter().map(|round| &round.openings))
++            .chain([&whir.final_openings])
++            .map(|openings| match openings {
++                QueryOpenings::Base(shown) => {
++                    let rows = shown.rows.iter().map(|row| {
++                        row.iter()
++                            .map(|word| [word.to_bits(), 0, 0, 0, 0])
++                            .collect()
++                    });
++                    (true, rows.collect(), &shown.proof.sibling_hashes[..])
++                }
++                QueryOpenings::Extension(shown) => {
++                    let rows = shown
++                        .rows
++                        .iter()
++                        .map(|row| row.iter().map(|&element| limbs(element)).collect());
++                    (false, rows.collect(), &shown.proof.sibling_hashes[..])
++                }
++            })
++            .collect();
++    let domain = |at: usize| {
++        N - 6 + params.log_inv_rate
++            - if at == 0 {
++                0
++            } else {
++                params.first_reduction + at - 1
++            }
++    };
++    let shape = |at: usize| Shape {
++        rows: opened[at].1.len(),
++        depth: domain(at) - runs[at],
++        log_width: runs[at],
++        words: opened[at].0,
++        left: opening::LEFT,
++        variables: runs[at + 1..].iter().sum::<usize>() + count(last_folds),
++        outside: usize::from(at < n),
++        last: at == n,
++    };
++    assert_eq!(
++        (
++            runs.clone(),
++            count(last_folds),
++            shape(0).rows,
++            shape(n).rows
++        ),
++        (vec![6, 4], 4, 40, 12)
++    );
++    let joined = Opening {
++        folds: runs.clone(),
++        rounds: (0..n)
++            .map(|at| Round {
++                grind: params.query_grinding,
++                rows: shape(at),
++            })
++            .collect(),
++        last: Last {
++            grind: params.query_grinding,
++            rows: shape(n),
++        },
++        closing: count(last_folds),
++    };
++    let all: Vec<Vec<[[u64; LIMBS]; 2]>> = [&whir.initial_sumcheck]
++        .into_iter()
++        .chain(whir.rounds.iter().map(|round| &round.sumcheck))
++        .chain([last_folds])
++        .map(messages)
++        .collect();
++    let bound: Vec<([u64; 8], [u64; LIMBS], u64)> = (whir.rounds.iter())
++        .map(|round| {
++            assert_eq!(round.ood_answers.len(), 1);
++            (
++                round.commitment.as_ref().unwrap().roots()[0],
++                limbs(round.ood_answers[0]),
++                round.pow_witness.to_bits(),
++            )
++        })
++        .collect();
++    let sent: Vec<[u64; LIMBS]> = whir
++        .final_poly
++        .as_ref()
++        .unwrap()
++        .as_slice()
++        .iter()
++        .map(|&x| limbs(x))
++        .collect();
++    let mut shown = |at: usize, indices: &[usize]| -> Vec<Shown> {
++        let (words, rows, shared) = &opened[at];
++        let lanes = |row: &Vec<[u64; LIMBS]>| -> Vec<u64> {
++            row.iter()
++                .flat_map(|value| value[..if *words { 1 } else { LIMBS }].to_vec())
++                .collect()
++        };
++        let placed: Vec<(usize, Vec<u64>)> = indices
++            .iter()
++            .copied()
++            .zip(rows.iter().map(lanes))
++            .collect();
++        let restored =
++            paths::restore(shape(at).depth, &placed, shared).expect("the shared proof's siblings");
++        rows.iter().cloned().zip(restored).collect()
++    };
++
++    // The verifier's transcript run again from its bytes: the state before each run of folds that opens as
++    // the first does, and the state at the end.
++    let events = log.lock().unwrap().clone();
++    let seed: Vec<u8> = folds::seed(runs[0])
++        .iter()
++        .flat_map(|lane| lane.to_le_bytes())
++        .collect();
++    let lanes = |bytes: &[u8]| -> [u64; 8] {
++        core::array::from_fn(|lane| {
++            u64::from_le_bytes(bytes[8 * lane..8 * lane + 8].try_into().unwrap())
++        })
++    };
++    let (mut input, mut left, mut starts) = (Vec::new(), Vec::new(), Vec::new());
++    for (at, &(observed, byte)) in events.iter().enumerate() {
++        let opens = events[at..]
++            .iter()
++            .take(seed.len())
++            .map(|&(observed, byte)| (observed, byte));
++        if input.len() == 64 && opens.eq(seed.iter().map(|&byte| (true, byte))) {
++            starts.push(lanes(&input));
++        }
++        if observed {
++            left.clear();
++            input.push(byte);
++        } else {
++            if left.is_empty() {
++                let hashed: [u8; 64] = Shake256Hash.hash_iter(input.iter().copied());
++                (input, left) = (hashed.to_vec(), hashed.to_vec());
++            }
++            assert_eq!(
++                left.pop(),
++                Some(byte),
++                "the transcript as the circuits take it"
++            );
++        }
++    }
++    let end = lanes(&input);
++
++    let circuit = joined.circuit();
++    let given = |state, start, weight| Proof {
++        start: (state, start),
++        weight,
++        folds: &all,
++        rounds: &bound,
++        sent: (&sent, whir.final_pow_witness.to_bits()),
++    };
++    // The run of folds that is the opening's first is the one the transcript ends from.
++    let found = starts.iter().copied().find_map(|state| {
++        let (_, ran) = joined.witness(&circuit, &given(state, start, [0; LIMBS]), &mut shown);
++        (ran.state == end).then_some((state, ran))
++    });
++    let (state, ran) = found.expect("the opening's first folds");
++    // The first constraint's weights, as the verifier takes them: at every challenge, the last first.
++    let folded = Point::new(
++        ran.challenges
++            .iter()
++            .rev()
++            .map(|&r| Poly320::new(r.map(Poly64::new)))
++            .collect(),
++    );
++    let weight = limbs(closing.weight_at(&folded).unwrap());
++    let (witness, ran) = joined.witness(&circuit, &given(state, start, weight), &mut shown);
++    assert_eq!(ran.closes, ran.claim);
++
++    let free = joined.words(&circuit);
++    let fixed = |start: [u64; LIMBS]| {
++        let mut links = joined.links(&circuit, 0);
++        let messages = free
++            .folds
++            .iter()
++            .flat_map(|run| run.messages.iter().flatten());
++        let rounds = free
++            .rounds
++            .iter()
++            .zip(&bound)
++            .flat_map(|(round, &(root, answer, ground))| {
++                (round.root.clone().zip(root))
++                    .chain(round.answer.clone().zip(answer))
++                    .chain(round.witness.clone().zip([ground]))
++            });
++        let given = (free.start[0].clone().zip(state))
++            .chain(free.start[1].clone().zip(start))
++            .chain(free.root.clone().zip(root.roots()[0]))
++            .chain(free.weight.clone().zip(weight))
++            .chain(
++                messages
++                    .flat_map(Clone::clone)
++                    .zip(all.iter().flatten().flatten().flatten().copied()),
++            )
++            .chain(rounds)
++            .chain(free.last.1.clone().zip([whir.final_pow_witness.to_bits()]))
++            .chain(
++                free.last
++                    .2
++                    .at
++                    .iter()
++                    .flat_map(Clone::clone)
++                    .zip(sent.iter().flatten().copied()),
++            );
++        links.extend(given.map(|(word, value)| Link::fixed((0, word), value)));
++        Wiring::new(0, links)
++    };
++    let batch = Batch::new(&circuit, 0).unwrap();
++    assert!(fixed(start).broken(&batch, witness.z()).is_none());
++    assert_eq!(witness.z()[free.end.clone()], end);
++    // Another claim than the one the proof was made for does not close.
++    let mut other = start;
++    other[0] ^= 1;
++    let (moved, _) = joined.witness(&circuit, &given(state, other, weight), &mut shown);
++    assert!(fixed(other).broken(&batch, moved.z()).is_some());
++    assert_eq!((circuit.k_log(), circuit.num_ands()), (28, 87_359_488));
 +}
 diff --git a/flock/src/gadgets/vectors/ml_dsa.txt b/flock/src/gadgets/vectors/ml_dsa.txt
 new file mode 100644

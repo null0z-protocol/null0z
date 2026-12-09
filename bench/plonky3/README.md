@@ -44,6 +44,9 @@ Programs behind `docs/benchmarks.md`. They live inside a Plonky3 checkout to use
   bits a leaf). `cargo test --release -p p3-flock --features blind zk_rank -- --nocapture`; env `PAD GATES LOGN
   SEC FOLD`, and `ONLY`, a bit mask of the view's sections, which keeps a run to minutes. Salted sizes:
   `--features parallel,salt` on `prove_hash`.
+  `hidden.rs` -> `Plonky3/flock/src/`: the proof with a masked zerocheck (the same document, point 3); the patch
+  adds `zerocheck::prove_masked` and `verify_masked` under it. `cargo test --release -p p3-flock hidden`; sizes
+  with `HIDDEN=1` on `prove_hash keccak` and `prove_hash merkle`. The rank test proves through it.
   `--features parallel,count` on `prove_hash` and on `coin_count` also prints the verifier's permutations and field
   multiplications (the patch adds the counters to `keccak`, `binary-field` and `field`).
 

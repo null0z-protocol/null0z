@@ -20,7 +20,8 @@ use rand::rngs::SmallRng;
 use rand::{Rng, SeedableRng};
 use serde::Serialize;
 
-use crate::{Batch, Builder, Circuit, FlockChallenger, FlockConfig, FlockProof, PublicPorts, Witness};
+use crate::hidden::{self, HiddenProof};
+use crate::{Batch, Builder, Circuit, FlockChallenger, FlockConfig, PublicPorts, Witness};
 
 fn env(name: &str, default: usize) -> usize {
     std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
@@ -70,7 +71,7 @@ impl Shape {
 }
 
 /// The linear part of a proof, a section at a time: every number in it as 64 bits.
-fn view(proof: &FlockProof) -> Vec<(&'static str, Vec<u64>)> {
+fn view(proof: &HiddenProof) -> Vec<(&'static str, Vec<u64>)> {
     fn bits<T: Serialize>(part: &T) -> Vec<u64> {
         let text: String = serde_json::to_string(part).unwrap();
         text.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect()
@@ -82,15 +83,20 @@ fn view(proof: &FlockProof) -> Vec<(&'static str, Vec<u64>)> {
         }
     }
     let whir = &proof.opening.opening;
+    // The last round's value at zero and the region's value follow from the rest and the zerocheck's remainder,
+    // which the verifier has: they are left out.
+    let (last, rounds) = proof.mask_rounds.split_last().unwrap();
+    let mask = (&proof.cover_sum, &proof.mask_first, rounds, &last[1]);
     let mut parts = vec![
-        ("zerocheck ends", bits(&proof.piop.zerocheck.evals)),
-        ("lincheck rounds", bits(&proof.piop.lincheck.rounds)),
-        ("lincheck slices", bits(&proof.piop.lincheck.slices)),
+        ("zerocheck ends", bits(&proof.zerocheck.evals)),
+        ("lincheck rounds", bits(&proof.lincheck.rounds)),
+        ("lincheck slices", bits(&proof.lincheck.slices)),
         ("ring switch", bits(&proof.opening.reduction)),
         ("whir outside", bits(&whir.initial_ood_answers)),
         ("whir sumcheck", bits(&whir.initial_sumcheck.polynomial_evaluations)),
         ("whir last word", bits(&whir.final_poly)),
         ("last cells", rows(&whir.final_openings)),
+        ("mask sumcheck", bits(&mask)),
     ];
     if let Some(sumcheck) = &whir.final_sumcheck {
         parts[5].1.extend(bits(&sumcheck.polynomial_evaluations));
@@ -98,7 +104,7 @@ fn view(proof: &FlockProof) -> Vec<(&'static str, Vec<u64>)> {
     for (at, round) in whir.rounds.iter().enumerate() {
         parts[4].1.extend(bits(&round.ood_answers));
         parts[5].1.extend(bits(&round.sumcheck.polynomial_evaluations));
-        parts.push((["cells of round 0", "cells of round 1", "cells of round 2", "cells of a later round"][at.min(3)], rows(&round.openings)));
+        parts.push((["cells of round 0", "cells of round 1", "cells of round 2", "cells of round 3", "cells of a later round"][at.min(4)], rows(&round.openings)));
     }
     parts
 }
@@ -159,7 +165,11 @@ fn zk_rank() {
         let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| words.copy_from_slice(row));
         BLIND.store(1, Relaxed);
         let mut challenger = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
-        let proof = crate::prove(&config, &batch, &PublicPorts::default(), witness, &mut challenger).unwrap();
+        // The mask's words from the statement's side, the words that cover them from the random side.
+        let mask: Vec<u64> = (0..1 << (hidden::mask_log_bits(batch.log_n()) - 6))
+            .map(|word| if word % 2 == 0 { real.next_u64() } else { random.next_u64() })
+            .collect();
+        let proof = hidden::prove(&config, &batch, &PublicPorts::default(), &crate::Wiring::default(), witness, &mask, &mut challenger).unwrap();
         BLIND.store(0, Relaxed);
         let only: usize = env("ONLY", usize::MAX);
         view(&proof).into_iter().enumerate().filter(|(i, _)| only >> i & 1 == 1).map(|(_, part)| part).collect::<Vec<_>>()

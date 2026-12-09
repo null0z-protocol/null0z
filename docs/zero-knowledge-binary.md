@@ -1,4 +1,4 @@
-# Zero knowledge for the binary prover: the design (2026-12-08, not built, not reviewed)
+# Zero knowledge for the binary prover: the design (2026-12-08, partly built, not reviewed)
 
 The owner needs hundreds of payments in a block. A block of 20 MB holds hundreds only if a payment costs under
 about 100 KB, and no proof of this statement at 192 bits is that small. So the payments of a block share one
@@ -35,11 +35,18 @@ are fixed. That is what makes this cheaper than it was in the prime field.
    `(0, s, 0)` and `K` of `(1, t, t)`, with `s`, `t` fresh random bits. Each holds as `a·b = c`. They move
    `Az(r)`, `Bz(r)` and `Cz(r)` by three sums that are uniform and independent when the weights `eq(r, ·)` of
    each `K` rows span GF(2^320) over GF(2).
-3. **Masked zerocheck.** As in `zero-knowledge.md`: one random polynomial of the round's degree a round, held
-   in the pad as 320-bit coefficients, their sum sent before a challenge `ρ`, and the sumcheck run on
-   `f + ρ·g`. The value of each mask at its round's challenge is a linear claim on the commitment, and joins
-   the claims the lincheck already batches. The first round is the prover's univariate skip, of higher degree;
-   its mask is of that degree.
+3. **Masked zerocheck** (built: `bench/plonky3/binary256/hidden.rs`). The commitment holds, beside the
+   witness, a small region of random words. Its even words are the mask: one 320-bit value for each value the
+   zerocheck sends (64 for the first round, the prover's univariate skip, then two a round). The prover adds
+   them to what it sends. The verifier's last check then leaves a remainder `u`, which must be the mask's values
+   weighed by the challenges. No challenge `ρ` and no sum sent first, as `zero-knowledge.md` has them, are
+   needed: the mask is committed before any challenge, and every value sent has a mask of its own. The weights
+   are not a product over the index bits, so `u` is not one claim on the commitment: a sumcheck over the
+   region's words reduces it to the region's extension at a point, which is. That sumcheck would show sums of
+   mask values, so it is covered by the region's odd words: the verifier draws a point, the prover sends the odd
+   words' extension there, and the sumcheck runs on both weights at once, lowest variable first so that mask and
+   cover mix from the first round on. The masks cannot ride the lincheck, whose claims are weighed over
+   instances by a later challenge.
 4. **Salts.** Each leaf of each tree is hashed with 256 random bits of its own, sent when the leaf is opened.
 
 The simulator: draw the linear part of the view uniform among those that pass the verifier's checks, the
@@ -92,6 +99,35 @@ Three things follow.
 What the test does not show: that the same holds at the real size and for all challenges (it runs one set), and
 anything about the zerocheck's rounds.
 
+### The masked zerocheck under the same test
+
+The test now proves through `hidden.rs`, with the mask's words counted as part of the statement and the cover's
+words as random. If what the proof shows of the mask lies in the span of the random bits, the mask stays uniform
+to the verifier, and it hides the zerocheck's rounds as a one-time pad. The test found two faults on the way:
+
+| The mask's sumcheck | Result |
+|---|---|
+| Not covered | Not run: its first message is a plain sum of mask values |
+| Covered, highest variable first | Rank 10 values of 22. A cover whose weights are an equality polynomial hides one of a round's two values, not both |
+| Covered, lowest variable first | Rank 19 of 21, everything inside. The two missing are the two the verifier can work out from the rest and `u` |
+| The same, with the zerocheck's three last values | Rank full (7,040 bits), everything inside |
+
+Not yet run to the end: the mask's sumcheck together with the opening's own messages and cells, where the cover
+is shared with what the opening shows of the region. Those runs are long (the view is 60,000 bits and the
+elimination is quadratic); until they pass, the region's cover is not known to be enough.
+
+Measured at level 192 with salted leaves, 16 threads, another job running beside them (times are rough):
+
+| Proof | Salted | Salted and masked |
+|---|---|---|
+| 128 permutations | 522 KiB | 595 KiB |
+| 256 permutations | 562 KiB | 635 KiB |
+| Two tree paths of 64 levels, wired | 590 KiB, 2.4 s | 639 KiB, 2.8 s |
+
+The mask costs 50 to 73 KiB. Most of it is that the region, of 1,024 words, makes the commitment one variable
+larger; a layout that puts the region in the witness's spare words would take most of that back. The verifier's
+part is the mask's weights at the sumcheck's point, about 500 products of 320 bits as written.
+
 Salted leaves are built (`--features salt`: the hiding tree with 256 random bits a leaf). Measured at level
 192, 16 threads:
 
@@ -121,7 +157,8 @@ balance) is not in these figures.
 ## Order of building
 
 1. A test of the rank on a small instance: the view's map on the pad, by elimination over GF(2).
-2. Pad and salts in the commitment; the measured size.
-3. Random rows and the masked zerocheck.
+2. Pad and salts in the commitment; the measured size. Salts are built. The pad is in the test circuit only:
+   a real instance fills its words in order, so the builder must place random words through the instance.
+3. Random rows and the masked zerocheck. Built (`hidden.rs`), with a wiring.
 4. The payment circuit: tree paths and hashes are built (`gadgets/merkle.rs`, `gadgets/keccak.rs`); the note,
    the nullifier, the lock and the balance are not.

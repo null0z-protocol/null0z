@@ -956,7 +956,7 @@ index e7855b5..568c03e 100644
  
  fn bench_zerocheck(c: &mut Criterion) {
 diff --git a/flock/examples/prove_hash.rs b/flock/examples/prove_hash.rs
-index 3fc892a..54d9496 100644
+index 3fc892a..81d7595 100644
 --- a/flock/examples/prove_hash.rs
 +++ b/flock/examples/prove_hash.rs
 @@ -8,12 +8,20 @@
@@ -976,7 +976,7 @@ index 3fc892a..54d9496 100644
 -use p3_keccak::Keccak256Hash;
 +use p3_flock::{
 +    Batch, Circuit, FlockChallenger, FlockConfig, Gadget, Link, Port, PublicPorts, Wiring, Witness,
-+    prove, prove_wired, verify, verify_wired,
++    hidden, prove, prove_wired, verify, verify_wired,
 +};
 +use p3_keccak::Shake256Hash;
  use rand::rngs::SmallRng;
@@ -1005,7 +1005,23 @@ index 3fc892a..54d9496 100644
      let (mut wit, mut pro, mut ver) = (vec![], vec![], vec![]);
      let mut size = 0;
      let mut statement = PublicPorts::default();
-@@ -89,9 +102,21 @@ fn run<G: Gadget + Sync>(
+@@ -85,13 +98,37 @@ fn run<G: Gadget + Sync>(
+             build = t.elapsed();
+         }
+ 
++        // HIDDEN=1: the masked zerocheck of `hidden`, with a fresh mask a run.
++        if std::env::var("HIDDEN").is_ok() {
++            let mask: Vec<u64> = (0..1 << (hidden::mask_log_bits(batch.log_n()) - 6)).map(|_| rng.next_u64()).collect();
++            let t = Instant::now();
++            let proof = hidden::prove(&config, &batch, &statement, &Wiring::default(), witness, &mask, &mut sponge()).expect("prove");
++            pro.push(t.elapsed());
++            let t = Instant::now();
++            hidden::verify(&config, &batch, &statement, &Wiring::default(), &proof, &mut sponge()).expect("verify");
++            ver.push(t.elapsed());
++            size = postcard::to_allocvec(&proof).expect("serialize").len();
++            continue;
++        }
+         let t = Instant::now();
          let proof = prove(&config, &batch, &statement, witness, &mut sponge()).expect("prove");
          pro.push(t.elapsed());
  
@@ -1027,7 +1043,7 @@ index 3fc892a..54d9496 100644
          size = postcard_len(&proof);
      }
      let (w, p, v) = (median(wit), median(pro), median(ver));
-@@ -111,6 +136,270 @@ fn run<G: Gadget + Sync>(
+@@ -111,6 +148,281 @@ fn run<G: Gadget + Sync>(
      );
  }
  
@@ -1257,6 +1273,17 @@ index 3fc892a..54d9496 100644
 +        ver.push(t.elapsed());
 +        #[cfg(feature = "count")]
 +        report("wired", before);
++
++        // HIDDEN=1: the same wired proof with the masked zerocheck.
++        if std::env::var("HIDDEN").is_ok() {
++            let mut rng = SmallRng::seed_from_u64(0x4A5C);
++            let mask: Vec<u64> = (0..1 << (hidden::mask_log_bits(batch.log_n()) - 6)).map(|_| rng.next_u64()).collect();
++            let t = Instant::now();
++            let proof = hidden::prove(&config, &batch, &statement, &wiring, witness(), &mask, &mut sponge()).expect("prove hidden");
++            let took = t.elapsed();
++            hidden::verify(&config, &batch, &statement, &wiring, &proof, &mut sponge()).expect("verify hidden");
++            println!("hidden: prove and witness {took:?}, proof {} KiB", postcard::to_allocvec(&proof).expect("serialize").len() / 1024);
++        }
 +    }
 +    println!(
 +        "{name} chain 2^{log_n}, blocks of 2^{log_block}, {n_links} links, k_log {}, {} ANDs (level {}): witness {:?}, prove {:?} plain, {:?} wired; verify wired {:?}; proof {} KiB plain, {} KiB wired",
@@ -1298,7 +1325,7 @@ index 3fc892a..54d9496 100644
  /// Serialized proof size in bytes.
  fn postcard_len(proof: &p3_flock::FlockProof) -> usize {
      postcard::to_allocvec(proof).expect("serialize").len()
-@@ -152,6 +441,78 @@ fn main() {
+@@ -152,6 +464,78 @@ fn main() {
          "keccak" => run("keccak", log_n, runs, public, |rng| {
              KeccakF1600(core::array::from_fn(|_| rng.next_u64()))
          }),
@@ -1493,7 +1520,7 @@ index 98da0d9..0568302 100644
  /// Proof parameters shared by prover and verifier.
  #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 diff --git a/flock/src/error.rs b/flock/src/error.rs
-index 3ca89e6..f06c181 100644
+index 3ca89e6..a15041c 100644
 --- a/flock/src/error.rs
 +++ b/flock/src/error.rs
 @@ -6,6 +6,7 @@ use crate::lincheck::LincheckError;
@@ -1504,23 +1531,29 @@ index 3ca89e6..f06c181 100644
  use crate::zerocheck::ZerocheckError;
  
  /// Why a proof cannot be made.
-@@ -21,6 +22,9 @@ pub enum ProvingError {
+@@ -21,6 +22,12 @@ pub enum ProvingError {
      /// The placement does not hold the batch.
      #[error(transparent)]
      Region(#[from] RegionError),
 +    /// The wiring does not fit the batch, or the witness breaks a link.
 +    #[error(transparent)]
 +    Wiring(#[from] WiringError),
++    /// The prover's own masked zerocheck does not replay.
++    #[error(transparent)]
++    Zerocheck(#[from] ZerocheckError),
  }
  
  /// Why a proof is rejected.
-@@ -42,4 +46,7 @@ pub enum VerificationError {
+@@ -42,4 +49,10 @@ pub enum VerificationError {
      /// The placement does not hold the batch.
      #[error(transparent)]
      Region(#[from] RegionError),
 +    /// The wiring check failed.
 +    #[error(transparent)]
 +    Wiring(#[from] WiringError),
++    /// The mask's values do not account for what the zerocheck left.
++    #[error("the mask does not account for the zerocheck")]
++    Mask,
  }
 diff --git a/flock/src/gadgets/blake2s.rs b/flock/src/gadgets/blake2s.rs
 index ee2e1c6..85ed66a 100644
@@ -1853,10 +1886,10 @@ index 559d41f..8420653 100644
 +    assert!(other[0][..] == root && other[1][..] != root && other[2][..] != root);
 +}
 diff --git a/flock/src/lib.rs b/flock/src/lib.rs
-index a100f24..bb5ce73 100644
+index a100f24..958c093 100644
 --- a/flock/src/lib.rs
 +++ b/flock/src/lib.rs
-@@ -7,7 +7,7 @@
+@@ -7,13 +7,14 @@
  #![no_std]
  
  extern crate alloc;
@@ -1865,7 +1898,14 @@ index a100f24..bb5ce73 100644
  extern crate std;
  
  mod batch;
-@@ -25,26 +25,30 @@ mod prover;
+ mod circuit;
+ mod config;
+ mod error;
++pub mod hidden;
+ pub mod gadgets;
+ pub mod lincheck;
+ pub mod opening;
+@@ -25,26 +26,30 @@ mod prover;
  mod skip;
  mod stream;
  mod verifier;
@@ -1901,7 +1941,7 @@ index a100f24..bb5ce73 100644
 -pub type Challenge = p3_binary_field::Poly192;
 +pub type Challenge = p3_binary_field::Poly320;
 diff --git a/flock/src/lincheck/mod.rs b/flock/src/lincheck/mod.rs
-index a909027..07ecd9e 100644
+index a909027..ae5fafa 100644
 --- a/flock/src/lincheck/mod.rs
 +++ b/flock/src/lincheck/mod.rs
 @@ -2,7 +2,7 @@
@@ -1922,7 +1962,11 @@ index a909027..07ecd9e 100644
  mod transcript;
  mod verifier;
  
-@@ -29,6 +29,7 @@ pub use self::verifier::verify;
+@@ -26,9 +26,11 @@ use thiserror::Error;
+ 
+ pub use self::prover::{prove, prove_folded};
+ pub use self::verifier::verify;
++pub(crate) use self::verifier::eq_at;
  use crate::point::{QuirkyClaim, QuirkyPoint};
  use crate::ports::PortsError;
  use crate::skip::{K_SKIP, interpolate};
@@ -1930,7 +1974,7 @@ index a909027..07ecd9e 100644
  use crate::{Batch, Challenge};
  
  /// Every prover message of one lincheck.
-@@ -74,6 +75,9 @@ pub enum LincheckError {
+@@ -74,6 +76,9 @@ pub enum LincheckError {
      /// The public words do not fit the batch.
      #[error(transparent)]
      Ports(#[from] PortsError),
@@ -1940,7 +1984,7 @@ index a909027..07ecd9e 100644
      /// The sumcheck's final value is not the circuit's terms at its point.
      #[error("the sumcheck's final claim does not match the circuit")]
      FinalCheck,
-@@ -99,7 +103,7 @@ fn split_point<'p>(
+@@ -99,7 +104,7 @@ fn split_point<'p>(
  }
  
  /// The claim the slices leave: their interpolant at a fresh skip coordinate, at the instance and sumcheck coordinates.
@@ -2388,7 +2432,7 @@ index 0a1a420..220d135 100644
  
      /// Bind one round's `q(0)` and `q(inf)`, then draw its challenge.
 diff --git a/flock/src/lincheck/verifier.rs b/flock/src/lincheck/verifier.rs
-index 1d32685..31f26f0 100644
+index 1d32685..8a83496 100644
 --- a/flock/src/lincheck/verifier.rs
 +++ b/flock/src/lincheck/verifier.rs
 @@ -11,35 +11,41 @@ use tracing::instrument;
@@ -2578,7 +2622,7 @@ index 1d32685..31f26f0 100644
 +}
 +
 +/// `eq(point, i)` for one index, most significant coordinate first.
-+pub(super) fn eq_at(point: &[Challenge], index: usize) -> Challenge {
++pub(crate) fn eq_at(point: &[Challenge], index: usize) -> Challenge {
 +    point
 +        .iter()
 +        .rev()
@@ -3832,6 +3876,21 @@ index 5d3acf5..8092dbc 100644
      ) {
          for (o, row) in out.iter_mut().zip(rows) {
              *o = self.fold_row(row);
+diff --git a/flock/src/zerocheck/mod.rs b/flock/src/zerocheck/mod.rs
+index 2548f5d..ac4c3b9 100644
+--- a/flock/src/zerocheck/mod.rs
++++ b/flock/src/zerocheck/mod.rs
+@@ -40,8 +40,8 @@ use p3_multilinear_util::point::Point;
+ use serde::{Deserialize, Serialize};
+ use thiserror::Error;
+ 
+-pub use self::prover::prove;
+-pub use self::verifier::verify;
++pub use self::prover::{prove, prove_masked};
++pub use self::verifier::{verify, verify_masked};
+ use crate::point::QuirkyPoint;
+ use crate::skip::K_SKIP;
+ use crate::{Challenge, Val};
 diff --git a/flock/src/zerocheck/multilinear/mod.rs b/flock/src/zerocheck/multilinear/mod.rs
 index 79df5c4..21b000e 100644
 --- a/flock/src/zerocheck/multilinear/mod.rs
@@ -4403,7 +4462,7 @@ index e2e6b31..f8c4658 100644
              }
          }
 diff --git a/flock/src/zerocheck/prover.rs b/flock/src/zerocheck/prover.rs
-index b43199e..ba230bf 100644
+index b43199e..122d7b4 100644
 --- a/flock/src/zerocheck/prover.rs
 +++ b/flock/src/zerocheck/prover.rs
 @@ -3,7 +3,7 @@
@@ -4543,6 +4602,67 @@ index b43199e..ba230bf 100644
          let mut folded = self.folded.expect("every prover stores its tables");
          let [a, b, _] = &mut folded.t;
          for &rho in &folded.pending {
+@@ -220,6 +220,26 @@ pub fn prove<C>(
+     pow_bits: usize,
+     challenger: &mut C,
+ ) -> (ZerocheckProof, ZerocheckClaims)
++where
++    C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
++{
++    prove_masked(batch, witness, &[], pow_bits, challenger)
++}
++
++/// [`prove`], with `mask` added to what it sends: 64 values for round 1, then two for each round.
++///
++/// The claims are the plain ones; the verifier is left with the mask's sum at its challenges to account for.
++///
++/// # Panics
++///
++/// The mask is neither empty nor one value for each value sent.
++pub fn prove_masked<C>(
++    batch: &Batch<'_>,
++    witness: &Witness,
++    mask: &[Poly320],
++    pow_bits: usize,
++    challenger: &mut C,
++) -> (ZerocheckProof, ZerocheckClaims)
+ where
+     C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
+ {
+@@ -245,7 +265,15 @@ where
+ 
+     // Phase 2: round 1 on the coset, and the skip challenge.
+     let lde = SkipLde::new();
+-    let round1 = info_span!("round 1").in_scope(|| round1_message(a, b, m, &r, &lde, &padding));
++    assert!(mask.is_empty() || mask.len() == SKIP_SIZE + 2 * r.len(), "one mask value for each value sent");
++    let masked = |values: &mut [Poly320], at: usize| {
++        if !mask.is_empty() {
++            values.iter_mut().zip(&mask[at..]).for_each(|(v, &m)| *v += m);
++        }
++    };
++    let plain = info_span!("round 1").in_scope(|| round1_message(a, b, m, &r, &lde, &padding));
++    let mut round1 = plain.clone();
++    masked(&mut round1, 0);
+     let (z, round1_pow) = transcript.round1(&round1);
+ 
+     // Phase 3: the multilinear rounds, from round 1's value at the skip challenge.
+@@ -254,12 +282,13 @@ where
+         padding,
+         &r,
+         lagrange_weights(z, SKIP_SIZE),
+-        round1_at(z, &round1),
++        round1_at(z, &plain),
+     );
+     let span = info_span!("rounds").entered();
+     let rounds = (0..r.len())
+-        .map(|_| {
+-            let coeffs = prover.round();
++        .map(|j| {
++            let mut coeffs = prover.round();
++            masked(&mut coeffs, SKIP_SIZE + 2 * j);
+             let (chi, pow) = transcript.round(&coeffs);
+             prover.bind(chi);
+             ZerocheckRound { coeffs, pow }
 diff --git a/flock/src/zerocheck/round1/convert/mod.rs b/flock/src/zerocheck/round1/convert/mod.rs
 index 2cffaf8..38aa00a 100644
 --- a/flock/src/zerocheck/round1/convert/mod.rs
@@ -5094,7 +5214,7 @@ index ad35f93..741729b 100644
              shape.n_outer(),
              |_, _| true,
 diff --git a/flock/src/zerocheck/verifier.rs b/flock/src/zerocheck/verifier.rs
-index c520efe..5535123 100644
+index c520efe..6fad4a9 100644
 --- a/flock/src/zerocheck/verifier.rs
 +++ b/flock/src/zerocheck/verifier.rs
 @@ -2,7 +2,7 @@
@@ -5106,8 +5226,71 @@ index c520efe..5535123 100644
  use p3_challenger::{CanObserve, CanSample, GrindingChallenger};
  
  use super::fixed::eq_coordinates;
-@@ -72,7 +72,7 @@ where
+@@ -10,7 +10,9 @@ use super::transcript::{VerifierTranscript, ZerocheckShape};
+ use super::{ZerocheckClaims, ZerocheckError, ZerocheckProof};
+ use crate::Batch;
+ use crate::point::QuirkyPoint;
+-use crate::skip::{SKIP_SIZE, round1_at};
++use p3_field::PrimeCharacteristicRing;
++
++use crate::skip::{SKIP_SIZE, lagrange_weights, round1_at};
+ 
+ /// Replay a batch's zerocheck down to its claims.
+ ///
+@@ -26,6 +28,27 @@ pub fn verify<C>(
+     pow_bits: usize,
+     challenger: &mut C,
+ ) -> Result<ZerocheckClaims, ZerocheckError>
++where
++    C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
++{
++    let (claims, rest, _) = verify_masked(batch, proof, pow_bits, challenger)?;
++    if rest == Poly320::ZERO { Ok(claims) } else { Err(ZerocheckError::TerminalMismatch) }
++}
++
++/// Replay a masked zerocheck: the claims, what the evaluations leave of the final claim, and the weight of each
++/// mask value in it.
++///
++/// The proof holds when the mask's values, weighed so, sum to what is left: the caller must show that.
++///
++/// # Errors
++///
++/// A message has the wrong length, or a grinding witness is wrong.
++pub fn verify_masked<C>(
++    batch: &Batch<'_>,
++    proof: &ZerocheckProof,
++    pow_bits: usize,
++    challenger: &mut C,
++) -> Result<(ZerocheckClaims, Poly320, Vec<Poly320>), ZerocheckError>
+ where
+     C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
+ {
+@@ -45,9 +68,9 @@ where
+     }
+     let mut transcript = VerifierTranscript::new(challenger, shape);
+     match replay(&mut transcript, proof) {
+-        Ok(claims) => {
++        Ok(out) => {
+             transcript.finish(&proof.evals);
+-            Ok(claims)
++            Ok(out)
+         }
+         Err(e) => {
+             transcript.abort();
+@@ -60,7 +83,7 @@ where
+ fn replay<C>(
+     transcript: &mut VerifierTranscript<'_, C>,
+     proof: &ZerocheckProof,
+-) -> Result<ZerocheckClaims, ZerocheckError>
++) -> Result<(ZerocheckClaims, Poly320, Vec<Poly320>), ZerocheckError>
+ where
+     C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
+ {
+@@ -70,27 +93,27 @@ where
+     // Phase 2: round 1, known on `Lambda` and zero on `S`, at the skip challenge.
+     let z = transcript.round1(&proof.round1, proof.round1_pow)?;
      let mut claim = round1_at(z, &proof.round1);
++    let mut weights = lagrange_weights(z, 2 * SKIP_SIZE).split_off(SKIP_SIZE);
  
      // Phase 3: each round's constant from `(1 + r) G(0) + r G(1) = claim`, then its challenge.
 -    let mut rest: Vec<Poly192> = Vec::with_capacity(r.len());
@@ -5115,6 +5298,29 @@ index c520efe..5535123 100644
      for (&r_eq, round) in r.iter().zip(&proof.rounds) {
          let [c1, c2] = round.coeffs;
          let c0 = claim + r_eq * (c1 + c2);
+         let chi = transcript.round(&round.coeffs, round.pow)?;
+         claim = c0 + chi * (c1 + chi * c2);
++        weights.extend([chi + r_eq, chi.square() + r_eq]);
+         rest.push(chi);
+     }
+ 
+-    // Phase 4: the evaluations must reproduce the final claim.
++    // Phase 4: the evaluations must reproduce the final claim, less the mask's part.
+     let [a, b, c] = proof.evals;
+-    if a * b + c != claim {
+-        return Err(ZerocheckError::TerminalMismatch);
+-    }
+     rest.reverse();
+-    Ok(ZerocheckClaims {
++    let claims = ZerocheckClaims {
+         point: QuirkyPoint { skip: z, rest },
+         a,
+         b,
+         c,
+-    })
++    };
++    Ok((claims, a * b + c + claim, weights))
+ }
 diff --git a/keccak-air/Cargo.toml b/keccak-air/Cargo.toml
 index 57bdcf9..47ff288 100644
 --- a/keccak-air/Cargo.toml

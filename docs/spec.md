@@ -496,6 +496,35 @@ it shows nothing until the pool runs short, and until then the forger can take o
 - Limit of all three: a forger need not leave the pool. Forged notes can be paid to someone inside it, in a
   swap for another coin, and the loss then falls on whoever leaves last. The fund above is for that.
 
+#### The pool schedule, as it could work (proposed 2026-12-09, provisional, not built)
+
+Not settled before this note; nothing here is measured. It waits on the merged proof.
+
+- A period of 4 weeks (8,064 blocks), not one week. A new pool opens at each period's first block. Shorter
+  periods find a forgery sooner and cost every holder a payment and a fee more often.
+- Three pools are in use at once: the newest takes every new note; the one before still pays, to itself or to
+  the newest; older ones only move out. No pool ever closes, so a wallet that was away loses nothing: its
+  first act is to move.
+- A wallet pays only from the two newest pools, and every payment's outputs are in the newest. Coins in use so
+  move in the course of paying, at no cost beyond the payment; only coins at rest need a move of their own.
+- A move shows its amount (see "Proof versions"). To make that say little: the wallet moves each note alone,
+  at a time drawn at random over the period, never with a payment, and first joins or splits notes inside the
+  old pool so the amounts moved are not the ones it was paid. A payment from the old pool to the newest would
+  show the payment's whole amount; the wallet moves first and pays after. Fixed amounts (powers of two) would
+  show less still and cost ten to twenty moves a wallet; not proposed.
+- Moves get a share of each block they cannot be crowded out of (a quarter, say), so a rush of payments
+  cannot stop the audit. After the merged proof a period holds 30 million payments and a million notes at
+  rest are 3 percent of it.
+- The alarm. A pool three periods old should hold only what was lost or forgotten. Nodes show each old pool's
+  balance and how it falls; a spend that would take a pool below zero is already invalid and is the proof of
+  a forgery.
+- What it does not give. A forger who moves forged coins on to the newest pool before the honest holders do
+  is paid in full, and the shortfall falls on whoever moves last: the schedule sets how soon that shows (at
+  most three periods), not who loses. Coins nobody will ever move (lost wallets) hide a forgery of up to
+  their sum in each pool. And every pool on the same code has the same bug.
+- Open: whether the move is a rule (old pools refuse payments after two periods, as above) or only a wallet's
+  habit; the fee of a move; the length of the period.
+
 ### Tracing counterfeit coins
 
 Added 2026-12-08 at the owner's wish (read as counterfeit coins; a key cannot be counterfeited, see the last
@@ -743,4 +772,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | The owner tag holds `nk_cm = hash(nk_cm, nk)` where it held `nk`, and the anchor window stays 200 blocks (provisional, chosen without the owner, who asked for instant payments) | A channel's payer must check that the locked note's tag holds their key without being able to spend it. Cost: one more permutation in every proof's shared part (21 for 20), no change in proof size or shape; every earlier test chain is void |
 | 2026-12-08 | Instant payments are channels in the transparent pool first: a shared address two keys sign for, or the payer alone from a height (provisional consensus rule; the owner's direction) | Opening and closing need no proof, about 130 closes fit a block where 10 shielded transactions do, a payment never runs out, and it is safe without the signature check the proof still lacks. Cost: the channel's size, timing and final split are public; a transparent input is one byte longer |
 | 2026-12-09 | Insurance, if any, is a fund outside the coin run by an independent foundation (the owner's choice); a delay and throttle on leaving the pool, software that stops after about 90 days, and a new pool on a schedule are proposed, none built | The owner asked how a young proof system on a chain nobody commands gets fixed in time. Weekly forced updates are not proposed: no release can be reviewed in a week. The pool schedule waits on capacity: 20,000 payments a week today |
+| 2026-12-09 | A pool schedule is sketched: a new pool every 4 weeks, three in use, payments land in the newest, notes at rest move alone at random times (provisional, proposed without the owner's word on any number) | The owner asked how to move pools in the best way. Coins in use move by being paid; only coins at rest need a move. It bounds how soon a forgery shows, not who loses |
 | 2026-12-09 | The binary prover hides by a free random word beside every circuit word inside the witness, the side set by the word's top index bit, and a mask region of 2,048 words (`zero-knowledge-binary.md`; provisional, chosen without the owner) | A pad outside the circuit left the lincheck and the opened cells showing the witness. Measured on small instances: nothing outside in any section, under three conditions (first fold of 4 or more, instances of 8 leaves or more, three random words a mask word). Not proven, not reviewed. Cost: 75 to 80 KiB and twice the proving time |

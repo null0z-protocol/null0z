@@ -12,7 +12,7 @@ The node takes about 265 MB of memory and only the processor time nothing else w
 The window shows the node's log: each block mined, and every ten seconds the hash rate, the height, the
 difficulty, the transactions waiting and the peers. Type a letter and Enter: `b` balance, `a` my address, `p`
 pay, `s` sent, `r` received, `q` stop and close. Everything it keeps is in
-the directory `data`; `data\words` is the 24 words in plain text, so keep a copy and let nobody read it. The rest
+the directory `data`; `data\words` is the wallet's seed sealed under the passphrase you chose at the first start (a words file from an earlier version holds the 24 words in plain text until you type `l`). Write the 24 words down when they are shown: the passphrase only opens this file, and the words alone recover the coins. The rest
 of this page is the same things by hand.
 
 To join other computers, write their addresses in the file `data\peers`, one a line (`192.168.1.20:18444`), and

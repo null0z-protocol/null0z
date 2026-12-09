@@ -13,6 +13,9 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use p3_binary_field::{Poly64, Poly320};
+use p3_challenger::CanObserve;
+use p3_sumcheck::strategy::Basis;
+use p3_sumcheck::transcript::SumcheckShape;
 
 use super::Gadget;
 use super::keccak_rounds::KeccakRounds;
@@ -27,6 +30,26 @@ use crate::wiring::Link;
 
 /// The lanes of a run's fingerprint.
 pub const SEED: usize = 15;
+
+/// The fingerprint of a run of `rounds` rounds, as the library seeds it.
+///
+/// # Panics
+///
+/// The library's fingerprint is not of [`SEED`] lanes.
+#[must_use]
+pub fn seed(rounds: usize) -> [u64; SEED] {
+    struct Seen(Vec<u64>);
+    impl CanObserve<Poly64> for Seen {
+        fn observe(&mut self, lane: Poly64) {
+            self.0.push(lane.to_bits());
+        }
+    }
+    let mut seen = Seen(Vec::new());
+    SumcheckShape::new(rounds, 0, Basis::Evaluation)
+        .domain_separator::<Poly64, Poly320>()
+        .seed(&mut seen);
+    seen.0.try_into().expect("the fingerprint's lanes")
+}
 
 /// The bytes a round's hash takes: the transcript's state, then the two messages.
 const PARTS: [usize; 3] = [8 * DIGEST, 8 * LIMBS, 8 * LIMBS];

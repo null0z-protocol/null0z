@@ -1093,3 +1093,31 @@ path each, so the merger rebuilds each row's path from the shared proof; nothing
 v[2i] + x (v[2i] + v[2i+1])`, last coordinate first), then the claim equal to the weights' value by it.
 Equal to the library's `eval_ext` for 5 variables and 1; a wrong claim breaks a link. (2^20, 373,248)
 products for the spend's 5 variables.
+
+### The opening joined (2026-12-09)
+
+`gadgets/joined.rs`: every step in the verifier's order in one layout, joined by links: the transcript's
+state from step to step; the root a round binds to the next round's rows; each round's rows folded at the
+folds before it, reversed; each round's weights at all the folds after it, reversed; the claim of a run of
+folds from the claim before plus the round's sum; the closing check's claim from the last folds, its
+polynomial from the last round, and its weights the sum of every round's and the first constraint's.
+
+Left free, for what comes before the opening to bind: the transcript's state and the claim the first folds
+start from, the first commitment's root, and the first constraint's weights at the folding point.
+
+The witness runs the transcript twice: a round's weights are taken at challenges drawn after it, so the
+first run learns them and the second fills the copies.
+
+Tested beside the library's own steps taken by hand in the order of `WhirVerifier::replay`, on one
+transcript, with two real commitments (one round, a last round, three runs of folds): `verify_rounds` for
+each run, the challenger for roots, points, answers, grinds and indices, a `Constraint` for the round with
+`combine_evals` into the claim, `VariableOrder::Suffix.eval_constraints_poly` over all the challenges for
+the weights, `eval_ext` for the polynomial sent. The circuit gives the same challenges, the same claim,
+the same weights, the same state after, and the product closes; other weights for the first constraint
+break a link whichever witness is given. (2^25, 12,881,920) products.
+
+It is not yet the real verifier run on a real proof: the steps were ordered by my reading of its code, and
+the second commitment's rows are all one value so that an honest last round exists without a prover.
+
+**The spend's opening as one circuit**: 2^31 bits (2.15 x 10^9), 824,442,880 products, all but the first
+constraint. This is the built size the earlier sum of rounds (1.88 x 10^9) stood for.

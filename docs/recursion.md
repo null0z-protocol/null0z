@@ -1028,5 +1028,11 @@ rows gives the same sum into the claim (`combine_evals`) and the same weights at
 (`eval_constraints_poly`). With what the transcript and the proof give fixed, the round holds; either sum
 changed, or another answer, breaks a link.
 
-Still free in a round, to be bound when the rounds are joined: the round's challenge (read from the lanes
-the indices left), its point and the folding point (the folds' challenges), and the claim the sum goes into.
+**The round's challenge is bound.** It is the next element the transcript gives after the indices: the
+lanes the draws left, from the last down, bytes turned; when fewer than five are left the state is hashed
+(one more permutation) and the rest come from the end of the new state. Eleven rows after the grind leave
+four lanes, so the test's challenge lies across two states; it equals the verifier's challenger's sample,
+and the state the circuit leaves gives the challenger's next draw.
+
+Still free in a round, to be bound when the rounds are joined: its point and the folding point (the folds'
+challenges), and the claim the sum goes into.

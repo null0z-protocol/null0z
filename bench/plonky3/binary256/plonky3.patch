@@ -4597,10 +4597,10 @@ index 0000000..e999759
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..ccb051c 100644
+index 4fa6cf8..2c22644 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,11 +3,35 @@
+@@ -3,11 +3,37 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -4622,10 +4622,12 @@ index 4fa6cf8..ccb051c 100644
 +pub mod mul320;
 +pub mod mul64;
 +pub mod opened;
++pub mod outside;
 +pub mod payment;
 +pub mod query;
 +pub mod rounds;
  mod rows;
++pub mod sent;
  pub mod sha256;
 +pub mod sha512;
 +pub mod shadow;
@@ -5585,6 +5587,204 @@ index 0000000..30d5584
 +    let (more, levels, root) = merkle::rows(piece, &path, &PLAIN);
 +    rounds.extend(more);
 +    (rounds, levels, root)
++}
+diff --git a/flock/src/gadgets/outside.rs b/flock/src/gadgets/outside.rs
+new file mode 100644
+index 0000000..240f240
+--- /dev/null
++++ b/flock/src/gadgets/outside.rs
+@@ -0,0 +1,192 @@
++//! The weight of an out-of-domain point at the opening's folding point: what who checks an opening works out
++//! at the end for the one value a round's commitment is asked outside its domain (the coin's
++//! `docs/recursion.md`, "The opening").
++//!
++//! The transcript gives one element `x`; the point is its squarings, the last coordinate `x` itself. With `r`
++//! the folding point:
++//!
++//! ```text
++//!     p[n-1] = x,  p[i-1] = p[i]^2
++//!     weight = the product over the coordinates of 1 + p + r
++//! ```
++//!
++//! A squaring and a factor are each a product in `GF(2^320)`, thirteen in `GF(2^64)` ([`rounds::product`]).
++//!
++//! One point is one instance. The element, the folding point and the weight are left free.
++
++use alloc::vec;
++use alloc::vec::Vec;
++use core::ops::Range;
++
++use p3_binary_field::{Poly64, Poly320};
++use p3_field::PrimeCharacteristicRing;
++
++use super::Gadget;
++use super::mul64::Mul64;
++use super::rounds::{self, Hold, LIMBS};
++use crate::Witness;
++use crate::circuit::{Circuit, Part};
++use crate::wiring::Link;
++
++/// The products in `GF(2^64)` of a whole product.
++const WHOLE: usize = 13;
++
++/// The copies of [`Mul64`] a point of `variables` coordinates takes, and the elements held: the element, the
++/// folding point's coordinates, the weight, and a one.
++///
++/// # Panics
++///
++/// There is no coordinate.
++pub(super) const fn copies(variables: usize) -> [usize; 2] {
++    assert!(variables > 0, "a coordinate");
++    [WHOLE * 2 * (variables - 1), variables + 3]
++}
++
++/// The circuit of an out-of-domain point of `variables` coordinates weighed: the products, then the elements
++/// held.
++///
++/// # Panics
++///
++/// There is no coordinate.
++#[must_use]
++pub fn circuit(variables: usize) -> Circuit {
++    let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
++    let [products, held] = copies(variables);
++    Circuit::composite(vec![
++        (Mul64::circuit(), log(products.max(1))),
++        (Hold::circuit(), log(held)),
++    ])
++}
++
++/// The words of a weight's free values.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Words {
++    /// The element the transcript gave.
++    pub element: Range<usize>,
++    /// Each coordinate of the folding point.
++    pub at: Vec<Range<usize>>,
++    /// The weight.
++    pub weight: Range<usize>,
++}
++
++/// Where the free values of an out-of-domain point of `variables` coordinates weighed are.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s.
++#[must_use]
++pub fn words(circuit: &Circuit, variables: usize) -> Words {
++    words_at(&circuit.parts()[1], variables)
++}
++
++/// [`words`] of a point whose held elements are this part's first copies.
++pub(super) fn words_at(held: &Part, variables: usize) -> Words {
++    let element = |copy: usize| held.word(copy, 0)..held.word(copy, LIMBS);
++    Words {
++        element: element(0),
++        at: (1..=variables).map(element).collect(),
++        weight: element(variables + 1),
++    }
++}
++
++/// The links of an out-of-domain point of `variables` coordinates weighed, an instance at `slot` of a block.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s.
++#[must_use]
++pub fn links(circuit: &Circuit, slot: usize, variables: usize) -> Vec<Link> {
++    links_at([&circuit.parts()[0], &circuit.parts()[1]], slot, variables)
++}
++
++/// [`links`] of a point whose products and held elements are these parts' first copies.
++pub(super) fn links_at([products, held]: [&Part; 2], slot: usize, variables: usize) -> Vec<Link> {
++    let free = words_at(held, variables);
++    let one = held.word(variables + 2, 0)..held.word(variables + 2, LIMBS);
++    let fixed = one.clone().zip([1, 0, 0, 0, 0]);
++    let mut links: Vec<Link> = fixed
++        .map(|(word, limb)| Link::fixed((slot, word), limb))
++        .collect();
++    let (one, mut coordinate, mut at) = (rounds::held(&one), rounds::held(&free.element), 0);
++    let mut weight = None;
++    // From the last coordinate, the element itself, back to the first.
++    for r in free.at.iter().rev() {
++        let factor = rounds::sum(&[&one, &coordinate, &rounds::held(r)]);
++        weight = Some(match weight {
++            None => factor,
++            Some(so_far) => {
++                at += 2 * WHOLE;
++                coordinate = rounds::product(
++                    &mut links,
++                    slot,
++                    products,
++                    at - 2 * WHOLE,
++                    [&coordinate, &coordinate],
++                );
++                let factor = rounds::sum(&[&one, &coordinate, &rounds::held(r)]);
++                rounds::product(&mut links, slot, products, at - WHOLE, [&so_far, &factor])
++            }
++        });
++    }
++    let end = rounds::sum(&[&weight.expect("a coordinate"), &rounds::held(&free.weight)]);
++    links.extend(end.into_iter().map(|words| rounds::zero(slot, words)));
++    links
++}
++
++/// The witness of the point of `element` weighed at `at`, and its weight.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s of this point.
++#[must_use]
++pub fn witness(
++    circuit: &Circuit,
++    element: [u64; LIMBS],
++    at: &[[u64; LIMBS]],
++) -> (Witness, [u64; LIMBS]) {
++    let (products, held): (&Part, &Part) = (&circuit.parts()[0], &circuit.parts()[1]);
++    let (mut rows, holds, weight) = rows(element, at);
++    rows.resize(rows.len().max(1), Mul64::default());
++    let made = [
++        Mul64::witness(products.kind(), products.log_copies(), &rows, &rows[0]),
++        Hold::witness(held.kind(), held.log_copies(), &holds, &holds[0]),
++    ];
++    (Witness::composite(circuit, &made), weight)
++}
++
++/// The products and the held elements of the point of `element` weighed at `at`, and its weight.
++///
++/// # Panics
++///
++/// There is no coordinate.
++pub(super) fn rows(
++    element: [u64; LIMBS],
++    at: &[[u64; LIMBS]],
++) -> (Vec<Mul64>, Vec<Hold>, [u64; LIMBS]) {
++    let of = |limbs: [u64; LIMBS]| Poly320::new(limbs.map(Poly64::new));
++    let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
++    let mut rows = Vec::new();
++    let mut product = |x: Poly320, y: Poly320| {
++        rows.extend_from_slice(&Mul64::instances(limbs(x), limbs(y))[..WHOLE]);
++        x * y
++    };
++    let (mut coordinate, mut weight) = (of(element), None);
++    for &r in at.iter().rev() {
++        weight = Some(match weight {
++            None => Poly320::ONE + coordinate + of(r),
++            Some(so_far) => {
++                coordinate = product(coordinate, coordinate);
++                product(so_far, Poly320::ONE + coordinate + of(r))
++            }
++        });
++    }
++    let weight = limbs(weight.expect("a coordinate"));
++    let one = [1, 0, 0, 0, 0];
++    let holds = [&element]
++        .into_iter()
++        .chain(at)
++        .chain([&weight, &one])
++        .map(|&of| Hold(of))
++        .collect();
++    (rows, holds, weight)
 +}
 diff --git a/flock/src/gadgets/payment.rs b/flock/src/gadgets/payment.rs
 new file mode 100644
@@ -7407,6 +7607,195 @@ index 0000000..a2e8e53
 +    };
 +    (Witness::composite(circuit, &ordered), ran)
 +}
+diff --git a/flock/src/gadgets/sent.rs b/flock/src/gadgets/sent.rs
+new file mode 100644
+index 0000000..d394444
+--- /dev/null
++++ b/flock/src/gadgets/sent.rs
+@@ -0,0 +1,183 @@
++//! The polynomial an opening sends whole at its end, worked out at the point a row stands for: what who
++//! checks an opening does for each row of the last round, whose folded value it must equal (the coin's
++//! `docs/recursion.md`, "The opening").
++//!
++//! The polynomial is sent as `2^n` elements of `GF(2^320)` and the point ([`stands`](super::stands)) has `n`
++//! coordinates in `GF(2^64)`. The last coordinate takes neighbours first:
++//!
++//! ```text
++//!     v'[i] = v[2i] + x v[2i + 1]
++//! ```
++//!
++//! An element by a coordinate is five products in `GF(2^64)`, a limb each. The sums are links.
++//!
++//! One point is one instance. The elements, the point and the value are left free.
++
++use alloc::vec;
++use alloc::vec::Vec;
++use core::ops::Range;
++
++use p3_binary_field::{Poly64, Poly320};
++
++use super::Gadget;
++use super::mul64::Mul64;
++use super::rounds::{self, Element, Hold, LIMBS};
++use crate::Witness;
++use crate::circuit::{Circuit, Part, Port};
++use crate::wiring::Link;
++
++/// The copies of [`Mul64`] a polynomial of `variables` variables takes at one point, and the elements held:
++/// the polynomial's, and the value.
++///
++/// # Panics
++///
++/// There is no variable.
++pub(super) const fn copies(variables: usize) -> [usize; 2] {
++    assert!(variables > 0, "a variable");
++    [LIMBS * ((1 << variables) - 1), (1 << variables) + 1]
++}
++
++/// The circuit of a polynomial of `variables` variables at one point: the products, then the elements held.
++///
++/// # Panics
++///
++/// There is no variable.
++#[must_use]
++pub fn circuit(variables: usize) -> Circuit {
++    let log = |copies: usize| copies.next_power_of_two().ilog2() as usize;
++    let [products, held] = copies(variables);
++    Circuit::composite(vec![
++        (Mul64::circuit(), log(products)),
++        (Hold::circuit(), log(held)),
++    ])
++}
++
++/// The words of the free values.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Words {
++    /// Each element of the polynomial.
++    pub sent: Vec<Range<usize>>,
++    /// Each coordinate of the point, a word.
++    pub point: Vec<usize>,
++    /// The polynomial's value at the point.
++    pub value: Range<usize>,
++}
++
++/// Where the free values of a polynomial of `variables` variables at one point are.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s.
++#[must_use]
++pub fn words(circuit: &Circuit, variables: usize) -> Words {
++    words_at([&circuit.parts()[0], &circuit.parts()[1]], variables)
++}
++
++/// The word of port `port` of copy `copy` of the products.
++fn word(products: &Part, copy: usize, port: Port) -> usize {
++    products.word(copy, products.kind().port(port).expect("a product").start)
++}
++
++/// The first of the products that coordinate `coordinate` takes: the last coordinate's are first.
++const fn first(variables: usize, coordinate: usize) -> usize {
++    LIMBS * ((1 << variables) - (2 << coordinate))
++}
++
++/// [`words`] of a point whose products and held elements are these parts' first copies.
++pub(super) fn words_at([products, held]: [&Part; 2], variables: usize) -> Words {
++    let element = |copy: usize| held.word(copy, 0)..held.word(copy, LIMBS);
++    Words {
++        sent: (0..1 << variables).map(element).collect(),
++        point: (0..variables)
++            .map(|j| word(products, first(variables, j), Port::Input(1)))
++            .collect(),
++        value: element(1 << variables),
++    }
++}
++
++/// The links of a polynomial of `variables` variables at one point, an instance at `slot` of a block.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s.
++#[must_use]
++pub fn links(circuit: &Circuit, slot: usize, variables: usize) -> Vec<Link> {
++    links_at([&circuit.parts()[0], &circuit.parts()[1]], slot, variables)
++}
++
++/// [`links`] of a point whose products and held elements are these parts' first copies.
++pub(super) fn links_at([products, held]: [&Part; 2], slot: usize, variables: usize) -> Vec<Link> {
++    let free = words_at([products, held], variables);
++    let mut links = Vec::new();
++    let mut values: Vec<Element> = free.sent.iter().map(rounds::held).collect();
++    for (j, &x) in free.point.iter().enumerate().rev() {
++        let mut at = first(variables, j);
++        values = (values.chunks(2))
++            .map(|pair| {
++                let by: Element = (0..LIMBS)
++                    .map(|limb| vec![word(products, at + limb, Port::Output(0))])
++                    .collect();
++                for limb in 0..LIMBS {
++                    let factor = pair[1][limb].iter().copied().chain([word(
++                        products,
++                        at + limb,
++                        Port::Input(0),
++                    )]);
++                    links.push(rounds::zero(slot, factor.collect()));
++                    let own = word(products, at + limb, Port::Input(1));
++                    links.extend((own != x).then(|| Link::equal((slot, x), (slot, own))));
++                }
++                at += LIMBS;
++                rounds::sum(&[&pair[0], &by])
++            })
++            .collect();
++    }
++    let end = rounds::sum(&[&values[0], &rounds::held(&free.value)]);
++    links.extend(end.into_iter().map(|words| rounds::zero(slot, words)));
++    links
++}
++
++/// The witness of the polynomial `sent` at `point`, and its value there.
++///
++/// # Panics
++///
++/// The circuit is not [`circuit`]'s of this polynomial, or it is not of `2^point.len()` elements.
++#[must_use]
++pub fn witness(circuit: &Circuit, sent: &[[u64; LIMBS]], point: &[u64]) -> (Witness, [u64; LIMBS]) {
++    let (products, held): (&Part, &Part) = (&circuit.parts()[0], &circuit.parts()[1]);
++    let (rows, holds, value) = rows(sent, point);
++    let made = [
++        Mul64::witness(products.kind(), products.log_copies(), &rows, &rows[0]),
++        Hold::witness(held.kind(), held.log_copies(), &holds, &holds[0]),
++    ];
++    (Witness::composite(circuit, &made), value)
++}
++
++/// The products and the held elements of the polynomial `sent` at `point`, and its value there.
++///
++/// # Panics
++///
++/// The polynomial is not of `2^point.len()` elements.
++pub(super) fn rows(sent: &[[u64; LIMBS]], point: &[u64]) -> (Vec<Mul64>, Vec<Hold>, [u64; LIMBS]) {
++    assert_eq!(sent.len(), 1 << point.len(), "an element for each corner");
++    let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
++    let mut rows = Vec::new();
++    let mut values: Vec<Poly320> = sent
++        .iter()
++        .map(|&of| Poly320::new(of.map(Poly64::new)))
++        .collect();
++    for &x in point.iter().rev() {
++        values = (values.chunks(2))
++            .map(|pair| {
++                rows.extend(limbs(pair[1]).map(|limb| Mul64(limb, x)));
++                pair[0] + pair[1] * Poly64::new(x)
++            })
++            .collect();
++    }
++    let value = limbs(values[0]);
++    (
++        rows,
++        sent.iter().chain([&value]).map(|&of| Hold(of)).collect(),
++        value,
++    )
++}
 diff --git a/flock/src/gadgets/sha512.rs b/flock/src/gadgets/sha512.rs
 new file mode 100644
 index 0000000..1cf4ed1
@@ -8751,7 +9140,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..20cb750 100644
+index 559d41f..396bb23 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -8855,7 +9244,7 @@ index 559d41f..20cb750 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,2341 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,2452 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -11196,6 +11585,117 @@ index 559d41f..20cb750 100644
 +    }
 +    let circuit = combine::circuit(266, 2);
 +    assert_eq!((circuit.k_log(), circuit.num_ands()), (23, 2_985_984));
++}
++
++/// An out-of-domain point's weight by the circuit is the one the opening's verifier gives it.
++#[test]
++fn an_out_of_domain_point_is_weighed_as_the_verifier_weighs_it() {
++    use p3_binary_field::{Poly64, Poly320};
++    use p3_field::PrimeCharacteristicRing;
++    use p3_multilinear_util::point::Point;
++    use p3_sumcheck::constraints::statement::EqStatement;
++
++    use super::outside;
++    use super::rounds::LIMBS;
++    use crate::Wiring;
++    use crate::wiring::Link;
++
++    let mut rng = SmallRng::seed_from_u64(0x00D);
++    let of = |limbs: [u64; LIMBS]| Poly320::new(limbs.map(Poly64::new));
++    // The next polynomials of the spend's first and third rounds: 17 variables, and 9.
++    for variables in [17, 9] {
++        let element: [u64; LIMBS] = rng.random();
++        let at: Vec<[u64; LIMBS]> = (0..variables).map(|_| rng.random()).collect();
++        let mut statement = EqStatement::<Poly320>::initialize(variables);
++        statement.add_evaluated_constraint(
++            Point::expand_from_univariate(of(element), variables),
++            Poly320::ZERO,
++        );
++        let folding = Point::new(at.iter().map(|&x| of(x)).collect());
++        let expected: Vec<Poly320> = statement.weights_at(&folding).collect();
++        let expected = expected[0].coefficients().map(Poly64::to_bits);
++
++        let circuit = outside::circuit(variables);
++        let (witness, weight) = outside::witness(&circuit, element, &at);
++        assert_eq!(weight, expected);
++        let free = outside::words(&circuit, variables);
++        let fixed = |weight: [u64; LIMBS]| {
++            let mut links = outside::links(&circuit, 0, variables);
++            let given = (free.element.clone().zip(element))
++                .chain(
++                    free.at
++                        .iter()
++                        .flat_map(Clone::clone)
++                        .zip(at.iter().flatten().copied()),
++                )
++                .chain(free.weight.clone().zip(weight));
++            links.extend(given.map(|(word, value)| Link::fixed((0, word), value)));
++            Wiring::new(0, links)
++        };
++        let batch = Batch::new(&circuit, 0).unwrap();
++        assert!(fixed(expected).broken(&batch, witness.z()).is_none());
++        let mut other = expected;
++        other[0] ^= 2;
++        assert!(fixed(other).broken(&batch, witness.z()).is_some());
++    }
++    let circuit = outside::circuit(17);
++    assert_eq!((circuit.k_log(), circuit.num_ands()), (20, 373_248));
++}
++
++/// The polynomial sent at a row's point, by the circuit, is the value the opening's verifier holds the row to.
++#[test]
++fn the_polynomial_sent_is_worked_out_at_a_rows_point_as_the_verifier_does() {
++    use p3_binary_field::{Poly64, Poly320};
++    use p3_multilinear_util::point::Point;
++    use p3_multilinear_util::poly::Poly;
++    use p3_sumcheck::constraints::statement::SelectStatement;
++
++    use super::rounds::LIMBS;
++    use super::{sent, stands};
++    use crate::Wiring;
++    use crate::wiring::Link;
++
++    let mut rng = SmallRng::seed_from_u64(0x5E7);
++    // The spend's last round: indices of 13 bits, and a polynomial of 5 variables sent as 32 elements.
++    let (bits, variables) = (13, 5);
++    let polynomial: Vec<[u64; LIMBS]> = (0..1 << variables).map(|_| rng.random()).collect();
++    let point = stands::point(rng.random_range(0..1 << bits), variables);
++    let circuit = sent::circuit(variables);
++    let (witness, value) = sent::witness(&circuit, &polynomial, &point);
++    // The verifier's statement of that point holds on the polynomial at this value, and at no other.
++    let of = |limbs: [u64; LIMBS]| Poly320::new(limbs.map(Poly64::new));
++    let poly = Poly::new(polynomial.iter().map(|&x| of(x)).collect());
++    let holds = |value: [u64; LIMBS]| {
++        let mut statement = SelectStatement::<Poly64, Poly320>::initialize(variables);
++        statement.add_point_constraint(
++            Point::new(point.iter().map(|&x| Poly64::new(x)).collect()),
++            of(value),
++        );
++        statement.verify(&poly)
++    };
++    let mut other = value;
++    other[3] ^= 1 << 17;
++    assert!(holds(value) && !holds(other));
++
++    let free = sent::words(&circuit, variables);
++    let fixed = |value: [u64; LIMBS]| {
++        let mut links = sent::links(&circuit, 0, variables);
++        let given = (free
++            .sent
++            .iter()
++            .flat_map(Clone::clone)
++            .zip(polynomial.iter().flatten().copied()))
++        .chain(free.point.iter().copied().zip(point.iter().copied()))
++        .chain(free.value.clone().zip(value));
++        links.extend(given.map(|(word, value)| Link::fixed((0, word), value)));
++        Wiring::new(0, links)
++    };
++    let batch = Batch::new(&circuit, 0).unwrap();
++    assert!(fixed(value).broken(&batch, witness.z()).is_none());
++    assert!(fixed(other).broken(&batch, witness.z()).is_some());
++    let (elsewhere, _) = sent::witness(&circuit, &polynomial, &stands::point(7, variables));
++    assert!(fixed(value).broken(&batch, elsewhere.z()).is_some());
++    assert_eq!((circuit.k_log(), circuit.num_ands()), (19, 186_624));
 +}
 diff --git a/flock/src/gadgets/vectors/ml_dsa.txt b/flock/src/gadgets/vectors/ml_dsa.txt
 new file mode 100644

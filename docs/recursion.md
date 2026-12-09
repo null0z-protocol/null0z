@@ -924,5 +924,22 @@ the opening with its weights is still 1.88 x 10^9 bits with the last round's row
 million products where it was 697 million. A merge is then about 1.2 s by its bits; the products rose by
 a fifth, which the rate measured on other circuits does not separate out. Still a reckoning.
 
-Not yet joined: the out-of-domain points, the last round's rows against the polynomial sent, and the
-rounds to each other and to the sumchecks.
+### The out-of-domain point, and the polynomial sent (2026-12-09)
+
+`gadgets/outside.rs`: a round asks its commitment one value outside the domain. The transcript gives an
+element `x`, the point is its squarings (the last coordinate `x`), and its weight at the folding point is
+the product of `1 + p + r` over the coordinates: two whole products a coordinate after the first. It gives
+the verifier's own weight (`EqStatement::weights_at` of `Point::expand_from_univariate`) at 17 variables
+and at 9. At 17 it is 416 products in `GF(2^64)`, 2^20 bits padded: three of them in a spend are nothing
+beside the rows.
+
+`gadgets/sent.rs`: the last round has no next commitment. The polynomial is sent whole (32 elements for the
+spend) and each of the last 30 rows' folded values must be its value at the row's point,
+`v' = v[2i] + x v[2i+1]` from the last coordinate, an element by a word each: 155 products in `GF(2^64)` a
+row, 2^19 bits padded. The verifier's statement of the point holds on the polynomial at the circuit's value
+and at no other (`SelectStatement::verify`); another value or another point breaks a link.
+
+With these every kind of step the opening's verifier takes has its circuit. What is left for the opening
+is joining: the last round's rows with `sent`, the three out-of-domain weights into the rounds' weight
+sums, the rounds' sumchecks between them (the `rounds` circuit), the closing product
+`claim = weights x value`, and one transcript through all of it.

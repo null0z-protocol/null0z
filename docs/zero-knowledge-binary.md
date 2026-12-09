@@ -137,10 +137,44 @@ last values with the mask's sumcheck are full rank and inside. The lincheck's me
 the words beside the witness: all 32 other statements showed outside. The lincheck ends at the witness's own
 values at one point, a slice for each of the 64 bit places, and the commitment's random words are not in
 them. So random words inside the circuit are still needed, about 360 in a proof (320 for the slices, 40 for
-the rounds before), wherever they sit: the slices are sums over the whole witness. `gadgets/blind.rs` is that
+the rounds before). Where they sit matters (see below). `gadgets/blind.rs` is that
 part: sixteen copies, each with 384 random gates of each kind and 32 unread random words, 512 in all. A tree
-path of sixteen levels with these parts proves and verifies hidden (`hidden.rs`, its second test). The rank
-test with random words in the circuit and beside it together, and on the opening's sections, is running.
+path of sixteen levels with these parts proves and verifies hidden (`hidden.rs`, its second test). That
+test shows the part runs, not that it hides.
+
+### Where this stands: the opening and the lincheck are not hidden (measured 2026-12-08)
+
+Stated plainly, because the merged proof rests on it: **the binary prover is not zero knowledge yet, and the
+layouts tried so far do not make it so.** The small test (2^7 instances, level 4, fold 2, one challenge set)
+found:
+
+| What is shown | Pad at every other word (2x, as committed) | Pad at three words in four (4x, tried) |
+|---|---|---|
+| Zerocheck's last values, mask's sumcheck | inside | inside |
+| Opening: last cells | inside | inside |
+| Opening: cells of rounds 0, 1, 2 | outside, all 32 (rank 25,856 of 36,544) | outside, all 32 (rank 36,224 of 42,944) |
+| Lincheck rounds and slices, no pad in the circuit | outside, all 32 | not finished |
+| The same, 4 random words an instance in the circuit | outside, all 32 (rank 23,040 of 23,680) | not run |
+
+- **Cells.** A leaf shows each sub-polynomial of a residue class, and classes that fix the low index bit at the
+  witness's value hold no pad. Giving the pad both values of two index bits (the 4x layout: 640 KiB and 121 ms
+  for 128 permutations, 687 KiB and 186 ms for 256) raised the rank and still left every other statement
+  outside. It costs 45 KiB and is not kept; the code stays at 2x.
+- **Lincheck.** Random words in the circuit cover it only if they sit on both sides of every index bit its
+  rounds split on. Four words at the front of each instance leave it 640 bits short. Unused words cannot be made
+  random: their rows force them to zero (`Opening(FalseClaim)`, `Lincheck(FinalCheck)` when tried).
+
+Two ways on, neither built:
+
+1. Random words as unread inputs spread through every kind of part, on both values of every index bit. Cheap
+   to try for the lincheck; it does nothing for the cells.
+2. Mask the lincheck and the opening as the zerocheck is masked: a second committed random witness `s`, each
+   message sent as `m_z + rho * m_s`, the opening taken on `z + rho * s`. This is the standard way and covers
+   both, since no cell or message is then the witness's alone. It needs the lincheck's public and wiring terms
+   reworked and doubles the commitment; estimated near 700 KiB a proof, not measured.
+
+Until one of them passes the rank test at more than one size and is reviewed, the merged proof is a plan, and
+the coin's privacy rests on the prime-field proof in `crates/proof` (1.88 MB a payment, about 10 a block).
 
 Salted leaves are built (`--features salt`: the hiding tree with 256 random bits a leaf). Measured at level
 192, 16 threads:

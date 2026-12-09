@@ -9,7 +9,9 @@
 //! The part also holds the random words no gate reads that the lincheck needs (point 1): it ends at the witness's
 //! values at one point, a slice per bit, and the random words beside the witness in the commitment are not in
 //! those. They are 320 bits a bit place and the rounds before them 40 words more: the 512 words of
-//! `2^LOG_COPIES` parts cover both. A part is kept no larger than a tree node, the order a composite circuit wants.
+//! `2^LOG_COPIES` parts are enough in number. Not in place: the rank test shows the lincheck still outside unless the words sit on
+//! both sides of every index bit its rounds split on, which this part does not yet do. A part is kept no larger
+//! than a tree node, the order a composite circuit wants.
 
 use super::Gadget;
 use crate::circuit::{Builder, Circuit};

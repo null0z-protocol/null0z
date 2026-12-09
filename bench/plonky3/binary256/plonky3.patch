@@ -1404,6 +1404,186 @@ index 3fc892a..3c23ca7 100644
          other => panic!("unknown hash {other}"),
      }
  }
+diff --git a/flock/src/circuit/composite.rs b/flock/src/circuit/composite.rs
+new file mode 100644
+index 0000000..a1ebbce
+--- /dev/null
++++ b/flock/src/circuit/composite.rs
+@@ -0,0 +1,174 @@
++//! Composite circuits: copies of several kinds of small circuit in one instance, sharing one constant.
++//!
++//! The verifier walks each kind's gate list once, however many copies an instance holds.
++
++use alloc::vec;
++use alloc::vec::Vec;
++
++use p3_field::Field;
++
++use super::{Circuit, Gate, slot};
++
++/// One kind of circuit in a composite: `2^log_copies` copies side by side from an aligned offset.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Part {
++    /// The circuit every copy runs.
++    kind: Circuit,
++    /// Copies, as a power of two.
++    log_copies: usize,
++    /// Slot of the first copy's first bit.
++    offset: usize,
++}
++
++impl Part {
++    /// The circuit every copy runs.
++    #[must_use]
++    pub const fn kind(&self) -> &Circuit {
++        &self.kind
++    }
++
++    /// Copies, as a power of two.
++    #[must_use]
++    pub const fn log_copies(&self) -> usize {
++        self.log_copies
++    }
++
++    /// Word of the first copy's first bit.
++    #[must_use]
++    pub const fn first_word(&self) -> usize {
++        self.offset / 64
++    }
++
++    /// A word of one copy, as a word of the composite.
++    #[must_use]
++    pub const fn word(&self, copy: usize, word: usize) -> usize {
++        (self.offset + (copy << self.kind.k_log)) / 64 + word
++    }
++}
++
++impl Circuit {
++    /// One circuit of `2^log_copies` copies of each kind, the kinds side by side.
++    ///
++    /// The copies keep their slots but share the first copy's constant; their own constant slots stay zero.
++    /// The composite has no ports: its words are named through [`Part::word`] and bound by a wiring.
++    ///
++    /// # Panics
++    ///
++    /// - There is no kind, a kind is itself a composite, or the kinds are not in order of size, largest first.
++    #[must_use]
++    pub fn composite(kinds: Vec<(Self, usize)>) -> Self {
++        let mut parts = Vec::with_capacity(kinds.len());
++        let mut offset = 0usize;
++        for (kind, log_copies) in kinds {
++            assert!(kind.parts.is_empty(), "a kind is a plain circuit");
++            let bits = 1usize << (kind.k_log + log_copies);
++            assert_eq!(offset % bits, 0, "kinds in order of size, largest first");
++            parts.push(Part {
++                kind,
++                log_copies,
++                offset,
++            });
++            offset += bits;
++        }
++        let const_pos = parts.first().expect("at least one kind").kind.const_pos;
++
++        // Gate 0 is the shared constant; each copy's gates follow with their slots and wires moved.
++        let mut gates = vec![Gate::Free(slot(const_pos))];
++        for part in &parts {
++            let kind = &part.kind;
++            for copy in 0..1usize << part.log_copies {
++                let base = slot(part.offset + (copy << kind.k_log));
++                let mut wires: Vec<u32> = Vec::with_capacity(kind.gates.len());
++                for &gate in &kind.gates {
++                    let moved = match gate {
++                        Gate::Free(s) if s as usize == kind.const_pos => {
++                            wires.push(0);
++                            continue;
++                        }
++                        Gate::Free(s) => Gate::Free(base + s),
++                        Gate::Xor(x, y) => Gate::Xor(wires[x as usize], wires[y as usize]),
++                        Gate::And(x, y, s) => {
++                            Gate::And(wires[x as usize], wires[y as usize], base + s)
++                        }
++                        Gate::Copy(x, s) => Gate::Copy(wires[x as usize], base + s),
++                    };
++                    wires.push(slot(gates.len()));
++                    gates.push(moved);
++                }
++            }
++        }
++        let mut circuit = Self {
++            gates,
++            const_pos,
++            k_log: offset.next_power_of_two().trailing_zeros() as usize,
++            useful_bits: offset,
++            n_input_words: 0,
++            inputs: Vec::new(),
++            outputs: Vec::new(),
++            parts,
++            digest: [0; 64],
++        };
++        circuit.digest = circuit.compute_digest();
++        circuit
++    }
++
++    /// The kinds of a composite, in slot order; none for a circuit built from gates.
++    #[must_use]
++    pub fn parts(&self) -> &[Part] {
++        &self.parts
++    }
++
++    /// The form `u^T (A_0 + alpha B_0) w` of one copy, in the two pieces a composite weighs apart.
++    ///
++    /// The first reads the copy's own columns of `w`; the second is the weight of the rows that read the
++    /// constant, whose column the copies share. The constant's own row is in neither.
++    ///
++    /// # Panics
++    ///
++    /// - A vector has the wrong length.
++    pub(crate) fn local_form<V: Field>(&self, u: &[V], w: &[V], alpha: V) -> (V, V) {
++        assert_eq!(u.len(), 1 << self.k_log, "one weight per row");
++        assert_eq!(w.len(), u.len(), "one entry per slot");
++        let (mut own, mut reads_a, mut reads_b) = (V::ZERO, V::ZERO, V::ZERO);
++
++        // Each wire carries its combination of the copy's columns, and whether the constant is in it.
++        let mut wires: Vec<(V, bool)> = Vec::with_capacity(self.gates.len());
++        for &gate in &self.gates {
++            let wire = match gate {
++                Gate::Free(s) if s as usize == self.const_pos => (V::ZERO, true),
++                Gate::Free(s) => {
++                    let s = s as usize;
++                    own += u[s] * w[s];
++                    reads_b += u[s];
++                    (w[s], false)
++                }
++                Gate::Xor(x, y) => {
++                    let (x, y) = (wires[x as usize], wires[y as usize]);
++                    (x.0 + y.0, x.1 ^ y.1)
++                }
++                Gate::And(x, y, s) => {
++                    let (x, y, s) = (wires[x as usize], wires[y as usize], s as usize);
++                    own += u[s] * (x.0 + alpha * y.0);
++                    if x.1 {
++                        reads_a += u[s];
++                    }
++                    if y.1 {
++                        reads_b += u[s];
++                    }
++                    (w[s], false)
++                }
++                Gate::Copy(x, s) => {
++                    let (x, s) = (wires[x as usize], s as usize);
++                    own += u[s] * x.0;
++                    if x.1 {
++                        reads_a += u[s];
++                    }
++                    reads_b += u[s];
++                    (w[s], false)
++                }
++            };
++            wires.push(wire);
++        }
++        (own, reads_a + alpha * reads_b)
++    }
++}
 diff --git a/flock/src/circuit/mod.rs b/flock/src/circuit/mod.rs
 index dcf0473..927b7b6 100644
 --- a/flock/src/circuit/mod.rs
@@ -1669,10 +1849,10 @@ index 36d20bd..343ab9b 100644
  #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 diff --git a/flock/src/gadgets/blind.rs b/flock/src/gadgets/blind.rs
 new file mode 100644
-index 0000000..b1eba9a
+index 0000000..81699d9
 --- /dev/null
 +++ b/flock/src/gadgets/blind.rs
-@@ -0,0 +1,64 @@
+@@ -0,0 +1,66 @@
 +//! Random gates: the part of a hidden proof's circuit that moves the zerocheck's three last values (the coin's
 +//! `docs/zero-knowledge-binary.md`, point 2).
 +//!
@@ -1684,7 +1864,9 @@ index 0000000..b1eba9a
 +//! The part also holds the random words no gate reads that the lincheck needs (point 1): it ends at the witness's
 +//! values at one point, a slice per bit, and the random words beside the witness in the commitment are not in
 +//! those. They are 320 bits a bit place and the rounds before them 40 words more: the 512 words of
-+//! `2^LOG_COPIES` parts cover both. A part is kept no larger than a tree node, the order a composite circuit wants.
++//! `2^LOG_COPIES` parts are enough in number. Not in place: the rank test shows the lincheck still outside unless the words sit on
++//! both sides of every index bit its rounds split on, which this part does not yet do. A part is kept no larger
++//! than a tree node, the order a composite circuit wants.
 +
 +use super::Gadget;
 +use crate::circuit::{Builder, Circuit};
@@ -1833,6 +2015,355 @@ index f8d239f..a55615d 100644
  impl KeccakF1600 {
      /// One instance's `A z` and `B z`, computed on lanes.
      fn rows(&self, az: &mut [u64], bz: &mut [u64]) {
+diff --git a/flock/src/gadgets/keccak_rounds.rs b/flock/src/gadgets/keccak_rounds.rs
+new file mode 100644
+index 0000000..8960c23
+--- /dev/null
++++ b/flock/src/gadgets/keccak_rounds.rs
+@@ -0,0 +1,83 @@
++//! Three rounds of Keccak-f\[1600\] (FIPS 202, Section 3.3), their round constants an input.
++//!
++//! Eight instances wired in a chain, each with its rounds' constants pinned, are one permutation.
++//!
++//! A verifier checks this circuit's gate list in place of the whole permutation's, an eighth of the work.
++
++use alloc::vec;
++
++use super::Gadget;
++use super::keccak::{RC, round};
++use crate::circuit::{Builder, Circuit, Wire, Word};
++
++/// Rounds per instance.
++pub const ROUNDS: usize = 3;
++
++/// The bits a round constant can set: `2^j - 1` (FIPS 202, Section 3.2.5).
++const RC_BITS: [usize; 7] = [0, 1, 3, 7, 15, 31, 63];
++
++/// A state of 25 lanes and the constants of the rounds to run on it.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct KeccakRounds {
++    /// The lanes, lane `x + 5 y` at index `x + 5 y`.
++    pub state: [u64; 25],
++    /// The rounds' constants, from [`KeccakRounds::constants`].
++    pub constants: u64,
++}
++
++impl KeccakRounds {
++    /// The constants of the rounds from `first` on: seven bits a round, the first round lowest.
++    #[must_use]
++    pub fn constants(first: usize) -> u64 {
++        let bits = |rc: u64| {
++            RC_BITS
++                .iter()
++                .enumerate()
++                .fold(0, |k, (j, &bit)| k | (rc >> bit & 1) << j)
++        };
++        RC[first..first + ROUNDS]
++            .iter()
++            .enumerate()
++            .fold(0, |k, (i, &rc)| k | bits(rc) << (7 * i))
++    }
++}
++
++impl Gadget for KeccakRounds {
++    /// The lanes, then the constants.
++    const INPUT_WORDS: usize = 26;
++
++    /// The lanes after the rounds.
++    type Output = [u64; 25];
++
++    fn circuit() -> Circuit {
++        let mut c = Builder::new(&[1600, 7 * ROUNDS], &[1600]);
++        let input = c.input(0);
++        let mut a: [Word; 25] = core::array::from_fn(|i| Word::from(&input[64 * i..64 * (i + 1)]));
++        for i in 0..ROUNDS {
++            let mut k = vec![Wire::ZERO; 64];
++            for (j, &bit) in RC_BITS.iter().enumerate() {
++                k[bit] = c.input(1)[7 * i + j];
++            }
++            round(&mut c, &mut a, &Word::from(&k[..]));
++        }
++        for (i, lane) in a.iter().enumerate() {
++            for (bit, &wire) in lane.iter().enumerate() {
++                c.output(0, 64 * i + bit, wire);
++            }
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words[..25].copy_from_slice(&self.state);
++        words[25] = self.constants;
++    }
++
++    fn decode_output(words: &[u64]) -> [u64; 25] {
++        core::array::from_fn(|i| words[i])
++    }
++
++    fn write_output(output: &[u64; 25], words: &mut [u64]) {
++        words.copy_from_slice(output);
++    }
++}
+diff --git a/flock/src/gadgets/merkle.rs b/flock/src/gadgets/merkle.rs
+new file mode 100644
+index 0000000..a33530c
+--- /dev/null
++++ b/flock/src/gadgets/merkle.rs
+@@ -0,0 +1,254 @@
++//! A Merkle path of the 512-bit Keccak tree, a level at a time: the node's two children in order, then their hash.
++//!
++//! The hash is one permutation over the children and nine zero lanes, its first eight lanes the parent,
++//! as the `keccak320` commitment hashes a node. The permutation is eight instances of three rounds.
++//!
++//! A path of `2^log_levels` levels is one instance of a composite circuit; links carry each parent up a level.
++//!
++//! The leaf, the index bits, the siblings and the root are left free: what they must equal is the caller's to wire.
++//!
++//! The sponge may start from any state, to which the children are added: [`PLAIN`] for the commitment's tree, or
++//! a hash's state after its name with the padding of a two-digest message added, for a named pair hash.
++
++use alloc::vec;
++use alloc::vec::Vec;
++
++use super::Gadget;
++use super::keccak_rounds::{KeccakRounds, ROUNDS};
++use crate::Witness;
++use crate::circuit::{Builder, Circuit, Port};
++use crate::wiring::{BlockWord, Link};
++
++/// Lanes of a digest.
++pub const DIGEST: usize = 8;
++
++/// The start of the commitment's own tree hash: nothing before the children, no padding.
++pub const PLAIN: [u64; 25] = [0; 25];
++
++/// Instances of [`KeccakRounds`] in one permutation.
++const PIECES: usize = 24 / ROUNDS;
++
++/// A node on a path, its sibling, and whether the node is the right child.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct MerkleNode {
++    /// The node the path comes through.
++    pub below: [u64; DIGEST],
++    /// The other child of the parent.
++    pub sibling: [u64; DIGEST],
++    /// The path's index bit at this level.
++    pub right: bool,
++    /// The sponge's first lanes before the children are added.
++    pub start: [u64; 2 * DIGEST],
++}
++
++/// A leaf's digest, its index, and the siblings from the leaf up.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct MerklePath {
++    /// The digest of the leaf.
++    pub leaf: [u64; DIGEST],
++    /// The leaf's index, bit `i` used at level `i`.
++    pub index: usize,
++    /// A sibling per level.
++    pub siblings: Vec<[u64; DIGEST]>,
++}
++
++/// The circuit of a path of `2^log_levels` levels: every permutation's pieces, then the nodes.
++#[must_use]
++pub fn circuit(log_levels: usize) -> Circuit {
++    circuit_with(log_levels, Vec::new())
++}
++
++/// [`circuit`], then `more` kinds of the caller's, each with its copies as a power of two.
++///
++/// The caller's kinds follow the nodes, so all of one kind's copies may not be larger than the nodes are.
++#[must_use]
++pub fn circuit_with(log_levels: usize, more: Vec<(Circuit, usize)>) -> Circuit {
++    let mut kinds = vec![(KeccakRounds::circuit(), 3 + log_levels), (MerkleNode::circuit(), log_levels)];
++    kinds.extend(more);
++    Circuit::composite(kinds)
++}
++
++/// The links inside one path of `path`, an instance of [`circuit`] at `slot` of a block, hashing from `start`.
++///
++/// # Panics
++///
++/// The circuit is not a path's.
++#[must_use]
++pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
++    let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
++    let word = |c: &Circuit, port| c.port(port).expect("a path's circuit").start;
++    let (state_in, constants, state_out) = (
++        word(pieces.kind(), Port::Input(0)),
++        word(pieces.kind(), Port::Input(1)),
++        word(pieces.kind(), Port::Output(0)),
++    );
++    let (below, before, children) = (
++        word(nodes.kind(), Port::Input(0)),
++        word(nodes.kind(), Port::Input(3)),
++        [Port::Output(0), Port::Output(1)].map(|port| word(nodes.kind(), port)),
++    );
++    let levels = 1usize << nodes.log_copies();
++    let mut links = Vec::new();
++    for level in 0..levels {
++        let piece =
++            |i: usize, word: usize| -> BlockWord { (slot, pieces.word(PIECES * level + i, word)) };
++        // The children are added to the first lanes of the start, the node's doing; the rest is the start's.
++        for lane in 0..25 {
++            let to = piece(0, state_in + lane);
++            links.push(match children.get(lane / DIGEST) {
++                Some(child) => Link::equal((slot, nodes.word(level, child + lane % DIGEST)), to),
++                None => Link::fixed(to, start[lane]),
++            });
++            if lane < 2 * DIGEST {
++                links.push(Link::fixed((slot, nodes.word(level, before + lane)), start[lane]));
++            }
++        }
++        for i in 0..PIECES {
++            links.push(Link::fixed(
++                piece(i, constants),
++                KeccakRounds::constants(ROUNDS * i),
++            ));
++            if i > 0 {
++                links.extend((0..25).map(|lane| {
++                    Link::equal(piece(i - 1, state_out + lane), piece(i, state_in + lane))
++                }));
++            }
++        }
++        if level + 1 < levels {
++            links.extend((0..DIGEST).map(|lane| {
++                Link::equal(
++                    piece(PIECES - 1, state_out + lane),
++                    (slot, nodes.word(level + 1, below + lane)),
++                )
++            }));
++        }
++    }
++    links
++}
++
++/// The words of a path that hold its root: the last permutation's first lanes.
++///
++/// # Panics
++///
++/// The circuit is not a path's.
++#[must_use]
++pub fn root_words(path: &Circuit) -> core::ops::Range<usize> {
++    let pieces = &path.parts()[0];
++    let out = pieces
++        .kind()
++        .port(Port::Output(0))
++        .expect("a path's circuit")
++        .start;
++    let first = pieces.word((1 << pieces.log_copies()) - 1, out);
++    first..first + DIGEST
++}
++
++/// The witness of one path per instance, hashing from `start`.
++///
++/// # Panics
++///
++/// - The circuit is not a path's, the paths are not a power of two, or one has another number of levels.
++#[must_use]
++pub fn witness(path: &Circuit, paths: &[MerklePath], start: &[u64; 25]) -> Witness {
++    witness_with(path, paths, start, Vec::new())
++}
++
++/// [`witness`] for a circuit of [`circuit_with`], given the witnesses of the caller's kinds.
++///
++/// # Panics
++///
++/// As [`witness`], or the caller's witnesses are not the circuit's.
++#[must_use]
++pub fn witness_with(path: &Circuit, paths: &[MerklePath], start: &[u64; 25], more: Vec<Witness>) -> Witness {
++    let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
++    assert!(paths.len().is_power_of_two(), "a power of two of paths");
++    let log_paths = paths.len().ilog2() as usize;
++    let (mut rounds, mut ordered) = (Vec::new(), Vec::new());
++    for p in paths {
++        assert_eq!(
++            p.siblings.len(),
++            1 << nodes.log_copies(),
++            "a sibling per level"
++        );
++        let mut below = p.leaf;
++        for (level, &sibling) in p.siblings.iter().enumerate() {
++            let node = MerkleNode {
++                below,
++                sibling,
++                right: p.index >> level & 1 == 1,
++                start: core::array::from_fn(|lane| start[lane]),
++            };
++            let mut state = *start;
++            MerkleNode::write_output(&node.children(), &mut state[..2 * DIGEST]);
++            for i in 0..PIECES {
++                let row = KeccakRounds {
++                    state,
++                    constants: KeccakRounds::constants(ROUNDS * i),
++                };
++                let one = KeccakRounds::witness(pieces.kind(), 0, &[row], &row);
++                state = KeccakRounds::decode_output(pieces.kind().output_words(one.z()));
++                rounds.push(row);
++            }
++            below.copy_from_slice(&state[..DIGEST]);
++            ordered.push(node);
++        }
++    }
++    let mut kinds = vec![
++        KeccakRounds::witness(pieces.kind(), log_paths + pieces.log_copies(), &rounds, &rounds[0]),
++        MerkleNode::witness(nodes.kind(), log_paths + nodes.log_copies(), &ordered, &ordered[0]),
++    ];
++    kinds.extend(more);
++    Witness::composite(path, &kinds)
++}
++
++impl MerkleNode {
++    /// The left child, then the right, added to the start.
++    #[must_use]
++    pub fn children(&self) -> [u64; 2 * DIGEST] {
++        let (left, right) = if self.right {
++            (self.sibling, self.below)
++        } else {
++            (self.below, self.sibling)
++        };
++        core::array::from_fn(|i| self.start[i] ^ if i < DIGEST { left[i] } else { right[i - DIGEST] })
++    }
++}
++
++impl Gadget for MerkleNode {
++    /// The node, its sibling, the index bit, then the start.
++    const INPUT_WORDS: usize = 4 * DIGEST + 1;
++
++    /// The left child, then the right, each added to its lanes of the start.
++    type Output = [u64; 2 * DIGEST];
++
++    fn circuit() -> Circuit {
++        let bits = 64 * DIGEST;
++        let mut c = Builder::new(&[bits, bits, 1, 2 * bits], &[bits, bits]);
++        let right = c.input(2)[0];
++        for bit in 0..bits {
++            let (below, sibling) = (c.input(0)[bit], c.input(1)[bit]);
++            let first = c.mux(right, sibling, below);
++            let both = c.xor(below, sibling);
++            let second = c.xor(first, both);
++            let (first, second) = (c.xor(first, c.input(3)[bit]), c.xor(second, c.input(3)[bits + bit]));
++            c.output(0, bit, first);
++            c.output(1, bit, second);
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words[..DIGEST].copy_from_slice(&self.below);
++        words[DIGEST..2 * DIGEST].copy_from_slice(&self.sibling);
++        words[2 * DIGEST] = u64::from(self.right);
++        words[2 * DIGEST + 1..].copy_from_slice(&self.start);
++    }
++
++    fn decode_output(words: &[u64]) -> [u64; 2 * DIGEST] {
++        core::array::from_fn(|i| words[i])
++    }
++
++    fn write_output(output: &[u64; 2 * DIGEST], words: &mut [u64]) {
++        words.copy_from_slice(output);
++    }
++}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
 index 4fa6cf8..3768e9c 100644
 --- a/flock/src/gadgets/mod.rs
@@ -1853,6 +2384,313 @@ index 4fa6cf8..3768e9c 100644
  mod rows;
  pub mod sha256;
  
+diff --git a/flock/src/gadgets/mul320.rs b/flock/src/gadgets/mul320.rs
+new file mode 100644
+index 0000000..3bdeea4
+--- /dev/null
++++ b/flock/src/gadgets/mul320.rs
+@@ -0,0 +1,136 @@
++//! One multiplication in `GF(2^320)`, the challenge field: what a verifier circuit pays per field product.
++//!
++//! Karatsuba all the way down: 17 coordinate products of 729 bit products each. Every reduction is linear, so free.
++
++use alloc::vec;
++use alloc::vec::Vec;
++
++use super::Gadget;
++use crate::circuit::{Builder, Circuit, Wire};
++
++/// Two elements of `GF(2^320)`, five 64-bit coordinates each in the basis `1, y, .., y^4`.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Mul320(pub [u64; 5], pub [u64; 5]);
++
++impl Gadget for Mul320 {
++    const INPUT_WORDS: usize = 10;
++
++    type Output = [u64; 5];
++
++    fn circuit() -> Circuit {
++        let mut c = Builder::new(&[320, 320], &[320]);
++        let coordinates = |port: usize| -> Vec<Vec<Wire>> {
++            c.input(port).chunks(64).map(<[Wire]>::to_vec).collect()
++        };
++        let (a, b) = (coordinates(0), coordinates(1));
++
++        // The unreduced product in y, each coordinate an unreduced 127-bit product in x.
++        let bits = |c: &mut Builder, x: &Vec<Wire>, y: &Vec<Wire>| {
++            karatsuba(
++                c,
++                x,
++                y,
++                &Wire::ZERO,
++                &xor,
++                &xor,
++                &|c: &mut Builder, &x: &Wire, &y: &Wire| c.and(x, y),
++            )
++        };
++        let mut p = karatsuba(
++            &mut c,
++            &a,
++            &b,
++            &vec![Wire::ZERO; 127],
++            &xor_all,
++            &xor_all,
++            &bits,
++        );
++
++        // y^5 = y^2 + 1, so y^6 = y^3 + y, y^7 = y^4 + y^2, y^8 = y^3 + y^2 + 1.
++        for (high, lows) in [
++            (5, &[0, 2][..]),
++            (6, &[1, 3]),
++            (7, &[2, 4]),
++            (8, &[0, 2, 3]),
++        ] {
++            for &low in lows {
++                p[low] = xor_all(&mut c, &p[low], &p[high]);
++            }
++        }
++
++        // x^64 = x^4 + x^3 + x + 1, from the top bit down.
++        for (i, coordinate) in p[..5].iter_mut().enumerate() {
++            for bit in (64..127).rev() {
++                for low in [0, 1, 3, 4] {
++                    coordinate[bit - 64 + low] = c.xor(coordinate[bit - 64 + low], coordinate[bit]);
++                }
++            }
++            for (bit, &wire) in coordinate[..64].iter().enumerate() {
++                c.output(0, 64 * i + bit, wire);
++            }
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words[..5].copy_from_slice(&self.0);
++        words[5..].copy_from_slice(&self.1);
++    }
++
++    fn decode_output(words: &[u64]) -> [u64; 5] {
++        core::array::from_fn(|i| words[i])
++    }
++
++    fn write_output(output: &[u64; 5], words: &mut [u64]) {
++        words.copy_from_slice(output);
++    }
++}
++
++pub(crate) fn xor(c: &mut Builder, x: &Wire, y: &Wire) -> Wire {
++    c.xor(*x, *y)
++}
++
++fn xor_all(c: &mut Builder, x: &Vec<Wire>, y: &Vec<Wire>) -> Vec<Wire> {
++    x.iter().zip(y).map(|(&x, &y)| c.xor(x, y)).collect()
++}
++
++/// The unreduced product of two polynomials of `n` coefficients each: `2n - 1` coefficients, three half-size
++/// products per level instead of four.
++pub(crate) fn karatsuba<T: Clone, P: Clone>(
++    c: &mut Builder,
++    x: &[T],
++    y: &[T],
++    zero: &P,
++    add: &impl Fn(&mut Builder, &T, &T) -> T,
++    add_product: &impl Fn(&mut Builder, &P, &P) -> P,
++    mul: &impl Fn(&mut Builder, &T, &T) -> P,
++) -> Vec<P> {
++    let n = x.len();
++    if n == 1 {
++        return vec![mul(c, &x[0], &y[0])];
++    }
++    let h = n / 2;
++    // Low half plus high half; the high half is the longer one when n is odd.
++    let fold = |c: &mut Builder, v: &[T]| -> Vec<T> {
++        v[h..]
++            .iter()
++            .enumerate()
++            .map(|(i, t)| if i < h { add(c, &v[i], t) } else { t.clone() })
++            .collect()
++    };
++    let (xs, ys) = (fold(c, x), fold(c, y));
++    let low = karatsuba(c, &x[..h], &y[..h], zero, add, add_product, mul);
++    let high = karatsuba(c, &x[h..], &y[h..], zero, add, add_product, mul);
++    let middle = karatsuba(c, &xs, &ys, zero, add, add_product, mul);
++
++    // low + (middle + low + high) t^h + high t^2h.
++    let mut out = vec![zero.clone(); 2 * n - 1];
++    for (terms, shifts) in [(&low, &[0, h][..]), (&middle, &[h]), (&high, &[h, 2 * h])] {
++        for (i, term) in terms.iter().enumerate() {
++            for &shift in shifts {
++                out[i + shift] = add_product(c, &out[i + shift], term);
++            }
++        }
++    }
++    out
++}
+diff --git a/flock/src/gadgets/mul64.rs b/flock/src/gadgets/mul64.rs
+new file mode 100644
+index 0000000..2e4b0c4
+--- /dev/null
++++ b/flock/src/gadgets/mul64.rs
+@@ -0,0 +1,159 @@
++//! One multiplication in `GF(2^64)`, and a multiplication in `GF(2^320)` as thirteen of them wired together.
++//!
++//! A verifier checks this circuit's gate list in place of the 320-bit multiplier's, a sixteenth of the work.
++//!
++//! The thirteen products are a formula found by search over sums of coordinates (Karatsuba needs seventeen),
++//! so one multiplication fills a block of sixteen instances with three idle.
++
++use alloc::vec::Vec;
++
++use super::Gadget;
++use super::mul320::{karatsuba, xor};
++use crate::circuit::{Builder, Circuit, Port, Wire};
++use crate::wiring::Link;
++
++/// Instances a 320-bit multiplication takes: thirteen products, then three idle.
++pub const SLOTS: usize = 16;
++
++/// The coordinates summed into each product's factors, coordinate `i` at bit `i`.
++#[rustfmt::skip]
++const FACTORS: [u8; 13] = [
++    0b00001, 0b00010, 0b00011, 0b00100, 0b00101, 0b01000, 0b01101,
++    0b10000, 0b10100, 0b10110, 0b11000, 0b11011, 0b11111,
++];
++
++/// The products summed into each coordinate of the result, product `p` at bit `p`.
++#[rustfmt::skip]
++const SUMS: [u16; 5] = [
++    0b1_1010_0001_1010,
++    0b0_0001_1010_1111,
++    0b1_1110_1010_0000,
++    0b1_1000_1100_0001,
++    0b1_0010_0100_0111,
++];
++
++/// Two elements of `GF(2^64)`.
++#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
++pub struct Mul64(pub u64, pub u64);
++
++impl Mul64 {
++    /// The instances of one 320-bit multiplication, five 64-bit coordinates a factor.
++    #[must_use]
++    pub fn instances(a: [u64; 5], b: [u64; 5]) -> [Self; SLOTS] {
++        let sum = |x: [u64; 5], factor: u8| {
++            (0..5)
++                .filter(|i| factor >> i & 1 == 1)
++                .fold(0, |s, i| s ^ x[i])
++        };
++        core::array::from_fn(|p| {
++            FACTORS
++                .get(p)
++                .map_or_else(Self::default, |&f| Self(sum(a, f), sum(b, f)))
++        })
++    }
++
++    /// The 320-bit product from the thirteen products.
++    #[must_use]
++    pub fn product(products: &[u64]) -> [u64; 5] {
++        SUMS.map(|sum| {
++            (0..13)
++                .filter(|p| sum >> p & 1 == 1)
++                .fold(0, |s, p| s ^ products[p])
++        })
++    }
++
++    /// The product whose factors are coordinate `i` of each 320-bit factor alone.
++    ///
++    /// # Panics
++    ///
++    /// There is no such coordinate.
++    #[must_use]
++    pub fn coordinate(i: usize) -> usize {
++        FACTORS
++            .iter()
++            .position(|&f| f == 1 << i)
++            .expect("one of five coordinates")
++    }
++
++    /// The links of the multiplication at `slot` of a block of `circuit`'s instances.
++    ///
++    /// Every factor is the sum of its coordinates, and with `previous` the first factor is the product of the
++    /// multiplication at that slot.
++    ///
++    /// # Panics
++    ///
++    /// The circuit is not this gadget's.
++    #[must_use]
++    pub fn links(circuit: &Circuit, slot: usize, previous: Option<usize>) -> Vec<Link> {
++        let word = |port| circuit.port(port).expect("this gadget's circuit").start;
++        let (factors, product) = (
++            [word(Port::Input(0)), word(Port::Input(1))],
++            word(Port::Output(0)),
++        );
++        let alone = |i: usize| slot + Self::coordinate(i);
++        let mut links = Vec::new();
++        for (p, &factor) in FACTORS
++            .iter()
++            .enumerate()
++            .filter(|(_, f)| f.count_ones() > 1)
++        {
++            for port in factors {
++                let coordinates = (0..5)
++                    .filter(|i| factor >> i & 1 == 1)
++                    .map(|i| (alone(i), port));
++                links.push(Link {
++                    words: coordinates.chain([(slot + p, port)]).collect(),
++                    constant: 0,
++                });
++            }
++        }
++        if let Some(previous) = previous {
++            for (i, sum) in SUMS.iter().enumerate() {
++                let products = (0..13)
++                    .filter(|p| sum >> p & 1 == 1)
++                    .map(|p| (previous + p, product));
++                links.push(Link {
++                    words: products.chain([(alone(i), factors[0])]).collect(),
++                    constant: 0,
++                });
++            }
++        }
++        links
++    }
++}
++
++impl Gadget for Mul64 {
++    const INPUT_WORDS: usize = 2;
++
++    type Output = u64;
++
++    fn circuit() -> Circuit {
++        let mut c = Builder::new(&[64, 64], &[64]);
++        let (a, b) = (c.input(0).to_vec(), c.input(1).to_vec());
++        let and = |c: &mut Builder, &x: &Wire, &y: &Wire| c.and(x, y);
++        let mut p = karatsuba(&mut c, &a, &b, &Wire::ZERO, &xor, &xor, &and);
++
++        // x^64 = x^4 + x^3 + x + 1, from the top bit down.
++        for bit in (64..127).rev() {
++            for low in [0, 1, 3, 4] {
++                p[bit - 64 + low] = c.xor(p[bit - 64 + low], p[bit]);
++            }
++        }
++        for (bit, &wire) in p[..64].iter().enumerate() {
++            c.output(0, bit, wire);
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words.copy_from_slice(&[self.0, self.1]);
++    }
++
++    fn decode_output(words: &[u64]) -> u64 {
++        words[0]
++    }
++
++    fn write_output(output: &u64, words: &mut [u64]) {
++        words[0] = *output;
++    }
++}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
 index 559d41f..6a16e1f 100644
 --- a/flock/src/gadgets/tests.rs
@@ -4030,6 +4868,684 @@ index c7aaa80..c4987ee 100644
 +#[cfg(feature = "count")]
 +fn diff(after: [u64; 2], before: [u64; 2]) -> [u64; 2] {
 +    [after[0] - before[0], after[1] - before[1]]
++}
+diff --git a/flock/src/wiring/mod.rs b/flock/src/wiring/mod.rs
+new file mode 100644
+index 0000000..2480717
+--- /dev/null
++++ b/flock/src/wiring/mod.rs
+@@ -0,0 +1,232 @@
++//! Wires between the instances of a batch: words whose XOR is a constant, the same in every block of instances.
++//!
++//! A block is `2^log_block` consecutive instances; a link names words of its instances and the constant they XOR to.
++//!
++//! Two words and zero make them equal, one word pins it, three with zero make one the XOR of the others.
++//!
++//! These are linear relations on the witness, so the lincheck carries them: the links' sums, weighed at random,
++//! add up to the constants', as one more term of its product sumcheck. No claim of their own is left to open.
++//!
++//! The verifier's work is linear in the slots of a block, the words of an instance and the links, not in the batch.
++//!
++//! Soundness error at most `L (63 + log_blocks + log_links) / |E|` on top of the lincheck's, `L` the opening's list size.
++
++use alloc::vec;
++use alloc::vec::Vec;
++
++use p3_field::PrimeCharacteristicRing;
++use p3_multilinear_util::poly::Poly;
++use p3_util::log2_ceil_usize;
++use thiserror::Error;
++
++use crate::skip::{K_SKIP, SKIP_SIZE, lagrange_weights};
++use crate::{Batch, Challenge};
++
++#[cfg(test)]
++mod tests;
++
++/// One word of a block: the instance's slot in the block, then the word in the instance.
++pub type BlockWord = (usize, usize);
++
++/// Words of a block whose XOR must be a constant.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct Link {
++    /// The words.
++    pub words: Vec<BlockWord>,
++    /// Their XOR.
++    pub constant: u64,
++}
++
++impl Link {
++    /// Two words that must be equal.
++    #[must_use]
++    pub fn equal(from: BlockWord, to: BlockWord) -> Self {
++        Self {
++            words: vec![from, to],
++            constant: 0,
++        }
++    }
++
++    /// One word that must hold a constant.
++    #[must_use]
++    pub fn fixed(word: BlockWord, constant: u64) -> Self {
++        Self {
++            words: vec![word],
++            constant,
++        }
++    }
++}
++
++/// The links of one block, holding in every block of a batch. The default has none.
++#[derive(Clone, Debug, Default, PartialEq, Eq)]
++pub struct Wiring {
++    /// Instances per block, as a power of two.
++    log_block: usize,
++    /// The links, in the order the transcript binds them.
++    links: Vec<Link>,
++}
++
++/// Why a wiring cannot be proved or is rejected.
++#[derive(Clone, Debug, PartialEq, Eq, Error)]
++#[non_exhaustive]
++pub enum WiringError {
++    /// A block is larger than the batch.
++    #[error("blocks of 2^{log_block} instances in a batch of 2^{log_instances}")]
++    BlockSize {
++        /// Instances per block, as a power of two.
++        log_block: usize,
++        /// Instances in the batch, as a power of two.
++        log_instances: usize,
++    },
++    /// A link names a word outside the block.
++    #[error("link {link} names a word outside the block")]
++    OutOfBlock {
++        /// The link's index.
++        link: usize,
++    },
++    /// The witness does not satisfy a link.
++    #[error("link {link} does not hold in block {block}")]
++    Broken {
++        /// The block.
++        block: usize,
++        /// The link's index.
++        link: usize,
++    },
++}
++
++impl Wiring {
++    /// The links of blocks of `2^log_block` instances.
++    #[must_use]
++    pub const fn new(log_block: usize, links: Vec<Link>) -> Self {
++        Self { log_block, links }
++    }
++
++    /// Check that the blocks tile the batch and every link lies inside one.
++    ///
++    /// # Errors
++    ///
++    /// A block larger than the batch, or a link naming a slot or word that does not exist.
++    pub fn check(&self, batch: &Batch<'_>) -> Result<(), WiringError> {
++        if self.log_block > batch.log_instances() {
++            return Err(WiringError::BlockSize {
++                log_block: self.log_block,
++                log_instances: batch.log_instances(),
++            });
++        }
++        let words = self.instance_words(batch);
++        let inside = |(slot, word): BlockWord| slot < 1 << self.log_block && word < words;
++        self.links
++            .iter()
++            .position(|l| !l.words.iter().all(|&w| inside(w)))
++            .map_or(Ok(()), |link| Err(WiringError::OutOfBlock { link }))
++    }
++
++    /// Instances per block, as a power of two.
++    #[must_use]
++    pub const fn log_block(&self) -> usize {
++        self.log_block
++    }
++
++    /// Coordinates the lincheck draws for the links: a skip coordinate and one per bit of a link's index, or none.
++    pub(crate) const fn coordinates(&self) -> usize {
++        if self.links.is_empty() {
++            0
++        } else {
++            1 + log2_ceil_usize(self.links.len())
++        }
++    }
++
++    /// The wiring as numbers, for the transcript to bind.
++    pub(crate) fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
++        let links = self.links.iter().flat_map(|l| {
++            let words = l
++                .words
++                .iter()
++                .flat_map(|&(slot, word)| [slot as u64, word as u64]);
++            [l.words.len() as u64, l.constant].into_iter().chain(words)
++        });
++        [self.log_block as u64, self.links.len() as u64]
++            .into_iter()
++            .chain(links)
++    }
++
++    /// Words of one instance.
++    const fn instance_words(&self, batch: &Batch<'_>) -> usize {
++        1 << (batch.circuit().k_log() - K_SKIP)
++    }
++
++    /// A block word's index among the block's words.
++    const fn index(&self, batch: &Batch<'_>, (slot, word): BlockWord) -> usize {
++        slot * self.instance_words(batch) + word
++    }
++
++    /// The first link a witness breaks, if any.
++    pub(crate) fn broken(&self, batch: &Batch<'_>, z: &[u64]) -> Option<WiringError> {
++        let block_words = self.instance_words(batch) << self.log_block;
++        z.chunks_exact(block_words)
++            .enumerate()
++            .find_map(|(block, words)| {
++                self.links
++                    .iter()
++                    .position(|l| {
++                        let xor = l
++                            .words
++                            .iter()
++                            .fold(0, |x, &w| x ^ words[self.index(batch, w)]);
++                        xor != l.constant
++                    })
++                    .map(|link| WiringError::Broken { block, link })
++            })
++    }
++
++    /// Each link's weight added at every word it names: the sums' weights, one per block word.
++    pub(crate) fn word_weights(
++        &self,
++        batch: &Batch<'_>,
++        link_point: &[Challenge],
++    ) -> Vec<Challenge> {
++        let eq = Poly::new_from_point(link_point, Challenge::ONE);
++        let mut weights = Challenge::zero_vec(self.instance_words(batch) << self.log_block);
++        for (link, &e) in self.links.iter().zip(eq.as_slice()) {
++            for &word in &link.words {
++                weights[self.index(batch, word)] += e;
++            }
++        }
++        weights
++    }
++
++    /// The word weights' multilinear extension at a point over the block's words.
++    ///
++    /// The point's equality table is a product of one over the slots and one over an instance's words,
++    /// so the work is linear in the slots, the words of one instance and the links.
++    pub(crate) fn evaluate(&self, link_point: &[Challenge], point: &[Challenge]) -> Challenge {
++        let (slot_point, word_point) = point.split_at(self.log_block);
++        let slots = Poly::new_from_point(slot_point, Challenge::ONE);
++        let words = Poly::new_from_point(word_point, Challenge::ONE);
++        let at = |(slot, word): BlockWord| slots.as_slice()[slot] * words.as_slice()[word];
++        let eq = Poly::new_from_point(link_point, Challenge::ONE);
++        self.links
++            .iter()
++            .zip(eq.as_slice())
++            .map(|(link, &e)| e * link.words.iter().map(|&w| at(w)).sum::<Challenge>())
++            .sum()
++    }
++
++    /// What the weighed sums must add up to: each link's constant at the skip coordinate, by the link's weight.
++    pub(crate) fn target(&self, link_point: &[Challenge], skip: Challenge) -> Challenge {
++        let lagrange = lagrange_weights(skip, SKIP_SIZE);
++        let at = |constant: u64| -> Challenge {
++            (0..SKIP_SIZE)
++                .filter(|v| constant >> v & 1 == 1)
++                .map(|v| lagrange[v])
++                .sum()
++        };
++        let eq = Poly::new_from_point(link_point, Challenge::ONE);
++        self.links
++            .iter()
++            .zip(eq.as_slice())
++            .filter(|(link, _)| link.constant != 0)
++            .map(|(link, &e)| e * at(link.constant))
++            .sum()
++    }
++}
+diff --git a/flock/src/wiring/tests.rs b/flock/src/wiring/tests.rs
+new file mode 100644
+index 0000000..867b17e
+--- /dev/null
++++ b/flock/src/wiring/tests.rs
+@@ -0,0 +1,434 @@
++use alloc::vec::Vec;
++
++use p3_binary_field::{Poly64, Poly320};
++use p3_keccak::Shake256Hash;
++use rand::rngs::SmallRng;
++use rand::{RngExt, SeedableRng};
++
++use super::*;
++use crate::gadgets::keccak_rounds::{KeccakRounds, ROUNDS};
++use crate::gadgets::mul64::{Mul64, SLOTS};
++use crate::gadgets::mul320::Mul320;
++use crate::lincheck::{self, LincheckError, LincheckProof};
++use crate::piop::tests::reference;
++use crate::point::QuirkyClaim;
++use crate::zerocheck::{self, ZerocheckProof};
++use crate::{
++    Circuit, FlockChallenger, FlockConfig, Gadget, Port, ProvingError, PublicPorts,
++    VerificationError, Witness,
++};
++use crate::{prove_wired, verify_wired};
++
++/// Instances per batch.
++const LOG_N: usize = 7;
++
++/// Instances per block.
++const LOG_BLOCK: usize = 2;
++
++/// A fresh sponge.
++fn sponge() -> FlockChallenger {
++    FlockChallenger::from_hasher(Vec::new(), Shake256Hash)
++}
++
++/// Each multiplier's product is the next one's first factor, three times a block.
++fn chain(circuit: &Circuit) -> Wiring {
++    let (product, factor) = (
++        circuit.port(Port::Output(0)).unwrap(),
++        circuit.port(Port::Input(0)).unwrap(),
++    );
++    let links = (0..3)
++        .flat_map(|slot| (0..5).map(move |i| (slot, i)))
++        .map(|(slot, i)| Link::equal((slot, product.start + i), (slot + 1, factor.start + i)))
++        .collect();
++    Wiring::new(LOG_BLOCK, links)
++}
++
++/// Multipliers whose blocks obey the chain.
++fn chained(rng: &mut SmallRng) -> Vec<Mul320> {
++    let mut rows: Vec<Mul320> = Vec::new();
++    for i in 0..1 << LOG_N {
++        let a = match rows.last() {
++            Some(last) if i % (1 << LOG_BLOCK) != 0 => (Poly320::new(last.0.map(Poly64::new))
++                * Poly320::new(last.1.map(Poly64::new)))
++            .coefficients()
++            .map(Poly64::to_bits),
++            _ => rng.random(),
++        };
++        rows.push(Mul320(a, rng.random()));
++    }
++    rows
++}
++
++/// The circuit, a chained witness and its wiring.
++fn setup(seed: u64) -> (Circuit, Vec<Mul320>, Wiring) {
++    let circuit = Mul320::circuit();
++    let rows = chained(&mut SmallRng::seed_from_u64(seed));
++    let wiring = chain(&circuit);
++    (circuit, rows, wiring)
++}
++
++/// The zerocheck and the lincheck with a wiring on rows, checked against the links or not, with the witness words.
++fn reduced(
++    circuit: &Circuit,
++    rows: &[Mul320],
++    wiring: &Wiring,
++) -> (ZerocheckProof, LincheckProof, QuirkyClaim, Vec<u64>) {
++    let batch = Batch::new(circuit, LOG_N).unwrap();
++    let witness: Witness = Mul320::witness(circuit, LOG_N, rows, &rows[0]);
++    let mut challenger = sponge();
++    let (zerocheck, claims) = zerocheck::prove(&batch, &witness, 0, &mut challenger);
++    let (proof, claim) = lincheck::prove(
++        &batch,
++        &witness,
++        &claims,
++        &PublicPorts::default(),
++        wiring,
++        &mut challenger,
++    );
++    (zerocheck, proof, claim, witness.z().to_vec())
++}
++
++/// The verifier's replay of [`reduced`].
++fn replay(
++    circuit: &Circuit,
++    wiring: &Wiring,
++    zerocheck: &ZerocheckProof,
++    proof: &LincheckProof,
++) -> Result<QuirkyClaim, LincheckError> {
++    let batch = Batch::new(circuit, LOG_N).unwrap();
++    let mut challenger = sponge();
++    let claims = zerocheck::verify(&batch, zerocheck, 0, &mut challenger).unwrap();
++    lincheck::verify(
++        &batch,
++        &claims,
++        &PublicPorts::default(),
++        wiring,
++        proof,
++        &mut challenger,
++    )
++}
++
++#[test]
++fn a_chained_batch_proves_and_verifies() {
++    let (circuit, rows, wiring) = setup(1);
++    let batch = Batch::new(&circuit, LOG_N).unwrap();
++    let config = FlockConfig::default();
++    let witness = Mul320::witness(&circuit, LOG_N, &rows, &rows[0]);
++    let proof = prove_wired(
++        &config,
++        &batch,
++        &PublicPorts::default(),
++        &wiring,
++        witness,
++        &mut sponge(),
++    )
++    .unwrap();
++    verify_wired(
++        &config,
++        &batch,
++        &PublicPorts::default(),
++        &wiring,
++        &proof,
++        &mut sponge(),
++    )
++    .unwrap();
++
++    // Another wiring, or a changed message, is another transcript or a failed check.
++    let mut other = wiring.clone();
++    other.links.pop();
++    assert!(
++        verify_wired(
++            &config,
++            &batch,
++            &PublicPorts::default(),
++            &other,
++            &proof,
++            &mut sponge()
++        )
++        .is_err()
++    );
++    let mut bad = proof.clone();
++    bad.piop.lincheck.slices[3] += Challenge::ONE;
++    assert!(
++        verify_wired(
++            &config,
++            &batch,
++            &PublicPorts::default(),
++            &wiring,
++            &bad,
++            &mut sponge()
++        )
++        .is_err()
++    );
++    let mut bad = proof;
++    bad.piop.lincheck.rounds[0][1] += Challenge::ONE;
++    assert!(matches!(
++        verify_wired(
++            &config,
++            &batch,
++            &PublicPorts::default(),
++            &wiring,
++            &bad,
++            &mut sponge()
++        ),
++        Err(VerificationError::Lincheck(LincheckError::FinalCheck))
++    ));
++}
++
++#[test]
++fn the_claim_is_true_of_the_committed_words() {
++    let (circuit, rows, wiring) = setup(2);
++    let (zerocheck, proof, claim, z) = reduced(&circuit, &rows, &wiring);
++    let replayed = replay(&circuit, &wiring, &zerocheck, &proof).unwrap();
++    assert_eq!(replayed, claim);
++    let claim = claim.into_weighted();
++    assert_eq!(reference(&z, &claim.opening), claim.value);
++}
++
++#[test]
++fn a_broken_link_is_refused_by_the_prover_and_caught_by_the_verifier() {
++    let (circuit, mut rows, wiring) = setup(3);
++    // Block 5, slot 2: its first factor no longer the product before it. Link 5 + 1 reads its second word.
++    rows[22].0[1] ^= 1 << 17;
++    let batch = Batch::new(&circuit, LOG_N).unwrap();
++    let witness = Mul320::witness(&circuit, LOG_N, &rows, &rows[0]);
++    let refused = prove_wired(
++        &FlockConfig::default(),
++        &batch,
++        &PublicPorts::default(),
++        &wiring,
++        witness,
++        &mut sponge(),
++    );
++    assert!(matches!(
++        refused,
++        Err(ProvingError::Wiring(WiringError::Broken {
++            block: 5,
++            link: 6
++        }))
++    ));
++
++    // A prover that goes on anyway sends a sumcheck whose end the links do not meet.
++    let (zerocheck, proof, _, _) = reduced(&circuit, &rows, &wiring);
++    assert_eq!(
++        replay(&circuit, &wiring, &zerocheck, &proof),
++        Err(LincheckError::FinalCheck)
++    );
++}
++
++#[test]
++fn a_wiring_outside_the_batch_is_refused() {
++    let circuit = Mul320::circuit();
++    let batch = Batch::new(&circuit, LOG_N).unwrap();
++    let words = 1 << (circuit.k_log() - K_SKIP);
++    let link = |from, to| Wiring::new(LOG_BLOCK, alloc::vec![Link::equal(from, to)]);
++    assert_eq!(
++        link((0, 0), (4, 0)).check(&batch),
++        Err(WiringError::OutOfBlock { link: 0 })
++    );
++    assert_eq!(
++        link((0, words), (1, 0)).check(&batch),
++        Err(WiringError::OutOfBlock { link: 0 })
++    );
++    assert_eq!(link((3, words - 1), (0, 0)).check(&batch), Ok(()));
++    assert!(matches!(
++        Wiring::new(LOG_N + 1, Vec::new()).check(&batch),
++        Err(WiringError::BlockSize { .. })
++    ));
++}
++
++#[test]
++fn a_link_pins_a_word_and_another_makes_one_the_xor_of_two() {
++    let (circuit, mut rows, _) = setup(4);
++    let factor = circuit.port(Port::Input(1)).unwrap().start;
++    // Slot 1's second factor is pinned; slot 3's is the XOR of slot 0's and slot 2's.
++    let pin = 0x0123_4567_89AB_CDEF;
++    for block in rows.chunks_exact_mut(1 << LOG_BLOCK) {
++        block[1].1[0] = pin;
++        block[3].1[0] = block[0].1[0] ^ block[2].1[0];
++    }
++    let xor = Link {
++        words: alloc::vec![(0, factor), (2, factor), (3, factor)],
++        constant: 0,
++    };
++    let wiring = Wiring::new(
++        LOG_BLOCK,
++        alloc::vec![Link::fixed((1, factor), pin), xor.clone()],
++    );
++    let (zerocheck, proof, claim, z) = reduced(&circuit, &rows, &wiring);
++    assert_eq!(
++        replay(&circuit, &wiring, &zerocheck, &proof),
++        Ok(claim.clone())
++    );
++    let claim = claim.into_weighted();
++    assert_eq!(reference(&z, &claim.opening), claim.value);
++
++    // Another constant is another statement: the same proof does not meet it, nor does a prover that carries on.
++    let other = Wiring::new(
++        LOG_BLOCK,
++        alloc::vec![Link::fixed((1, factor), pin ^ 1), xor],
++    );
++    assert!(replay(&circuit, &other, &zerocheck, &proof).is_err());
++    let (zerocheck, forced, _, _) = reduced(&circuit, &rows, &other);
++    assert_eq!(
++        replay(&circuit, &other, &zerocheck, &forced),
++        Err(LincheckError::FinalCheck)
++    );
++}
++
++#[test]
++fn two_multiplications_of_thirteen_products_chain() {
++    let circuit = Mul64::circuit();
++    let mut rng = SmallRng::seed_from_u64(7);
++    let product = |a: [u64; 5], b: [u64; 5]| {
++        (Poly320::new(a.map(Poly64::new)) * Poly320::new(b.map(Poly64::new)))
++            .coefficients()
++            .map(Poly64::to_bits)
++    };
++    // Blocks of two multiplications, the first one's product the second one's first factor.
++    let mut rows: Vec<Mul64> = Vec::new();
++    for _ in 0..(1 << LOG_N) / (2 * SLOTS) {
++        let (a, b): ([u64; 5], [u64; 5]) = (rng.random(), rng.random());
++        rows.extend(Mul64::instances(a, b));
++        rows.extend(Mul64::instances(product(a, b), rng.random()));
++    }
++    let links = [
++        Mul64::links(&circuit, 0, None),
++        Mul64::links(&circuit, SLOTS, Some(0)),
++    ]
++    .concat();
++    assert_eq!(links.len(), 2 * 16 + 5);
++    let wiring = Wiring::new(5, links);
++    let batch = Batch::new(&circuit, LOG_N).unwrap();
++    let config = FlockConfig::default();
++    let public = PublicPorts::default();
++    let witness = Mul64::witness(&circuit, LOG_N, &rows, &rows[0]);
++    let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
++    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++
++    // A second multiplication on another factor breaks the chain, at the first coordinate's link.
++    rows.splice(
++        3 * SLOTS..4 * SLOTS,
++        Mul64::instances(rng.random(), rng.random()),
++    );
++    let witness = Mul64::witness(&circuit, LOG_N, &rows, &rows[0]);
++    assert!(matches!(
++        prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()),
++        Err(ProvingError::Wiring(WiringError::Broken {
++            block: 1,
++            link: 32
++        }))
++    ));
++}
++
++/// Blocks of one permutation in eight pieces and one multiplication whose first factor is its first lanes.
++#[test]
++fn a_block_of_two_kinds_is_wired_across_them() {
++    const LOG_BLOCKS: usize = 2;
++    let (rounds, mul) = (KeccakRounds::circuit(), Mul64::circuit());
++    let circuit = Circuit::composite(vec![(rounds.clone(), 3), (mul.clone(), 4)]);
++    let (pieces, products) = (&circuit.parts()[0], &circuit.parts()[1]);
++    let mut rng = SmallRng::seed_from_u64(11);
++
++    let mut hash_rows: Vec<KeccakRounds> = Vec::new();
++    let mut mul_rows: Vec<Mul64> = Vec::new();
++    for _ in 0..1 << LOG_BLOCKS {
++        let mut state: [u64; 25] = rng.random();
++        for piece in 0..8 {
++            let row = KeccakRounds {
++                state,
++                constants: KeccakRounds::constants(ROUNDS * piece),
++            };
++            let one = KeccakRounds::witness(&rounds, 0, &[row], &row);
++            state = KeccakRounds::decode_output(rounds.output_words(one.z()));
++            hash_rows.push(row);
++        }
++        let lanes: [u64; 5] = core::array::from_fn(|i| state[i]);
++        mul_rows.extend(Mul64::instances(lanes, rng.random()));
++    }
++
++    let word = |c: &Circuit, port| c.port(port).unwrap().start;
++    let (state_in, constants, state_out) = (
++        word(&rounds, Port::Input(0)),
++        word(&rounds, Port::Input(1)),
++        word(&rounds, Port::Output(0)),
++    );
++    let mut links: Vec<Link> = Vec::new();
++    for piece in 0..8 {
++        links.push(Link::fixed(
++            (0, pieces.word(piece, constants)),
++            KeccakRounds::constants(ROUNDS * piece),
++        ));
++        if piece > 0 {
++            links.extend((0..25).map(|i| {
++                Link::equal(
++                    (0, pieces.word(piece - 1, state_out + i)),
++                    (0, pieces.word(piece, state_in + i)),
++                )
++            }));
++        }
++    }
++    links.extend(Mul64::links(&mul, 0, None).into_iter().map(|link| {
++        Link {
++            words: link
++                .words
++                .iter()
++                .map(|&(copy, word)| (0, products.word(copy, word)))
++                .collect(),
++            constant: 0,
++        }
++    }));
++    let across = links.len();
++    links.extend((0..5).map(|i| {
++        Link::equal(
++            (0, pieces.word(7, state_out + i)),
++            (
++                0,
++                products.word(Mul64::coordinate(i), word(&mul, Port::Input(0))),
++            ),
++        )
++    }));
++    let wiring = Wiring::new(0, links);
++
++    let batch = Batch::new(&circuit, LOG_BLOCKS).unwrap();
++    let config = FlockConfig::default();
++    let public = PublicPorts::default();
++    let witness = |mul_rows: &[Mul64]| {
++        Witness::composite(
++            &circuit,
++            &[
++                KeccakRounds::witness(&rounds, LOG_BLOCKS + 3, &hash_rows, &hash_rows[0]),
++                Mul64::witness(&mul, LOG_BLOCKS + 4, mul_rows, &mul_rows[0]),
++            ],
++        )
++    };
++    let proof = prove_wired(
++        &config,
++        &batch,
++        &public,
++        &wiring,
++        witness(&mul_rows),
++        &mut sponge(),
++    )
++    .unwrap();
++    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++
++    // A copy's own constant slot is not free: a one there is refused.
++    let mut forged = witness(&mul_rows);
++    forged.tables_mut()[0][products.word(1, mul.const_pos() / 64)] |= 1;
++    let refused = prove_wired(&config, &batch, &public, &wiring, forged, &mut sponge())
++        .map_or(true, |proof| {
++            verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).is_err()
++        });
++    assert!(refused);
++
++    // A multiplication on other lanes breaks the first wire across the kinds.
++    mul_rows.splice(
++        SLOTS..2 * SLOTS,
++        Mul64::instances(rng.random(), rng.random()),
++    );
++    assert!(matches!(
++        prove_wired(&config, &batch, &public, &wiring, witness(&mul_rows), &mut sponge()),
++        Err(ProvingError::Wiring(WiringError::Broken { block: 1, link })) if link == across
++    ));
 +}
 diff --git a/flock/src/witness/mod.rs b/flock/src/witness/mod.rs
 index 27ca850..c40d1a0 100644

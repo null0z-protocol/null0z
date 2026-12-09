@@ -267,27 +267,33 @@ balance) is not in these figures.
    - the part of random gates and words (`gadgets/blind.rs`) and the balance (`gadgets/balance.rs`: both sides
      summed over 72 bits, so a sum that wraps 64 bits is refused).
 
-   - one plain note spent, as one circuit (`gadgets/input.rs`, 2026-12-09): `nk_cm`, the owner tag, `inner`,
-     `cm`, the 40 levels up to the root and the nullifier, 67 permutations, each digest linked to the part of
-     the next hash it is. Checked against a root and a nullifier computed by `crates/hash` for the same keys,
-     note and path. Measured at level 256, 16 threads, one input an instance of 2^24 bits:
+   - a payment of two plain notes in and two out, as one circuit (`gadgets/payment.rs`, 2026-12-09). Each
+     input: `nk_cm`, the owner tag, `inner`, `cm`, the 40 levels up to the root and the nullifier, 67
+     permutations; each output: `rho` from the first nullifier and the output's index, `inner` and `cm`, 5
+     permutations. Each digest is linked to the part of the next hash it is, every input's root to the
+     first's, the values to the balance, the balance's difference to zero; the random gates are among its
+     kinds. The root, the nullifiers, the outputs' commitments, the transparent totals and the fee are left
+     free, to be made public. Checked against a root, two nullifiers and two commitments computed by
+     `crates/hash` for the same keys, notes and paths; a payment that makes one unit more than it spends,
+     and a note under another root, are refused. Measured at level 256, 16 threads, one payment an instance:
 
-     | Proof of one note spent | Size | Prove | Verify |
-     |---|---|---|---|
-     | Plain | 397 KiB | 5.4 s | 27 ms |
-     | Hidden, first fold of 5 | 424 KiB | 9.0 s | 49 ms |
+     | Proof of one payment, 2 in and 2 out | Witness | Size | Prove | Verify |
+     |---|---|---|---|---|
+     | Plain | 2^25 bits | 426 KiB | 9.5 s | not timed |
+     | Hidden, first fold of 5 | 2^26 bits | 490 KiB | 17.0 s | 69 ms |
 
-     The hidden proof has no random gates yet (`gadgets/blind.rs` is not among its kinds), so it is the size
-     and the time that are measured here, not a proof that hides. A piece of three Keccak rounds is 128 words,
-     256 once padded: 8 leaves at a first fold of 5 and 4 at the prover's 6, where the size rule widens every
-     piece to twice that (2^26 bits, 463 KiB, 20 s). So a payment's proof takes a first fold of 5. The time is
-     far above the hashing benchmark's (128 permutations in 55 ms): one instance of 2^24 bits with 9,000
-     links is the slow case of this prover, and half of its 1,024 pieces are unused. Not looked into yet.
+     Against today's 1.88 MB at 192 bits, with two things said plainly: the signature is not in it, and the
+     words that should be public are not yet made so (`PublicPorts`), so this is not a payment's whole
+     statement. A piece of three Keccak rounds is 128 words, 256 once padded: 8 leaves at a first fold of 5
+     and 4 at the prover's 6, where the size rule would widen every piece to twice that. So a payment's
+     proof takes a first fold of 5. The time is far above the hashing benchmark's (128 permutations in 55
+     ms for 144 here): one instance of 2^25 bits with some 20,000 links is the slow case of this prover, and
+     nearly half of its 2,048 pieces are unused. Not looked into yet; it is the next thing to measure, since
+     a wallet waits this long to pay.
 
-   Not built: the payment around it, 2 notes in and 2 out (the outputs' `rho`, `inner` and `cm`, the values
-   into the balance, the random gates, the public words); the
-   lock (SHA-256 or Keccak-256 of `reveal`, the height against `not_before`, the choice of nullifier); the
-   dummy note of value 0; and the ML-DSA signature, which is the large one. The tree position is below 2^40
-   by the path having 40 levels.
+   Not built: the public words; the lock (SHA-256 or Keccak-256 of `reveal`, the height against
+   `not_before`, the choice of nullifier); the dummy note of value 0; that every input's keys are the
+   signer's; and the ML-DSA signature, which is the large one. The tree position is below 2^40 by the path
+   having 40 levels.
    In permutations, a real input costs 40 for its path, 21 for its owner tag, 4 for its two commitments
    and 2 for `nk_cm` and the nullifier; an output 5.

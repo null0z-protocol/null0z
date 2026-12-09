@@ -30,6 +30,6 @@ p3-whir = { version = "=0.9.0-rc.2", features = ["parallel"] } # Plonky3: the hi
 p3-commit = "=0.9.0-rc.2" # Plonky3: the interface the hiding commitment is used through
 p3-multilinear-util = "=0.9.0-rc.2" # Plonky3: multilinear polynomials and points, what the hiding commitment takes
 rand = { version = "=0.10.4", default-features = false, features = ["std_rng"] } # the generator Plonky3's hiding commitment draws its masks from, seeded from the operating system
-serde = { version = "=1.0.229", default-features = false, features = ["derive"] } # the proof's parts as postcard encodes them
+serde = { version = "=1.0.230", default-features = false, features = ["derive"] } # the proof's parts as postcard encodes them
 zeroize = "=1.9.2" # wipes the seed a proof is hidden with when dropped
 getrandom = "=0.4.3" # the operating system's randomness, for what hides a proof's witness

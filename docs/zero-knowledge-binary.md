@@ -460,7 +460,9 @@ balance) is not in these figures.
    | Verify | 0.82 s |
 
    So the spend statement of `crates/spend::holds` is whole in the binary prover: 560 KiB and 4.5 seconds,
-   against the prime-field proof's 1.88 MB. Left on this step: `crates/keys` refusing a key whose matrix
-   needs a ninth try, and signing again when a challenge needs a second block; the witness's 2.7 seconds,
-   most of it the transforms run one at a time and then again together; and the verifier's 0.8 seconds,
-   which the merge makes the block's maker's and not every node's.
+   against the prime-field proof's 1.88 MB. `crates/keys` now refuses a key whose matrix needs a ninth try and
+   a signature whose challenge needs a second block (`provable`, `sampled`), and draws or signs again. The
+   witness is 0.75 seconds, each kind's made once. The verifier's 0.8 seconds is the walk of the signature's
+   large kinds, and it is what the merge pays for: `recursion.md`, "What the merge must verify", counts it and
+   finds the merge as planned does not hold this proof until the kinds are made small and the links go by
+   rule.

@@ -83,9 +83,17 @@ fn lanes(bytes: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-/// What `gadget` puts out.
-fn run<G: Gadget + Sync + Copy>(kind: &Circuit, gadget: &G) -> G::Output {
-    G::decode_output(kind.output_words(G::witness(kind, 0, &[*gadget], gadget).z()))
+/// A kind's witness over its copies, the first of them `rows`, and what each of those puts out.
+fn made<G: Gadget + Sync>(part: &Part, rows: &[G]) -> (Witness, Vec<G::Output>) {
+    let (kind, witness) = (
+        part.kind(),
+        G::witness(part.kind(), part.log_copies(), rows, &rows[0]),
+    );
+    let copies = witness.z().chunks(1 << (kind.k_log() - 6)).take(rows.len());
+    let out = copies
+        .map(|z| G::decode_output(kind.output_words(z)))
+        .collect();
+    (witness, out)
 }
 
 impl Default for Signature {
@@ -355,15 +363,17 @@ impl Signature {
         let (response, hints) = rest.split_at(L * N * 20 / 8);
         let seed: [u64; 4] = core::array::from_fn(|lane| lanes(&key[..32])[lane]);
 
+        let part = |kind: usize| self.part(kind);
+
         // The matrix.
-        let (mut rounds, mut samples, mut matrix) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut rounds, mut samples) = (Vec::new(), Vec::new());
         for entry in 0..K * L {
             let (of, sample) =
                 expand::rows(kind(ROUNDS), seed, (entry / L) as u8, (entry % L) as u8);
             rounds.extend(of);
-            matrix.push(run(kind(SAMPLE), &sample).0);
             samples.push(sample);
         }
+        let (samples, matrix) = made(part(SAMPLE), &samples);
 
         // The hashes, in order.
         let mut packs = Vec::new();
@@ -381,78 +391,66 @@ impl Signature {
         };
         let of_key = hash(vec![key[..32].to_vec(), key[32..].to_vec()]);
         let of_message = hash(vec![bytes(&of_key), PREFIX.to_vec(), id.to_vec()]);
-        let ball = Ball(hash(vec![challenge.to_vec()]));
+        let (ball, challenge) = made(part(BALL), &[Ball(hash(vec![challenge.to_vec()]))]);
 
         // The response, the challenge and the key through the transform.
-        let responses: Vec<Response> = response
-            .chunks(40)
-            .map(|packed| Response(core::array::from_fn(|lane| lanes(packed)[lane])))
-            .collect();
-        let keys: Vec<T1> = key[32..]
-            .chunks(320)
-            .map(|packed| T1(core::array::from_fn(|lane| lanes(packed)[lane])))
-            .collect();
-        let unpacked: Vec<[u64; 16]> = responses
+        let packed =
+            |bytes: &[u8], of: usize| -> Vec<Vec<u64>> { bytes.chunks(of).map(lanes).collect() };
+        let responses: Vec<Response> = packed(response, 40)
             .iter()
-            .map(|packed| run(kind(RESPONSE), packed).0)
+            .map(|packed| Response(core::array::from_fn(|lane| packed[lane])))
             .collect();
+        let keys: Vec<T1> = packed(&key[32..], 320)
+            .iter()
+            .map(|packed| T1(core::array::from_fn(|lane| packed[lane])))
+            .collect();
+        let (responses, unpacked) = made(part(RESPONSE), &responses);
+        let (keys, shifted) = made(part(KEYS), &keys);
         let mut ntts: Vec<Ntt> = unpacked
             .chunks(16)
-            .map(|poly| Ntt(core::array::from_fn(|at| poly[at / 16][at % 16])))
+            .map(|poly| Ntt(core::array::from_fn(|at| poly[at / 16].0[at % 16])))
             .collect();
-        ntts.push(Ntt(run(kind(BALL), &ball).0));
-        ntts.extend(keys.iter().map(|packed| Ntt(run(kind(KEYS), packed))));
-        let hat: Vec<[u64; N]> = ntts.iter().map(|poly| run(kind(NTT), poly)).collect();
+        ntts.push(Ntt(challenge[0].0));
+        ntts.extend(shifted.into_iter().map(Ntt));
+        let (ntts, hat) = made(part(NTT), &ntts);
 
         // `A z - c t`, back from the transform, and the hints used on it.
         let rows: Vec<Row> = (0..K * N)
             .map(|copy| {
                 let (row, at) = (copy / N, copy % N);
                 Row {
-                    a: core::array::from_fn(|column| matrix[L * row + column][at]),
+                    a: core::array::from_fn(|column| matrix[L * row + column].0[at]),
                     z: core::array::from_fn(|column| hat[column][at]),
                     c: hat[L][at],
                     t: hat[L + 1 + row][at],
                 }
             })
             .collect();
-        let products: Vec<u64> = rows.iter().map(|row| run(kind(ROW), row)).collect();
+        let (rows, products) = made(part(ROW), &rows);
         let intts: Vec<Intt> = products
             .chunks(N)
             .map(|poly| Intt(core::array::from_fn(|at| poly[at])))
             .collect();
-        let hints = Hints(core::array::from_fn(|at| hints[at]));
-        let hint = run(kind(HINTS), &hints).0;
-        let uses: Vec<UseHint> = intts
-            .iter()
-            .enumerate()
-            .flat_map(|(row, poly)| {
-                let w = run(kind(INTT), poly);
-                (0..4).map(move |part| UseHint {
-                    w: core::array::from_fn(|at| w[64 * part + at]),
-                    hints: hint[row][part],
-                })
+        let (intts, w) = made(part(INTT), &intts);
+        let (hints, hint) = made(part(HINTS), &[Hints(core::array::from_fn(|at| hints[at]))]);
+        let uses: Vec<UseHint> = (0..4 * K)
+            .map(|copy| UseHint {
+                w: core::array::from_fn(|at| w[copy / 4][64 * (copy % 4) + at]),
+                hints: hint[0].0[copy / 4][copy % 4],
             })
             .collect();
-        let w1: Vec<u8> = uses
-            .iter()
-            .flat_map(|copy| run(kind(USE), copy))
+        let (uses, w1) = made(part(USE), &uses);
+        let w1: Vec<u8> = w1
+            .into_iter()
+            .flatten()
             .flat_map(u64::to_le_bytes)
             .collect();
         let _ = hash(vec![bytes(&of_message), w1]);
 
-        let copies = |kind: usize| self.part(kind).log_copies();
+        let rounds =
+            KeccakRounds::witness(kind(ROUNDS), part(ROUNDS).log_copies(), &rounds, &rounds[0]);
         let mut kinds = vec![
-            Row::witness(kind(ROW), copies(ROW), &rows, &rows[0]),
-            KeccakRounds::witness(kind(ROUNDS), copies(ROUNDS), &rounds, &rounds[0]),
-            Ntt::witness(kind(NTT), copies(NTT), &ntts, &ntts[0]),
-            Intt::witness(kind(INTT), copies(INTT), &intts, &intts[0]),
-            Sample::witness(kind(SAMPLE), copies(SAMPLE), &samples, &samples[0]),
-            UseHint::witness(kind(USE), copies(USE), &uses, &uses[0]),
-            Response::witness(kind(RESPONSE), copies(RESPONSE), &responses, &responses[0]),
-            Hints::witness(kind(HINTS), 0, &[hints], &hints),
-            Ball::witness(kind(BALL), 0, &[ball], &ball),
-            T1::witness(kind(KEYS), copies(KEYS), &keys, &keys[0]),
+            rows, rounds, ntts, intts, samples, uses, responses, hints, ball, keys,
         ];
         for (hash, input) in packs.iter().enumerate() {
             let write = |row: &Vec<u64>, words: &mut [u64]| words.copy_from_slice(row);

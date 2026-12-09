@@ -569,3 +569,54 @@ tables of at most 256 rows and 16 columns at up to 120 bits, by its own README n
 prover means designing it here, as `zero-knowledge.md` did for the prime field (where hiding took the proof
 from 1.34 to 2.3 MB at the settings then measured): random padding of the committed bits, masked sumchecks, a
 hiding commitment at 192 or 256 bits. Unbuilt, and it would be unreviewed.
+
+## What the merge must verify, counted on the finished payment (2026-12-09)
+
+The payment circuit is whole in the binary prover, signature and all (`zero-knowledge-binary.md`): one hidden
+instance of 2^28 bits, 4.5 s to prove, 560 KiB. A merge verifies that proof inside a circuit, so what counts
+for it is the verifier's work, and that was sized here before the signature existed. Measured on the proof's
+verifier, the payment with and without the signature's check:
+
+| One payment's proof | Without the signature | With it |
+|---|---|---|
+| Verify, one thread | 50 to 70 ms | 0.64 to 0.82 s |
+| Of that, the walk of each kind's gates (`lincheck::verifier::form`) | | 0.58 s |
+| Of that, the links (`Wiring::evaluate`) | | 0.03 s |
+| Gates the walk multiplies at (AND, copy and free rows of each kind, once) | 95 thousand | 1.97 million |
+| Links, and the words in them | 31,715 and 60,922 | 144,468 and 283,028 |
+
+The verifier's work does not grow with a kind's copies, only with its gates: that is why a payment of 140
+permutations verifies as fast as one. The signature's kinds are few copies of large circuits (a transform is
+580 thousand rows, its inverse 658 thousand, the hints' unpacking 185 thousand, the challenge's sampling 241
+thousand), so the walk is 20 times longer with them. Inside a merge each of those rows is a multiplication or
+two in GF(2^320), which as a circuit is tens of thousands of gates (`gadgets/mul320.rs`: 13 products of 64 bits).
+The estimate above, 2.3 x 10^9 bits a verified proof and 1.5 s a merge, was made for some 50 thousand such
+multiplications. The payment without its signature is already near 250 thousand (two a row and one a linked
+word); with the signature about 4.2 million: 80 times the estimate, two minutes a merge on this machine where
+the plan needs seconds. So the merge as planned does not hold the signed payment as it is built. Nothing
+built is lost by this, and a wallet's proof is unchanged: it is the merge's cost that is wrong.
+
+What brings it back, in the order it would be done, none of it built:
+
+1. **Small kinds.** A transform as copies of one butterfly (a product modulo q and a sum, some 700 rows) or of
+   a slice of sixteen, the same for its inverse; the sampling, the hints and the challenge as copies of a step.
+   The walk then reads thousands of rows where it reads 1.9 million. The prover's work stays about the same
+   (the rows are the same rows), though a butterfly whose root is an input costs more than one whose root is
+   built in, and the proof needs more links.
+2. **Links by rule.** Nearly every link is one of a family: word `j` of copy `c` of one kind to word `j'` of copy
+   `c'` of another, for all of a power of two of copies. The sum the verifier takes over such a family is a
+   product over the bits of the copy's number, so a family costs tens of multiplications where it has
+   thousands of links. This needs the wiring to name families, and the transcript to bind them as it binds
+   links now.
+3. **Packings.** A hash's packing is a row for every bit it moves (41 thousand rows for the key's 2,592 bytes,
+   twice). Where a part is whole words at a word's place the links can carry it with no rows; the coin's
+   `hash` puts each part behind its length, which is why its parts are not. That is a change to the hash's
+   format, a consensus matter, or a packing shared by rule.
+4. **The product itself.** Thirteen 64-bit products by schoolbook is some 50 thousand gates; Karatsuba inside
+   the 64 bits would be a third of that.
+5. One walk for the pieces' kind where it stands in several bins: the same circuit is walked once for each.
+
+With 1 and 2 the signed payment's verifier would be near the unsigned one's; with 3 to 5 that one comes down
+toward the estimate. Until then the capacity figures in `spec.md` (4.9 KB a payment, 3,800 a block) rest on a
+merge that has not been shown to fit.
+

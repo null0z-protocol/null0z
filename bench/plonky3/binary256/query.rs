@@ -7,6 +7,9 @@
 //! The values, and the weights, are summed under the powers of the round's challenge ([`combine`]): the one
 //! sum goes into the claim, the other into what the claim must come to at the end.
 //!
+//! The last round has no next polynomial: the opening sends one whole, and each row's value must be that
+//! polynomial's at the row's point ([`sent`]). It has no challenge and no sums.
+//!
 //! The transcript's state before and after the draws, the root, the round's point, the challenge, the folding
 //! point and the two sums are left free: what they must equal is the caller's to wire.
 //!
@@ -20,7 +23,7 @@ use super::keccak_rounds::KeccakRounds;
 use super::merkle::{DIGEST, MerkleNode};
 use super::mul64::Mul64;
 use super::rounds::{Hold, LIMBS};
-use super::{Gadget, combine, draws, fold, opened, stands, weigh};
+use super::{Gadget, combine, draws, fold, opened, sent, stands, weigh};
 use crate::Witness;
 use crate::circuit::{Circuit, Part, Port};
 use crate::wiring::Link;
@@ -49,6 +52,8 @@ pub struct Shape {
     pub variables: usize,
     /// The powers of the round's challenge used before the rows'.
     pub shift: usize,
+    /// Whether the round is the last, its rows held to the polynomial sent.
+    pub last: bool,
 }
 
 impl Shape {
@@ -57,17 +62,30 @@ impl Shape {
         (if self.words { 1 } else { LIMBS }) << self.log_width
     }
 
-    /// The copies of each of the rows' kinds a row's fold has, and its weight after.
+    /// The copies of each of the rows' kinds a row's fold has, and what is done at its point after.
     const fn runs(&self) -> ([usize; ROWS], [usize; 2]) {
         let ([pieces, nodes], [products, held], weight) = (
             opened::copies(self.lanes(), self.depth),
             fold::copies(self.log_width, self.words),
-            weigh::copies(self.variables),
+            if self.last {
+                sent::copies(self.variables)
+            } else {
+                weigh::copies(self.variables)
+            },
         );
         (
             [pieces, nodes, products + weight[0], held + weight[1]],
             [products, held],
         )
+    }
+
+    /// The copies of the products and of the elements held that a sum takes: none in the last round.
+    fn sum(&self) -> [usize; 2] {
+        if self.last {
+            [0, 0]
+        } else {
+            combine::copies(self.rows, self.shift)
+        }
     }
 
     /// The kinds, largest first, and where each came to stand.
@@ -82,7 +100,7 @@ impl Shape {
             .chain(draws::circuits(self.depth))
             .chain([stands::circuit(self.depth, self.variables)])
             .collect();
-        let (runs, sums) = (self.runs().0, combine::copies(self.rows, self.shift));
+        let (runs, sums) = (self.runs().0, self.sum());
         let copies = [runs[0], runs[1], runs[2], runs[3]].map(|run| run * self.rows);
         let copies = [
             copies[0],
@@ -132,7 +150,7 @@ impl Shape {
 
     /// The products and the elements of the sum of the values, and of the weights.
     fn sums(&self, parts: &[&Part; KINDS]) -> [[Part; 2]; 2] {
-        let (runs, sums) = (self.runs().0, combine::copies(self.rows, self.shift));
+        let (runs, sums) = (self.runs().0, self.sum());
         core::array::from_fn(|sum| {
             core::array::from_fn(|kind| {
                 parts[2 + kind].from(self.rows * runs[2 + kind] + sum * sums[kind])
@@ -163,7 +181,8 @@ pub struct Words {
     pub point: Vec<Range<usize>>,
     /// The round's challenge.
     pub challenge: Range<usize>,
-    /// Each coordinate of the opening's folding point, where the rows' points are weighed.
+    /// Each coordinate of the opening's folding point, where the rows' points are weighed; in the last round,
+    /// each element of the polynomial sent.
     pub at: Vec<Range<usize>>,
     /// The rows' values under the powers of the challenge, summed.
     pub sum: Range<usize>,
@@ -179,7 +198,7 @@ struct Each {
     under: opened::Words,
     /// The row folded.
     folded: fold::Words,
-    /// The row's point weighed.
+    /// The row's point weighed, or in the last round the polynomial sent at it.
     weighed: weigh::Words,
 }
 
@@ -191,7 +210,16 @@ fn each(parts: &[&Part; KINDS], shape: &Shape) -> Vec<Each> {
             Each {
                 under: opened::words_at([&of.0[0], &of.0[1]], shape.lanes(), shape.depth),
                 folded: fold::words_at(&of.0[3], shape.log_width, shape.words),
-                weighed: weigh::words_at([&of.1[0], &of.1[1]], shape.variables),
+                weighed: if shape.last {
+                    let sent = sent::words_at([&of.1[0], &of.1[1]], shape.variables);
+                    weigh::Words {
+                        point: sent.point,
+                        at: sent.sent,
+                        weight: sent.value,
+                    }
+                } else {
+                    weigh::words_at([&of.1[0], &of.1[1]], shape.variables)
+                },
                 of,
             }
         })
@@ -208,7 +236,17 @@ pub fn words(circuit: &Circuit, shape: &Shape) -> Words {
     let parts = shape.parts(circuit);
     let (each, sums) = (each(&parts, shape), shape.sums(&parts));
     let drawn = draws::words_at(&Shape::draws(&parts), shape.rows, shape.depth, shape.left);
-    let [values, weights] = [0, 1].map(|sum| combine::words_at(&sums[sum][1], shape.rows));
+    let [values, weights] = [0, 1].map(|sum| {
+        if shape.last {
+            combine::Words {
+                challenge: 0..0,
+                values: Vec::new(),
+                sum: 0..0,
+            }
+        } else {
+            combine::words_at(&sums[sum][1], shape.rows)
+        }
+    });
     Words {
         transcript: [drawn.start, drawn.end],
         root: each[0].under.root.clone(),
@@ -238,16 +276,19 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
     let drawn = Shape::draws(&parts);
     let mut links = draws::links_at(&drawn, slot, shape.rows, shape.left);
     let drawn = draws::words_at(&drawn, shape.rows, shape.depth, shape.left);
-    let [values, weights] = [0, 1].map(|sum| {
-        links.extend(combine::links_at(
-            [&sums[sum][0], &sums[sum][1]],
-            slot,
-            shape.rows,
-            shape.shift,
-        ));
-        combine::words_at(&sums[sum][1], shape.rows)
+    let summed = (!shape.last).then(|| {
+        let [values, weights] = [0, 1].map(|sum| {
+            links.extend(combine::links_at(
+                [&sums[sum][0], &sums[sum][1]],
+                slot,
+                shape.rows,
+                shape.shift,
+            ));
+            combine::words_at(&sums[sum][1], shape.rows)
+        });
+        links.extend(all(&values.challenge, &weights.challenge));
+        [values, weights]
     });
-    links.extend(all(&values.challenge, &weights.challenge));
     let points = parts[POINTS];
     let port = |row: usize, port: Port| {
         points.word(row, points.kind().port(port).expect("a point's port").start)
@@ -266,11 +307,12 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
             shape.log_width,
             shape.words,
         ));
-        links.extend(weigh::links_at(
-            [&weight[0], &weight[1]],
-            slot,
-            shape.variables,
-        ));
+        let after = if shape.last {
+            sent::links_at
+        } else {
+            weigh::links_at
+        };
+        links.extend(after([&weight[0], &weight[1]], slot, shape.variables));
         // A row's place under the root is the index drawn for it, and the index's point is the one weighed.
         for (bit, (&under, drawn)) in own.under.index.iter().zip(bits.clone()).enumerate() {
             links.extend([
@@ -284,7 +326,8 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
                 .zip(&own.weighed.point)
                 .map(|(stood, &weighed)| equal(stood, weighed)),
         );
-        // The lanes hashed are the values folded; the value and the weight are the sums' own.
+        // The lanes hashed are the values folded. The value and the weight are the sums' own; in the last round
+        // the value is the polynomial's at the row's point.
         let folded_lanes = own.folded.row.iter().flat_map(Clone::clone);
         links.extend(
             own.under
@@ -293,8 +336,13 @@ pub fn links(circuit: &Circuit, slot: usize, shape: &Shape) -> Vec<Link> {
                 .zip(folded_lanes)
                 .map(|(&lane, word)| equal(lane, word)),
         );
-        links.extend(all(&own.folded.value, &values.values[row]));
-        links.extend(all(&own.weighed.weight, &weights.values[row]));
+        match &summed {
+            Some([values, weights]) => {
+                links.extend(all(&own.folded.value, &values.values[row]));
+                links.extend(all(&own.weighed.weight, &weights.values[row]));
+            }
+            None => links.extend(all(&own.folded.value, &own.weighed.weight)),
+        }
         // The root, the round's point and the folding point are the first row's.
         let shared = |own: &Each| {
             let points = own
@@ -374,7 +422,12 @@ pub fn witness(
             .collect();
         let (rounds, levels, root) = opened::rows(parts[0].kind(), &hashed, index, siblings);
         let (factors, elements, value) = fold::rows(row, point, shape.words);
-        let (weighing, weighed, weight) = weigh::rows(&stands::point(index, shape.variables), at);
+        let stood = stands::point(index, shape.variables);
+        let (weighing, weighed, weight) = if shape.last {
+            sent::rows(at, &stood)
+        } else {
+            weigh::rows(&stood, at)
+        };
         pieces.extend(rounds);
         nodes.extend(levels);
         products.extend(factors.into_iter().chain(weighing));
@@ -390,6 +443,9 @@ pub fn witness(
         weights.push(weight);
     }
     let [sum, weight] = [&values, &weights].map(|of| {
+        if shape.last {
+            return [0; LIMBS];
+        }
         let (factors, elements, sum) = combine::rows(challenge, of, shape.shift);
         products.extend(factors);
         held.extend(elements);

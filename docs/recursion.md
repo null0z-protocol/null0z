@@ -939,7 +939,16 @@ spend) and each of the last 30 rows' folded values must be its value at the row'
 row, 2^19 bits padded. The verifier's statement of the point holds on the polynomial at the circuit's value
 and at no other (`SelectStatement::verify`); another value or another point breaks a link.
 
+**The last round joined** (same day). `query.rs` takes a round marked last: the same draws, paths and
+folds, then each row's value held to the polynomial sent at the row's point, with no challenge and no sums.
+The test solves for a polynomial through eleven real rows' values (elimination over the small field) and
+the round holds to it; with one element changed it does not, whichever polynomial the witness was made
+with. The spend's last round (30 rows, 13 levels, 5 variables) is 2^27 bits and 51.7 million products.
+
+All four rounds of the spend's opening, each one circuit of its own: 2^30 + 2^29 + 2^27 + 2^27 =
+1.88 x 10^9 bits, 835 million products.
+
 With these every kind of step the opening's verifier takes has its circuit. What is left for the opening
-is joining: the last round's rows with `sent`, the three out-of-domain weights into the rounds' weight
-sums, the rounds' sumchecks between them (the `rounds` circuit), the closing product
-`claim = weights x value`, and one transcript through all of it.
+is joining across rounds: the three out-of-domain weights into the rounds' weight sums, the rounds'
+sumchecks between them (the `rounds` circuit), the closing product `claim = weights x value`, and one
+transcript through all of it.

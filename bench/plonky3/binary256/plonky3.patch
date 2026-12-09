@@ -1555,6 +1555,84 @@ index 3ca89e6..a15041c 100644
 +    #[error("the mask does not account for the zerocheck")]
 +    Mask,
  }
+diff --git a/flock/src/gadgets/balance.rs b/flock/src/gadgets/balance.rs
+new file mode 100644
+index 0000000..fbde9a9
+--- /dev/null
++++ b/flock/src/gadgets/balance.rs
+@@ -0,0 +1,72 @@
++//! A payment's balance: the coin's spec, "Transaction and spend circuit", "checked as integers with explicit
++//! carries".
++//!
++//! Notes in and the transparent coins in on one side, notes out, the transparent coins out and the fee on the
++//! other. Each side is summed over 72 bits, which seventeen values of 64 bits cannot pass, so nothing wraps. The
++//! output is the two sums' difference bit by bit, which the caller's wiring fixes to zero.
++
++use alloc::vec::Vec;
++
++use super::Gadget;
++use crate::circuit::{Builder, Circuit, Wire};
++
++/// Bits of a side's sum.
++const WIDTH: usize = 72;
++
++/// The values of a payment of `N` notes in and `N` out.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++pub struct Balance<const N: usize> {
++    /// The notes spent.
++    pub notes_in: [u64; N],
++    /// The transparent coins in.
++    pub t_in: u64,
++    /// The notes made.
++    pub notes_out: [u64; N],
++    /// The transparent coins out.
++    pub t_out: u64,
++    /// The fee.
++    pub fee: u64,
++}
++
++impl<const N: usize> Gadget for Balance<N> {
++    /// The notes in, the transparent coins in, the notes out, the transparent coins out, then the fee.
++    const INPUT_WORDS: usize = 2 * N + 3;
++
++    /// The sums' difference: zero when the payment balances.
++    type Output = [u64; 2];
++
++    fn circuit() -> Circuit {
++        let mut c = Builder::new(&[64; 35][..2 * N + 3], &[WIDTH]);
++        let wide = |c: &Builder, port: usize| -> Vec<Wire> {
++            let mut word = c.input(port).to_vec();
++            word.resize(WIDTH, Wire::ZERO);
++            word
++        };
++        let mut side = |c: &mut Builder, ports: core::ops::Range<usize>| {
++            let words: Vec<Vec<Wire>> = ports.map(|port| wide(c, port)).collect();
++            c.wrapping_sum(&words.iter().map(Vec::as_slice).collect::<Vec<_>>())
++        };
++        let (paid, made) = (side(&mut c, 0..N + 1), side(&mut c, N + 1..2 * N + 3));
++        for bit in 0..WIDTH {
++            let differs = c.xor(paid[bit], made[bit]);
++            c.output(0, bit, differs);
++        }
++        c.finish()
++    }
++
++    fn write_input(&self, words: &mut [u64]) {
++        words[..N].copy_from_slice(&self.notes_in);
++        words[N] = self.t_in;
++        words[N + 1..2 * N + 1].copy_from_slice(&self.notes_out);
++        words[2 * N + 1] = self.t_out;
++        words[2 * N + 2] = self.fee;
++    }
++
++    fn decode_output(words: &[u64]) -> [u64; 2] {
++        [words[0], words[1]]
++    }
++
++    fn write_output(output: &[u64; 2], words: &mut [u64]) {
++        words.copy_from_slice(output);
++    }
++}
 diff --git a/flock/src/gadgets/blake2s.rs b/flock/src/gadgets/blake2s.rs
 index ee2e1c6..85ed66a 100644
 --- a/flock/src/gadgets/blake2s.rs
@@ -1756,12 +1834,14 @@ index f8d239f..a55615d 100644
      /// One instance's `A z` and `B z`, computed on lanes.
      fn rows(&self, az: &mut [u64], bz: &mut [u64]) {
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..c5715f2 100644
+index 4fa6cf8..3768e9c 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -4,8 +4,13 @@
+@@ -3,9 +3,15 @@
+ //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
++pub mod balance;
  pub mod blake2s;
 +pub mod blind;
  pub mod blake3;
@@ -1774,7 +1854,7 @@ index 4fa6cf8..c5715f2 100644
  pub mod sha256;
  
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..5ca59f9 100644
+index 559d41f..6a16e1f 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -1806,7 +1886,7 @@ index 559d41f..5ca59f9 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,188 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,207 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -1994,6 +2074,25 @@ index 559d41f..5ca59f9 100644
 +    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +    let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
 +    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++}
++
++/// A payment balances only as integers: a sum that wraps 64 bits is not a balance.
++#[test]
++fn a_balance_is_zero_only_when_both_sides_sum_alike() {
++    use super::balance::Balance;
++
++    let circuit = Balance::<2>::circuit();
++    let differs = |b: Balance<2>| {
++        let witness = Balance::witness(&circuit, 0, &[b], &b);
++        Balance::<2>::decode_output(circuit.output_words(witness.z())) != [0, 0]
++    };
++    let fair = Balance { notes_in: [700, 50], t_in: 9, notes_out: [u64::from(u32::MAX), 0], t_out: 3, fee: 0 };
++    let fair = Balance { notes_in: [u64::from(u32::MAX), 5], ..fair };
++    assert!(differs(fair));
++    assert!(!differs(Balance { notes_in: [u64::from(u32::MAX) - 6, 0], ..fair }));
++    assert!(!differs(Balance { notes_in: [u64::MAX, u64::MAX], t_in: 2, notes_out: [u64::MAX, u64::MAX], t_out: 1, fee: 1 }));
++    // Two to the 64th and one on one side, one on the other: alike in 64 bits, not as integers.
++    assert!(differs(Balance { notes_in: [u64::MAX, 2], t_in: 0, notes_out: [1, 0], t_out: 0, fee: 0 }));
 +}
 diff --git a/flock/src/hidden.rs b/flock/src/hidden.rs
 new file mode 100644

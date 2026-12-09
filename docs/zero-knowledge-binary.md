@@ -176,5 +176,6 @@ balance) is not in these figures.
 4. The payment circuit: tree paths and hashes are built (`gadgets/merkle.rs`, `gadgets/keccak.rs`). The path
    gadget now hashes from any start state, and from the state after the name "node" it is the coin's own
    `pair` (tested against `crates/hash`): so the tree path under the anchor and the nullifier, both `pair`s,
-   are this gadget. The part of random gates and words is built (`gadgets/blind.rs`). The note's two
-   commitments (TupleHash, two blocks), the owner tag, the lock and the balance are not built.
+   are this gadget. The part of random gates and words is built (`gadgets/blind.rs`), and the balance
+   (`gadgets/balance.rs`: both sides summed over 72 bits, so a sum that wraps 64 bits is refused; tested). The
+   note's two commitments (TupleHash, two blocks), the owner tag and the lock are not built.

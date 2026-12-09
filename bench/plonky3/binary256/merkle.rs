@@ -63,7 +63,10 @@ pub fn circuit(log_levels: usize) -> Circuit {
 /// The caller's kinds follow the nodes, so all of one kind's copies may not be larger than the nodes are.
 #[must_use]
 pub fn circuit_with(log_levels: usize, more: Vec<(Circuit, usize)>) -> Circuit {
-    let mut kinds = vec![(KeccakRounds::circuit(), 3 + log_levels), (MerkleNode::circuit(), log_levels)];
+    let mut kinds = vec![
+        (KeccakRounds::circuit(), 3 + log_levels),
+        (MerkleNode::circuit(), log_levels),
+    ];
     kinds.extend(more);
     Circuit::composite(kinds)
 }
@@ -100,7 +103,10 @@ pub fn links(path: &Circuit, slot: usize, start: &[u64; 25]) -> Vec<Link> {
                 None => Link::fixed(to, start[lane]),
             });
             if lane < 2 * DIGEST {
-                links.push(Link::fixed((slot, nodes.word(level, before + lane)), start[lane]));
+                links.push(Link::fixed(
+                    (slot, nodes.word(level, before + lane)),
+                    start[lane],
+                ));
             }
         }
         for i in 0..PIECES {
@@ -159,7 +165,12 @@ pub fn witness(path: &Circuit, paths: &[MerklePath], start: &[u64; 25]) -> Witne
 ///
 /// As [`witness`], or the caller's witnesses are not the circuit's.
 #[must_use]
-pub fn witness_with(path: &Circuit, paths: &[MerklePath], start: &[u64; 25], more: Vec<Witness>) -> Witness {
+pub fn witness_with(
+    path: &Circuit,
+    paths: &[MerklePath],
+    start: &[u64; 25],
+    more: Vec<Witness>,
+) -> Witness {
     let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
     assert!(paths.len().is_power_of_two(), "a power of two of paths");
     let log_paths = paths.len().ilog2() as usize;
@@ -194,8 +205,18 @@ pub fn witness_with(path: &Circuit, paths: &[MerklePath], start: &[u64; 25], mor
         }
     }
     let mut kinds = vec![
-        KeccakRounds::witness(pieces.kind(), log_paths + pieces.log_copies(), &rounds, &rounds[0]),
-        MerkleNode::witness(nodes.kind(), log_paths + nodes.log_copies(), &ordered, &ordered[0]),
+        KeccakRounds::witness(
+            pieces.kind(),
+            log_paths + pieces.log_copies(),
+            &rounds,
+            &rounds[0],
+        ),
+        MerkleNode::witness(
+            nodes.kind(),
+            log_paths + nodes.log_copies(),
+            &ordered,
+            &ordered[0],
+        ),
     ];
     kinds.extend(more);
     Witness::composite(path, &kinds)
@@ -210,7 +231,14 @@ impl MerkleNode {
         } else {
             (self.below, self.sibling)
         };
-        core::array::from_fn(|i| self.start[i] ^ if i < DIGEST { left[i] } else { right[i - DIGEST] })
+        core::array::from_fn(|i| {
+            self.start[i]
+                ^ if i < DIGEST {
+                    left[i]
+                } else {
+                    right[i - DIGEST]
+                }
+        })
     }
 }
 
@@ -230,7 +258,10 @@ impl Gadget for MerkleNode {
             let first = c.mux(right, sibling, below);
             let both = c.xor(below, sibling);
             let second = c.xor(first, both);
-            let (first, second) = (c.xor(first, c.input(3)[bit]), c.xor(second, c.input(3)[bits + bit]));
+            let (first, second) = (
+                c.xor(first, c.input(3)[bit]),
+                c.xor(second, c.input(3)[bits + bit]),
+            );
             c.output(0, bit, first);
             c.output(1, bit, second);
         }

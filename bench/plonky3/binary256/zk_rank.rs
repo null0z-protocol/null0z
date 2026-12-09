@@ -6,7 +6,8 @@
 //!
 //! Run alone: `cargo test --release -p p3-flock --features blind zk_rank -- --nocapture --test-threads 1`.
 //! Env: `PAD` (words of unread random bits an instance), `GATES` (words of random gates of each kind an instance),
-//! `LOGN` (instances, as a power of two), `SEC` (the commitment's level), `FOLD` (variables a round folds).
+//! `LOGN` (instances, as a power of two), `SEC` (the commitment's level), `FOLD` (variables a round folds), `FIRST` (those the first round folds, if not the same),
+//! `ONLY` (the view's sections to keep, a bit each in the order of `view`), `MASKS` (1: one mask for all statements).
 
 use alloc::string::String;
 use alloc::vec;
@@ -24,7 +25,10 @@ use crate::hidden::{self, HiddenProof};
 use crate::{Batch, Builder, Circuit, FlockChallenger, FlockConfig, PublicPorts, Witness};
 
 fn env(name: &str, default: usize) -> usize {
-    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
+    std::env::var(name)
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
 }
 
 /// Input words of an instance: 2 the statement's, then `pad` unread, then `gates` for each of the three kinds
@@ -52,7 +56,11 @@ impl Shape {
         }
         for g in 0..self.gates {
             let port = |k: usize| 2 + self.pad + k * self.gates + g;
-            let (s, t, zero) = (c.input(port(0)).to_vec(), c.input(port(1)).to_vec(), c.input(port(2)).to_vec());
+            let (s, t, zero) = (
+                c.input(port(0)).to_vec(),
+                c.input(port(1)).to_vec(),
+                c.input(port(2)).to_vec(),
+            );
             for bit in 0..64 {
                 c.and(s[bit], zero[bit]);
                 c.and(zero[bit], t[bit]);
@@ -74,7 +82,10 @@ impl Shape {
 fn view(proof: &HiddenProof) -> Vec<(&'static str, Vec<u64>)> {
     fn bits<T: Serialize>(part: &T) -> Vec<u64> {
         let text: String = serde_json::to_string(part).unwrap();
-        text.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect()
+        text.split(|c: char| !c.is_ascii_digit())
+            .filter(|t| !t.is_empty())
+            .map(|t| t.parse().unwrap())
+            .collect()
     }
     fn rows<F: Serialize, EF: Serialize, P>(openings: &QueryOpenings<F, EF, P>) -> Vec<u64> {
         match openings {
@@ -93,7 +104,10 @@ fn view(proof: &HiddenProof) -> Vec<(&'static str, Vec<u64>)> {
         ("lincheck slices", bits(&proof.lincheck.slices)),
         ("ring switch", bits(&proof.opening.reduction)),
         ("whir outside", bits(&whir.initial_ood_answers)),
-        ("whir sumcheck", bits(&whir.initial_sumcheck.polynomial_evaluations)),
+        (
+            "whir sumcheck",
+            bits(&whir.initial_sumcheck.polynomial_evaluations),
+        ),
         ("whir last word", bits(&whir.final_poly)),
         ("last cells", rows(&whir.final_openings)),
         ("mask sumcheck", bits(&mask)),
@@ -103,8 +117,19 @@ fn view(proof: &HiddenProof) -> Vec<(&'static str, Vec<u64>)> {
     }
     for (at, round) in whir.rounds.iter().enumerate() {
         parts[4].1.extend(bits(&round.ood_answers));
-        parts[5].1.extend(bits(&round.sumcheck.polynomial_evaluations));
-        parts.push((["cells of round 0", "cells of round 1", "cells of round 2", "cells of round 3", "cells of a later round"][at.min(4)], rows(&round.openings)));
+        parts[5]
+            .1
+            .extend(bits(&round.sumcheck.polynomial_evaluations));
+        parts.push((
+            [
+                "cells of round 0",
+                "cells of round 1",
+                "cells of round 2",
+                "cells of round 3",
+                "cells of a later round",
+            ][at.min(4)],
+            rows(&round.openings),
+        ));
     }
     parts
 }
@@ -119,8 +144,13 @@ impl Span {
         for word in 0..v.len() {
             while v[word] != 0 {
                 let at = 64 * word + v[word].trailing_zeros() as usize;
-                let Some(Some(row)) = self.0.get(at) else { break };
-                v[word..].iter_mut().zip(&row[word..]).for_each(|(a, b)| *a ^= b);
+                let Some(Some(row)) = self.0.get(at) else {
+                    break;
+                };
+                v[word..]
+                    .iter_mut()
+                    .zip(&row[word..])
+                    .for_each(|(a, b)| *a ^= b);
             }
             // A bit with no row stays; clear it from the search by moving past it.
             let mut rest = v[word];
@@ -128,7 +158,10 @@ impl Span {
                 let at = 64 * word + rest.trailing_zeros() as usize;
                 match self.0.get(at) {
                     Some(Some(row)) => {
-                        v[word..].iter_mut().zip(&row[word..]).for_each(|(a, b)| *a ^= b);
+                        v[word..]
+                            .iter_mut()
+                            .zip(&row[word..])
+                            .for_each(|(a, b)| *a ^= b);
                         rest = v[word] & !((1u64 << (at % 64)) - 1) & !(1u64 << (at % 64));
                     }
                     _ => rest &= rest - 1,
@@ -140,7 +173,9 @@ impl Span {
     /// Adds `v`; whether it was outside the span.
     fn add(&mut self, mut v: Vec<u64>) -> bool {
         self.reduce(&mut v);
-        let Some(word) = v.iter().position(|&w| w != 0) else { return false };
+        let Some(word) = v.iter().position(|&w| w != 0) else {
+            return false;
+        };
         let at = 64 * word + v[word].trailing_zeros() as usize;
         if self.0.len() <= at {
             self.0.resize(at + 1, None);
@@ -152,38 +187,87 @@ impl Span {
 
 #[test]
 fn zk_rank() {
-    let shape = Shape { pad: env("PAD", 4), gates: env("GATES", 2) };
+    let shape = Shape {
+        pad: env("PAD", 4),
+        gates: env("GATES", 2),
+    };
     let (log_n, circuit) = (env("LOGN", 6), shape.circuit());
-    let batch = Batch::new(&circuit, log_n).unwrap();
+    let padded = circuit.padded();
+    let batch = Batch::new(&padded, log_n).unwrap();
     let mut config = FlockConfig::default();
     (config.pcs.security_bits, config.pcs.query_grinding) = (env("SEC", 8), 0);
-    (config.pcs.first_folding, config.pcs.folding) = (env("FOLD", 6), env("FOLD", 4).min(4));
+    (config.pcs.first_folding, config.pcs.folding) =
+        (env("FIRST", env("FOLD", 6)), env("FOLD", 4).min(4));
     config.pcs.first_reduction = config.pcs.first_reduction.min(config.pcs.first_folding);
+    // The mask's words are the statement's side; every other free word is random.
+    let mask: alloc::collections::BTreeSet<usize> = hidden::mask_words(&batch).collect();
     let prove = |real: u64, random: u64| {
-        let (mut real, mut random) = (SmallRng::seed_from_u64(real), SmallRng::seed_from_u64(random));
-        let rows: Vec<Vec<u64>> = (0..1 << log_n).map(|_| shape.row(&mut real, &mut random)).collect();
-        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| words.copy_from_slice(row));
+        let (mut real, mut random) = (
+            SmallRng::seed_from_u64(real),
+            SmallRng::seed_from_u64(random),
+        );
+        let rows: Vec<Vec<u64>> = (0..1 << log_n)
+            .map(|_| shape.row(&mut real, &mut random))
+            .collect();
+        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
+            words.copy_from_slice(row)
+        });
+        // MASKS=1: every statement has the same mask, so the zerocheck's remainder, which the verifier
+        // has and the mask's sumcheck with the region's opened value gives back, is the same too.
+        let mut fixed = SmallRng::seed_from_u64(7);
+        let same = env("MASKS", 0) == 1;
+        let pad: Vec<u64> = (0..witness.z().len())
+            .map(|word| {
+                if mask.contains(&(2 * word + 1)) {
+                    if same {
+                        fixed.next_u64()
+                    } else {
+                        real.next_u64()
+                    }
+                } else {
+                    random.next_u64()
+                }
+            })
+            .collect();
+        let witness = witness.padded(&circuit, &pad);
         BLIND.store(1, Relaxed);
         let mut challenger = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
-        let mask_words = 1 << (hidden::mask_log_bits(batch.log_n()) - 6);
-        // The mask's words from the statement's side, the words that cover them from the random side.
-        let mask: Vec<u64> = (0..1usize << (batch.log_n() - 6))
-            .map(|word| if word % 2 == 0 && word < mask_words { real.next_u64() } else { random.next_u64() })
-            .collect();
-        let proof = hidden::prove(&config, &batch, &PublicPorts::default(), &crate::Wiring::default(), witness, &mask, &mut challenger).unwrap();
+        let proof = hidden::prove(
+            &config,
+            &batch,
+            &PublicPorts::default(),
+            &crate::Wiring::default(),
+            witness,
+            &mut challenger,
+        )
+        .unwrap();
         BLIND.store(0, Relaxed);
         let only: usize = env("ONLY", usize::MAX);
-        view(&proof).into_iter().enumerate().filter(|(i, _)| only >> i & 1 == 1).map(|(_, part)| part).collect::<Vec<_>>()
+        view(&proof)
+            .into_iter()
+            .enumerate()
+            .filter(|(i, _)| only >> i & 1 == 1)
+            .map(|(_, part)| part)
+            .collect::<Vec<_>>()
     };
     let base = prove(0, 0);
-    let names: Vec<(&str, usize)> = base.iter().map(|(name, bits)| (*name, bits.len())).collect();
+    let names: Vec<(&str, usize)> = base
+        .iter()
+        .map(|(name, bits)| (*name, bits.len()))
+        .collect();
     let flat = |parts: Vec<(&str, Vec<u64>)>| -> Vec<u64> {
         let all = parts.into_iter().flat_map(|(_, bits)| bits);
-        all.zip(base.iter().flat_map(|(_, bits)| bits)).map(|(a, b)| a ^ b).collect()
+        all.zip(base.iter().flat_map(|(_, bits)| bits))
+            .map(|(a, b)| a ^ b)
+            .collect()
     };
     let width: usize = names.iter().map(|(_, words)| 64 * words).sum();
-    println!("witness 2^{} bits, {} random; view {width} bits: {names:?}", batch.log_n(),
-        (64 * (shape.pad + 2 * shape.gates)) << log_n);
+    println!(
+        "witness 2^{} bits, {} random; view {width} bits: {names:?}",
+        batch.log_n(),
+        (64 * (shape.pad + 2 * shape.gates) << log_n) + (1usize << (batch.log_n() - 1))
+            - 64 * mask.len()
+    );
 
     // The random bits alone, until 64 draws in a row add nothing.
     let (mut span, mut rank, mut idle, mut seed) = (Span::default(), 0, 0, 1);
@@ -211,7 +295,14 @@ fn zk_rank() {
             from += words;
         }
     }
-    let shown: Vec<(&str, usize)> = names.iter().zip(&outside).map(|((name, _), &n)| (*name, n)).collect();
+    let shown: Vec<(&str, usize)> = names
+        .iter()
+        .zip(&outside)
+        .map(|((name, _), &n)| (*name, n))
+        .collect();
     println!("of 32 other statements, those that show outside the span, by section: {shown:?}");
-    assert!(outside.iter().all(|&n| n == 0), "the proof shows more than the random bits cover");
+    assert!(
+        outside.iter().all(|&n| n == 0),
+        "the proof shows more than the random bits cover"
+    );
 }

@@ -956,7 +956,7 @@ index e7855b5..568c03e 100644
  
  fn bench_zerocheck(c: &mut Criterion) {
 diff --git a/flock/examples/prove_hash.rs b/flock/examples/prove_hash.rs
-index 3fc892a..3c23ca7 100644
+index 3fc892a..9cda84e 100644
 --- a/flock/examples/prove_hash.rs
 +++ b/flock/examples/prove_hash.rs
 @@ -8,12 +8,20 @@
@@ -1005,18 +1005,38 @@ index 3fc892a..3c23ca7 100644
      let (mut wit, mut pro, mut ver) = (vec![], vec![], vec![]);
      let mut size = 0;
      let mut statement = PublicPorts::default();
-@@ -85,13 +98,37 @@ fn run<G: Gadget + Sync>(
+@@ -85,13 +98,57 @@ fn run<G: Gadget + Sync>(
              build = t.elapsed();
          }
  
-+        // HIDDEN=1: the masked zerocheck of `hidden`, with a fresh mask a run.
++        // HIDDEN=1: the hidden proof of `hidden`, on the padded circuit, with fresh random words a run.
 +        if std::env::var("HIDDEN").is_ok() {
-+            let mask: Vec<u64> = (0..1usize << (batch.log_n() - 6)).map(|_| rng.next_u64()).collect();
++            let padded = circuit.padded();
++            let batch = Batch::new(&padded, log_n).expect("a batch the zerocheck takes");
++            let pad: Vec<u64> = (0..witness.z().len()).map(|_| rng.next_u64()).collect();
++            let none = PublicPorts::default();
 +            let t = Instant::now();
-+            let proof = hidden::prove(&config, &batch, &statement, &Wiring::default(), witness, &mask, &mut sponge()).expect("prove");
++            let witness = witness.padded(&circuit, &pad);
++            let proof = hidden::prove(
++                &config,
++                &batch,
++                &none,
++                &Wiring::default(),
++                witness,
++                &mut sponge(),
++            )
++            .expect("prove");
 +            pro.push(t.elapsed());
 +            let t = Instant::now();
-+            hidden::verify(&config, &batch, &statement, &Wiring::default(), &proof, &mut sponge()).expect("verify");
++            hidden::verify(
++                &config,
++                &batch,
++                &none,
++                &Wiring::default(),
++                &proof,
++                &mut sponge(),
++            )
++            .expect("verify");
 +            ver.push(t.elapsed());
 +            size = postcard::to_allocvec(&proof).expect("serialize").len();
 +            continue;
@@ -1043,7 +1063,7 @@ index 3fc892a..3c23ca7 100644
          size = postcard_len(&proof);
      }
      let (w, p, v) = (median(wit), median(pro), median(ver));
-@@ -111,6 +148,281 @@ fn run<G: Gadget + Sync>(
+@@ -111,6 +168,270 @@ fn run<G: Gadget + Sync>(
      );
  }
  
@@ -1273,17 +1293,6 @@ index 3fc892a..3c23ca7 100644
 +        ver.push(t.elapsed());
 +        #[cfg(feature = "count")]
 +        report("wired", before);
-+
-+        // HIDDEN=1: the same wired proof with the masked zerocheck.
-+        if std::env::var("HIDDEN").is_ok() {
-+            let mut rng = SmallRng::seed_from_u64(0x4A5C);
-+            let mask: Vec<u64> = (0..1usize << (batch.log_n() - 6)).map(|_| rng.next_u64()).collect();
-+            let t = Instant::now();
-+            let proof = hidden::prove(&config, &batch, &statement, &wiring, witness(), &mask, &mut sponge()).expect("prove hidden");
-+            let took = t.elapsed();
-+            hidden::verify(&config, &batch, &statement, &wiring, &proof, &mut sponge()).expect("verify hidden");
-+            println!("hidden: prove and witness {took:?}, proof {} KiB", postcard::to_allocvec(&proof).expect("serialize").len() / 1024);
-+        }
 +    }
 +    println!(
 +        "{name} chain 2^{log_n}, blocks of 2^{log_block}, {n_links} links, k_log {}, {} ANDs (level {}): witness {:?}, prove {:?} plain, {:?} wired; verify wired {:?}; proof {} KiB plain, {} KiB wired",
@@ -1325,7 +1334,7 @@ index 3fc892a..3c23ca7 100644
  /// Serialized proof size in bytes.
  fn postcard_len(proof: &p3_flock::FlockProof) -> usize {
      postcard::to_allocvec(proof).expect("serialize").len()
-@@ -152,6 +464,78 @@ fn main() {
+@@ -152,6 +473,78 @@ fn main() {
          "keccak" => run("keccak", log_n, runs, public, |rng| {
              KeccakF1600(core::array::from_fn(|_| rng.next_u64()))
          }),
@@ -1585,7 +1594,7 @@ index 0000000..a1ebbce
 +    }
 +}
 diff --git a/flock/src/circuit/mod.rs b/flock/src/circuit/mod.rs
-index dcf0473..927b7b6 100644
+index dcf0473..34bd33b 100644
 --- a/flock/src/circuit/mod.rs
 +++ b/flock/src/circuit/mod.rs
 @@ -3,14 +3,16 @@
@@ -1606,7 +1615,22 @@ index dcf0473..927b7b6 100644
  use p3_maybe_rayon::prelude::*;
  use p3_symmetric::CryptographicHasher;
  pub use wire::{Wire, Word};
-@@ -66,8 +68,10 @@ pub struct Circuit {
+@@ -40,6 +42,14 @@ fn slot(index: usize) -> u32 {
+     u32::try_from(index).expect("circuit index fits in 32 bits")
+ }
+ 
++/// Where word `word` of an instance of `2^k_log` bits sits once every word has a free word beside it.
++///
++/// The pair's side is the word's top index bit: a pair fixed by its low index bits, or by its high ones, then
++/// holds circuit words and free words both, which is what the opening's cells need (`zk_rank`).
++pub(crate) const fn padded_word(k_log: usize, word: usize) -> usize {
++    2 * word + (word >> (k_log - 7))
++}
++
+ /// A port of a circuit, by its index among the inputs or among the outputs.
+ #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+ pub enum Port {
+@@ -66,8 +76,10 @@ pub struct Circuit {
      inputs: Vec<Range<usize>>,
      /// Each output port's words, after the inputs'.
      outputs: Vec<Range<usize>>,
@@ -1619,7 +1643,7 @@ index dcf0473..927b7b6 100644
  }
  
  impl Circuit {
-@@ -91,7 +95,8 @@ impl Circuit {
+@@ -91,7 +103,8 @@ impl Circuit {
              n_input_words,
              inputs,
              outputs,
@@ -1629,7 +1653,7 @@ index dcf0473..927b7b6 100644
          };
          circuit.digest = circuit.compute_digest();
          circuit
-@@ -131,9 +136,9 @@ impl Circuit {
+@@ -131,12 +144,69 @@ impl Circuit {
          .cloned()
      }
  
@@ -1641,7 +1665,67 @@ index dcf0473..927b7b6 100644
          &self.digest
      }
  
-@@ -162,19 +167,19 @@ impl Circuit {
++    /// The circuit with a free word beside each of its words, for a proof that hides (`hidden.rs`).
++    ///
++    /// The free word is read by no gate, so the prover fills it at random. A composite pads each of its kinds.
++    /// The ports are not carried over: name the padded words through [`Self::padded_at`].
++    #[must_use]
++    pub fn padded(&self) -> Self {
++        if !self.parts.is_empty() {
++            let kinds = self
++                .parts
++                .iter()
++                .map(|part| (part.kind().padded(), part.log_copies()));
++            return Self::composite(kinds.collect());
++        }
++        let at = |s: u32| slot(64 * padded_word(self.k_log, s as usize / 64) + s as usize % 64);
++        let mut gates: Vec<Gate> = self
++            .gates
++            .iter()
++            .map(|&gate| match gate {
++                Gate::Free(s) => Gate::Free(at(s)),
++                Gate::Xor(..) => gate,
++                Gate::And(x, y, s) => Gate::And(x, y, at(s)),
++                Gate::Copy(x, s) => Gate::Copy(x, at(s)),
++            })
++            .collect();
++        for word in 0..(1usize << self.k_log) / 64 {
++            let free = 64 * (padded_word(self.k_log, word) ^ 1);
++            gates.extend((free..free + 64).map(|s| Gate::Free(slot(s))));
++        }
++        let mut circuit = Self {
++            gates,
++            const_pos: at(slot(self.const_pos)) as usize,
++            k_log: self.k_log + 1,
++            useful_bits: 2 << self.k_log,
++            n_input_words: 0,
++            inputs: Vec::new(),
++            outputs: Vec::new(),
++            parts: Vec::new(),
++            digest: [0; 64],
++        };
++        circuit.digest = circuit.compute_digest();
++        circuit
++    }
++
++    /// Where a word of an instance sits in the padded circuit; none for a word of no kind of a composite.
++    #[must_use]
++    pub fn padded_at(&self, word: usize) -> Option<usize> {
++        if self.parts.is_empty() {
++            return Some(padded_word(self.k_log, word));
++        }
++        // Every kind doubles, so every part starts at twice its word.
++        let part = self.parts.iter().rfind(|part| part.first_word() <= word)?;
++        let (kind, within) = (part.kind(), word - part.first_word());
++        let words = 1usize << (kind.k_log - 6);
++        (within >> part.log_copies() < words)
++            .then(|| 2 * (word - within % words) + padded_word(kind.k_log, within % words))
++    }
++
+     /// One instance's output port words, read from its packed `z`.
+     ///
+     /// # Panics
+@@ -162,19 +232,19 @@ impl Circuit {
          &self.gates
      }
  
@@ -1665,7 +1749,7 @@ index dcf0473..927b7b6 100644
              })
              .collect();
          let mut shape = Vec::with_capacity(40);
-@@ -187,7 +192,7 @@ impl Circuit {
+@@ -187,7 +257,7 @@ impl Circuit {
          ] {
              shape.extend_from_slice(&(v as u64).to_be_bytes());
          }
@@ -1674,7 +1758,7 @@ index dcf0473..927b7b6 100644
              core::iter::once(shape.as_slice()).chain(chunks.iter().map(|c| c.as_slice())),
          )
      }
-@@ -255,6 +260,7 @@ impl Circuit {
+@@ -255,6 +325,7 @@ impl Circuit {
      /// # Panics
      ///
      /// - The vector has the wrong length.
@@ -2106,10 +2190,10 @@ index 0000000..8960c23
 +}
 diff --git a/flock/src/gadgets/merkle.rs b/flock/src/gadgets/merkle.rs
 new file mode 100644
-index 0000000..a33530c
+index 0000000..d9798b7
 --- /dev/null
 +++ b/flock/src/gadgets/merkle.rs
-@@ -0,0 +1,254 @@
+@@ -0,0 +1,285 @@
 +//! A Merkle path of the 512-bit Keccak tree, a level at a time: the node's two children in order, then their hash.
 +//!
 +//! The hash is one permutation over the children and nine zero lanes, its first eight lanes the parent,
@@ -2175,7 +2259,10 @@ index 0000000..a33530c
 +/// The caller's kinds follow the nodes, so all of one kind's copies may not be larger than the nodes are.
 +#[must_use]
 +pub fn circuit_with(log_levels: usize, more: Vec<(Circuit, usize)>) -> Circuit {
-+    let mut kinds = vec![(KeccakRounds::circuit(), 3 + log_levels), (MerkleNode::circuit(), log_levels)];
++    let mut kinds = vec![
++        (KeccakRounds::circuit(), 3 + log_levels),
++        (MerkleNode::circuit(), log_levels),
++    ];
 +    kinds.extend(more);
 +    Circuit::composite(kinds)
 +}
@@ -2212,7 +2299,10 @@ index 0000000..a33530c
 +                None => Link::fixed(to, start[lane]),
 +            });
 +            if lane < 2 * DIGEST {
-+                links.push(Link::fixed((slot, nodes.word(level, before + lane)), start[lane]));
++                links.push(Link::fixed(
++                    (slot, nodes.word(level, before + lane)),
++                    start[lane],
++                ));
 +            }
 +        }
 +        for i in 0..PIECES {
@@ -2271,7 +2361,12 @@ index 0000000..a33530c
 +///
 +/// As [`witness`], or the caller's witnesses are not the circuit's.
 +#[must_use]
-+pub fn witness_with(path: &Circuit, paths: &[MerklePath], start: &[u64; 25], more: Vec<Witness>) -> Witness {
++pub fn witness_with(
++    path: &Circuit,
++    paths: &[MerklePath],
++    start: &[u64; 25],
++    more: Vec<Witness>,
++) -> Witness {
 +    let (pieces, nodes) = (&path.parts()[0], &path.parts()[1]);
 +    assert!(paths.len().is_power_of_two(), "a power of two of paths");
 +    let log_paths = paths.len().ilog2() as usize;
@@ -2306,8 +2401,18 @@ index 0000000..a33530c
 +        }
 +    }
 +    let mut kinds = vec![
-+        KeccakRounds::witness(pieces.kind(), log_paths + pieces.log_copies(), &rounds, &rounds[0]),
-+        MerkleNode::witness(nodes.kind(), log_paths + nodes.log_copies(), &ordered, &ordered[0]),
++        KeccakRounds::witness(
++            pieces.kind(),
++            log_paths + pieces.log_copies(),
++            &rounds,
++            &rounds[0],
++        ),
++        MerkleNode::witness(
++            nodes.kind(),
++            log_paths + nodes.log_copies(),
++            &ordered,
++            &ordered[0],
++        ),
 +    ];
 +    kinds.extend(more);
 +    Witness::composite(path, &kinds)
@@ -2322,7 +2427,14 @@ index 0000000..a33530c
 +        } else {
 +            (self.below, self.sibling)
 +        };
-+        core::array::from_fn(|i| self.start[i] ^ if i < DIGEST { left[i] } else { right[i - DIGEST] })
++        core::array::from_fn(|i| {
++            self.start[i]
++                ^ if i < DIGEST {
++                    left[i]
++                } else {
++                    right[i - DIGEST]
++                }
++        })
 +    }
 +}
 +
@@ -2342,7 +2454,10 @@ index 0000000..a33530c
 +            let first = c.mux(right, sibling, below);
 +            let both = c.xor(below, sibling);
 +            let second = c.xor(first, both);
-+            let (first, second) = (c.xor(first, c.input(3)[bit]), c.xor(second, c.input(3)[bits + bit]));
++            let (first, second) = (
++                c.xor(first, c.input(3)[bit]),
++                c.xor(second, c.input(3)[bits + bit]),
++            );
 +            c.output(0, bit, first);
 +            c.output(1, bit, second);
 +        }
@@ -2365,7 +2480,7 @@ index 0000000..a33530c
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..3768e9c 100644
+index 4fa6cf8..b82a3e3 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
 @@ -3,9 +3,15 @@
@@ -2374,8 +2489,8 @@ index 4fa6cf8..3768e9c 100644
  mod arx;
 +pub mod balance;
  pub mod blake2s;
-+pub mod blind;
  pub mod blake3;
++pub mod blind;
  pub mod keccak;
 +pub mod keccak_rounds;
 +pub mod merkle;
@@ -2692,7 +2807,7 @@ index 0000000..2e4b0c4
 +    }
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..6a16e1f 100644
+index 559d41f..64c97aa 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -2724,7 +2839,7 @@ index 559d41f..6a16e1f 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,207 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,237 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -2899,9 +3014,15 @@ index 559d41f..6a16e1f 100644
 +        0x8ae47a403ca89bf5, 0x17ee1d97e23bd06f, 0xc4e1bb17e488ff26, 0x7234f9427cd69932,
 +    ];
 +    let digest = |from: u8| -> [u64; 8] {
-+        core::array::from_fn(|lane| u64::from_le_bytes(core::array::from_fn(|byte| from + (8 * lane + byte) as u8)))
++        core::array::from_fn(|lane| {
++            u64::from_le_bytes(core::array::from_fn(|byte| from + (8 * lane + byte) as u8))
++        })
 +    };
-+    let path = MerklePath { leaf: digest(0), index: 0, siblings: vec![digest(64)] };
++    let path = MerklePath {
++        leaf: digest(0),
++        index: 0,
++        siblings: vec![digest(64)],
++    };
 +    let circuit = merkle::circuit(0);
 +    let witness = merkle::witness(&circuit, core::slice::from_ref(&path), &start);
 +    assert_eq!(witness.z()[merkle::root_words(&circuit)], hashed);
@@ -2924,26 +3045,53 @@ index 559d41f..6a16e1f 100644
 +        let witness = Balance::witness(&circuit, 0, &[b], &b);
 +        Balance::<2>::decode_output(circuit.output_words(witness.z())) != [0, 0]
 +    };
-+    let fair = Balance { notes_in: [700, 50], t_in: 9, notes_out: [u64::from(u32::MAX), 0], t_out: 3, fee: 0 };
-+    let fair = Balance { notes_in: [u64::from(u32::MAX), 5], ..fair };
++    let fair = Balance {
++        notes_in: [700, 50],
++        t_in: 9,
++        notes_out: [u64::from(u32::MAX), 0],
++        t_out: 3,
++        fee: 0,
++    };
++    let fair = Balance {
++        notes_in: [u64::from(u32::MAX), 5],
++        ..fair
++    };
 +    assert!(differs(fair));
-+    assert!(!differs(Balance { notes_in: [u64::from(u32::MAX) - 6, 0], ..fair }));
-+    assert!(!differs(Balance { notes_in: [u64::MAX, u64::MAX], t_in: 2, notes_out: [u64::MAX, u64::MAX], t_out: 1, fee: 1 }));
++    assert!(!differs(Balance {
++        notes_in: [u64::from(u32::MAX) - 6, 0],
++        ..fair
++    }));
++    assert!(!differs(Balance {
++        notes_in: [u64::MAX, u64::MAX],
++        t_in: 2,
++        notes_out: [u64::MAX, u64::MAX],
++        t_out: 1,
++        fee: 1
++    }));
 +    // Two to the 64th and one on one side, one on the other: alike in 64 bits, not as integers.
-+    assert!(differs(Balance { notes_in: [u64::MAX, 2], t_in: 0, notes_out: [1, 0], t_out: 0, fee: 0 }));
++    assert!(differs(Balance {
++        notes_in: [u64::MAX, 2],
++        t_in: 0,
++        notes_out: [1, 0],
++        t_out: 0,
++        fee: 0
++    }));
 +}
 diff --git a/flock/src/hidden.rs b/flock/src/hidden.rs
 new file mode 100644
-index 0000000..c3a7859
+index 0000000..cc6da7a
 --- /dev/null
 +++ b/flock/src/hidden.rs
-@@ -0,0 +1,355 @@
-+//! A Flock proof whose zerocheck is masked (the coin's `docs/zero-knowledge-binary.md`, point 3).
+@@ -0,0 +1,518 @@
++//! A Flock proof that hides its witness (the coin's `docs/zero-knowledge-binary.md`).
 +//!
-+//! The commitment is twice the witness: its even words are the circuit's, its odd words random. So every word
-+//! the opening folds has a random word beside it, which is what `zk_rank` found the pad must do. The first odd
-+//! words are the mask's region. The region's even words are the mask: five words a value, one value for each
-+//! value the zerocheck sends. Its odd words are read by nothing and cover the mask.
++//! The circuit is the padded one (`Circuit::padded`): every word of the witness has a free random word beside
++//! it, on the side the word's top index bit names. So whatever the lincheck or the opening shows is a sum over
++//! circuit words and random words both, which is what `zk_rank` found a pad must do.
++//!
++//! The zerocheck's rounds are not linear in the witness, so they get a mask. The mask's region is free words
++//! of the first instances' first pairs: its even words are the mask, five words a value, one value for each
++//! value the zerocheck sends; its odd words are read by nothing and cover the mask.
 +//!
 +//! 1. The zerocheck sends its values with the mask's added.
 +//! 2. Its last check then leaves a remainder: the mask's values weighed by the verifier's challenges.
@@ -2952,12 +3100,12 @@ index 0000000..c3a7859
 +//!    sends their weighed sum, and the sumcheck runs on both sets of weights together.
 +//! 4. The opening proves the cover's sum and the extension's value beside the circuit's own claim.
 +//!
-+//! The circuit must carry its own random gates for the zerocheck's three last values to hide anything.
++//! The circuit must carry its own random gates for the zerocheck's `B z` value to hide anything.
 +
 +use alloc::vec::Vec;
 +
 +use p3_binary_field::{Poly64, Poly320};
-+use p3_binary_pcs::whir::preset::keccak320::{self, Commitment, OpeningProof, WitnessCommitment};
++use p3_binary_pcs::whir::preset::keccak320::{self, Commitment, OpeningProof};
 +use p3_binary_pcs::whir::{WeightedClaim, WeightedOpening};
 +use p3_challenger::{CanObserve, CanSample};
 +use p3_field::PrimeCharacteristicRing;
@@ -2968,7 +3116,6 @@ index 0000000..c3a7859
 +use crate::config::{FlockChallenger, FlockConfig};
 +use crate::error::{ProvingError, VerificationError};
 +use crate::lincheck::{self, LincheckProof, eq_at};
-+use crate::point::QuirkyClaim;
 +use crate::ports::PublicPorts;
 +use crate::skip::{K_SKIP, SKIP_SIZE};
 +use crate::wiring::Wiring;
@@ -2981,7 +3128,7 @@ index 0000000..c3a7859
 +/// A masked proof.
 +#[derive(Clone, Serialize, Deserialize)]
 +pub struct HiddenProof {
-+    /// The commitment to the witness and the mask's region.
++    /// The commitment to the padded witness.
 +    pub commitment: Commitment,
 +    /// The masked zerocheck.
 +    pub zerocheck: ZerocheckProof,
@@ -3002,13 +3149,16 @@ index 0000000..c3a7859
 +/// The base-two logarithm of the bits in the mask's region for a witness of `2^log_n` bits.
 +#[must_use]
 +pub const fn mask_log_bits(log_n: usize) -> usize {
-+    let words = 2 * WIDTH * (SKIP_SIZE + 2 * (log_n - K_SKIP));
++    let words = 4 * WIDTH * (SKIP_SIZE + 2 * (log_n - K_SKIP));
 +    words.next_power_of_two().trailing_zeros() as usize + 6
 +}
 +
-+/// The word of the region that holds limb `limb` of mask value `value`: the even words, in order.
++/// The word of the region that holds limb `limb` of mask value `value`: every fourth word, in order.
++///
++/// The odd words cover the mask's sumcheck. The words between are random and read by nothing but the opening:
++/// the two claims on the region show 128 values of 320 bits, more than the odd words alone can cover.
 +const fn word_of(value: usize, limb: usize) -> usize {
-+    2 * (WIDTH * value + limb)
++    4 * (WIDTH * value + limb)
 +}
 +
 +/// The challenge field's basis element for `limb`.
@@ -3035,49 +3185,115 @@ index 0000000..c3a7859
 +) -> (Challenge, Challenge) {
 +    observe(challenger, &[cover_sum.unwrap_or(q0), q_inf]);
 +    let r: Challenge = challenger.sample();
-+    (extrapolate_01inf(q0, cover_sum.unwrap_or(running + q0), q_inf, r), r)
++    (
++        extrapolate_01inf(q0, cover_sum.unwrap_or(running + q0), q_inf, r),
++        r,
++    )
 +}
 +
 +/// The cover's weights: the equality polynomial at a point the verifier draws, on the odd words.
 +fn cover_point(challenger: &mut FlockChallenger, log_n: usize) -> Vec<Challenge> {
-+    (0..mask_log_bits(log_n) - 7).map(|_| challenger.sample()).collect()
++    (0..mask_log_bits(log_n) - 7)
++        .map(|_| challenger.sample())
++        .collect()
++}
++
++/// The region's variables: those that count instances, copies of the first kind, and pairs in a copy.
++///
++/// The pairs are of the first quarter of an instance, or of each copy of a composite's first kind: there the
++/// free word is the odd one.
++///
++/// # Panics
++///
++/// The batch is smaller than the region.
++fn region(batch: &Batch<'_>) -> [usize; 3] {
++    let log_words = mask_log_bits(batch.log_n()) - 6;
++    let (kind, log_copies) = first_kind(batch);
++    let pairs = log_words.min(kind - 8);
++    let copies = (log_words - pairs).min(log_copies);
++    assert!(
++        log_words - pairs - copies <= batch.log_instances(),
++        "the batch holds the mask's region"
++    );
++    [log_words - pairs - copies, copies, pairs]
++}
++
++/// The bits of a copy of an instance's first kind, and its copies, both as powers of two.
++fn first_kind(batch: &Batch<'_>) -> (usize, usize) {
++    let part = batch.circuit().parts().first();
++    part.map_or((batch.circuit().k_log(), 0), |part| {
++        (part.kind().k_log(), part.log_copies())
++    })
++}
++
++/// The region's words, in order, as words of the witness.
++fn region_words(batch: &Batch<'_>) -> impl Iterator<Item = usize> {
++    let [instances, copies, pairs] = region(batch);
++    let (words, copy) = (
++        1usize << (batch.circuit().k_log() - 6),
++        1usize << (first_kind(batch).0 - 6),
++    );
++    (0..1usize << instances).flat_map(move |i| {
++        (0..1usize << copies).flat_map(move |c| {
++            (0..1usize << pairs).map(move |pair| i * words + c * copy + 2 * pair + 1)
++        })
++    })
++}
++
++/// The witness's words that hold the mask: the region's even words.
++pub fn mask_words(batch: &Batch<'_>) -> impl Iterator<Item = usize> {
++    region_words(batch).step_by(4)
 +}
 +
 +/// The claims on the region: the cover's sum, then the extension at the sumcheck's point.
 +fn region_claims(
-+    log_n: usize,
++    batch: &Batch<'_>,
 +    mut cover: Vec<Challenge>,
 +    cover_sum: Challenge,
 +    point: Vec<Challenge>,
 +    value: Challenge,
 +) -> [WeightedClaim<Challenge>; 2] {
 +    cover.push(Challenge::ONE);
-+    [region_claim(log_n, cover, cover_sum), region_claim(log_n, point, value)]
++    [
++        region_claim(batch, &cover, cover_sum),
++        region_claim(batch, &point, value),
++    ]
 +}
 +
 +/// The claim that the region's words, each read as a field element, have extension `value` at `point`.
 +///
-+/// The region is the first of the commitment's odd words: zeros above the point, a one below it.
-+fn region_claim(log_n: usize, point: Vec<Challenge>, value: Challenge) -> WeightedClaim<Challenge> {
-+    let low_weights = (0..64).map(|bit| Challenge::from(Poly64::new(1 << bit))).collect();
-+    let mut high = Challenge::zero_vec(log_n - 6 - point.len());
-+    high.extend(point);
++/// The region is free words of the witness: zeros at the variables it does not span, a one at the pair's own.
++fn region_claim(
++    batch: &Batch<'_>,
++    point: &[Challenge],
++    value: Challenge,
++) -> WeightedClaim<Challenge> {
++    let low_weights = (0..64)
++        .map(|bit| Challenge::from(Poly64::new(1 << bit)))
++        .collect();
++    let [instances, copies, pairs] = region(batch);
++    let (kind, log_copies) = first_kind(batch);
++    let (copy, pair) = point[instances..].split_at(copies);
++    let mut high = Challenge::zero_vec(batch.log_instances() - instances);
++    high.extend(&point[..instances]);
++    high.extend(Challenge::zero_vec(batch.circuit().k_log() - kind - copies));
++    high.extend(copy);
++    high.extend(Challenge::zero_vec(kind - 7 - pairs));
++    high.extend(pair);
 +    high.push(Challenge::ONE);
-+    WeightedClaim { opening: WeightedOpening { high: Point::new(high), low_weights }, value }
-+}
-+
-+/// The circuit's claim on the commitment's even words.
-+fn circuit_claim(claim: QuirkyClaim) -> WeightedClaim<Challenge> {
-+    let mut claim = claim.into_weighted();
-+    let mut high = claim.opening.high.as_slice().to_vec();
-+    high.push(Challenge::ZERO);
-+    claim.opening.high = Point::new(high);
-+    claim
++    WeightedClaim {
++        opening: WeightedOpening {
++            high: Point::new(high),
++            low_weights,
++        },
++        value,
++    }
 +}
 +
 +/// Prove the batch with a masked zerocheck.
 +///
-+/// `pad` is a word for each word of the witness, drawn at random for this proof alone.
++/// The batch is of a padded circuit and the witness its own (`Witness::padded`), the free words drawn at
++/// random for this proof alone.
 +///
 +/// # Errors
 +///
@@ -3085,37 +3301,41 @@ index 0000000..c3a7859
 +///
 +/// # Panics
 +///
-+/// The pad has the wrong length, or the witness is smaller than the mask's region.
++/// The batch is smaller than the mask's region.
 +pub fn prove(
 +    config: &FlockConfig,
 +    batch: &Batch<'_>,
 +    public: &PublicPorts,
 +    wiring: &Wiring,
 +    mut witness: Witness,
-+    pad: &[u64],
 +    challenger: &mut FlockChallenger,
 +) -> Result<HiddenProof, ProvingError> {
 +    public.bind(batch, challenger)?;
 +    let log_n = batch.log_n();
-+    let mask = &pad[..1 << (mask_log_bits(log_n) - 6)];
-+    let pcs = keccak320::witness_commitment(log_n + 1, &config.pcs, 3)?;
++    let pcs = keccak320::witness_commitment(log_n, &config.pcs, 3)?;
 +    let z = witness.take_z();
-+    assert_eq!(pad.len(), z.len(), "a random word for each word of the witness");
++    let mask: Vec<u64> = region_words(batch).map(|word| z[word]).collect();
 +    public.check_words(batch, &z)?;
 +    wiring.check(batch)?;
 +    wiring.broken(batch, &z).map_or(Ok(()), Err)?;
-+    let words = z.iter().zip(pad).flat_map(|(&word, &random)| [word, random]).collect();
-+    let (commitment, data) = pcs.commit(words, challenger)?;
++    let (commitment, data) = pcs.commit(z.clone(), challenger)?;
 +
 +    // The zerocheck with the mask added, then replayed as the verifier will, for the mask's weights.
 +    let values: Vec<Challenge> = (0..SKIP_SIZE + 2 * (batch.log_n() - K_SKIP))
-+        .map(|value| Poly320::new(core::array::from_fn(|limb| Poly64::new(mask[word_of(value, limb)]))))
++        .map(|value| {
++            Poly320::new(core::array::from_fn(|limb| {
++                Poly64::new(mask[word_of(value, limb)])
++            }))
++        })
 +        .collect();
 +    let mut replay = challenger.clone();
-+    let (zerocheck, claims) = zerocheck::prove_masked(batch, &witness, &values, config.pow_bits, challenger);
-+    let (_, mut running, weights) = zerocheck::verify_masked(batch, &zerocheck, config.pow_bits, &mut replay)?;
++    let (zerocheck, claims) =
++        zerocheck::prove_masked(batch, &witness, &values, config.pow_bits, challenger);
++    let (_, mut running, weights) =
++        zerocheck::verify_masked(batch, &zerocheck, config.pow_bits, &mut replay)?;
 +
-+    let (lincheck, claim, _) = lincheck::prove_folded(batch, &z, &claims, public, wiring, challenger);
++    let (lincheck, claim, _) =
++        lincheck::prove_folded(batch, &z, &claims, public, wiring, challenger);
 +
 +    // The mask's sumcheck: the weights against the region's words, top variable first.
 +    let mut w = Challenge::zero_vec(mask.len());
@@ -3124,7 +3344,10 @@ index 0000000..c3a7859
 +            w[word_of(value, limb)] = weight * limb_weight(limb);
 +        }
 +    }
-+    let mut m: Vec<Challenge> = mask.iter().map(|&word| Challenge::from(Poly64::new(word))).collect();
++    let mut m: Vec<Challenge> = mask
++        .iter()
++        .map(|&word| Challenge::from(Poly64::new(word)))
++        .collect();
 +    let cover = cover_point(challenger, log_n);
 +    let mut cover_sum = Challenge::ZERO;
 +    for word in (1..mask.len()).step_by(2) {
@@ -3136,16 +3359,26 @@ index 0000000..c3a7859
 +    // again.
 +    let (mut mask_first, mut mask_rounds, mut point) = (Challenge::ZERO, Vec::new(), Vec::new());
 +    while w.len() > 1 {
-+        let pairs = |t: &[Challenge]| -> Vec<(Challenge, Challenge)> { t.chunks(2).map(|p| (p[0], p[0] + p[1])).collect() };
++        let pairs = |t: &[Challenge]| -> Vec<(Challenge, Challenge)> {
++            t.chunks(2).map(|p| (p[0], p[0] + p[1])).collect()
++        };
 +        let (pw, pm) = (pairs(&w), pairs(&m));
 +        let message = [
 +            pw.iter().zip(&pm).map(|(a, b)| a.0 * b.0).sum(),
 +            pw.iter().zip(&pm).map(|(a, b)| a.1 * b.1).sum(),
 +        ];
 +        let r;
-+        (running, r) = round(challenger, running, message, point.is_empty().then_some(cover_sum));
++        (running, r) = round(
++            challenger,
++            running,
++            message,
++            point.is_empty().then_some(cover_sum),
++        );
 +        for (table, pairs) in [(&mut w, pw), (&mut m, pm)] {
-+            *table = pairs.into_iter().map(|(low, step)| low + r * step).collect();
++            *table = pairs
++                .into_iter()
++                .map(|(low, step)| low + r * step)
++                .collect();
 +        }
 +        if point.is_empty() {
 +            mask_first = message[1];
@@ -3158,9 +3391,23 @@ index 0000000..c3a7859
 +    let mask_value = m[0];
 +    observe(challenger, &[mask_value]);
 +
-+    let [cover_claim, value_claim] = region_claims(log_n, cover, cover_sum, point, mask_value);
-+    let opening = pcs.open(data, &[circuit_claim(claim), cover_claim, value_claim], &[None, None, None], challenger)?;
-+    Ok(HiddenProof { commitment, zerocheck, lincheck, cover_sum, mask_first, mask_rounds, mask_value, opening })
++    let [cover_claim, value_claim] = region_claims(batch, cover, cover_sum, point, mask_value);
++    let opening = pcs.open(
++        data,
++        &[claim.into_weighted(), cover_claim, value_claim],
++        &[None, None, None],
++        challenger,
++    )?;
++    Ok(HiddenProof {
++        commitment,
++        zerocheck,
++        lincheck,
++        cover_sum,
++        mask_first,
++        mask_rounds,
++        mask_value,
++        opening,
++    })
 +}
 +
 +/// Verify a masked proof.
@@ -3178,10 +3425,11 @@ index 0000000..c3a7859
 +) -> Result<(), VerificationError> {
 +    public.bind(batch, challenger)?;
 +    let log_n = batch.log_n();
-+    let pcs = keccak320::witness_commitment(log_n + 1, &config.pcs, 3)?;
++    let pcs = keccak320::witness_commitment(log_n, &config.pcs, 3)?;
 +    pcs.observe(&proof.commitment, challenger);
 +
-+    let (claims, mut running, weights) = zerocheck::verify_masked(batch, &proof.zerocheck, config.pow_bits, challenger)?;
++    let (claims, mut running, weights) =
++        zerocheck::verify_masked(batch, &proof.zerocheck, config.pow_bits, challenger)?;
 +    let claim = lincheck::verify(batch, &claims, public, wiring, &proof.lincheck, challenger)?;
 +
 +    let log_words = mask_log_bits(log_n) - 6;
@@ -3189,7 +3437,12 @@ index 0000000..c3a7859
 +        return Err(VerificationError::Mask);
 +    }
 +    let cover = cover_point(challenger, log_n);
-+    let (first, r) = round(challenger, running, [running, proof.mask_first], Some(proof.cover_sum));
++    let (first, r) = round(
++        challenger,
++        running,
++        [running, proof.mask_first],
++        Some(proof.cover_sum),
++    );
 +    let mut point = alloc::vec![r];
 +    running = first;
 +    for &message in &proof.mask_rounds {
@@ -3203,17 +3456,25 @@ index 0000000..c3a7859
 +    let at_point: Challenge = weights
 +        .iter()
 +        .enumerate()
-+        .flat_map(|(value, &weight)| (0..WIDTH).map(move |limb| (word_of(value, limb), weight * limb_weight(limb))))
++        .flat_map(|(value, &weight)| {
++            (0..WIDTH).map(move |limb| (word_of(value, limb), weight * limb_weight(limb)))
++        })
 +        .map(|(word, weight)| weight * eq_at(&point, word))
 +        .sum();
 +    // The cover's weights there: the equality of the two points, on the odd words.
-+    let cover_at_point = cover.iter().zip(&point).fold(point[log_words - 1], |acc, (&c, &p)| acc * (c * p + (c + Challenge::ONE) * (p + Challenge::ONE)));
++    let cover_at_point = cover
++        .iter()
++        .zip(&point)
++        .fold(point[log_words - 1], |acc, (&c, &p)| {
++            acc * (c * p + (c + Challenge::ONE) * (p + Challenge::ONE))
++        });
 +    if running != (at_point + cover_at_point) * proof.mask_value {
 +        return Err(VerificationError::Mask);
 +    }
 +
-+    let [cover_claim, value_claim] = region_claims(log_n, cover, proof.cover_sum, point, proof.mask_value);
-+    let claims = [circuit_claim(claim), cover_claim, value_claim];
++    let [cover_claim, value_claim] =
++        region_claims(batch, cover, proof.cover_sum, point, proof.mask_value);
++    let claims = [claim.into_weighted(), cover_claim, value_claim];
 +    pcs.verify(&proof.commitment, &claims, &proof.opening, challenger)?;
 +    Ok(())
 +}
@@ -3239,14 +3500,30 @@ index 0000000..c3a7859
 +            c.output(0, bit, wire);
 +        }
 +        let circuit = c.finish();
-+        let rows: Vec<Vec<u64>> = (0..1 << log_n).map(|_| alloc::vec![rng.next_u64(), rng.next_u64()]).collect();
-+        let batch = Batch::new(&circuit, log_n).unwrap();
-+        let mask: Vec<u64> = (0..1 << (batch.log_n() - 6)).map(|_| rng.next_u64()).collect();
-+        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| words.copy_from_slice(row));
++        let rows: Vec<Vec<u64>> = (0..1 << log_n)
++            .map(|_| alloc::vec![rng.next_u64(), rng.next_u64()])
++            .collect();
++        let padded = circuit.padded();
++        let batch = Batch::new(&padded, log_n).unwrap();
++        let pad: Vec<u64> = (0..1 << (batch.log_n() - 7))
++            .map(|_| rng.next_u64())
++            .collect();
++        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
++            words.copy_from_slice(row)
++        })
++        .padded(&circuit, &pad);
 +        let config = FlockConfig::default();
 +        let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +        let (public, wiring) = (PublicPorts::default(), Wiring::default());
-+        let proof = prove(&config, &batch, &public, &wiring, witness, &mask, &mut challenger()).unwrap();
++        let proof = prove(
++            &config,
++            &batch,
++            &public,
++            &wiring,
++            witness,
++            &mut challenger(),
++        )
++        .unwrap();
 +        verify(&config, &batch, &public, &wiring, &proof, &mut challenger()).unwrap();
 +
 +        // Invariant: the masked messages differ from the plain ones, and a changed mask value is refused.
@@ -3255,7 +3532,10 @@ index 0000000..c3a7859
 +        assert!(verify(&config, &batch, &public, &wiring, &wrong, &mut challenger()).is_err());
 +        let mut wrong = proof.clone();
 +        wrong.mask_value += Challenge::ONE;
-+        assert!(matches!(verify(&config, &batch, &public, &wiring, &wrong, &mut challenger()), Err(VerificationError::Mask)));
++        assert!(matches!(
++            verify(&config, &batch, &public, &wiring, &wrong, &mut challenger()),
++            Err(VerificationError::Mask)
++        ));
 +        let mut wrong = proof;
 +        wrong.zerocheck.rounds[0].coeffs[0] += Challenge::ONE;
 +        assert!(verify(&config, &batch, &public, &wiring, &wrong, &mut challenger()).is_err());
@@ -3273,31 +3553,59 @@ index 0000000..c3a7859
 +        let path = MerklePath {
 +            leaf: core::array::from_fn(|_| rng.next_u64()),
 +            index: 1,
-+            siblings: (0..16).map(|_| core::array::from_fn(|_| rng.next_u64())).collect(),
++            siblings: (0..16)
++                .map(|_| core::array::from_fn(|_| rng.next_u64()))
++                .collect(),
 +        };
 +        fn words<const N: usize>() -> [u64; N] {
 +            core::array::from_fn(|i| 0x9E37_79B9_7F4A_7C15u64.wrapping_mul(i as u64 + 1))
 +        }
 +        let blinds: Vec<Blind> = (0..1 << blind::LOG_COPIES)
-+            .map(|_| Blind { left: words(), right: words(), pad: words() })
++            .map(|_| Blind {
++                left: words(),
++                right: words(),
++                pad: words(),
++            })
 +            .collect();
 +        let circuit = merkle::circuit_with(4, alloc::vec![(Blind::circuit(), blind::LOG_COPIES)]);
-+        let random = Blind::witness(circuit.parts()[2].kind(), blind::LOG_COPIES, &blinds, &blinds[0]);
-+        let witness = merkle::witness_with(&circuit, core::slice::from_ref(&path), &start, alloc::vec![random]);
-+        let batch = Batch::new(&circuit, 0).unwrap();
-+        let wiring = Wiring::new(0, merkle::links(&circuit, 0, &start));
-+        let pad: Vec<u64> = (0..1 << (batch.log_n() - 6)).map(|_| rng.next_u64()).collect();
++        let random = Blind::witness(
++            circuit.parts()[2].kind(),
++            blind::LOG_COPIES,
++            &blinds,
++            &blinds[0],
++        );
++        let padded = circuit.padded();
++        let batch = Batch::new(&padded, 0).unwrap();
++        let pad: Vec<u64> = (0..1 << (batch.log_n() - 7))
++            .map(|_| rng.next_u64())
++            .collect();
++        let witness = merkle::witness_with(
++            &circuit,
++            core::slice::from_ref(&path),
++            &start,
++            alloc::vec![random],
++        )
++        .padded(&circuit, &pad);
++        let wiring = Wiring::new(0, merkle::links(&circuit, 0, &start)).padded(&circuit);
 +        let (config, public) = (FlockConfig::default(), PublicPorts::default());
 +        let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
-+        let proof = prove(&config, &batch, &public, &wiring, witness, &pad, &mut challenger()).unwrap();
++        let proof = prove(
++            &config,
++            &batch,
++            &public,
++            &wiring,
++            witness,
++            &mut challenger(),
++        )
++        .unwrap();
 +        verify(&config, &batch, &public, &wiring, &proof, &mut challenger()).unwrap();
 +    }
 +}
 diff --git a/flock/src/lib.rs b/flock/src/lib.rs
-index a100f24..958c093 100644
+index a100f24..08e8f9f 100644
 --- a/flock/src/lib.rs
 +++ b/flock/src/lib.rs
-@@ -7,13 +7,14 @@
+@@ -7,7 +7,7 @@
  #![no_std]
  
  extern crate alloc;
@@ -3306,13 +3614,14 @@ index a100f24..958c093 100644
  extern crate std;
  
  mod batch;
- mod circuit;
+@@ -15,6 +15,7 @@ mod circuit;
  mod config;
  mod error;
-+pub mod hidden;
  pub mod gadgets;
++pub mod hidden;
  pub mod lincheck;
  pub mod opening;
+ pub mod piop;
 @@ -25,26 +26,30 @@ mod prover;
  mod skip;
  mod stream;
@@ -3349,7 +3658,7 @@ index a100f24..958c093 100644
 -pub type Challenge = p3_binary_field::Poly192;
 +pub type Challenge = p3_binary_field::Poly320;
 diff --git a/flock/src/lincheck/mod.rs b/flock/src/lincheck/mod.rs
-index a909027..ae5fafa 100644
+index a909027..707caf0 100644
 --- a/flock/src/lincheck/mod.rs
 +++ b/flock/src/lincheck/mod.rs
 @@ -2,7 +2,7 @@
@@ -3370,11 +3679,12 @@ index a909027..ae5fafa 100644
  mod transcript;
  mod verifier;
  
-@@ -26,9 +26,11 @@ use thiserror::Error;
+@@ -25,10 +25,12 @@ use serde::{Deserialize, Serialize};
+ use thiserror::Error;
  
  pub use self::prover::{prove, prove_folded};
- pub use self::verifier::verify;
 +pub(crate) use self::verifier::eq_at;
+ pub use self::verifier::verify;
  use crate::point::{QuirkyClaim, QuirkyPoint};
  use crate::ports::PortsError;
  use crate::skip::{K_SKIP, interpolate};
@@ -4402,10 +4712,10 @@ index 226d3ef..8f999e1 100644
              &Placement::whole(&pcs),
              &data,
 diff --git a/flock/src/ports/mod.rs b/flock/src/ports/mod.rs
-index 77a40cf..93ea7e3 100644
+index 77a40cf..297533e 100644
 --- a/flock/src/ports/mod.rs
 +++ b/flock/src/ports/mod.rs
-@@ -20,7 +20,7 @@ use p3_binary_field::fold_rows;
+@@ -20,14 +20,14 @@ use p3_binary_field::fold_rows;
  use p3_challenger::CanObserve;
  use p3_challenger::fs::{DomainSeparator, FieldUnit, InteractionPattern};
  use p3_field::PrimeCharacteristicRing;
@@ -4414,6 +4724,14 @@ index 77a40cf..93ea7e3 100644
  use p3_maybe_rayon::prelude::*;
  use p3_multilinear_util::poly::Poly;
  use p3_symmetric::CryptographicHasher;
+ use p3_util::log2_strict_usize;
+ use thiserror::Error;
+ 
+-use crate::circuit::Port;
++use crate::circuit::{Circuit, Port};
+ use crate::skip::{K_SKIP, SKIP_SIZE, lagrange_weights};
+ use crate::{Batch, Challenge, Val};
+ 
 @@ -43,7 +43,7 @@ const VERSION: u8 = 1;
  /// The public port words of every instance of a batch.
  ///
@@ -4446,7 +4764,7 @@ index 77a40cf..93ea7e3 100644
  }
  
  /// Why public ports are refused.
-@@ -126,18 +138,18 @@ impl PublicPorts {
+@@ -126,18 +138,32 @@ impl PublicPorts {
              log_instances: batch.log_instances(),
              values,
              stride,
@@ -4458,6 +4776,20 @@ index 77a40cf..93ea7e3 100644
      }
  
 -    /// Keccak-256 of the shape, then of the digests of fixed chunks of instances.
++    /// The same public words for the padded circuit (`Circuit::padded`), the circuit given as it was before.
++    ///
++    /// # Panics
++    ///
++    /// - A public word is a word of no kind of a composite.
++    #[must_use]
++    pub fn padded(mut self, circuit: &Circuit) -> Self {
++        for word in &mut self.words {
++            *word = circuit.padded_at(*word).expect("a word of the circuit");
++        }
++        self.digest = self.compute_digest();
++        self
++    }
++
 +    /// SHAKE256 (512 bits) of the shape, then of the digests of fixed chunks of instances.
      ///
      /// The chunks hash in parallel, so binding a large statement costs little.
@@ -4469,7 +4801,7 @@ index 77a40cf..93ea7e3 100644
              .values
              .par_chunks(self.stride * DIGEST_INSTANCES)
              .map(|chunk| {
-@@ -147,7 +159,7 @@ impl PublicPorts {
+@@ -147,7 +173,7 @@ impl PublicPorts {
                          bytes.extend_from_slice(&w.to_le_bytes());
                      }
                  }
@@ -4478,7 +4810,7 @@ index 77a40cf..93ea7e3 100644
              })
              .collect();
          let mut shape = Vec::with_capacity(8 * (2 + len));
-@@ -157,7 +169,7 @@ impl PublicPorts {
+@@ -157,7 +183,7 @@ impl PublicPorts {
          {
              shape.extend_from_slice(&(v as u64).to_be_bytes());
          }
@@ -4487,7 +4819,7 @@ index 77a40cf..93ea7e3 100644
              core::iter::once(shape.as_slice()).chain(chunks.iter().map(|c| c.as_slice())),
          )
      }
-@@ -168,8 +180,8 @@ impl PublicPorts {
+@@ -168,8 +194,8 @@ impl PublicPorts {
          &self.words
      }
  
@@ -4753,7 +5085,7 @@ index 8044840..e0ecb94 100644
          }
      }
 diff --git a/flock/src/tests.rs b/flock/src/tests.rs
-index 71eef34..8cd2ed5 100644
+index 71eef34..72a640d 100644
 --- a/flock/src/tests.rs
 +++ b/flock/src/tests.rs
 @@ -4,7 +4,7 @@ use alloc::vec;
@@ -4779,7 +5111,7 @@ index 71eef34..8cd2ed5 100644
      assert_eq!(
          digest,
 -        hex_literal::hex!("a7c678c7d48a8a692045d1229a493d2f208d5d7cd6bead20db0b53ec1d79505c")
-+        hex_literal::hex!("84de582267273f45f65bbe94b65a8e9dad70cb6cb9effc83cd41c7fbf179689d")
++        hex_literal::hex!("83d0c20a12219516864e07e9577be46e1fb1c560bef51d767375a9894784fb7d")
      );
  }
 diff --git a/flock/src/verifier.rs b/flock/src/verifier.rs
@@ -4871,10 +5203,10 @@ index c7aaa80..c4987ee 100644
 +}
 diff --git a/flock/src/wiring/mod.rs b/flock/src/wiring/mod.rs
 new file mode 100644
-index 0000000..2480717
+index 0000000..7abe024
 --- /dev/null
 +++ b/flock/src/wiring/mod.rs
-@@ -0,0 +1,232 @@
+@@ -0,0 +1,245 @@
 +//! Wires between the instances of a batch: words whose XOR is a constant, the same in every block of instances.
 +//!
 +//! A block is `2^log_block` consecutive instances; a link names words of its instances and the constant they XOR to.
@@ -4897,7 +5229,7 @@ index 0000000..2480717
 +use thiserror::Error;
 +
 +use crate::skip::{K_SKIP, SKIP_SIZE, lagrange_weights};
-+use crate::{Batch, Challenge};
++use crate::{Batch, Challenge, Circuit};
 +
 +#[cfg(test)]
 +mod tests;
@@ -4976,6 +5308,19 @@ index 0000000..2480717
 +    #[must_use]
 +    pub const fn new(log_block: usize, links: Vec<Link>) -> Self {
 +        Self { log_block, links }
++    }
++
++    /// The same links for the padded circuit (`Circuit::padded`), the circuit given as it was before.
++    ///
++    /// # Panics
++    ///
++    /// - A link names a word of no kind of a composite.
++    #[must_use]
++    pub fn padded(mut self, circuit: &Circuit) -> Self {
++        for (_, word) in self.links.iter_mut().flat_map(|link| &mut link.words) {
++            *word = circuit.padded_at(*word).expect("a word of the circuit");
++        }
++        self
 +    }
 +
 +    /// Check that the blocks tile the batch and every link lies inside one.
@@ -5548,7 +5893,7 @@ index 0000000..867b17e
 +    ));
 +}
 diff --git a/flock/src/witness/mod.rs b/flock/src/witness/mod.rs
-index 27ca850..c40d1a0 100644
+index 27ca850..3d926d2 100644
 --- a/flock/src/witness/mod.rs
 +++ b/flock/src/witness/mod.rs
 @@ -109,6 +109,56 @@ impl Witness {
@@ -5608,6 +5953,48 @@ index 27ca850..c40d1a0 100644
      /// The witness of instances of `2^k_log` bits from a word-level generator, one instance at a time.
      ///
      /// The generator writes every word of one instance's `A z` and `B z`.
+@@ -185,6 +235,41 @@ impl Witness {
+         }
+     }
+ 
++    /// The witness of the padded circuit (`Circuit::padded`), the circuit given as it was before.
++    ///
++    /// `pad` is a random word for each word of this witness; those of words of no kind are not used.
++    ///
++    /// # Panics
++    ///
++    /// - The pad is not a word for each word.
++    #[must_use]
++    pub fn padded(&self, circuit: &Circuit, pad: &[u64]) -> Self {
++        assert_eq!(
++            pad.len(),
++            self.z.len(),
++            "a random word for each word of the witness"
++        );
++        let words = 1usize << (circuit.k_log() - 6);
++        let at: Vec<Option<usize>> = (0..words).map(|word| circuit.padded_at(word)).collect();
++        let table = |of: &[u64], free: fn(u64) -> u64| {
++            let mut table = vec![0; 2 * of.len()];
++            for (i, (&word, &random)) in of.iter().zip(pad).enumerate() {
++                if let Some(at) = at[i % words] {
++                    let at = 2 * (i - i % words) + at;
++                    (table[at], table[at ^ 1]) = (word, free(random));
++                }
++            }
++            table
++        };
++        // A free word's row is `z * 1 = z`.
++        Self {
++            z: table(&self.z, |random| random),
++            az: table(&self.az, |random| random),
++            bz: table(&self.bz, |_| !0),
++            log_instances: self.log_instances,
++        }
++    }
++
+     /// Witness bits.
+     #[must_use]
+     pub fn z(&self) -> &[u64] {
 diff --git a/flock/src/zerocheck/fixed.rs b/flock/src/zerocheck/fixed.rs
 index fab30dc..92380cd 100644
 --- a/flock/src/zerocheck/fixed.rs
@@ -6548,7 +6935,7 @@ index e2e6b31..f8c4658 100644
              }
          }
 diff --git a/flock/src/zerocheck/prover.rs b/flock/src/zerocheck/prover.rs
-index b43199e..122d7b4 100644
+index b43199e..fa815e1 100644
 --- a/flock/src/zerocheck/prover.rs
 +++ b/flock/src/zerocheck/prover.rs
 @@ -3,7 +3,7 @@
@@ -6715,15 +7102,21 @@ index b43199e..122d7b4 100644
  where
      C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
  {
-@@ -245,7 +265,15 @@ where
+@@ -245,7 +265,21 @@ where
  
      // Phase 2: round 1 on the coset, and the skip challenge.
      let lde = SkipLde::new();
 -    let round1 = info_span!("round 1").in_scope(|| round1_message(a, b, m, &r, &lde, &padding));
-+    assert!(mask.is_empty() || mask.len() == SKIP_SIZE + 2 * r.len(), "one mask value for each value sent");
++    assert!(
++        mask.is_empty() || mask.len() == SKIP_SIZE + 2 * r.len(),
++        "one mask value for each value sent"
++    );
 +    let masked = |values: &mut [Poly320], at: usize| {
 +        if !mask.is_empty() {
-+            values.iter_mut().zip(&mask[at..]).for_each(|(v, &m)| *v += m);
++            values
++                .iter_mut()
++                .zip(&mask[at..])
++                .for_each(|(v, &m)| *v += m);
 +        }
 +    };
 +    let plain = info_span!("round 1").in_scope(|| round1_message(a, b, m, &r, &lde, &padding));
@@ -6732,7 +7125,7 @@ index b43199e..122d7b4 100644
      let (z, round1_pow) = transcript.round1(&round1);
  
      // Phase 3: the multilinear rounds, from round 1's value at the skip challenge.
-@@ -254,12 +282,13 @@ where
+@@ -254,12 +288,13 @@ where
          padding,
          &r,
          lagrange_weights(z, SKIP_SIZE),
@@ -7300,7 +7693,7 @@ index ad35f93..741729b 100644
              shape.n_outer(),
              |_, _| true,
 diff --git a/flock/src/zerocheck/verifier.rs b/flock/src/zerocheck/verifier.rs
-index c520efe..6fad4a9 100644
+index c520efe..3cd906d 100644
 --- a/flock/src/zerocheck/verifier.rs
 +++ b/flock/src/zerocheck/verifier.rs
 @@ -2,7 +2,7 @@
@@ -7323,7 +7716,7 @@ index c520efe..6fad4a9 100644
  
  /// Replay a batch's zerocheck down to its claims.
  ///
-@@ -26,6 +28,27 @@ pub fn verify<C>(
+@@ -26,6 +28,31 @@ pub fn verify<C>(
      pow_bits: usize,
      challenger: &mut C,
  ) -> Result<ZerocheckClaims, ZerocheckError>
@@ -7331,7 +7724,11 @@ index c520efe..6fad4a9 100644
 +    C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
 +{
 +    let (claims, rest, _) = verify_masked(batch, proof, pow_bits, challenger)?;
-+    if rest == Poly320::ZERO { Ok(claims) } else { Err(ZerocheckError::TerminalMismatch) }
++    if rest == Poly320::ZERO {
++        Ok(claims)
++    } else {
++        Err(ZerocheckError::TerminalMismatch)
++    }
 +}
 +
 +/// Replay a masked zerocheck: the claims, what the evaluations leave of the final claim, and the weight of each
@@ -7351,7 +7748,7 @@ index c520efe..6fad4a9 100644
  where
      C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
  {
-@@ -45,9 +68,9 @@ where
+@@ -45,9 +72,9 @@ where
      }
      let mut transcript = VerifierTranscript::new(challenger, shape);
      match replay(&mut transcript, proof) {
@@ -7363,7 +7760,7 @@ index c520efe..6fad4a9 100644
          }
          Err(e) => {
              transcript.abort();
-@@ -60,7 +83,7 @@ where
+@@ -60,7 +87,7 @@ where
  fn replay<C>(
      transcript: &mut VerifierTranscript<'_, C>,
      proof: &ZerocheckProof,
@@ -7372,7 +7769,7 @@ index c520efe..6fad4a9 100644
  where
      C: CanObserve<Poly64> + CanSample<Poly64> + GrindingChallenger<Witness = Poly64>,
  {
-@@ -70,27 +93,27 @@ where
+@@ -70,27 +97,27 @@ where
      // Phase 2: round 1, known on `Lambda` and zero on `S`, at the skip challenge.
      let z = transcript.round1(&proof.round1, proof.round1_pow)?;
      let mut claim = round1_at(z, &proof.round1);
@@ -7409,10 +7806,10 @@ index c520efe..6fad4a9 100644
  }
 diff --git a/flock/src/zk_rank.rs b/flock/src/zk_rank.rs
 new file mode 100644
-index 0000000..7365b2d
+index 0000000..c5b1bc5
 --- /dev/null
 +++ b/flock/src/zk_rank.rs
-@@ -0,0 +1,217 @@
+@@ -0,0 +1,308 @@
 +//! What a proof shows of its witness, measured: the rank of the proof's linear part on the random bits.
 +//!
 +//! With the transcript's challenges fixed (`p3_keccak::BLIND`), every message but the hashes and the zerocheck's
@@ -7421,7 +7818,8 @@ index 0000000..7365b2d
 +//!
 +//! Run alone: `cargo test --release -p p3-flock --features blind zk_rank -- --nocapture --test-threads 1`.
 +//! Env: `PAD` (words of unread random bits an instance), `GATES` (words of random gates of each kind an instance),
-+//! `LOGN` (instances, as a power of two), `SEC` (the commitment's level), `FOLD` (variables a round folds).
++//! `LOGN` (instances, as a power of two), `SEC` (the commitment's level), `FOLD` (variables a round folds), `FIRST` (those the first round folds, if not the same),
++//! `ONLY` (the view's sections to keep, a bit each in the order of `view`), `MASKS` (1: one mask for all statements).
 +
 +use alloc::string::String;
 +use alloc::vec;
@@ -7439,7 +7837,10 @@ index 0000000..7365b2d
 +use crate::{Batch, Builder, Circuit, FlockChallenger, FlockConfig, PublicPorts, Witness};
 +
 +fn env(name: &str, default: usize) -> usize {
-+    std::env::var(name).ok().and_then(|v| v.parse().ok()).unwrap_or(default)
++    std::env::var(name)
++        .ok()
++        .and_then(|v| v.parse().ok())
++        .unwrap_or(default)
 +}
 +
 +/// Input words of an instance: 2 the statement's, then `pad` unread, then `gates` for each of the three kinds
@@ -7467,7 +7868,11 @@ index 0000000..7365b2d
 +        }
 +        for g in 0..self.gates {
 +            let port = |k: usize| 2 + self.pad + k * self.gates + g;
-+            let (s, t, zero) = (c.input(port(0)).to_vec(), c.input(port(1)).to_vec(), c.input(port(2)).to_vec());
++            let (s, t, zero) = (
++                c.input(port(0)).to_vec(),
++                c.input(port(1)).to_vec(),
++                c.input(port(2)).to_vec(),
++            );
 +            for bit in 0..64 {
 +                c.and(s[bit], zero[bit]);
 +                c.and(zero[bit], t[bit]);
@@ -7489,7 +7894,10 @@ index 0000000..7365b2d
 +fn view(proof: &HiddenProof) -> Vec<(&'static str, Vec<u64>)> {
 +    fn bits<T: Serialize>(part: &T) -> Vec<u64> {
 +        let text: String = serde_json::to_string(part).unwrap();
-+        text.split(|c: char| !c.is_ascii_digit()).filter(|t| !t.is_empty()).map(|t| t.parse().unwrap()).collect()
++        text.split(|c: char| !c.is_ascii_digit())
++            .filter(|t| !t.is_empty())
++            .map(|t| t.parse().unwrap())
++            .collect()
 +    }
 +    fn rows<F: Serialize, EF: Serialize, P>(openings: &QueryOpenings<F, EF, P>) -> Vec<u64> {
 +        match openings {
@@ -7508,7 +7916,10 @@ index 0000000..7365b2d
 +        ("lincheck slices", bits(&proof.lincheck.slices)),
 +        ("ring switch", bits(&proof.opening.reduction)),
 +        ("whir outside", bits(&whir.initial_ood_answers)),
-+        ("whir sumcheck", bits(&whir.initial_sumcheck.polynomial_evaluations)),
++        (
++            "whir sumcheck",
++            bits(&whir.initial_sumcheck.polynomial_evaluations),
++        ),
 +        ("whir last word", bits(&whir.final_poly)),
 +        ("last cells", rows(&whir.final_openings)),
 +        ("mask sumcheck", bits(&mask)),
@@ -7518,8 +7929,19 @@ index 0000000..7365b2d
 +    }
 +    for (at, round) in whir.rounds.iter().enumerate() {
 +        parts[4].1.extend(bits(&round.ood_answers));
-+        parts[5].1.extend(bits(&round.sumcheck.polynomial_evaluations));
-+        parts.push((["cells of round 0", "cells of round 1", "cells of round 2", "cells of round 3", "cells of a later round"][at.min(4)], rows(&round.openings)));
++        parts[5]
++            .1
++            .extend(bits(&round.sumcheck.polynomial_evaluations));
++        parts.push((
++            [
++                "cells of round 0",
++                "cells of round 1",
++                "cells of round 2",
++                "cells of round 3",
++                "cells of a later round",
++            ][at.min(4)],
++            rows(&round.openings),
++        ));
 +    }
 +    parts
 +}
@@ -7534,8 +7956,13 @@ index 0000000..7365b2d
 +        for word in 0..v.len() {
 +            while v[word] != 0 {
 +                let at = 64 * word + v[word].trailing_zeros() as usize;
-+                let Some(Some(row)) = self.0.get(at) else { break };
-+                v[word..].iter_mut().zip(&row[word..]).for_each(|(a, b)| *a ^= b);
++                let Some(Some(row)) = self.0.get(at) else {
++                    break;
++                };
++                v[word..]
++                    .iter_mut()
++                    .zip(&row[word..])
++                    .for_each(|(a, b)| *a ^= b);
 +            }
 +            // A bit with no row stays; clear it from the search by moving past it.
 +            let mut rest = v[word];
@@ -7543,7 +7970,10 @@ index 0000000..7365b2d
 +                let at = 64 * word + rest.trailing_zeros() as usize;
 +                match self.0.get(at) {
 +                    Some(Some(row)) => {
-+                        v[word..].iter_mut().zip(&row[word..]).for_each(|(a, b)| *a ^= b);
++                        v[word..]
++                            .iter_mut()
++                            .zip(&row[word..])
++                            .for_each(|(a, b)| *a ^= b);
 +                        rest = v[word] & !((1u64 << (at % 64)) - 1) & !(1u64 << (at % 64));
 +                    }
 +                    _ => rest &= rest - 1,
@@ -7555,7 +7985,9 @@ index 0000000..7365b2d
 +    /// Adds `v`; whether it was outside the span.
 +    fn add(&mut self, mut v: Vec<u64>) -> bool {
 +        self.reduce(&mut v);
-+        let Some(word) = v.iter().position(|&w| w != 0) else { return false };
++        let Some(word) = v.iter().position(|&w| w != 0) else {
++            return false;
++        };
 +        let at = 64 * word + v[word].trailing_zeros() as usize;
 +        if self.0.len() <= at {
 +            self.0.resize(at + 1, None);
@@ -7567,38 +7999,87 @@ index 0000000..7365b2d
 +
 +#[test]
 +fn zk_rank() {
-+    let shape = Shape { pad: env("PAD", 4), gates: env("GATES", 2) };
++    let shape = Shape {
++        pad: env("PAD", 4),
++        gates: env("GATES", 2),
++    };
 +    let (log_n, circuit) = (env("LOGN", 6), shape.circuit());
-+    let batch = Batch::new(&circuit, log_n).unwrap();
++    let padded = circuit.padded();
++    let batch = Batch::new(&padded, log_n).unwrap();
 +    let mut config = FlockConfig::default();
 +    (config.pcs.security_bits, config.pcs.query_grinding) = (env("SEC", 8), 0);
-+    (config.pcs.first_folding, config.pcs.folding) = (env("FOLD", 6), env("FOLD", 4).min(4));
++    (config.pcs.first_folding, config.pcs.folding) =
++        (env("FIRST", env("FOLD", 6)), env("FOLD", 4).min(4));
 +    config.pcs.first_reduction = config.pcs.first_reduction.min(config.pcs.first_folding);
++    // The mask's words are the statement's side; every other free word is random.
++    let mask: alloc::collections::BTreeSet<usize> = hidden::mask_words(&batch).collect();
 +    let prove = |real: u64, random: u64| {
-+        let (mut real, mut random) = (SmallRng::seed_from_u64(real), SmallRng::seed_from_u64(random));
-+        let rows: Vec<Vec<u64>> = (0..1 << log_n).map(|_| shape.row(&mut real, &mut random)).collect();
-+        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| words.copy_from_slice(row));
++        let (mut real, mut random) = (
++            SmallRng::seed_from_u64(real),
++            SmallRng::seed_from_u64(random),
++        );
++        let rows: Vec<Vec<u64>> = (0..1 << log_n)
++            .map(|_| shape.row(&mut real, &mut random))
++            .collect();
++        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
++            words.copy_from_slice(row)
++        });
++        // MASKS=1: every statement has the same mask, so the zerocheck's remainder, which the verifier
++        // has and the mask's sumcheck with the region's opened value gives back, is the same too.
++        let mut fixed = SmallRng::seed_from_u64(7);
++        let same = env("MASKS", 0) == 1;
++        let pad: Vec<u64> = (0..witness.z().len())
++            .map(|word| {
++                if mask.contains(&(2 * word + 1)) {
++                    if same {
++                        fixed.next_u64()
++                    } else {
++                        real.next_u64()
++                    }
++                } else {
++                    random.next_u64()
++                }
++            })
++            .collect();
++        let witness = witness.padded(&circuit, &pad);
 +        BLIND.store(1, Relaxed);
 +        let mut challenger = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
-+        let mask_words = 1 << (hidden::mask_log_bits(batch.log_n()) - 6);
-+        // The mask's words from the statement's side, the words that cover them from the random side.
-+        let mask: Vec<u64> = (0..1usize << (batch.log_n() - 6))
-+            .map(|word| if word % 2 == 0 && word < mask_words { real.next_u64() } else { random.next_u64() })
-+            .collect();
-+        let proof = hidden::prove(&config, &batch, &PublicPorts::default(), &crate::Wiring::default(), witness, &mask, &mut challenger).unwrap();
++        let proof = hidden::prove(
++            &config,
++            &batch,
++            &PublicPorts::default(),
++            &crate::Wiring::default(),
++            witness,
++            &mut challenger,
++        )
++        .unwrap();
 +        BLIND.store(0, Relaxed);
 +        let only: usize = env("ONLY", usize::MAX);
-+        view(&proof).into_iter().enumerate().filter(|(i, _)| only >> i & 1 == 1).map(|(_, part)| part).collect::<Vec<_>>()
++        view(&proof)
++            .into_iter()
++            .enumerate()
++            .filter(|(i, _)| only >> i & 1 == 1)
++            .map(|(_, part)| part)
++            .collect::<Vec<_>>()
 +    };
 +    let base = prove(0, 0);
-+    let names: Vec<(&str, usize)> = base.iter().map(|(name, bits)| (*name, bits.len())).collect();
++    let names: Vec<(&str, usize)> = base
++        .iter()
++        .map(|(name, bits)| (*name, bits.len()))
++        .collect();
 +    let flat = |parts: Vec<(&str, Vec<u64>)>| -> Vec<u64> {
 +        let all = parts.into_iter().flat_map(|(_, bits)| bits);
-+        all.zip(base.iter().flat_map(|(_, bits)| bits)).map(|(a, b)| a ^ b).collect()
++        all.zip(base.iter().flat_map(|(_, bits)| bits))
++            .map(|(a, b)| a ^ b)
++            .collect()
 +    };
 +    let width: usize = names.iter().map(|(_, words)| 64 * words).sum();
-+    println!("witness 2^{} bits, {} random; view {width} bits: {names:?}", batch.log_n(),
-+        (64 * (shape.pad + 2 * shape.gates)) << log_n);
++    println!(
++        "witness 2^{} bits, {} random; view {width} bits: {names:?}",
++        batch.log_n(),
++        (64 * (shape.pad + 2 * shape.gates) << log_n) + (1usize << (batch.log_n() - 1))
++            - 64 * mask.len()
++    );
 +
 +    // The random bits alone, until 64 draws in a row add nothing.
 +    let (mut span, mut rank, mut idle, mut seed) = (Span::default(), 0, 0, 1);
@@ -7626,9 +8107,16 @@ index 0000000..7365b2d
 +            from += words;
 +        }
 +    }
-+    let shown: Vec<(&str, usize)> = names.iter().zip(&outside).map(|((name, _), &n)| (*name, n)).collect();
++    let shown: Vec<(&str, usize)> = names
++        .iter()
++        .zip(&outside)
++        .map(|((name, _), &n)| (*name, n))
++        .collect();
 +    println!("of 32 other statements, those that show outside the span, by section: {shown:?}");
-+    assert!(outside.iter().all(|&n| n == 0), "the proof shows more than the random bits cover");
++    assert!(
++        outside.iter().all(|&n| n == 0),
++        "the proof shows more than the random bits cover"
++    );
 +}
 diff --git a/keccak-air/Cargo.toml b/keccak-air/Cargo.toml
 index 57bdcf9..47ff288 100644

@@ -1,4 +1,4 @@
-# Zero knowledge for the binary prover: the design (2026-12-08, partly built, not reviewed)
+# Zero knowledge for the binary prover: the design (2026-12-09, built, measured on small instances, not reviewed)
 
 The owner needs hundreds of payments in a block. A block of 20 MB holds hundreds only if a payment costs under
 about 100 KB, and no proof of this statement at 192 bits is that small. So the payments of a block share one
@@ -27,18 +27,22 @@ are fixed. That is what makes this cheaper than it was in the prime field.
 
 ## The design
 
-1. **Pad.** Every word of the witness gets a random word beside it that no gate reads: the commitment is twice
-   the witness, the circuit's words at the even places and random words at the odd (built, `hidden.rs`). The
-   test below shows why the pad cannot be kept in one region. A pad inside the instances would be smaller, but
-   the gadgets fill an instance's words in order and their fast witness code would have to change. If the linear part of the view is the same
-   set of values with the payment fixed as with it free, that part of the view tells nothing of the payment.
+1. **Pad.** Every word of the circuit gets a free word beside it inside the witness (`Circuit::padded`, built
+   2026-12-09): a word no gate reads, whose row is `z·1 = z`, filled at random. The pair's free word is the odd
+   one in the first half of an instance (of each copy of each kind, in a composite) and the even one in the
+   second half: `2w + (w >> top bit)`. So a set of words fixed by low index bits and a set fixed by high index
+   bits both hold free words, and every linear message below, the lincheck's included, reads them. The pad was
+   first kept outside the circuit, at the odd places of the commitment only: the lincheck never read it and the
+   opened cells of a class held none of it (measured, "Where this stands"). If the linear part of the view is
+   the same set of values with the payment fixed as with it free, that part of the view tells nothing of the
+   payment.
 2. **Random rows.** The three values the zerocheck ends in pass through the gates, which the pad does not. So
    the circuit gets `3·K` gates of its own, `K = 384` (320 and a margin): `K` of the form `(s, 0, 0)`, `K` of
    `(0, s, 0)` and `K` of `(1, t, t)`, with `s`, `t` fresh random bits. Each holds as `a·b = c`. They move
    `Az(r)`, `Bz(r)` and `Cz(r)` by three sums that are uniform and independent when the weights `eq(r, ·)` of
    each `K` rows span GF(2^320) over GF(2).
-3. **Masked zerocheck** (built: `bench/plonky3/binary256/hidden.rs`). The first 1,024 of the pad's words are
-   the mask's region. Its even words are the mask: one 320-bit value for each value the
+3. **Masked zerocheck** (built: `bench/plonky3/binary256/hidden.rs`). 2,048 of the free words, those of the
+   first half of the first instances, are the mask's region. Every fourth word is mask: one 320-bit value for each value the
    zerocheck sends (64 for the first round, the prover's univariate skip, then two a round). The prover adds
    them to what it sends. The verifier's last check then leaves a remainder `u`, which must be the mask's values
    weighed by the challenges. No challenge `ρ` and no sum sent first, as `zero-knowledge.md` has them, are
@@ -57,8 +61,8 @@ zerocheck's rounds as in the masked sumcheck's lemma, and the hashes as hashes o
 ## What is argued and what is not
 
 - **Not proven: the rank.** Point 1 needs the view's map to reach as far on the pad as on the whole witness, for
-  all but a small set of challenges. It is tested on a small instance below, and the test found a layout where
-  it fails; it is not proven, and it is the first thing for a reviewer.
+  all but a small set of challenges. It is tested on small instances below, where it holds under two conditions
+  the test found; it is not proven, and it is the first thing for a reviewer.
 - **Not proven: the random rows' weights span the field.** True for a random `r` with a failure chance near
   `2^-(K-320)`; `K` is chosen for that.
 - **Taken from elsewhere:** the masked sumcheck's lemma (Libra, restated in `zero-knowledge.md`).
@@ -142,50 +146,88 @@ part: sixteen copies, each with 384 random gates of each kind and 32 unread rand
 path of sixteen levels with these parts proves and verifies hidden (`hidden.rs`, its second test). That
 test shows the part runs, not that it hides.
 
-### Where this stands: the opening and the lincheck are not hidden (measured 2026-12-08)
+### Where this stands (measured 2026-12-09)
 
-Stated plainly, because the merged proof rests on it: **the binary prover is not zero knowledge yet, and the
-layouts tried so far do not make it so.** The small test (2^7 instances, level 4, fold 2, one challenge set)
-found:
+The layout of point 1 replaced one that failed. With the pad at the odd places of the commitment only, the
+small test put all 32 other statements outside for the lincheck and for the opened cells of every round, and a
+pad at three words in four did no better. Random words inside the circuit, on both sides of the index bits, were
+the first of the two ways on named here on 2026-12-08; the second (a second committed witness `s`, messages
+sent as `m_z + rho·m_s`) was dropped: over GF(2) `rho·L(s)` does not cover `L(z)`.
 
-| What is shown | Pad at every other word (2x, as committed) | Pad at three words in four (4x, tried) |
+The test (`zk_rank.rs`): fix the challenges, prove many times with fresh random words, and ask whether the
+difference the view shows between two statements lies in the span of what the random words reach. Of 32 other
+statements, those outside, at level 4 on 2^7 instances:
+
+| What is shown | 64-word instances, fold 2 then 2 | 128-word instances, fold 4 then 2 |
 |---|---|---|
-| Zerocheck's last values, mask's sumcheck | inside | inside |
-| Opening: last cells | inside | inside |
-| Opening: cells of rounds 0, 1, 2 | outside, all 32 (rank 25,856 of 36,544) | outside, all 32 (rank 36,224 of 42,944) |
-| Lincheck rounds and slices, no pad in the circuit | outside, all 32 | not finished |
-| The same, 4 random words an instance in the circuit | outside, all 32 (rank 23,040 of 23,680) | not run |
+| Zerocheck's last values | 0 | 0 |
+| Lincheck rounds and slices | 0 (rank 24,320) | 0 (rank 25,600) |
+| Opening: values outside, sumcheck, last word, last cells | 0 | 0 (rank 32,960) |
+| Opening: cells of round 0 | 0 | 0 |
+| Opening: cells of round 1 | **32** | 0 |
+| Opening: cells of round 2 | 0 | no such round |
+| Ring switch, with the mask's sumcheck | **32** (8,192 bits short), region of 1,024 words | 0 (rank 67,520 of 68,160), region of 2,048 |
 
-- **Cells.** A leaf shows each sub-polynomial of a residue class, and classes that fix the low index bit at the
-  witness's value hold no pad. Giving the pad both values of two index bits (the 4x layout: 640 KiB and 121 ms
-  for 128 permutations, 687 KiB and 186 ms for 256) raised the rank and still left every other statement
-  outside. It costs 45 KiB and is not kept; the code stays at 2x.
-- **Lincheck.** Random words in the circuit cover it only if they sit on both sides of every index bit its
-  rounds split on. Four words at the front of each instance leave it 640 bits short. Unused words cannot be made
-  random: their rows force them to zero (`Opening(FalseClaim)`, `Lincheck(FinalCheck)` when tried).
+The second column is the layout as built. Cells at the prover's own fold (6, then 4) on 512-word instances:
+0 outside, full rank (49,152 of 49,152).
 
-Two ways on, neither built:
+Three conditions came out of the runs. None is proven; all fit every run made.
 
-1. Random words as unread inputs spread through every kind of part, on both values of every index bit. Cheap
-   to try for the lincheck; it does nothing for the cells.
-2. Mask the lincheck and the opening as the zerocheck is masked: a second committed random witness `s`, each
-   message sent as `m_z + rho * m_s`, the opening taken on `z + rho * s`. This is the standard way and covers
-   both, since no cell or message is then the witness's alone. It needs the lincheck's public and wiring terms
-   reworked and doubles the commitment; estimated near 700 KiB a proof, not measured.
+- **The first fold must take at least 4 variables.** A cell of round 1 is a 320-bit value made of 64-bit words
+  with one weight for each word of a leaf. Half the weights are the free words', and a 320-bit value has 5
+  directions over 64-bit words: a fold of 2 gives the free words 2 weights, a fold of 3 gives 4, and both fail;
+  a fold of 4 gives 8 and passes. The prover's own setting is 6, then 4.
+- **An instance must be much larger than a leaf.** At a first fold of 4 (16 words a leaf), instances of 64
+  words fail on round 0 (with more instances, at a lower level and at a fold of 5 too); instances of 128 and of
+  256 words pass with full rank. So 8 leaves an instance pass and 4 do not. At the prover's fold of 6 that asks
+  for 512 words, which passes; a hashing instance has 2,048. A small kind of a composite (the balance, the
+  random gates) would have to be widened to that. On 64-word instances a fold of 6 fails, as it should: a leaf
+  is then the whole instance.
+- **The mask's region needs three random words for each word of mask.** The ring switch sends each opened
+  claim as 64 values of 320 bits, one for each bit of a word. The two claims on the region so show 40,960 bits
+  and the mask's sumcheck some 30,000 more, and a region of 1,024 words held 32,768 random bits: the run came
+  out 8,192 short, exactly the difference for the ring switch alone. The region is now 2,048 words, the mask at
+  every fourth: the odd words cover the mask's sumcheck as before and the rest are read by the opening only.
+  The ring switch was not in the view measured on 2026-12-08.
 
-Until one of them passes the rank test at more than one size and is reviewed, the merged proof is a plan, and
-the coin's privacy rests on the prime-field proof in `crates/proof` (1.88 MB a payment, about 10 a block).
+One reading of the test, checked. With a mask of its own for each statement, the ring switch and the mask's
+sumcheck together came out 640 bits (two values) outside. They are the remainder of the zerocheck's last
+check: the verifier has it, it is a function of the mask and the challenges alone, and the two sections
+together give it back. With one mask for all statements (`MASKS=1`) nothing is outside. In a proof the mask is
+random, so the remainder says nothing of the payment.
+
+What this is and is not. It is a measurement, at one set of challenges for each size, on a toy circuit, of the
+linear part of the view. It is not a proof that the rank holds for all challenges or at the real size, and the
+sections were run in four groups, not all jointly (the whole view at once is over 150,000 bits and was not
+run): a value in one group and a value in another could still tell together what neither tells alone. The
+hashes rest on the salts. Until it is proven or reviewed, the coin's privacy rests on the prime-field proof in
+`crates/proof` (1.88 MB a payment, about 10 a block).
+
+Built with it: composites, public words and wiring carry over to the padded circuit (`Circuit::padded_at`,
+`Witness::padded`, `PublicPorts::padded`, `Wiring::padded`), and the hidden proof of a wired tree path with
+random gates verifies (`hidden.rs` tests). The plain prover's pinned proof digest was stale and is re-pinned;
+which earlier change moved it was not traced.
+
+Measured at level 192 with salted leaves, 16 threads (`HIDDEN=1 LEVEL=192 prove_hash keccak 7`, features
+`salt,parallel`):
+
+| Proof | Plain | Hidden | Verify, plain and hidden |
+|---|---|---|---|
+| 128 permutations | 522 KiB, 55 ms | 596 KiB, 125 ms | 15 ms, 26 ms |
+| 256 permutations | 564 KiB, 62 ms | 644 KiB, 148 ms | 15 ms, 28 ms |
+
+Hiding costs 74 to 80 KiB and a little over twice the time: the witness and its commitment are twice as large.
 
 Salted leaves are built (`--features salt`: the hiding tree with 256 random bits a leaf). Measured at level
 192, 16 threads:
 
-| Proof | Plain | Salted |
+| Proof (machine idle) | Plain | Salted |
 |---|---|---|
 | 128 permutations | 498 KiB, 52 ms | 520 KiB, 75 ms |
 | 256 permutations | 538 KiB, 86 ms | 565 KiB, 99 ms |
 | Two tree paths of 64 levels | 567 KiB, 2.4 s | 591 KiB, 2.5 s |
 
-## What it should cost (estimated, not measured)
+## What it should cost (the estimate of 2026-12-08; the measured figures are above)
 
 | | Bits | Note |
 |---|---|---|

@@ -20,7 +20,7 @@ use p3_util::log2_ceil_usize;
 use thiserror::Error;
 
 use crate::skip::{K_SKIP, SKIP_SIZE, lagrange_weights};
-use crate::{Batch, Challenge};
+use crate::{Batch, Challenge, Circuit};
 
 #[cfg(test)]
 mod tests;
@@ -99,6 +99,19 @@ impl Wiring {
     #[must_use]
     pub const fn new(log_block: usize, links: Vec<Link>) -> Self {
         Self { log_block, links }
+    }
+
+    /// The same links for the padded circuit (`Circuit::padded`), the circuit given as it was before.
+    ///
+    /// # Panics
+    ///
+    /// - A link names a word of no kind of a composite.
+    #[must_use]
+    pub fn padded(mut self, circuit: &Circuit) -> Self {
+        for (_, word) in self.links.iter_mut().flat_map(|link| &mut link.words) {
+            *word = circuit.padded_at(*word).expect("a word of the circuit");
+        }
+        self
     }
 
     /// Check that the blocks tile the batch and every link lies inside one.

@@ -532,9 +532,14 @@ Not settled before this note; nothing here is measured. It waits on the merged p
   something consensus sees. If miners leave moves out, the fallback is a fee after all, or a part of it
   prepaid when the note is made.
 - Paying miners for moves out of the subsidy (the owner's idea, 2026-12-09; provisional, no number chosen).
-  A small part of each block's subsidy, 2 percent say, is not paid outright: the miner earns it a move at a
-  time, up to a set number of moves a block, and what a block does not earn is added to what later blocks
-  can. No coin is made that the schedule did not already hold: the sum stays 21 million, and only the day a
+  A small part of each block's subsidy is not paid outright: the miner earns it a move at a time, up to a set
+  number of moves a block, and what a block does not earn is added to what later blocks can. The pay is set
+  for a move, not as a share: a share halves with the subsidy (2 percent is 52,000 units a move over 950
+  moves at 25 coins, and 630 at the 0.3-coin floor). Proposed: a move pays the miner what an ordinary
+  two-output payment's fee does, 10,000 units, so a miner has no reason to prefer a payment. A million notes
+  at rest a period are 124 moves a block: 0.012 coin, 0.05 percent of a 25-coin subsidy and 4 percent of the
+  floor's. The owner doubts a small pay is enough (2026-12-09); the pay can be set above the fee, at the
+  price of more reason for a miner to move their own notes for it. No coin is made that the schedule did not already hold: the sum stays 21 million, and only the day a
   coin is paid changes, so it is Bitcoin's schedule to within that part. Why it should work: a waiting move
   arrives with its proof made, so including it is the cheapest way to earn the part. What it cannot stop: a
   miner with coins of their own can split them into notes and move those each period to earn the part when

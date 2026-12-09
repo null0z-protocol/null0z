@@ -203,6 +203,14 @@ run): a value in one group and a value in another could still tell together what
 hashes rest on the salts. Until it is proven or reviewed, the coin's privacy rests on the prime-field proof in
 `crates/proof` (1.88 MB a payment, about 10 a block).
 
+The second condition is now a rule of the code (2026-12-09). `Circuit::padded` takes the least size of a kind
+and fills a smaller kind up to it with free words, the circuit's own words staying in its first half, as the
+random words of the test's 128-word instances did. `hidden::prove` refuses a kind under 8 leaves of the first
+fold or a first fold under 4 (`ProvingError::TooSmall`, tested). At the prover's fold of 6 a kind is at least
+2^15 bits. The rank test of a kind widened this way (16 words to 128, `WIDE=13`) was still running when this
+was written; the hashing's cost does not move (595 KiB, 118 ms for 128 permutations), its kinds being larger
+already.
+
 Built with it: composites, public words and wiring carry over to the padded circuit (`Circuit::padded_at`,
 `Witness::padded`, `PublicPorts::padded`, `Wiring::padded`), and the hidden proof of a wired tree path with
 random gates verifies (`hidden.rs` tests). The plain prover's pinned proof digest was stale and is re-pinned;
@@ -249,9 +257,19 @@ balance) is not in these figures.
 1. A test of the rank on a small instance: the view's map on the pad, by elimination over GF(2).
 2. Pad and salts in the commitment; the measured size. Both built.
 3. Random rows and the masked zerocheck. Built (`hidden.rs`), with a wiring.
-4. The payment circuit: tree paths and hashes are built (`gadgets/merkle.rs`, `gadgets/keccak.rs`). The path
-   gadget now hashes from any start state, and from the state after the name "node" it is the coin's own
-   `pair` (tested against `crates/hash`): so the tree path under the anchor and the nullifier, both `pair`s,
-   are this gadget. The part of random gates and words is built (`gadgets/blind.rs`), and the balance
-   (`gadgets/balance.rs`: both sides summed over 72 bits, so a sum that wraps 64 bits is refused; tested). The
-   note's two commitments (TupleHash, two blocks), the owner tag and the lock are not built.
+4. The payment circuit. Built and tested against `crates/hash`'s own vectors, each proven with its wiring:
+   - tree paths and the nullifier, both the coin's `pair` (`gadgets/merkle.rs`, from the state after the name);
+   - every `hash` of parts of fixed length (`gadgets/sponge.rs`, 2026-12-09): the message's fixed bytes are
+     constants of the links, a circuit of copies moves each part to its place in the blocks, and each block is
+     added to the state and permuted. Checked for the note's commitment `cm` and its `inner` (two blocks
+     each), the owner tag (21 blocks: it holds the 2,592-byte ML-DSA key) and an output's `rho` (one block);
+     `nk_cm` is the same gadget;
+   - the part of random gates and words (`gadgets/blind.rs`) and the balance (`gadgets/balance.rs`: both sides
+     summed over 72 bits, so a sum that wraps 64 bits is refused).
+
+   Not built: one circuit that holds these together for a payment of 2 notes in and 2 out with the links
+   between them (a digest of one hash as a part of the next, the values into the balance, public words); the
+   lock (SHA-256 or Keccak-256 of `reveal`, the height against `not_before`, the choice of nullifier); the
+   dummy note of value 0; the range of the tree position; and the ML-DSA signature, which is the large one.
+   In permutations, a real input costs about 40 for its path, 21 for its owner tag, 4 for its two commitments
+   and 2 for `nk_cm` and the nullifier; an output 5.

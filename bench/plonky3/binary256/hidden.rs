@@ -205,6 +205,35 @@ fn region_claim(
     }
 }
 
+/// The first fold a hidden proof needs, and the leaves of that fold a kind must hold, as a power of two.
+///
+/// Measured, not proven (`zk_rank`): a fold under 4 shows the cells of the second round, and a kind of
+/// fewer than 8 leaves shows those of the first.
+const MIN_FOLD: usize = 4;
+const LOG_LEAVES: usize = 3;
+
+/// The bits a kind of the padded circuit must have, as a power of two: what `Circuit::padded` is given.
+#[must_use]
+pub const fn kind_log_bits(config: &FlockConfig) -> usize {
+    6 + config.pcs.first_folding + LOG_LEAVES
+}
+
+/// Refuse a batch whose proof the random words would not cover.
+fn covered(config: &FlockConfig, batch: &Batch<'_>) -> Result<(), ProvingError> {
+    let circuit = batch.circuit();
+    let kinds = circuit.parts().iter().map(|part| part.kind().k_log());
+    let k_log = kinds.min().unwrap_or(circuit.k_log());
+    let first_folding = config.pcs.first_folding;
+    // The rank test proves small on purpose, to find where the cover ends.
+    if !cfg!(feature = "blind") && (first_folding < MIN_FOLD || k_log < kind_log_bits(config)) {
+        return Err(ProvingError::TooSmall {
+            k_log,
+            first_folding,
+        });
+    }
+    Ok(())
+}
+
 /// Prove the batch with a masked zerocheck.
 ///
 /// The batch is of a padded circuit and the witness its own (`Witness::padded`), the free words drawn at
@@ -225,6 +254,7 @@ pub fn prove(
     mut witness: Witness,
     challenger: &mut FlockChallenger,
 ) -> Result<HiddenProof, ProvingError> {
+    covered(config, batch)?;
     public.bind(batch, challenger)?;
     let log_n = batch.log_n();
     let pcs = keccak320::witness_commitment(log_n, &config.pcs, 3)?;
@@ -418,18 +448,35 @@ mod tests {
         let rows: Vec<Vec<u64>> = (0..1 << log_n)
             .map(|_| alloc::vec![rng.next_u64(), rng.next_u64()])
             .collect();
-        let padded = circuit.padded();
+        let config = FlockConfig::default();
+        let log_bits = kind_log_bits(&config);
+        let padded = circuit.padded(log_bits);
         let batch = Batch::new(&padded, log_n).unwrap();
-        let pad: Vec<u64> = (0..1 << (batch.log_n() - 7))
-            .map(|_| rng.next_u64())
-            .collect();
         let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
             words.copy_from_slice(row)
         })
-        .padded(&circuit, &pad);
-        let config = FlockConfig::default();
+        .padded(&circuit, log_bits, || rng.next_u64());
         let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
         let (public, wiring) = (PublicPorts::default(), Wiring::default());
+
+        // Invariant: a circuit too small for its random words to cover is refused, not proven.
+        if !cfg!(feature = "blind") {
+            let small = circuit.padded(0);
+            let batch = Batch::new(&small, log_n).unwrap();
+            let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
+                words.copy_from_slice(row)
+            })
+            .padded(&circuit, 0, || rng.next_u64());
+            let refused = prove(
+                &config,
+                &batch,
+                &public,
+                &wiring,
+                witness,
+                &mut challenger(),
+            );
+            assert!(matches!(refused, Err(ProvingError::TooSmall { .. })));
+        }
         let proof = prove(
             &config,
             &batch,
@@ -489,20 +536,18 @@ mod tests {
             &blinds,
             &blinds[0],
         );
-        let padded = circuit.padded();
+        let (config, public) = (FlockConfig::default(), PublicPorts::default());
+        let log_bits = kind_log_bits(&config);
+        let padded = circuit.padded(log_bits);
         let batch = Batch::new(&padded, 0).unwrap();
-        let pad: Vec<u64> = (0..1 << (batch.log_n() - 7))
-            .map(|_| rng.next_u64())
-            .collect();
         let witness = merkle::witness_with(
             &circuit,
             core::slice::from_ref(&path),
             &start,
             alloc::vec![random],
         )
-        .padded(&circuit, &pad);
-        let wiring = Wiring::new(0, merkle::links(&circuit, 0, &start)).padded(&circuit);
-        let (config, public) = (FlockConfig::default(), PublicPorts::default());
+        .padded(&circuit, log_bits, || rng.next_u64());
+        let wiring = Wiring::new(0, merkle::links(&circuit, 0, &start)).padded(&circuit, log_bits);
         let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
         let proof = prove(
             &config,

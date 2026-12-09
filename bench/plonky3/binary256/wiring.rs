@@ -107,9 +107,11 @@ impl Wiring {
     ///
     /// - A link names a word of no kind of a composite.
     #[must_use]
-    pub fn padded(mut self, circuit: &Circuit) -> Self {
+    pub fn padded(mut self, circuit: &Circuit, log_bits: usize) -> Self {
         for (_, word) in self.links.iter_mut().flat_map(|link| &mut link.words) {
-            *word = circuit.padded_at(*word).expect("a word of the circuit");
+            *word = circuit
+                .padded_at(log_bits, *word)
+                .expect("a word of the circuit");
         }
         self
     }

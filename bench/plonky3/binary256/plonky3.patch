@@ -956,7 +956,7 @@ index e7855b5..568c03e 100644
  
  fn bench_zerocheck(c: &mut Criterion) {
 diff --git a/flock/examples/prove_hash.rs b/flock/examples/prove_hash.rs
-index 3fc892a..9cda84e 100644
+index 3fc892a..8f70322 100644
 --- a/flock/examples/prove_hash.rs
 +++ b/flock/examples/prove_hash.rs
 @@ -8,12 +8,20 @@
@@ -1011,12 +1011,12 @@ index 3fc892a..9cda84e 100644
  
 +        // HIDDEN=1: the hidden proof of `hidden`, on the padded circuit, with fresh random words a run.
 +        if std::env::var("HIDDEN").is_ok() {
-+            let padded = circuit.padded();
++            let log_bits = hidden::kind_log_bits(&config);
++            let padded = circuit.padded(log_bits);
 +            let batch = Batch::new(&padded, log_n).expect("a batch the zerocheck takes");
-+            let pad: Vec<u64> = (0..witness.z().len()).map(|_| rng.next_u64()).collect();
 +            let none = PublicPorts::default();
 +            let t = Instant::now();
-+            let witness = witness.padded(&circuit, &pad);
++            let witness = witness.padded(&circuit, log_bits, || rng.next_u64());
 +            let proof = hidden::prove(
 +                &config,
 +                &batch,
@@ -1594,7 +1594,7 @@ index 0000000..a1ebbce
 +    }
 +}
 diff --git a/flock/src/circuit/mod.rs b/flock/src/circuit/mod.rs
-index dcf0473..34bd33b 100644
+index dcf0473..3409638 100644
 --- a/flock/src/circuit/mod.rs
 +++ b/flock/src/circuit/mod.rs
 @@ -3,14 +3,16 @@
@@ -1653,7 +1653,7 @@ index dcf0473..34bd33b 100644
          };
          circuit.digest = circuit.compute_digest();
          circuit
-@@ -131,12 +144,69 @@ impl Circuit {
+@@ -131,12 +144,113 @@ impl Circuit {
          .cloned()
      }
  
@@ -1667,18 +1667,21 @@ index dcf0473..34bd33b 100644
  
 +    /// The circuit with a free word beside each of its words, for a proof that hides (`hidden.rs`).
 +    ///
-+    /// The free word is read by no gate, so the prover fills it at random. A composite pads each of its kinds.
-+    /// The ports are not carried over: name the padded words through [`Self::padded_at`].
++    /// A free word is read by no gate, so the prover fills it at random. A kind comes out of at least
++    /// `2^log_bits` bits, the rest of it free words: a small kind hides nothing (`hidden::kind_log_bits`). A
++    /// composite pads each of its kinds. The ports are not carried over: name the padded words through
++    /// [`Self::padded_at`].
 +    #[must_use]
-+    pub fn padded(&self) -> Self {
++    pub fn padded(&self, log_bits: usize) -> Self {
 +        if !self.parts.is_empty() {
 +            let kinds = self
 +                .parts
 +                .iter()
-+                .map(|part| (part.kind().padded(), part.log_copies()));
++                .map(|part| (part.kind().padded(log_bits), part.log_copies()));
 +            return Self::composite(kinds.collect());
 +        }
-+        let at = |s: u32| slot(64 * padded_word(self.k_log, s as usize / 64) + s as usize % 64);
++        let wide = self.k_log.max(log_bits.saturating_sub(1));
++        let at = |s: u32| slot(64 * padded_word(wide, s as usize / 64) + s as usize % 64);
 +        let mut gates: Vec<Gate> = self
 +            .gates
 +            .iter()
@@ -1689,15 +1692,14 @@ index dcf0473..34bd33b 100644
 +                Gate::Copy(x, s) => Gate::Copy(x, at(s)),
 +            })
 +            .collect();
-+        for word in 0..(1usize << self.k_log) / 64 {
-+            let free = 64 * (padded_word(self.k_log, word) ^ 1);
-+            gates.extend((free..free + 64).map(|s| Gate::Free(slot(s))));
++        for word in self.padded_free(log_bits) {
++            gates.extend((64 * word..64 * word + 64).map(|s| Gate::Free(slot(s))));
 +        }
 +        let mut circuit = Self {
 +            gates,
 +            const_pos: at(slot(self.const_pos)) as usize,
-+            k_log: self.k_log + 1,
-+            useful_bits: 2 << self.k_log,
++            k_log: wide + 1,
++            useful_bits: 2 << wide,
 +            n_input_words: 0,
 +            inputs: Vec::new(),
 +            outputs: Vec::new(),
@@ -1708,24 +1710,66 @@ index dcf0473..34bd33b 100644
 +        circuit
 +    }
 +
++    /// The bits of an instance of the padded circuit, as a power of two.
++    #[must_use]
++    pub fn padded_k_log(&self, log_bits: usize) -> usize {
++        let wide = |kind: &Self| kind.k_log.max(log_bits.saturating_sub(1)) + 1;
++        if self.parts.is_empty() {
++            return wide(self);
++        }
++        let parts = self.parts.iter();
++        let bits: usize = parts
++            .map(|part| 1usize << (wide(part.kind()) + part.log_copies()))
++            .sum();
++        bits.next_power_of_two().trailing_zeros() as usize
++    }
++
 +    /// Where a word of an instance sits in the padded circuit; none for a word of no kind of a composite.
 +    #[must_use]
-+    pub fn padded_at(&self, word: usize) -> Option<usize> {
++    pub fn padded_at(&self, log_bits: usize, word: usize) -> Option<usize> {
++        let wide = |kind: &Self| kind.k_log.max(log_bits.saturating_sub(1));
 +        if self.parts.is_empty() {
-+            return Some(padded_word(self.k_log, word));
++            return Some(padded_word(wide(self), word));
 +        }
-+        // Every kind doubles, so every part starts at twice its word.
-+        let part = self.parts.iter().rfind(|part| part.first_word() <= word)?;
-+        let (kind, within) = (part.kind(), word - part.first_word());
-+        let words = 1usize << (kind.k_log - 6);
-+        (within >> part.log_copies() < words)
-+            .then(|| 2 * (word - within % words) + padded_word(kind.k_log, within % words))
++        // The padded parts follow each other as these do, each kind as wide as its padding makes it.
++        let mut first = 0;
++        for part in &self.parts {
++            let (kind, within) = (part.kind(), word.wrapping_sub(part.first_word()));
++            let words = 1usize << (kind.k_log - 6);
++            if word >= part.first_word() && within >> part.log_copies() < words {
++                let copy = (within / words) << (wide(kind) - 5);
++                return Some(first + copy + padded_word(wide(kind), within % words));
++            }
++            first += 1usize << (wide(kind) - 5 + part.log_copies());
++        }
++        None
++    }
++
++    /// The free words of an instance of the padded circuit, ascending.
++    pub(crate) fn padded_free(&self, log_bits: usize) -> Vec<usize> {
++        let words = 1usize << (self.padded_k_log(log_bits) - 6);
++        let mut free = alloc::vec![false; words];
++        let (mut first, wide) = (0, |kind: &Self| kind.k_log.max(log_bits.saturating_sub(1)));
++        if self.parts.is_empty() {
++            free.fill(true);
++        }
++        for part in &self.parts {
++            let len = 1usize << (wide(part.kind()) - 5 + part.log_copies());
++            free[first..first + len].fill(true);
++            first += len;
++        }
++        for word in 0..1usize << (self.k_log - 6) {
++            if let Some(at) = self.padded_at(log_bits, word) {
++                free[at] = false;
++            }
++        }
++        (0..words).filter(|&word| free[word]).collect()
 +    }
 +
      /// One instance's output port words, read from its packed `z`.
      ///
      /// # Panics
-@@ -162,19 +232,19 @@ impl Circuit {
+@@ -162,19 +276,19 @@ impl Circuit {
          &self.gates
      }
  
@@ -1749,7 +1793,7 @@ index dcf0473..34bd33b 100644
              })
              .collect();
          let mut shape = Vec::with_capacity(40);
-@@ -187,7 +257,7 @@ impl Circuit {
+@@ -187,7 +301,7 @@ impl Circuit {
          ] {
              shape.extend_from_slice(&(v as u64).to_be_bytes());
          }
@@ -1758,7 +1802,7 @@ index dcf0473..34bd33b 100644
              core::iter::once(shape.as_slice()).chain(chunks.iter().map(|c| c.as_slice())),
          )
      }
-@@ -255,6 +325,7 @@ impl Circuit {
+@@ -255,6 +369,7 @@ impl Circuit {
      /// # Panics
      ///
      /// - The vector has the wrong length.
@@ -1784,7 +1828,7 @@ index 98da0d9..0568302 100644
  /// Proof parameters shared by prover and verifier.
  #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 diff --git a/flock/src/error.rs b/flock/src/error.rs
-index 3ca89e6..a15041c 100644
+index 3ca89e6..5b9a2e8 100644
 --- a/flock/src/error.rs
 +++ b/flock/src/error.rs
 @@ -6,6 +6,7 @@ use crate::lincheck::LincheckError;
@@ -1795,20 +1839,28 @@ index 3ca89e6..a15041c 100644
  use crate::zerocheck::ZerocheckError;
  
  /// Why a proof cannot be made.
-@@ -21,6 +22,12 @@ pub enum ProvingError {
+@@ -21,6 +22,20 @@ pub enum ProvingError {
      /// The placement does not hold the batch.
      #[error(transparent)]
      Region(#[from] RegionError),
 +    /// The wiring does not fit the batch, or the witness breaks a link.
 +    #[error(transparent)]
 +    Wiring(#[from] WiringError),
++    /// A hidden proof was asked for a circuit, or with a first fold, that the random words do not cover.
++    #[error("a kind of 2^{k_log} bits or a first fold of {first_folding} is too small to hide")]
++    TooSmall {
++        /// The smallest kind's bits, as a power of two.
++        k_log: usize,
++        /// Variables the first round of the opening folds.
++        first_folding: usize,
++    },
 +    /// The prover's own masked zerocheck does not replay.
 +    #[error(transparent)]
 +    Zerocheck(#[from] ZerocheckError),
  }
  
  /// Why a proof is rejected.
-@@ -42,4 +49,10 @@ pub enum VerificationError {
+@@ -42,4 +57,10 @@ pub enum VerificationError {
      /// The placement does not hold the batch.
      #[error(transparent)]
      Region(#[from] RegionError),
@@ -2480,10 +2532,10 @@ index 0000000..d9798b7
 +    }
 +}
 diff --git a/flock/src/gadgets/mod.rs b/flock/src/gadgets/mod.rs
-index 4fa6cf8..b82a3e3 100644
+index 4fa6cf8..f28f6d8 100644
 --- a/flock/src/gadgets/mod.rs
 +++ b/flock/src/gadgets/mod.rs
-@@ -3,9 +3,15 @@
+@@ -3,11 +3,18 @@
  //! Only ports, the constant and products are committed; every XOR, rotation and shift is free.
  
  mod arx;
@@ -2498,7 +2550,10 @@ index 4fa6cf8..b82a3e3 100644
 +pub mod mul64;
  mod rows;
  pub mod sha256;
++pub mod sponge;
  
+ #[cfg(test)]
+ mod tests;
 diff --git a/flock/src/gadgets/mul320.rs b/flock/src/gadgets/mul320.rs
 new file mode 100644
 index 0000000..3bdeea4
@@ -2806,8 +2861,264 @@ index 0000000..2e4b0c4
 +        words[0] = *output;
 +    }
 +}
+diff --git a/flock/src/gadgets/sponge.rs b/flock/src/gadgets/sponge.rs
+new file mode 100644
+index 0000000..12f2a1b
+--- /dev/null
++++ b/flock/src/gadgets/sponge.rs
+@@ -0,0 +1,250 @@
++//! The coin's `hash` of parts of fixed length: TupleHash256 with 512 bits out, from the state after its name.
++//!
++//! The message is each part behind its length, then the output's length and the padding. Its fixed bytes are
++//! constants of the links; the parts go through [`pack`], a circuit of copies that moves each to its place in
++//! the blocks. A block is added to the state and permuted, eight instances of three rounds, as a path's node is.
++//!
++//! One hash is one instance of a composite circuit. The parts and the digest are left free: what they must
++//! equal is the caller's to wire.
++
++use alloc::vec;
++use alloc::vec::Vec;
++
++use super::Gadget;
++use super::keccak_rounds::{KeccakRounds, ROUNDS};
++use super::merkle::DIGEST;
++use crate::Witness;
++use crate::circuit::{Builder, Circuit, Port};
++use crate::wiring::{BlockWord, Link};
++
++/// Lanes of a block: cSHAKE256's rate.
++const RATE: usize = 17;
++
++/// Instances of [`KeccakRounds`] in one permutation.
++const PIECES: usize = 24 / ROUNDS;
++
++/// `x` as its shortest big-endian bytes, at least one.
++fn bytes_of(x: usize) -> Vec<u8> {
++    let bytes = x.to_be_bytes();
++    bytes[bytes.len() - 1 - x.checked_ilog2().unwrap_or(0) as usize / 8..].to_vec()
++}
++
++/// Where each part of `parts` bytes starts in the message, and the message with the parts left zero.
++///
++/// The message: `left_encode` of each part's bits and the part, `right_encode(512)`, cSHAKE's suffix, zeros to
++/// the end of the block, the last bit.
++fn layout(parts: &[usize]) -> (Vec<usize>, Vec<u8>) {
++    let (mut starts, mut fixed) = (Vec::new(), Vec::new());
++    for &part in parts {
++        let bits = bytes_of(8 * part);
++        fixed.push(bits.len() as u8);
++        fixed.extend(bits);
++        starts.push(fixed.len());
++        fixed.resize(fixed.len() + part, 0);
++    }
++    fixed.extend([2, 0, 2, 0x04]);
++    fixed.resize(fixed.len().next_multiple_of(8 * RATE), 0);
++    *fixed.last_mut().expect("a block") ^= 0x80;
++    (starts, fixed)
++}
++
++/// The blocks a hash of `parts` bytes takes.
++fn blocks(parts: &[usize]) -> usize {
++    layout(parts).1.len() / (8 * RATE)
++}
++
++/// The circuit that moves parts of `parts` bytes to their places in the blocks: a port a part, one port out.
++#[must_use]
++pub fn pack(parts: &[usize]) -> Circuit {
++    let (starts, fixed) = layout(parts);
++    let bits: Vec<usize> = parts.iter().map(|&part| 8 * part).collect();
++    let mut c = Builder::new(&bits, &[8 * fixed.len()]);
++    for (port, (&start, &bits)) in starts.iter().zip(&bits).enumerate() {
++        for bit in 0..bits {
++            let wire = c.input(port)[bit];
++            c.output(0, 8 * start + bit, wire);
++        }
++    }
++    c.finish()
++}
++
++/// The copies of [`KeccakRounds`] a hash of `parts` bytes has, as a power of two: those past its blocks' are
++/// linked to nothing.
++fn log_pieces(parts: &[usize]) -> usize {
++    (PIECES * blocks(parts)).next_power_of_two().ilog2() as usize
++}
++
++/// The circuit of one hash of `parts` bytes: every permutation's pieces, the packing, then `more` kinds of the
++/// caller's, each with its copies as a power of two.
++#[must_use]
++pub fn circuit(parts: &[usize], more: Vec<(Circuit, usize)>) -> Circuit {
++    let mut kinds = vec![
++        (KeccakRounds::circuit(), log_pieces(parts)),
++        (pack(parts), 0),
++    ];
++    kinds.extend(more);
++    Circuit::composite(kinds)
++}
++
++/// The links inside one hash, an instance of [`circuit`] at `slot` of a block, hashing from `start`.
++///
++/// # Panics
++///
++/// The circuit is not this hash's.
++#[must_use]
++pub fn links(hash: &Circuit, parts: &[usize], slot: usize, start: &[u64; 25]) -> Vec<Link> {
++    let (pieces, packed) = (&hash.parts()[0], &hash.parts()[1]);
++    let word = |c: &Circuit, port| c.port(port).expect("a hash's circuit").start;
++    let (state_in, constants, state_out) = (
++        word(pieces.kind(), Port::Input(0)),
++        word(pieces.kind(), Port::Input(1)),
++        word(pieces.kind(), Port::Output(0)),
++    );
++    let message = word(packed.kind(), Port::Output(0));
++    let fixed = lanes(&layout(parts).1);
++    let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(i, word)) };
++    let mut links = Vec::new();
++    for i in 0..fixed.len() / RATE * PIECES {
++        links.push(Link::fixed(
++            piece(i, constants),
++            KeccakRounds::constants(ROUNDS * (i % PIECES)),
++        ));
++        let block = i / PIECES;
++        for lane in 0..25 {
++            // The state before: the start, or the piece before. A permutation's first takes the block too.
++            let mut words = vec![piece(i, state_in + lane)];
++            let mut constant = 0;
++            if i == 0 {
++                constant = start[lane];
++            } else {
++                words.push(piece(i - 1, state_out + lane));
++            }
++            if i % PIECES == 0 && lane < RATE {
++                words.push((slot, packed.word(0, message + RATE * block + lane)));
++                constant ^= fixed[RATE * block + lane];
++            }
++            links.push(Link { words, constant });
++        }
++    }
++    links
++}
++
++/// The words of a hash that hold part `part`.
++///
++/// # Panics
++///
++/// The circuit is not a hash's, or has no such part.
++#[must_use]
++pub fn part_words(hash: &Circuit, part: usize) -> core::ops::Range<usize> {
++    let packed = &hash.parts()[1];
++    let port = packed
++        .kind()
++        .port(Port::Input(part))
++        .expect("a part of the hash");
++    packed.word(0, port.start)..packed.word(0, port.end)
++}
++
++/// The words of a hash that hold its digest: the last permutation's first lanes.
++///
++/// # Panics
++///
++/// The circuit is not a hash's.
++#[must_use]
++pub fn digest_words(hash: &Circuit, parts: &[usize]) -> core::ops::Range<usize> {
++    let pieces = &hash.parts()[0];
++    let out = pieces
++        .kind()
++        .port(Port::Output(0))
++        .expect("a hash's circuit")
++        .start;
++    let first = pieces.word(blocks(parts) * PIECES - 1, out);
++    first..first + DIGEST
++}
++
++/// Bytes as lanes, low byte first, the last lane filled with zeros.
++fn lanes(bytes: &[u8]) -> Vec<u64> {
++    bytes
++        .chunks(8)
++        .map(|chunk| {
++            let mut lane = [0; 8];
++            lane[..chunk.len()].copy_from_slice(chunk);
++            u64::from_le_bytes(lane)
++        })
++        .collect()
++}
++
++/// The witness of one hash per instance, hashing from `start`: each message its parts, then the witnesses of
++/// the caller's kinds.
++///
++/// # Panics
++///
++/// - The circuit is not a hash's, the messages are not a power of two, or a part has another length.
++#[must_use]
++pub fn witness(
++    hash: &Circuit,
++    parts: &[usize],
++    messages: &[Vec<Vec<u8>>],
++    start: &[u64; 25],
++    more: Vec<Witness>,
++) -> Witness {
++    let (pieces, packed) = (&hash.parts()[0], &hash.parts()[1]);
++    assert!(
++        messages.len().is_power_of_two(),
++        "a power of two of messages"
++    );
++    let log_messages = messages.len().ilog2() as usize;
++    let (starts, fixed) = layout(parts);
++    let (mut rounds, mut inputs) = (Vec::new(), Vec::new());
++    for message in messages {
++        assert!(
++            message.iter().map(Vec::len).eq(parts.iter().copied()),
++            "the parts' lengths"
++        );
++        let mut bytes = fixed.clone();
++        for (&at, part) in starts.iter().zip(message) {
++            bytes[at..at + part.len()].copy_from_slice(part);
++        }
++        let mut state = *start;
++        for block in lanes(&bytes).chunks(RATE) {
++            state.iter_mut().zip(block).for_each(|(s, b)| *s ^= b);
++            for i in 0..PIECES {
++                let row = KeccakRounds {
++                    state,
++                    constants: KeccakRounds::constants(ROUNDS * i),
++                };
++                let one = KeccakRounds::witness(pieces.kind(), 0, &[row], &row);
++                state = KeccakRounds::decode_output(pieces.kind().output_words(one.z()));
++                rounds.push(row);
++            }
++        }
++        rounds.resize(
++            rounds.len().next_multiple_of(1 << log_pieces(parts)),
++            rounds[0],
++        );
++        inputs.push(
++            message
++                .iter()
++                .flat_map(|part| lanes(part))
++                .collect::<Vec<u64>>(),
++        );
++    }
++    let mut kinds = vec![
++        KeccakRounds::witness(
++            pieces.kind(),
++            log_messages + pieces.log_copies(),
++            &rounds,
++            &rounds[0],
++        ),
++        Witness::generate(
++            packed.kind(),
++            log_messages,
++            &inputs,
++            &inputs[0],
++            |row, words| {
++                words.copy_from_slice(row);
++            },
++        ),
++    ];
++    kinds.extend(more);
++    Witness::composite(hash, &kinds)
++}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..64c97aa 100644
+index 559d41f..4c77699 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -2839,7 +3150,7 @@ index 559d41f..64c97aa 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,237 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,319 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -3035,6 +3346,88 @@ index 559d41f..64c97aa 100644
 +    verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
 +}
 +
++/// The coin's `hash` under the names "cm", "inner", "owner" and "rho" (`crates/hash`): a note's two commitments
++/// of two blocks each, an owner tag of 21 and an output's `rho` of one. The vectors are that crate's, each
++/// part's bytes counting up from the number beside its length.
++#[test]
++fn a_hash_of_parts_is_the_coins_tuple_hash() {
++    use super::sponge;
++    use crate::{Wiring, prove_wired, verify_wired};
++
++    #[rustfmt::skip]
++    let cases: [(&[(u8, usize)], [u64; 25], [u64; 8]); 4] = [
++        (&[(200, 8), (0, 64), (64, 64)], [
++            0x3ee64781b0854ec2, 0xef0b0561ac26d53a, 0xd59a59cb39434012, 0xfaa2f9e6340d36e4, 0xfea5464849605849,
++            0x142edf3fb71aa4d3, 0x2ac4f8e56d69be05, 0xedcf260dd4c5f9bf, 0x8d00fbd1df86dfeb, 0xb8a19d6a08b63358,
++            0xebfc8a4d6e4c1fdf, 0xcfb742009e16d68b, 0x82722f36de848eec, 0xc624172c5b5c49eb, 0x90d04e371b897e43,
++            0x43d16177af17364b, 0x6a9386bdf58bf08a, 0x7990b761af9107fd, 0x4826b93abb8022ff, 0x99db620d94a19d18,
++            0xdf8e07997e552cc7, 0xfb9ec66e8368d32a, 0x8050548cd36ceb81, 0x2c24cdd19ae16b9c, 0x908387df30fb5334,
++        ], [
++            0xacf2c70300c7a5cf, 0x47883785fc0a127b, 0x1481dd0750668016, 0x4e49dbc1d058d336,
++            0x1eb0b544f0567186, 0xb7f1f912e3de642d, 0xefc9995b31026926, 0x8dad1cf8280eec10,
++        ]),
++        (&[(0, 64), (64, 64), (128, 105)], [
++            0x2b7d46d9847fd42e, 0x4cea150125d0800a, 0xcdf0e17de0a00fd7, 0x6daf8d991bbce52d, 0xa28852666865051a,
++            0xf6374ab72905bfd9, 0xf78ea8397482e4bb, 0x6822398ec61f3fa0, 0x95d095dbb33e60ca, 0xb06e64807e49e40b,
++            0x91e737a35ae13370, 0xca7af815bae1b448, 0x418b0344e73d739a, 0x8d9afa686ddefb9d, 0xbe00802c3c6da446,
++            0x002492464a6bd531, 0xf7ed747933b750b0, 0x77fd5733b57080c1, 0x4a7d04dd429c69b7, 0x0e575acfc4421fb9,
++            0xedd21702ff934db8, 0xc5249894cbf5bf61, 0xdb8386d759a6189e, 0xb066d8d396bd2280, 0x88ff22ddcbf56821,
++        ], [
++            0x43ce39badc6b7dfd, 0xe1fd5d506542f0f1, 0xf096d4dd33c230a4, 0x40e16392db067eff,
++            0xae3634783981c594, 0x63299fa7062a1f11, 0x0c98fe94172fe93c, 0x81e08161a6d97ff2,
++        ]),
++        (&[(3, 2592), (5, 64), (7, 64), (9, 4)], [
++            0x409300dad8cddb2f, 0xe80b914aa8f009b2, 0x11abbfd36dbdb525, 0xc88da70ca9b110c1, 0x88586da0ffc563d7,
++            0x23d80ebffc48f14b, 0x18b5b469605b83d1, 0x86cb66ffce6e5e5d, 0xcdc3d79e96493871, 0x0824bb1148987c98,
++            0x1271bdf719404cb7, 0x78eff25d65399c5a, 0xb6fa8ddcbfd62725, 0xfffc5c4ab0d36b9a, 0xbb46fd1ef55004f4,
++            0x1d7e6f566ce8459e, 0x4604d7f259c0960b, 0xcec8681f0ae3c5f8, 0x8d62d40554c0cbd8, 0xe8c070fe8015e074,
++            0xe2c49306d50daa4d, 0x87d97fd808bf07ec, 0x43055b536c7ef86c, 0x496d065957d98108, 0x0f2b89928e1d7893,
++        ], [
++            0x84803c85eebd26b2, 0x563f6d32bfb14762, 0x2ab800d2ae5d0e94, 0x66b260003416cb4c,
++            0x34ba3079177b5bb8, 0x303c02fa811a42a4, 0x02fb42d302371ca7, 0xa25c062b02657322,
++        ]),
++        (&[(0, 64), (64, 4)], [
++            0x24dbebd4c02424f9, 0xedc19bf18ee1c831, 0xe98baf44ec9c5110, 0x4131df80a4a7784b, 0x53ed8bf75c3d25fa,
++            0xd1ca18a571c5d5c0, 0xdb9d6f150210346f, 0x9193ad97ef717c30, 0xfdd0ff34e4b8a3e2, 0x93a02b96eacb649c,
++            0x451ca505589c149f, 0x80fa31073bb70641, 0xedf45992d31ce687, 0x92de13fa27a3b2b3, 0xf45a88c162bb8542,
++            0x9be064bf1cb485ec, 0xcc1e9dad3af9bbc5, 0x6dd05dd6f10d34d3, 0x4e2c8d8f3a545c8b, 0x149af534f0fb02f4,
++            0x55f081b7c7f4e159, 0xc59c5306912eb23d, 0xf85d9a5a9d24c56b, 0x3fbf257c76ab1c5f, 0x3978e3fe9c9e2788,
++        ], [
++            0x16b40621fdd2be0d, 0xbde3acf20599f411, 0x87d977933011ece8, 0x0538bc7ae72a6d88,
++            0x3b9a6af68bd25a2f, 0x55fb6b1f9fc518ec, 0xd5b7344720df5752, 0x9fd266b6e951401a,
++        ]),
++    ];
++    for (shape, start, hashed) in cases {
++        let parts: Vec<usize> = shape.iter().map(|&(_, len)| len).collect();
++        let message: Vec<Vec<u8>> = shape
++            .iter()
++            .map(|&(from, len)| (0..len).map(|i| from.wrapping_add(i as u8)).collect())
++            .collect();
++        let circuit = sponge::circuit(&parts, Vec::new());
++        let made = || {
++            sponge::witness(
++                &circuit,
++                &parts,
++                core::slice::from_ref(&message),
++                &start,
++                Vec::new(),
++            )
++        };
++        assert_eq!(made().z()[sponge::digest_words(&circuit, &parts)], hashed);
++
++        let batch = Batch::new(&circuit, 0).unwrap();
++        let wiring = Wiring::new(0, sponge::links(&circuit, &parts, 0, &start));
++        let (config, public) = (FlockConfig::default(), PublicPorts::default());
++        let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
++        let proof = prove_wired(&config, &batch, &public, &wiring, made(), &mut sponge()).unwrap();
++        verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++
++        // Invariant: the witness of one start does not pass the links of another.
++        let other = Wiring::new(0, sponge::links(&circuit, &parts, 0, &[0; 25]));
++        assert!(prove_wired(&config, &batch, &public, &other, made(), &mut sponge()).is_err());
++    }
++}
++
 +/// A payment balances only as integers: a sum that wraps 64 bits is not a balance.
 +#[test]
 +fn a_balance_is_zero_only_when_both_sides_sum_alike() {
@@ -3079,10 +3472,10 @@ index 559d41f..64c97aa 100644
 +}
 diff --git a/flock/src/hidden.rs b/flock/src/hidden.rs
 new file mode 100644
-index 0000000..cc6da7a
+index 0000000..a749607
 --- /dev/null
 +++ b/flock/src/hidden.rs
-@@ -0,0 +1,518 @@
+@@ -0,0 +1,563 @@
 +//! A Flock proof that hides its witness (the coin's `docs/zero-knowledge-binary.md`).
 +//!
 +//! The circuit is the padded one (`Circuit::padded`): every word of the witness has a free random word beside
@@ -3290,6 +3683,35 @@ index 0000000..cc6da7a
 +    }
 +}
 +
++/// The first fold a hidden proof needs, and the leaves of that fold a kind must hold, as a power of two.
++///
++/// Measured, not proven (`zk_rank`): a fold under 4 shows the cells of the second round, and a kind of
++/// fewer than 8 leaves shows those of the first.
++const MIN_FOLD: usize = 4;
++const LOG_LEAVES: usize = 3;
++
++/// The bits a kind of the padded circuit must have, as a power of two: what `Circuit::padded` is given.
++#[must_use]
++pub const fn kind_log_bits(config: &FlockConfig) -> usize {
++    6 + config.pcs.first_folding + LOG_LEAVES
++}
++
++/// Refuse a batch whose proof the random words would not cover.
++fn covered(config: &FlockConfig, batch: &Batch<'_>) -> Result<(), ProvingError> {
++    let circuit = batch.circuit();
++    let kinds = circuit.parts().iter().map(|part| part.kind().k_log());
++    let k_log = kinds.min().unwrap_or(circuit.k_log());
++    let first_folding = config.pcs.first_folding;
++    // The rank test proves small on purpose, to find where the cover ends.
++    if !cfg!(feature = "blind") && (first_folding < MIN_FOLD || k_log < kind_log_bits(config)) {
++        return Err(ProvingError::TooSmall {
++            k_log,
++            first_folding,
++        });
++    }
++    Ok(())
++}
++
 +/// Prove the batch with a masked zerocheck.
 +///
 +/// The batch is of a padded circuit and the witness its own (`Witness::padded`), the free words drawn at
@@ -3310,6 +3732,7 @@ index 0000000..cc6da7a
 +    mut witness: Witness,
 +    challenger: &mut FlockChallenger,
 +) -> Result<HiddenProof, ProvingError> {
++    covered(config, batch)?;
 +    public.bind(batch, challenger)?;
 +    let log_n = batch.log_n();
 +    let pcs = keccak320::witness_commitment(log_n, &config.pcs, 3)?;
@@ -3503,18 +3926,35 @@ index 0000000..cc6da7a
 +        let rows: Vec<Vec<u64>> = (0..1 << log_n)
 +            .map(|_| alloc::vec![rng.next_u64(), rng.next_u64()])
 +            .collect();
-+        let padded = circuit.padded();
++        let config = FlockConfig::default();
++        let log_bits = kind_log_bits(&config);
++        let padded = circuit.padded(log_bits);
 +        let batch = Batch::new(&padded, log_n).unwrap();
-+        let pad: Vec<u64> = (0..1 << (batch.log_n() - 7))
-+            .map(|_| rng.next_u64())
-+            .collect();
 +        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
 +            words.copy_from_slice(row)
 +        })
-+        .padded(&circuit, &pad);
-+        let config = FlockConfig::default();
++        .padded(&circuit, log_bits, || rng.next_u64());
 +        let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +        let (public, wiring) = (PublicPorts::default(), Wiring::default());
++
++        // Invariant: a circuit too small for its random words to cover is refused, not proven.
++        if !cfg!(feature = "blind") {
++            let small = circuit.padded(0);
++            let batch = Batch::new(&small, log_n).unwrap();
++            let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
++                words.copy_from_slice(row)
++            })
++            .padded(&circuit, 0, || rng.next_u64());
++            let refused = prove(
++                &config,
++                &batch,
++                &public,
++                &wiring,
++                witness,
++                &mut challenger(),
++            );
++            assert!(matches!(refused, Err(ProvingError::TooSmall { .. })));
++        }
 +        let proof = prove(
 +            &config,
 +            &batch,
@@ -3574,20 +4014,18 @@ index 0000000..cc6da7a
 +            &blinds,
 +            &blinds[0],
 +        );
-+        let padded = circuit.padded();
++        let (config, public) = (FlockConfig::default(), PublicPorts::default());
++        let log_bits = kind_log_bits(&config);
++        let padded = circuit.padded(log_bits);
 +        let batch = Batch::new(&padded, 0).unwrap();
-+        let pad: Vec<u64> = (0..1 << (batch.log_n() - 7))
-+            .map(|_| rng.next_u64())
-+            .collect();
 +        let witness = merkle::witness_with(
 +            &circuit,
 +            core::slice::from_ref(&path),
 +            &start,
 +            alloc::vec![random],
 +        )
-+        .padded(&circuit, &pad);
-+        let wiring = Wiring::new(0, merkle::links(&circuit, 0, &start)).padded(&circuit);
-+        let (config, public) = (FlockConfig::default(), PublicPorts::default());
++        .padded(&circuit, log_bits, || rng.next_u64());
++        let wiring = Wiring::new(0, merkle::links(&circuit, 0, &start)).padded(&circuit, log_bits);
 +        let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +        let proof = prove(
 +            &config,
@@ -4712,7 +5150,7 @@ index 226d3ef..8f999e1 100644
              &Placement::whole(&pcs),
              &data,
 diff --git a/flock/src/ports/mod.rs b/flock/src/ports/mod.rs
-index 77a40cf..297533e 100644
+index 77a40cf..1d8f8e5 100644
 --- a/flock/src/ports/mod.rs
 +++ b/flock/src/ports/mod.rs
 @@ -20,14 +20,14 @@ use p3_binary_field::fold_rows;
@@ -4764,7 +5202,7 @@ index 77a40cf..297533e 100644
  }
  
  /// Why public ports are refused.
-@@ -126,18 +138,32 @@ impl PublicPorts {
+@@ -126,18 +138,34 @@ impl PublicPorts {
              log_instances: batch.log_instances(),
              values,
              stride,
@@ -4782,9 +5220,11 @@ index 77a40cf..297533e 100644
 +    ///
 +    /// - A public word is a word of no kind of a composite.
 +    #[must_use]
-+    pub fn padded(mut self, circuit: &Circuit) -> Self {
++    pub fn padded(mut self, circuit: &Circuit, log_bits: usize) -> Self {
 +        for word in &mut self.words {
-+            *word = circuit.padded_at(*word).expect("a word of the circuit");
++            *word = circuit
++                .padded_at(log_bits, *word)
++                .expect("a word of the circuit");
 +        }
 +        self.digest = self.compute_digest();
 +        self
@@ -4801,7 +5241,7 @@ index 77a40cf..297533e 100644
              .values
              .par_chunks(self.stride * DIGEST_INSTANCES)
              .map(|chunk| {
-@@ -147,7 +173,7 @@ impl PublicPorts {
+@@ -147,7 +175,7 @@ impl PublicPorts {
                          bytes.extend_from_slice(&w.to_le_bytes());
                      }
                  }
@@ -4810,7 +5250,7 @@ index 77a40cf..297533e 100644
              })
              .collect();
          let mut shape = Vec::with_capacity(8 * (2 + len));
-@@ -157,7 +183,7 @@ impl PublicPorts {
+@@ -157,7 +185,7 @@ impl PublicPorts {
          {
              shape.extend_from_slice(&(v as u64).to_be_bytes());
          }
@@ -4819,7 +5259,7 @@ index 77a40cf..297533e 100644
              core::iter::once(shape.as_slice()).chain(chunks.iter().map(|c| c.as_slice())),
          )
      }
-@@ -168,8 +194,8 @@ impl PublicPorts {
+@@ -168,8 +196,8 @@ impl PublicPorts {
          &self.words
      }
  
@@ -5203,10 +5643,10 @@ index c7aaa80..c4987ee 100644
 +}
 diff --git a/flock/src/wiring/mod.rs b/flock/src/wiring/mod.rs
 new file mode 100644
-index 0000000..7abe024
+index 0000000..cfa9bac
 --- /dev/null
 +++ b/flock/src/wiring/mod.rs
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,247 @@
 +//! Wires between the instances of a batch: words whose XOR is a constant, the same in every block of instances.
 +//!
 +//! A block is `2^log_block` consecutive instances; a link names words of its instances and the constant they XOR to.
@@ -5316,9 +5756,11 @@ index 0000000..7abe024
 +    ///
 +    /// - A link names a word of no kind of a composite.
 +    #[must_use]
-+    pub fn padded(mut self, circuit: &Circuit) -> Self {
++    pub fn padded(mut self, circuit: &Circuit, log_bits: usize) -> Self {
 +        for (_, word) in self.links.iter_mut().flat_map(|link| &mut link.words) {
-+            *word = circuit.padded_at(*word).expect("a word of the circuit");
++            *word = circuit
++                .padded_at(log_bits, *word)
++                .expect("a word of the circuit");
 +        }
 +        self
 +    }
@@ -5893,7 +6335,7 @@ index 0000000..867b17e
 +    ));
 +}
 diff --git a/flock/src/witness/mod.rs b/flock/src/witness/mod.rs
-index 27ca850..3d926d2 100644
+index 27ca850..665bee0 100644
 --- a/flock/src/witness/mod.rs
 +++ b/flock/src/witness/mod.rs
 @@ -109,6 +109,56 @@ impl Witness {
@@ -5953,41 +6395,47 @@ index 27ca850..3d926d2 100644
      /// The witness of instances of `2^k_log` bits from a word-level generator, one instance at a time.
      ///
      /// The generator writes every word of one instance's `A z` and `B z`.
-@@ -185,6 +235,41 @@ impl Witness {
+@@ -185,6 +235,47 @@ impl Witness {
          }
      }
  
 +    /// The witness of the padded circuit (`Circuit::padded`), the circuit given as it was before.
 +    ///
-+    /// `pad` is a random word for each word of this witness; those of words of no kind are not used.
-+    ///
-+    /// # Panics
-+    ///
-+    /// - The pad is not a word for each word.
++    /// `random` gives a fresh random word for each free word.
 +    #[must_use]
-+    pub fn padded(&self, circuit: &Circuit, pad: &[u64]) -> Self {
-+        assert_eq!(
-+            pad.len(),
-+            self.z.len(),
-+            "a random word for each word of the witness"
-+        );
++    pub fn padded(
++        &self,
++        circuit: &Circuit,
++        log_bits: usize,
++        mut random: impl FnMut() -> u64,
++    ) -> Self {
 +        let words = 1usize << (circuit.k_log() - 6);
-+        let at: Vec<Option<usize>> = (0..words).map(|word| circuit.padded_at(word)).collect();
-+        let table = |of: &[u64], free: fn(u64) -> u64| {
-+            let mut table = vec![0; 2 * of.len()];
-+            for (i, (&word, &random)) in of.iter().zip(pad).enumerate() {
++        let wide = 1usize << (circuit.padded_k_log(log_bits) - 6);
++        let at: Vec<Option<usize>> = (0..words)
++            .map(|word| circuit.padded_at(log_bits, word))
++            .collect();
++        let free = circuit.padded_free(log_bits);
++        let table = |of: &[u64]| {
++            let mut table = vec![0; wide << self.log_instances];
++            for (i, &word) in of.iter().enumerate() {
 +                if let Some(at) = at[i % words] {
-+                    let at = 2 * (i - i % words) + at;
-+                    (table[at], table[at ^ 1]) = (word, free(random));
++                    table[i / words * wide + at] = word;
 +                }
 +            }
 +            table
 +        };
 +        // A free word's row is `z * 1 = z`.
++        let (mut z, mut az, mut bz) = (table(&self.z), table(&self.az), table(&self.bz));
++        for instance in (0..z.len()).step_by(wide) {
++            for &word in &free {
++                z[instance + word] = random();
++                (az[instance + word], bz[instance + word]) = (z[instance + word], !0);
++            }
++        }
 +        Self {
-+            z: table(&self.z, |random| random),
-+            az: table(&self.az, |random| random),
-+            bz: table(&self.bz, |_| !0),
++            z,
++            az,
++            bz,
 +            log_instances: self.log_instances,
 +        }
 +    }
@@ -7806,10 +8254,10 @@ index c520efe..3cd906d 100644
  }
 diff --git a/flock/src/zk_rank.rs b/flock/src/zk_rank.rs
 new file mode 100644
-index 0000000..c5b1bc5
+index 0000000..a444f26
 --- /dev/null
 +++ b/flock/src/zk_rank.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,310 @@
 +//! What a proof shows of its witness, measured: the rank of the proof's linear part on the random bits.
 +//!
 +//! With the transcript's challenges fixed (`p3_keccak::BLIND`), every message but the hashes and the zerocheck's
@@ -7819,7 +8267,8 @@ index 0000000..c5b1bc5
 +//! Run alone: `cargo test --release -p p3-flock --features blind zk_rank -- --nocapture --test-threads 1`.
 +//! Env: `PAD` (words of unread random bits an instance), `GATES` (words of random gates of each kind an instance),
 +//! `LOGN` (instances, as a power of two), `SEC` (the commitment's level), `FOLD` (variables a round folds), `FIRST` (those the first round folds, if not the same),
-+//! `ONLY` (the view's sections to keep, a bit each in the order of `view`), `MASKS` (1: one mask for all statements).
++//! `ONLY` (the view's sections to keep, a bit each in the order of `view`), `MASKS` (1: one mask for all statements),
++//! `WIDE` (the bits a padded instance is widened to with free words, as a power of two).
 +
 +use alloc::string::String;
 +use alloc::vec;
@@ -8004,7 +8453,8 @@ index 0000000..c5b1bc5
 +        gates: env("GATES", 2),
 +    };
 +    let (log_n, circuit) = (env("LOGN", 6), shape.circuit());
-+    let padded = circuit.padded();
++    let wide = env("WIDE", 0);
++    let padded = circuit.padded(wide);
 +    let batch = Batch::new(&padded, log_n).unwrap();
 +    let mut config = FlockConfig::default();
 +    (config.pcs.security_bits, config.pcs.query_grinding) = (env("SEC", 8), 0);
@@ -8013,6 +8463,7 @@ index 0000000..c5b1bc5
 +    config.pcs.first_reduction = config.pcs.first_reduction.min(config.pcs.first_folding);
 +    // The mask's words are the statement's side; every other free word is random.
 +    let mask: alloc::collections::BTreeSet<usize> = hidden::mask_words(&batch).collect();
++    let free = circuit.padded_free(wide);
 +    let prove = |real: u64, random: u64| {
 +        let (mut real, mut random) = (
 +            SmallRng::seed_from_u64(real),
@@ -8028,20 +8479,19 @@ index 0000000..c5b1bc5
 +        // has and the mask's sumcheck with the region's opened value gives back, is the same too.
 +        let mut fixed = SmallRng::seed_from_u64(7);
 +        let same = env("MASKS", 0) == 1;
-+        let pad: Vec<u64> = (0..witness.z().len())
-+            .map(|word| {
-+                if mask.contains(&(2 * word + 1)) {
-+                    if same {
-+                        fixed.next_u64()
-+                    } else {
-+                        real.next_u64()
-+                    }
-+                } else {
-+                    random.next_u64()
-+                }
-+            })
-+            .collect();
-+        let witness = witness.padded(&circuit, &pad);
++        // The free words are filled an instance at a time, in order.
++        let (words, mut drawn) = (1usize << (padded.k_log() - 6), 0);
++        let witness = witness.padded(&circuit, wide, || {
++            let word = drawn / free.len() * words + free[drawn % free.len()];
++            drawn += 1;
++            if !mask.contains(&word) {
++                random.next_u64()
++            } else if same {
++                fixed.next_u64()
++            } else {
++                real.next_u64()
++            }
++        });
 +        BLIND.store(1, Relaxed);
 +        let mut challenger = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +        let proof = hidden::prove(

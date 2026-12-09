@@ -7,7 +7,8 @@
 //! Run alone: `cargo test --release -p p3-flock --features blind zk_rank -- --nocapture --test-threads 1`.
 //! Env: `PAD` (words of unread random bits an instance), `GATES` (words of random gates of each kind an instance),
 //! `LOGN` (instances, as a power of two), `SEC` (the commitment's level), `FOLD` (variables a round folds), `FIRST` (those the first round folds, if not the same),
-//! `ONLY` (the view's sections to keep, a bit each in the order of `view`), `MASKS` (1: one mask for all statements).
+//! `ONLY` (the view's sections to keep, a bit each in the order of `view`), `MASKS` (1: one mask for all statements),
+//! `WIDE` (the bits a padded instance is widened to with free words, as a power of two).
 
 use alloc::string::String;
 use alloc::vec;
@@ -192,7 +193,8 @@ fn zk_rank() {
         gates: env("GATES", 2),
     };
     let (log_n, circuit) = (env("LOGN", 6), shape.circuit());
-    let padded = circuit.padded();
+    let wide = env("WIDE", 0);
+    let padded = circuit.padded(wide);
     let batch = Batch::new(&padded, log_n).unwrap();
     let mut config = FlockConfig::default();
     (config.pcs.security_bits, config.pcs.query_grinding) = (env("SEC", 8), 0);
@@ -201,6 +203,7 @@ fn zk_rank() {
     config.pcs.first_reduction = config.pcs.first_reduction.min(config.pcs.first_folding);
     // The mask's words are the statement's side; every other free word is random.
     let mask: alloc::collections::BTreeSet<usize> = hidden::mask_words(&batch).collect();
+    let free = circuit.padded_free(wide);
     let prove = |real: u64, random: u64| {
         let (mut real, mut random) = (
             SmallRng::seed_from_u64(real),
@@ -216,20 +219,19 @@ fn zk_rank() {
         // has and the mask's sumcheck with the region's opened value gives back, is the same too.
         let mut fixed = SmallRng::seed_from_u64(7);
         let same = env("MASKS", 0) == 1;
-        let pad: Vec<u64> = (0..witness.z().len())
-            .map(|word| {
-                if mask.contains(&(2 * word + 1)) {
-                    if same {
-                        fixed.next_u64()
-                    } else {
-                        real.next_u64()
-                    }
-                } else {
-                    random.next_u64()
-                }
-            })
-            .collect();
-        let witness = witness.padded(&circuit, &pad);
+        // The free words are filled an instance at a time, in order.
+        let (words, mut drawn) = (1usize << (padded.k_log() - 6), 0);
+        let witness = witness.padded(&circuit, wide, || {
+            let word = drawn / free.len() * words + free[drawn % free.len()];
+            drawn += 1;
+            if !mask.contains(&word) {
+                random.next_u64()
+            } else if same {
+                fixed.next_u64()
+            } else {
+                real.next_u64()
+            }
+        });
         BLIND.store(1, Relaxed);
         let mut challenger = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
         let proof = hidden::prove(

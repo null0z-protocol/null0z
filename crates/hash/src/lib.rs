@@ -56,6 +56,10 @@ pub enum Tag {
     NkCm,
     /// A transparent address two keys share (`docs/channels.md`).
     TShared,
+    /// What an owner tag or a transparent address holds of the enroll secret (spec: "A third switch").
+    EnrollCm,
+    /// What a transparent address holds beside its ML-DSA key: its SLH-DSA key's hash and its enroll commitment.
+    TOther,
 }
 
 /// Hashes `parts` under `tag`.
@@ -154,6 +158,8 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Light => b"light",
         Tag::NkCm  => b"nk_cm",
         Tag::TShared => b"t_shared",
+        Tag::EnrollCm => b"enroll_cm",
+        Tag::TOther => b"t_other",
     }
 }
 

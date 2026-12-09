@@ -187,7 +187,7 @@ fn nk_cm_block() -> Layout {
     layout(&[(0, &[2, 2, 0]), (67, &[2, 0, 2])], Some(70))
 }
 
-/// `owner tag = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index)` up to the rate: the key behind its length in bits.
+/// `owner tag = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index, enroll_cm)` up to the rate: the key behind its length in bits.
 fn owner_block() -> Layout {
     layout(&[(0, &[2, 0x51, 0])], None)
 }
@@ -197,9 +197,9 @@ fn owner_late_block() -> Layout {
     layout(&[(11, &[2, 2, 0]), (78, &[2, 2, 0])], None)
 }
 
-/// Its last: 9 bytes of `nk_cm`, the address index, the output length in bits, the padding.
+/// Its last: 9 bytes of `nk_cm`, the address index, `enroll_cm`, the output length in bits, the padding.
 fn owner_end_block() -> Layout {
-    layout(&[(9, &[1, 32]), (15, &[2, 0, 2])], Some(18))
+    layout(&[(9, &[1, 32]), (15, &[2, 2, 0]), (82, &[2, 0, 2])], Some(85))
 }
 
 /// `inner = hash(inner, owner tag, r, lock)` up to the rate: each part behind its length in bits, the lock's cut short.
@@ -715,6 +715,8 @@ pub struct Witness {
     pub ml_dsa: [u8; KEY],
     /// Its SLH-DSA spend key.
     pub slh_dsa: Digest,
+    /// What its owner tags hold of the enroll secret.
+    pub enroll_cm: Digest,
     /// Its nullifier key.
     pub nk: Digest,
     /// The notes spent.
@@ -729,7 +731,8 @@ impl Witness {
     #[must_use]
     pub fn of(witness: &::spend::Witness) -> Witness {
         let input = |input: &::spend::Input| {
-            let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, input.index);
+            let spender =
+                keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &witness.enroll_cm, input.index);
             Input {
                 value: input.note.value,
                 rho: input.note.rho,
@@ -744,6 +747,7 @@ impl Witness {
         Witness {
             ml_dsa: witness.ml_dsa,
             slh_dsa: witness.slh_dsa,
+            enroll_cm: witness.enroll_cm,
             nk: *witness.nk,
             inputs: witness.inputs.iter().map(input).collect(),
             outputs: witness.outputs.iter().map(|o| Output { value: o.value, inner: o.inner }).collect(),
@@ -848,7 +852,7 @@ fn steps(witness: &Witness, not_before: u64) -> Vec<Step> {
     let mut first = None;
     for input in &witness.inputs {
         let (from, mut state) = (steps.len(), late);
-        let message = [&nk_cm[55..], &input.index.to_le_bytes()].concat();
+        let message = [&nk_cm[55..], &input.index.to_le_bytes(), &witness.enroll_cm].concat();
         steps.extend(chain(&mut state, false, &[owner_end_block()], &message));
         let (owner, mut state) = (squeezed(&state), hash_start(Tag::Inner));
         let (lock, payee) = (lock_bytes(input.lock.as_ref()), input.paid_to.unwrap_or(owner));
@@ -1065,7 +1069,7 @@ pub(crate) mod tests {
 
     /// The owner tag of the wallet's address `index`.
     fn owner(witness: &Witness, index: u32) -> Digest {
-        keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, index)
+        keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &witness.enroll_cm, index)
     }
 
     /// A lock on the secret the transaction reveals, with the refund due at its `not_before` to `refund`.
@@ -1095,6 +1099,7 @@ pub(crate) mod tests {
         let mut witness = Witness {
             ml_dsa: [7; KEY],
             slh_dsa: [4; 64],
+            enroll_cm: [6; 64],
             nk: [9; 64],
             inputs: vec![input(5_000_000_000, 20, 0), input(70_000, 30, 1)],
             outputs: vec![
@@ -1347,6 +1352,16 @@ pub(crate) mod tests {
         let nf = input(1, 3)..input(1, 4);
         let values = with(&honest, &other, nf.clone(), at::INNER_IS..at::SET);
         assert_eq!(broken(&values, &statement), nf.collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_owner_tag_binds_its_enroll_secret() {
+        let (honest, statement) = traced(|_| ());
+        let (other, _) = traced(|witness| witness.enroll_cm = [1; 64]);
+        // The second input under another enroll secret: its owner tag ends on another state, as another wallet's.
+        let values = with(&honest, &other, input(1, 0)..input(2, 0), at::NK..at::SET);
+        let rows: Vec<usize> = (input(1, 0)..input(1, 1) - 1).chain([input(2, 0) - 1]).collect();
+        assert_eq!(broken(&values, &statement), rows);
     }
 
     #[test]

@@ -91,8 +91,9 @@ user's own device. There is no delegated or third-party proving.
   - View keys: one ML-KEM-1024 key pair per address (the main address and each subaddress), so subaddresses
     cannot be linked to each other. Each active address costs one decapsulation per output when scanning; wallets
     show that cost and set a limit on active subaddresses once decapsulation speed is measured.
-- Owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index), with
-  `nk_cm = hash(nk_cm, nk)`: whoever is given the keys and `nk_cm` can check a tag and cannot spend from it, which
+- Owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index, enroll_cm), with
+  `nk_cm = hash(nk_cm, nk)` and `enroll_cm = hash(enroll_cm, s)` for the enroll secret `s`, which no spend uses
+  (see "A third switch"; a channel's note holds its payer's): whoever is given the keys and `nk_cm` can check a tag and cannot spend from it, which
   a payment channel needs (`channels.md`). Committing to both keys from
   genesis lets a later proof version authorize with SLH-DSA even if ML-DSA is broken, with no new keys or addresses
   (the coins still pass the turnstile into the new version's pool; see Proof versions). The index gives each
@@ -227,7 +228,7 @@ What is not, in order of what a break would cost:
 5. **The fallbacks built.** The spec says the SLH-DSA proof version is ready before mainnet. It is not built
    yet in the binary prover; nor is any second hash or key agreement.
 
-#### A third switch, and any after it (2026-12-09, the owner's point; provisional, not built)
+#### A third switch, and any after it (2026-12-09, the owner's point; the commitment built, the rest not)
 
 Two switches prepared beforehand are not enough if both fail. The coin must be able to take a primitive that
 does not exist today, everywhere it uses one, after genesis. Three things make that possible, and the first
@@ -244,6 +245,11 @@ has to be in before genesis.
    `s` is the cold one. Cost: 67 bytes more in the owner hash, which still fits its 21 blocks, so no
    permutation more in a spend (reckoned from the message's length: 2,739 bytes becomes 2,806 of 2,856).
    A coin whose `s` is used this way moves once, to a tag under the new scheme.
+   Built 2026-12-09 on the owner's word: `s` is drawn from the seed with the spend keys (`keys::Spend::enroll`),
+   its commitment is the owner tag's last part and is inside a transparent address's `other`, and the spend
+   circuit takes it in the tag's last block with no row more (`crates/proof`, `an_owner_tag_binds_its_enroll_secret`).
+   Every address changed with it. Not built: any proof version that takes `s`, and the same part in the binary
+   prover's payment circuit, whose test vectors are the old tags'.
 2. **A number at every place a primitive is used**, so that a new one is a new number and old data still
    reads. By place:
 
@@ -288,7 +294,8 @@ coin. The model is Zcash's: two pools, coins move between them in the open.
 
 - A transparent output is a value (8 B) and a transparent address (64 B). Unspent ones are a public set, as in
   Bitcoin; the set's total is the transparent pool's balance, exact and checkable by anyone.
-- Transparent address `t_addr = hash(t_addr, hash of an ML-DSA-87 public key, hash of an SLH-DSA public key)`. The
+- Transparent address `t_addr = hash(t_addr, hash of an ML-DSA-87 public key, other)` with
+  `other = hash(t_other, hash of an SLH-DSA public key, enroll_cm)`, each address with an enroll secret of its own. The
   keys are derived from the seed for this use and are never the shielded spend keys, so a transparent payment says
   nothing about a wallet's shielded notes. Committing to both keys keeps the SLH-DSA fallback of the owner tag.
 - A shared address is `hash(t_shared, payer's address, receiver's address, height)`. An input spends from it

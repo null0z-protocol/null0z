@@ -33,6 +33,8 @@ pub struct Channel {
     pub ml_dsa: [u8; T_KEY],
     /// The payer's SLH-DSA key, made for this channel.
     pub slh_dsa: [u8; 64],
+    /// What the payer's owner tags hold of the enroll secret.
+    pub enroll_cm: Digest,
     /// `nk_cm` of the receiver's `nk`, made for this channel.
     pub nk_cm: Digest,
     /// The second nullifier of the close, [`dummy`] of the receiver's `nk`: the payer cannot work it out.
@@ -57,8 +59,8 @@ pub struct Payment {
 
 /// The owner tag of a channel's note: the payer's keys with the receiver's `nk_cm`.
 #[must_use]
-pub fn owner(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest) -> Digest {
-    keys::owner_tag_of(ml_dsa, slh_dsa, nk_cm, 0)
+pub fn owner(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, enroll_cm: &Digest) -> Digest {
+    keys::owner_tag_of(ml_dsa, slh_dsa, nk_cm, enroll_cm, 0)
 }
 
 /// The lock of a channel's note that goes back to `refund` at `height`.
@@ -87,12 +89,13 @@ impl Channel {
         view: &MlKem1024KeyPair,
         ml_dsa: [u8; T_KEY],
         slh_dsa: [u8; 64],
+        enroll_cm: Digest,
         nk: &Digest,
     ) -> Option<Channel> {
         let nk_cm = keys::nk_cm(nk);
-        let (note, r) = note::receive(output, view, &owner(&ml_dsa, &slh_dsa, &nk_cm))?;
+        let (note, r) = note::receive(output, view, &owner(&ml_dsa, &slh_dsa, &nk_cm, &enroll_cm))?;
         let locked = note.lock.as_ref().is_some_and(|held| *held == lock(held.height, held.refund));
-        (locked && note.value > 0).then_some(Channel { ml_dsa, slh_dsa, nk_cm, dummy: dummy(nk), note, r })
+        (locked && note.value > 0).then_some(Channel { ml_dsa, slh_dsa, enroll_cm, nk_cm, dummy: dummy(nk), note, r })
     }
 
     /// The close that pays `outputs` at `anchor`, without its proof.
@@ -153,7 +156,7 @@ impl Channel {
         path: [Digest; DEPTH],
     ) -> Option<(u64, Tx, spend::Witness)> {
         let (note, r) = note::receive(&payment.outputs[0], view, to)?;
-        let (total, tag) = (note.value, owner(&self.ml_dsa, &self.slh_dsa, &self.nk_cm));
+        let (total, tag) = (note.value, owner(&self.ml_dsa, &self.slh_dsa, &self.nk_cm, &self.enroll_cm));
         let tx = self.close(payment.anchor, payment.outputs);
         let input = |note: &Note, r: &Digest, position, path| spend::Input {
             note: note.clone(),
@@ -166,6 +169,7 @@ impl Channel {
         let witness = spend::Witness {
             ml_dsa: self.ml_dsa,
             slh_dsa: self.slh_dsa,
+            enroll_cm: self.enroll_cm,
             nk: nk.clone(),
             signature: payment.signature,
             inputs: vec![input(&self.note, &self.r, position, path), input(&filler(), &[0; 64], 0, [[0; 64]; DEPTH])],
@@ -214,17 +218,19 @@ mod tests {
 
     /// A channel of `VALUE` opened in a fresh tree: as the receiver reads it, with its anchor and path.
     fn open() -> (Channel, Digest, [Digest; DEPTH]) {
-        let (ml_dsa, slh_dsa) = keys::public(&keys::spend(&CHANNEL));
+        let keys = keys::spend(&CHANNEL);
+        let ((ml_dsa, slh_dsa), enroll_cm) = (keys::public(&keys), keys::enroll_cm(&keys));
         let nk = keys::nk(&RECEIVER);
         let to = Address {
             kem: keys::view(&RECEIVER, 7).public_key().clone(),
-            owner: owner(&ml_dsa, &slh_dsa, &keys::nk_cm(&nk)),
+            owner: owner(&ml_dsa, &slh_dsa, &keys::nk_cm(&nk), &enroll_cm),
         };
         let lock = lock(LIFE, keys::address(&PAYER, 0).owner);
         let output = note::send(&Note { value: VALUE, rho: [9; 64], memo: [0; MEMO], lock: Some(lock) }, &to, [4; 32]);
         let mut tree = Tree::default();
         assert!(tree.append([5; 64]).is_some() && tree.append(output.cm).is_some());
-        let channel = Channel::opened(&output, &keys::view(&RECEIVER, 7), ml_dsa, slh_dsa, &nk).expect("a channel");
+        let channel =
+            Channel::opened(&output, &keys::view(&RECEIVER, 7), ml_dsa, slh_dsa, enroll_cm, &nk).expect("a channel");
         (channel, tree.root(), tree.path())
     }
 
@@ -299,10 +305,11 @@ mod tests {
                 path,
                 index: 0,
             };
-            let tag = owner(&channel.ml_dsa, &channel.slh_dsa, &channel.nk_cm);
+            let tag = owner(&channel.ml_dsa, &channel.slh_dsa, &channel.nk_cm, &channel.enroll_cm);
             let witness = spend::Witness {
                 ml_dsa,
                 slh_dsa,
+                enroll_cm: keys::enroll_cm(&keys),
                 nk: nk.clone(),
                 signature: keys::sign(&keys, &tx.id(), [8; 32]),
                 inputs: vec![input(&channel.note, tag, &channel.r, 1), input(&filler(), me.owner, &[0; 64], 0)],

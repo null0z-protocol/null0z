@@ -41,6 +41,8 @@ pub struct Witness {
     pub ml_dsa: [u8; T_KEY],
     /// The spender's SLH-DSA public key.
     pub slh_dsa: [u8; 64],
+    /// What the spender's owner tags hold of the enroll secret.
+    pub enroll_cm: Digest,
     /// The spender's nullifier key.
     pub nk: Zeroizing<Digest>,
     /// By `ml_dsa`, over the transaction ID.
@@ -73,7 +75,7 @@ pub fn holds(tx: &Tx, t_in: u64, witness: &Witness) -> bool {
 impl Input {
     /// Whether this input gives `nf` and the keys in `witness` may spend it in `tx`.
     fn spends(&self, tx: &Tx, witness: &Witness, nf: &Digest) -> bool {
-        let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, self.index);
+        let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &witness.enroll_cm, self.index);
         let allowed = match &self.note.lock {
             None => spender == self.owner,
             Some(lock) => {
@@ -105,7 +107,7 @@ mod tests {
     fn wallet(seed: &Seed) -> (Spend, Zeroizing<Digest>, Address) {
         let (keys, nk) = (keys::spend(seed), keys::nk(seed));
         let (ml_dsa, slh_dsa) = keys::public(&keys);
-        let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, 0);
+        let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, &keys::enroll_cm(&keys), 0);
         (keys, nk, Address { kem: keys::view(seed, 0).public_key().clone(), owner })
     }
 
@@ -170,7 +172,7 @@ mod tests {
         };
         let inputs = coins.iter().enumerate().map(input).collect();
         let outputs = values.iter().zip(inners).map(|(&value, inner)| Output { value, inner }).collect();
-        (tx, Witness { ml_dsa, slh_dsa, nk, signature, inputs, outputs })
+        (tx, Witness { ml_dsa, slh_dsa, enroll_cm: keys::enroll_cm(&keys), nk, signature, inputs, outputs })
     }
 
     #[test]

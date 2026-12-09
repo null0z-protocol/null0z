@@ -635,7 +635,7 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
     let tx = funded(seed, public, tx, randomness);
     let keys = keys::spend(seed);
     let ((ml_dsa, slh_dsa), signature) = (keys::public(&keys), keys::sign(&keys, &tx.id(), randomness));
-    let witness = Witness { ml_dsa, slh_dsa, nk, signature, inputs, outputs: made };
+    let witness = Witness { ml_dsa, slh_dsa, enroll_cm: keys::enroll_cm(&keys), nk, signature, inputs, outputs: made };
     spend::holds(&tx, t_in, &witness).then_some((tx, witness))
 }
 

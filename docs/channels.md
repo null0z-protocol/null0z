@@ -29,7 +29,7 @@ The change (a consensus rule; taken provisionally on 2026-12-08, the owner can u
 commitment to `nk` in its place. It is in `keys::owner_tag` and in the circuit.
 
     nk_cm     = hash(nk_cm, nk)
-    owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index)
+    owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index, enroll_cm)
 
 The circuit shows it knows the `nk` under `nk_cm`: one more hash in the part every input shares (21 permutations
 where there are 20). Ordinary wallets see no difference. Now anyone given the two public keys, `nk_cm` and the index

@@ -32,6 +32,9 @@ pub struct Spend {
     pub ml_dsa: MLDSA87KeyPair,
     /// SLH-DSA-SHAKE-256s: authorizes spends if lattices ever fall, without moving coins.
     pub slh_dsa: SigningKey<Shake256s>,
+    /// The enroll secret: no spend uses it. A later proof version may take it to bind a key of a scheme not yet
+    /// written, if both of the above fall (spec: "A third switch").
+    pub enroll: Zeroizing<Digest>,
 }
 
 /// What a payer needs: where to encrypt the note, and who owns it.
@@ -46,13 +49,13 @@ pub struct Address {
 /// The spend key pairs.
 #[must_use]
 pub fn spend(seed: &Seed) -> Spend {
-    pair(seed, [b"ml-dsa", b"slh-dsa", b"slh-dsa pk"], 0)
+    pair(seed, [b"ml-dsa", b"slh-dsa", b"slh-dsa pk", b"enroll"], 0)
 }
 
 /// The key pairs of transparent address `index`. Making one is slow (SLH-DSA).
 #[must_use]
 pub fn transparent(seed: &Seed, index: u32) -> Spend {
-    pair(seed, [b"t ml-dsa", b"t slh-dsa", b"t slh-dsa pk"], index)
+    pair(seed, [b"t ml-dsa", b"t slh-dsa", b"t slh-dsa pk", b"t enroll"], index)
 }
 
 /// The nullifier key. Spending needs it, and whoever holds it can tell when the wallet's notes are spent.
@@ -76,10 +79,11 @@ pub fn address(seed: &Seed, index: u32) -> Address {
 /// Several addresses at once. Making the spend keys is slow (SLH-DSA), so they are made once for all of them.
 #[must_use]
 pub fn addresses(seed: &Seed, indices: impl IntoIterator<Item = u32>) -> Vec<Address> {
-    let ((ml_dsa, slh_dsa), nk) = (public(&spend(seed)), nk(seed));
+    let (keys, nk) = (spend(seed), nk(seed));
+    let ((ml_dsa, slh_dsa), enroll_cm) = (public(&keys), enroll_cm(&keys));
     let address = |index| Address {
         kem: view(seed, index).public_key().clone(),
-        owner: owner_tag(&ml_dsa, &slh_dsa, &nk, index),
+        owner: owner_tag(&ml_dsa, &slh_dsa, &nk, &enroll_cm, index),
     };
     indices.into_iter().map(address).collect()
 }
@@ -98,17 +102,24 @@ pub fn nk_cm(nk: &Digest) -> Digest {
     hash(Tag::NkCm, &[nk])
 }
 
-/// `hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index)`. The index gives each address its own tag, so tags do not
-/// link addresses; the spend circuit recomputes the tag from private inputs.
+/// `hash(enroll_cm, s)` of the enroll secret of `keys`: what an owner tag and a transparent address hold of it,
+/// so that knowing `s` can one day stand for the keys (spec: "A third switch").
 #[must_use]
-pub fn owner_tag(ml_dsa: &[u8], slh_dsa: &[u8], nk: &Digest, index: u32) -> Digest {
-    owner_tag_of(ml_dsa, slh_dsa, &nk_cm(nk), index)
+pub fn enroll_cm(keys: &Spend) -> Digest {
+    hash(Tag::EnrollCm, &[&keys.enroll[..]])
+}
+
+/// `hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index, enroll_cm)`. The index gives each address its own tag, so
+/// tags do not link addresses; the spend circuit recomputes the tag from private inputs.
+#[must_use]
+pub fn owner_tag(ml_dsa: &[u8], slh_dsa: &[u8], nk: &Digest, enroll_cm: &Digest, index: u32) -> Digest {
+    owner_tag_of(ml_dsa, slh_dsa, &nk_cm(nk), enroll_cm, index)
 }
 
 /// The owner tag from `nk_cm`, for whoever does not hold `nk`.
 #[must_use]
-pub fn owner_tag_of(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, index: u32) -> Digest {
-    hash(Tag::Owner, &[ml_dsa, slh_dsa, nk_cm, &index.to_le_bytes()])
+pub fn owner_tag_of(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, enroll_cm: &Digest, index: u32) -> Digest {
+    hash(Tag::Owner, &[ml_dsa, slh_dsa, nk_cm, &index.to_le_bytes(), enroll_cm])
 }
 
 /// Signs transaction `id` with the shielded spend key, for the spend proof to check. `randomness` must be fresh.
@@ -171,14 +182,15 @@ pub fn t_address(keys: &Spend) -> Digest {
     t_addr(keys.ml_dsa.verification_key.as_ref(), &t_other(keys))
 }
 
-/// Hash of the SLH-DSA public key of `keys`: what a transparent input shows in place of the key.
+/// `hash(t_other, hash of the SLH-DSA key, enroll_cm)` of `keys`: what a transparent input shows in place of
+/// what its address holds beside the ML-DSA key.
 #[must_use]
 pub fn t_other(keys: &Spend) -> Digest {
-    t_key(&public(keys).1)
+    hash(Tag::TOther, &[&t_key(&public(keys).1), &enroll_cm(keys)])
 }
 
-/// `hash(t_addr, hash of the ML-DSA key, hash of the SLH-DSA key)`, from the ML-DSA key a transparent input shows and
-/// the hash of the key it keeps back. Committing to both keeps the SLH-DSA fallback.
+/// `hash(t_addr, hash of the ML-DSA key, other)`, from the ML-DSA key a transparent input shows and the hash of
+/// what it keeps back ([`t_other`]). Committing to all three keeps the SLH-DSA fallback and the enroll secret.
 #[must_use]
 pub fn t_addr(ml_dsa: &[u8; T_KEY], other: &Digest) -> Digest {
     hash(Tag::TAddr, &[&t_key(ml_dsa), other])
@@ -217,7 +229,7 @@ fn t_key(key: &[u8]) -> Digest {
     hash(Tag::TKey, &[key])
 }
 
-fn pair(seed: &Seed, labels: [&[u8]; 3], index: u32) -> Spend {
+fn pair(seed: &Seed, labels: [&[u8]; 4], index: u32) -> Spend {
     let [slh_dsa, pk_seed] = [labels[1], labels[2]].map(|label| derive(seed, label, index));
     // The first draw whose key the spend proof can check: the first, but for one wallet in two billion.
     let ml_dsa = |again| {
@@ -228,6 +240,7 @@ fn pair(seed: &Seed, labels: [&[u8]; 3], index: u32) -> Spend {
     Spend {
         ml_dsa: (0..).find_map(ml_dsa).expect("draws do not run out"),
         slh_dsa: SigningKey::slh_keygen_internal(&slh_dsa[..32], &slh_dsa[32..], &pk_seed[..32]),
+        enroll: derive(seed, labels[3], index),
     }
 }
 
@@ -274,6 +287,23 @@ mod tests {
     fn same_seed_same_wallet() {
         assert_eq!(address(&SEED, 0).owner, address(&SEED, 0).owner);
         assert_eq!(address(&SEED, 0).kem.as_slice(), address(&SEED, 0).kem.as_slice());
+    }
+
+    #[test]
+    fn the_enroll_secret_is_in_every_address() {
+        // Invariant: an owner tag and a transparent address each hold a commitment to a secret that no spend
+        // uses, so another secret is another tag, and the secret is not one of the other keys'.
+        let (keys, nk) = (spend(&SEED), nk(&SEED));
+        let (ml_dsa, slh_dsa) = public(&keys);
+        let tag = |enroll_cm: &Digest| owner_tag(&ml_dsa, &slh_dsa, &nk, enroll_cm, 0);
+        assert_eq!(tag(&enroll_cm(&keys)), address(&SEED, 0).owner);
+        assert_ne!(tag(&[0; 64]), address(&SEED, 0).owner);
+        assert_ne!(*keys.enroll, *nk);
+        let (mut one, other) = (transparent(&SEED, 0), transparent(&SEED, 1));
+        assert_ne!(*one.enroll, *other.enroll);
+        let before = t_address(&one);
+        one.enroll = other.enroll;
+        assert_ne!(t_address(&one), before);
     }
 
     #[test]

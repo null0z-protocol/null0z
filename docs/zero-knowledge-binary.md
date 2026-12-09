@@ -393,13 +393,28 @@ balance) is not in these figures.
    the sponge gadget (it only knows the coin's named hashes), and the whole assembled and checked against a
    signature made by `crates/keys`.
 
-   Found before assembling (2026-12-09): memory. The payment's test, whose largest proof is the hidden one of
-   2^25 bits, peaks at 7.4 GB. The prover's lincheck holds several tables of one 320-bit value for every bit of
-   an instance (40 bytes a bit, four of them: the equality table, the weights, the witness as field values and
-   its copy). It was written for many small instances, where those tables are an instance's size; a payment is
-   one instance. The signature makes the instance some 90 million bits, 2^27 plain and 2^28 hidden: about 30
-   and 60 GB by the same count, on a machine of 32. So the signature cannot be assembled, nor a wallet asked
-   to prove even today's payment, until the lincheck of a composite works by kind: the weights of a kind's
-   copies are one table of a copy's size times the copies' equality weights, and the witness need not be
-   field values until the copies' variables are bound. The proof would be the same bits; only how the prover
-   computes it changes. That is the next piece of work, ahead of the assembly.
+   Found before assembling (2026-12-09), and fixed: memory. The payment's test peaked at 7.4 GB, and a proof
+   of one instance the size a signed payment will be (2^28 bits hidden, 79 million gates) at 22.8 GB on a
+   machine of 32. Two causes, neither in the proof system:
+
+   - A composite circuit kept every copy's gates written out, 15 GB at that size, though prover and verifier
+     walk each kind once. It keeps its kinds only now (`Circuit::flat` writes the gates out for the tests
+     that walk a whole instance), and its digest is of its kinds' digests and their numbers.
+   - The lincheck held four tables of a 320-bit value for every bit of the instance. A hidden proof of one
+     composite instance now takes its first four rounds without them (`lincheck/early.rs`): the weights are
+     a kind's times each copy's, made as they are read, and the witness is bits, so one pass sums each
+     sixteenth of the weights over the set bits of each sixteenth of the witness, which gives all four
+     rounds, and a second writes both tables a sixteenth the size. The proof is the same bytes, tested
+     against the old rounds.
+
+   | One hidden instance, 16 threads | Before | After |
+   |---|---|---|
+   | Payment (2 in, 2 out, 2^25 bits): prove | 1.8 s | 0.7 s |
+   | Payment: proof | 423 KiB | 424 KiB |
+   | Signed payment's size (2^28 bits, 79 million gates of Keccak rounds): prove | 22.8 GB peak | 3.1 s, 1.5 GB peak |
+   | The same: proof, verify | | 561 KiB, 10 ms |
+
+   The last row is not a signature: it is the prover run at that size (`a_hidden_proof_of_one_instance_the_
+   size_of_a_signed_payment`, ignored, run by name). It says a signed payment is some 3 seconds and 1.5 GB
+   to prove and 561 KiB, where the estimate above was 7 seconds. The proofs that do not hide still use the
+   tables; only tests make them.

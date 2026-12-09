@@ -1415,10 +1415,10 @@ index 3fc892a..8f70322 100644
  }
 diff --git a/flock/src/circuit/composite.rs b/flock/src/circuit/composite.rs
 new file mode 100644
-index 0000000..a1ebbce
+index 0000000..76e3dea
 --- /dev/null
 +++ b/flock/src/circuit/composite.rs
-@@ -0,0 +1,174 @@
+@@ -0,0 +1,182 @@
 +//! Composite circuits: copies of several kinds of small circuit in one instance, sharing one constant.
 +//!
 +//! The verifier walks each kind's gate list once, however many copies an instance holds.
@@ -1471,6 +1471,7 @@ index 0000000..a1ebbce
 +    /// One circuit of `2^log_copies` copies of each kind, the kinds side by side.
 +    ///
 +    /// The copies keep their slots but share the first copy's constant; their own constant slots stay zero.
++    /// Only the kinds are kept: an instance's gates are theirs, copy after copy ([`Self::flat`]).
 +    /// The composite has no ports: its words are named through [`Part::word`] and bound by a wiring.
 +    ///
 +    /// # Panics
@@ -1493,9 +1494,28 @@ index 0000000..a1ebbce
 +        }
 +        let const_pos = parts.first().expect("at least one kind").kind.const_pos;
 +
++        let mut circuit = Self {
++            gates: Vec::new(),
++            const_pos,
++            k_log: offset.next_power_of_two().trailing_zeros() as usize,
++            useful_bits: offset,
++            n_input_words: 0,
++            inputs: Vec::new(),
++            outputs: Vec::new(),
++            parts,
++            digest: [0; 64],
++        };
++        circuit.digest = circuit.compute_digest();
++        circuit
++    }
++
++    /// A composite's gates written out: the shared constant, then each copy's with their slots and wires moved.
++    /// As large as the instance, where the kinds are not: made only for a walk of the whole instance, which
++    /// neither the prover nor the verifier takes.
++    pub(crate) fn flat(&self) -> Vec<Gate> {
 +        // Gate 0 is the shared constant; each copy's gates follow with their slots and wires moved.
-+        let mut gates = vec![Gate::Free(slot(const_pos))];
-+        for part in &parts {
++        let mut gates = vec![Gate::Free(slot(self.const_pos))];
++        for part in &self.parts {
 +            let kind = &part.kind;
 +            for copy in 0..1usize << part.log_copies {
 +                let base = slot(part.offset + (copy << kind.k_log));
@@ -1518,19 +1538,7 @@ index 0000000..a1ebbce
 +                }
 +            }
 +        }
-+        let mut circuit = Self {
-+            gates,
-+            const_pos,
-+            k_log: offset.next_power_of_two().trailing_zeros() as usize,
-+            useful_bits: offset,
-+            n_input_words: 0,
-+            inputs: Vec::new(),
-+            outputs: Vec::new(),
-+            parts,
-+            digest: [0; 64],
-+        };
-+        circuit.digest = circuit.compute_digest();
-+        circuit
++        gates
 +    }
 +
 +    /// The kinds of a composite, in slot order; none for a circuit built from gates.
@@ -1594,16 +1602,17 @@ index 0000000..a1ebbce
 +    }
 +}
 diff --git a/flock/src/circuit/mod.rs b/flock/src/circuit/mod.rs
-index dcf0473..fe44816 100644
+index dcf0473..d1e80a9 100644
 --- a/flock/src/circuit/mod.rs
 +++ b/flock/src/circuit/mod.rs
-@@ -3,14 +3,16 @@
+@@ -3,14 +3,17 @@
  //! One instance's witness has `2^k_log` bits: input ports, output ports, the constant one, the products, zero padding.
  
  mod builder;
 +mod composite;
  mod wire;
  
++use alloc::borrow::Cow;
  use alloc::vec::Vec;
  use core::ops::Range;
  
@@ -1615,7 +1624,7 @@ index dcf0473..fe44816 100644
  use p3_maybe_rayon::prelude::*;
  use p3_symmetric::CryptographicHasher;
  pub use wire::{Wire, Word};
-@@ -40,6 +42,14 @@ fn slot(index: usize) -> u32 {
+@@ -40,6 +43,14 @@ fn slot(index: usize) -> u32 {
      u32::try_from(index).expect("circuit index fits in 32 bits")
  }
  
@@ -1630,7 +1639,7 @@ index dcf0473..fe44816 100644
  /// A port of a circuit, by its index among the inputs or among the outputs.
  #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
  pub enum Port {
-@@ -66,8 +76,10 @@ pub struct Circuit {
+@@ -66,8 +77,10 @@ pub struct Circuit {
      inputs: Vec<Range<usize>>,
      /// Each output port's words, after the inputs'.
      outputs: Vec<Range<usize>>,
@@ -1643,7 +1652,7 @@ index dcf0473..fe44816 100644
  }
  
  impl Circuit {
-@@ -91,7 +103,8 @@ impl Circuit {
+@@ -91,12 +104,18 @@ impl Circuit {
              n_input_words,
              inputs,
              outputs,
@@ -1653,7 +1662,17 @@ index dcf0473..fe44816 100644
          };
          circuit.digest = circuit.compute_digest();
          circuit
-@@ -131,12 +144,113 @@ impl Circuit {
+     }
+ 
++    /// Gates of a circuit built from gates.
++    pub(crate) fn num_gates(&self) -> usize {
++        self.gates.len()
++    }
++
+     /// Bits per instance, as a power of two.
+     #[must_use]
+     pub const fn k_log(&self) -> usize {
+@@ -131,12 +150,113 @@ impl Circuit {
          .cloned()
      }
  
@@ -1769,12 +1788,38 @@ index dcf0473..fe44816 100644
      /// One instance's output port words, read from its packed `z`.
      ///
      /// # Panics
-@@ -162,19 +276,19 @@ impl Circuit {
-         &self.gates
+@@ -151,32 +271,47 @@ impl Circuit {
+     /// Committed products, the R1CS rows that are not ports or the constant.
+     #[must_use]
+     pub fn num_ands(&self) -> usize {
+-        self.gates
++        let own = self
++            .gates
+             .iter()
+             .filter(|g| matches!(g, Gate::And(..)))
+-            .count()
++            .count();
++        own + self
++            .parts
++            .iter()
++            .map(|part| part.kind().num_ands() << part.log_copies())
++            .sum::<usize>()
+     }
+ 
+-    /// The gates in order.
+-    pub(crate) fn gates(&self) -> &[Gate] {
+-        &self.gates
++    /// The gates in order; a composite's are written out for the call.
++    pub(crate) fn gates(&self) -> Cow<'_, [Gate]> {
++        if self.parts.is_empty() {
++            Cow::Borrowed(&self.gates)
++        } else {
++            Cow::Owned(self.flat())
++        }
      }
  
 -    /// Keccak-256 of the shape, then of the digests of fixed chunks of gates.
-+    /// SHAKE256 (512 bits) of the shape, then of the digests of fixed chunks of gates.
++    /// SHAKE256 (512 bits) of the shape, then of the digests of fixed chunks of gates, or of a composite's kinds.
      ///
      /// The shape counts the gates and every gate has a fixed width, so the encoding is injective.
      ///
@@ -1782,7 +1827,7 @@ index dcf0473..fe44816 100644
 -    fn compute_digest(&self) -> [u8; 32] {
 -        let chunks: Vec<[u8; 32]> = self
 +    fn compute_digest(&self) -> [u8; 64] {
-+        let chunks: Vec<[u8; 64]> = self
++        let mut chunks: Vec<[u8; 64]> = self
              .gates
              .par_chunks(DIGEST_GATES)
              .map(|gates| {
@@ -1792,8 +1837,15 @@ index dcf0473..fe44816 100644
 +                Shake256Hash.hash_slice(&bytes)
              })
              .collect();
++        // A composite has no gates of its own: it is its kinds and how many of each, in order.
++        for part in &self.parts {
++            let copies = (part.log_copies() as u64).to_be_bytes();
++            chunks.push(Shake256Hash.hash_iter_slices([part.kind().digest().as_slice(), &copies]));
++        }
          let mut shape = Vec::with_capacity(40);
-@@ -187,7 +301,7 @@ impl Circuit {
+         for v in [
+             self.k_log,
+@@ -187,7 +322,7 @@ impl Circuit {
          ] {
              shape.extend_from_slice(&(v as u64).to_be_bytes());
          }
@@ -1802,7 +1854,18 @@ index dcf0473..fe44816 100644
              core::iter::once(shape.as_slice()).chain(chunks.iter().map(|c| c.as_slice())),
          )
      }
-@@ -255,6 +369,7 @@ impl Circuit {
+@@ -217,8 +352,8 @@ impl Circuit {
+             |buf: &mut [u64], s: u32, v: bool| buf[s as usize / 64] |= u64::from(v) << (s % 64);
+ 
+         // Wire i is gate i's value.
+-        let mut wires: Vec<bool> = Vec::with_capacity(self.gates.len());
+-        for &gate in &self.gates {
++        let mut wires: Vec<bool> = Vec::new();
++        for &gate in self.gates().iter() {
+             let v = match gate {
+                 Gate::Free(s) => {
+                     let v = s as usize == self.const_pos
+@@ -255,14 +390,15 @@ impl Circuit {
      /// # Panics
      ///
      /// - The vector has the wrong length.
@@ -1810,7 +1873,17 @@ index dcf0473..fe44816 100644
      pub(crate) fn walk_rows<V: Field>(&self, w: &[V], mut row: impl FnMut(usize, V, V)) {
          assert_eq!(w.len(), 1 << self.k_log, "one entry per slot");
          // B reads the constant on port and copy rows.
-@@ -285,7 +400,7 @@ impl Circuit {
+         let wc = w[self.const_pos];
+ 
+         // Each wire carries its column combination; a committed wire is its own column.
+-        let mut wires: Vec<V> = Vec::with_capacity(self.gates.len());
+-        for &gate in &self.gates {
++        let mut wires: Vec<V> = Vec::new();
++        for &gate in self.gates().iter() {
+             let v = match gate {
+                 Gate::Free(s) => {
+                     let s = s as usize;
+@@ -285,7 +421,7 @@ impl Circuit {
          }
      }
  
@@ -1819,7 +1892,7 @@ index dcf0473..fe44816 100644
      ///
      /// # Panics
      ///
-@@ -294,17 +409,56 @@ impl Circuit {
+@@ -294,17 +430,64 @@ impl Circuit {
          assert_eq!(u.len(), 1 << self.k_log, "one weight per row");
          assert_eq!(m.len(), u.len(), "one output per slot");
          let c = self.const_pos;
@@ -1855,7 +1928,15 @@ index dcf0473..fe44816 100644
  
 +    /// The backward walk of a plain circuit over its own slots, returning what falls on the constant's slot.
 +    /// A copy inside a composite (`own` false) has no row of its own for the constant.
-+    fn walk<V: Field>(&self, a: V, b: V, u: &[V], m: &mut [V], adj: &mut [V], own: bool) -> V {
++    pub(crate) fn walk<V: Field>(
++        &self,
++        a: V,
++        b: V,
++        u: &[V],
++        m: &mut [V],
++        adj: &mut [V],
++        own: bool,
++    ) -> V {
 +        let c = self.const_pos;
 +        let mut constant = V::ZERO;
          // Each wire's adjoint: the row weight its consumers handed back.
@@ -1878,7 +1959,7 @@ index dcf0473..fe44816 100644
                  }
                  // An XOR passes its adjoint to both operands.
                  Gate::Xor(x, y) => {
-@@ -323,10 +477,11 @@ impl Circuit {
+@@ -323,10 +506,11 @@ impl Circuit {
                      let s = s as usize;
                      m[s] += g;
                      adj[x as usize] += a * u[s];
@@ -5193,7 +5274,7 @@ index 0000000..3d8e861
 +    Witness::composite(hash, &kinds)
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..06f56e4 100644
+index 559d41f..5496896 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -5225,7 +5306,7 @@ index 559d41f..06f56e4 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +947,1199 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +947,1240 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -6425,12 +6506,53 @@ index 559d41f..06f56e4 100644
 +    assert!(sampled(&block).is_none());
 +    assert_eq!(run(&ball, &Ball(block)).1, 1);
 +}
++
++/// A hidden proof of one instance the size a payment with its signature will be: `2^28` bits once padded,
++/// 79 million gates. Not a statement of the coin's; run alone, by name, to measure the prover's time and
++/// memory at that size.
++#[test]
++#[ignore = "a measurement: run alone, by name"]
++fn a_hidden_proof_of_one_instance_the_size_of_a_signed_payment() {
++    let mut config = FlockConfig::default();
++    config.pcs.first_folding = 5;
++    let (log_bits, log_copies) = (crate::hidden::kind_log_bits(&config), 14);
++    let circuit = Circuit::composite(vec![(KeccakRounds::circuit(), log_copies)]);
++    let mut rng = SmallRng::seed_from_u64(0x28);
++    let rows: Vec<KeccakRounds> = (0..1 << log_copies)
++        .map(|_| KeccakRounds {
++            state: rng.random(),
++            constants: KeccakRounds::constants(0),
++        })
++        .collect();
++    let pieces = KeccakRounds::witness(circuit.parts()[0].kind(), log_copies, &rows, &rows[0]);
++    let witness =
++        Witness::composite(&circuit, &[pieces]).padded(&circuit, log_bits, || rng.next_u64());
++    let padded = circuit.padded(log_bits);
++    let (batch, wiring, public) = (
++        Batch::new(&padded, 0).unwrap(),
++        crate::Wiring::default(),
++        PublicPorts::default(),
++    );
++    std::eprintln!("bits 2^{}, gates {}", padded.k_log(), circuit.num_ands());
++    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
++    let time = std::time::Instant::now();
++    let proof =
++        crate::hidden::prove(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
++    std::eprintln!(
++        "proved in {:?}, {} bytes",
++        time.elapsed(),
++        postcard::to_allocvec(&proof).unwrap().len()
++    );
++    let time = std::time::Instant::now();
++    crate::hidden::verify(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
++    std::eprintln!("verified in {:?}", time.elapsed());
++}
 diff --git a/flock/src/hidden.rs b/flock/src/hidden.rs
 new file mode 100644
-index 0000000..e024225
+index 0000000..b7d11f1
 --- /dev/null
 +++ b/flock/src/hidden.rs
-@@ -0,0 +1,563 @@
+@@ -0,0 +1,562 @@
 +//! A Flock proof that hides its witness (the coin's `docs/zero-knowledge-binary.md`).
 +//!
 +//! The circuit is the padded one (`Circuit::padded`): every word of the witness has a free random word beside
@@ -6712,8 +6834,7 @@ index 0000000..e024225
 +    let (_, mut running, weights) =
 +        zerocheck::verify_masked(batch, &zerocheck, config.pow_bits, &mut replay)?;
 +
-+    let (lincheck, claim, _) =
-+        lincheck::prove_folded(batch, &z, &claims, public, wiring, challenger);
++    let (lincheck, claim) = lincheck::prove_bits(batch, &z, &claims, public, wiring, challenger);
 +
 +    // The mask's sumcheck: the weights against the region's words, top variable first.
 +    let mut w = Challenge::zero_vec(mask.len());
@@ -7050,8 +7171,313 @@ index a100f24..08e8f9f 100644
  /// The challenge field, a cubic extension of the committed field.
 -pub type Challenge = p3_binary_field::Poly192;
 +pub type Challenge = p3_binary_field::Poly320;
+diff --git a/flock/src/lincheck/early.rs b/flock/src/lincheck/early.rs
+new file mode 100644
+index 0000000..c9bee9e
+--- /dev/null
++++ b/flock/src/lincheck/early.rs
+@@ -0,0 +1,299 @@
++//! The product sumcheck's first rounds over one large composite instance, without its tables.
++//!
++//! A table holds a field value for every bit of an instance, and a payment is one instance of hundreds of
++//! millions of bits. But its weights are few distinct things: a kind's own weights times each copy's, the
++//! equality weights past the kinds, and the words that are public or linked. And its witness is bits. So the
++//! first [`EARLY`] rounds read the weights as they are made and never keep them: one pass sums each sixteenth
++//! of the weights over the set bits of each sixteenth of the witness, which gives every one of those rounds;
++//! a second pass, the challenges known, writes both tables a sixteenth the size. The proof is the same.
++
++use alloc::vec::Vec;
++
++use p3_field::PrimeCharacteristicRing;
++use p3_maybe_rayon::prelude::*;
++use p3_multilinear_util::poly::Poly;
++
++use super::sumcheck::ProductSumcheck;
++use crate::Challenge;
++use crate::circuit::Circuit;
++use crate::point::QuirkyPoint;
++use crate::skip::{K_SKIP, SKIP_SIZE};
++
++/// Rounds done without the tables.
++pub(crate) const EARLY: usize = 4;
++
++/// Bits of a table a thread makes at once.
++const CHUNK: usize = 1 << 12;
++
++/// The copies of one kind: where they start, and what each bit of each weighs.
++struct Kind {
++    /// The first copy's first bit, and the bit past the last copy's.
++    bits: core::ops::Range<usize>,
++    /// Bits of a copy, as a power of two.
++    k_log: usize,
++    /// Each copy's weight.
++    copies: Vec<Challenge>,
++    /// A copy's column weights of `A_0 + alpha B_0 + alpha^2 I`.
++    table: Vec<Challenge>,
++}
++
++/// The weights of an instance, made on demand, and its first rounds.
++pub(crate) struct Early<'a> {
++    /// The witness.
++    z: &'a [u64],
++    /// The kinds, in order of their bits, from the instance's first.
++    kinds: Vec<Kind>,
++    /// The equality weights of a word's high and low variables, for the bits past the kinds.
++    past: [Vec<Challenge>; 2],
++    /// What an equality weight is taken by: `alpha^2`.
++    alpha_sq: Challenge,
++    /// The Lagrange weights of the claims' point, of the public words' and of the links'.
++    skips: [Vec<Challenge>; 3],
++    /// The words that are public or linked, in order, with their two weights.
++    words: Vec<(usize, [Challenge; 2])>,
++    /// The constant's bit and what is added there.
++    constant: (usize, Challenge),
++    /// The sum of prefix `b`'s weights over the set bits of prefix `c`, at `b << EARLY | c`.
++    sums: Vec<Challenge>,
++}
++
++impl<'a> Early<'a> {
++    /// The weights of `circuit` at the claims' `point` under `alpha`, and the first pass over `z`.
++    ///
++    /// `skips` are the Lagrange weights of the point, the public words and the links; `words` each public or
++    /// linked word with its two weights, in order.
++    pub(crate) fn new(
++        circuit: &Circuit,
++        z: &'a [u64],
++        point: &QuirkyPoint,
++        alpha: Challenge,
++        skips: [Vec<Challenge>; 3],
++        words: Vec<(usize, [Challenge; 2])>,
++    ) -> Self {
++        let (alpha_sq, vars) = (alpha.square(), circuit.k_log() - K_SKIP);
++        let inner = &point.rest[point.rest.len() - vars..];
++        let (mut kinds, mut start, mut constant) = (Vec::new(), 0, Challenge::ZERO);
++        for part in circuit.parts() {
++            let (kind, k_log) = (part.kind(), part.kind().k_log());
++            // A copy's rows weigh as the kind's own low variables, times the copy's at the high ones.
++            let u = point.eq_weights(k_log - K_SKIP);
++            let (mut table, mut adj) = (
++                Challenge::zero_vec(u.len()),
++                Challenge::zero_vec(kind.num_gates()),
++            );
++            let own = kind.walk(Challenge::ONE, alpha, &u, &mut table, &mut adj, false);
++            table
++                .iter_mut()
++                .zip(&u)
++                .for_each(|(t, &u)| *t += alpha_sq * u);
++            let high = Poly::new_from_point(&inner[..vars + K_SKIP - k_log], Challenge::ONE);
++            let copies = high.as_slice()[start >> k_log..][..1 << part.log_copies()].to_vec();
++            constant += own * copies.iter().copied().sum::<Challenge>();
++            let bits = start..start + (1 << (k_log + part.log_copies()));
++            start = bits.end;
++            kinds.push(Kind {
++                bits,
++                k_log,
++                copies,
++                table,
++            });
++        }
++        let low = vars / 2;
++        let table = |point: &[Challenge]| {
++            Poly::new_from_point(point, Challenge::ONE)
++                .as_slice()
++                .to_vec()
++        };
++        let past = [table(&inner[..vars - low]), table(&inner[vars - low..])];
++        // The constant reads its own row once, and is pinned at `alpha^3`.
++        let at = circuit.const_pos();
++        let word = at / SKIP_SIZE;
++        let eq = past[0][word >> low] * past[1][word & ((1 << low) - 1)] * skips[0][at % SKIP_SIZE];
++        constant += (Challenge::ONE + alpha) * eq + alpha_sq * alpha;
++        let mut early = Self {
++            z,
++            kinds,
++            past,
++            alpha_sq,
++            skips,
++            words,
++            constant: (at, constant),
++            sums: Vec::new(),
++        };
++        early.sums = early.sum();
++        early
++    }
++
++    /// Bits of a table once the early rounds are bound.
++    fn len(&self) -> usize {
++        (SKIP_SIZE * self.z.len()) >> EARLY
++    }
++
++    /// The weights of the bits from `start`, whole words.
++    fn fill(&self, start: usize, out: &mut [Challenge]) {
++        let (end, low) = (start + out.len(), self.past[1].len());
++        let mut at = start;
++        while at < end {
++            let run;
++            if let Some(kind) = self
++                .kinds
++                .get(self.kinds.partition_point(|kind| kind.bits.end <= at))
++            {
++                let (copy, bit) = (
++                    (at - kind.bits.start) >> kind.k_log,
++                    (at - kind.bits.start) % (1 << kind.k_log),
++                );
++                run = (end - at).min((1 << kind.k_log) - bit);
++                let weight = kind.copies[copy];
++                out[at - start..][..run]
++                    .iter_mut()
++                    .zip(&kind.table[bit..])
++                    .for_each(|(o, &t)| *o = weight * t);
++            } else {
++                run = end - at;
++                for (word, out) in
++                    (at / SKIP_SIZE..).zip(out[at - start..].chunks_exact_mut(SKIP_SIZE))
++                {
++                    let eq = self.alpha_sq * self.past[0][word / low] * self.past[1][word % low];
++                    out.iter_mut()
++                        .zip(&self.skips[0])
++                        .for_each(|(o, &l)| *o = eq * l);
++                }
++            }
++            at += run;
++        }
++        let first = self
++            .words
++            .partition_point(|&(word, _)| SKIP_SIZE * word < start);
++        for &(word, [public, linked]) in self.words[first..]
++            .iter()
++            .take_while(|&&(word, _)| SKIP_SIZE * word < end)
++        {
++            let out = &mut out[SKIP_SIZE * word - start..][..SKIP_SIZE];
++            for ((o, &p), &l) in out.iter_mut().zip(&self.skips[1]).zip(&self.skips[2]) {
++                *o += public * p + linked * l;
++            }
++        }
++        if (start..end).contains(&self.constant.0) {
++            out[self.constant.0 - start] += self.constant.1;
++        }
++    }
++
++    /// The weights of chunk `chunk` under every prefix, one prefix after another, and for each of the chunk's
++    /// bits the prefixes whose witness bit is set.
++    fn rows(&self, chunk: usize, weights: &mut [Challenge], set: &mut [u16]) {
++        let size = set.len();
++        set.fill(0);
++        for (prefix, weights) in weights.chunks_exact_mut(size).enumerate() {
++            let start = prefix * self.len() + chunk * size;
++            self.fill(start, weights);
++            for (set, &word) in set
++                .chunks_exact_mut(SKIP_SIZE)
++                .zip(&self.z[start / SKIP_SIZE..])
++            {
++                set.iter_mut()
++                    .enumerate()
++                    .for_each(|(bit, set)| *set |= ((word >> bit & 1) as u16) << prefix);
++            }
++        }
++    }
++
++    /// The buffers [`Self::rows`] fills, and how many chunks there are.
++    fn chunks(
++        &self,
++    ) -> (
++        usize,
++        impl Fn() -> (Vec<Challenge>, Vec<u16>) + Sync + Send + use<>,
++    ) {
++        let size = CHUNK.min(self.len());
++        (self.len() / size, move || {
++            (Challenge::zero_vec(size << EARLY), alloc::vec![0; size])
++        })
++    }
++
++    /// The first pass: every prefix's weights summed over every prefix's set bits.
++    fn sum(&self) -> Vec<Challenge> {
++        let (chunks, buffers) = self.chunks();
++        let zero = || Challenge::zero_vec(1 << (2 * EARLY));
++        (0..chunks)
++            .into_par_iter()
++            .map_init(buffers, |(weights, set), chunk| {
++                self.rows(chunk, weights, set);
++                let mut sums = zero();
++                for (prefix, weights) in weights.chunks_exact(set.len()).enumerate() {
++                    for (&weight, &set) in weights.iter().zip(set.iter()) {
++                        let mut left = set;
++                        while left != 0 {
++                            sums[prefix << EARLY | left.trailing_zeros() as usize] += weight;
++                            left &= left - 1;
++                        }
++                    }
++                }
++                sums
++            })
++            .reduce(zero, |mut x, y| {
++                x.iter_mut().zip(&y).for_each(|(x, &y)| *x += y);
++                x
++            })
++    }
++
++    /// The whole sum.
++    pub(crate) fn claim(&self) -> Challenge {
++        (0..1 << EARLY)
++            .map(|prefix| self.sums[prefix << EARLY | prefix])
++            .sum()
++    }
++
++    /// The round's `(q(1), q(inf))` after the challenges `bound`, fewer than [`EARLY`].
++    pub(crate) fn round(&self, bound: &[Challenge]) -> (Challenge, Challenge) {
++        // A prefix is the variables bound, the round's own, and those still free, which the two sides share.
++        let eq = Poly::new_from_point(bound, Challenge::ONE);
++        let free = EARLY - bound.len() - 1;
++        let at =
++            |bound: usize, own: usize, free_bits: usize| (bound << 1 | own) << free | free_bits;
++        let (mut one, mut inf) = (Challenge::ZERO, Challenge::ZERO);
++        for (b, &eb) in eq.as_slice().iter().enumerate() {
++            for (c, &ec) in eq.as_slice().iter().enumerate() {
++                let (mut ones, mut all) = (Challenge::ZERO, Challenge::ZERO);
++                for rest in 0..1 << free {
++                    ones += self.sums[at(b, 1, rest) << EARLY | at(c, 1, rest)];
++                    all += (0..4)
++                        .map(|own| self.sums[at(b, own & 1, rest) << EARLY | at(c, own >> 1, rest)])
++                        .sum::<Challenge>();
++                }
++                one += eb * ec * ones;
++                inf += eb * ec * all;
++            }
++        }
++        (one, inf)
++    }
++
++    /// The second pass: both tables with the [`EARLY`] challenges `bound`.
++    pub(crate) fn tables(&self, bound: &[Challenge]) -> ProductSumcheck {
++        let eq = Poly::new_from_point(bound, Challenge::ONE);
++        // The witness under the prefixes whose bit is set: the sum of their weights.
++        let mut of_set = Challenge::zero_vec(1 << (1 << EARLY));
++        for set in 1..of_set.len() {
++            of_set[set] = of_set[set & (set - 1)] + eq.as_slice()[set.trailing_zeros() as usize];
++        }
++        let (mut comb, mut z) = (
++            Challenge::zero_vec(self.len()),
++            Challenge::zero_vec(self.len()),
++        );
++        let (_, buffers) = self.chunks();
++        let size = CHUNK.min(self.len());
++        comb.par_chunks_exact_mut(size)
++            .zip(z.par_chunks_exact_mut(size))
++            .enumerate()
++            .for_each_init(buffers, |(weights, set), (chunk, (comb, z))| {
++                self.rows(chunk, weights, set);
++                for (weights, &e) in weights.chunks_exact(size).zip(eq.as_slice()) {
++                    comb.iter_mut().zip(weights).for_each(|(c, &w)| *c += e * w);
++                }
++                z.iter_mut()
++                    .zip(set.iter())
++                    .for_each(|(z, &set)| *z = of_set[set as usize]);
++            });
++        ProductSumcheck::new(comb, z)
++    }
++}
 diff --git a/flock/src/lincheck/mod.rs b/flock/src/lincheck/mod.rs
-index a909027..707caf0 100644
+index a909027..45cd527 100644
 --- a/flock/src/lincheck/mod.rs
 +++ b/flock/src/lincheck/mod.rs
 @@ -2,7 +2,7 @@
@@ -7063,19 +7489,24 @@ index a909027..707caf0 100644
  //!
  //! The verifier closes it by one forward walk, then folds the 64 slices left into one claim at a fresh skip coordinate.
  //!
-@@ -11,7 +11,7 @@
+@@ -10,8 +10,9 @@
+ //!
  //! Public words add `L (1 + log_instances + 63 + p) / |E|`, `2^p` words the region they lie in.
  
- mod prover;
+-mod prover;
 -mod sumcheck;
++mod early;
++pub(crate) mod prover;
 +pub(crate) mod sumcheck;
  mod transcript;
  mod verifier;
  
-@@ -25,10 +25,12 @@ use serde::{Deserialize, Serialize};
+@@ -24,11 +25,13 @@ use p3_challenger::fs::TranscriptError;
+ use serde::{Deserialize, Serialize};
  use thiserror::Error;
  
- pub use self::prover::{prove, prove_folded};
+-pub use self::prover::{prove, prove_folded};
++pub use self::prover::{prove, prove_bits, prove_folded};
 +pub(crate) use self::verifier::eq_at;
  pub use self::verifier::verify;
  use crate::point::{QuirkyClaim, QuirkyPoint};
@@ -7085,7 +7516,7 @@ index a909027..707caf0 100644
  use crate::{Batch, Challenge};
  
  /// Every prover message of one lincheck.
-@@ -74,6 +76,9 @@ pub enum LincheckError {
+@@ -74,6 +77,9 @@ pub enum LincheckError {
      /// The public words do not fit the batch.
      #[error(transparent)]
      Ports(#[from] PortsError),
@@ -7095,7 +7526,7 @@ index a909027..707caf0 100644
      /// The sumcheck's final value is not the circuit's terms at its point.
      #[error("the sumcheck's final claim does not match the circuit")]
      FinalCheck,
-@@ -99,7 +104,7 @@ fn split_point<'p>(
+@@ -99,7 +105,7 @@ fn split_point<'p>(
  }
  
  /// The claim the slices leave: their interpolant at a fresh skip coordinate, at the instance and sumcheck coordinates.
@@ -7105,10 +7536,14 @@ index a909027..707caf0 100644
      outer: &[Challenge],
      inner: &[Challenge],
 diff --git a/flock/src/lincheck/prover.rs b/flock/src/lincheck/prover.rs
-index cb14736..3e14112 100644
+index cb14736..be7cb51 100644
 --- a/flock/src/lincheck/prover.rs
 +++ b/flock/src/lincheck/prover.rs
-@@ -4,7 +4,8 @@ use alloc::vec::Vec;
+@@ -1,56 +1,97 @@
+ //! The lincheck prover: column weights by a backward walk, the witness folded over its instances, then a product sumcheck.
+ 
++use alloc::collections::BTreeMap;
+ use alloc::vec::Vec;
  
  use p3_binary_field::fold_rows;
  use p3_challenger::{CanObserve, CanSample};
@@ -7118,7 +7553,11 @@ index cb14736..3e14112 100644
  use p3_multilinear_util::poly::Poly;
  use p3_sumcheck::lagrange::extrapolate_01inf;
  use tracing::{info_span, instrument};
-@@ -15,41 +16,44 @@ use super::{LincheckProof, slice_claim, split_point};
+ 
++use super::early::{EARLY, Early};
+ use super::sumcheck::ProductSumcheck;
+ use super::transcript::{LincheckShape, ProverTranscript};
+ use super::{LincheckProof, slice_claim, split_point};
  use crate::point::QuirkyClaim;
  use crate::ports::PublicPorts;
  use crate::skip::{K_SKIP, SKIP_SIZE, lagrange_weights};
@@ -7145,7 +7584,26 @@ index cb14736..3e14112 100644
      C: CanObserve<Val> + CanSample<Val>,
  {
 -    let (proof, claim, _) = prove_folded(batch, witness.z(), claims, public, challenger);
-+    let (proof, claim, _) = prove_folded(batch, witness.z(), claims, public, wiring, challenger);
++    prove_bits(batch, witness.z(), claims, public, wiring, challenger)
++}
++
++/// As [`prove`] over the witness bits alone. One large composite instance is proved without its tables.
++///
++/// # Panics
++///
++/// - The witness, the claims, the public words or the wiring are not the batch's.
++pub fn prove_bits<C>(
++    batch: &Batch<'_>,
++    z: &[u64],
++    claims: &ZerocheckClaims,
++    public: &PublicPorts,
++    wiring: &Wiring,
++    challenger: &mut C,
++) -> (LincheckProof, QuirkyClaim)
++where
++    C: CanObserve<Val> + CanSample<Val>,
++{
++    let (proof, claim, _) = run(batch, z, claims, public, wiring, challenger, false);
      (proof, claim)
  }
  
@@ -7166,10 +7624,27 @@ index cb14736..3e14112 100644
      claims: &ZerocheckClaims,
      public: &PublicPorts,
 +    wiring: &Wiring,
++    challenger: &mut C,
++) -> (LincheckProof, QuirkyClaim, Vec<Challenge>)
++where
++    C: CanObserve<Val> + CanSample<Val>,
++{
++    run(batch, z, claims, public, wiring, challenger, true)
++}
++
++/// The lincheck, with the folded witness if it is to be `kept`.
++fn run<C>(
++    batch: &Batch<'_>,
++    z: &[u64],
++    claims: &ZerocheckClaims,
++    public: &PublicPorts,
++    wiring: &Wiring,
      challenger: &mut C,
++    kept: bool,
  ) -> (LincheckProof, QuirkyClaim, Vec<Challenge>)
  where
-@@ -62,14 +66,17 @@ where
+     C: CanObserve<Val> + CanSample<Val>,
+@@ -62,59 +103,136 @@ where
          "the witness is the batch's"
      );
      let (outer, inner) = split_point(&claims.point, batch).expect("the claims are the batch's");
@@ -7190,71 +7665,185 @@ index cb14736..3e14112 100644
      );
      let alpha_sq = alpha.square();
  
-@@ -78,9 +85,9 @@ where
-     let mut comb = Challenge::zero_vec(eq_inner.len());
-     info_span!("fold transpose")
-         .in_scope(|| circuit.add_fold_transpose(Challenge::ONE, alpha, &eq_inner, &mut comb));
+-    // Phase 2: the column weights of A_0 + alpha B_0 by one backward walk, then C = I and the pin.
+-    let eq_inner = info_span!("eq table").in_scope(|| claims.point.eq_weights(inner.len()));
+-    let mut comb = Challenge::zero_vec(eq_inner.len());
+-    info_span!("fold transpose")
+-        .in_scope(|| circuit.add_fold_transpose(Challenge::ONE, alpha, &eq_inner, &mut comb));
 -    for (c, &e) in comb.iter_mut().zip(&eq_inner) {
 -        *c += alpha_sq * e;
 -    }
-+    comb.par_iter_mut()
-+        .zip(eq_inner.par_iter())
-+        .for_each(|(c, &e)| *c += alpha_sq * e);
-     comb[circuit.const_pos()] += alpha_sq * alpha;
+-    comb[circuit.const_pos()] += alpha_sq * alpha;
++    let rounds = shape.rounds();
++    // One large composite instance: the first rounds without the tables.
++    let early = (!kept && outer.is_empty() && !circuit.parts().is_empty() && rounds > EARLY + 1)
++        .then(|| {
++            let (alpha_4, mut skips) = (
++                alpha_sq.square(),
++                [
++                    lagrange_weights(claims.point.skip, SKIP_SIZE),
++                    Challenge::zero_vec(SKIP_SIZE),
++                    Challenge::zero_vec(SKIP_SIZE),
++                ],
++            );
++            let mut words = BTreeMap::<usize, [Challenge; 2]>::new();
++            if let Some((&skip, region)) = ports.split_first() {
++                skips[1] = lagrange_weights(skip, SKIP_SIZE);
++                for (word, weight) in public.weights(region) {
++                    words.entry(word).or_default()[0] += alpha_4 * weight;
++                }
++            }
++            if let Some((&skip, link_point)) = wires.split_first() {
++                skips[2] = lagrange_weights(skip, SKIP_SIZE);
++                let linked = wiring.word_weights(batch, link_point);
++                for (word, &weight) in linked
++                    .iter()
++                    .enumerate()
++                    .filter(|(_, weight)| !weight.is_zero())
++                {
++                    words.entry(word).or_default()[1] += alpha_4 * alpha * weight;
++                }
++            }
++            Early::new(
++                circuit,
++                z,
++                &claims.point,
++                alpha,
++                skips,
++                words.into_iter().collect(),
++            )
++        });
++    let tables = || {
++        // Phase 2: the column weights of A_0 + alpha B_0 by one backward walk, then C = I and the pin.
++        let eq_inner = info_span!("eq table").in_scope(|| claims.point.eq_weights(inner.len()));
++        let mut comb = Challenge::zero_vec(eq_inner.len());
++        info_span!("fold transpose")
++            .in_scope(|| circuit.add_fold_transpose(Challenge::ONE, alpha, &eq_inner, &mut comb));
++        comb.par_iter_mut()
++            .zip(eq_inner.par_iter())
++            .for_each(|(c, &e)| *c += alpha_sq * e);
++        comb[circuit.const_pos()] += alpha_sq * alpha;
  
-     // Each public word's weight at its slots, at the port skip coordinate.
-@@ -94,18 +101,42 @@ where
+-    // Each public word's weight at its slots, at the port skip coordinate.
+-    if let Some((&skip, region)) = ports.split_first() {
+-        let lagrange = lagrange_weights(skip, SKIP_SIZE);
+-        let alpha_4 = alpha_sq.square();
+-        for (w, weight) in public.weights(region) {
+-            for (c, &l) in comb[SKIP_SIZE * w..][..SKIP_SIZE].iter_mut().zip(&lagrange) {
+-                *c += alpha_4 * weight * l;
++        // Each public word's weight at its slots, at the port skip coordinate.
++        if let Some((&skip, region)) = ports.split_first() {
++            let lagrange = lagrange_weights(skip, SKIP_SIZE);
++            let alpha_4 = alpha_sq.square();
++            for (w, weight) in public.weights(region) {
++                for (c, &l) in comb[SKIP_SIZE * w..][..SKIP_SIZE].iter_mut().zip(&lagrange) {
++                    *c += alpha_4 * weight * l;
++                }
+             }
          }
-     }
+-    }
  
 -    // Phase 3: the witness folded at the instance coordinates.
-+    // The same weights in every instance of a block, by the instance's weight; then each link's at its words.
-+    if !slot.is_empty() {
-+        comb = Poly::new_from_point(slot, Challenge::ONE)
-+            .iter()
-+            .flat_map(|&e| comb.iter().map(move |&c| e * c))
-+            .collect();
-+    }
-+    if let Some((&skip, link_point)) = wires.split_first() {
-+        let lagrange = lagrange_weights(skip, SKIP_SIZE);
-+        let alpha_5 = alpha_sq.square() * alpha;
-+        let words = wiring.word_weights(batch, link_point);
-+        // Few words of a large instance are in a link.
-+        comb.par_chunks_exact_mut(SKIP_SIZE)
-+            .zip(words.par_iter())
-+            .filter(|(_, weight)| !weight.is_zero())
-+            .for_each(|(word, &weight)| {
-+                for (c, &l) in word.iter_mut().zip(&lagrange) {
-+                    *c += alpha_5 * weight * l;
-+                }
-+            });
-+    }
-+
-+    // Phase 3: the witness folded at the block coordinates.
-     let folded = info_span!("partial fold").in_scope(|| {
+-    let folded = info_span!("partial fold").in_scope(|| {
 -        let eq_outer = Poly::new_from_point(outer, Challenge::ONE);
-+        let eq_blocks = Poly::new_from_point(blocks, Challenge::ONE);
-+        // Only the last instance of a block has unused bits past its own.
-+        let last = (1 << wiring.log_block()) - 1;
-         fold_rows(
-             z,
+-        fold_rows(
+-            z,
 -            circuit.k_log(),
 -            circuit.useful_bits(),
 -            eq_outer.as_slice(),
-+            wiring.log_block() + circuit.k_log(),
-+            (last << circuit.k_log()) + circuit.useful_bits(),
-+            eq_blocks.as_slice(),
-         )
-     });
+-        )
+-    });
++        // The same weights in every instance of a block, by the instance's weight; then each link's at its words.
++        if !slot.is_empty() {
++            comb = Poly::new_from_point(slot, Challenge::ONE)
++                .iter()
++                .flat_map(|&e| comb.iter().map(move |&c| e * c))
++                .collect();
++        }
++        if let Some((&skip, link_point)) = wires.split_first() {
++            let lagrange = lagrange_weights(skip, SKIP_SIZE);
++            let alpha_5 = alpha_sq.square() * alpha;
++            let words = wiring.word_weights(batch, link_point);
++            // Few words of a large instance are in a link.
++            comb.par_chunks_exact_mut(SKIP_SIZE)
++                .zip(words.par_iter())
++                .filter(|(_, weight)| !weight.is_zero())
++                .for_each(|(word, &weight)| {
++                    for (c, &l) in word.iter_mut().zip(&lagrange) {
++                        *c += alpha_5 * weight * l;
++                    }
++                });
++        }
  
 -    // Phase 4: the product sumcheck over the inner variables past the skip, top first.
+-    let rounds = shape.rounds();
+-    let mut sumcheck = ProductSumcheck::new(comb, folded.clone());
+-    let mut running = sumcheck.claim();
++        // Phase 3: the witness folded at the block coordinates.
++        let folded = info_span!("partial fold").in_scope(|| {
++            let eq_blocks = Poly::new_from_point(blocks, Challenge::ONE);
++            // Only the last instance of a block has unused bits past its own.
++            let last = (1 << wiring.log_block()) - 1;
++            fold_rows(
++                z,
++                wiring.log_block() + circuit.k_log(),
++                (last << circuit.k_log()) + circuit.useful_bits(),
++                eq_blocks.as_slice(),
++            )
++        });
++        (ProductSumcheck::new(comb, folded.clone()), folded)
++    };
++    let (mut sumcheck, folded) = match &early {
++        Some(_) => (None, Vec::new()),
++        None => {
++            let (sumcheck, folded) = tables();
++            (Some(sumcheck), folded)
++        }
++    };
++
 +    // Phase 4: the product sumcheck over a block's variables past the skip, top first.
-     let rounds = shape.rounds();
-     let mut sumcheck = ProductSumcheck::new(comb, folded.clone());
-     let mut running = sumcheck.claim();
-@@ -136,7 +167,7 @@ where
++    let first = early.as_ref().map_or(0, |_| EARLY);
++    let mut running = early
++        .as_ref()
++        .map_or_else(|| sumcheck.as_ref().expect("tables").claim(), Early::claim);
+     let mut messages = Vec::with_capacity(rounds);
+     let mut point = Vec::with_capacity(rounds);
+-    let mut next = if rounds > 0 {
+-        sumcheck.round()
+-    } else {
+-        (Challenge::ZERO, Challenge::ZERO)
++    let mut next = match (&early, &sumcheck) {
++        (Some(early), _) => early.round(&[]),
++        (None, Some(sumcheck)) if rounds > 0 => sumcheck.round(),
++        _ => (Challenge::ZERO, Challenge::ZERO),
+     };
+     info_span!("product sumcheck").in_scope(|| {
+         for t in 0..rounds {
+@@ -125,18 +243,24 @@ where
+             let r = transcript.round([q0, q_inf]);
+             running = extrapolate_01inf(q0, q1, q_inf, r);
+             point.push(r);
+-            if t + 1 < rounds {
+-                next = sumcheck.bind_and_round(r);
+-            } else {
+-                sumcheck.bind_last(r);
++            match (&early, &mut sumcheck) {
++                (Some(early), _) if t + 1 < first => next = early.round(&point),
++                (Some(early), tables) if t + 1 == first => {
++                    let bound = early.tables(&point);
++                    next = bound.round();
++                    *tables = Some(bound);
++                }
++                (_, Some(sumcheck)) if t + 1 < rounds => next = sumcheck.bind_and_round(r),
++                (_, Some(sumcheck)) => sumcheck.bind_last(r),
++                (_, None) => unreachable!("the tables are made when the early rounds end"),
+             }
+         }
+     });
+ 
      // Phase 5: the slices, then one claim at a fresh skip coordinate.
-     let slices = sumcheck.into_z();
+-    let slices = sumcheck.into_z();
++    let slices = sumcheck.expect("tables").into_z();
      let skip = transcript.finish(&slices);
 -    let claim = slice_claim(skip, outer, &point, &slices);
 +    let claim = slice_claim(skip, blocks, &point, &slices);
@@ -7279,7 +7868,7 @@ index 50ba6ee..8359b53 100644
  
      /// The current round's `(q(1), q(inf))`, splitting both tables at their top variable.
 diff --git a/flock/src/lincheck/tests.rs b/flock/src/lincheck/tests.rs
-index 02d6d1b..a013df1 100644
+index 02d6d1b..696aace 100644
 --- a/flock/src/lincheck/tests.rs
 +++ b/flock/src/lincheck/tests.rs
 @@ -3,10 +3,10 @@
@@ -7370,7 +7959,7 @@ index 02d6d1b..a013df1 100644
              &proof,
              &mut seeded
          )
-@@ -355,6 +361,52 @@ fn the_transcript_binds_the_public_values() {
+@@ -355,6 +361,100 @@ fn the_transcript_binds_the_public_values() {
          })
      };
      // The lincheck's own seed differs, not only the outer statement's.
@@ -7422,6 +8011,54 @@ index 02d6d1b..a013df1 100644
 +            ),
 +            flat
 +        );
++    }
++}
++
++/// One large composite instance proved without its tables is proved the same.
++#[test]
++fn the_early_rounds_without_tables_are_the_rounds_with_them() {
++    use rand::RngExt;
++
++    use super::prover::{prove_bits, prove_folded};
++    use crate::Gadget;
++    use crate::gadgets::keccak_rounds::KeccakRounds;
++    use crate::gadgets::mul64::Mul64;
++    use crate::wiring::Link;
++
++    // Kinds of two sizes, bits past them, and links on words of both kinds and of neither.
++    let circuit = Circuit::composite(vec![(KeccakRounds::circuit(), 1), (Mul64::circuit(), 2)]);
++    assert_eq!(circuit.k_log(), 15);
++    let batch = Batch::new(&circuit, 0).unwrap();
++    let mut rng = SmallRng::seed_from_u64(0xEA);
++    let z: Vec<u64> = (0..1 << (circuit.k_log() - K_SKIP))
++        .map(|_| rng.random())
++        .collect();
++    let point = sampled_point(7, circuit.k_log());
++    let claims = ZerocheckClaims {
++        a: rng.random(),
++        b: rng.random(),
++        c: rng.random(),
++        point,
++    };
++    let links = [
++        0,
++        1,
++        77,
++        300,
++        301,
++        500,
++        511,
++        circuit.const_pos() / SKIP_SIZE,
++    ]
++    .map(|word| Link::fixed((0, word), z[word]))
++    .to_vec();
++    for wiring in [Wiring::default(), Wiring::new(0, links)] {
++        let public = PublicPorts::default();
++        let (early, early_claim) =
++            prove_bits(&batch, &z, &claims, &public, &wiring, &mut challenger());
++        let (whole, claim, _) =
++            prove_folded(&batch, &z, &claims, &public, &wiring, &mut challenger());
++        assert_eq!((early, early_claim), (whole, claim));
 +    }
 +}
 diff --git a/flock/src/lincheck/transcript.rs b/flock/src/lincheck/transcript.rs
@@ -9476,6 +10113,19 @@ index 27ca850..665bee0 100644
      /// Witness bits.
      #[must_use]
      pub fn z(&self) -> &[u64] {
+diff --git a/flock/src/witness/walk.rs b/flock/src/witness/walk.rs
+index d906cb3..5e2b930 100644
+--- a/flock/src/witness/walk.rs
++++ b/flock/src/witness/walk.rs
+@@ -41,7 +41,7 @@ pub(super) struct Program {
+ impl Program {
+     /// Compile a circuit: each wire lives in a register from its gate to its last reader.
+     pub(super) fn new(circuit: &Circuit) -> Self {
+-        let gates = circuit.gates();
++        let gates = &*circuit.gates();
+ 
+         // The last gate reading each wire.
+         let mut last_use: Vec<u32> = vec![0; gates.len()];
 diff --git a/flock/src/zerocheck/fixed.rs b/flock/src/zerocheck/fixed.rs
 index fab30dc..92380cd 100644
 --- a/flock/src/zerocheck/fixed.rs

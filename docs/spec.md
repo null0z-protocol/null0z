@@ -531,8 +531,19 @@ Not settled before this note; nothing here is measured. It waits on the merged p
   nothing either, and the default software fills it; no rule can force a miner to, because what waits is not
   something consensus sees. If miners leave moves out, the fallback is a fee after all, or a part of it
   prepaid when the note is made.
+- Paying miners for moves out of the subsidy (the owner's idea, 2026-12-09; provisional, no number chosen).
+  A small part of each block's subsidy, 2 percent say, is not paid outright: the miner earns it a move at a
+  time, up to a set number of moves a block, and what a block does not earn is added to what later blocks
+  can. No coin is made that the schedule did not already hold: the sum stays 21 million, and only the day a
+  coin is paid changes, so it is Bitcoin's schedule to within that part. Why it should work: a waiting move
+  arrives with its proof made, so including it is the cheapest way to earn the part. What it cannot stop: a
+  miner with coins of their own can split them into notes and move those each period to earn the part when
+  nobody else's moves wait. That costs the miner the proving and the chain the space, up to the block's
+  number of paid moves; it makes no coins and crowds nobody out, since a real move pays the same and costs
+  the miner less. The least value of a move bounds it.
 - Open: whether the move is a rule (old pools refuse payments after two periods, as above) or only a wallet's
-  habit; the least value of a free move; the length of the period.
+  habit; the least value of a free move; the length of the period; the part of the subsidy and the moves a
+  block is paid for.
 
 ### Tracing counterfeit coins
 
@@ -782,4 +793,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | Instant payments are channels in the transparent pool first: a shared address two keys sign for, or the payer alone from a height (provisional consensus rule; the owner's direction) | Opening and closing need no proof, about 130 closes fit a block where 10 shielded transactions do, a payment never runs out, and it is safe without the signature check the proof still lacks. Cost: the channel's size, timing and final split are public; a transparent input is one byte longer |
 | 2026-12-09 | Insurance, if any, is a fund outside the coin run by an independent foundation (the owner's choice); a delay and throttle on leaving the pool, software that stops after about 90 days, and a new pool on a schedule are proposed, none built | The owner asked how a young proof system on a chain nobody commands gets fixed in time. Weekly forced updates are not proposed: no release can be reviewed in a week. The pool schedule waits on capacity: 20,000 payments a week today |
 | 2026-12-09 | A pool schedule is sketched: a new pool every 4 weeks, three in use, payments land in the newest, notes at rest move alone at random times (provisional, proposed without the owner's word on any number) | The owner asked how to move pools in the best way. Coins in use move by being paid; only coins at rest need a move. It bounds how soon a forgery shows, not who loses |
+| 2026-12-09 | Moves between pools pay no fee, and miners earn a small part of the subsidy for including them, inside the 21 million (the owner's direction; provisional, no number chosen) | A fee every period is a cost of holding; without pay a miner has no reason to merge a move. The part unearned carries forward, so supply is unchanged and only the timing of a small part moves. Miners can earn it with moves of their own coins: wasteful, bounded, not inflation |
 | 2026-12-09 | The binary prover hides by a free random word beside every circuit word inside the witness, the side set by the word's top index bit, and a mask region of 2,048 words (`zero-knowledge-binary.md`; provisional, chosen without the owner) | A pad outside the circuit left the lincheck and the opened cells showing the witness. Measured on small instances: nothing outside in any section, under three conditions (first fold of 4 or more, instances of 8 leaves or more, three random words a mask word). Not proven, not reviewed. Cost: 75 to 80 KiB and twice the proving time |

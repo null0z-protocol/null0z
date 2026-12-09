@@ -91,11 +91,24 @@ pub fn public(keys: &Spend) -> ([u8; T_KEY], [u8; 64]) {
     (*keys.ml_dsa.verification_key.as_ref(), slh_dsa.to_bytes().into())
 }
 
-/// `hash(owner, ML-DSA key, SLH-DSA key, nk, index)`. The index gives each address its own tag, so tags do not link
-/// addresses; the spend circuit recomputes the tag from private inputs.
+/// `hash(nk_cm, nk)`: what an owner tag holds of the nullifier key. Whoever is given it with the public keys can
+/// check a tag without being able to spend from it, which a payment channel's payer must (`docs/channels.md`).
+#[must_use]
+pub fn nk_cm(nk: &Digest) -> Digest {
+    hash(Tag::NkCm, &[nk])
+}
+
+/// `hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index)`. The index gives each address its own tag, so tags do not
+/// link addresses; the spend circuit recomputes the tag from private inputs.
 #[must_use]
 pub fn owner_tag(ml_dsa: &[u8], slh_dsa: &[u8], nk: &Digest, index: u32) -> Digest {
-    hash(Tag::Owner, &[ml_dsa, slh_dsa, nk, &index.to_le_bytes()])
+    owner_tag_of(ml_dsa, slh_dsa, &nk_cm(nk), index)
+}
+
+/// The owner tag from `nk_cm`, for whoever does not hold `nk`.
+#[must_use]
+pub fn owner_tag_of(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, index: u32) -> Digest {
+    hash(Tag::Owner, &[ml_dsa, slh_dsa, nk_cm, &index.to_le_bytes()])
 }
 
 /// Signs transaction `id` with the shielded spend key, for the spend proof to check. `randomness` must be fresh.

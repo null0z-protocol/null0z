@@ -25,8 +25,8 @@ on a hardware wallet. Given to two people, they are a 2-of-2: the payer holds th
 `nk`, and neither can spend. One thing is missing. The owner tag hashes `nk` itself, so the payer cannot check that
 a tag the receiver built holds the payer's key, and a receiver could hand over a tag that is all their own.
 
-Proposed change (a consensus rule, so the owner's decision): the owner tag takes a commitment to `nk` in its
-place.
+The change (a consensus rule; taken provisionally on 2026-12-08, the owner can undo it): the owner tag takes a
+commitment to `nk` in its place. It is in `keys::owner_tag` and in the circuit.
 
     nk_cm     = hash(nk_cm, nk)
     owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index)
@@ -107,8 +107,8 @@ since wallets still pick the newest anchor.
 
 ## To do before building
 
-1. The owner decides: the `nk_cm` change to the owner tag; the anchor window.
-2. Write the statement change into `spend::holds` and the circuit (one hash).
+1. Done, provisionally: the `nk_cm` change is in; the anchor window stays 200 blocks.
+2. Done: the statement in `spend::holds` and the circuit (one hash).
 3. The messages between the two wallets, parsed as untrusted input, over the encrypted link (`link`).
 4. Wallet rules: when to refresh, when to close, fees for a close when fee steps change, backups of channel state.
 5. Review by the external cryptographers with the rest of the circuit: the 2-of-2 rests on `nk` staying with the

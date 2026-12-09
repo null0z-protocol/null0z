@@ -195,7 +195,7 @@ mod tests {
     fn a_trace_that_breaks_a_constraint_proves_nothing() {
         let (witness, statement) = spend(|_| ());
         let mut trace = spend::trace(&witness, &statement);
-        trace.values[40_000] += F::ONE;
+        trace.values[137_872] += F::ONE;
         let proof = Proof(hide::prove(&Spend { inputs: 2, outputs: 2 }, &trace, &spend::public(&statement), &[1; 32]));
         assert!(!verify(&statement, &proof));
     }

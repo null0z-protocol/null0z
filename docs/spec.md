@@ -91,7 +91,9 @@ user's own device. There is no delegated or third-party proving.
   - View keys: one ML-KEM-1024 key pair per address (the main address and each subaddress), so subaddresses
     cannot be linked to each other. Each active address costs one decapsulation per output when scanning; wallets
     show that cost and set a limit on active subaddresses once decapsulation speed is measured.
-- Owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk, address index). Committing to both keys from
+- Owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index), with
+  `nk_cm = hash(nk_cm, nk)`: whoever is given the keys and `nk_cm` can check a tag and cannot spend from it, which
+  a payment channel needs (`channels.md`). Committing to both keys from
   genesis lets a later proof version authorize with SLH-DSA even if ML-DSA is broken, with no new keys or addresses
   (the coins still pass the turnstile into the new version's pool; see Proof versions). The index gives each
   address its own tag; without it every subaddress would carry the same tag and be linkable. The SLH-DSA set is
@@ -128,7 +130,7 @@ The STARK proves, for each input:
 1. The commitment is a leaf under the anchor (binary Merkle tree, depth 40: 2^40 leaves, room for thousands of
    years of full blocks).
 2. The commitment opening is correct: `cm = hash(cm, value, rho, inner)`, `inner = hash(inner, owner tag, r, lock)`.
-3. The owner tag is correct.
+3. The owner tag is correct, and the `nk` of step 5 is the one under its `nk_cm`.
 4. A valid ML-DSA-87 signature over the transaction ID: one for the whole transaction, by the one key every
    input's owner tag is checked against (a wallet's inputs share its spend key). A check per input would cost
    about 315 Keccak permutations each (`docs/benchmarks.md`).
@@ -409,8 +411,8 @@ payments, not transactions.
   outputs (some 13,000 payments). OPEN for the owner: this is far below what was planned at 1 MB; the ways out are
   a larger block, a lower proven level, or a proof system with a smaller hiding proof (`zero-knowledge.md`).
 - Payment channels (later, its own design): two parties lock coins once with the existing hash and time locks, pay
-  each other off chain as often as they like, and settle once. A design is proposed in `channels.md`: shielded,
-  and it asks for one change to the owner tag. Not decided.
+  each other off chain as often as they like, and settle once. A design is in `channels.md`: shielded. Its one
+  change to the owner tag (`nk_cm`) is in the circuit; the channel itself is being built.
 - The proof-version upgrade path lets a smaller proof system replace this one later without a reset.
 
 ## Governance and funding
@@ -705,3 +707,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-08 | A waiting transaction is relayed by its ID and fetched once (`Have`, `GetTx`) (provisional, chosen without the owner) | Each of a node's peers sent it the whole transaction, 1.87 MB of proof each time: with 8 peers, up to 8 times the traffic. Cost: one more message each way before a payment moves on, and a peer that tells of one and never sends it holds it back from a node for 60 seconds |
 | 2026-12-08 | The way to more payments in a block of the same size is one merged proof a block, made by the binary prover of `recursion.md` (provisional: the owner said to take the best option) | Measured: nothing else is left. A proof-friendly hash, a tighter encoding, shorter digests and a lower rate each take 5 to 25% off a proof (`benchmarks.md`); lattice proofs have no zero knowledge yet. Order of work: zero knowledge for the binary prover, the payment proof moved to it, the circuit that checks a proof, then the block rule. Each is new protocol code with no outside review; the block stays as it is until all four hold |
 | 2026-12-08 | Zero knowledge for the binary prover is designed as a random pad in the commitment, random gates, a masked zerocheck and salted leaves (`zero-knowledge-binary.md`; provisional, chosen without the owner) | The owner needs hundreds of payments a block, which only the merged proof gives, and the merged proof needs the wallet's proof in this prover. All of the opening's messages are linear in the witness, so a pad hides them at the cost of one more variable. The rank it rests on is not proven: test it before building on it |
+| 2026-12-08 | The owner tag holds `nk_cm = hash(nk_cm, nk)` where it held `nk`, and the anchor window stays 200 blocks (provisional, chosen without the owner, who asked for instant payments) | A channel's payer must check that the locked note's tag holds their key without being able to spend it. Cost: one more permutation in every proof's shared part (21 for 20), no change in proof size or shape; every earlier test chain is void |

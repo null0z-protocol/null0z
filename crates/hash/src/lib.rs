@@ -52,6 +52,8 @@ pub enum Tag {
     Proof,
     /// A proof as a block commits to it: what stands where the proof has been dropped.
     Light,
+    /// What an owner tag holds of the nullifier key (`docs/channels.md`).
+    NkCm,
 }
 
 /// Hashes `parts` under `tag`.
@@ -125,6 +127,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Link  => b"link",
         Tag::Proof => b"proof",
         Tag::Light => b"light",
+        Tag::NkCm  => b"nk_cm",
     }
 }
 

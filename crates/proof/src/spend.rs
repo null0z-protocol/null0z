@@ -2,8 +2,8 @@
 //! and place in the tree (steps 1, 2, 3 and 5) and what its lock asks (step 6, spec: "Swaps"); for each output its
 //! commitment and `rho`; and the balance.
 //!
-//! The trace is a run of Keccak-f[1600] permutations, 24 rows each on Plonky3's Keccak constraints. First the owner
-//! tag up to where the addresses of one wallet part: 20 permutations all inputs share. Then for each input the tag's
+//! The trace is a run of Keccak-f[1600] permutations, 24 rows each on Plonky3's Keccak constraints. First `nk_cm`,
+//! then the owner tag up to where the addresses of one wallet part: 21 permutations all inputs share. Then for each input the tag's
 //! last, two for `inner`, the nullifier, two for the commitment and one for each of the 40 tree nodes. Then two for
 //! each output's commitment. Beside them a row holds the block being absorbed as bits, since a sponge XORs it into
 //! its state; a few values that hashes far apart share; and the values so far, inputs less outputs, as four sums.
@@ -44,8 +44,8 @@ const REFUND: usize = HASH + VALUE;
 pub const KEY: usize = 2592;
 /// Permutations of the owner tag that absorb nothing but the ML-DSA key.
 const MIDS: usize = 18;
-/// Permutations of the owner tag before its last: the ones every address of a wallet shares.
-const SHARED: usize = MIDS + 2;
+/// Permutations before an owner tag's last: `nk_cm`'s and the ones every address of a wallet shares.
+const SHARED: usize = MIDS + 3;
 /// Permutations of an input: the owner tag's last, `inner`, the nullifier, the commitment and the tree's.
 const INPUT: usize = 6 + DEPTH;
 /// The most inputs, and the most outputs, a proof is made for.
@@ -65,11 +65,14 @@ mod at {
     pub const RIGHT:    usize = BLOCK + 8 * RATE;
     /// The input's `inner`, the same on all its rows: hashed early, absorbed by the commitment later.
     pub const INNER_IS: usize = RIGHT + 1;
-    /// The nullifier key as bytes, the same on every row: bound by the owner tag, used by the nullifiers.
+    /// The nullifier key, the same on every row: hashed into `nk_cm`, used by the nullifiers.
     pub const NK:       usize = INNER_IS + LIMBS;
+    /// `nk_cm`, the same on every row: hashed early, absorbed by the owner tag later. Then its byte 54, the last
+    /// the owner tag's last block but one holds: the limb it is half of is absorbed in two blocks.
+    pub const NK_CM:    usize = NK + LIMBS;
     /// What the owner tag's last permutation takes, but for the address index: the same on every row, since every
     /// input's tag has it. As limbs, less the one the index fills; of the two it shares, the byte that is not its.
-    pub const STATE:    usize = NK + 64;
+    pub const STATE:    usize = NK_CM + LIMBS + 1;
     /// What shows the input's value is not zero: the inverse of how many of its bits are set.
     pub const SET:      usize = STATE + 99;
     /// Whether the input has a value, the same on all its rows.
@@ -116,9 +119,9 @@ mod fixed {
     pub const CARRIES:    usize = 6;
     /// All but the last row of a permutation that is not its hash's first.
     pub const TAKES:      usize = 7;
-    /// The last row before the owner tag's last permutation but one, where the nullifier key begins.
+    /// The last row before the owner tag's last permutation but one, where `nk_cm` begins.
     pub const JOIN_LATE:  usize = 8;
-    /// The last row before the owner tag's last, where the nullifier key ends.
+    /// The last row before the owner tag's last, where `nk_cm` ends.
     pub const JOIN_END:   usize = 9;
     /// The last row of the first of an `inner`.
     pub const JOIN_INNER: usize = 10;
@@ -146,8 +149,12 @@ mod fixed {
     pub const BRINGS:     usize = 21;
     /// The first row of an output's commitment, where its value is counted.
     pub const PAYS:       usize = 22;
+    /// All but the last row of `nk_cm`'s permutation.
+    pub const NK_CM:      usize = 23;
+    /// Its last row.
+    pub const ENDS_NK_CM: usize = 24;
     /// The first of a column for each place among the inputs or the outputs: a row of the input or output there.
-    pub const SLOT:       usize = 23;
+    pub const SLOT:       usize = 25;
 }
 
 /// A block as its hash lays it out: the bytes the hash fixes, and `None` where the witness's go.
@@ -175,17 +182,22 @@ fn pair_block() -> Layout {
     layout(&[], Some(128))
 }
 
-/// `owner tag = hash(owner, ML-DSA key, SLH-DSA key, nk, index)` up to the rate: the key behind its length in bits.
+/// `nk_cm = hash(nk_cm, nk)`: the key behind its length in bits, the output length in bits, the padding.
+fn nk_cm_block() -> Layout {
+    layout(&[(0, &[2, 2, 0]), (67, &[2, 0, 2])], Some(70))
+}
+
+/// `owner tag = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index)` up to the rate: the key behind its length in bits.
 fn owner_block() -> Layout {
     layout(&[(0, &[2, 0x51, 0])], None)
 }
 
-/// Its last block but one: the end of the ML-DSA key, the SLH-DSA key, `nk` cut at 55 bytes.
+/// Its last block but one: the end of the ML-DSA key, the SLH-DSA key, `nk_cm` cut at 55 bytes.
 fn owner_late_block() -> Layout {
     layout(&[(11, &[2, 2, 0]), (78, &[2, 2, 0])], None)
 }
 
-/// Its last: 9 bytes of `nk`, the address index, the output length in bits, the padding.
+/// Its last: 9 bytes of `nk_cm`, the address index, the output length in bits, the padding.
 fn owner_end_block() -> Layout {
     layout(&[(9, &[1, 32]), (15, &[2, 0, 2])], Some(18))
 }
@@ -223,6 +235,7 @@ pub struct Spend {
 /// What a permutation is for.
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
+    NkCm,
     Owner,
     Key,
     Late,
@@ -247,11 +260,12 @@ impl Spend {
 
     /// What the permutation at `index` is for, and which input or output it belongs to.
     fn step(&self, index: usize) -> (Kind, usize) {
-        use Kind::{Cm, CmEnd, Inner, InnerEnd, Key, Late, Nf, Node, Out, OutEnd, Owner, OwnerEnd, Rest};
+        use Kind::{Cm, CmEnd, Inner, InnerEnd, Key, Late, Nf, NkCm, Node, Out, OutEnd, Owner, OwnerEnd, Rest};
         let outputs = SHARED + INPUT * self.inputs;
         match index {
-            0 => (Owner, 0),
-            _ if index <= MIDS => (Key, 0),
+            0 => (NkCm, 0),
+            1 => (Owner, 0),
+            _ if index <= MIDS + 1 => (Key, 0),
             _ if index < SHARED => (Late, 0),
             _ if index < outputs => {
                 let at = index - SHARED;
@@ -264,7 +278,7 @@ impl Spend {
 
     /// The fixed columns at `row`.
     pub(crate) fn fixed<F: PrimeCharacteristicRing>(&self, row: usize) -> Vec<F> {
-        use Kind::{Cm, CmEnd, Inner, InnerEnd, Key, Late, Nf, Node, Out, OutEnd, Owner, OwnerEnd, Rest};
+        use Kind::{Cm, CmEnd, Inner, InnerEnd, Key, Late, Nf, NkCm, Node, Out, OutEnd, Owner, OwnerEnd, Rest};
         let (index, round) = (row / NUM_ROUNDS, row % NUM_ROUNDS);
         let ((kind, slot), (next, _)) = (self.step(index), self.step(index + 1));
         let (end, is) = (round == NUM_ROUNDS - 1, |kinds: &[Kind]| kinds.contains(&kind));
@@ -293,7 +307,9 @@ impl Spend {
         fixed[fixed::ENDS_OUT] = end && kind == OutEnd;
         fixed[fixed::BRINGS] = round == 0 && kind == Cm;
         fixed[fixed::PAYS] = round == 0 && kind == Out;
-        if !is(&[Owner, Key, Late, Rest]) {
+        fixed[fixed::NK_CM] = !end && kind == NkCm;
+        fixed[fixed::ENDS_NK_CM] = end && kind == NkCm;
+        if !is(&[NkCm, Owner, Key, Late, Rest]) {
             fixed[fixed::SLOT + slot] = true;
         }
         fixed.into_iter().map(F::from_bool).collect()
@@ -415,6 +431,7 @@ fn hashes<AB: AirBuilder>(builder: &mut AB) {
     // Where another follows, its last row is left out: there the bits are its output, for the next block to be
     // XORed into. A nullifier has the tag that goes with whether its note has a value.
     let starts = [
+        (rows.on(fixed::NK_CM), hash_start(Tag::NkCm), nk_cm_block()),
         (rows.on(fixed::OWNER), hash_start(Tag::Owner), owner_block()),
         (rows.on(fixed::INNER), hash_start(Tag::Inner), inner_block()),
         (rows.on(fixed::NF) * valued.clone(), pair_start(Tag::Nf), pair_block()),
@@ -475,12 +492,27 @@ fn links<AB: AirBuilder>(air: &Spend, builder: &mut AB) {
     let public = builder.public_values().to_vec();
     let valued: AB::Expr = row[at::VALUED].into();
 
-    // The nullifier key the owner tag absorbs, 55 bytes in one block and 9 in the next, is every nullifier's.
-    for byte in 0..64 {
-        let nk = row[at::NK + byte];
-        let (join, from) = if byte < 55 { (fixed::JOIN_LATE, 81 + byte) } else { (fixed::JOIN_END, byte - 55) };
-        builder.when_transition().assert_eq(next[at::NK + byte], nk);
-        builder.when(rows.on(join)).assert_eq(rows.absorbed(8 * from, 8), nk);
+    // The nullifier key `nk_cm` hashes is every nullifier's, and what that hash gives is what the owner tag
+    // absorbs, 55 bytes in one block and 9 in the next.
+    let half = row[at::NK_CM + LIMBS];
+    builder.when_transition().assert_eq(next[at::NK_CM + LIMBS], half);
+    for limb in 0..LIMBS {
+        let (nk, nk_cm) = (row[at::NK + limb], row[at::NK_CM + limb]);
+        builder.when_transition().assert_eq(next[at::NK + limb], nk);
+        builder.when_transition().assert_eq(next[at::NK_CM + limb], nk_cm);
+        builder.when(rows.on(fixed::NK_CM)).assert_eq(rows.number(8 * (3 + 2 * limb), 16), nk);
+        builder.when(rows.on(fixed::ENDS_NK_CM)).assert_eq(rows.out(limb), nk_cm);
+        match limb {
+            27 => {
+                let high = rows.absorbed(0, 8) * AB::Expr::from_u16(256);
+                builder.when(rows.on(fixed::JOIN_LATE)).assert_eq(rows.absorbed(8 * 135, 8), half);
+                builder.when(rows.on(fixed::JOIN_END)).assert_eq(high + half, nk_cm);
+            }
+            _ if limb < 27 => {
+                builder.when(rows.on(fixed::JOIN_LATE)).assert_eq(rows.absorbed(8 * (81 + 2 * limb), 16), nk_cm);
+            }
+            _ => builder.when(rows.on(fixed::JOIN_END)).assert_eq(rows.absorbed(8 * (2 * limb - 55), 16), nk_cm),
+        }
     }
     // Every input's owner tag ends on the one state, but for its address index in bytes 11 to 14.
     for limb in (0..100).filter(|&limb| limb != 6) {
@@ -521,7 +553,7 @@ fn links<AB: AirBuilder>(air: &Spend, builder: &mut AB) {
         builder.when(rows.on(fixed::SAME)).assert_eq(next[at::R + limb], r.clone());
         builder.when(rows.on(fixed::INNER)).assert_eq(rows.number(8 * 70 + 16 * limb, 16), r.clone());
         // A nullifier's key is `nk`, or `r` for a locked note with a value.
-        let nk = AB::Expr::from_u16(256) * row[at::NK + 2 * limb + 1] + row[at::NK + 2 * limb];
+        let nk: AB::Expr = row[at::NK + limb].into();
         let key = nk.clone() + (r - nk) * row[at::BY_R];
         builder.when(rows.on(fixed::NF)).assert_eq(rows.number(16 * limb, 16), key);
         // One `rho` for the nullifier and the commitment: the second half of one block, bytes 13 to 76 of the next.
@@ -758,6 +790,7 @@ pub fn trace(witness: &Witness, statement: &Statement) -> RowMajorMatrix<Goldilo
     let mut taken: Vec<[u64; 25]> = steps.iter().map(|step| step.input).collect();
     taken.resize(air.rows() / NUM_ROUNDS, [0; 25]);
     let keccak = generate_trace_rows::<Goldilocks>(taken, 0);
+    let nk_cm = keys::nk_cm(&witness.nk);
     let state: Vec<u8> = steps[SHARED].input.iter().flat_map(|lane| lane.to_le_bytes()).collect();
     let (mut sum, mut values) = ([0i64; VALUE], Vec::with_capacity(air.rows() * at::WIDTH));
     for (row, i) in keccak.values.chunks(NUM_KECCAK_COLS).zip(0..) {
@@ -768,7 +801,7 @@ pub fn trace(witness: &Witness, statement: &Statement) -> RowMajorMatrix<Goldilo
         values.extend(bits.iter().flat_map(|byte| (0..8).map(move |i| Goldilocks::from_u8(byte >> i & 1))));
         values.push(Goldilocks::from_bool(step.right));
         values.extend(limbs(&step.inner));
-        values.extend(witness.nk.map(Goldilocks::from_u8));
+        values.extend(limbs(&witness.nk[..]).chain(limbs(&nk_cm)).chain([Goldilocks::from_u8(nk_cm[54])]));
         // The address index is bytes 11 to 14: limb 6 and a byte each of limbs 5 and 7.
         values.extend(limbs(&state[..10]).chain([state[10], state[15]].map(Goldilocks::from_u8)));
         values.extend(limbs(&state[16..]));
@@ -807,13 +840,15 @@ fn steps(witness: &Witness, not_before: u64) -> Vec<Step> {
         Step::new(absorb(pair_start(tag), &bits), bits, None, right)
     };
     let blocks = [&[owner_block()][..], &[layout(&[], None); MIDS], &[owner_late_block()]].concat();
-    let shared = [&witness.ml_dsa[..], &witness.slh_dsa, &witness.nk[..55]].concat();
+    let nk_cm = keys::nk_cm(&witness.nk);
+    let shared = [&witness.ml_dsa[..], &witness.slh_dsa, &nk_cm[..55]].concat();
     let mut late = hash_start(Tag::Owner);
-    let mut steps = chain(&mut late, true, &blocks, &shared);
+    let mut steps = chain(&mut hash_start(Tag::NkCm), true, &[nk_cm_block()], &witness.nk);
+    steps.extend(chain(&mut late, true, &blocks, &shared));
     let mut first = None;
     for input in &witness.inputs {
         let (from, mut state) = (steps.len(), late);
-        let message = [&witness.nk[55..], &input.index.to_le_bytes()].concat();
+        let message = [&nk_cm[55..], &input.index.to_le_bytes()].concat();
         steps.extend(chain(&mut state, false, &[owner_end_block()], &message));
         let (owner, mut state) = (squeezed(&state), hash_start(Tag::Inner));
         let (lock, payee) = (lock_bytes(input.lock.as_ref()), input.paid_to.unwrap_or(owner));
@@ -1010,7 +1045,7 @@ pub(crate) mod tests {
 
     const AIR: Spend = Spend { inputs: 2, outputs: 2 };
     /// The first row of the owner tag's last permutation but one.
-    const LATE: usize = (MIDS + 1) * NUM_ROUNDS;
+    const LATE: usize = (MIDS + 2) * NUM_ROUNDS;
     /// The last row of all.
     const LAST: usize = 4095;
     /// The secret the transaction reveals, and its `not_before`.
@@ -1030,7 +1065,7 @@ pub(crate) mod tests {
 
     /// The owner tag of the wallet's address `index`.
     fn owner(witness: &Witness, index: u32) -> Digest {
-        hash(Tag::Owner, &[&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &index.to_le_bytes()])
+        keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, index)
     }
 
     /// A lock on the secret the transaction reveals, with the refund due at its `not_before` to `refund`.
@@ -1340,7 +1375,9 @@ pub(crate) mod tests {
         assert_eq!(bent(node + 5, at::BLOCK + 700, 2), [node + 5], "a block is bits");
         assert_eq!(flipped(node + 5, 0), [node + 5], "and is what is hashed");
         assert_eq!(flipped(nf + 5, 3), [nf + 5], "in the nullifier");
-        assert_eq!(flipped(5, 8 * 3), [5], "in the owner tag");
+        assert_eq!(flipped(5, 8 * 3), [5], "in nk_cm, which hashes the one key");
+        assert_eq!(bent(50, at::NK_CM, 0), [49, 50], "and is the one the owner tag absorbs");
+        assert_eq!(flipped(NUM_ROUNDS + 5, 8 * 3), [NUM_ROUNDS + 5], "in the owner tag");
         assert_eq!(flipped(LATE, 8 * 11), [LATE - 1, LATE], "whose fixed bytes are the hash's");
         assert_eq!(flipped(input(1, 0) + 5, 8 * 12), [input(1, 0) + 5], "and whose index is what is hashed");
         assert_eq!(flipped(inner + 5, 8 * 3), [inner + 5], "in inner");

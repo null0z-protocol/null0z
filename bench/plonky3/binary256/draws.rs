@@ -30,7 +30,7 @@ const PARTS: [usize; 1] = [8 * DIGEST];
 pub(super) const KINDS: usize = 3;
 
 /// The circuit of one draw of `bits` bits: a lane in, its bytes turned, the low bits out a word each.
-fn draw(bits: usize) -> Circuit {
+pub(super) fn draw(bits: usize) -> Circuit {
     let mut c = Builder::new(&[64], &alloc::vec![1; bits]);
     for bit in 0..bits {
         let wire = c.input(0)[56 - bit / 8 * 8 + bit % 8];

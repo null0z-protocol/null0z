@@ -988,8 +988,20 @@ changes.
 and a check that 16 bits of the result are zero: small, but without it the indices are drawn from the
 wrong state.
 
-Not yet read: why a fold's first message is 25 lanes and not 10.
+**A fold's first message** is 25 lanes because 15 of them are not the prover's: each fold seeds the sponge
+with a fingerprint of its own shape (`SumcheckShape::domain_separator`, rounds, grind bits, basis) before
+its first round. They are constants of the configuration, so in a circuit they are fixed words of the first
+round's hash. The folds themselves have no grind (the trace shows none between a message and its
+challenge).
 
-Still to build for one transcript through the opening: the step between a fold and the indices (root in,
-point out, answer and witness in, sixteen zero bits), the round's challenge taken from the lanes the
-indices left, and the folds' own rounds with their first message.
+**The step between a fold and the rows** (`gadgets/asked.rs`, same day): the root bound, the out-of-domain
+element read from the new state, the answer and the grind's witness bound, and sixteen bits of the state
+after held to zero; the rows' indices are then drawn with seven lanes left. Two permutations and no other
+gates: 2^18 bits. Run beside the verifier's own challenger (`observe`, `sample`, `grind`, `sample_bits`): the
+same point, the library's own witness passes, the witness before it does not, and the next index is the one
+the challenger gives.
+
+Still to build for one transcript through the opening: the round's challenge taken from the lanes the
+indices left (it can lie across two states), the folds' rounds with their fifteen fixed lanes, the last
+round's step (the polynomial sent bound in place of a root, then its grind), and the states of all of them
+linked end to end.

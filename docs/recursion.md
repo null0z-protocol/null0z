@@ -1036,3 +1036,31 @@ and the state the circuit leaves gives the challenger's next draw.
 
 Still free in a round, to be bound when the rounds are joined: its point and the folding point (the folds'
 challenges), and the claim the sum goes into.
+
+### The folds' rounds, with their fingerprint (2026-12-09)
+
+`gadgets/folds.rs`: the rounds between an opening's commitments (`SumcheckData::verify_rounds`), on the
+shared layout. They are the product sumcheck's rounds already built (two messages, the challenge read from
+the end of the new state, the claim after `q0 + r (claim + q_inf + r q_inf)`), but a run opens by binding
+the fingerprint of its own shape: fifteen lanes between the state and the first messages, which depend on
+the number of rounds alone. The circuit fixes them by links, so a run of another shape does not fit it.
+
+Tested beside the library's `verify_rounds` for runs of 5, 4 and 1 rounds, the fingerprint taken from the
+library's own `SumcheckShape::domain_separator`: the same challenges, the same claim after, and the
+transcript left where the library's is (its next draw is read from the circuit's end state). Sizes
+(2^21, 801,024), (2^20, 400,512), (2^18, 100,128) products.
+
+### The last round's step
+
+`opening::Last`: the polynomial sent whole is bound with the grind's witness in one hash (state, 2^n
+elements, witness), the grind's bits are held to zero, the rows are drawn from the state that hash left
+with seven lanes of it, and the polynomial bound is the one the rows are held to, each at its point.
+
+Tested beside the verifier's challenger on a real commitment of rows of sixteen elements: the same eleven
+indices in strata; the rows are under the root and fold to the polynomial's value; another polynomial
+breaks a link whichever witness is given.
+
+With these, every step of the opening's transcript is a circuit on the shared layout whose state before and
+after are words. What is left of the opening is to take them in the verifier's order into one layout and
+link them: each state to the next, the folds' challenges to the rows' points and to the folding points,
+each round's sum into the claim the next folds start from, and the closing product.

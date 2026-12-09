@@ -73,19 +73,22 @@ impl Layout {
     ///
     /// # Panics
     ///
-    /// A kind has no row, or more than its copies.
+    /// A kind has more rows than its copies.
     pub(super) fn witness(&self, circuit: &Circuit, rows: &Rows) -> Witness {
         let place = self.order().1;
         let mut made: Vec<Option<Witness>> = (0..self.0.len())
             .map(|kind| {
-                let (part, rows) = (&circuit.parts()[place[kind]], &rows.0[kind]);
+                // A kind none of whose copies is used is all padding: its inputs are zero.
+                let (part, none) = (&circuit.parts()[place[kind]], Vec::new());
+                let rows = rows.0.get(kind).unwrap_or(&none);
+                let padding = rows.first().cloned().unwrap_or_default();
                 let made = Witness::generate(
                     part.kind(),
                     part.log_copies(),
                     rows,
-                    &rows[0],
+                    &padding,
                     |row, words| {
-                        words.copy_from_slice(row);
+                        words[..row.len()].copy_from_slice(row);
                     },
                 );
                 Some(made)

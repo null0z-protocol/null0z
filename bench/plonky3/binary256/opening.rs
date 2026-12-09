@@ -13,6 +13,7 @@
 //! The transcript's state before and after, the root, the answer, the grind's witness, the round's point, the
 //! folding point and the two sums are left free.
 
+use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
 
@@ -22,7 +23,7 @@ use super::merkle::DIGEST;
 use super::mul64::Mul64;
 use super::rounds::{Hold, LIMBS, Read};
 use super::sponge::{self, PIECES, Place};
-use super::{Gadget, asked, outside, query};
+use super::{Gadget, asked, draws, outside, query};
 use crate::Witness;
 use crate::circuit::{Circuit, Part, Port};
 use crate::wiring::Link;
@@ -308,3 +309,185 @@ pub fn indices(round: &Round, (bound, answer, ground): Given) -> Vec<usize> {
     let (_, state) = asked::fill(&step, &mut filled, bound, answer, ground);
     query::indices(&round.rows, state).0
 }
+
+/// The last round: the polynomial sent whole and bound with the grind's witness, the grind, and the rows
+/// drawn and held to that polynomial, each at its point.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Last {
+    /// The bits the grind holds to zero.
+    pub grind: usize,
+    /// The rows: the last round's, drawn with [`LEFT`] lanes left.
+    pub rows: query::Shape,
+}
+
+/// The last round's runs: the hash's pieces, its message and the grind's draw; the rows.
+type Closing = ([Run; 3], query::Runs);
+
+impl Last {
+    /// The bytes the hash takes: the transcript's state, the polynomial, the grind's witness.
+    const fn bytes(&self) -> [usize; 3] {
+        [8 * DIGEST, (8 * LIMBS) << self.rows.variables, 8]
+    }
+
+    /// A run of each kind in a layout.
+    ///
+    /// # Panics
+    ///
+    /// The rows are not the last round's, or not drawn after a grind.
+    fn take(&self, layout: &mut Layout) -> Closing {
+        let (rows, bytes, bits) = (&self.rows, self.bytes(), self.grind);
+        assert!(
+            rows.last && rows.left == LEFT && rows.outside == 0,
+            "the last round after a grind"
+        );
+        let sent = format!(
+            "pack of a state, a polynomial of {} and a witness",
+            1 << rows.variables
+        );
+        (
+            [
+                layout.take(
+                    "keccak",
+                    KeccakRounds::circuit,
+                    PIECES * sponge::blocks_plain(&bytes),
+                ),
+                layout.take(&sent, || sponge::pack_plain(&bytes), 1),
+                layout.take(&format!("draw of {bits}"), || draws::draw(bits), 1),
+            ],
+            rows.take(layout),
+        )
+    }
+
+    /// A layout of the round alone, and its runs in it.
+    fn alone(&self) -> (Layout, Closing) {
+        let mut layout = Layout::default();
+        let runs = self.take(&mut layout);
+        (layout, runs)
+    }
+
+    /// The circuit of the last round.
+    ///
+    /// # Panics
+    ///
+    /// The rows are not the last round's, or not drawn after a grind.
+    #[must_use]
+    pub fn circuit(&self) -> Circuit {
+        self.alone().0.circuit()
+    }
+
+    /// Where the free values are: the transcript's state before the polynomial is bound and after the rows
+    /// are drawn, the grind's witness, and the rows' own words, the polynomial among them.
+    ///
+    /// # Panics
+    ///
+    /// The circuit is not [`Last::circuit`]'s.
+    #[must_use]
+    pub fn words(&self, circuit: &Circuit) -> (Range<usize>, Range<usize>, query::Words) {
+        let (layout, (step, rows)) = self.alone();
+        let parts = step.map(|run| layout.part(circuit, run));
+        let hash = Place {
+            pieces: &parts[0],
+            first: 0,
+            packed: &parts[1],
+            copy: 0,
+        };
+        (
+            hash.part(0),
+            hash.part(2),
+            query::words_at(&layout, circuit, &rows, &self.rows),
+        )
+    }
+
+    /// The links of the last round, an instance at `slot` of a block.
+    ///
+    /// # Panics
+    ///
+    /// The circuit is not [`Last::circuit`]'s.
+    #[must_use]
+    pub fn links(&self, circuit: &Circuit, slot: usize) -> Vec<Link> {
+        let (layout, (step, rows)) = self.alone();
+        let (parts, bytes) = (step.map(|run| layout.part(circuit, run)), self.bytes());
+        let hash = Place {
+            pieces: &parts[0],
+            first: 0,
+            packed: &parts[1],
+            copy: 0,
+        };
+        let equal = |from: usize, to: usize| Link::equal((slot, from), (slot, to));
+        let mut links = sponge::links_plain(&hash, &bytes, slot);
+        links.extend(query::links_at(&layout, circuit, &rows, slot, &self.rows));
+        let (free, state) = (
+            query::words_at(&layout, circuit, &rows, &self.rows),
+            hash.output(&bytes).start,
+        );
+        // The polynomial bound is the one the rows are held to; the rows are drawn from the state the hash
+        // left, whose last lane's low bits are the grind's.
+        links.extend(
+            hash.part(1)
+                .zip(free.at.iter().flat_map(Clone::clone))
+                .map(|(from, to)| equal(from, to)),
+        );
+        links.extend((0..DIGEST).map(|lane| equal(state + lane, free.transcript[0].start + lane)));
+        let port = |port| parts[2].word(0, parts[2].kind().port(port).expect("a draw").start);
+        links.push(equal(state + DIGEST - 1, port(Port::Input(0))));
+        links.extend((0..self.grind).map(|bit| Link::fixed((slot, port(Port::Output(bit))), 0)));
+        links
+    }
+
+    /// The state the hash of the polynomial leaves, with its copies into `filled`.
+    fn bound(
+        &self,
+        step: &[Run; 3],
+        filled: &mut Rows,
+        (state, sent, ground): Sent<'_>,
+    ) -> [u64; DIGEST] {
+        let lanes = |lanes: &[u64]| -> Vec<u8> {
+            lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect()
+        };
+        let message = [lanes(&state), lanes(sent.as_flattened()), lanes(&[ground])];
+        let (pieces, packed, out) =
+            sponge::rows_plain(&KeccakRounds::circuit(), &self.bytes(), &message);
+        filled.put_all(step[0], &pieces);
+        filled.put(step[1], [packed]);
+        filled.put(step[2], [alloc::vec![out[DIGEST - 1]]]);
+        core::array::from_fn(|lane| out[lane])
+    }
+
+    /// The witness of the last round, one instance, and what its rows come to. The rows are shown at the
+    /// indices [`Last::indices`] gives, and folded at `point`.
+    ///
+    /// # Panics
+    ///
+    /// The circuit is not [`Last::circuit`]'s.
+    #[must_use]
+    pub fn witness(
+        &self,
+        circuit: &Circuit,
+        given: Sent<'_>,
+        rows: &[query::Row<'_>],
+        point: &[[u64; LIMBS]],
+    ) -> (Witness, query::Made) {
+        let ((layout, (step, runs)), mut filled) = (self.alone(), Rows::default());
+        let state = self.bound(&step, &mut filled, given);
+        let made = query::fill(
+            &self.rows,
+            &runs,
+            &mut filled,
+            state,
+            rows,
+            [point, given.1],
+            ([0; LIMBS], &[]),
+        );
+        (layout.witness(circuit, &filled), made)
+    }
+
+    /// The indices the last round's rows are shown at, the transcript given.
+    #[must_use]
+    pub fn indices(&self, given: Sent<'_>) -> Vec<usize> {
+        let state = self.bound(&self.alone().1.0, &mut Rows::default(), given);
+        query::indices(&self.rows, state).0
+    }
+}
+
+/// What the last round is given: the transcript's state, the polynomial sent, the grind's witness.
+pub type Sent<'a> = ([u64; DIGEST], &'a [[u64; LIMBS]], u64);

@@ -372,5 +372,23 @@ balance) is not in these figures.
    not make: a check `crates/keys` does not have yet. Tested against the sampling written out, with numbers
    passed over at the start, the middle and the last place read, and one entry proved from a public seed (its
    links for another row and column refused). The 56 entries are 280 permutations and 14.0 million gates.
-   Left: the challenge's sampling, the hints, the norm bounds, the packing of `w1` and its hash, the key's and
-   the message's hashes, and the whole assembled.
+
+   The third part, what lies between the hashes and the transform (`gadgets/mldsa.rs`), each against FIPS
+   204's algorithm written out, with the packings it refuses refused:
+
+   | Circuit | AND gates | Copies | Gates in all |
+   |---|---|---|---|
+   | Response: 16 coefficients unpacked, bounded, modulo q | 1,615 | 112 | 0.18 million |
+   | Hints unpacked from their 83 bytes | 182,107 | 1 | 0.18 million |
+   | Hints used on 64 coefficients, `w1` packed | 45,312 | 32 | 1.45 million |
+   | Challenge sampled from a block of SHAKE256 | 237,565 | 1 | 0.24 million |
+
+   The challenge is sampled from one block (128 places for 60 coefficients); a signature that would need a
+   second is refused, and the wallet signs again, ML-DSA's signing being randomised. That chance is far below
+   any that matters.
+
+   With these every part of the check exists as a circuit: 32.4 million gates of arithmetic, 14.0 of the
+   matrix, 2.1 of unpacking, and the three plain hashes (the key's, the message's, the challenge's: 32
+   permutations, 1.2 million). About 50 million with the payment's own 5.4. Left: SHAKE256 of plain bytes in
+   the sponge gadget (it only knows the coin's named hashes), and the whole assembled and checked against a
+   signature made by `crates/keys`.

@@ -22,14 +22,14 @@ pub const BITS: usize = 23;
 pub const N: usize = 256;
 
 /// `x` at `width` bits: zeros added above, or bits dropped that the caller knows are zero.
-fn wide(x: &[Wire], width: usize) -> Vec<Wire> {
+pub(super) fn wide(x: &[Wire], width: usize) -> Vec<Wire> {
     (0..width)
         .map(|bit| x.get(bit).copied().unwrap_or(Wire::ZERO))
         .collect()
 }
 
 /// The sum of `operands` at `width` bits, which the caller knows it fits.
-fn sum(c: &mut Builder, operands: &[Vec<Wire>], width: usize) -> Vec<Wire> {
+pub(super) fn sum(c: &mut Builder, operands: &[Vec<Wire>], width: usize) -> Vec<Wire> {
     let operands: Vec<Vec<Wire>> = operands.iter().map(|x| wide(x, width)).collect();
     let operands: Vec<&[Wire]> = operands.iter().map(Vec::as_slice).collect();
     c.wrapping_sum(&operands).to_vec()
@@ -187,7 +187,7 @@ impl Gadget for Ntt {
 }
 
 /// The numbers of `numbers` as output ports, a word each.
-fn outputs(c: &mut Builder, numbers: &[Vec<Wire>]) {
+pub(super) fn outputs(c: &mut Builder, numbers: &[Vec<Wire>]) {
     for (port, number) in numbers.iter().enumerate() {
         for (bit, &wire) in number.iter().enumerate() {
             c.output(port, bit, wire);

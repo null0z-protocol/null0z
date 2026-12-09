@@ -742,6 +742,20 @@ has both sides bind a word and draw 64 bytes before the lincheck, and follows th
 model of it that `reduce` runs on; the settling it gives holds against the circuit, so the model is the
 proof's sponge.
 
+**Where the first part's work is** (counted by phase on the signed spend's `reduce`, one thread):
+
+| Phase | Multiplications | Permutations |
+|---|---|---|
+| Public words, commitment, zerocheck | 917 | 78 |
+| Lincheck rounds | 346 | 88 |
+| Mask sumcheck | 7,102 | 31 |
+| Opening of the commitment | 46,838 | 6,403 |
+| All | 55,203 | 6,600 |
+
+The sumchecks, which the rounds' circuit is the pattern for, are a seventh of the multiplications and 3% of
+the permutations. The opening is the rest: its Merkle paths are nearly all the permutations and its folds
+most of the multiplications. It is the next piece and the large one.
+
 Not built: the rest of the first part (the transcript before and after the rounds, the commitment's opening,
 the folds); the settlings carried up a tree of merges and bound into the block's
 statement; whether a merge's own verifier is settled the same way or walked inside the next merge; the

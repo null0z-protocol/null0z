@@ -466,3 +466,21 @@ What was looked at to make it smaller, and why none was built:
 - **Keccak by lookups**, a different arithmetization with far fewer cells, needs a lookup argument added to a
   zero-knowledge design that has had no outside review yet.
 
+
+## What is left to take off a payment's proof without new cryptography (measured 2026-12-08)
+
+The owner asked for more payments in a block of the same size. The 2-in 2-out proof, level 192, as built:
+
+| Change | Proof | Against 1,879,817 B |
+|---|---|---|
+| As built: postcard, 512-bit tree digests | 1,879,817 B | |
+| Whole 64-bit numbers at 8 bytes each (`serde_bare` in place of postcard's variable length) | 1,779,305 B | 5.3% less |
+| 384-bit tree digests (what level 192 needs; the hash term falls from 256 bits to 192) | 1,719,255 B | 8.5% less |
+| Both | 1,644,281 B | 12.5% less |
+| Rate 1/8 in place of 1/4 (table above) | 1.76 MB | 6% less, 2 s slower |
+
+All of it together is one more payment in a 20 MB block: 11 or 12 in place of 10. None was kept: the first
+adds a dependency to the proof's bytes, the second takes the hash term down, and neither changes what a block
+holds by more than one payment. Most of a proof is the values WHIR opens at its queries, not their tree paths.
+A proof's size is set by the proof system at a level, so more payments in the same bytes means fewer proofs in
+the block: one proof for many payments (`recursion.md`).

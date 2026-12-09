@@ -877,5 +877,28 @@ about 2.1 x 10^9 bits against the 2.3 x 10^9 the merge was sized for, before the
 (two whole products a row, a tenth more) and the out-of-domain points. Later rounds have fewer coordinates,
 which takes some back. The room left is thin: the merge's size stays a reckoning until the whole is built.
 
-Not yet joined: the weights and the rows' values into each round's claim by the powers of its challenge, the
-out-of-domain points, and the final polynomial.
+### Values under a challenge's powers, and the rounds as they are (2026-12-09)
+
+`gadgets/combine.rs`: values weighed by the successive powers of one challenge and summed, from a power
+already reached, as the verifier takes a round's rows into its claim (`combine_evals`) and their weights
+into the last one. Written as `c^shift (e[0] + c (e[1] + ..))` it is one whole product a value, not two,
+and a few for `c^shift`. It gives the verifier's own sum for eleven values after no power, one and six;
+another sum breaks a link. The first round's 266 values after two powers are 3,471 products in
+`GF(2^64)`: 2^23 bits padded, 7 million unpadded. Small.
+
+The signed spend's opening as its configuration has it (printed from the library, 2^28 bits, first fold 5):
+
+| Round | Rows | Variables of the polynomial the rows speak of | Out-of-domain points |
+|---|---|---|---|
+| 0 | 266 | 17 | 1 |
+| 1 | 123 | 13 | 1 |
+| 2 | 47 | 9 | 1 |
+| last | 30 | 5, sent whole (32 values) | none |
+
+So the weights are 266 x 293 + 123 x 221 + 47 x 149 = 112,124 products in `GF(2^64)`, 0.23 x 10^9 bits: the
+reckoning at 14 coordinates each was right in sum. With the sums (0.01 x 10^9) the opening stands at about
+2.12 x 10^9 bits of the 2.3 x 10^9, counted from built circuits, before the three out-of-domain weights,
+the last 30 rows against the polynomial sent, and the sumchecks (0.03 x 10^9 by the counts).
+
+Not yet joined: a round's rows, points, weights and sums as one circuit; the out-of-domain points; the
+final polynomial.

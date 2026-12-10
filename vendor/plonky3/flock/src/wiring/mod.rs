@@ -132,6 +132,36 @@ impl Wiring {
         Shake256Hash.hash_slice(&bytes)
     }
 
+    /// The wiring with its last links' constants these: the pins of a merge, whose words its shape fixes and
+    /// whose values are each node's own. The digest is of this wiring's digest and the constants, so a
+    /// node's wiring is bound without hashing millions of links again.
+    ///
+    /// # Panics
+    ///
+    /// There are more constants than links.
+    #[must_use]
+    pub fn pinned(&self, constants: &[u64]) -> Self {
+        let mut wiring = self.clone();
+        let first = self.links.len() - constants.len();
+        for (link, &constant) in wiring.links[first..].iter_mut().zip(constants) {
+            link.constant = constant;
+        }
+        wiring.digest = self.digest_pinned(constants);
+        wiring
+    }
+
+    /// The digest of [`Wiring::pinned`], the links not copied.
+    #[must_use]
+    pub fn digest_pinned(&self, constants: &[u64]) -> [u8; 64] {
+        let numbers = [constants.len() as u64]
+            .into_iter()
+            .chain(constants.iter().copied());
+        let bytes: Vec<u8> = (self.digest.into_iter())
+            .chain(numbers.flat_map(u64::to_be_bytes))
+            .collect();
+        Shake256Hash.hash_slice(&bytes)
+    }
+
     /// What a transcript binds of the wiring.
     pub(crate) const fn digest(&self) -> &[u8; 64] {
         &self.digest

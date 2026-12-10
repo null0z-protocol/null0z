@@ -1004,12 +1004,12 @@ mod tests {
             &config,
             &batch,
             &public,
-            &wiring,
+            &wiring.pinned(&[]),
             witness,
             &mut challenger(),
         )
         .unwrap();
-        wired_checks(&config, &batch, &wiring, &proof, None);
+        wired_checks(&config, &batch, &wiring, &[], &proof, None);
     }
 
     /// The verifier's circuit of a proof with links and no mask, which a merge's own proof is, run on it: the
@@ -1018,7 +1018,8 @@ mod tests {
     fn wired_checks(
         config: &FlockConfig,
         batch: &Batch<'_>,
-        wiring: &Wiring,
+        unpinned: &Wiring,
+        pins: &[u64],
         proof: &crate::FlockProof,
         deal: Option<usize>,
     ) {
@@ -1042,6 +1043,7 @@ mod tests {
         let pairs =
             |of: &[[Challenge; 2]]| of.iter().map(|pair| pair.map(limbs)).collect::<Vec<_>>();
         let public = PublicPorts::default();
+        let wiring = &unpinned.pinned(pins);
         let (zero, linear) = (&proof.piop.zerocheck, &proof.piop.lincheck);
 
         // The verifier's own run to the opening; the target it is told is the links' own.
@@ -1076,6 +1078,66 @@ mod tests {
         assert!(settling.holds(batch, &public, wiring));
         let settled = clock.elapsed();
         let opened = [claim.into_weighted()];
+
+        // What a block's checker does of the settling instead: it is told the links' weight and the sum of
+        // the constants that are every node's, weighs the node's own pins, and is left two claims of the
+        // unpinned wiring, which fold with every other node's and are weighed once.
+        use crate::wiring::fold::{ConstantsClaim, WiringClaim};
+        let links = settling.wires[1..].to_vec();
+        let at = WiringClaim {
+            links: links.clone(),
+            words: settling.point.clone(),
+            value: Challenge::ZERO,
+        };
+        let bits = crate::skip::lagrange_weights(settling.wires[0], 64).to_vec();
+        let weight = unpinned.weight(&at);
+        let told = unpinned.constants(&ConstantsClaim {
+            links,
+            bits,
+            value: Challenge::ZERO,
+        });
+        let own = |at: &ConstantsClaim| unpinned.pinned_constants(at, pins);
+        let clock = std::time::Instant::now();
+        let weighed = settling
+            .weighed(batch, &public, wiring.log_block(), weight)
+            .expect("the links' weight");
+        let summed = settling
+            .pinned(batch, &public, told, own)
+            .expect("the constants' sum");
+        let light = clock.elapsed();
+        assert!(
+            settling
+                .weighed(batch, &public, wiring.log_block(), weight + Challenge::ONE)
+                .is_none()
+        );
+        assert!(
+            settling
+                .pinned(batch, &public, told + Challenge::ONE, own)
+                .is_none()
+        );
+        // The claims folded (here the one), and the wiring weighed at what is left.
+        let (weights, sums) = (
+            core::slice::from_ref(&weighed),
+            core::slice::from_ref(&summed),
+        );
+        let (fold, _) = unpinned.fold(batch, weights, &mut challenger());
+        let (fold_constants, _) = unpinned.fold_constants(sums, &mut challenger());
+        let clock = std::time::Instant::now();
+        let left = Wiring::folded(weights, &fold, &mut challenger()).unwrap();
+        let left_constants =
+            Wiring::folded_constants(sums, &fold_constants, &mut challenger()).unwrap();
+        let folded = clock.elapsed();
+        assert!(
+            unpinned.holds(&left) && unpinned.constants(&left_constants) == left_constants.value
+        );
+        std::eprintln!(
+            "SETTLED LIGHTLY in {light:?} a node ({} pins), the folds checked in {folded:?} ({} bytes), the wiring weighed twice in {:?}",
+            pins.len(),
+            postcard::to_allocvec(&(&fold.rounds, &fold_constants.rounds))
+                .unwrap()
+                .len(),
+            clock.elapsed() - folded
+        );
 
         // The opening's transcript kept from where the linear check leaves it, for the headers.
         let sponge = keccak320::Sponge::new(p3_keccak::KeccakF {});
@@ -1194,7 +1256,9 @@ mod tests {
             let (small, ran) = merge.witness_dealt(&dealt, &[given]);
             closes(&ran[0]);
             let block = Batch::new(dealt.circuit(), dealt.log_block()).unwrap();
-            let wires = dealt.wiring(merge.links(&great, Some(&[told(&settling)])));
+            let wires = dealt
+                .wiring(merge.links(&great))
+                .pinned(&Merge::values(&[told(&settling)]));
             assert_eq!(wires.broken(&block, small.z()), None);
             let clock = std::time::Instant::now();
             let merged =
@@ -1216,7 +1280,8 @@ mod tests {
             let (filled, ran) = whole.witness(&great, &given);
             closes(&ran);
             let alone = Batch::new(&great, 0).unwrap();
-            let pinned = |settling| Wiring::new(0, merge.links(&great, Some(&[told(settling)])));
+            let unpinned = Wiring::new(0, merge.links(&great));
+            let pinned = |settling| unpinned.pinned(&Merge::values(&[told(settling)]));
             assert_eq!(pinned(&settling).broken(&alone, filled.z()), None);
             assert!(
                 pinned(&wrong).broken(&alone, filled.z()).is_some(),
@@ -1482,6 +1547,9 @@ mod tests {
             // What who checks the merge holds its free words to, from the proof's statement and its settling.
             let mut wrong = settling.clone();
             wrong.target += Challenge::ONE;
+            let clock = std::time::Instant::now();
+            let unpinned = dealt.wiring(merge.links(&great));
+            let shaped = clock.elapsed();
             let pinned = |settling: &lincheck::Settling| {
                 let told = verifier::Told {
                     bound: &bound[..bound.len() - 8],
@@ -1493,11 +1561,37 @@ mod tests {
                     ],
                     settling,
                 };
-                dealt.wiring(merge.links(&great, Some(&alloc::vec![told; proofs])))
+                unpinned.pinned(&crate::gadgets::merge::Merge::values(
+                    &alloc::vec![told; proofs],
+                ))
             };
             let clock = std::time::Instant::now();
             let wires = pinned(&settling);
-            std::eprintln!("WIRED the merge's links and pins in {:?}", clock.elapsed());
+            std::eprintln!(
+                "WIRED the merge's links in {shaped:?}, once for the shape; a node's pins in {:?}",
+                clock.elapsed()
+            );
+            // The sum of a node's constants is the shape's and its pins', the pins alone weighed.
+            let values = crate::gadgets::merge::Merge::values(&alloc::vec![
+                verifier::Told {
+                    bound: &bound[..bound.len() - 8],
+                    headers: [&headers[0], &headers[1], &stated[..stated.len() - claimed], &opening_header],
+                    settling: &settling,
+                };
+                proofs
+            ]);
+            assert_eq!(wires.digest(), &unpinned.digest_pinned(&values));
+            use rand::RngExt;
+            let mut rng = SmallRng::seed_from_u64(3);
+            let claim = crate::wiring::fold::ConstantsClaim {
+                links: (0..wires.coordinates() - 1).map(|_| rng.random()).collect(),
+                bits: (0..64).map(|_| rng.random()).collect(),
+                value: Challenge::ZERO,
+            };
+            let clock = std::time::Instant::now();
+            let own = unpinned.pinned_constants(&claim, &values);
+            std::eprintln!("PINS {} weighed in {:?}", values.len(), clock.elapsed());
+            assert_eq!(wires.constants(&claim), unpinned.constants(&claim) + own);
             assert_eq!(wires.broken(&block, small.z()), None);
             assert!(
                 pinned(&wrong).broken(&block, small.z()).is_some(),
@@ -1523,7 +1617,8 @@ mod tests {
                 wired_checks(
                     config,
                     &block,
-                    &wires,
+                    &unpinned,
+                    &values,
                     &merged,
                     Some(again.parse().unwrap()),
                 );

@@ -26,7 +26,7 @@ use p3_sumcheck::lagrange::extrapolate_01inf;
 use thiserror::Error;
 
 use super::Wiring;
-use crate::lincheck::ProductSumcheck;
+use crate::lincheck::{ProductSumcheck, eq_at};
 use crate::{Batch, Challenge, Val};
 
 /// The wiring's weight at a point: the links' coordinates, a block's words' coordinates, and the weight.
@@ -234,6 +234,19 @@ impl Wiring {
         self.constant_weights(links.as_slice(), &claim.bits)
             .into_par_iter()
             .sum()
+    }
+
+    /// What the last links come to in a claim's sum were their constants these, the other links not read:
+    /// the sum is linear in the constants, so [`Wiring::constants`] of a wiring [`Wiring::pinned`] is the
+    /// unpinned wiring's and this.
+    #[must_use]
+    pub fn pinned_constants(&self, claim: &ConstantsClaim, constants: &[u64]) -> Challenge {
+        let first = self.links.len() - constants.len();
+        let at = |(pin, &constant): (usize, &u64)| -> Challenge {
+            let set = (0..claim.bits.len()).filter(|v| constant >> v & 1 == 1);
+            eq_at(&claim.links, first + pin) * set.map(|v| claim.bits[v]).sum::<Challenge>()
+        };
+        constants.par_iter().enumerate().map(at).sum()
     }
 
     /// Fold true claims of this wiring into one.

@@ -53,27 +53,31 @@ impl Merge {
             .collect()
     }
 
-    /// The links of every verifier, with the pins of what is told of each proof: of [`Merge::circuit`], to go
-    /// through [`Dealt::wiring`]. Without `told`, the links alone.
+    /// The links of every verifier, then a pin of zero for each word that who checks the merge holds to what
+    /// it is told of a proof ([`Merge::values`] for [`Wiring::pinned`](crate::wiring::Wiring::pinned)): of
+    /// [`Merge::circuit`], to go through [`Dealt::wiring`]. The same for every merge of the shape.
     ///
     /// # Panics
     ///
-    /// The circuit is not [`Merge::circuit`]'s, or what is told is not of the shapes.
+    /// The circuit is not [`Merge::circuit`]'s.
     #[must_use]
-    pub fn links(&self, circuit: &Circuit, told: Option<&[Told<'_>]>) -> Vec<Link> {
+    pub fn links(&self, circuit: &Circuit) -> Vec<Link> {
         let (layout, runs) = self.take();
-        let mut links = Vec::new();
-        for (at, (verifier, runs)) in self.0.iter().zip(&runs).enumerate() {
-            links.extend(verifier.links_at(&layout, circuit, runs, 0));
-            if let Some(told) = told {
-                links.extend(Verifier::pins_at(
-                    &verifier.words_at(&layout, circuit, runs),
-                    0,
-                    &told[at],
-                ));
-            }
-        }
+        let each = || self.0.iter().zip(&runs);
+        let links =
+            each().flat_map(|(verifier, runs)| verifier.links_at(&layout, circuit, runs, 0));
+        let pins = each().flat_map(|(verifier, runs)| {
+            Verifier::pinned_at(&verifier.words_at(&layout, circuit, runs))
+        });
         links
+            .chain(pins.map(|word| Link::fixed((0, word), 0)))
+            .collect()
+    }
+
+    /// The pins' values: what is told of each proof, in the order of the pins.
+    #[must_use]
+    pub fn values(told: &[Told<'_>]) -> Vec<u64> {
+        told.iter().flat_map(Told::values).collect()
     }
 
     /// The merge dealt over a block of `2^log_block` instances.

@@ -283,6 +283,20 @@ impl Settling {
         public: &PublicPorts,
         value: Challenge,
     ) -> Option<ConstantsClaim> {
+        self.pinned(batch, public, value, |_| Challenge::ZERO)
+    }
+
+    /// [`Settling::constants`] of a wiring whose constants are another's and some of its own, as a merge's
+    /// pins are (`Wiring::pinned`): `value` is claimed of the other's, and `own` gives what its own come to at
+    /// the claim's coordinates (`Wiring::pinned_constants`).
+    #[must_use]
+    pub fn pinned(
+        &self,
+        batch: &Batch<'_>,
+        public: &PublicPorts,
+        value: Challenge,
+        own: impl FnOnce(&ConstantsClaim) -> Challenge,
+    ) -> Option<ConstantsClaim> {
         let (&skip, links) = self.wires.split_first()?;
         let alpha_4 = self.alpha.square().square();
         let (outer, _) = split_point(&self.zerocheck, batch).ok()?;
@@ -291,11 +305,12 @@ impl Settling {
         let words = ports.map_or(Challenge::ZERO, |(&skip, region)| {
             public.evaluate(outer, skip, region)
         });
-        (self.target == alpha_4 * (words + self.alpha * value)).then(|| ConstantsClaim {
+        let claim = ConstantsClaim {
             links: links.to_vec(),
             bits: lagrange_weights(skip, SKIP_SIZE).to_vec(),
             value,
-        })
+        };
+        (self.target == alpha_4 * (words + self.alpha * (value + own(&claim)))).then_some(claim)
     }
 
     /// The links' weights at their coordinates.

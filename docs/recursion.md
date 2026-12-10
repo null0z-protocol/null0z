@@ -1906,3 +1906,25 @@ held 49. The checker's work is a few milliseconds a node and two weighings.
 Order of work: the compositional digest; the tree's checker as a function (given the top proof, the
 transactions and the settlings); a tree of merges made and checked by it in a test; then the block rule
 in the node.
+
+### The settlings: the light check, measured (2026-12-10)
+
+Built, in the order of the plan's first two steps:
+
+- **Pins apart from the shape.** `Merge::links` gives the shape's links and then a pin of zero for each word
+  pinned; `Merge::values` gives a node's values for them. `Wiring::pinned` sets them, and its digest is the
+  unpinned wiring's digest hashed with the values (`Wiring::digest_pinned`), so a node's wiring is bound by
+  one small hash. The shape's wiring is made once (2.2 s); a node's own copy is 0.2 s where it was 2.2 s,
+  and who only checks needs no copy at all.
+- **The pins' part of the constants' sum** alone (`Wiring::pinned_constants`): 778 pins in 0.3 ms.
+- **`Settling::pinned`**: the claim of the unpinned wiring's constants, the node's pins weighed beside it.
+
+The checker's path for one merge node, on the real merge of a payment-sized proof: told the links' weight
+and the shape's constants' sum, `Settling::weighed` and `Settling::pinned` take **2.5 ms** where
+`Settling::holds` took 112 ms, and a wrong word in either is refused. The two claims left fold
+(`Wiring::fold`, `fold_constants`): the folds' rounds are 7 kB and are checked in 0.1 ms, and the unpinned
+wiring is weighed at what is left, twice, in **113 ms, once for every node of the shape in a block**.
+
+Still to build: the function that walks a whole tree with these (the nodes' statements worked out from the
+transactions upward), a tree of several nodes run through it, and the block rule. A tree's shapes: the
+leaves' merge, then one shape a level until the sizes repeat, each with its own fold.

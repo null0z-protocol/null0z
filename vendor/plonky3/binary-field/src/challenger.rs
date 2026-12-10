@@ -69,6 +69,11 @@ pub struct BinaryChallenger<F, Inner> {
 }
 
 impl<F, Inner> BinaryChallenger<F, Inner> {
+    /// The challenger over bytes.
+    pub const fn inner(&self) -> &Inner {
+        &self.inner
+    }
+
     /// Wrap a challenger over bytes.
     pub const fn new(inner: Inner) -> Self {
         Self {

@@ -1605,3 +1605,31 @@ Counted from the kinds' copies, an instance at an eighth and 2^8 is about 99% fu
 and 2^9 about 91%. The pieces not yet built count to about 34 million bits, 3%. So the rate is a
 sixteenth and the block 2^9 (provisional). `crates/proof` has `RATE = 4`: a payment's proof measured
 400,335 bytes, 6.2 s to make and 0.36 s to check.
+
+### The mask's sumcheck as a circuit (2026-12-10)
+
+`gadgets/mask.rs` runs the part of `hidden::checked` between the linear check and the opening: the cover's
+point drawn from the transcript, the rounds (the first told the cover's sum), and the close of the claim
+on the value sent, with the weights of the mask's values and the cover's weights at the rounds' point.
+
+`hidden`'s test `the_masks_circuit_runs_a_proofs_own_mask` makes a real hidden proof, runs the verifier up
+to the mask, and gives the circuit the transcript's state there. The circuit's cover point, its rounds'
+point and the claim they end at equal the verifier's, the honest proof closes, the links hold, and another
+value sent breaks them.
+
+Two things the verifier's code did not say and the test showed:
+
+- The linear check ends on a draw, so three lanes of the transcript's state are still to give out when
+  the cover's point starts. The shape carries that count (`left`).
+- A limb's weight `y^l` moves words (`y^5 = y^2 + 1`), which costs no product. A value's five table entries
+  are summed first, so the weights cost a product a value, 108, not 540.
+
+At a payment's shape (12 rounds, 108 values): 689 products in the challenge field, so 8,957 in `GF(2^64)`,
+31 permutations and 655 elements held. About 10 million bits, 1% of the merge's circuit, where 21 million
+was counted.
+
+The fork's transcript types gained a way to read what is bound and what is left to draw
+(`HashChallenger::buffers`, `BinaryChallenger::inner`): a circuit that runs the transcript on starts from them.
+
+Left for the mask: the weights come from the zerocheck, the state from the linear check, and the value and
+the points go to the opening's claims. Those joins wait for the zerocheck's and the linear check's circuits.

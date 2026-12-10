@@ -48,6 +48,12 @@ where
     T: Clone,
     H: CryptographicHasher<T, [T; OUT_LEN]>,
 {
+    /// What is bound and not yet hashed, and what is hashed and not yet drawn: a circuit that runs the
+    /// transcript on starts from them.
+    pub fn buffers(&self) -> (&[T], &[T]) {
+        (&self.input_buffer, &self.output_buffer)
+    }
+
     pub const fn new(initial_state: Vec<T>, hasher: H) -> Self {
         Self {
             input_buffer: initial_state,

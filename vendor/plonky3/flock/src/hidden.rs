@@ -509,6 +509,131 @@ mod tests {
     }
 
     #[test]
+    fn the_masks_circuit_runs_a_proofs_own_mask() {
+        // Invariant: from the transcript's state after the linear check, the circuit draws the cover's point
+        // and the rounds' challenges as the verifier does, so an honest proof's mask closes in it; its links
+        // hold on that witness and on no other value sent.
+        use crate::gadgets::mask::{Given, Mask};
+
+        let log_n = 11;
+        let mut rng = SmallRng::seed_from_u64(11);
+        let mut c = Builder::new(&[64, 64], &[64]);
+        let (x, y) = (c.input(0).to_vec(), c.input(1).to_vec());
+        for (bit, wire) in c.and_word(&x, &y).iter().copied().enumerate() {
+            c.output(0, bit, wire);
+        }
+        let circuit = c.finish();
+        let rows: Vec<Vec<u64>> = (0..1 << log_n)
+            .map(|_| alloc::vec![rng.next_u64(), rng.next_u64()])
+            .collect();
+        let config = FlockConfig::default();
+        let log_bits = kind_log_bits(&config);
+        let padded = circuit.padded(log_bits);
+        let batch = Batch::new(&padded, log_n).unwrap();
+        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
+            words.copy_from_slice(row)
+        })
+        .padded(&circuit, log_bits, || rng.next_u64());
+        let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
+        let (public, wiring) = (PublicPorts::default(), Wiring::default());
+        let proof = prove(
+            &config,
+            &batch,
+            &public,
+            &wiring,
+            witness,
+            &mut challenger(),
+        )
+        .unwrap();
+        verify(&config, &batch, &public, &wiring, &proof, &mut challenger()).unwrap();
+
+        // The verifier's steps before the mask, and the state its first draw reads: eight lanes from the last.
+        let mut seen = challenger();
+        public.bind(&batch, &mut seen).unwrap();
+        let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, 3).unwrap();
+        pcs.observe(&proof.commitment, &mut seen);
+        let (claims, running, weights) =
+            zerocheck::verify_masked(&batch, &proof.zerocheck, config.pow_bits, &mut seen).unwrap();
+        let _claim = lincheck::verify(
+            &batch,
+            &claims,
+            &public,
+            &wiring,
+            &proof.lincheck,
+            &mut seen,
+        )
+        .unwrap();
+        let (bound, left) = seen.inner().buffers();
+        assert_eq!(bound.len(), 64, "the state alone: a draw was the last");
+        let state: [u64; 8] = core::array::from_fn(|lane| {
+            u64::from_le_bytes(bound[8 * lane..8 * lane + 8].try_into().unwrap())
+        });
+        let left = left.len() / 8;
+        let limbs = |element: Challenge| element.coefficients().map(Poly64::to_bits);
+        let weights: Vec<[u64; 5]> = weights.iter().map(|&weight| limbs(weight)).collect();
+        let later: Vec<[[u64; 5]; 2]> = proof
+            .mask_rounds
+            .iter()
+            .map(|pair| pair.map(limbs))
+            .collect();
+        let given = |value: Challenge| Given {
+            state,
+            claim: limbs(running),
+            weights: &weights,
+            cover_sum: limbs(proof.cover_sum),
+            first: limbs(proof.mask_first),
+            rounds: &later,
+            value: limbs(value),
+        };
+        let mask = Mask {
+            rounds: mask_log_bits(batch.log_n()) - 6,
+            values: weights.len(),
+            left,
+        };
+        let made = mask.circuit();
+        let (filled, ran) = mask.witness(&made, &given(proof.mask_value));
+        // The points and the claim the rounds end at are the verifier's own.
+        let cover = cover_point(&mut seen, batch.log_n());
+        assert_eq!(
+            ran.cover,
+            cover.iter().map(|&c| limbs(c)).collect::<Vec<_>>()
+        );
+        let (mut claim, r) = round(
+            &mut seen,
+            running,
+            [running, proof.mask_first],
+            Some(proof.cover_sum),
+        );
+        let mut point = alloc::vec![r];
+        for &message in &proof.mask_rounds {
+            let r;
+            (claim, r) = round(&mut seen, claim, message, None);
+            point.push(r);
+        }
+        point.reverse();
+        assert_eq!(
+            ran.point,
+            point.iter().map(|&r| limbs(r)).collect::<Vec<_>>()
+        );
+        assert_eq!(ran.claim, limbs(claim));
+        assert_eq!(ran.closes, ran.claim, "an honest proof's mask closes");
+        let links = Wiring::new(0, mask.links(&made, 0));
+        let alone = Batch::new(&made, 0).unwrap();
+        assert_eq!(links.broken(&alone, filled.z()), None);
+        let (other, ran) = mask.witness(&made, &given(proof.mask_value + Challenge::ONE));
+        assert_ne!(ran.closes, ran.claim);
+        assert!(links.broken(&alone, other.z()).is_some());
+        std::eprintln!(
+            "MASK rounds {}, values {}, lanes left {}, bits 2^{}, products {}",
+            mask.rounds,
+            mask.values,
+            mask.left,
+            made.k_log(),
+            made.num_ands()
+        );
+    }
+
+    #[test]
     fn a_masked_proof_verifies_and_a_changed_one_does_not() {
         let log_n = 11;
         let mut rng = SmallRng::seed_from_u64(7);

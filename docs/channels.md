@@ -121,8 +121,16 @@ Refused, Carol closes with the held split and takes the coins on the chain, wher
 hub to read and use against Alice's split. With no secret each payer has its coins back at its lock's
 height. Tested for both ways and for what must fail: another secret, the payer claiming, the receiver
 refunding, a refund a block early, an amount that could not pay its own fee. A held amount must be more than
-the fee of taking it (10,000 units now), so the smallest payments cannot go this way safely. Not built: the
-hub as a program, the wallet's commands for it, and more than one held payment in a channel at a time.
+the fee of taking it (10,000 units now), so the smallest payments cannot go this way safely.
+
+The wallet's commands for it (2026-12-11; `running.md`): `channel-secret`, `channel-hold`, `channel-claim`,
+`channel-shown` and `channel-back`, and `channel-check` and `channel-close` take a payment with coins held.
+Run on the test network with three wallets and one mining node: two channels of 5 coins, 1.01 held for the
+hub to block 400 and 1 for the receiver to block 380. The receiver closed and claimed; two blocks later the
+hub's `channel-shown` had the secret from the chain, and the hub closed and claimed. The receiver ended with
+0.9999 and the hub 0.0099 ahead, each less the 0.0001 fee of its claim. Not built: the hub as a program (each
+step is a file handed on), more than one held payment in a channel at a time, and the claim of a hub that
+is itself refused being sent in time without a person.
 
 ## Both ways, and through a hub
 

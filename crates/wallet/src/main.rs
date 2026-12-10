@@ -42,6 +42,20 @@
 //!   payment, which pays the receiver its total and the payer the rest. It must be mined before the channel ends.
 //! - `wallet channel-refund <node> <channel file>` is the payer's, once the channel has ended with no close.
 //!
+//! Paying through a hub (`docs/channels.md`, "Through a hub"), each step a file handed on as above:
+//! - `wallet channel-secret <secret file> <lock file>` is the one to be paid: it makes a secret to keep and its
+//!   lock to give the payer, who gives it to the hub.
+//! - `wallet channel-hold <channel file> <total> <amount> <lock file> <height> <payment file>` pays in the
+//!   channel with `amount` held under the lock beside `total`: the receiver's with the secret, the payer's again
+//!   from that block on. A hub holds the same amount less its fee in its own channel, to a height some blocks
+//!   sooner. Shown the secret, each payer pays the plain total with `channel-pay`.
+//! - `wallet channel-close` with such a payment closes the channel with the coins held on the chain, and
+//!   `wallet channel-claim <node> <channel file> <payment file> <secret file>` then takes them, showing the secret.
+//! - `wallet channel-shown <node> <lock file> <secret file>` writes the secret of the lock if the chain shows it:
+//!   what a hub refused by its payer closes and claims with.
+//! - `wallet channel-back <node> <channel file> <payment file>` is the payer's: the held coins of a channel closed
+//!   with them, from the lock's height on.
+//!
 //! `<node>` is one network address or several with commas between: each is asked for the chain, and the wallet
 //! takes the one with the most work, as a node does. One honest node among them is enough to see the real chain.
 //!
@@ -50,7 +64,7 @@
 //! is not the one it followed. The wallet checks each header's proof of work (which takes 256 MB) and watches
 //! addresses 0 to 3 of each kind.
 
-use channel::public::Channel;
+use channel::public::{Channel, Held};
 use hash::Digest;
 use keys::{Seed, TAddr};
 use std::io::{self, Error, ErrorKind, Read};
@@ -106,6 +120,49 @@ fn main() -> io::Result<()> {
             println!("{}", wallet::t_text(&keys::t_address(&keys::transparent(&*seed()?, number(index)?))));
         }
         ["check", node, file, address @ ..] if address.len() <= 1 => check(node, file, address.first().copied())?,
+        ["channel-secret", secret, lock] => {
+            let made = random()?;
+            std::fs::write(secret, wallet::lock_text('s', &made))?;
+            std::fs::write(lock, wallet::lock_text('k', &channel::public::lock(&made)))?;
+        }
+        ["channel-hold", channel, total, amount, lock, height, file] => {
+            let (seed, channel, total) = (seed()?, channel_in(channel)?, units(total)?);
+            let held = Held { amount: units(amount)?, lock: lock_in('k', lock)?, height: number(height)? };
+            if held.height >= channel.height {
+                return Err(Error::other("the coins must come back before the channel ends"));
+            }
+            let signed = channel.pay(&own(&seed, &channel.payer())?, total, Some(&held), *random()?);
+            let signed = signed.ok_or_else(|| Error::other("more than the channel holds, or too little to claim"))?;
+            std::fs::write(file, wallet::held_text(total, &held, &signed))?;
+        }
+        ["channel-claim", node, channel, payment, secret] => {
+            let (seed, channel, secret) = (seed()?, channel_in(channel)?, lock_in('s', secret)?);
+            let (total, Some(held), _) = payment_in(payment)? else { return usage() };
+            if channel::public::lock(&secret) != held.lock {
+                return Err(Error::other("the secret is not this payment's"));
+            }
+            let tx = channel.claim(total, &held, secret, &own(&seed, &channel.receiver)?, *random()?);
+            connect(node)?.send(tx.ok_or(ErrorKind::InvalidInput)?, *random()?)?;
+            println!("sent; the chain takes it once the close is mined, and then shows the secret");
+        }
+        ["channel-back", node, channel, payment] => {
+            let (seed, channel) = (seed()?, channel_in(channel)?);
+            let (total, Some(held), _) = payment_in(payment)? else { return usage() };
+            let tx = channel.back(total, &held, &own(&seed, &channel.payer())?, *random()?);
+            connect(node)?.send(tx.ok_or(ErrorKind::InvalidInput)?, *random()?)?;
+            println!("sent; a node takes it from block {} on, if the coins were not claimed", held.height);
+        }
+        ["channel-shown", node, lock, file] => {
+            let lock = lock_in('k', lock)?;
+            let (ledger, ..) = follow(Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
+            match ledger.shown.iter().find(|secret| channel::public::lock(secret) == lock) {
+                Some(secret) => {
+                    std::fs::write(file, wallet::lock_text('s', secret))?;
+                    println!("the chain shows the secret: it is in the file");
+                }
+                None => println!("the chain does not show the secret at block {}", ledger.end.height),
+            }
+        }
         ["channel-pay", channel, total, file] => {
             let (seed, channel) = (seed()?, channel_in(channel)?);
             let signed = channel.pay(&own(&seed, &channel.payer())?, units(total)?, None, *random()?);
@@ -116,13 +173,16 @@ fn main() -> io::Result<()> {
             channel_check(node, &channel_in(channel)?, payment.first().copied())?;
         }
         ["channel-close", node, channel, payment] => {
-            let (seed, channel, (total, signed)) = (seed()?, channel_in(channel)?, payment_in(payment)?);
-            if !channel.paid(total, None, &signed) {
+            let (seed, channel, (total, held, signed)) = (seed()?, channel_in(channel)?, payment_in(payment)?);
+            if !channel.paid(total, held.as_ref(), &signed) {
                 return Err(Error::other("the payment is not the payer's word for that total"));
             }
-            let tx = channel.closed(total, None, signed, &own(&seed, &channel.receiver)?, *random()?);
+            let tx = channel.closed(total, held.as_ref(), signed, &own(&seed, &channel.receiver)?, *random()?);
             connect(node)?.send(tx.ok_or(ErrorKind::InvalidInput)?, *random()?)?;
             println!("sent; {} is this wallet's in the open once it is mined: shield it", coins(total));
+            if let Some(held) = held {
+                println!("{} more is held: claim it before block {}", coins(held.amount), held.height);
+            }
         }
         ["channel-refund", node, channel] => {
             let (seed, channel) = (seed()?, channel_in(channel)?);
@@ -154,7 +214,11 @@ fn usage<T>() -> io::Result<T> {
          wallet take | disclose <store> <node> <place>\n       \
          wallet channel-open <store> <node> <address file> <amount> <blocks> <channel file>\n       \
          wallet channel-pay <channel file> <total> <payment file> | channel-check <node> <channel file> [payment file]\n       \
-         wallet channel-close <node> <channel file> <payment file> | channel-refund <node> <channel file>"
+         wallet channel-close <node> <channel file> <payment file> | channel-refund <node> <channel file>\n       \
+         wallet channel-secret <secret file> <lock file> | channel-shown <node> <lock file> <secret file>\n       \
+         wallet channel-hold <channel file> <total> <amount> <lock file> <height> <payment file>\n       \
+         wallet channel-claim <node> <channel file> <payment file> <secret file>\n       \
+         wallet channel-back <node> <channel file> <payment file>"
     );
     Err(ErrorKind::InvalidInput.into())
 }
@@ -470,9 +534,13 @@ fn channel_check(node: &str, channel: &Channel, payment: Option<&str>) -> io::Re
         (true, true) => println!("the channel holds {} for this wallet to block {ends}", coins(channel.value)),
     }
     if let Some(payment) = payment {
-        let (total, signed) = payment_in(payment)?;
-        let good = if channel.paid(total, None, &signed) { "good" } else { "NOT the payer's word" };
+        let (total, held, signed) = payment_in(payment)?;
+        let good = if channel.paid(total, held.as_ref(), &signed) { "good" } else { "NOT the payer's word" };
         println!("the payment of {} in all is {good}; close before block {ends} (now {height})", coins(total));
+        if let Some(held) = held {
+            let less = coins(held.amount - tx::fee_floor(0).min(held.amount));
+            println!("{less} more is held with it, this wallet's with the secret before block {}", held.height);
+        }
     }
     Ok(())
 }
@@ -482,9 +550,18 @@ fn channel_in(file: &str) -> io::Result<Channel> {
     Ok(wallet::channel_parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
 }
 
-/// The payment in a channel whose text is in `file`: the total and the payer's signature.
-fn payment_in(file: &str) -> io::Result<(u64, [u8; keys::T_SIGNATURE])> {
-    Ok(wallet::payment_parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
+/// The payment in a channel whose text is in `file`: the total, what is held beside it if anything, and the
+/// payer's signature.
+fn payment_in(file: &str) -> io::Result<(u64, Option<Held>, [u8; keys::T_SIGNATURE])> {
+    let text = std::fs::read_to_string(file)?;
+    let plain = wallet::payment_parse(text.trim()).map(|(total, signed)| (total, None, signed));
+    let held = || wallet::held_parse(text.trim()).map(|(total, held, signed)| (total, Some(held), signed));
+    Ok(plain.or_else(held).ok_or(ErrorKind::InvalidInput)?)
+}
+
+/// The secret (`s`) or lock (`k`) of a payment through a hub whose text is in `file`.
+fn lock_in(kind: char, file: &str) -> io::Result<[u8; 32]> {
+    Ok(wallet::lock_parse(kind, std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
 }
 
 /// The keys of the watched transparent address `t_addr`, which is slow.

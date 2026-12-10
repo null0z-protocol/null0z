@@ -11,7 +11,7 @@ use aes_gcm::aead::{Aead, KeyInit, Nonce};
 use argon2::{Algorithm, Argon2, Params, Version};
 use bip39::Mnemonic;
 use chain::End;
-use channel::public::{CHANNEL, Channel};
+use channel::public::{CHANNEL, Channel, Held};
 use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed, TAddr};
@@ -295,6 +295,9 @@ pub struct Ledger {
     /// Commitments still looked for, each at its place in the tree: one is dropped when the tree takes it there.
     /// What a disclosure shows is checked so. Not kept in a saved view.
     pub sought: Vec<(u64, Digest)>,
+    /// The secrets that claims of locked transparent coins showed in the blocks taken since this view was made
+    /// or read: what one who paid on through a hub is paid back with. Not saved.
+    pub shown: Vec<[u8; 32]>,
 }
 
 impl Ledger {
@@ -304,7 +307,19 @@ impl Ledger {
         let end = End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]);
         let (tree, maturing) = (Tree::default(), VecDeque::new());
         let (notes, sent, paid) = (vec![], vec![], vec![]);
-        Ledger { viewer, tree, maturing, end, notes, sent, paid, t_addrs: vec![], public: vec![], sought: vec![] }
+        Ledger {
+            viewer,
+            tree,
+            maturing,
+            end,
+            notes,
+            sent,
+            paid,
+            t_addrs: vec![],
+            public: vec![],
+            sought: vec![],
+            shown: vec![],
+        }
     }
 
     /// A view of no blocks yet that keeps this one's transparent addresses and its list of payments sent, none of
@@ -411,7 +426,19 @@ impl Ledger {
         });
         let notes = notes.collect::<Option<_>>()?;
         let whole = rest.is_empty() && odd.is_empty() && part.is_empty() && torn.is_empty() && left.is_empty();
-        whole.then_some(Ledger { viewer, tree, maturing, end, notes, sent, paid, t_addrs, public, sought: vec![] })
+        whole.then_some(Ledger {
+            viewer,
+            tree,
+            maturing,
+            end,
+            notes,
+            sent,
+            paid,
+            t_addrs,
+            public,
+            sought: vec![],
+            shown: vec![],
+        })
     }
 
     /// Takes the chain's next block, with `now` and `work` as for `forks::Forks::add`. Returns whether its header
@@ -460,6 +487,8 @@ impl Ledger {
             block.txs.iter().flat_map(|tx| &tx.t_inputs).map(|input| (input.tx, input.index)).collect();
         self.public.retain(|coin| !spent.contains(&(coin.tx, coin.index)));
         self.public.extend(transparent(&self.t_addrs, &block.txs));
+        let locked = block.txs.iter().flat_map(|tx| &tx.t_inputs).filter_map(|input| input.locked.as_ref());
+        self.shown.extend(locked.filter_map(|locked| locked.secret.ok()));
         // The treasury's coin of the block, if this is the treasury's wallet.
         let ours = |t_addr: &TAddr| (0u32..).zip(&self.t_addrs).find(|(_, own)| *own == t_addr).map(|(index, _)| index);
         let share =
@@ -1001,6 +1030,37 @@ pub fn payment_parse(text: &str) -> Option<(u64, [u8; keys::T_SIGNATURE])> {
     Some((u64::from_le_bytes(*take(b)?), *take(b)?))
 }
 
+/// A payment through a hub as text: `h`, then the total paid so far, what is held beside it (the amount, the lock
+/// and the height it ends at), the payer's signature and a checksum in hex.
+#[must_use]
+pub fn held_text(total: u64, held: &Held, signature: &[u8; keys::T_SIGNATURE]) -> String {
+    let (total, amount, height) = (total.to_le_bytes(), held.amount.to_le_bytes(), held.height.to_le_bytes());
+    coded('h', &[&total[..], &amount, &held.lock, &height, signature].concat())
+}
+
+/// The total, what is held and the signature in `text`, or `None` if it is not such a payment or its checksum
+/// fails.
+#[must_use]
+pub fn held_parse(text: &str) -> Option<(u64, Held, [u8; keys::T_SIGNATURE])> {
+    let bytes = decoded('h', 8 + 8 + 32 + 8 + keys::T_SIGNATURE, text)?;
+    let b = &mut &bytes[..];
+    let (total, amount, lock, height) = (*take(b)?, *take(b)?, *take(b)?, *take(b)?);
+    let held = Held { amount: u64::from_le_bytes(amount), lock, height: u64::from_le_bytes(height) };
+    Some((u64::from_le_bytes(total), held, *take(b)?))
+}
+
+/// A hub payment's secret (`s`) or its lock (`k`) as text: 32 bytes and a checksum in hex.
+#[must_use]
+pub fn lock_text(kind: char, bytes: &[u8; 32]) -> String {
+    coded(kind, bytes)
+}
+
+/// The secret (`s`) or lock (`k`) in `text`, or `None` if it is not one or its checksum fails.
+#[must_use]
+pub fn lock_parse(kind: char, text: &str) -> Option<[u8; 32]> {
+    decoded(kind, 32, text)?.try_into().ok()
+}
+
 /// `kind`, then `bytes` and their checksum in hex.
 fn coded(kind: char, bytes: &[u8]) -> String {
     let check = checksum(bytes);
@@ -1531,6 +1591,18 @@ mod tests {
         assert_eq!(parsed.owner2, address.owner2);
         assert!(parse(&long.replacen("ab", "ac", 1)).is_none(), "one digit wrong");
         assert!(parse(&format!("t{}", &long[1..])).is_none(), "the other kind of address");
+    }
+
+    #[test]
+    fn a_hub_payment_and_its_lock_are_text_that_refuses_a_slip() {
+        let held = Held { amount: 7, lock: [3; 32], height: 9 };
+        let text = held_text(5, &held, &[4; keys::T_SIGNATURE]);
+        let (total, back, signature) = held_parse(&text).unwrap();
+        assert!((total, back.amount, back.lock, back.height) == (5, 7, [3; 32], 9) && signature[0] == 4);
+        assert!(held_parse(&text.replacen('3', "4", 1)).is_none() && payment_parse(&text).is_none());
+        let (secret, lock) = (lock_text('s', &[1; 32]), lock_text('k', &[1; 32]));
+        assert!(lock_parse('s', &secret) == Some([1; 32]) && lock_parse('k', &lock) == Some([1; 32]));
+        assert!(lock_parse('k', &secret).is_none(), "a secret is not taken for a lock");
     }
 
     #[test]

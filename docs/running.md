@@ -128,9 +128,14 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet renew <store> <node> <backup address file> <place>` | Saves a saved note again, with a new lock |
 | `wallet disclose <store> <node> <place>` | Prints what shows someone else the note at that place |
 | `wallet report <store> <node>` | The same for every note held, one a line |
+| `wallet channel-secret <secret file> <lock file>` | For a payment through a hub: makes a secret to keep and its lock to give the payer |
+| `wallet channel-hold <channel file> <total> <amount> <lock file> <height> <payment file>` | Pays in a channel with that amount held under the lock: the receiver's with the secret, the payer's again from that block |
+| `wallet channel-claim <node> <channel file> <payment file> <secret file>` | After `channel-close` with such a payment: takes the held coins, showing the secret on the chain |
+| `wallet channel-shown <node> <lock file> <secret file>` | Needs no words: writes the lock's secret if the chain shows it |
+| `wallet channel-back <node> <channel file> <payment file>` | The payer's: takes held coins back from their block on, if they were not claimed |
 | `wallet check <node> <file> [address file]` | Needs no words: says whether the chain holds each disclosed payment |
 
-Each takes the words on standard input except `check`, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.
+Each takes the words on standard input except `check`, `channel-secret` and `channel-shown`, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.
 The fee is the fee of the transaction's shape and is printed before proving.
 
 A node named on the command line is tried again every 30 seconds while the link is down. Nodes tell each other

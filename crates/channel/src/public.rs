@@ -163,26 +163,27 @@ impl Channel {
         Some(tx)
     }
 
-    /// The held coins of the close `closed` taken by the receiver's `keys` with `secret`, which the chain then
+    /// The held coins of the close at `total` taken by the receiver's `keys` with `secret`, which the chain then
     /// shows: whoever held coins under the same lock for this receiver's payer reads it there.
     #[must_use]
-    pub fn claim(&self, closed: &Tx, held: &Held, secret: [u8; 32], keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
+    pub fn claim(&self, total: u64, held: &Held, secret: [u8; 32], keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
         let locked = Locked { height: held.height, other: self.payer(), secret: Ok(secret) };
-        self.taken(closed, held, 0, self.receiver, locked, keys, randomness)
+        self.taken(total, held, 0, self.receiver, locked, keys, randomness)
     }
 
-    /// The held coins of the close `closed` taken back by the payer's `keys`, from the lock's height on.
+    /// The held coins of the close at `total` taken back by the payer's `keys`, from the lock's height on.
     #[must_use]
-    pub fn back(&self, closed: &Tx, held: &Held, keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
+    pub fn back(&self, total: u64, held: &Held, keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
         let locked = Locked { height: held.height, other: self.receiver, secret: Err(held.lock) };
-        self.taken(closed, held, held.height, self.payer(), locked, keys, randomness)
+        self.taken(total, held, held.height, self.payer(), locked, keys, randomness)
     }
 
-    /// The transaction that spends the held output of `closed` to `to`, signed by `keys`.
+    /// The transaction that spends the held output of the close at `total` to `to`, signed by `keys`. A close's
+    /// ID does not cover its signatures, so either end knows it before the close is on the chain.
     #[allow(clippy::too_many_arguments)]
     fn taken(
         &self,
-        closed: &Tx,
+        total: u64,
         held: &Held,
         not_before: u64,
         to: TAddr,
@@ -192,7 +193,7 @@ impl Channel {
     ) -> Option<Tx> {
         let (key, other) = (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(keys));
         let input = TInput {
-            tx: closed.id(),
+            tx: self.close(total, Some(held))?.id(),
             index: 1,
             key,
             other,
@@ -289,26 +290,20 @@ mod tests {
         // The hub refuses Carol: she closes with what is held and takes it on the chain, which shows the secret.
         let closed = second.closed(0, Some(&to_carol), passed, &carol, [5; 32]).unwrap();
         assert!(spends(&second, &closed) && closed.t_outputs[1].value == 400_000);
-        let claim = second.claim(&closed, &to_carol, secret, &carol, [6; 32]).unwrap();
+        let claim = second.claim(0, &to_carol, secret, &carol, [6; 32]).unwrap();
         assert!(takes(&closed, &claim) && claim.t_outputs[0].t_addr == second.receiver);
         let shown = Tx::decode(&claim.encode()).unwrap().t_inputs[0].locked.as_ref().unwrap().secret.unwrap();
         // Alice refuses the hub: it closes and takes its coins with the secret it read there.
         let owed = first.closed(0, Some(&from_alice), held, &hub, [7; 32]).unwrap();
-        assert!(takes(&owed, &first.claim(&owed, &from_alice, shown, &hub, [8; 32]).unwrap()));
+        assert!(takes(&owed, &first.claim(0, &from_alice, shown, &hub, [8; 32]).unwrap()));
 
         // Invariants: no secret, no coins; the payer has them back from the lock's height and not before; and
         // neither end takes the other's way.
-        assert!(
-            !takes(&closed, &second.claim(&closed, &to_carol, [8; 32], &carol, [6; 32]).unwrap()),
-            "another secret"
-        );
-        assert!(
-            !takes(&closed, &second.claim(&closed, &to_carol, secret, &hub, [6; 32]).unwrap()),
-            "the payer's claim"
-        );
-        let mut back = second.back(&closed, &to_carol, &hub, [9; 32]).unwrap();
+        assert!(!takes(&closed, &second.claim(0, &to_carol, [8; 32], &carol, [6; 32]).unwrap()), "another secret");
+        assert!(!takes(&closed, &second.claim(0, &to_carol, secret, &hub, [6; 32]).unwrap()), "the payer's claim");
+        let mut back = second.back(0, &to_carol, &hub, [9; 32]).unwrap();
         assert!(takes(&closed, &back) && back.not_before == 2_900 && back.t_outputs[0].t_addr == second.payer());
-        assert!(!takes(&closed, &second.back(&closed, &to_carol, &carol, [9; 32]).unwrap()), "the receiver's refund");
+        assert!(!takes(&closed, &second.back(0, &to_carol, &carol, [9; 32]).unwrap()), "the receiver's refund");
         back.not_before -= 1;
         back.t_inputs[0].signature = keys::t_sign(&hub, &back.id(), [9; 32]);
         assert!(!takes(&closed, &back), "a block early");

@@ -17,7 +17,6 @@ tx = { version = "0.1.0", path = "../tx" }
 p3-flock = { version = "0.8.0", path = "../../vendor/plonky3/flock", features = ["parallel"] } # the binary-field prover, the coin's fork of Plonky3 (`vendor/plonky3`): the payment's circuit and its hidden proof; `parallel`: all cores
 p3-keccak = { version = "0.8.0", path = "../../vendor/plonky3/keccak" } # the same fork: the SHAKE256 its transcript is drawn from
 postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] } # the proof as wire bytes
-sha2 = { version = "=0.11.3", default-features = false } # SHA-512's compression, for the state a second commitment starts from
 getrandom = "=0.4.3" # the operating system's randomness, for what hides a proof's witness
 zeroize = "=1.9.2" # wipes the randomness that hides a proof
 

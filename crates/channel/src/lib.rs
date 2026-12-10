@@ -37,6 +37,8 @@ pub struct Channel {
     pub enroll_cm: Digest,
     /// `nk_cm` of the receiver's `nk`, made for this channel.
     pub nk_cm: Digest,
+    /// The note's second owner tag ([`owner2`]).
+    pub owner2: Digest,
     /// The second nullifier of the close, [`dummy`] of the receiver's `nk`: the payer cannot work it out.
     pub dummy: Digest,
     /// The locked note.
@@ -53,6 +55,8 @@ pub struct Payment {
     pub outputs: [Output; 2],
     /// The `inner` of the change, with which the receiver can prove the close.
     pub change: Digest,
+    /// The `inner2` of the change.
+    pub change2: Digest,
     /// The payer's, over the ID of the close.
     pub signature: [u8; T_SIGNATURE],
 }
@@ -61,6 +65,12 @@ pub struct Payment {
 #[must_use]
 pub fn owner(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, enroll_cm: &Digest) -> Digest {
     keys::owner_tag_of(ml_dsa, slh_dsa, nk_cm, enroll_cm, 0)
+}
+
+/// The second owner tag of a channel's note: the payer's keys and `keys::enroll2` with the receiver's `keys::nk2`.
+#[must_use]
+pub fn owner2(ml_dsa: &[u8; T_KEY], slh_dsa: &[u8; 64], nk2: Digest, enroll2: Digest) -> Digest {
+    keys::owner2(ml_dsa, slh_dsa, &[nk2, enroll2], 0)
 }
 
 /// The lock of a channel's note that goes back to `refund` at `height`.
@@ -81,21 +91,22 @@ pub fn dummy(nk: &Digest) -> Digest {
 }
 
 impl Channel {
-    /// The channel `output` opens, read with the receiver's `view` key: `None` unless it pays this channel's tag
-    /// a note under a channel's lock. Its value, its height and its depth in the chain are the caller's to judge.
+    /// The channel `output` opens, read with the receiver's `view` key: `None` unless it pays this channel's
+    /// tags, `enroll` being the payer's `keys::enroll_cm` and `keys::enroll2`, a note under a channel's lock. Its value, its height and its depth in the chain are the caller's to judge.
     #[must_use]
     pub fn opened(
         output: &Output,
         view: &MlKem1024KeyPair,
         ml_dsa: [u8; T_KEY],
         slh_dsa: [u8; 64],
-        enroll_cm: Digest,
+        [enroll_cm, enroll2]: [Digest; 2],
         nk: &Digest,
     ) -> Option<Channel> {
-        let nk_cm = keys::nk_cm(nk);
-        let (note, r) = note::receive(output, view, &owner(&ml_dsa, &slh_dsa, &nk_cm, &enroll_cm))?;
+        let (nk_cm, owner2) = (keys::nk_cm(nk), owner2(&ml_dsa, &slh_dsa, keys::nk2(nk), enroll2));
+        let (note, r) = note::receive(output, view, &owner(&ml_dsa, &slh_dsa, &nk_cm, &enroll_cm), &owner2)?;
         let locked = note.lock.as_ref().is_some_and(|held| *held == lock(held.height, held.refund));
-        (locked && note.value > 0).then_some(Channel { ml_dsa, slh_dsa, enroll_cm, nk_cm, dummy: dummy(nk), note, r })
+        let channel = Channel { ml_dsa, slh_dsa, enroll_cm, nk_cm, owner2, dummy: dummy(nk), note, r };
+        (locked && channel.note.value > 0).then_some(channel)
     }
 
     /// The close that pays `outputs` at `anchor`, without its proof.
@@ -134,15 +145,15 @@ impl Channel {
         let first = note::nullifier(&self.note, &[0; 64], &self.r);
         let coin = |value, index| Note { value, rho: note::rho(&first, index), memo: [0; MEMO], lock: None };
         let paid = note::send(&coin(total, 0), to, randomness[0]);
-        let (rest, change) = note::seal(&coin(self.rest(total)?, 1), change, randomness[1]);
+        let (rest, change, change2) = note::seal(&coin(self.rest(total)?, 1), change, randomness[1]);
         let tx = self.close(anchor, [paid, rest]);
         let signature = keys::sign(keys, &tx.id(), randomness[2]);
         let [paid, rest]: [Output; 2] = tx.outputs.try_into().ok()?;
-        Some(Payment { anchor, outputs: [paid, rest], change, signature })
+        Some(Payment { anchor, outputs: [paid, rest], change, change2, signature })
     }
 
     /// What `payment` brings the receiver's total to, the close it signs and the witness that proves it: `None`
-    /// unless the payer signed a close that pays the address of `view` and `to` that total and no more than the
+    /// unless the payer signed a close that pays the address `to`, whose view key is `view`, that total and no more than the
     /// rest in change. The receiver takes it only if the total is above the last and the anchor is a recent one.
     /// `position` and `path` are the channel note's under that anchor.
     #[must_use]
@@ -150,12 +161,13 @@ impl Channel {
         &self,
         payment: Payment,
         view: &MlKem1024KeyPair,
-        to: &Digest,
+        to: &Address,
         nk: &Zeroizing<Digest>,
         position: u64,
         path: [Digest; DEPTH],
     ) -> Option<(u64, Tx, spend::Witness)> {
-        let (note, r) = note::receive(&payment.outputs[0], view, to)?;
+        let (note, r) = note::receive(&payment.outputs[0], view, &to.owner, &to.owner2)?;
+        let (inner, inner2) = (note::inner(&to.owner, &r, None), note::inner2(&to.owner2, &r, None));
         let (total, tag) = (note.value, owner(&self.ml_dsa, &self.slh_dsa, &self.nk_cm, &self.enroll_cm));
         let tx = self.close(payment.anchor, payment.outputs);
         let input = |note: &Note, r: &Digest, position, path| spend::Input {
@@ -174,8 +186,8 @@ impl Channel {
             signature: payment.signature,
             inputs: vec![input(&self.note, &self.r, position, path), input(&filler(), &[0; 64], 0, [[0; 64]; DEPTH])],
             outputs: vec![
-                spend::Output { value: total, inner: note::inner(to, &r, None) },
-                spend::Output { value: self.rest(total)?, inner: payment.change },
+                spend::Output { value: total, inner, inner2 },
+                spend::Output { value: self.rest(total)?, inner: payment.change, inner2: payment.change2 },
             ],
         };
         (note.lock.is_none() && spend::holds(&tx, 0, &witness)).then_some((total, tx, witness))
@@ -188,9 +200,9 @@ impl Payment {
     pub fn encode(&self) -> Vec<u8> {
         let mut b = self.anchor.to_vec();
         for out in &self.outputs {
-            b.extend([&out.cm[..], out.kem.as_slice(), &out.sealed].concat());
+            b.extend([&out.cm[..], &out.cm2, out.kem.as_slice(), &out.sealed].concat());
         }
-        b.extend(self.change);
+        b.extend([self.change, self.change2].as_flattened());
         b.extend(self.signature);
         b
     }
@@ -200,7 +212,8 @@ impl Payment {
     pub fn decode(mut b: &[u8]) -> Option<Payment> {
         let anchor = *tx::take(&mut b)?;
         let outputs = [tx::output(&mut b)?, tx::output(&mut b)?];
-        let payment = Payment { anchor, outputs, change: *tx::take(&mut b)?, signature: *tx::take(&mut b)? };
+        let (change, change2) = (*tx::take(&mut b)?, *tx::take(&mut b)?);
+        let payment = Payment { anchor, outputs, change, change2, signature: *tx::take(&mut b)? };
         b.is_empty().then_some(payment)
     }
 }
@@ -219,18 +232,19 @@ mod tests {
     /// A channel of `VALUE` opened in a fresh tree: as the receiver reads it, with its anchor and path.
     fn open() -> (Channel, Digest, [Digest; DEPTH]) {
         let keys = keys::spend(&CHANNEL);
-        let ((ml_dsa, slh_dsa), enroll_cm) = (keys::public(&keys), keys::enroll_cm(&keys));
+        let ((ml_dsa, slh_dsa), enroll) = (keys::public(&keys), [keys::enroll_cm(&keys), keys::enroll2(&keys)]);
         let nk = keys::nk(&RECEIVER);
         let to = Address {
             kem: keys::view(&RECEIVER, 7).public_key().clone(),
-            owner: owner(&ml_dsa, &slh_dsa, &keys::nk_cm(&nk), &enroll_cm),
+            owner: owner(&ml_dsa, &slh_dsa, &keys::nk_cm(&nk), &enroll[0]),
+            owner2: owner2(&ml_dsa, &slh_dsa, keys::nk2(&nk), enroll[1]),
         };
         let lock = lock(LIFE, keys::address(&PAYER, 0).owner);
         let output = note::send(&Note { value: VALUE, rho: [9; 64], memo: [0; MEMO], lock: Some(lock) }, &to, [4; 32]);
         let mut tree = Tree::default();
         assert!(tree.append([5; 64]).is_some() && tree.append(output.cm).is_some());
         let channel =
-            Channel::opened(&output, &keys::view(&RECEIVER, 7), ml_dsa, slh_dsa, enroll_cm, &nk).expect("a channel");
+            Channel::opened(&output, &keys::view(&RECEIVER, 7), ml_dsa, slh_dsa, enroll, &nk).expect("a channel");
         (channel, tree.root(), tree.path())
     }
 
@@ -243,7 +257,7 @@ mod tests {
 
     /// What the receiver makes of `payment`, with `nk`.
     fn paid(channel: &Channel, payment: Payment, nk: &Seed, path: &[Digest; DEPTH]) -> Option<u64> {
-        let (view, to) = (keys::view(&RECEIVER, 1), keys::address(&RECEIVER, 1).owner);
+        let (view, to) = (keys::view(&RECEIVER, 1), keys::address(&RECEIVER, 1));
         channel.paid(payment, &view, &to, &keys::nk(nk), 1, *path).map(|(total, ..)| total)
     }
 
@@ -267,6 +281,7 @@ mod tests {
         assert_eq!(bent(|payment| payment.signature[9] ^= 1), None, "another signature");
         assert_eq!(bent(|payment| payment.anchor[0] ^= 1), None, "another anchor than the signed one");
         assert_eq!(bent(|payment| payment.change[0] ^= 1), None, "a change that is not the rest");
+        assert_eq!(bent(|payment| payment.change2[0] ^= 1), None, "nor under the second hash");
         assert_eq!(bent(|payment| payment.outputs.swap(0, 1)), None, "the outputs in another order");
         let other = channel.pay(
             &keys::spend(&PAYER),
@@ -291,8 +306,8 @@ mod tests {
         let (ml_dsa, slh_dsa) = keys::public(&keys);
         let first = note::nullifier(&channel.note, &nk, &channel.r);
         let coin = |value, index| Note { value, rho: note::rho(&first, index), memo: [0; MEMO], lock: None };
-        let (back, inner) = note::seal(&coin(VALUE - tx::fee_floor(2), 0), &me, [6; 32]);
-        let (nothing, none) = note::seal(&coin(0, 1), &me, [7; 32]);
+        let (back, inner, inner2) = note::seal(&coin(VALUE - tx::fee_floor(2), 0), &me, [6; 32]);
+        let (nothing, none, none2) = note::seal(&coin(0, 1), &me, [7; 32]);
         let mut tx = channel.close(anchor, [back, nothing]);
         tx.nullifiers[1] = dummy(&nk);
         for (not_before, holds) in [(LIFE - 1, false), (LIFE, true)] {
@@ -314,8 +329,8 @@ mod tests {
                 signature: keys::sign(&keys, &tx.id(), [8; 32]),
                 inputs: vec![input(&channel.note, tag, &channel.r, 1), input(&filler(), me.owner, &[0; 64], 0)],
                 outputs: vec![
-                    spend::Output { value: VALUE - tx::fee_floor(2), inner },
-                    spend::Output { value: 0, inner: none },
+                    spend::Output { value: VALUE - tx::fee_floor(2), inner, inner2 },
+                    spend::Output { value: 0, inner: none, inner2: none2 },
                 ],
             };
             assert_eq!(spend::holds(&tx, 0, &witness), holds, "at {not_before}");

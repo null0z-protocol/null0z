@@ -9,8 +9,8 @@
 //! funding"). It is not among the coinbase's outputs: every node makes it, a transparent coin at [`TREASURY`] that
 //! no transaction made ([`treasury`]), and the coinbase pays the rest.
 //!
-//! Wire format, little-endian: height u64 | outputs u8 | (value u64 | inner 64 | cm 64 | ML-KEM ciphertext 1,568 |
-//! sealed note 704) each.
+//! Wire format, little-endian: height u64 | outputs u8 | (value u64 | inner 64 | inner2 64 | cm 64 | cm2 64 |
+//! ML-KEM ciphertext 1,568 | sealed note 704) each.
 
 use hash::{Digest, Tag, hash};
 use keys::Address;
@@ -46,6 +46,8 @@ pub struct Reward {
     pub value: u64,
     /// `hash(inner, owner tag, r, lock)`: hides the owner, lets anyone recompute `cm`.
     pub inner: Digest,
+    /// The same of the second commitment, so anyone can recompute `cm2` too.
+    pub inner2: Digest,
     /// The note as it goes on chain, sealed to the miner.
     pub output: Output,
 }
@@ -65,10 +67,8 @@ impl Coinbase {
         let mut b = self.height.to_le_bytes().to_vec();
         b.push(u8::try_from(self.rewards.len()).unwrap_or(u8::MAX));
         for r in &self.rewards {
-            b.extend(
-                [&r.value.to_le_bytes()[..], &r.inner, &r.output.cm, r.output.kem.as_slice(), &r.output.sealed]
-                    .concat(),
-            );
+            b.extend([&r.value.to_le_bytes()[..], &r.inner, &r.inner2].concat());
+            b.extend([&r.output.cm[..], &r.output.cm2, r.output.kem.as_slice(), &r.output.sealed].concat());
         }
         b
     }
@@ -81,8 +81,8 @@ impl Coinbase {
         let count = tx::take::<1>(&mut b)?[0];
         let reward = |b: &mut &[u8]| {
             let value = u64::from_le_bytes(*tx::take(b)?);
-            let inner = *tx::take(b)?;
-            Some(Reward { value, inner, output: tx::output(b)? })
+            let (inner, inner2) = (*tx::take(b)?, *tx::take(b)?);
+            Some(Reward { value, inner, inner2, output: tx::output(b)? })
         };
         let rewards: Vec<Reward> = (0..count).map(|_| reward(&mut b)).collect::<Option<_>>()?;
         (b.is_empty() && rewards.len() <= OUTPUTS).then_some(Coinbase { height, rewards })
@@ -98,8 +98,8 @@ pub fn pay(height: u64, to: &[(Address, u64)], randomness: [u8; 32]) -> Coinbase
         .zip(0u32..)
         .map(|((address, value), index)| {
             let note = Note { value: *value, rho: rho(height, index), memo: [0; note::MEMO], lock: None };
-            let (output, inner) = note::seal(&note, address, randomness);
-            Reward { value: *value, inner, output }
+            let (output, inner, inner2) = note::seal(&note, address, randomness);
+            Reward { value: *value, inner, inner2, output }
         })
         .collect();
     Coinbase { height, rewards }
@@ -107,14 +107,16 @@ pub fn pay(height: u64, to: &[(Address, u64)], randomness: [u8; 32]) -> Coinbase
 
 /// Whether `coinbase` is valid in a block whose transactions pay `fees`: it pays exactly the miner's part of the
 /// subsidy (`money::reward`) plus the fees,
-/// every commitment opens to its public value and the height's `rho`, every sealed note has the standard size, and
+/// both commitments of every output open to its public value and the height's `rho`, every sealed note has the standard size, and
 /// there are at most `OUTPUTS` outputs.
 #[must_use]
 pub fn valid(coinbase: &Coinbase, fees: u64) -> bool {
     let due = money::reward(coinbase.height).checked_add(fees);
     let paid = coinbase.rewards.iter().try_fold(0u64, |sum, reward| sum.checked_add(reward.value));
     let opens = coinbase.rewards.iter().zip(0u32..).all(|(reward, index)| {
-        reward.output.cm == note::commitment(reward.value, &rho(coinbase.height, index), &reward.inner)
+        let rho = rho(coinbase.height, index);
+        reward.output.cm == note::commitment(reward.value, &rho, &reward.inner)
+            && reward.output.cm2 == note::commitment2(reward.value, &rho, &reward.inner2)
             && reward.output.sealed.len() == note::SEALED
     });
     coinbase.rewards.len() <= OUTPUTS && due.is_some() && paid == due && opens
@@ -175,6 +177,11 @@ mod tests {
         coinbase.rewards[0].value += 1;
         coinbase.rewards[1].value -= 1;
         assert!(!valid(&coinbase, 0), "the total still matches, but the commitments do not open");
+        // A second commitment to another value than the first's: a coin of one worth under each hash.
+        let mut coinbase = pay(HEIGHT, &[(miner(), subsidy(HEIGHT))], [1; 32]);
+        let reward = &mut coinbase.rewards[0];
+        reward.output.cm2 = note::commitment2(reward.value + 1, &rho(HEIGHT, 0), &reward.inner2);
+        assert!(!valid(&coinbase, 0));
     }
 
     #[test]
@@ -201,9 +208,11 @@ mod tests {
     #[test]
     fn the_miner_can_open_and_spend_it() {
         let coinbase = pay(HEIGHT, &[(miner(), subsidy(HEIGHT))], [1; 32]);
-        let (note, r) = note::receive(&coinbase.rewards[0].output, &keys::view(&MINER, 0), &miner().owner).unwrap();
+        let (to, reward) = (miner(), &coinbase.rewards[0]);
+        let (note, r) = note::receive(&reward.output, &keys::view(&MINER, 0), &to.owner, &to.owner2).unwrap();
         assert_eq!((note.value, note.rho), (subsidy(HEIGHT), rho(HEIGHT, 0)));
-        assert_eq!(note::inner(&miner().owner, &r, None), coinbase.rewards[0].inner);
+        assert_eq!(note::inner(&to.owner, &r, None), reward.inner);
+        assert_eq!(note::inner2(&to.owner2, &r, None), reward.inner2);
     }
 
     #[test]

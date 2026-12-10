@@ -3,10 +3,14 @@
 //! Commitments, nullifiers, owner tags, tree nodes and block IDs are all `hash(tag, parts)` (spec: "Cryptographic
 //! stack"). The tag is the cSHAKE customization string, so no two uses can stand in for each other ("Domain
 //! separation"), and each part is length-encoded, so `("a", "bc")` and `("ab", "c")` hash apart.
+//!
+//! Beside it stands [`second`], SHA-512 under a name: the hash of the shadow commitments, which hold if Keccak
+//! falls (spec: "Changing a primitive quickly").
 
 use cshake::CShake256;
 use cshake::digest::{ExtendableOutput, Update};
 use keccak::Keccak;
+use sha2::{Digest as _, Sha512};
 
 /// A 512-bit digest: only 512-bit outputs give category 5 collision resistance (spec: "Why 512-bit digests").
 pub type Digest = [u8; 64];
@@ -66,6 +70,21 @@ pub enum Tag {
     Treasury,
 }
 
+/// What a second hash is for: the shadow of a [`Tag`]'s use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Second {
+    /// `cm2`, an output's second commitment.
+    Cm,
+    /// `inner2`, its hidden half: the second owner tag, `r` and lock.
+    Inner,
+    /// `owner2`, an address's second owner tag.
+    Owner,
+    /// What `owner2` holds of the nullifier key.
+    Nk,
+    /// What `owner2` holds of the enroll secret.
+    Enroll,
+}
+
 /// Hashes `parts` under `tag`.
 #[must_use]
 pub fn hash(tag: Tag, parts: &[&[u8]]) -> Digest {
@@ -112,6 +131,41 @@ fn start(function: &[u8], tag: Tag) -> [u64; 25] {
     }
     Keccak::new().with_f1600(|f| f(&mut state));
     state
+}
+
+/// The second hash of `parts` under `name`: SHA-512 of a block that holds the name, then the parts end to end.
+/// No lengths are encoded, so every use gives parts of fixed lengths; the spend circuit hashes the same bytes.
+#[must_use]
+pub fn second(name: Second, parts: &[&[u8]]) -> Digest {
+    Sha512::digest([&[&named(name)[..]], parts].concat().concat()).into()
+}
+
+/// SHA-512's state once it has taken the block of `name`: where [`second`] goes on from, a constant of the spend
+/// circuit.
+#[must_use]
+pub fn second_start(name: Second) -> [u64; 8] {
+    #[rustfmt::skip]
+    let mut state = [
+        0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1,
+        0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179,
+    ];
+    sha2::block_api::compress512(&mut state, &[named(name)]);
+    state
+}
+
+/// The block [`second`] hashes first: the name, then zeros.
+#[rustfmt::skip]
+fn named(name: Second) -> [u8; 128] {
+    let name: &[u8] = match name {
+        Second::Cm     => b"cm2",
+        Second::Inner  => b"inner2",
+        Second::Owner  => b"owner2",
+        Second::Nk     => b"nk2",
+        Second::Enroll => b"enroll2",
+    };
+    let mut block = [0; 128];
+    block[..name.len()].copy_from_slice(name);
+    block
 }
 
 /// SHAKE128 (`rate` 168) or SHAKE256 (136): `input` taken in `rate` bytes a permutation, then given out for as long
@@ -278,6 +332,25 @@ mod tests {
             let out: Vec<u8> = state[..8].iter().flat_map(|lane| lane.to_le_bytes()).collect();
             assert_eq!(out, pair(tag, &a, &b));
         }
+    }
+
+    /// SHA-512 of the name's block and "abc", from Python's hashlib; and `second` goes on from `second_start`.
+    #[test]
+    fn second_is_sha512_under_a_name() {
+        assert_eq!(
+            hex(second(Second::Cm, &[b"a", b"bc"])),
+            "a0a2a7654931fe87ed2b5e653f3635a627bd7ebd4a6a1cfaed6cfba74d470e21\
+             b6db945b96760b60d0275aa9aa045576c79d0376cc9c679827c988f45b0deab6"
+        );
+        assert_ne!(second(Second::Cm, &[b"abc"]), second(Second::Inner, &[b"abc"]));
+        // One more block from the start: "abc", the padding's first bit, and 131 bytes as bits at the end.
+        let mut block = [0; 128];
+        block[..4].copy_from_slice(b"abc\x80");
+        block[126..].copy_from_slice(&(131u16 * 8).to_be_bytes());
+        let mut state = second_start(Second::Cm);
+        sha2::block_api::compress512(&mut state, &[block]);
+        let out: Vec<u8> = state.iter().flat_map(|word| word.to_be_bytes()).collect();
+        assert_eq!(out, second(Second::Cm, &[b"abc"]));
     }
 
     /// `hash` is `hash_start` with the encoded parts, the output length and the padding absorbed.

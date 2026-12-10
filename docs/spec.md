@@ -107,7 +107,8 @@ user's own device. There is no delegated or third-party proving.
   address its own tag; without it every subaddress would carry the same tag and be linkable. The SLH-DSA set is
   SLH-DSA-SHAKE-256s (smaller signatures than 256f, for the circuit).
 - Spend public keys never appear on chain, only inside hashes.
-- Address = ML-KEM encapsulation key (1,568 B) + owner tag (64 B) + checksum, about 1.6 KB, exchanged by QR code
+- Address = ML-KEM encapsulation key (1,568 B) + owner tag (64 B) + second owner tag (64 B, see "Changing a
+  primitive quickly") + checksum, about 1.7 KB, exchanged by QR code
   or payment link, with a 32-byte fingerprint shown for confirmation.
 
 Payment:
@@ -123,7 +124,7 @@ already needs the shared secret. Cost: one decapsulation per output per active a
 ## Transaction and spend circuit
 
 Public fields: version (2 B), anchor (64 B), `not_before` (8 B, see Swaps), reveal (32 B, see Swaps), nullifiers
-(64 B each), output commitments (64 B each), output ciphertexts (2,273 B each: ML-KEM 1,568 + sealed note 705),
+(64 B each), output commitments (64 B each), second commitments (64 B each), output ciphertexts (2,273 B each: ML-KEM 1,568 + sealed note 705),
 fee (8 B, public), transparent inputs and outputs (see Transparent pool), proof. The signature is a private witness
 and is never published. The transaction ID hashes every
 field but the proof, together with the network name, so a transaction is valid on one chain only. ML-DSA signs the
@@ -249,7 +250,21 @@ What is not, in order of what a break would cost:
    (b) between a break of SHAKE and the switch, proofs can be forged, and forged notes would carry good
    `cm2`; the weekly pool close and the turnstile bound that to the pool and show it, they do not undo it;
    (c) transparent addresses need the same, `t_addr2` beside `t_addr`.
-   In the binary prover's payment circuit; not in the coin's crates or its running prover.
+   **Built in the coin's crates 2026-12-10.** `hash::second` is SHA-512 of a 128-byte block holding the name
+   (`cm2`, `inner2`, `owner2`, `nk2`, `enroll2`), then the parts end to end, each of a fixed length.
+   `keys::owner2` is in every address (an address as text is 3,401 characters, 128 more); `note::seal` makes
+   `inner2` and `cm2`; every output carries `cm2` on the wire and in the transaction's ID; a coinbase output
+   publishes `inner2` beside `inner` and `coinbase::valid` opens both commitments to the public value;
+   `spend::holds` demands `cm2` of the same value and `rho`; the proof states `cm2` (8 more public words an
+   output) and a transaction whose `cm2` is to another value has no proof (tested by proving one).
+   `note::receive` refuses a note whose `cm2` is not to the receiver's own `owner2`: the proof takes `inner2`
+   from the payer, so only the receiver can tell. Such a note is not received at all (provisional): it could
+   be spent today, but a wallet that counted it would hold coins a break of SHAKE takes away.
+   What this does not cover: (d) a lock names its refund owner by the first tag alone, so under the second
+   chain a locked note keeps its owner's way out and loses its refund's. Locked notes are short-lived (swaps,
+   channels, savings renewed yearly), so a second refund tag can be added to notes made later without a gap;
+   (e) the pointer note of a saving gives the backup wallet the first owner tag only, so the backup cannot
+   check the saved note's `cm2`; (c) above, the transparent `t_addr2`, is still not built.
 2. **ML-KEM alone hides who is paid.** A break gives no coins but opens every payment ever recorded to its
    reader. The hedge is a second key agreement of another family beside it (NIST chose the code-based HQC in
    2025), both secrets hashed into the note key. Addresses grow by its key and each output by its ciphertext.
@@ -1306,4 +1321,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-09 | Pools turn over weekly and coins leave a pool only at its period's close, all requests settled together (the owner's idea; provisional) | A forgery then shows before any forged coin has left, instead of after the forger is paid. It tests a pool's sum, not a coin: a forgery up to the coins that did not move that week still fits |
 | 2026-12-09 | Moves between pools pay no fee, and miners earn 20,000 units a move, twice an ordinary fee, out of the subsidy, inside the 21 million (the owner's decision; the moves a block is paid for not chosen) | A fee every period is a cost of holding; without pay a miner has no reason to merge a move. The part unearned carries forward, so supply is unchanged and only the timing of a small part moves. Miners can earn it with moves of their own coins: wasteful, bounded, not inflation |
 | 2026-12-09 | The binary prover hides by a free random word beside every circuit word inside the witness, the side set by the word's top index bit, and a mask region of 2,048 words (`zero-knowledge-binary.md`; provisional, chosen without the owner) | A pad outside the circuit left the lincheck and the opened cells showing the witness. Measured on small instances: nothing outside in any section, under three conditions (first fold of 4 or more, instances of 8 leaves or more, three random words a mask word). Not proven, not reviewed. Cost: 75 to 80 KiB and twice the proving time |
+| 2026-12-10 | The shadow commitment is in the coin's own crates: `owner2` in every address, `cm2` in every output, on the wire, in the ID, in the coinbase and in the proof's statement; a note whose `cm2` is not to the receiver's `owner2` is not received (provisional, chosen without the owner) | It cannot be added after genesis: a note made without `cm2` has no second chain. It voids every earlier address, transaction and test chain |
 | 2026-12-10 | The coin is named Null0z, ticker NLZ (the owner) | The pages, the programs' names and the network's name still say "coin"; renaming the network's name changes every transaction ID, so it is done once, before any public network |

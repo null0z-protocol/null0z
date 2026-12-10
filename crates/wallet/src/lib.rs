@@ -148,9 +148,9 @@ pub struct Owned {
     pub nullifier: Digest,
 }
 
-/// What scanning needs, made once: each address's view key and owner tag, and `nk`.
+/// What scanning needs, made once: each address's view key and two owner tags, and `nk`.
 pub struct Viewer {
-    addresses: Vec<(MlKem1024KeyPair, Digest)>,
+    addresses: Vec<(MlKem1024KeyPair, Digest, Digest)>,
     nk: Zeroizing<Digest>,
 }
 
@@ -158,8 +158,8 @@ impl Viewer {
     /// Watches addresses `0..count` of `seed`.
     #[must_use]
     pub fn new(seed: &Seed, count: u32) -> Viewer {
-        let owners = keys::addresses(seed, 0..count).into_iter().map(|a| a.owner);
-        Viewer { addresses: (0..count).map(|i| keys::view(seed, i)).zip(owners).collect(), nk: keys::nk(seed) }
+        let watched = |(index, to): (u32, Address)| (keys::view(seed, index), to.owner, to.owner2);
+        Viewer { addresses: (0..).zip(keys::addresses(seed, 0..count)).map(watched).collect(), nk: keys::nk(seed) }
     }
 
     /// The wallet's notes among `outputs`, given with their tree positions. Each output costs one ML-KEM
@@ -168,8 +168,8 @@ impl Viewer {
     pub fn scan<'a>(&self, outputs: impl IntoIterator<Item = (u64, &'a Output)>) -> Vec<Owned> {
         let mut found = Vec::new();
         for (position, output) in outputs {
-            for (address, (view, owner)) in (0u32..).zip(&self.addresses) {
-                if let Some((note, r)) = note::receive(output, view, owner) {
+            for (address, (view, owner, owner2)) in (0u32..).zip(&self.addresses) {
+                if let Some((note, r)) = note::receive(output, view, owner, owner2) {
                     let nullifier = note::nullifier(&note, &self.nk, &r);
                     found.push(Owned { position, address, owner: *owner, note, r, nullifier });
                 }
@@ -191,7 +191,7 @@ impl Viewer {
         let value = u64::from_le_bytes(*tx::take(b)?);
         let (rho, r, owner) = (*tx::take(b)?, Zeroizing::new(*tx::take(b)?), *tx::take(b)?);
         let lock = note::lock_from(b.get(..note::LOCK)?)?;
-        let ours = self.addresses.iter().any(|(_, tag)| *tag == lock.refund);
+        let ours = self.addresses.iter().any(|(_, tag, _)| *tag == lock.refund);
         let note = Note { value, rho, memo: [0; note::MEMO], lock: Some(lock) };
         // A locked note's nullifier comes from `r`, whoever spends it: no `nk` goes in. Not so at value 0.
         let (cm, nullifier) = (note::commit(&note, &owner, &r), note::nullifier(&note, &r, &r));
@@ -324,7 +324,7 @@ impl Ledger {
     /// Whether `coin` was paid to this wallet: if not, another wallet saved it with this one as its backup.
     #[must_use]
     pub fn own(&self, coin: &Owned) -> bool {
-        self.viewer.addresses.iter().any(|(_, tag)| *tag == coin.owner)
+        self.viewer.addresses.iter().any(|(_, tag, _)| *tag == coin.owner)
     }
 
     /// The notes no transaction sent in the last `PENDING` blocks spends.
@@ -443,7 +443,7 @@ impl Ledger {
                     .viewer
                     .addresses
                     .iter()
-                    .position(|(_, tag)| Some(tag) == note.lock.as_ref().map(|lock| &lock.refund));
+                    .position(|(_, tag, _)| Some(tag) == note.lock.as_ref().map(|lock| &lock.refund));
                 Some(Owned { position, address: address?.try_into().ok()?, owner, note, r, nullifier })
             });
             pointed = self.viewer.saved(&found).pop();
@@ -689,8 +689,8 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
         .map(|((address, mut note), i)| {
             note.rho = rho(i);
             let value = note.value;
-            let (output, inner) = note::seal(&note, address, randomness);
-            (output, spend::Output { value, inner })
+            let (output, inner, inner2) = note::seal(&note, address, randomness);
+            (output, spend::Output { value, inner, inner2 })
         })
         .unzip();
     let tx = Tx {
@@ -798,7 +798,8 @@ fn saving(
     let lock = Lock { hash, height: height.saturating_add(SAVE), refund: backup.owner, with: LockHash::Sha256 };
     let saved = Note { value, rho: rhos[0], memo: [0; note::MEMO], lock: Some(lock.clone()) };
     let sealed = note::send(&saved, &own, randomness);
-    let (_, r) = note::receive(&sealed, &keys::view(seed, index), &own.owner).expect("sealed to this address");
+    let opened = note::receive(&sealed, &keys::view(seed, index), &own.owner, &own.owner2);
+    let (_, r) = opened.expect("sealed to this address");
     let lock = note::lock_bytes(Some(&lock));
     let opening = Zeroizing::new([POINTER, &value.to_le_bytes(), &rhos[0], &r[..], &own.owner, &lock].concat());
     let mut pointer = Note { value: 0, rho: rhos[1], memo: [0; note::MEMO], lock: None };
@@ -942,19 +943,20 @@ pub fn pay(seed: &Seed, coins: &[Public], to: Vec<TOutput>, fee: u64, height: u6
     (total(coins)? == out).then(|| funded(seed, coins, tx, randomness))
 }
 
-/// An address as text: `s`, then the ML-KEM key, the owner tag and a four-byte checksum in hex (3,273
+/// An address as text: `s`, then the ML-KEM key, the two owner tags and a four-byte checksum in hex (3,401
 /// characters: it is passed as a file or a QR code, not typed). Provisional.
 #[must_use]
 pub fn text(address: &Address) -> String {
-    coded('s', &[&address.kem.as_slice()[..], &address.owner].concat())
+    coded('s', &[&address.kem.as_slice()[..], &address.owner, &address.owner2].concat())
 }
 
 /// The address in `text`, or `None` if it is not one, its checksum fails or its key is not an ML-KEM key.
 #[must_use]
 pub fn parse(text: &str) -> Option<Address> {
-    let bytes = decoded('s', KEM + 64, text)?;
-    let kem = MlKem1024PublicKey::from(<[u8; KEM]>::try_from(&bytes[..KEM]).ok()?);
-    let address = Address { kem, owner: bytes[KEM..].try_into().ok()? };
+    let bytes = decoded('s', KEM + 128, text)?;
+    let b = &mut &bytes[..];
+    let kem = MlKem1024PublicKey::from(*tx::take::<KEM>(b)?);
+    let address = Address { kem, owner: *tx::take(b)?, owner2: *tx::take(b)? };
     mlkem1024::validate_public_key(&address.kem).then_some(address)
 }
 
@@ -1524,7 +1526,8 @@ mod tests {
         let address = keys::address(&SEED, 3);
         let long = super::text(&address);
         let parsed = parse(&long).unwrap();
-        assert_eq!((long.len(), parsed.kem.as_slice(), parsed.owner), (3273, address.kem.as_slice(), address.owner));
+        assert_eq!((long.len(), parsed.kem.as_slice(), parsed.owner), (3401, address.kem.as_slice(), address.owner));
+        assert_eq!(parsed.owner2, address.owner2);
         assert!(parse(&long.replacen("ab", "ac", 1)).is_none(), "one digit wrong");
         assert!(parse(&format!("t{}", &long[1..])).is_none(), "the other kind of address");
     }

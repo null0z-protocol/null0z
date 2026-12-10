@@ -515,6 +515,7 @@ version = "0.1.0"
 dependencies = [
  "cshake",
  "keccak",
+ "sha2",
 ]
 
 [[package]]
@@ -1380,7 +1381,6 @@ dependencies = [
  "p3-flock",
  "p3-keccak",
  "postcard",
- "sha2",
  "spend",
  "tree",
  "tx",

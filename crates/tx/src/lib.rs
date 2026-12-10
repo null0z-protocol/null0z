@@ -7,7 +7,7 @@
 //! or both. With no shielded part there is no proof, and the chain checks the amounts itself.
 //!
 //! Wire format, little-endian: version u16 | anchor 64 | `not_before` u64 | reveal 32 | inputs u8 | nullifiers 64
-//! each | outputs u8 | (cm 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | transparent inputs u16 | (transaction
+//! each | outputs u8 | (cm 64 | cm2 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | transparent inputs u16 | (transaction
 //! ID 64 | index u32 | ML-DSA-87 key 2,592 | other key's hash 64 | signature 4,627) each | transparent outputs u16 |
 //! (value u64 | `t_addr` 64) each | fee u64 | proof length u32 | proof.
 
@@ -21,7 +21,7 @@ use std::collections::HashSet;
 pub const VERSION: u16 = 1;
 /// The largest proof that still lets the largest transaction fit a block (spec: "Blocks").
 pub const MAX_PROOF: usize =
-    BLOCK - (2 + 64 + 8 + 32 + 1 + 16 * 64 + 1 + 16 * (64 + KEM + SEALED) + 2 + 2 + TRANSPARENT + 8 + 4);
+    BLOCK - (2 + 64 + 8 + 32 + 1 + 16 * 64 + 1 + 16 * (128 + KEM + SEALED) + 2 + 2 + TRANSPARENT + 8 + 4);
 /// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: a tenth of a block, so the
 /// shielded pool stays the main one. Provisional.
 pub const TRANSPARENT: usize = BLOCK / 10;
@@ -171,7 +171,7 @@ impl Tx {
         let mut parts: Vec<&[u8]> = vec![NETWORK, &version, &self.anchor, &not_before, &self.reveal, &counts];
         parts.extend(self.nullifiers.iter().map(|nf| &nf[..]));
         for out in &self.outputs {
-            parts.extend([&out.cm[..], out.kem.as_slice(), &out.sealed]);
+            parts.extend([&out.cm[..], &out.cm2, out.kem.as_slice(), &out.sealed]);
         }
         for (input, index) in self.t_inputs.iter().zip(&numbers) {
             parts.extend([&input.tx[..], index, &input.key, &input.other]);
@@ -209,7 +209,7 @@ impl Tx {
         self.nullifiers.iter().for_each(|nf| b.extend(nf));
         b.push(count(self.outputs.len()).to_le_bytes()[0]);
         for out in &self.outputs {
-            b.extend([&out.cm[..], out.kem.as_slice(), &out.sealed].concat());
+            b.extend([&out.cm[..], &out.cm2, out.kem.as_slice(), &out.sealed].concat());
         }
         b.extend(count(self.t_inputs.len()).to_le_bytes());
         for input in &self.t_inputs {
@@ -295,11 +295,11 @@ impl Tx {
     }
 }
 
-/// Reads one output (cm, ML-KEM ciphertext, sealed note) from the front of `b`.
+/// Reads one output (cm, cm2, ML-KEM ciphertext, sealed note) from the front of `b`.
 pub fn output(b: &mut &[u8]) -> Option<Output> {
-    let cm = *take(b)?;
+    let (cm, cm2) = (*take(b)?, *take(b)?);
     let kem = MlKem1024Ciphertext::from(*take::<KEM>(b)?);
-    Some(Output { cm, kem, sealed: take::<SEALED>(b)?.to_vec() })
+    Some(Output { cm, cm2, kem, sealed: take::<SEALED>(b)?.to_vec() })
 }
 
 fn t_input(b: &mut &[u8]) -> Option<TInput> {
@@ -399,7 +399,7 @@ mod tests {
     #[test]
     fn the_spec_size_holds() {
         let without_proof = tx().encode().len() - 4 - 100;
-        assert_eq!(without_proof, 2 + 64 + 8 + 32 + 1 + 2 * 64 + 1 + 2 * (64 + KEM + SEALED) + 2 + 2 + 8);
+        assert_eq!(without_proof, 2 + 64 + 8 + 32 + 1 + 2 * 64 + 1 + 2 * (128 + KEM + SEALED) + 2 + 2 + 8);
         assert_eq!(payment().encode().len(), 2 + 64 + 8 + 32 + 1 + 1 + 2 + 7_352 + 2 + 2 * 72 + 8 + 4);
     }
 

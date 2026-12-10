@@ -9,7 +9,7 @@
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
-use hash::{Digest, Tag, hash, pair};
+use hash::{Digest, Second, Tag, hash, pair, second};
 use keys::Address;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024KeyPair};
 use sha2::{Digest as _, Sha256};
@@ -62,6 +62,9 @@ pub enum LockHash {
 pub struct Output {
     /// The note commitment.
     pub cm: Digest,
+    /// The second commitment, to the same value and `rho` under SHA-512. Nothing reads it today: if SHAKE256
+    /// falls, a later proof version opens it instead of `cm` (spec: "Changing a primitive quickly").
+    pub cm2: Digest,
     /// The ML-KEM-1024 ciphertext that carries the shared secret.
     pub kem: MlKem1024Ciphertext,
     /// The note, AES-256-GCM encrypted.
@@ -75,28 +78,39 @@ pub fn send(note: &Note, to: &Address, randomness: [u8; 32]) -> Output {
     seal(note, to, randomness).0
 }
 
-/// [`send`], also returning the note's `inner`: what a coinbase publishes so anyone can check its value.
+/// [`send`], also returning the note's `inner` and `inner2`: what a coinbase publishes so anyone can check its
+/// value, and what a spend's proof is given.
 ///
 /// # Panics
 /// Never: AES-GCM refuses only plaintexts over 64 GB.
 #[must_use]
-pub fn seal(note: &Note, to: &Address, randomness: [u8; 32]) -> (Output, Digest) {
+pub fn seal(note: &Note, to: &Address, randomness: [u8; 32]) -> (Output, Digest, Digest) {
     let seed = Zeroizing::new(hash(Tag::Enc, &[b"kem", &randomness, &note.rho]));
     let (kem, secret) = mlkem1024::encapsulate(&to.kem, std::array::from_fn(|i| seed[i]));
     let (cipher, nonce, r) = derive(&Zeroizing::new(secret));
     let sealed = cipher.encrypt(&nonce, plain(note).as_slice()).expect("a note is far below the GCM limit");
-    let inner = inner(&to.owner, &r, note.lock.as_ref());
-    (Output { cm: commitment(note.value, &note.rho, &inner), kem, sealed }, inner)
+    let (inner, inner2) = (inner(&to.owner, &r, note.lock.as_ref()), inner2(&to.owner2, &r, note.lock.as_ref()));
+    let (cm, cm2) = (commitment(note.value, &note.rho, &inner), commitment2(note.value, &note.rho, &inner2));
+    (Output { cm, cm2, kem, sealed }, inner, inner2)
 }
 
-/// Opens `output` with the view key of the address whose owner tag is `owner`. `None` if the note is not ours.
+/// Opens `output` with the view key of the address whose owner tags are `owner` and `owner2`. `None` if the note
+/// is not ours, or if its second commitment is not to our second tag: the proof holds `cm2` to the note's value
+/// and `rho` but takes `inner2` from the payer, so only the receiver can tell that it was made honestly, and a
+/// note without it would be lost if SHAKE256 fell.
 /// Returns the note and its randomness `r`, the rest of the opening the spend proof needs.
 #[must_use]
-pub fn receive(output: &Output, view: &MlKem1024KeyPair, owner: &Digest) -> Option<(Note, Zeroizing<Digest>)> {
+pub fn receive(
+    output: &Output,
+    view: &MlKem1024KeyPair,
+    owner: &Digest,
+    owner2: &Digest,
+) -> Option<(Note, Zeroizing<Digest>)> {
     let secret = Zeroizing::new(mlkem1024::decapsulate(view.private_key(), &output.kem));
     let (cipher, nonce, r) = derive(&secret);
     let note = read(&Zeroizing::new(cipher.decrypt(&nonce, output.sealed.as_slice()).ok()?))?;
-    (commit(&note, owner, &r) == output.cm).then_some((note, r))
+    let second = commitment2(note.value, &note.rho, &inner2(owner2, &r, note.lock.as_ref()));
+    (commit(&note, owner, &r) == output.cm && second == output.cm2).then_some((note, r))
 }
 
 /// The nullifier that marks `note` spent. A plain note's comes from the owner's `nk`, so only the owner can tell
@@ -160,6 +174,18 @@ pub fn commitment(value: u64, rho: &Digest, inner: &Digest) -> Digest {
 #[must_use]
 pub fn inner(owner: &Digest, r: &Digest, lock: Option<&Lock>) -> Digest {
     hash(Tag::Inner, &[owner, r, &lock_bytes(lock)])
+}
+
+/// `cm2 = second(cm2, value, rho, inner2)`: the commitment again under SHA-512.
+#[must_use]
+pub fn commitment2(value: u64, rho: &Digest, inner2: &Digest) -> Digest {
+    second(Second::Cm, &[&value.to_le_bytes(), rho, inner2])
+}
+
+/// `inner2 = second(inner2, second owner tag, r, lock)`: `inner` again under SHA-512.
+#[must_use]
+pub fn inner2(owner2: &Digest, r: &Digest, lock: Option<&Lock>) -> Digest {
+    second(Second::Inner, &[owner2, r, &lock_bytes(lock)])
 }
 
 impl std::fmt::Debug for Note {
@@ -248,7 +274,7 @@ mod tests {
         let to = keys::address(&BOB, 0);
         for n in [note(), locked()] {
             let output = send(&n, &to, [4; 32]);
-            let (opened, _) = receive(&output, &keys::view(&BOB, 0), &to.owner).unwrap();
+            let (opened, _) = receive(&output, &keys::view(&BOB, 0), &to.owner, &to.owner2).unwrap();
             assert_eq!(opened, n);
         }
     }
@@ -257,8 +283,9 @@ mod tests {
     fn nobody_else_does() {
         let output = send(&note(), &keys::address(&BOB, 0), [4; 32]);
         let alice = keys::address(&ALICE, 0);
-        assert!(receive(&output, &keys::view(&ALICE, 0), &alice.owner).is_none());
-        assert!(receive(&output, &keys::view(&BOB, 1), &keys::address(&BOB, 1).owner).is_none());
+        assert!(receive(&output, &keys::view(&ALICE, 0), &alice.owner, &alice.owner2).is_none());
+        let other = keys::address(&BOB, 1);
+        assert!(receive(&output, &keys::view(&BOB, 1), &other.owner, &other.owner2).is_none());
     }
 
     #[test]
@@ -266,7 +293,26 @@ mod tests {
         let mut to = keys::address(&BOB, 0);
         to.owner = keys::address(&ALICE, 0).owner;
         let output = send(&note(), &to, [4; 32]);
-        assert!(receive(&output, &keys::view(&BOB, 0), &keys::address(&BOB, 0).owner).is_none());
+        let bob = keys::address(&BOB, 0);
+        assert!(receive(&output, &keys::view(&BOB, 0), &bob.owner, &bob.owner2).is_none());
+    }
+
+    /// `cm2` is SHA-512 of the name's block, the value, `rho` and `inner2` (value from Python's hashlib), and a
+    /// note whose second commitment is to another's second tag is not received.
+    #[test]
+    fn the_second_commitment_is_checked_by_the_receiver() {
+        assert_eq!(
+            commitment2(12_345, &[7; 64], &[9; 64])[..16],
+            [0x13, 0x04, 0x56, 0x91, 0xa3, 0xbe, 0x0b, 0xe4, 0x5f, 0x14, 0xb2, 0x18, 0x9c, 0x2b, 0xde, 0x8c]
+        );
+        let bob = keys::address(&BOB, 0);
+        let (output, _, inner2) = seal(&note(), &bob, [4; 32]);
+        assert_eq!(output.cm2, commitment2(12_345, &note().rho, &inner2));
+        let mut to = bob.clone();
+        to.owner2 = keys::address(&ALICE, 0).owner2;
+        let output = send(&note(), &to, [4; 32]);
+        assert!(receive(&output, &keys::view(&BOB, 0), &bob.owner, &bob.owner2).is_none());
+        assert_ne!(commitment2(1, &[7; 64], &[9; 64]), commitment(1, &[7; 64], &[9; 64]));
     }
 
     #[test]
@@ -282,6 +328,7 @@ mod tests {
     fn output_is_the_size_the_spec_counts() {
         let output = send(&note(), &keys::address(&BOB, 0), [4; 32]);
         assert_eq!(output.kem.as_slice().len() + output.sealed.len(), 1_568 + 8 + 64 + MEMO + LOCK + 16);
+        assert_eq!(output.cm.len() + output.cm2.len(), 128);
     }
 
     #[test]
@@ -329,7 +376,7 @@ mod tests {
         if let Some(lock) = n.lock.as_mut() {
             lock.with = LockHash::Keccak256;
         }
-        let (opened, _) = receive(&send(&n, &to, [4; 32]), &keys::view(&BOB, 0), &to.owner).unwrap();
+        let (opened, _) = receive(&send(&n, &to, [4; 32]), &keys::view(&BOB, 0), &to.owner, &to.owner2).unwrap();
         assert_eq!(opened.lock.as_ref().map(|l| l.with), Some(LockHash::Keccak256));
     }
 

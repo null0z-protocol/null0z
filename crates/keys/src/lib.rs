@@ -7,7 +7,7 @@
 //! spend keys, so a transparent payment says nothing about the wallet's notes. Not here yet: signing transparent
 //! spends with SLH-DSA, which a consensus height turns on if ML-DSA is ever broken.
 
-use hash::{Digest, Tag, hash, shake};
+use hash::{Digest, Second, Tag, hash, second, shake};
 use libcrux_ml_dsa::ml_dsa_87::{self, MLDSA87KeyPair, MLDSA87Signature, MLDSA87VerificationKey};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
 use slh_dsa::{Shake256s, SigningKey, VerifyingKey};
@@ -44,6 +44,8 @@ pub struct Address {
     pub kem: MlKem1024PublicKey,
     /// Binds both spend keys, `nk` and the address index (see [`owner_tag`]).
     pub owner: Digest,
+    /// The same under the second hash (see [`owner2`]): what the note's second commitment is made to.
+    pub owner2: Digest,
 }
 
 /// The spend key pairs.
@@ -80,10 +82,11 @@ pub fn address(seed: &Seed, index: u32) -> Address {
 #[must_use]
 pub fn addresses(seed: &Seed, indices: impl IntoIterator<Item = u32>) -> Vec<Address> {
     let (keys, nk) = (spend(seed), nk(seed));
-    let ((ml_dsa, slh_dsa), enroll_cm) = (public(&keys), enroll_cm(&keys));
+    let ((ml_dsa, slh_dsa), enroll_cm, seconds) = (public(&keys), enroll_cm(&keys), [nk2(&nk), enroll2(&keys)]);
     let address = |index| Address {
         kem: view(seed, index).public_key().clone(),
         owner: owner_tag(&ml_dsa, &slh_dsa, &nk, &enroll_cm, index),
+        owner2: owner2(&ml_dsa, &slh_dsa, &seconds, index),
     };
     indices.into_iter().map(address).collect()
 }
@@ -120,6 +123,26 @@ pub fn owner_tag(ml_dsa: &[u8], slh_dsa: &[u8], nk: &Digest, enroll_cm: &Digest,
 #[must_use]
 pub fn owner_tag_of(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, enroll_cm: &Digest, index: u32) -> Digest {
     hash(Tag::Owner, &[ml_dsa, slh_dsa, nk_cm, &index.to_le_bytes(), enroll_cm])
+}
+
+/// `second(nk2, nk)`: what a second owner tag holds of the nullifier key.
+#[must_use]
+pub fn nk2(nk: &Digest) -> Digest {
+    second(Second::Nk, &[nk])
+}
+
+/// `second(enroll2, s)` of the enroll secret of `keys`: what a second owner tag holds of it.
+#[must_use]
+pub fn enroll2(keys: &Spend) -> Digest {
+    second(Second::Enroll, &[&keys.enroll[..]])
+}
+
+/// `second(owner2, ML-DSA key, SLH-DSA key, nk2, index, enroll2)`, `seconds` being [`nk2`] and [`enroll2`]: the
+/// owner tag again with no Keccak in it. Notes commit to it beside the first (`note::commitment2`), so that if
+/// SHAKE256 falls a later proof version can open that chain alone (spec: "Changing a primitive quickly").
+#[must_use]
+pub fn owner2(ml_dsa: &[u8; T_KEY], slh_dsa: &[u8; 64], seconds: &[Digest; 2], index: u32) -> Digest {
+    second(Second::Owner, &[ml_dsa, slh_dsa, &seconds[0], &index.to_le_bytes(), &seconds[1]])
 }
 
 /// Signs transaction `id` with the shielded spend key, for the spend proof to check. `randomness` must be fresh.
@@ -306,10 +329,27 @@ mod tests {
         assert_ne!(t_address(&one), before);
     }
 
+    /// The second owner tag binds what the first does: another key, `nk`, index or enroll secret is another tag.
+    #[test]
+    fn the_second_owner_tag_binds_keys_nk_index_and_enroll_secret() {
+        let (keys, nk) = (spend(&SEED), nk(&SEED));
+        let ((ml_dsa, slh_dsa), seconds) = (public(&keys), [nk2(&nk), enroll2(&keys)]);
+        let own = address(&SEED, 0).owner2;
+        assert_eq!(own, owner2(&ml_dsa, &slh_dsa, &seconds, 0));
+        assert_ne!(own, address(&SEED, 0).owner);
+        assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &seconds, 1));
+        assert_ne!(own, owner2(&ml_dsa, &[0; 64], &seconds, 0));
+        assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &[nk2(&[0; 64]), seconds[1]], 0));
+        assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &[seconds[0], [0; 64]], 0));
+        let other = public(&transparent(&SEED, 0)).0;
+        assert_ne!(own, owner2(&other, &slh_dsa, &seconds, 0));
+    }
+
     #[test]
     fn addresses_share_nothing_public() {
         let (a, b) = (address(&SEED, 0), address(&SEED, 1));
         assert_ne!(a.owner, b.owner);
+        assert_ne!(a.owner2, b.owner2);
         assert_ne!(a.kem.as_slice(), b.kem.as_slice());
     }
 

@@ -1,11 +1,9 @@
 //! A payment's proof by the binary-field prover (spec: "Transaction and spend circuit", "Scalability"): the whole
 //! spend statement, the ML-DSA signature over the transaction's id included, over `GF(2)` with the coin's fork of
-//! Plonky3's Flock (`vendor/plonky3`), hidden by a mask.
-//!
-//! Not yet in the statement: each output's second commitment, which the coin's
-//! own crates do not make yet, so the circuit works one out and nothing reads it.
+//! Plonky3's Flock (`vendor/plonky3`), hidden by a mask. Each output's second commitment is in the statement:
+//! the circuit works it out under SHA-512 from the value and `rho` of the first.
 
-use hash::{Tag, hash_start, pair_start};
+use hash::{Second, Tag, hash_start, pair_start, second_start};
 use p3_flock::gadgets::blind::{self, Blind};
 use p3_flock::gadgets::payment::{self, Input, Output, Payment, Starts};
 use p3_flock::{Batch, Circuit, FlockChallenger, FlockConfig, Link, PublicPorts, Wiring, hidden};
@@ -26,8 +24,6 @@ const RATE: usize = 4;
 const FOLD: usize = 5;
 /// What a pair's 128 bytes are padded with inside the rate: cSHAKE's `04` after them and `80` in the last byte.
 const PAD: u64 = 0x8000_0000_0000_0004;
-/// The name of a second commitment.
-const SHADOW: &[u8] = b"cm2";
 
 /// A digest as the circuit's words: eight lanes, little-endian.
 fn lanes<const N: usize>(bytes: &[u8]) -> [u64; N] {
@@ -41,21 +37,13 @@ fn starts() -> Starts {
         state[16] ^= PAD;
         state
     };
-    #[rustfmt::skip]
-    let mut shadow = [
-        0x6a09_e667_f3bc_c908, 0xbb67_ae85_84ca_a73b, 0x3c6e_f372_fe94_f82b, 0xa54f_f53a_5f1d_36f1,
-        0x510e_527f_ade6_82d1, 0x9b05_688c_2b3e_6c1f, 0x1f83_d9ab_fb41_bd6b, 0x5be0_cd19_137e_2179,
-    ];
-    let mut block = [0; 128];
-    block[..SHADOW.len()].copy_from_slice(SHADOW);
-    sha2::block_api::compress512(&mut shadow, &[block]);
     Starts {
         node: pair(Tag::Node),
         nf: pair(Tag::Nf),
         dummy: pair(Tag::Dummy),
         hashes: [Tag::NkCm, Tag::Owner, Tag::Inner, Tag::Cm, Tag::Rho].map(hash_start),
         moved: [0; 25], // a move's alone, which is not a payment's circuit
-        shadow,
+        shadow: second_start(Second::Cm),
     }
 }
 
@@ -75,19 +63,21 @@ fn sponge() -> FlockChallenger {
 /// payments weighs the links once for them all (`docs/recursion.md`, "The settlings").
 fn shape<const N: usize>(circuit: &Circuit, log_bits: usize) -> Wiring {
     let at = payment::statement::<N>(circuit);
-    let digests = [at.root].into_iter().chain(at.nullifiers).chain(at.commitments).chain(at.id);
+    let digests = [at.root].into_iter().chain(at.nullifiers).chain(at.commitments).chain(at.shadows).chain(at.id);
     let words = digests.flatten().chain(at.amounts).chain(at.locks);
     let mut links = payment::links::<N>(circuit, 0, &starts());
     links.extend(words.map(|word| Link::fixed((0, word), 0)));
     Wiring::new(0, links).padded(circuit, log_bits)
 }
 
-/// What `tx` makes public of a payment: the anchor, the nullifiers, the commitments, the id, the transparent
-/// values and the fee, the two hashes of `reveal` and `not_before`.
+/// What `tx` makes public of a payment: the anchor, the nullifiers, the commitments, the second commitments, the
+/// id, the transparent values and the fee, the two hashes of `reveal` and `not_before`.
 fn stated(tx: &Tx, t_in: u64) -> Vec<u64> {
     let reveal = [note::LockHash::Sha256, note::LockHash::Keccak256].map(|with| note::locked_by(with, &tx.reveal));
     let digests = [tx.anchor].into_iter().chain(tx.nullifiers.iter().copied());
-    let digests = digests.chain(tx.outputs.iter().map(|output| output.cm)).chain([tx.id()]);
+    let outputs = || tx.outputs.iter();
+    let digests = digests.chain(outputs().map(|output| output.cm)).chain(outputs().map(|output| output.cm2));
+    let digests = digests.chain([tx.id()]);
     let amounts = [t_in, tx.t_out(), tx.fee];
     let locks = reveal.iter().flat_map(|hash| lanes::<4>(hash)).chain([tx.not_before]);
     digests.flat_map(|digest| lanes::<8>(&digest)).chain(amounts).chain(locks).collect()
@@ -117,7 +107,7 @@ fn payment<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Opti
             siblings: input.path.iter().map(|sibling| lanes(sibling)).collect(),
         }
     };
-    let output = |output: &spend::Output| Output { inner: output.inner, inner2: [0; 64], value: output.value };
+    let output = |output: &spend::Output| Output { inner: output.inner, inner2: output.inner2, value: output.value };
     let reveal =
         [note::LockHash::Sha256, note::LockHash::Keccak256].map(|with| lanes(&note::locked_by(with, &tx.reveal)));
     Some(Payment {
@@ -241,7 +231,8 @@ mod tests {
         let (ml_dsa, slh_dsa) = keys::public(&keys);
         let enroll_cm = keys::enroll_cm(&keys);
         let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, &enroll_cm, 0);
-        let to = keys::Address { kem: keys::view(&seed, 0).public_key().clone(), owner };
+        let owner2 = keys::owner2(&ml_dsa, &slh_dsa, &[keys::nk2(&nk), keys::enroll2(&keys)], 0);
+        let to = keys::Address { kem: keys::view(&seed, 0).public_key().clone(), owner, owner2 };
         let byte = |i: usize| u8::try_from(i).unwrap();
         let value = |i: usize| if i == 0 { 70 } else { 30 };
         let coin = |i: usize| Note { value: value(i), rho: [100 + byte(i); 64], memo: [0; MEMO], lock: None };
@@ -257,7 +248,7 @@ mod tests {
             let rho = note::rho(&nullifiers[0], u32::from(byte(i)));
             note::seal(&Note { value: made(i), rho, memo: [0; MEMO], lock: None }, &to, [3; 32])
         };
-        let (outputs, inners): (Vec<_>, Vec<_>) = (0..notes).map(seal).unzip();
+        let (outputs, inners, seconds): (Vec<_>, Vec<_>, Vec<_>) = (0..notes).map(seal).collect();
         let tx = Tx {
             version: tx::VERSION,
             anchor: tree.root(),
@@ -280,8 +271,8 @@ mod tests {
             index: 0,
         };
         let inputs = (0..notes).map(input).collect();
-        let outputs =
-            inners.into_iter().enumerate().map(|(i, inner)| spend::Output { value: made(i), inner }).collect();
+        let output = |(i, (inner, inner2))| spend::Output { value: made(i), inner, inner2 };
+        let outputs = inners.into_iter().zip(seconds).enumerate().map(output).collect();
         (tx, spend::Witness { ml_dsa, slh_dsa, enroll_cm, nk, signature, inputs, outputs })
     }
 
@@ -476,6 +467,9 @@ mod tests {
         tx.outputs[0].cm[9] ^= 1;
         assert!(!checks(&tx, 0));
         tx.outputs[0].cm[9] ^= 1;
+        tx.outputs[1].cm2[9] ^= 1;
+        assert!(!checks(&tx, 0));
+        tx.outputs[1].cm2[9] ^= 1;
         tx.fee += 1;
         assert!(!checks(&tx, 0));
         tx.fee -= 1;
@@ -518,6 +512,19 @@ mod tests {
         eprintln!("FUZZ {} spoiled proofs refused in {:?}", 4 * rounds, time.elapsed());
         tx.proof = good;
         assert!(checks(&tx, 0));
+    }
+
+    /// The circuit holds the second commitment to the first's value and `rho` by itself: a transaction that
+    /// states another, signed for and all, has no proof, though the prover is handed the witness unjudged.
+    #[test]
+    fn a_second_commitment_to_another_value_has_no_proof() {
+        let (mut tx, mut witness) = spent(2);
+        let rho = note::rho(&tx.nullifiers[0], 0);
+        tx.outputs[0].cm2 = note::commitment2(66, &rho, &witness.outputs[0].inner2);
+        witness.signature = keys::sign(&keys::spend(&[1; 32]), &tx.id(), [5; 32]);
+        assert!(!spend::holds(&tx, 0, &witness));
+        tx.proof = proven::<2>(&tx, 0, &witness).unwrap_or_default();
+        assert!(!checks(&tx, 0));
     }
 
     #[test]

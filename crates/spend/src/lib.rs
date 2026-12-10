@@ -32,6 +32,8 @@ pub struct Output {
     pub value: u64,
     /// The hidden half of the commitment: owner tag, `r` and lock.
     pub inner: Digest,
+    /// The hidden half of the second commitment, which the proof takes as given: the receiver checks it.
+    pub inner2: Digest,
 }
 
 /// Everything the prover knows and the chain never sees. One wallet spends every input, so its keys and its
@@ -63,7 +65,10 @@ pub fn holds(tx: &Tx, t_in: u64, witness: &Witness) -> bool {
         && tx.nullifiers.iter().zip(&witness.inputs).all(|(nf, input)| input.spends(tx, witness, nf));
     let outputs = tx.outputs.len() == witness.outputs.len()
         && (0..).zip(&tx.outputs).zip(&witness.outputs).all(|((i, on_chain), output)| {
-            on_chain.cm == note::commitment(output.value, &note::rho(first, i), &output.inner)
+            let rho = note::rho(first, i);
+            // One value and one `rho` under both hashes: no coin exists under one that does not under the other.
+            on_chain.cm == note::commitment(output.value, &rho, &output.inner)
+                && on_chain.cm2 == note::commitment2(output.value, &rho, &output.inner2)
         });
     // Sums of at most 16 values of 64 bits each: in 128 bits nothing wraps, which the circuit shows with carries.
     let total = |values: &mut dyn Iterator<Item = u64>| values.map(u128::from).sum::<u128>();
@@ -108,7 +113,8 @@ mod tests {
         let (keys, nk) = (keys::spend(seed), keys::nk(seed));
         let (ml_dsa, slh_dsa) = keys::public(&keys);
         let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, &keys::enroll_cm(&keys), 0);
-        (keys, nk, Address { kem: keys::view(seed, 0).public_key().clone(), owner })
+        let owner2 = keys::owner2(&ml_dsa, &slh_dsa, &[keys::nk2(&nk), keys::enroll2(&keys)], 0);
+        (keys, nk, Address { kem: keys::view(seed, 0).public_key().clone(), owner, owner2 })
     }
 
     fn coin(value: u64, rho: u8, lock: Option<Lock>) -> Note {
@@ -147,7 +153,7 @@ mod tests {
             let note = Note { value, rho: note::rho(&nullifiers[0], i), memo: [0; MEMO], lock: None };
             note::seal(&note, &to, [3; 32])
         };
-        let (outputs, inners): (Vec<_>, Vec<_>) = values.iter().zip(0..).map(seal).unzip();
+        let (outputs, inners, seconds): (Vec<_>, Vec<_>, Vec<_>) = values.iter().zip(0..).map(seal).collect();
         let mut tx = Tx {
             version: tx::VERSION,
             anchor: tree.root(),
@@ -171,7 +177,8 @@ mod tests {
             index: 0,
         };
         let inputs = coins.iter().enumerate().map(input).collect();
-        let outputs = values.iter().zip(inners).map(|(&value, inner)| Output { value, inner }).collect();
+        let made = |((&value, inner), inner2)| Output { value, inner, inner2 };
+        let outputs = values.iter().zip(inners).zip(seconds).map(made).collect();
         (tx, Witness { ml_dsa, slh_dsa, enroll_cm: keys::enroll_cm(&keys), nk, signature, inputs, outputs })
     }
 
@@ -202,6 +209,20 @@ mod tests {
         assert!(holds(&tx, 0, &witness), "a dummy's path is not looked at");
         witness.outputs[0].value = 9;
         assert!(!holds(&tx, 0, &witness), "an output's value is the committed one");
+    }
+
+    #[test]
+    fn the_second_commitment_is_to_the_same_note() {
+        let me = wallet(&ME).2.owner;
+        let coins = [(coin(70, 1, None), me), (coin(30, 2, None), me)];
+        let (mut tx, mut witness) = spend(&ME, &coins, &[60, 40], |_| ());
+        assert!(holds(&tx, 0, &witness));
+        witness.outputs[0].inner2[0] ^= 1;
+        assert!(!holds(&tx, 0, &witness), "another `inner2` than the one committed to");
+        // A second commitment to another value, signed for: the first still opens, the statement does not hold.
+        tx.outputs[0].cm2 = note::commitment2(61, &note::rho(&tx.nullifiers[0], 0), &witness.outputs[0].inner2);
+        witness.signature = keys::sign(&wallet(&ME).0, &tx.id(), [5; 32]);
+        assert!(!holds(&tx, 0, &witness), "60 under one hash and 61 under the other");
     }
 
     #[test]

@@ -1000,6 +1000,10 @@ mod tests {
         let blocks = mine(2);
         let ((a, a_at), (b, b_at), (c, _)) =
             (node("wraps-a", &blocks), node("wraps-b", &blocks), node("wraps-c", &blocks));
+        // Stamped before the nodes meet: a stamp can take seconds, in which the last would find the first and
+        // hand the transaction on to it.
+        let tx = payment(&a);
+        let nonce = mempool::stamp(&tx);
         joined(&b, a_at, &b, 2);
         joined(&c, b_at, &c, 2);
         // Each node says its key and its peers' keys, so the first knows the way on from the second.
@@ -1017,8 +1021,7 @@ mod tests {
         let keys = [a.route.public(), b.route.public(), c.route.public()];
         assert_eq!(ways[0], [keys[0]]);
         assert!(ways[1][0] == keys[1] && ways[1][1..].contains(&keys[2]), "the second node's peers are named");
-        let tx = payment(&a);
-        let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), mempool::stamp(&tx)).encode();
+        let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce).encode();
         seal.send(&mut stream, &Message::Packet(route::wrap(&keys, &stem, || [5; 32]).unwrap()).encode()).unwrap();
         // The last reads it and takes it; the two that handed it on never held it.
         until(|| lock(&c.pool).held(&tx.id()).is_some());

@@ -11495,7 +11495,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..856675c 100644
+index 559d41f..f1ac714 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11599,7 +11599,7 @@ index 559d41f..856675c 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3923 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3928 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15437,7 +15437,12 @@ index 559d41f..856675c 100644
 +        let total = joins.values().fold([0; 3], |sum, of| {
 +            [sum[0] + of[0], sum[1] + of[1], sum[2] + of[2]]
 +        });
-+        std::eprintln!("LINKS {total:?} links, shapes, runs");
++        let fixed = wiring
++            .links()
++            .iter()
++            .filter(|link| link.constant != 0)
++            .count();
++        std::eprintln!("LINKS {total:?} links, shapes, runs; {fixed} with a constant not zero");
 +        let mut most: Vec<_> = joins.iter().collect();
 +        most.sort_unstable_by_key(|(_, of)| core::cmp::Reverse(of[0]));
 +        for (kinds, of) in most.iter().take(45) {
@@ -17647,10 +17652,10 @@ index 0a1a420..0dcecd3 100644
  
      /// Bind one round's `q(0)` and `q(inf)`, then draw its challenge.
 diff --git a/flock/src/lincheck/verifier.rs b/flock/src/lincheck/verifier.rs
-index 1d32685..13f0369 100644
+index 1d32685..accefb9 100644
 --- a/flock/src/lincheck/verifier.rs
 +++ b/flock/src/lincheck/verifier.rs
-@@ -11,35 +11,136 @@ use tracing::instrument;
+@@ -11,35 +11,144 @@ use tracing::instrument;
  
  use super::transcript::{LincheckShape, VerifierTranscript};
  use super::{LincheckError, LincheckProof, slice_claim, split_point};
@@ -17661,6 +17666,7 @@ index 1d32685..13f0369 100644
 -use crate::skip::{SKIP_SIZE, interpolate, lagrange_weights};
 +use crate::skip::{K_SKIP, SKIP_SIZE, interpolate, lagrange_weights};
 +use crate::wiring::Wiring;
++use crate::wiring::fold::WiringClaim;
  use crate::zerocheck::ZerocheckClaims;
  use crate::{Batch, Challenge, Val};
  
@@ -17733,7 +17739,14 @@ index 1d32685..13f0369 100644
 +        )
 +    };
 +    let (claim, settling) = reduce(batch, claims, public, wiring, proof, challenger, target)?;
-+    if settling.expected != settling.terminal(batch, public, wiring, links.as_ref()) {
++    if settling.expected
++        != settling.terminal(
++            batch,
++            public,
++            wiring.log_block(),
++            settling.weight(wiring, links.as_ref()),
++        )
++    {
 +        return Err(LincheckError::FinalCheck);
 +    }
 +    Ok(claim)
@@ -17794,7 +17807,7 @@ index 1d32685..13f0369 100644
      if proof.rounds.len() != rounds {
          return Err(LincheckError::RoundCount {
              expected: rounds,
-@@ -53,19 +154,17 @@ where
+@@ -53,19 +162,17 @@ where
          });
      }
      let mut transcript = VerifierTranscript::new(challenger, &shape);
@@ -17820,7 +17833,7 @@ index 1d32685..13f0369 100644
      let mut point = Vec::with_capacity(rounds);
      for &[q0, q_inf] in &proof.rounds {
          let r = transcript.round([q0, q_inf]);
-@@ -73,43 +172,179 @@ where
+@@ -73,43 +180,217 @@ where
          point.push(r);
      }
      let skip = transcript.slices(&proof.slices)?;
@@ -17870,6 +17883,10 @@ index 1d32685..13f0369 100644
 -                            .sum::<Challenge>()
 -                })
 -                .sum()
+-        });
+-    if running != form + alpha_sq * c_term + alpha_cube * pin_term + alpha_4 * port_term {
+-        transcript.abort();
+-        return Err(LincheckError::FinalCheck);
 +impl Settling {
 +    /// Whether the circuit, the public words and the links come to what the sumcheck took and ended at.
 +    #[must_use]
@@ -17892,8 +17909,16 @@ index 1d32685..13f0369 100644
 +            links.as_ref(),
 +        );
 +        target == self.target
-+            && self.expected == self.terminal(batch, public, wiring, links.as_ref())
-+    }
++            && self.expected
++                == self.terminal(
++                    batch,
++                    public,
++                    wiring.log_block(),
++                    self.weight(wiring, links.as_ref()),
++                )
+     }
+-    transcript.finish();
+-    Ok(slice_claim(skip, outer, &point, s))
 +
 +    /// The public words' sum and the links' constants at the coordinates drawn: what [`reduce`] is to be told
 +    /// by who cannot read the circuit.
@@ -17912,6 +17937,37 @@ index 1d32685..13f0369 100644
 +        )
 +    }
 +
++    /// The wiring's weight at the sumcheck's point.
++    fn weight(&self, wiring: &Wiring, links: Option<&Poly<Challenge>>) -> Challenge {
++        links.map_or(Challenge::ZERO, |links| {
++            wiring.evaluate(links.as_slice(), &self.point)
++        })
++    }
++
++    /// The claim of the wiring's weight that the sumcheck's end rests on, if with `weight` for it the circuit
++    /// and the public words come to what the sumcheck ended at: the links are not read, only how many slots
++    /// their block has. For who checks a proof inside another (a merge), which is told the weight and hands
++    /// the claim on ([`Wiring::fold`]) to who will weigh the wiring. The target is not checked here.
++    #[must_use]
++    pub fn weighed(
++        &self,
++        batch: &Batch<'_>,
++        public: &PublicPorts,
++        log_block: usize,
++        weight: Challenge,
++    ) -> Option<WiringClaim> {
++        let (_, links) = self.wires.split_first()?;
++        let fits = public.check(batch).is_ok()
++            && split_point(&self.zerocheck, batch).is_ok_and(|(outer, _)| log_block <= outer.len());
++        (fits && self.expected == self.terminal(batch, public, log_block, weight)).then(|| {
++            WiringClaim {
++                links: links.to_vec(),
++                words: self.point.clone(),
++                value: weight,
++            }
++        })
++    }
++
 +    /// The links' weights at their coordinates.
 +    fn links(&self) -> Option<Poly<Challenge>> {
 +        let wires = self.wires.split_first();
@@ -17919,19 +17975,19 @@ index 1d32685..13f0369 100644
 +    }
 +
 +    /// The terminal identity: the circuit's form, then C, the pin and the public words in closed form, all at
-+    /// the point's instance of the block; then the links' weights at the whole point.
++    /// the point's instance of the block; then the links' weight at the whole point, `weight`.
 +    fn terminal(
 +        &self,
 +        batch: &Batch<'_>,
 +        public: &PublicPorts,
-+        wiring: &Wiring,
-+        links: Option<&Poly<Challenge>>,
++        log_block: usize,
++        weight: Challenge,
 +    ) -> Challenge {
 +        let (alpha, s) = (self.alpha, &self.slices[..]);
 +        let (outer, inner) =
 +            split_point(&self.zerocheck, batch).expect("a point the reduction split");
-+        let slot = &outer[outer.len() - wiring.log_block()..];
-+        let (slot_point, block_point) = (&self.point[..slot.len()], &self.point[..]);
++        let slot = &outer[outer.len() - log_block..];
++        let slot_point = &self.point[..slot.len()];
 +        let point = &self.point[slot.len()..];
 +        let circuit = batch.circuit();
 +        let const_word = circuit.const_pos() / SKIP_SIZE;
@@ -17952,16 +18008,12 @@ index 1d32685..13f0369 100644
 +        let alpha_4 = alpha.square().square();
 +        let instance =
 +            form + alpha.square() * c_term + alpha.cube() * pin_term + alpha_4 * port_term;
-+        let wire_term = links.map_or(Challenge::ZERO, |links| {
-+            wiring.evaluate(links.as_slice(), block_point) * interpolate(self.wires[0], s)
-         });
--    if running != form + alpha_sq * c_term + alpha_cube * pin_term + alpha_4 * port_term {
--        transcript.abort();
--        return Err(LincheckError::FinalCheck);
++        let wire_term = self
++            .wires
++            .first()
++            .map_or(Challenge::ZERO, |&skip| weight * interpolate(skip, s));
 +        Point::eval_eq(slot, slot_point) * instance + alpha_4 * alpha * wire_term
-     }
--    transcript.finish();
--    Ok(slice_claim(skip, outer, &point, s))
++    }
 +}
 +
 +/// The circuit's form `u^T (A_0 + alpha B_0) w`: `u` the zerocheck point's weights, column `64 i + v` of `w`
@@ -19533,10 +19585,10 @@ index 0000000..4a8014e
 +}
 diff --git a/flock/src/wiring/tests.rs b/flock/src/wiring/tests.rs
 new file mode 100644
-index 0000000..ef8aabd
+index 0000000..3c41580
 --- /dev/null
 +++ b/flock/src/wiring/tests.rs
-@@ -0,0 +1,555 @@
+@@ -0,0 +1,579 @@
 +use alloc::vec::Vec;
 +
 +use p3_binary_field::{Poly64, Poly320};
@@ -20069,6 +20121,30 @@ index 0000000..ef8aabd
 +        settling.holds(&batch, &public, &wiring),
 +        "the sponge as the test has it is the proof's"
 +    );
++    // The links unread: told the wiring's weight, the settling gives the claim of it, which holds and folds; told
++    // another, it gives none.
++    let block = wiring.log_block();
++    let told = fold::WiringClaim {
++        links: settling.wires[1..].to_vec(),
++        words: settling.point.clone(),
++        value: Challenge::ZERO,
++    };
++    let weight = wiring.weight(&told);
++    let claim = settling
++        .weighed(&batch, &public, block, weight)
++        .expect("the wiring's own weight");
++    assert!(wiring.holds(&claim));
++    assert_eq!(
++        settling.weighed(&batch, &public, block, weight + Challenge::ONE),
++        None
++    );
++    let both = [claim.clone(), claim];
++    let (folding, one) = wiring.fold(&batch, &both, &mut sponge());
++    assert_eq!(
++        Wiring::folded(&both, &folding, &mut sponge()),
++        Ok(one.clone())
++    );
++    assert!(wiring.holds(&one));
 +
 +    let limbs = |element: Challenge| element.coefficients().map(Poly64::to_bits);
 +    let alpha = settling.alpha;

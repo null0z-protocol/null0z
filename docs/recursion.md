@@ -1344,11 +1344,30 @@ Measured on the real spend-sized wiring (2,636,748 links and the given values; 4
 | folding two claims into one | 1.1 s |
 | checking the fold | 91 microseconds: 46 rounds and two `eq`, some three hundred field products |
 
-So inside a merge above, the links cost a few hundred products where they cost eight million. The fold
+So inside a merge above, the links cost a few hundred products where they cost 23 million (counted below). The fold
 is a second or so of the merger's work for each pair of proofs joined, on tables a field element for each
 word of the block; nothing has been done yet to make it cheap.
 
-Not yet done for this: the linear check's verifier still weighs the wiring itself (it needs a form that
-takes the weight as given and returns the claim); the fold's transcript binds the claims and the rounds
-plainly, with no shape or name bound in; and the values a merge is given (roots, messages) are constants
-of links, whose sum the verifier also takes over the links.
+**The verifier's last check, with the weight given** (`Settling::weighed`): told the wiring's weight, it
+checks the circuit and the public words against the sumcheck's end without reading a link, and returns
+the claim of the weight to hand on. Tested on a real wired proof: the true weight gives a claim that holds
+and folds; another weight gives none.
+
+Counted at a spend's size (field products of the verifier of the merge circuit's proof):
+
+| | field products |
+|---|---|
+| weighing the wiring at the point | 23,274,868 |
+| the links' `eq` table and their constants (the target) | about 4.3 million |
+| the rest of the last check: the circuit's kinds, the pin, the public words | 34,069 |
+| the opening | 33,871, and 6,759 permutations |
+
+So with the weight handed on, what a merge above must itself do for the last check is 34 thousand
+products, the size of the opening's own.
+
+Still open here, **the links' constants**: 71,762 of the links fix a word to a value that is not zero
+(paddings and domain words of the shape, and the few values given: roots, messages). Their sum over the
+links is the target's other part. Provisional choice: the shape's constants are a second claim that
+folds the same way (a multilinear over the links and the 64 bits of a word), and the given values, a
+few tens of words at links the shape names, the merge weighs itself. The fold's transcript also still
+binds the claims and rounds plainly, with no shape or name bound in.

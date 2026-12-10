@@ -9,6 +9,11 @@ pub const HALVING: u64 = 420_000;
 /// Blocks before a coinbase may be spent: about 16.7 hours. 2 on the test network.
 pub const MATURITY: u64 = if cfg!(feature = "test-network") { 2 } else { 200 };
 
+/// The treasury's share of a subsidy, in parts of `PER`: 6.9%.
+const SHARE: u64 = 69;
+/// What `SHARE` is out of.
+const PER: u64 = 1_000;
+
 /// The first subsidy.
 const START: u64 = 25 * COIN;
 /// The subsidy never falls below this; it takes over at block 2,940,000.
@@ -22,6 +27,19 @@ pub fn subsidy(height: u64) -> u64 {
     }
     let halved = u32::try_from(height / HALVING).ok().and_then(|n| START.checked_shr(n));
     halved.unwrap_or(0).max(TAIL)
+}
+
+/// The treasury's share of the new coins in block `height`: 6.9% for the first four years, nothing from the first
+/// halving on (owner, 2026-12-09). It is taken from the subsidy, not added to it: the supply is as before.
+#[must_use]
+pub fn treasury(height: u64) -> u64 {
+    if height < HALVING { subsidy(height) / PER * SHARE } else { 0 }
+}
+
+/// The new coins in block `height` that are its miner's: the subsidy less the treasury's share.
+#[must_use]
+pub fn reward(height: u64) -> u64 {
+    subsidy(height) - treasury(height)
 }
 
 #[cfg(test)]
@@ -53,6 +71,17 @@ mod tests {
         assert_eq!(subsidy(7 * HALVING - 1), 39_062_500);
         assert_eq!(subsidy(7 * HALVING), TAIL);
         assert_eq!(subsidy(u64::MAX), TAIL);
+    }
+
+    #[test]
+    fn the_treasury_has_69_in_1000_for_four_years() {
+        assert_eq!((treasury(0), reward(0)), (0, 0));
+        assert_eq!(treasury(1), 1_725 * COIN / 1_000);
+        assert_eq!(treasury(1) + reward(1), subsidy(1));
+        assert_eq!(treasury(HALVING - 1), treasury(1));
+        assert_eq!((treasury(HALVING), reward(HALVING)), (0, subsidy(HALVING)));
+        // All of it: 724,498.275 coins, 3.45% of 21 million.
+        assert_eq!((HALVING - 1) * treasury(1), 724_498 * COIN + 27_500_000);
     }
 
     /// 21,000,000 x (1 - 2^-7) less the 25 coins genesis does not pay; then 31,536 coins a year.

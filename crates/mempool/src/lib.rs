@@ -202,7 +202,7 @@ mod tests {
     fn apply(state: &mut State, txs: Vec<Tx>) {
         let height = state.height();
         let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
-        let coinbase = coinbase::pay(height, &[(keys::address(&[9; 32], 0), money::subsidy(height) + fees)], [1; 32]);
+        let coinbase = coinbase::pay(height, &[(keys::address(&[9; 32], 0), money::reward(height) + fees)], [1; 32]);
         let header = chain::Header {
             aux: vec![],
             version: state::VERSION,

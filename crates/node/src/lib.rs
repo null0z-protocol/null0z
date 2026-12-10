@@ -231,7 +231,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         drop(forks);
         let header =
             Header { aux: vec![], version, height, prev, time: now(), difficulty, tree, txs: [0; 64], nonce: 0 };
-        let coinbase = pay(money::subsidy(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
+        let coinbase = pay(money::reward(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
         let mut block = Block { header, coinbase, txs };
         block.header.txs = block.txs_root();
         for nonce in 0..tries {
@@ -471,7 +471,7 @@ mod tests {
                 txs: [0; 64],
                 nonce: 0,
             };
-            let coinbase = coinbase::pay(height, &[(MINER.clone(), money::subsidy(height))], [1; 32]);
+            let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height))], [1; 32]);
             let mut b = Block { header, coinbase, txs: vec![] };
             b.header.txs = b.txs_root();
             state.apply(&b, &[0; 32], now(), |_, _| true).unwrap();
@@ -545,7 +545,7 @@ mod tests {
         until(|| a.height() == 3);
         let forks = lock(&a.forks);
         let block = forks.block(&forks.state().tip()).unwrap();
-        assert_eq!((block.txs.len(), block.coinbase.rewards[0].value), (1, money::subsidy(2) + tx::STEP));
+        assert_eq!((block.txs.len(), block.coinbase.rewards[0].value), (1, money::reward(2) + tx::STEP));
         assert_eq!((waiting(&a), waiting(&b)), (0, 0), "and it waits no more");
     }
 
@@ -565,7 +565,7 @@ mod tests {
         // A new link each time: proving is longer than a test's node waits for a silent peer.
         let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
         link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
-        assert_eq!((ledger.end.height, held(&ledger)), (a.height(), money::subsidy(1)));
+        assert_eq!((ledger.end.height, held(&ledger)), (a.height(), money::reward(1)));
         let (coins, fee) = wallet::choose(&ledger.notes, 1, 7).unwrap();
         let pay = Payment {
             coins: &coins,
@@ -586,7 +586,7 @@ mod tests {
         assert_eq!(held(&paid), 7);
         until(|| a.height() == b.height());
         link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
-        assert_eq!(held(&ledger), money::subsidy(1) + money::subsidy(2) - 7 - fee, "from where it had got to");
+        assert_eq!(held(&ledger), money::reward(1) + money::reward(2) - 7 - fee, "from where it had got to");
     }
 
     #[test]

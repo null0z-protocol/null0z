@@ -460,6 +460,12 @@ impl Ledger {
             block.txs.iter().flat_map(|tx| &tx.t_inputs).map(|input| (input.tx, input.index)).collect();
         self.public.retain(|coin| !spent.contains(&(coin.tx, coin.index)));
         self.public.extend(transparent(&self.t_addrs, &block.txs));
+        // The treasury's coin of the block, if this is the treasury's wallet.
+        let ours =
+            |t_addr: &Digest| (0u32..).zip(&self.t_addrs).find(|(_, own)| *own == t_addr).map(|(index, _)| index);
+        let share =
+            coinbase::treasury(header.height).and_then(|(at, coin)| Some((at, coin.value, ours(&coin.t_addr)?)));
+        self.public.extend(share.map(|((tx, index), value, address)| Public { tx, index, address, value }));
         self.maturing.push_back(block.coinbase);
         self.tree.root() == block.header.tree
     }
@@ -1217,7 +1223,7 @@ mod tests {
             txs: [0; 64],
             nonce: 0,
         };
-        let coinbase = coinbase::pay(height, &[(miner.clone(), money::subsidy(height) + fees)], [1; 32]);
+        let coinbase = coinbase::pay(height, &[(miner.clone(), money::reward(height) + fees)], [1; 32]);
         let mut block = Block { header, coinbase, txs };
         block.header.txs = block.txs_root();
         state.apply(&block, &[0; 32], block.header.time, |_, _| true).unwrap();
@@ -1238,7 +1244,7 @@ mod tests {
             assert!(them.add(Block::decode(&next.encode()).unwrap(), NOW, WORK) && ours.add(next, NOW, WORK));
         }
         let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
-        assert_eq!((ours.notes.len(), held(&ours)), (1, money::subsidy(1)), "the first block pays nothing");
+        assert_eq!((ours.notes.len(), held(&ours)), (1, money::reward(1)), "the first block pays nothing");
         assert_eq!((ours.end.height, ours.anchor()), (state.height(), state.tree().root()));
 
         let (coins, fee) = choose(&ours.notes, 1, 7).unwrap();
@@ -1252,7 +1258,7 @@ mod tests {
         let ours_tx = tx.encode();
         let paying = block(&mut state, &miner, vec![tx]);
         assert!(them.add(Block::decode(&paying.encode()).unwrap(), NOW, WORK) && ours.add(paying, NOW, WORK));
-        assert_eq!(held(&ours), money::subsidy(1) + money::subsidy(2) - 7 - fee, "another reward, less what was paid");
+        assert_eq!(held(&ours), money::reward(1) + money::reward(2) - 7 - fee, "another reward, less what was paid");
         assert_eq!((ours.paid[0].mined, ours.paid[1].mined), (Some(at), None));
         let mut late = Ledger::new(Viewer::new(&THEM, 1));
         let third = block(&mut state, &miner, vec![]);
@@ -1333,6 +1339,27 @@ mod tests {
         tx.proof = vec![1];
         mine(vec![tx], &mut ours, &mut heir);
         assert!(heir.notes.is_empty() && ours.notes.iter().all(|(coin, _)| coin.note.lock.is_none()));
+    }
+
+    /// The placeholder treasury's wallet (`coinbase::TREASURY`): its share of each block is a public coin of its
+    /// own, which it shields like any other.
+    #[test]
+    fn the_treasurys_wallet_finds_its_share_and_shields_it() {
+        const TREASURY: Seed = [0x69; 32];
+        let (mut state, miner) = (state::State::default(), keys::address(&SEED, 0));
+        let mut theirs = Ledger::new(Viewer::new(&TREASURY, 1));
+        theirs.t_addrs = vec![coinbase::TREASURY];
+        let mut add = |theirs: &mut Ledger, txs| assert!(theirs.add(block(&mut state, &miner, txs), NOW, WORK));
+        (0..3).for_each(|_| add(&mut theirs, vec![]));
+        let shares: Vec<u64> = theirs.public.iter().map(|coin| coin.value).collect();
+        assert_eq!(shares, [money::treasury(1), money::treasury(2)], "genesis pays no one");
+        let fee = fee(0, 0).unwrap();
+        let shield = Payment { coins: &[], public: &theirs.public, to: &[], t_to: vec![], fee, save: None };
+        let (mut tx, _) = spend(&TREASURY, shield, theirs.anchor(), theirs.end.height, [3; 32]).unwrap();
+        tx.proof = vec![1];
+        add(&mut theirs, vec![tx]);
+        assert_eq!(theirs.public.len(), 1, "the two shielded, the new block's share in their place");
+        assert!(theirs.notes.iter().any(|(coin, _)| coin.note.value == 2 * money::treasury(1) - fee));
     }
 
     #[test]

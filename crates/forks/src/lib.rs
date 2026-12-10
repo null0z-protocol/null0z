@@ -494,7 +494,7 @@ mod tests {
     /// [`block`], holding `txs`.
     fn with(state: &State, nonce: u64, extra: u64, txs: Vec<Tx>) -> Block {
         let height = state.height();
-        let coinbase = coinbase::pay(height, &[(MINER.clone(), money::subsidy(height) + extra)], [1; 32]);
+        let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height) + extra)], [1; 32]);
         let header = Header {
             aux: vec![],
             version: state::VERSION,

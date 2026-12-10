@@ -31,6 +31,13 @@ user's own device. There is no delegated or third-party proving.
   16.7 hours, as Bitcoin's 100 blocks).
   Total supply curve, eras and dates are Bitcoin's.
 - No pre-mine.
+- A treasury share (the owner's decision, 2026-12-09): for the first four years (blocks 1 to 419,999, up to the
+  first halving) 6.9% of each block's subsidy, 1.725 coins, is the treasury's and the miner has the rest; fees
+  are all the miner's. From the first halving on there is no share. It is taken from the subsidy, so the supply
+  curve is unchanged: 724,498.275 coins in all, 3.45% of 21 million. It is paid in the open, to one transparent
+  address fixed in the rules (`coinbase::TREASURY`), as a transparent coin every node makes for the block
+  without any transaction (`coinbase::treasury`); what the treasury receives is public, and what it then does
+  with coins it shields is as private as anyone's. No coin exists before block 1.
 - Difficulty recalculated every block (weighted moving average), so a small new chain cannot stall. Timestamps
   must be later than the median of the previous 11 blocks and no further ahead of a node's clock than a future
   limit; the averaging window and the limit are set together by simulating timestamp attacks before testnet.
@@ -604,8 +611,11 @@ payments, not transactions.
 - Holder polls, later, as a wallet feature: private and non-binding. A voter proves ownership of unspent value at a
   snapshot anchor without revealing which notes, with a nullifier per poll so each note votes once; ballots stay
   encrypted until the poll closes.
-- No development fund in consensus: no share of the subsidy goes to anyone but miners, which keeps Bitcoin's economics
-  and the no-pre-mine promise. Audits, bounties and wallets are funded by donations and grants.
+- A treasury in consensus for four years (the owner's decision, 2026-12-09, replacing "no development fund"): 6.9%
+  of the subsidy until the first halving, to one transparent address (see Monetary policy). Who holds that
+  address's keys and what the treasury pays for are the owner's to set down before launch; the address in the code
+  today is a placeholder anyone can spend from, for test networks only. After four years audits, bounties and
+  wallets are funded by donations and grants.
 - No on-chain governance: votes never change the rules by themselves. It would put more code where a bug means
   inflation, and let whoever holds or buys the most coins change the supply.
 
@@ -996,6 +1006,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | Capacity by batching and later payment channels | One proof pays up to 15 people |
 | 2026-12-07 | Governance off chain; miner signaling; private non-binding polls later | Safest for a coin whose top threat is inflation |
 | 2026-12-07 | No development fund in consensus; donations and grants | Keeps Bitcoin's economics and no pre-mine |
+| 2026-12-09 | A treasury share: 6.9% of the subsidy for the first four years, to a transparent address fixed in the rules (owner). Replaces the line above | The owner's decision. Taken from the subsidy, so the supply is unchanged; in the open, so anyone can audit what the treasury is paid |
 | 2026-12-07 | Optional privacy: a transparent pool beside the shielded one, as Zcash; shielded is the wallet default | Owner chose: with forced privacy the coin could not be listed. Costs a smaller anonymity set |
 | 2026-12-07 | Coinbase shielded only; transparent bytes capped at a tenth of a block (provisional); no fee discount for transparent | Owner asked for privacy better than Zcash's: keeps the shielded pool the main one |
 | 2026-12-06 | Proof system: Plonky3, Goldilocks degree-5 extension (provisional) | Only one of three that can reach 256 proven bits (`docs/benchmarks.md`) |

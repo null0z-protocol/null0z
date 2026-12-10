@@ -5,12 +5,37 @@
 //! stays hidden, and no miner can pick a `rho` that collides with someone else's note. Its commitment enters the tree
 //! only `money::MATURITY` blocks later: the only way to enforce maturity when spends are private.
 //!
+//! For the first four years 6.9% of the subsidy is the treasury's (`money::treasury`; spec: "Governance and
+//! funding"). It is not among the coinbase's outputs: every node makes it, a transparent coin at [`TREASURY`] that
+//! no transaction made ([`treasury`]), and the coinbase pays the rest.
+//!
 //! Wire format, little-endian: height u64 | outputs u8 | (value u64 | inner 64 | cm 64 | ML-KEM ciphertext 1,568 |
 //! sealed note 704) each.
 
 use hash::{Digest, Tag, hash};
 use keys::Address;
 use note::{Note, Output};
+use tx::TOutput;
+
+/// The treasury's transparent address. PLACEHOLDER: this is address 0 of the wallet whose seed is 32 bytes of
+/// `0x69`, which anyone can spend from. Before any network whose coins have value it is replaced by the owner's:
+/// the 128 characters after the `t` of `wallet public-address 0`.
+pub const TREASURY: Digest = unhex(b"9729bc5224b299e486766ab738e1ea267d811782a87994e0afff4ed35ec6237535de362cec6de881597c92362920a138e00b80325e9c8c02aa205c05a63de8d5");
+
+/// 64 bytes from 128 hex characters.
+const fn unhex(hex: &[u8; 128]) -> Digest {
+    let (mut bytes, mut i) = ([0; 64], 0);
+    while i < 128 {
+        let digit = match hex[i] {
+            b'0'..=b'9' => hex[i] - b'0',
+            b'a'..=b'f' => hex[i] - b'a' + 10,
+            _ => panic!("a hex digit"),
+        };
+        bytes[i / 2] = bytes[i / 2] << 4 | digit;
+        i += 1;
+    }
+    bytes
+}
 
 /// Most outputs a coinbase may have, so a pool can pay several miners at once.
 pub const OUTPUTS: usize = 16;
@@ -80,18 +105,28 @@ pub fn pay(height: u64, to: &[(Address, u64)], randomness: [u8; 32]) -> Coinbase
     Coinbase { height, rewards }
 }
 
-/// Whether `coinbase` is valid in a block whose transactions pay `fees`: it pays exactly the subsidy plus the fees,
+/// Whether `coinbase` is valid in a block whose transactions pay `fees`: it pays exactly the miner's part of the
+/// subsidy (`money::reward`) plus the fees,
 /// every commitment opens to its public value and the height's `rho`, every sealed note has the standard size, and
 /// there are at most `OUTPUTS` outputs.
 #[must_use]
 pub fn valid(coinbase: &Coinbase, fees: u64) -> bool {
-    let due = money::subsidy(coinbase.height).checked_add(fees);
+    let due = money::reward(coinbase.height).checked_add(fees);
     let paid = coinbase.rewards.iter().try_fold(0u64, |sum, reward| sum.checked_add(reward.value));
     let opens = coinbase.rewards.iter().zip(0u32..).all(|(reward, index)| {
         reward.output.cm == note::commitment(reward.value, &rho(coinbase.height, index), &reward.inner)
             && reward.output.sealed.len() == note::SEALED
     });
     coinbase.rewards.len() <= OUTPUTS && due.is_some() && paid == due && opens
+}
+
+/// The treasury's coin of block `height`, if the block has one: the transaction id and index a transparent input
+/// names it by, and the output. No transaction made it, so its id is a hash of the height under a tag of its own;
+/// it is the same on every chain that reaches the height, so a reorganization cannot take it back.
+#[must_use]
+pub fn treasury(height: u64) -> Option<((Digest, u32), TOutput)> {
+    let (id, value) = (hash(Tag::Treasury, &[&height.to_le_bytes()]), money::treasury(height));
+    (value > 0).then_some(((id, 0), TOutput { value, t_addr: TREASURY }))
 }
 
 /// The `rho` of coinbase output `index` at `height`. Its parts differ in number from a transaction output's
@@ -110,7 +145,7 @@ pub fn matures_at(height: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use money::subsidy;
+    use money::{reward as subsidy, treasury as share};
 
     const MINER: keys::Seed = [9; 32];
     const HEIGHT: u64 = 1_000;
@@ -179,6 +214,17 @@ mod tests {
         assert!(valid(&back, 0));
         assert!(Coinbase::decode(&coinbase.encode()[1..]).is_none());
         assert!(Coinbase::decode(&[&coinbase.encode()[..], &[0]].concat()).is_none());
+    }
+
+    #[test]
+    fn the_treasury_has_its_share_and_the_miner_the_rest() {
+        let ((id, index), coin) = treasury(HEIGHT).unwrap();
+        assert_eq!((index, coin.value, coin.t_addr), (0, share(HEIGHT), TREASURY));
+        assert_eq!(TREASURY, keys::t_address(&keys::transparent(&[0x69; 32], 0)), "the placeholder's wallet");
+        assert_ne!(id, treasury(HEIGHT + 1).unwrap().0.0, "a coin of its own each block");
+        assert!(!valid(&pay(HEIGHT, &[(miner(), money::subsidy(HEIGHT))], [1; 32]), 0), "the miner takes it all");
+        assert!(treasury(0).is_none() && treasury(money::HALVING).is_none(), "nothing at genesis or after four years");
+        assert!(valid(&pay(money::HALVING, &[(miner(), money::subsidy(money::HALVING))], [1; 32]), 0));
     }
 
     #[test]

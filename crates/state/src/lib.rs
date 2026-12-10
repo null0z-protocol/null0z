@@ -321,7 +321,7 @@ impl State {
         }
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;
         check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees), Reject::Coinbase)?;
-        let paid = money::subsidy(h.height) + fees; // what `valid` just confirmed the coinbase pays
+        let paid = money::reward(h.height) + fees; // what `valid` just confirmed the coinbase pays
         let pool = pool.checked_add(paid).ok_or(Reject::Pool)?;
 
         let tree = self.grown(&block.txs).ok_or(Reject::Full)?;
@@ -332,7 +332,12 @@ impl State {
         self.maturing.push_back((coinbase::matures_at(h.height), rewards));
         self.spent.extend(&spent);
         let t_spent = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
-        let mut t_made = Vec::new();
+        // The treasury's share, which no transaction makes (`coinbase::treasury`).
+        let mut t_made: Vec<(Digest, u32)> = Vec::new();
+        if let Some((at, coin)) = coinbase::treasury(h.height) {
+            t_made.push(at);
+            self.unspent.insert(at, (coin.value, coin.t_addr));
+        }
         for tx in &block.txs {
             let id = tx.id();
             t_made.extend((0u32..).zip(&tx.t_outputs).map(|(i, _)| (id, i)));
@@ -365,7 +370,7 @@ fn check(holds: bool, otherwise: Reject) -> Result<(), Reject> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use money::subsidy;
+    use money::reward as subsidy;
     use note::{Note, send};
 
     const MINER: keys::Seed = [9; 32];
@@ -377,6 +382,28 @@ mod tests {
 
     fn time(height: u64) -> u64 {
         1_000_000 + height * chain::TARGET
+    }
+
+    /// The transparent coins of `state` that transactions made: all of them but the treasury's.
+    fn open(state: &State) -> u64 {
+        state.transparent() - (0..state.height()).map(money::treasury).sum::<u64>()
+    }
+
+    #[test]
+    fn the_treasury_has_a_transparent_coin_each_block_and_the_supply_is_the_subsidies() {
+        let mut state = State::default();
+        let mined = |state: &mut State| {
+            let b = block(state, vec![]);
+            state.apply(&b, &WORK, b.header.time, |_, _| true).unwrap()
+        };
+        let undo: Vec<Undo> = (0..3).map(|_| mined(&mut state)).collect();
+        let ((id, index), coin) = coinbase::treasury(2).unwrap();
+        assert_eq!(state.unspent(&id, index), Some((money::treasury(2), coin.t_addr)));
+        assert_eq!(state.transparent(), money::treasury(1) + money::treasury(2));
+        assert_eq!(state.pool() + state.transparent(), money::subsidy(1) + money::subsidy(2));
+        // Invariant: a block taken off takes its coin with it.
+        state.undo(undo.into_iter().next_back().unwrap());
+        assert_eq!((state.unspent(&id, index), state.transparent()), (None, money::treasury(1)));
     }
 
     /// The next block on `state`, paying the miner the subsidy plus the transactions' fees.
@@ -487,13 +514,13 @@ mod tests {
     fn coins_cross_between_the_pools_in_the_open() {
         let (mut state, id) = funded();
         let mined = subsidy(1) + subsidy(2);
-        assert_eq!((state.transparent(), state.pool()), (100, mined - 100), "fees stay with the miner's notes");
+        assert_eq!((open(&state), state.pool()), (100, mined - 100), "fees stay with the miner's notes");
         assert_eq!(state.unspent(&id, 0), Some((100, keys::t_address(t_keys(0)))));
 
         let pay_tx = pay(&state, &[(id, 0)], vec![pays(60, 1), pays(30, 0)], 10);
         let paid = pay_tx.id();
         next(&mut state, vec![pay_tx]).unwrap();
-        assert_eq!((state.transparent(), state.pool()), (90, mined + subsidy(3) - 90));
+        assert_eq!((open(&state), state.pool()), (90, mined + subsidy(3) - 90));
         assert_eq!(state.unspent(&id, 0), None);
         assert_eq!(state.unspent(&paid, 1).unwrap().0, 30);
 
@@ -505,7 +532,7 @@ mod tests {
         let b = block(&state, vec![shield]);
         assert_eq!(state.apply(&b, &WORK, b.header.time, |_, t_in| t_in != 30).err(), Some(Reject::Proof));
         state.apply(&b, &WORK, b.header.time, |_, t_in| t_in == 30).unwrap();
-        assert_eq!((state.transparent(), state.pool()), (60, mined + subsidy(3) + subsidy(4) - 60));
+        assert_eq!((open(&state), state.pool()), (60, mined + subsidy(3) + subsidy(4) - 60));
     }
 
     #[test]
@@ -615,7 +642,7 @@ mod tests {
         assert_eq!(next(&mut state.clone(), vec![unshield(&state, 1, vec![pays(all, 0)], 1)]), Err(Reject::Pool));
         let most = unshield(&state, 1, vec![pays(all - 1, 0)], 1);
         next(&mut state, vec![most]).unwrap();
-        assert_eq!((state.transparent(), state.pool()), (all - 1, subsidy(3) + 1));
+        assert_eq!((open(&state), state.pool()), (all - 1, subsidy(3) + 1));
     }
 
     #[test]

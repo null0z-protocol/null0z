@@ -60,6 +60,8 @@ pub enum Tag {
     EnrollCm,
     /// What a transparent address holds beside its ML-DSA key: its SLH-DSA key's hash and its enroll commitment.
     TOther,
+    /// The treasury's coin of a block, as a transparent input names it: no transaction made it.
+    Treasury,
 }
 
 /// Hashes `parts` under `tag`.
@@ -160,6 +162,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::TShared => b"t_shared",
         Tag::EnrollCm => b"enroll_cm",
         Tag::TOther => b"t_other",
+        Tag::Treasury => b"treasury",
     }
 }
 

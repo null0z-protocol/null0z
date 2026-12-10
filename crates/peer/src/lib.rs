@@ -379,7 +379,7 @@ mod tests {
                 txs: [0; 64],
                 nonce,
             };
-            let coinbase = coinbase::pay(height, &[(MINER.clone(), money::subsidy(height))], [1; 32]);
+            let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height))], [1; 32]);
             let mut b = Block { header, coinbase, txs: vec![] };
             b.header.txs = b.txs_root();
             state.apply(&b, &[0; 32], NOW, |_, _| true).unwrap();

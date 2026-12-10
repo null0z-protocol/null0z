@@ -948,18 +948,19 @@ point). Provisional. What can be traced depends on where the fault was:
         in the chain's state that every node adds to with each block, as public as the treasury's coins.
         Only the rules pay out of it. What a period does not pay stays for later periods, so coins saved
         while relays are few pay for them when they are many.
-      - **What a relay is paid (proposed 2026-12-10 in place of pay by the size of a bond, which the owner
-        doubted; provisional).** The bond and the pay are kept apart, each doing one thing:
-        - *The bond is one size for every relay.* It is what a relay stands to lose, and what makes a
-          thousand false relays cost a thousand bonds. It measures no work and sets no pay.
-        - *A period's pay is shared evenly* among the relays that passed that period's checks. Few relays:
-          each is paid much, which draws more. Many: each is paid less. No rate has to be guessed.
-        - *The checks are the measure of work, as far as work can be measured.* A relay must carry test
-          traffic at a least speed, set in the rules, through the period. Below it, no pay.
-        - *More pay means more relays.* Who wants more locks another bond and runs another relay, which
-          must pass the checks itself: so more pay is more capacity, not only more coins locked.
-        - *A period pays out* what came into the pool in it and a set part of what was saved before.
-        - Not set: the bond, the least speed, the part of the savings a period pays.
+      - **What a relay is paid: a yield on its bond (the owner's decision, 2026-12-10, in place of an even
+        split proposed the same day; not built).** As a deposit earns interest, or a stake its reward: a
+        relay is paid a set rate on its bond for each period, out of the pool, and a larger bond is paid
+        more. Pay does not follow traffic.
+        - *The yield is for running a relay, not for locking coins.* A period is paid only to a relay that
+          passed that period's checks: up, handing packets on, carrying test traffic at a least speed.
+        - *The pool bounds it.* The pool takes in 81,468 coins a year for the first four years (0.775 a
+          block, 105,120 blocks) and 65,700 a year for the four after. At 4% a year that pays for about
+          2.04 million coins of bonds, then 1.64 million. If more is bonded than the pool can pay at the
+          rate, every relay is paid less in the same proportion; what is not paid out is saved.
+        - Not set: the rate (4% a year was the owner's example), the least bond, and whether the bond
+          that earns for one relay has a top. Without a top, one relay with a large bond earns as much as
+          many relays do while adding one relay's capacity.
       - Also open: the checks in detail, and whether pay can follow traffic at all without someone
         trusted to measure it.
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a

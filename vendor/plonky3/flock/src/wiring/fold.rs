@@ -17,6 +17,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
 
 use p3_challenger::{CanObserve, CanSample};
 use p3_field::{BasedVectorSpace, PrimeCharacteristicRing};
@@ -41,7 +42,7 @@ pub struct WiringClaim {
 }
 
 /// The rounds of a fold, each `(q(0), q(inf))`, and the weight claimed where they end.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FoldProof {
     /// A round's message, the links' variables first.
     pub rounds: Vec<[Challenge; 2]>,

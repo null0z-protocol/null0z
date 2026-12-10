@@ -18,7 +18,7 @@ use state::Block;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
 use std::net::{Ipv6Addr, SocketAddr};
-use tx::Tx;
+use tx::{Proved, Tx};
 
 /// The most headers in one message.
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
@@ -190,7 +190,7 @@ impl Peer {
         forks: &mut Forks,
         now: u64,
         work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
-        proof_ok: impl Fn(&Tx, u64) -> bool,
+        proof_ok: impl Fn(Proved<'_>) -> bool,
         held: impl Fn(&Tx) -> Option<Vec<u8>>,
     ) -> Result<Option<Message>, Stopped> {
         let wanted = |want: &VecDeque<Digest>, block: &Block| want.front() == Some(&block.header.id());
@@ -203,6 +203,10 @@ impl Peer {
                 Ok(Some(forks.light(&id).map_or(Message::Missing(id), |block| Message::Light(Box::new(block)))))
             }
             (Message::Light(mut block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
+                // A merge is in no mempool, and its transactions keep no proof to put back: it is asked for whole.
+                if !block.merge.is_empty() {
+                    return Ok(Some(Message::GetBlock(block.header.id())));
+                }
                 for tx in block.txs.iter_mut().filter(|tx| tx.pruned()) {
                     let Some(proof) = held(tx) else { return Ok(Some(Message::GetBlock(block.header.id()))) };
                     tx.proof = proof;
@@ -246,7 +250,7 @@ impl Peer {
         forks: &mut Forks,
         now: u64,
         work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
-        proof_ok: impl Fn(&Tx, u64) -> bool,
+        proof_ok: impl Fn(Proved<'_>) -> bool,
     ) -> Result<Option<Message>, Stopped> {
         match forks.add(block, work, now, proof_ok) {
             Ok(_) => Ok(Some(self.next(forks))),
@@ -352,9 +356,9 @@ mod tests {
     fn node<'a>(name: &str, blocks: impl IntoIterator<Item = &'a Block>) -> (Node, Message) {
         let dir = std::env::temp_dir().join(format!("coin-peer-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut forks = Forks::open(&dir, false, NOW, |_, _| true).unwrap();
+        let mut forks = Forks::open(&dir, false, NOW, |_| true).unwrap();
         for b in blocks {
-            forks.add(b, |_, _| [0; 32], NOW, |_, _| true).unwrap();
+            forks.add(b, |_, _| [0; 32], NOW, |_| true).unwrap();
         }
         let (peer, ask) = Peer::new(&forks);
         (Node(forks, peer, vec![], dir), ask)
@@ -380,9 +384,9 @@ mod tests {
                 nonce,
             };
             let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height))], [1; 32]);
-            let mut b = Block { header, coinbase, txs: vec![] };
+            let mut b = Block { header, coinbase, txs: vec![], merge: vec![] };
             b.header.txs = b.txs_root();
-            state.apply(&b, &[0; 32], NOW, |_, _| true).unwrap();
+            state.apply(&b, &[0; 32], NOW, |_| true).unwrap();
             b
         });
         mined.collect()
@@ -396,7 +400,7 @@ mod tests {
             let bytes = message.encode();
             from.2.push(bytes[0]);
             let message = Message::decode(&bytes).unwrap();
-            let reply = to.1.receive(message, &mut to.0, NOW, |_, _| [0; 32], |_, _| true, |_| None)?;
+            let reply = to.1.receive(message, &mut to.0, NOW, |_, _| [0; 32], |_| true, |_| None)?;
             waiting.extend(reply.map(|reply| (!to_b, reply)));
         }
         Ok(())
@@ -421,7 +425,7 @@ mod tests {
         assert_eq!((asked(3), asked(10)), (blocks.len() - 2, 2), "each block asked for once, two without proofs");
 
         let next = mine(&mut chain, 1, 0).remove(0);
-        a.0.add(&next, |_, _| [0; 32], NOW, |_, _| true).unwrap();
+        a.0.add(&next, |_, _| [0; 32], NOW, |_| true).unwrap();
         b.2.clear();
         let news = tip(&a.0).unwrap();
         talk(&mut a, &mut b, vec![(true, news)]).unwrap();
@@ -455,15 +459,15 @@ mod tests {
         let mut next = mine(&mut chain.clone(), 1, 0).remove(0);
         (next.header.tree, next.txs) = (chain.tree_after(std::slice::from_ref(&paid)).unwrap(), vec![paid]);
         next.header.txs = next.txs_root();
-        chain.apply(&next, &[0; 32], NOW, |_, _| true).unwrap();
-        a.0.add(&next, |_, _| [0; 32], NOW, |_, _| true).unwrap();
+        chain.apply(&next, &[0; 32], NOW, |_| true).unwrap();
+        a.0.add(&next, |_, _| [0; 32], NOW, |_| true).unwrap();
 
         let mut said = tip(&a.0).unwrap();
         for held in [None, None, Some(vec![7; 100])] {
             let (from, to) = if matches!(said, Message::GetLight(_)) { (&mut b, &mut a) } else { (&mut a, &mut b) };
             from.2.push(said.encode()[0]);
             let heard = Message::decode(&said.encode()).unwrap();
-            said = to.1.receive(heard, &mut to.0, NOW, |_, _| [0; 32], |_, _| true, |_| held.clone()).unwrap().unwrap();
+            said = to.1.receive(heard, &mut to.0, NOW, |_, _| [0; 32], |_| true, |_| held.clone()).unwrap().unwrap();
         }
         assert!(*b.0.state() == chain && a.2 == [2, 11] && b.2 == [10], "the proof it held was put back");
         let news = tip(&a.0).unwrap();
@@ -497,20 +501,20 @@ mod tests {
         let Node(forks, peer, ..) = &mut a;
 
         assert_eq!(
-            peer.receive(headers(), forks, NOW, |_, _| [0xff; 32], |_, _| true, |_| None).err(),
+            peer.receive(headers(), forks, NOW, |_, _| [0xff; 32], |_| true, |_| None).err(),
             Some(Stopped::Bad)
         );
         assert_eq!(
-            peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_, _| true, |_| None).err(),
+            peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(),
             Some(Stopped::Bad),
             "idle"
         );
 
         *peer = Peer::new(forks).0;
-        let ask = peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_, _| true, |_| None).unwrap().unwrap();
+        let ask = peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_| true, |_| None).unwrap().unwrap();
         assert_eq!(ask.encode(), Message::GetBlock(blocks[0].header.id()).encode());
         let wrong = Message::Block(Box::new(mine(&mut State::default(), 1, 7).remove(0)));
-        assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_, _| true, |_| None).err(), Some(Stopped::Bad));
+        assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Bad));
         assert_eq!(forks.state().height(), 0, "nothing was stored");
         close(vec![a]);
     }

@@ -11,7 +11,7 @@ use p3_flock::gadgets::payment::{self, Input, Output, Payment, Starts};
 use p3_flock::{Batch, Circuit, FlockChallenger, FlockConfig, Link, PublicPorts, Wiring, hidden};
 use p3_keccak::Shake256Hash;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use tx::Tx;
+use tx::{Proved, Tx};
 use zeroize::Zeroizing;
 
 pub mod merge;
@@ -199,6 +199,15 @@ pub fn checks(tx: &Tx, t_in: u64) -> bool {
     catch_unwind(AssertUnwindSafe(checked)).unwrap_or(false)
 }
 
+/// What a node asks of the proofs: a transaction's ([`checks`]), or a block's merge ([`merge::checks`]).
+#[must_use]
+pub fn proves(asked: Proved<'_>) -> bool {
+    match asked {
+        Proved::Tx(tx, t_in) => checks(tx, t_in),
+        Proved::Merge(paid, merge) => merge::checks(paid, merge),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -271,20 +280,27 @@ mod tests {
         (tx, spend::Witness { ml_dsa, slh_dsa, enroll_cm, nk, signature, inputs, outputs })
     }
 
-    /// Two payments proved, merged into one proof, and checked from the transactions without their proofs.
+    /// The transactions as a merger takes them, the second's transparent inputs bringing `t_in`.
+    fn paid(txs: &[Tx], t_in: u64) -> Vec<tx::Paid<'_>> {
+        txs.iter().enumerate().map(|(at, tx)| (tx, if at == 1 { t_in } else { 0 })).collect()
+    }
+
+    /// Payments proved, merged into one proof as a block carries it, and checked as a node checks a block: from
+    /// the transactions without their proofs. Two, and with `MERGE_PAYMENTS` set, that many (a power of two).
     #[test]
-    #[ignore = "a minute of work and gigabytes"]
-    fn two_payments_are_merged_and_the_merge_is_checked() {
-        let (mut txs, time) = ([spent(2).0, spent(2).0], Instant::now());
+    #[ignore = "minutes of work and gigabytes"]
+    fn payments_are_merged_and_the_merge_is_checked() {
+        let count = std::env::var("MERGE_PAYMENTS").map_or(2, |count| count.parse().expect("a count"));
+        let (mut txs, time): (Vec<Tx>, _) = ((0..count).map(|_| spent(2).0).collect(), Instant::now());
         for tx in &mut txs {
             tx.proof = prove(tx, 0, &spent(2).1).expect("the spend holds");
         }
         let proved = time.elapsed();
         let time = Instant::now();
-        let merger = merge::Merger::<2>::new().expect("a merger of the settings");
+        assert!(merge::merged(&[]).is_none());
         let made = time.elapsed();
         let time = Instant::now();
-        let both = merger.merge([(&txs[0], 0), (&txs[1], 0)]).expect("two payments");
+        let tree = merge::merged(&paid(&txs, 0)).expect("payments to merge");
         let merging = time.elapsed();
         // Who checks holds the transactions without their proofs.
         let bytes: usize = txs.iter().map(|tx| tx.proof.len()).sum();
@@ -292,16 +308,19 @@ mod tests {
             tx.proof.clear();
         }
         let time = Instant::now();
-        assert!(merger.checks([(&txs[0], 0), (&txs[1], 0)], &both));
+        assert!(proves(Proved::Merge(&paid(&txs, 0), &tree)));
         eprintln!(
-            "MERGE of two payments ({bytes} bytes of proofs, proved in {proved:?}): merger made in {made:?}, both in {merging:?}, checked in {:?}, the merge's proof {} bytes",
+            "MERGE of {count} payments ({bytes} bytes of proofs, proved in {proved:?}): merger made in {made:?}, merged in {merging:?}, checked in {:?}, {} bytes in a block",
             time.elapsed(),
-            both.proof_len()
+            tree.len()
         );
-        // Invariant: the merge is of these transactions alone: another fee, or another value brought in, is refused.
-        assert!(!merger.checks([(&txs[0], 0), (&txs[1], 1)], &both));
+        // Invariant: the merge is of these transactions alone, in this order: another fee, another value brought
+        // in, fewer of them, or a changed byte is refused.
+        assert!(!merge::checks(&paid(&txs, 1), &tree));
+        assert!(!merge::checks(&paid(&txs[..count / 2], 0), &tree));
+        assert!(!merge::checks(&paid(&txs, 0), &tree[..tree.len() - 1]));
         txs[0].fee += 1;
-        assert!(!merger.checks([(&txs[0], 0), (&txs[1], 0)], &both));
+        assert!(!merge::checks(&paid(&txs, 0), &tree));
     }
 
     /// The other shapes a transaction may have. Minutes of work, so run when asked for.

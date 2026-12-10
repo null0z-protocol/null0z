@@ -17,7 +17,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tx::Tx;
+use tx::Proved;
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -38,7 +38,7 @@ fn main() -> io::Result<()> {
         None => None,
     };
     let work = randomx::work();
-    let node = Node::open(Path::new(&dir), &work, proof::checks)?;
+    let node = Node::open(Path::new(&dir), &work, proof::proves)?;
     let listener = TcpListener::bind(&at)?;
     say(
         "chain",
@@ -129,7 +129,7 @@ const TRIES: u64 = 100;
 
 /// Mines on this thread for as long as the program runs and counts the tries that found nothing in `tried`.
 fn mine(
-    node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(&Tx, u64) -> bool + Sync>,
+    node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     to: &Address,
     tried: &AtomicU64,
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
@@ -156,12 +156,12 @@ mod tests {
     fn a_block_is_mined_under_randomx() {
         let dir = std::env::temp_dir().join(format!("coin-node-{}-randomx", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let node = Node::open(&dir, randomx::work(), |_, _| false).unwrap();
+        let node = Node::open(&dir, randomx::work(), |_| false).unwrap();
         let mined = node.mine(&keys::address(&[9; 32], 0), 100, randomx::work()).unwrap();
         assert!(mined, "the first block's difficulty is 1");
         assert_eq!(node.height(), 1);
         drop(node);
-        let again = Node::open(&dir, |_: &[u8; 32], _: &[u8]| [0xff; 32], |_, _| false).unwrap();
+        let again = Node::open(&dir, |_: &[u8; 32], _: &[u8]| [0xff; 32], |_| false).unwrap();
         assert_eq!(again.height(), 1, "and it is read back from the disk");
     }
 }

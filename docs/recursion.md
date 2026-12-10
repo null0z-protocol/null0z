@@ -2050,3 +2050,30 @@ another though they share nothing. It is the next thing to cut.
 
 The check's 0.98 s is mostly a copy of the merge's five million links to set its pins (0.4 s) and the
 merge's own proof (0.25 s); the walk of the two payments is under 0.1 s.
+
+### The filling cut, a tree in the coin, and the block rule (2026-12-10)
+
+**The filling.** Timed inside the opening's fill: of 14.4 s a payment-sized proof, 12 s were the queried
+rows (each row's path of hashes, its fold and its weight), worked one after another and twice. The rows of
+a round share nothing, so `query::fill` now works them side by side and lays them down in order. Filling a
+payment-sized proof: **14.4 s to 4.6 s**. The second pass is still run (the weights need challenges drawn
+after the rows); cutting it would halve what is left.
+
+**A tree in the coin.** `proof::merge::Merger` now holds both shapes of merge and merges any power of two
+of payments, a merge of merges read by `Taken::wired`. Run through the wire bytes and the check a node is
+given (`proof::proves`):
+
+| Payments | Made in | Checked in | In the block |
+|---|---|---|---|
+| 2 | 35 s holding one shape; 57 to 59 s holding both | 1.0 s | 514,583 bytes |
+| 4 (two levels) | 190 s: 56 s each pair, 69 s the top | 1.2 s | top proof 491 kB and 6 carried |
+
+Fewer payments, another fee, another value brought in, or a cut byte: refused.
+
+**Memory is now the limit on this PC.** The same merge of two takes 35 s when the merger holds one shape
+and 57 s when it holds both, on 32 GB: the second shape's links push the prover into swapping. In the
+fork's own test a merge of two is 8.2 s of filling and 8.6 s of proving (14.5 s of proving built for
+processors of 2013, as the coin is). So the times above are this PC short of memory, not what the work costs.
+
+**The block rule** is in `docs/block.md`: the header is unchanged, `txs` commits to the merge by its hash,
+and the merge is checked last.

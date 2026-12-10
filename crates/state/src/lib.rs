@@ -17,7 +17,7 @@ use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
 use std::collections::{HashMap, HashSet, VecDeque};
 use tree::Tree;
-use tx::Tx;
+use tx::{Proved, Tx};
 
 mod saved;
 
@@ -34,34 +34,37 @@ pub struct Block {
     pub coinbase: Coinbase,
     /// The transactions.
     pub txs: Vec<Tx>,
+    /// One proof in place of the shielded transactions' own (spec: "Scalability"; `docs/block.md`), or empty.
+    /// 64 bytes are its hash, standing where it was.
+    pub merge: Vec<u8>,
 }
 
 impl Block {
-    /// What `Header.txs` must be: a hash of the wire bytes of the coinbase and every transaction, each proof as
-    /// its hash. A block with one corrupted proof has a different ID from the honest one, and a block whose
-    /// proofs were dropped has the same.
+    /// What `Header.txs` must be: a hash of the merge and of the wire bytes of the coinbase and every transaction,
+    /// the merge and each proof as its hash. A block with one corrupted proof has a different ID from the honest
+    /// one, and a block whose proofs were dropped has the same.
     #[must_use]
     pub fn txs_root(&self) -> Digest {
-        hash(Tag::Txs, &self.parts(Tx::light).iter().map(Vec::as_slice).collect::<Vec<_>>())
+        hash(Tag::Txs, &self.parts(true).iter().map(Vec::as_slice).collect::<Vec<_>>())
     }
 
     /// The wire bytes: the header's fields in order, then the coinbase and each transaction, each after its length
     /// as a `u32`.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        self.written(Tx::encode)
+        self.written(false)
     }
 
     /// The wire bytes with each proof's hash where the proof is: a block that decodes with its transactions
     /// `pruned`, and is still its header's.
     #[must_use]
     pub fn light(&self) -> Vec<u8> {
-        self.written(Tx::light)
+        self.written(true)
     }
 
-    fn written(&self, tx: fn(&Tx) -> Vec<u8>) -> Vec<u8> {
+    fn written(&self, light: bool) -> Vec<u8> {
         let mut b = self.header.encode();
-        for part in self.parts(tx) {
+        for part in self.parts(light) {
             b.extend(u32::try_from(part.len()).unwrap_or(u32::MAX).to_le_bytes());
             b.extend(part);
         }
@@ -73,17 +76,22 @@ impl Block {
     #[must_use]
     pub fn decode(mut b: &[u8]) -> Option<Block> {
         let header = Header::decode(&mut b)?;
+        let merge = part(&mut b)?.to_vec();
         let coinbase = Coinbase::decode(part(&mut b)?)?;
         let mut txs = vec![];
         while !b.is_empty() {
             txs.push(Tx::decode(part(&mut b)?)?);
         }
-        Some(Block { header, coinbase, txs })
+        Some(Block { header, coinbase, txs, merge })
     }
 
-    /// The coinbase's wire bytes, then each transaction's as `tx` writes them.
-    fn parts(&self, tx: fn(&Tx) -> Vec<u8>) -> Vec<Vec<u8>> {
-        std::iter::once(self.coinbase.encode()).chain(self.txs.iter().map(tx)).collect()
+    /// The merge, the coinbase's wire bytes, then each transaction's; if `light`, the merge and each proof as its
+    /// hash.
+    fn parts(&self, light: bool) -> Vec<Vec<u8>> {
+        let hashed = light && !self.merge.is_empty() && self.merge.len() != 64;
+        let merge = if hashed { hash(Tag::Light, &[&self.merge]).to_vec() } else { self.merge.clone() };
+        let tx = if light { Tx::light } else { Tx::encode };
+        [merge, self.coinbase.encode()].into_iter().chain(self.txs.iter().map(tx)).collect()
     }
 }
 
@@ -120,7 +128,8 @@ pub enum Reject {
     Spent,
     /// A transaction whose `not_before` is above this block's height.
     Early,
-    /// A transaction proof that does not verify.
+    /// A transaction proof that does not verify, a merge that is not of the block's shielded transactions, or a
+    /// merged block's transaction with a proof of its own.
     Proof,
     /// A transparent input that names no unspent output, or one spent twice in this block.
     Unspent,
@@ -246,7 +255,7 @@ impl State {
     ///
     /// # Errors
     /// The first rule it breaks.
-    pub fn admits(&self, tx: &Tx, proof_ok: impl Fn(&Tx, u64) -> bool) -> Result<u64, Reject> {
+    pub fn admits(&self, tx: &Tx, proof_ok: impl Fn(Proved<'_>) -> bool) -> Result<u64, Reject> {
         check(tx.nullifiers.iter().all(|nf| !self.spent.contains(nf)), Reject::Spent)?;
         check(tx.not_before <= self.height, Reject::Early)?;
         let (id, mut t_in) = (tx.id(), 0u64);
@@ -257,7 +266,7 @@ impl State {
         }
         if tx.shielded() {
             check(self.anchors.contains(&tx.anchor), Reject::Anchor)?;
-            check(proof_ok(tx, t_in), Reject::Proof)?;
+            check(proof_ok(Proved::Tx(tx, t_in)), Reject::Proof)?;
         } else {
             check(t_in == tx.t_out() + tx.fee, Reject::Balance)?; // `Tx::decode` checked that the sum fits
         }
@@ -282,8 +291,9 @@ impl State {
     }
 
     /// Checks `block` against every rule and, only if all hold, applies it. `work` is the block's RandomX hash;
-    /// `proof_ok` verifies a transaction's proof, given `t_in`, the total of its transparent inputs; `now` is this
-    /// node's clock.
+    /// `proof_ok` verifies a transaction's proof, given `t_in`, the total of its transparent inputs, or a block's
+    /// merge, given its shielded transactions; `now` is this node's clock. The rules in their order, the cheap
+    /// before the dear: `docs/block.md`.
     ///
     /// Returns what [`State::undo`] needs to take it off again.
     ///
@@ -294,7 +304,7 @@ impl State {
         block: &Block,
         work: &[u8; 32],
         now: u64,
-        proof_ok: impl Fn(&Tx, u64) -> bool,
+        proof_ok: impl Fn(Proved<'_>) -> bool,
     ) -> Result<Undo, Reject> {
         let h = &block.header;
         let times: Vec<u64> = self.history.iter().map(|&(time, _)| time).collect();
@@ -304,15 +314,20 @@ impl State {
         check(chain::time_ok(h.time, &times, now), Reject::Time)?;
         check(h.difficulty == self.next_difficulty(), Reject::Difficulty)?;
         check(chain::meets(work, h.difficulty), Reject::Work)?;
-        let wire = block.parts(Tx::encode);
+        let wire = block.parts(false);
         check(chain::HEADER + wire.iter().map(|part| 4 + part.len()).sum::<usize>() <= tx::BLOCK, Reject::Size)?;
         check(h.txs == block.txs_root(), Reject::Txs)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
         let (mut spent, mut t_spent, mut pool) = (HashSet::new(), HashSet::new(), self.pool);
+        // A merged block's shielded transactions carry no proof of their own: the merge is theirs, checked once
+        // every cheaper rule has held.
+        let (merged, mut shielded) = (!block.merge.is_empty(), Vec::new());
         for tx in &block.txs {
-            let t_in = self.admits(tx, &proof_ok)?;
+            check(!merged || !tx.shielded() || tx.pruned(), Reject::Proof)?;
+            let t_in = self.admits(tx, |asked| merged || proof_ok(asked))?;
+            shielded.extend(tx.shielded().then_some((tx, t_in)));
             check(tx.nullifiers.iter().all(|nf| spent.insert(*nf)), Reject::Spent)?;
             check(tx.t_inputs.iter().all(|input| t_spent.insert((input.tx, input.index))), Reject::Unspent)?;
             // The proof shows notes in + `t_in` = notes out + `t_out` + fee, so this is what the notes gained.
@@ -326,6 +341,7 @@ impl State {
 
         let tree = self.grown(&block.txs).ok_or(Reject::Full)?;
         check(h.tree == tree.root(), Reject::Tree)?;
+        check(!merged || proof_ok(Proved::Merge(&shielded, &block.merge)), Reject::Proof)?;
 
         let matured = self.maturing.pop_front_if(|(at, _)| *at == h.height);
         let rewards = block.coinbase.rewards.iter().map(|r| r.output.cm).collect();
@@ -390,11 +406,53 @@ mod tests {
     }
 
     #[test]
+    fn a_merged_block_is_proven_by_its_merge_alone() {
+        let mut state = State::default();
+        for _ in 0..2 {
+            let b = block(&state, vec![]);
+            state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        }
+        // Two payments and what is transparent between them: the merge is asked of the two, in their order.
+        let mut txs = vec![spend(&state, [[1; 64], [2; 64]], 1), spend(&state, [[3; 64], [4; 64]], 2)];
+        let ids: Vec<Digest> = txs.iter().map(Tx::id).collect();
+        let asked = |asked: Proved<'_>| match asked {
+            Proved::Merge(paid, merge) => merge == [7; 100] && paid.iter().map(|(tx, _)| tx.id()).eq(ids.clone()),
+            Proved::Tx(..) => false,
+        };
+        let merged = |txs: &[Tx], merge: Vec<u8>| {
+            let mut b = block(&state, txs.iter().map(|tx| Tx::decode(&tx.encode()).unwrap()).collect());
+            b.merge = merge;
+            b.header.txs = b.txs_root();
+            b
+        };
+        // Invariant: a merged block's payment carries no proof of its own, which nothing would check.
+        let own = merged(&txs, vec![7; 100]);
+        assert_eq!(state.clone().apply(&own, &WORK, own.header.time, asked).err(), Some(Reject::Proof));
+        for tx in &mut txs {
+            tx.proof = vec![9; 64];
+        }
+        // Invariant: without a merge, a payment whose proof is only a hash proves nothing.
+        let bare = merged(&txs, vec![]);
+        assert_eq!(state.clone().apply(&bare, &WORK, bare.header.time, asked).err(), Some(Reject::Proof));
+        let other = merged(&txs, vec![8; 100]);
+        assert_eq!(state.clone().apply(&other, &WORK, other.header.time, asked).err(), Some(Reject::Proof));
+        let good = merged(&txs, vec![7; 100]);
+        // Invariant: the header commits to the merge, and a block is still its header's with the merge as its hash.
+        let mut swapped = merged(&txs, vec![7; 100]);
+        swapped.merge = vec![8; 100];
+        assert_eq!(state.clone().apply(&swapped, &WORK, good.header.time, asked).err(), Some(Reject::Txs));
+        let light = Block::decode(&good.light()).unwrap();
+        assert_eq!((light.merge.len(), light.txs_root()), (64, good.header.txs));
+        assert_eq!(Block::decode(&good.encode()).unwrap().merge, good.merge);
+        state.apply(&good, &WORK, good.header.time, asked).unwrap();
+    }
+
+    #[test]
     fn the_treasury_has_a_transparent_coin_each_block_and_the_supply_is_the_subsidies() {
         let mut state = State::default();
         let mined = |state: &mut State| {
             let b = block(state, vec![]);
-            state.apply(&b, &WORK, b.header.time, |_, _| true).unwrap()
+            state.apply(&b, &WORK, b.header.time, |_| true).unwrap()
         };
         let undo: Vec<Undo> = (0..3).map(|_| mined(&mut state)).collect();
         let ((id, index), coin) = coinbase::treasury(2).unwrap();
@@ -422,13 +480,13 @@ mod tests {
             txs: [0; 64],
             nonce: 0,
         };
-        let mut b = Block { header, coinbase, txs };
+        let mut b = Block { header, coinbase, txs, merge: vec![] };
         b.header.txs = b.txs_root();
         b
     }
 
     fn apply(state: &mut State, b: &Block) -> Result<(), Reject> {
-        state.apply(b, &WORK, b.header.time, |_, _| true).map(drop)
+        state.apply(b, &WORK, b.header.time, |_| true).map(drop)
     }
 
     /// Builds the next block with `txs` and applies it.
@@ -530,8 +588,11 @@ mod tests {
         (shield.nullifiers, shield.outputs, shield.proof) = (notes.nullifiers, notes.outputs, notes.proof);
         shield.t_inputs[0].signature = keys::t_sign(t_keys(0), &shield.id(), [4; 32]);
         let b = block(&state, vec![shield]);
-        assert_eq!(state.apply(&b, &WORK, b.header.time, |_, t_in| t_in != 30).err(), Some(Reject::Proof));
-        state.apply(&b, &WORK, b.header.time, |_, t_in| t_in == 30).unwrap();
+        assert_eq!(
+            state.apply(&b, &WORK, b.header.time, |asked| !matches!(asked, Proved::Tx(_, 30))).err(),
+            Some(Reject::Proof)
+        );
+        state.apply(&b, &WORK, b.header.time, |asked| matches!(asked, Proved::Tx(_, 30))).unwrap();
         assert_eq!((open(&state), state.pool()), (60, mined + subsidy(3) + subsidy(4) - 60));
     }
 
@@ -590,7 +651,7 @@ mod tests {
         for txs in txs {
             let b = block(&state, txs);
             let before = state.clone();
-            steps.push((before, state.apply(&b, &WORK, b.header.time, |_, _| true).unwrap()));
+            steps.push((before, state.apply(&b, &WORK, b.header.time, |_| true).unwrap()));
         }
         for (before, undo) in steps.into_iter().rev() {
             state.undo(undo);
@@ -613,7 +674,7 @@ mod tests {
         let before = state.clone();
         let b =
             block(&state, vec![pay(&state, &[(id, 0)], vec![pays(95, 1)], 5), spend(&state, [[5; 64], [6; 64]], 0)]);
-        let undo = state.apply(&b, &WORK, b.header.time, |_, _| true).unwrap();
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
         let bytes = state.encode();
         assert!(State::decode(&bytes) == Some(state.clone()));
         assert!(State::decode(&bytes[1..]).is_none() && State::decode(&[&bytes[..], &[0]].concat()).is_none());
@@ -677,8 +738,8 @@ mod tests {
             assert_eq!(apply(&mut state, &bad), Err(why));
             assert_eq!((state.height(), state.tip(), state.pool()), before);
         }
-        assert_eq!(state.apply(&good, &[0xff; 32], good.header.time, |_, _| true).err(), Some(Reject::Work));
-        let early = state.apply(&good, &WORK, good.header.time - 10_000, |_, _| true);
+        assert_eq!(state.apply(&good, &[0xff; 32], good.header.time, |_| true).err(), Some(Reject::Work));
+        let early = state.apply(&good, &WORK, good.header.time - 10_000, |_| true);
         assert_eq!(early.err(), Some(Reject::Time), "from the future");
         apply(&mut state, &good).unwrap();
     }
@@ -730,7 +791,7 @@ mod tests {
         assert_eq!(next(&mut state, vec![early]), Err(Reject::Early));
         let tx = spend(&state, [[1; 64], [2; 64]], 1);
         let b = block(&state, vec![tx]);
-        assert_eq!(state.apply(&b, &WORK, b.header.time, |_, _| false).err(), Some(Reject::Proof));
+        assert_eq!(state.apply(&b, &WORK, b.header.time, |_| false).err(), Some(Reject::Proof));
     }
 
     #[test]

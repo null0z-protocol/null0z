@@ -7,6 +7,7 @@
 //! and is left two claims of the shape's wiring. A shape's claims fold into one, weighed once.
 
 use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
 
 use p3_challenger::{CanObserve, CanSample};
 use p3_field::PrimeCharacteristicRing;
@@ -119,7 +120,7 @@ pub struct Shape<'a> {
 }
 
 /// What a block carries of a merge under the top in place of its proof.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Carried {
     /// Its linear check's settling.
     pub settling: Settling,

@@ -1224,9 +1224,9 @@ mod tests {
             nonce: 0,
         };
         let coinbase = coinbase::pay(height, &[(miner.clone(), money::reward(height) + fees)], [1; 32]);
-        let mut block = Block { header, coinbase, txs };
+        let mut block = Block { header, coinbase, txs, merge: vec![] };
         block.header.txs = block.txs_root();
-        state.apply(&block, &[0; 32], block.header.time, |_, _| true).unwrap();
+        state.apply(&block, &[0; 32], block.header.time, |_| true).unwrap();
         Block::decode(&block.encode()).unwrap()
     }
 

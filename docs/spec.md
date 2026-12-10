@@ -525,12 +525,16 @@ audit. The period is a range of places in the tree, and locked notes are left ou
   2.1 TB a year with every proof kept. Set again once the real spend circuit is proven in zero knowledge.
 - A block must verify (every proof in it) in a small fraction of the 300 seconds, or slow verification raises the
   orphan rate and favours large miners. Block size is lowered if measured verification time requires it.
-- At launch every transaction keeps its own proof in the block and nodes verify each one. There is no recursive
-  aggregation: it would add a recursion circuit to audit (threat 1) and put a proving race on the mining path.
-  Throughput is set by the measured proof size; aggregation can come later as its own audited proof version.
+- A block may carry one merge in place of its shielded transactions' proofs (provisional, `docs/block.md`):
+  a proof that each of them has a proof. `Header.txs` commits to it as it does to a proof, by its hash, and
+  each merged transaction carries 64 bytes where its proof was. A node checks the merge once, after every
+  cheaper rule, from the transactions alone. Today a merge covers all the block's shielded transactions, of
+  two notes each, a power of two of them; any other block carries its proofs and nodes verify each one. The
+  merge adds a recursion circuit to audit (threat 1), and making it takes far longer than checking it, so the
+  node's own miner does not merge yet.
 - Nodes check nullifiers against the spent set and append commitments.
-- A block on the wire: the header's fields in order (226 B), then the coinbase and each transaction, each after
-  its length as a `u32`. A node keeps blocks in numbered files that only grow, each block after its RandomX hash.
+- A block on the wire: the header's fields in order (226 B), then the merge (empty if none), the coinbase and
+  each transaction, each after its length as a `u32`. A node keeps blocks in numbered files that only grow, each block after its RandomX hash.
 - A node prunes by default. A block it has verified is needed again only to undo a reorganization or to serve a
   peer, so a node keeps the last 2,016 blocks (about a week) and,
   for older ones, only what they left behind: the state, and the headers of the active chain. About once a day

@@ -1,6 +1,7 @@
 //! Points of a batch's quirky extension: one univariate coordinate for the six low bits, then multilinear ones.
 
 use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
 
 use p3_binary_field::fold_rows;
 use p3_binary_pcs::whir::{WeightedClaim, WeightedOpening};
@@ -14,7 +15,7 @@ use crate::Challenge;
 use crate::skip::{K_SKIP, SKIP_SIZE, lagrange_weights};
 
 /// A point: `skip` on the skip domain for the six low bits, `rest` multilinear, most significant first.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct QuirkyPoint {
     /// The univariate coordinate.
     pub skip: Challenge,

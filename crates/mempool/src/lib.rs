@@ -14,7 +14,7 @@ use hash::{Digest, Tag, hash};
 use state::{Reject, State};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
-use tx::Tx;
+use tx::{Proved, Tx};
 
 /// Leading zero bits a stamp's hash must have: about a million hashes, a second beside a proof that takes ten.
 pub const STAMP: u32 = if cfg!(test) { 4 } else { 20 };
@@ -84,7 +84,7 @@ impl Mempool {
         tx: Tx,
         nonce: u64,
         state: &State,
-        proof_ok: impl Fn(&Tx, u64) -> bool,
+        proof_ok: impl Fn(Proved<'_>) -> bool,
     ) -> Result<(), Refused> {
         let wire = tx.encode();
         check(stamped(&hash(Tag::Stamp, &[&wire]), nonce), Refused::Stamp)?;
@@ -157,12 +157,8 @@ impl Mempool {
 
     /// Drops what `state`, the new tip, would no longer have: transactions now in a block, or clashing with one.
     pub fn settle(&mut self, state: &State) {
-        let gone: Vec<Digest> = self
-            .txs
-            .iter()
-            .filter(|(_, held)| state.admits(&held.tx, |_, _| true).is_err())
-            .map(|(id, _)| *id)
-            .collect();
+        let gone: Vec<Digest> =
+            self.txs.iter().filter(|(_, held)| state.admits(&held.tx, |_| true).is_err()).map(|(id, _)| *id).collect();
         for id in &gone {
             self.remove(id);
         }
@@ -214,9 +210,9 @@ mod tests {
             txs: [0; 64],
             nonce: 0,
         };
-        let mut b = Block { header, coinbase, txs };
+        let mut b = Block { header, coinbase, txs, merge: vec![] };
         b.header.txs = b.txs_root();
-        state.apply(&b, &[0; 32], b.header.time, |_, _| true).unwrap();
+        state.apply(&b, &[0; 32], b.header.time, |_| true).unwrap();
     }
 
     /// A shielded transaction spending two notes told apart by `n`, with no real proof.
@@ -242,7 +238,7 @@ mod tests {
     }
 
     fn add(pool: &mut Mempool, state: &State, tx: &Tx) -> Result<(), Refused> {
-        pool.add(copy(tx), stamp(tx), state, |_, _| true)
+        pool.add(copy(tx), stamp(tx), state, |_| true)
     }
 
     #[test]
@@ -250,9 +246,9 @@ mod tests {
         let (mut pool, state) = (Mempool::default(), chain());
         let tx = spend(&state, 1, STEP);
         let unstamped = (0..u64::MAX).find(|nonce| !stamped(&hash(Tag::Stamp, &[&tx.encode()]), *nonce)).unwrap();
-        assert_eq!(pool.add(copy(&tx), unstamped, &state, |_, _| true), Err(Refused::Stamp));
+        assert_eq!(pool.add(copy(&tx), unstamped, &state, |_| true), Err(Refused::Stamp));
         assert_eq!(add(&mut pool, &state, &spend(&state, 1, STEP - 1)), Err(Refused::Fee));
-        assert_eq!(pool.add(copy(&tx), stamp(&tx), &state, |_, _| false), Err(Refused::Invalid(Reject::Proof)));
+        assert_eq!(pool.add(copy(&tx), stamp(&tx), &state, |_| false), Err(Refused::Invalid(Reject::Proof)));
         assert_eq!(add(&mut pool, &state, &tx), Ok(()));
         assert_eq!(add(&mut pool, &state, &tx), Err(Refused::Clash));
         let mut again = spend(&state, 1, 2 * STEP);

@@ -134,6 +134,19 @@ pub struct Tx {
     pub proof: Vec<u8>,
 }
 
+/// A transaction and `t_in`, the total its transparent inputs bring.
+pub type Paid<'a> = (&'a Tx, u64);
+
+/// What a node asks of what checks proofs for it (spec: "Proof versions", "Scalability").
+#[derive(Clone, Copy)]
+pub enum Proved<'a> {
+    /// Whether the transaction, whose transparent inputs bring this much, carries a proof of its shielded part.
+    Tx(&'a Tx, u64),
+    /// Whether the bytes are one proof that each of these payments, in their order, has a proof of its shielded
+    /// part.
+    Merge(&'a [Paid<'a>], &'a [u8]),
+}
+
 impl Tx {
     /// Every field but the proof and the transparent signatures, and the network: what the keys sign and the proof
     /// is bound to. No signature is in it, so nobody can change the ID of a transaction they did not make.

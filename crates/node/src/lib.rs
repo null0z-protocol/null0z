@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tx::Tx;
+use tx::{Proved, Tx};
 use zeroize::Zeroizing;
 
 /// The most peers at once.
@@ -87,7 +87,7 @@ struct Book {
     file: PathBuf,
 }
 
-impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync> Node<W, P> {
+impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
     /// A node keeping its chain in `dir`, with no peers yet.
     ///
     /// # Errors
@@ -232,14 +232,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         let header =
             Header { aux: vec![], version, height, prev, time: now(), difficulty, tree, txs: [0; 64], nonce: 0 };
         let coinbase = pay(money::reward(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
-        let mut block = Block { header, coinbase, txs };
+        let mut block = Block { header, coinbase, txs, merge: vec![] };
         block.header.txs = block.txs_root();
         for nonce in 0..tries {
             block.header.nonce = nonce;
             let work = work(&end.key(), &block.header.encode());
             if chain::meets(&work, difficulty) {
                 let mut forks = lock(&self.forks);
-                let added = forks.add(&block, |_, _| work, now(), |tx, t_in| self.proven(tx, t_in));
+                let added = forks.add(&block, |_, _| work, now(), |asked| self.proven(asked));
                 lock(&self.pool).settle(forks.state());
                 return match added {
                     Ok(true) => {
@@ -370,7 +370,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
         let mut forks = lock(&self.forks);
         let before = forks.state().tip();
         let held = |tx: &Tx| lock(&self.pool).proof(tx);
-        let reply = peer.receive(message, &mut forks, now(), &self.work, |tx, t_in| self.proven(tx, t_in), held);
+        let reply = peer.receive(message, &mut forks, now(), &self.work, |asked| self.proven(asked), held);
         let tip = if forks.state().tip() == before { None } else { peer::tip(&forks) };
         if tip.is_some() {
             lock(&self.pool).settle(forks.state());
@@ -391,8 +391,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(&Tx, u64) -> bool + Sync>
 
     /// Whether a block's transaction has a proof that holds: one checked when the transaction was taken into the
     /// mempool is not checked again.
-    fn proven(&self, tx: &Tx, t_in: u64) -> bool {
-        lock(&self.pool).holds(tx) || (self.proof_ok)(tx, t_in)
+    fn proven(&self, asked: Proved<'_>) -> bool {
+        matches!(asked, Proved::Tx(tx, _) if lock(&self.pool).holds(tx)) || (self.proof_ok)(asked)
     }
 
     /// Sends a message's bytes to the peers at the addresses `to` picks.
@@ -431,14 +431,14 @@ mod tests {
     use std::time::Instant;
 
     type Work = fn(&[u8; 32], &[u8]) -> [u8; 32];
-    type ProofOk = fn(&Tx, u64) -> bool;
+    type ProofOk = fn(Proved<'_>) -> bool;
     type Test = Node<Work, ProofOk>;
 
     static MINER: LazyLock<keys::Address> = LazyLock::new(|| keys::address(&[9; 32], 0));
 
     /// A listening node that holds `blocks`, and where it listens.
     fn node(name: &str, blocks: &[Block]) -> (Arc<Test>, SocketAddr) {
-        checking(name, blocks, |_, _| true)
+        checking(name, blocks, |_| true)
     }
 
     /// The same, checking the proofs of the transactions it is sent with `proof_ok`.
@@ -448,7 +448,7 @@ mod tests {
         let work: Work = |_, _| [0; 32];
         let node = Arc::new(Node::open(&dir, work, proof_ok).unwrap());
         for b in blocks {
-            lock(&node.forks).add(b, |_, _| [0; 32], now(), |_, _| true).unwrap();
+            lock(&node.forks).add(b, |_, _| [0; 32], now(), |_| true).unwrap();
         }
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (at, listening) = (listener.local_addr().unwrap(), node.clone());
@@ -472,9 +472,9 @@ mod tests {
                 nonce: 0,
             };
             let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height))], [1; 32]);
-            let mut b = Block { header, coinbase, txs: vec![] };
+            let mut b = Block { header, coinbase, txs: vec![], merge: vec![] };
             b.header.txs = b.txs_root();
-            state.apply(&b, &[0; 32], now(), |_, _| true).unwrap();
+            state.apply(&b, &[0; 32], now(), |_| true).unwrap();
             b
         });
         mined.collect()
@@ -556,7 +556,7 @@ mod tests {
         use wallet::{Ledger, Payment, Viewer};
         let blocks = mine(usize::try_from(money::MATURITY).unwrap() + 2);
         let ((a, a_at), (b, b_at)) =
-            (checking("wallet-a", &blocks, proof::checks), checking("wallet-b", &blocks, proof::checks));
+            (checking("wallet-a", &blocks, proof::proves), checking("wallet-b", &blocks, proof::proves));
         joined(&b, a_at, &b, a.height());
         until(|| !lock(&a.peers).is_empty());
         let link = |at| wallet::Node::connect(TcpStream::connect(at).unwrap(), [7; 64]).unwrap();

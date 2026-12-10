@@ -23,6 +23,8 @@ use alloc::format;
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use p3_maybe_rayon::prelude::*;
+
 use super::keccak_rounds::KeccakRounds;
 use super::layout::{Layout, Rows, Run};
 use super::merkle::{DIGEST, MerkleNode};
@@ -499,10 +501,10 @@ pub(super) fn fill(
         draws::rows(&piece, state, shape.rows, shape.depth, shape.left);
     let indices = shape.strata().into_iter().zip(drawn);
     let indices: Vec<usize> = indices.map(|(of, drawn)| shape.index(of, drawn)).collect();
-    let (mut pieces, mut nodes, mut products, mut held) =
-        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    let (mut roots, mut values, mut weights) = (Vec::new(), Vec::new(), Vec::new());
-    for (&(row, siblings), &index) in rows.iter().zip(&indices) {
+    // A row's work is its own: the path's hashes, the fold and the weight. So the rows are worked side by
+    // side, and laid down in their order.
+    let rows: Vec<(Row<'_>, usize)> = rows.iter().copied().zip(indices.iter().copied()).collect();
+    let worked = rows.par_iter().map(|&((row, siblings), index)| {
         let limbs = if shape.words { 1 } else { LIMBS };
         let hashed: Vec<u64> = row
             .iter()
@@ -516,16 +518,24 @@ pub(super) fn fill(
         } else {
             weigh::rows(&stood, at)
         };
-        pieces.extend(rounds);
-        nodes.extend(levels);
-        products.extend(factors.into_iter().chain(weighing));
-        held.extend(elements.into_iter().chain(weighed));
-        let run = [pieces.len(), nodes.len(), products.len(), held.len()];
+        let products: Vec<_> = factors.into_iter().chain(weighing).collect();
+        let held: Vec<_> = elements.into_iter().chain(weighed).collect();
         assert_eq!(
-            run,
-            per.map(|run| run * (roots.len() + 1)),
+            [rounds.len(), levels.len(), products.len(), held.len()],
+            per,
             "a row's run of each kind"
         );
+        (rounds, levels, products, held, (root, value, weight))
+    });
+    let worked: Vec<_> = worked.collect();
+    let (mut pieces, mut nodes, mut products, mut held) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    let (mut roots, mut values, mut weights) = (Vec::new(), Vec::new(), Vec::new());
+    for (rounds, levels, factors, elements, (root, value, weight)) in worked {
+        pieces.extend(rounds);
+        nodes.extend(levels);
+        products.extend(factors);
+        held.extend(elements);
         roots.push(root);
         values.push(value);
         weights.push(weight);

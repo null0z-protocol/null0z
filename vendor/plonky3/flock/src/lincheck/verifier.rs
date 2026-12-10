@@ -1,6 +1,7 @@
 //! The lincheck verifier: replay the product sumcheck, then close it by one forward walk of the circuit.
 
 use alloc::vec::Vec;
+use serde::{Deserialize, Serialize};
 
 use p3_challenger::{CanObserve, CanSample};
 use p3_field::PrimeCharacteristicRing;
@@ -26,7 +27,7 @@ use crate::{Batch, Challenge, Val};
 /// [`reduce`] reads the circuit's digest and sizes and none of its gates or links, so a proof that checks
 /// another's lincheck (a merge) can do that much and give this out; [`Settling::holds`] is the rest, a walk of
 /// the circuit's kinds and a sum over its links, which is linear in the circuit and done by who has it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Settling {
     /// The zerocheck's point.
     pub zerocheck: QuirkyPoint,

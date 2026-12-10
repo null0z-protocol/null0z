@@ -1477,3 +1477,26 @@ about 740 million at a quarter, so some 330 million of the 2^30 are free for the
 Past a quarter the reduction's weight, which does not shrink with the rate, is the floor (183,040 of
 the products). The links fall with the rows: 1,994,454 at a quarter, and their two folds take 0.9 s and
 1.0 s. One pinned shape in the suite changed with the default (the small real opening: rows 19 and 9).
+
+### The folds made cheaper (2026-12-09)
+
+Two changes to `wiring/fold.rs`, the proofs the same as before (the verifier's replay and the tests are
+untouched):
+
+- The constants' fold walked the links once for each of a word's 64 bits. It walks those with a constant
+  once, adding a link's weight into each bit set.
+- The weight's fold built `eq` over all the block's words, 2^24 elements a claim. A claim's `eq` at the
+  words is its `eq` at the slots by its `eq` at an instance's words, so the slots' rounds run on tables a
+  slot long (the slot's words' weights summed by the claim's `eq`), and the words' rounds on tables an
+  instance long.
+
+Measured on the spend-sized wiring at a quarter rate (1,994,454 links):
+
+| | before | now |
+|---|---|---|
+| the constants' fold, two claims | 1.0 s | 0.17 s |
+| the weight's fold, two claims | 0.88 s | 0.59 s |
+
+What is left of the weight's fold: each claim's weights for every link and `eq` over the links (0.14 s),
+the links' rounds (0.06 s), the words' weights at the links' point (0.14 s), and the sums over the
+block's words.

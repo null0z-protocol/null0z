@@ -19457,10 +19457,10 @@ index c7aaa80..c4987ee 100644
 +}
 diff --git a/flock/src/wiring/fold.rs b/flock/src/wiring/fold.rs
 new file mode 100644
-index 0000000..5638b77
+index 0000000..89e76eb
 --- /dev/null
 +++ b/flock/src/wiring/fold.rs
-@@ -0,0 +1,544 @@
+@@ -0,0 +1,585 @@
 +//! Claims of a wiring's weight at a point, folded into one.
 +//!
 +//! Whoever checks a wired proof weighs the wiring at a point: a product or three for every link. For a node
@@ -19727,17 +19727,63 @@ index 0000000..5638b77
 +        let mut rounds = Vec::new();
 +        let over = sumcheck.over(tables.collect(), claims[0].links.len(), &mut rounds);
 +        let links = sumcheck.point.clone();
-+        // Over the words: the claims' `eq` at the words, by their `eq` at the links' point, against each word's
-+        // weight from the links at that point.
-+        let mut by = Challenge::zero_vec(self.instance_words(batch) << self.log_block);
-+        for (claim, table) in claims.iter().zip(&over) {
-+            let eq = Poly::new_from_point(&claim.words, table.weights()[0]);
-+            by.par_iter_mut()
-+                .zip(eq.as_slice().par_iter())
-+                .for_each(|(sum, &of)| *sum += of);
++        // Over the words. A claim's `eq` at the words is its `eq` at the slots by its `eq` at an instance's
++        // words, so the slots' rounds run on a table a slot long for each claim: the claim's `eq` at the slots,
++        // by its `eq` at the links' point, against the slot's words' weights from the links at that point,
++        // summed by the claim's `eq` at the words.
++        let (slots, each) = (self.log_block, self.instance_words(batch));
++        let weights = self.word_weights(batch, &links, Challenge::ONE);
++        let inner: Vec<Poly<Challenge>> = claims
++            .iter()
++            .map(|claim| Poly::new_from_point(&claim.words[slots..], Challenge::ONE))
++            .collect();
++        let tables = claims
++            .iter()
++            .zip(&over)
++            .zip(&inner)
++            .map(|((claim, table), eq)| {
++                let summed = |slot: &[Challenge]| -> Challenge {
++                    slot.iter()
++                        .zip(eq.as_slice())
++                        .map(|(&of, &by)| of * by)
++                        .sum()
++                };
++                let outer = Poly::new_from_point(&claim.words[..slots], table.weights()[0]);
++                ProductSumcheck::new(
++                    outer.as_slice().to_vec(),
++                    weights.par_chunks(each).map(summed).collect(),
++                )
++            });
++        let over = sumcheck.over(tables.collect(), slots, &mut rounds);
++        // Then an instance's words: the claims' `eq` there, by what is left of each, against the words' weights
++        // at the slots' point.
++        let mut by = Challenge::zero_vec(each);
++        for (table, eq) in over.iter().zip(&inner) {
++            by.iter_mut()
++                .zip(eq.as_slice())
++                .for_each(|(sum, &of)| *sum += table.weights()[0] * of);
 +        }
-+        let table = ProductSumcheck::new(by, self.word_weights(batch, &links, Challenge::ONE));
-+        let value = sumcheck.last(table, claims[0].words.len(), &mut rounds);
++        let at = Poly::new_from_point(&sumcheck.point[links.len()..], Challenge::ONE);
++        let scaled =
++            |sum: Vec<Challenge>, (slot, &by): (&[Challenge], &Challenge)| -> Vec<Challenge> {
++                sum.iter()
++                    .zip(slot)
++                    .map(|(&sum, &of)| sum + by * of)
++                    .collect()
++            };
++        let added =
++            |a: Vec<Challenge>, b: Vec<Challenge>| a.iter().zip(&b).map(|(&a, &b)| a + b).collect();
++        let zero = || Challenge::zero_vec(each);
++        let bound = weights
++            .par_chunks(each)
++            .zip(at.as_slice().par_iter())
++            .fold(zero, scaled)
++            .reduce(zero, added);
++        let value = sumcheck.last(
++            ProductSumcheck::new(by, bound),
++            claims[0].words.len() - slots,
++            &mut rounds,
++        );
 +        let words = sumcheck.point.split_off(links.len());
 +        (
 +            FoldProof { rounds, value },
@@ -19835,23 +19881,18 @@ index 0000000..5638b77
 +                .sum()
 +        });
 +        let at = Poly::new_from_point(&links, Challenge::ONE);
-+        let unit = |v: usize| {
-+            (0..width)
-+                .map(|bit| {
-+                    if bit == v {
-+                        Challenge::ONE
-+                    } else {
-+                        Challenge::ZERO
-+                    }
-+                })
-+                .collect::<Vec<_>>()
-+        };
-+        let constants = (0..width).map(|v| {
-+            self.constant_weights(at.as_slice(), &unit(v))
-+                .into_par_iter()
-+                .sum()
++        // One walk of the links that have a constant: a link's weight into each bit its constant has set.
++        let fixed = self
++            .links
++            .iter()
++            .zip(at.as_slice())
++            .filter(|(link, _)| link.constant != 0);
++        let constants = fixed.fold(Challenge::zero_vec(width), |mut sums, (link, &weight)| {
++            let set = (0..width).filter(|v| link.constant >> v & 1 == 1);
++            set.for_each(|v| sums[v] += weight);
++            sums
 +        });
-+        let table = ProductSumcheck::new(by.collect(), constants.collect());
++        let table = ProductSumcheck::new(by.collect(), constants);
 +        let value = sumcheck.last(table, width.ilog2() as usize, &mut rounds);
 +        let bits = Poly::new_from_point(&sumcheck.point[links.len()..], Challenge::ONE)
 +            .as_slice()

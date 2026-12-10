@@ -1268,3 +1268,46 @@ Two things the larger runs found:
   has left and at least one hash after them. Only toy security has so few; the layout now refuses it
   rather than wiring to a copy that is not there. The layout also refuses two different circuits under
   one name.
+
+### Where the circuit's size was going: padding. Dealt exactly, it halves (2026-12-09)
+
+The spend-sized opening's kinds, counted (`KIND` lines of the ignored test):
+
+| kind | copies | a copy | products | bits |
+|---|---|---|---|---|
+| keccak (a piece of a permutation) | 68,016 | 2^13 bits, 4,800 | 326 million | 557 million |
+| mul64 | 286,388 | 2^10 bits, 729 | 209 million | 293 million |
+| node | 6,606 | 2^12 bits, 512 | 3 million | 27 million |
+| hold | 29,537 | 2^9 bits | none | 15 million |
+| the packs, draws, points and reads | under 1,000 in all | | none | 2 million |
+
+That is 539 million products in 0.9 billion bits. The circuit was counted at 1,015 million products in
+2^31 bits because a composite rounds each kind's copies up to a power of two, and both great kinds sit
+just past one (68,016 past 65,536; 286,388 past 262,144): nearly half of it was padding.
+
+`layout::Dealt` now gives an instance exactly the copies the block needs of each kind, as parts of a power
+of two each (34 keccak pieces as 32 + 2; a kind may be several parts of the instance's circuit). The whole
+circuit keeps its rounding: it is only how words are named, and is never proved.
+
+Measured, same real proof (2^28 bits committed, 128 bits), this PC:
+
+| | before | now |
+|---|---|---|
+| instances | 2,048 of 2^20 bits, 495,872 products | 2,048 of 2^19 bits, 267,308 products |
+| in all | 2^31 bits, 1,015 million products | 2^30 bits, 547 million products |
+| proving | 2.9 s | 1.45 s |
+| checking | 0.8 s | 0.8 s |
+
+Over 512 instances of 2^21 bits the same takes 1.75 s. The prover's stages before this change (3.0 s):
+commitment 0.24 s, zerocheck 0.28 s, linear check 1.7 s, opening 0.7 s; the linear check was then tightened
+a little (set bits walked, the links' weights scaled where their table is made, bind and round in one pass).
+
+### Open: the merge's own proof is costly to check, by its links
+
+Checking takes 0.8 s whatever the circuit's size, and most of that is the links: the verifier weighs the
+wiring at a point with a few products for each link, and there are 2.6 million. For a person's node that
+is nothing. For a merge above this one, which must check this proof inside a circuit, it is some eight
+million field products, thirty times the opening's whole count of mul64. A merge tree needs the links in
+a form that is weighed in few steps: they repeat by row and by kind, so a rule for a row's links and a
+count of rows could stand for them; or the wiring's weights committed once for a shape and opened at the
+point. Neither is built. This is to be settled before the merge tree, not after.

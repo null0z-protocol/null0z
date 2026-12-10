@@ -357,6 +357,12 @@ impl Opening {
         (dealt.witness(&filled), ran)
     }
 
+    /// Each kind of the opening: its name, its copies, a copy's bits as a power of two and its products.
+    #[cfg(test)]
+    pub(super) fn kinds(&self) -> Vec<(alloc::string::String, usize, usize, usize)> {
+        self.take().0.kinds()
+    }
+
     /// The kind, the copy and the word in it that a word of the circuit is: for a failing test to say.
     #[cfg(test)]
     pub(super) fn named(

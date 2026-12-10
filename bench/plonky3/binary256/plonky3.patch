@@ -4149,10 +4149,10 @@ index 0000000..a307715
 +}
 diff --git a/flock/src/gadgets/joined.rs b/flock/src/gadgets/joined.rs
 new file mode 100644
-index 0000000..c1bcb78
+index 0000000..4494bb5
 --- /dev/null
 +++ b/flock/src/gadgets/joined.rs
-@@ -0,0 +1,489 @@
+@@ -0,0 +1,495 @@
 +//! An opening whole, as who checks it runs it (`WhirVerifier::replay`), in one circuit (the coin's
 +//! `docs/recursion.md`, "The opening joined").
 +//!
@@ -4512,6 +4512,12 @@ index 0000000..c1bcb78
 +        (dealt.witness(&filled), ran)
 +    }
 +
++    /// Each kind of the opening: its name, its copies, a copy's bits as a power of two and its products.
++    #[cfg(test)]
++    pub(super) fn kinds(&self) -> Vec<(alloc::string::String, usize, usize, usize)> {
++        self.take().0.kinds()
++    }
++
 +    /// The kind, the copy and the word in it that a word of the circuit is: for a failing test to say.
 +    #[cfg(test)]
 +    pub(super) fn named(
@@ -4829,10 +4835,10 @@ index 0000000..8960c23
 +}
 diff --git a/flock/src/gadgets/layout.rs b/flock/src/gadgets/layout.rs
 new file mode 100644
-index 0000000..05c5430
+index 0000000..3127551
 --- /dev/null
 +++ b/flock/src/gadgets/layout.rs
-@@ -0,0 +1,284 @@
+@@ -0,0 +1,314 @@
 +//! Gadgets joined in one circuit: each takes a run of copies of the kinds it needs, a kind shared by all that
 +//! use it (the coin's `docs/recursion.md`, "One layout for the opening").
 +//!
@@ -4906,6 +4912,14 @@ index 0000000..05c5430
 +    /// The circuit of all that was taken.
 +    pub(super) fn circuit(&self) -> Circuit {
 +        Circuit::composite(self.order().0)
++    }
++
++    /// Each kind: its name, its copies, a copy's bits as a power of two and a copy's products.
++    #[cfg(test)]
++    pub(super) fn kinds(&self) -> Vec<(String, usize, usize, usize)> {
++        let each = self.0.iter();
++        each.map(|(name, of, copies)| (name.clone(), *copies, of.k_log(), of.num_ands()))
++            .collect()
 +    }
 +
 +    #[cfg(test)]
@@ -4994,47 +5008,52 @@ index 0000000..05c5430
 +/// A layout dealt over a block of instances: the prover keeps a challenge-field element or two for every bit
 +/// of an instance, so a great circuit is a small one repeated, each kind's copies dealt over the instances in
 +/// order and the links crossing them. A word of the whole circuit is an instance and a word in it.
++///
++/// An instance holds as many copies of a kind as the block needs and no more, in parts of a power of two
++/// each: rounded up to one power of two, a kind a little past one would double.
 +#[derive(Clone, Debug)]
 +pub struct Dealt {
 +    /// The circuit of one instance.
 +    circuit: Circuit,
 +    /// The block's instances, as a power of two.
 +    log_block: usize,
-+    /// Each kind: its first word in the whole circuit, a copy's words, its copies there, its copies in an
-+    /// instance as a power of two, and its part of the instance's circuit.
-+    kinds: Vec<[usize; 5]>,
++    /// Each kind: its first word in the whole circuit, a copy's words, its copies there and its copies in an
++    /// instance.
++    kinds: Vec<[usize; 4]>,
++    /// Each part of the instance's circuit: its kind, the first of the kind's copies in an instance it holds,
++    /// and its copies as a power of two.
++    parts: Vec<[usize; 3]>,
 +}
 +
 +impl Layout {
 +    /// The layout dealt over `2^log_block` instances.
 +    pub(super) fn deal(&self, log_block: usize) -> Dealt {
 +        let (whole, place) = (self.circuit(), self.order().1);
-+        let log = |kind: usize| {
-+            whole.parts()[place[kind]]
-+                .log_copies()
-+                .saturating_sub(log_block)
-+        };
-+        let mut order: Vec<usize> = (0..self.0.len()).collect();
-+        order.sort_by_key(|&kind| core::cmp::Reverse(self.0[kind].1.k_log() + log(kind)));
++        let held = |kind: usize| self.0[kind].2.max(1).div_ceil(1 << log_block);
++        // A kind's copies in an instance are the set bits of their count, the greatest first.
++        let mut parts: Vec<[usize; 3]> = (0..self.0.len())
++            .flat_map(|kind| {
++                let logs = (0..usize::BITS as usize)
++                    .rev()
++                    .filter(move |log| held(kind) >> log & 1 == 1);
++                logs.map(move |log| [kind, held(kind) >> (log + 1) << (log + 1), log])
++            })
++            .collect();
++        parts.sort_by_key(|&[kind, _, log]| core::cmp::Reverse(self.0[kind].1.k_log() + log));
 +        let circuit = Circuit::composite(
-+            order
++            parts
 +                .iter()
-+                .map(|&kind| (self.0[kind].1.clone(), log(kind)))
++                .map(|&[kind, _, log]| (self.0[kind].1.clone(), log))
 +                .collect(),
 +        );
 +        let kinds = (0..self.0.len())
 +            .map(|kind| {
-+                let (part, at) = (
-+                    &whole.parts()[place[kind]],
-+                    order.iter().position(|&of| of == kind),
-+                );
-+                let words = 1 << (part.kind().k_log() - 6);
++                let part = &whole.parts()[place[kind]];
 +                [
 +                    part.word(0, 0),
-+                    words,
++                    1 << (part.kind().k_log() - 6),
 +                    1 << part.log_copies(),
-+                    log(kind),
-+                    at.expect("a part"),
++                    held(kind),
 +                ]
 +            })
 +            .collect();
@@ -5042,6 +5061,7 @@ index 0000000..05c5430
 +            circuit,
 +            log_block,
 +            kinds,
++            parts,
 +        }
 +    }
 +}
@@ -5061,14 +5081,27 @@ index 0000000..05c5430
 +
 +    /// The instance and the word in it that a word of the whole circuit is.
 +    fn place(&self, word: usize) -> (usize, usize) {
-+        let within = |&&[first, words, copies, ..]: &&[usize; 5]| {
++        let within = |&[first, words, copies, _]: &[usize; 4]| {
 +            (first..first + words * copies).contains(&word)
 +        };
-+        let [first, words, _, log, at] = *self.kinds.iter().find(within).expect("a word of a kind");
++        let kind = self
++            .kinds
++            .iter()
++            .position(within)
++            .expect("a word of a kind");
++        let [first, words, _, held] = self.kinds[kind];
 +        let copy = (word - first) / words;
++        let holds = |&&[of, from, log]: &&[usize; 3]| {
++            of == kind && (from..from + (1 << log)).contains(&(copy % held))
++        };
++        let at = self
++            .parts
++            .iter()
++            .position(|part| holds(&part))
++            .expect("a copy of an instance");
 +        (
-+            copy >> log,
-+            self.circuit.parts()[at].word(copy & ((1 << log) - 1), (word - first) % words),
++            copy / held,
++            self.circuit.parts()[at].word(copy % held - self.parts[at][1], (word - first) % words),
 +        )
 +    }
 +
@@ -5093,20 +5126,23 @@ index 0000000..05c5430
 +
 +    /// The witness of a block from each kind's rows.
 +    pub(super) fn witness(&self, rows: &Rows) -> Witness {
-+        let none = Vec::new();
-+        let ordered: Vec<Witness> = (0..self.kinds.len())
-+            .map(|at| {
-+                let kind = self
-+                    .kinds
-+                    .iter()
-+                    .position(|of| of[4] == at)
-+                    .expect("a part");
-+                let (part, rows) = (&self.circuit.parts()[at], rows.0.get(kind).unwrap_or(&none));
-+                let padding = rows.first().cloned().unwrap_or_default();
++        let (none, empty) = (Vec::new(), Vec::new());
++        let parts = self.parts.iter().zip(self.circuit.parts());
++        let made: Vec<Witness> = parts
++            .map(|(&[kind, from, log], part)| {
++                let (rows, held) = (rows.0.get(kind).unwrap_or(&none), self.kinds[kind][3]);
++                // A copy past the kind's rows is the first again.
++                let padding = rows.first().unwrap_or(&empty);
++                let dealt: Vec<&Vec<u64>> = (0..1usize << self.log_block)
++                    .flat_map(|instance| {
++                        (0..1usize << log).map(move |copy| instance * held + from + copy)
++                    })
++                    .map(|copy| rows.get(copy).unwrap_or(padding))
++                    .collect();
 +                Witness::generate(
 +                    part.kind(),
-+                    self.log_block + part.log_copies(),
-+                    rows,
++                    self.log_block + log,
++                    &dealt,
 +                    &padding,
 +                    |row, words| {
 +                        words[..row.len()].copy_from_slice(row);
@@ -5114,7 +5150,7 @@ index 0000000..05c5430
 +                )
 +            })
 +            .collect();
-+        Witness::composite(&self.circuit, &ordered)
++        Witness::composite(&self.circuit, &made)
 +    }
 +}
 diff --git a/flock/src/gadgets/lock.rs b/flock/src/gadgets/lock.rs
@@ -11445,7 +11481,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..28caf6e 100644
+index 559d41f..2d43c48 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11549,7 +11585,7 @@ index 559d41f..28caf6e 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3824 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3835 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15331,6 +15367,17 @@ index 559d41f..28caf6e 100644
 +        assert!(fixed(other).broken(&batch, moved.z()).is_some());
 +    }
 +
++    if !whole {
++        let mut kinds = joined.kinds();
++        kinds.sort_by_key(|&(_, copies, _, ands)| core::cmp::Reverse(copies * ands));
++        for (name, copies, log, ands) in kinds {
++            std::eprintln!(
++                "KIND {:>13} products {:>11} bits  {copies:>8} x (2^{log}, {ands})  {name}",
++                copies * ands,
++                copies << log
++            );
++        }
++    }
 +    // The same circuit dealt over a block of small instances, which is what the prover can take: the same
 +    // links, across the instances; proved and checked.
 +    let dealt = joined.dealt(log_block);
@@ -15361,7 +15408,7 @@ index 559d41f..28caf6e 100644
 +fn a_real_opening_is_checked_by_the_joined_circuit() {
 +    let (shapes, sizes, _) = real_opening(20, 32, 8, true);
 +    assert_eq!(shapes, (vec![6, 4, 4], vec![40, 12]));
-+    assert_eq!(sizes, [(28, 87_359_488), (20, 341_248)]);
++    assert_eq!(sizes, [(28, 87_359_488), (19, 205_465)]);
 +}
 +
 +/// The same at a spend's size: a claim on `2^28` bits at 128 bits. Run by hand: minutes and gigabytes.
@@ -16570,10 +16617,10 @@ index 0000000..c9bee9e
 +}
 diff --git a/flock/src/lincheck/linked.rs b/flock/src/lincheck/linked.rs
 new file mode 100644
-index 0000000..22fb23f
+index 0000000..3f5cedf
 --- /dev/null
 +++ b/flock/src/lincheck/linked.rs
-@@ -0,0 +1,136 @@
+@@ -0,0 +1,150 @@
 +//! The linear check's rounds over a block's slots, without tables the size of the block.
 +//!
 +//! Over a block of `2^b` instances the weights are `eq(slot) x instance + links`: one instance's weights at each
@@ -16627,14 +16674,20 @@ index 0000000..22fb23f
 +        let block = words << slot.len();
 +        // A value of every block's words from `at`, folded over the blocks.
 +        let folded = |at: usize, value: &(dyn Fn(&[u64]) -> Challenge + Sync)| -> Challenge {
-+            let each = eq.as_slice().iter().enumerate();
-+            each.map(|(of, &e)| e * value(&z[of * block + at..])).sum()
++            match eq.as_slice() {
++                [_] => value(&z[at..]),
++                each => (each.iter().enumerate())
++                    .map(|(of, &e)| e * value(&z[of * block + at..]))
++                    .sum(),
++            }
 +        };
-+        let set = |word: u64, of: &[Challenge]| -> Challenge {
-+            (0..of.len())
-+                .filter(|bit| word >> bit & 1 == 1)
-+                .map(|bit| of[bit])
-+                .sum()
++        let set = |mut word: u64, of: &[Challenge]| -> Challenge {
++            let mut sum = Challenge::ZERO;
++            while word != 0 {
++                sum += of[word.trailing_zeros() as usize];
++                word &= word - 1;
++            }
++            sum
 +        };
 +        let sums = (0..1usize << slot.len()).into_par_iter().map(|slot| {
 +            folded(slot * words, &|bits| {
@@ -16680,28 +16733,36 @@ index 0000000..22fb23f
 +                .map_or(Challenge::ZERO, |(links, _)| links.claim())
 +    }
 +
-+    /// The current round's `(q(1), q(inf))`.
++    /// The first round's `(q(1), q(inf))`.
 +    pub(super) fn round(&self) -> (Challenge, Challenge) {
-+        let (one, inf) = self.circuit.round();
-+        let (linked_one, linked_inf) = self
-+            .links
-+            .as_ref()
-+            .map_or((Challenge::ZERO, Challenge::ZERO), |(links, _)| {
-+                links.round()
-+            });
-+        (one + linked_one, inf + linked_inf)
++        let linked = self.links.as_ref().map(|(links, _)| links.round());
++        Self::both(self.circuit.round(), linked)
 +    }
 +
-+    /// Bind the top slot variable at `r`.
-+    pub(super) fn bind(&mut self, r: Challenge) {
++    /// Bind the top slot variable at `r`, and return the next round's `(q(1), q(inf))`: a slot is left.
++    pub(super) fn bind_and_round(&mut self, r: Challenge) -> (Challenge, Challenge) {
++        let linked = self
++            .links
++            .as_mut()
++            .map(|(links, _)| links.bind_and_round(r));
++        Self::both(self.circuit.bind_and_round(r), linked)
++    }
++
++    /// The two parts' round, summed.
++    fn both(
++        circuit: (Challenge, Challenge),
++        links: Option<(Challenge, Challenge)>,
++    ) -> (Challenge, Challenge) {
++        let links = links.unwrap_or_default();
++        (circuit.0 + links.0, circuit.1 + links.1)
++    }
++
++    /// Bind the last slot variable at `r`: one instance's sumcheck, on the witness folded over the instances.
++    pub(super) fn tables(mut self, r: Challenge, folded: Vec<Challenge>) -> ProductSumcheck {
 +        self.circuit.bind(r);
 +        if let Some((links, _)) = &mut self.links {
 +            links.bind(r);
 +        }
-+    }
-+
-+    /// One instance's sumcheck once every slot is bound, on the witness folded over the instances.
-+    pub(super) fn tables(self, folded: Vec<Challenge>) -> ProductSumcheck {
 +        let (eq, mut comb) = (self.circuit.weights()[0], self.weights);
 +        comb.par_iter_mut().for_each(|c| *c *= eq);
 +        if let Some((links, skip)) = &self.links {
@@ -16772,7 +16833,7 @@ index a909027..2c4cc84 100644
      outer: &[Challenge],
      inner: &[Challenge],
 diff --git a/flock/src/lincheck/prover.rs b/flock/src/lincheck/prover.rs
-index cb14736..29a12f9 100644
+index cb14736..ec6eec6 100644
 --- a/flock/src/lincheck/prover.rs
 +++ b/flock/src/lincheck/prover.rs
 @@ -1,56 +1,99 @@
@@ -16882,7 +16943,7 @@ index cb14736..29a12f9 100644
  ) -> (LincheckProof, QuirkyClaim, Vec<Challenge>)
  where
      C: CanObserve<Val> + CanSample<Val>,
-@@ -62,81 +105,163 @@ where
+@@ -62,81 +105,157 @@ where
          "the witness is the batch's"
      );
      let (outer, inner) = split_point(&claims.point, batch).expect("the claims are the batch's");
@@ -16933,13 +16994,13 @@ index cb14736..29a12f9 100644
 +            }
 +            if let Some((&skip, link_point)) = wires.split_first() {
 +                skips[2] = lagrange_weights(skip, SKIP_SIZE);
-+                let linked = wiring.word_weights(batch, link_point);
++                let linked = wiring.word_weights(batch, link_point, alpha_4 * alpha);
 +                for (word, &weight) in linked
 +                    .iter()
 +                    .enumerate()
 +                    .filter(|(_, weight)| !weight.is_zero())
 +                {
-+                    words.entry(word).or_default()[1] += alpha_4 * alpha * weight;
++                    words.entry(word).or_default()[1] += weight;
 +                }
 +            }
 +            Early::new(
@@ -16996,9 +17057,7 @@ index cb14736..29a12f9 100644
 +    // The links' weight of each word of a block, and the skip weights of a word's bits.
 +    let links = || {
 +        wires.split_first().map(|(&skip, link_point)| {
-+            let alpha_5 = alpha_sq.square() * alpha;
-+            let mut words = wiring.word_weights(batch, link_point);
-+            words.par_iter_mut().for_each(|weight| *weight *= alpha_5);
++            let words = wiring.word_weights(batch, link_point, alpha_sq.square() * alpha);
 +            (words, lagrange_weights(skip, SKIP_SIZE))
 +        })
 +    };
@@ -17064,15 +17123,11 @@ index cb14736..29a12f9 100644
 +                    next = bound.round();
 +                    *tables = Some(bound);
 +                }
-+                (_, Some(slots), _) if t + 1 < first => {
-+                    slots.bind(r);
-+                    next = slots.round();
-+                }
++                (_, Some(slots), _) if t + 1 < first => next = slots.bind_and_round(r),
 +                (_, slots @ Some(_), tables) => {
-+                    let mut slots = slots.take().expect("the slots' rounds");
-+                    slots.bind(r);
++                    let slots = slots.take().expect("the slots' rounds");
 +                    folded = fold(&[blocks, &point[..]].concat());
-+                    let bound = slots.tables(folded.clone());
++                    let bound = slots.tables(r, folded.clone());
 +                    next = bound.round();
 +                    *tables = Some(bound);
 +                }
@@ -18751,10 +18806,10 @@ index c7aaa80..c4987ee 100644
 +}
 diff --git a/flock/src/wiring/mod.rs b/flock/src/wiring/mod.rs
 new file mode 100644
-index 0000000..3dbf98d
+index 0000000..9a2a194
 --- /dev/null
 +++ b/flock/src/wiring/mod.rs
-@@ -0,0 +1,292 @@
+@@ -0,0 +1,293 @@
 +//! Wires between the instances of a batch: words whose XOR is a constant, the same in every block of instances.
 +//!
 +//! A block is `2^log_block` consecutive instances; a link names words of its instances and the constant they XOR to.
@@ -18986,13 +19041,14 @@ index 0000000..3dbf98d
 +            })
 +    }
 +
-+    /// Each link's weight added at every word it names: the sums' weights, one per block word.
++    /// Each link's weight, times `scale`, added at every word it names: the sums' weights, one per block word.
 +    pub(crate) fn word_weights(
 +        &self,
 +        batch: &Batch<'_>,
 +        link_point: &[Challenge],
++        scale: Challenge,
 +    ) -> Vec<Challenge> {
-+        let eq = Poly::new_from_point(link_point, Challenge::ONE);
++        let eq = Poly::new_from_point(link_point, scale);
 +        let mut weights = Challenge::zero_vec(self.instance_words(batch) << self.log_block);
 +        for (link, &e) in self.links.iter().zip(eq.as_slice()) {
 +            for &word in &link.words {

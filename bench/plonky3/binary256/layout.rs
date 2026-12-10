@@ -73,6 +73,14 @@ impl Layout {
         Circuit::composite(self.order().0)
     }
 
+    /// Each kind: its name, its copies, a copy's bits as a power of two and a copy's products.
+    #[cfg(test)]
+    pub(super) fn kinds(&self) -> Vec<(String, usize, usize, usize)> {
+        let each = self.0.iter();
+        each.map(|(name, of, copies)| (name.clone(), *copies, of.k_log(), of.num_ands()))
+            .collect()
+    }
+
     #[cfg(test)]
     pub(super) fn named(&self, circuit: &Circuit, word: usize) -> (String, usize, usize) {
         let place = self.order().1;
@@ -159,47 +167,52 @@ impl Rows {
 /// A layout dealt over a block of instances: the prover keeps a challenge-field element or two for every bit
 /// of an instance, so a great circuit is a small one repeated, each kind's copies dealt over the instances in
 /// order and the links crossing them. A word of the whole circuit is an instance and a word in it.
+///
+/// An instance holds as many copies of a kind as the block needs and no more, in parts of a power of two
+/// each: rounded up to one power of two, a kind a little past one would double.
 #[derive(Clone, Debug)]
 pub struct Dealt {
     /// The circuit of one instance.
     circuit: Circuit,
     /// The block's instances, as a power of two.
     log_block: usize,
-    /// Each kind: its first word in the whole circuit, a copy's words, its copies there, its copies in an
-    /// instance as a power of two, and its part of the instance's circuit.
-    kinds: Vec<[usize; 5]>,
+    /// Each kind: its first word in the whole circuit, a copy's words, its copies there and its copies in an
+    /// instance.
+    kinds: Vec<[usize; 4]>,
+    /// Each part of the instance's circuit: its kind, the first of the kind's copies in an instance it holds,
+    /// and its copies as a power of two.
+    parts: Vec<[usize; 3]>,
 }
 
 impl Layout {
     /// The layout dealt over `2^log_block` instances.
     pub(super) fn deal(&self, log_block: usize) -> Dealt {
         let (whole, place) = (self.circuit(), self.order().1);
-        let log = |kind: usize| {
-            whole.parts()[place[kind]]
-                .log_copies()
-                .saturating_sub(log_block)
-        };
-        let mut order: Vec<usize> = (0..self.0.len()).collect();
-        order.sort_by_key(|&kind| core::cmp::Reverse(self.0[kind].1.k_log() + log(kind)));
+        let held = |kind: usize| self.0[kind].2.max(1).div_ceil(1 << log_block);
+        // A kind's copies in an instance are the set bits of their count, the greatest first.
+        let mut parts: Vec<[usize; 3]> = (0..self.0.len())
+            .flat_map(|kind| {
+                let logs = (0..usize::BITS as usize)
+                    .rev()
+                    .filter(move |log| held(kind) >> log & 1 == 1);
+                logs.map(move |log| [kind, held(kind) >> (log + 1) << (log + 1), log])
+            })
+            .collect();
+        parts.sort_by_key(|&[kind, _, log]| core::cmp::Reverse(self.0[kind].1.k_log() + log));
         let circuit = Circuit::composite(
-            order
+            parts
                 .iter()
-                .map(|&kind| (self.0[kind].1.clone(), log(kind)))
+                .map(|&[kind, _, log]| (self.0[kind].1.clone(), log))
                 .collect(),
         );
         let kinds = (0..self.0.len())
             .map(|kind| {
-                let (part, at) = (
-                    &whole.parts()[place[kind]],
-                    order.iter().position(|&of| of == kind),
-                );
-                let words = 1 << (part.kind().k_log() - 6);
+                let part = &whole.parts()[place[kind]];
                 [
                     part.word(0, 0),
-                    words,
+                    1 << (part.kind().k_log() - 6),
                     1 << part.log_copies(),
-                    log(kind),
-                    at.expect("a part"),
+                    held(kind),
                 ]
             })
             .collect();
@@ -207,6 +220,7 @@ impl Layout {
             circuit,
             log_block,
             kinds,
+            parts,
         }
     }
 }
@@ -226,14 +240,27 @@ impl Dealt {
 
     /// The instance and the word in it that a word of the whole circuit is.
     fn place(&self, word: usize) -> (usize, usize) {
-        let within = |&&[first, words, copies, ..]: &&[usize; 5]| {
+        let within = |&[first, words, copies, _]: &[usize; 4]| {
             (first..first + words * copies).contains(&word)
         };
-        let [first, words, _, log, at] = *self.kinds.iter().find(within).expect("a word of a kind");
+        let kind = self
+            .kinds
+            .iter()
+            .position(within)
+            .expect("a word of a kind");
+        let [first, words, _, held] = self.kinds[kind];
         let copy = (word - first) / words;
+        let holds = |&&[of, from, log]: &&[usize; 3]| {
+            of == kind && (from..from + (1 << log)).contains(&(copy % held))
+        };
+        let at = self
+            .parts
+            .iter()
+            .position(|part| holds(&part))
+            .expect("a copy of an instance");
         (
-            copy >> log,
-            self.circuit.parts()[at].word(copy & ((1 << log) - 1), (word - first) % words),
+            copy / held,
+            self.circuit.parts()[at].word(copy % held - self.parts[at][1], (word - first) % words),
         )
     }
 
@@ -258,20 +285,23 @@ impl Dealt {
 
     /// The witness of a block from each kind's rows.
     pub(super) fn witness(&self, rows: &Rows) -> Witness {
-        let none = Vec::new();
-        let ordered: Vec<Witness> = (0..self.kinds.len())
-            .map(|at| {
-                let kind = self
-                    .kinds
-                    .iter()
-                    .position(|of| of[4] == at)
-                    .expect("a part");
-                let (part, rows) = (&self.circuit.parts()[at], rows.0.get(kind).unwrap_or(&none));
-                let padding = rows.first().cloned().unwrap_or_default();
+        let (none, empty) = (Vec::new(), Vec::new());
+        let parts = self.parts.iter().zip(self.circuit.parts());
+        let made: Vec<Witness> = parts
+            .map(|(&[kind, from, log], part)| {
+                let (rows, held) = (rows.0.get(kind).unwrap_or(&none), self.kinds[kind][3]);
+                // A copy past the kind's rows is the first again.
+                let padding = rows.first().unwrap_or(&empty);
+                let dealt: Vec<&Vec<u64>> = (0..1usize << self.log_block)
+                    .flat_map(|instance| {
+                        (0..1usize << log).map(move |copy| instance * held + from + copy)
+                    })
+                    .map(|copy| rows.get(copy).unwrap_or(padding))
+                    .collect();
                 Witness::generate(
                     part.kind(),
-                    self.log_block + part.log_copies(),
-                    rows,
+                    self.log_block + log,
+                    &dealt,
                     &padding,
                     |row, words| {
                         words[..row.len()].copy_from_slice(row);
@@ -279,6 +309,6 @@ impl Dealt {
                 )
             })
             .collect();
-        Witness::composite(&self.circuit, &ordered)
+        Witness::composite(&self.circuit, &made)
     }
 }

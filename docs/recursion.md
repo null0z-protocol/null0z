@@ -1793,3 +1793,23 @@ What this is not yet: the public words bound first, the headers and the linear c
 in the circuit, and the proof checked is of a stand-in circuit of a payment's size, not a payment's.
 The merge's proof is larger than the proof it checks, 472 kB against 399 kB: one merge saves nothing; the
 saving is a block carrying one proof for many payments.
+
+### What who checks a merge does itself (2026-12-10)
+
+A payment's public values are not public ports: the payment's circuit is a composite, and its values are
+the constants of its links. So they reach a merge in three places, all of which the checker of the merge
+can work out from the transaction alone: the statement's seed (the words bound first), the linear check's
+header (it holds the digest of the links), and the linear check's target (the links' constants at the
+coordinates drawn).
+
+`Verifier::pins` gives the links that hold the merge circuit's free words to those: the words bound first
+but the root, the four headers, and the linear check's settling (the zerocheck's point, the coordinates
+drawn, the batching challenge, the point, the slices, the target, what the rounds end at). The settling
+is given out by the merge's maker beside its proof, about 120 elements, 4.8 kB a payment; the checker
+holds it to the payment's circuit and links with `Settling::holds`. With the pins and `Verifier::links`,
+nothing of the merge circuit is free but the proof merged.
+
+Measured in the same test at a payment's size: the settling's walk 0.9 ms (a stand-in circuit with no
+links; a payment's links add their weighing), the merge's links and pins made into a wiring 1.7 s, the
+merge's proof checked 0.12 s. A settling with another target breaks the pins. The 1.7 s is nearly all the
+shape's 2.6 million links, the same for every merge: to be made once and kept, with the pins added.

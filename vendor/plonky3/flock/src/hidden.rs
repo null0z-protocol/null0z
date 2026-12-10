@@ -1207,11 +1207,42 @@ mod tests {
         if let Some(log_block) = deal {
             // Dealt over a block, which is what the prover takes; the wiring is a shape's, made once.
             let dealt = whole.dealt(log_block);
+            // What is left to who checks the merge: the walk of the proven circuit that settles its linear check.
+            let clock = std::time::Instant::now();
+            assert!(settling.holds(batch, &public, &wiring));
+            std::eprintln!(
+                "SETTLED the merged proof's linear check in {:?}",
+                clock.elapsed()
+            );
             let (small, ran) = whole.witness_dealt(&dealt, &given);
             closes(&ran);
             let block = Batch::new(dealt.circuit(), dealt.log_block()).unwrap();
-            let wires = dealt.wiring(joins);
+            // What who checks the merge holds its free words to, from the proof's statement and its settling.
+            let mut wrong = settling.clone();
+            wrong.target += Challenge::ONE;
+            let pinned = |settling: &lincheck::Settling| {
+                let mut links = joins.clone();
+                let told = verifier::Told {
+                    bound: &bound[..bound.len() - 8],
+                    headers: [
+                        &headers[0],
+                        &headers[1],
+                        &stated[..stated.len() - claimed],
+                        &opening_header,
+                    ],
+                    settling,
+                };
+                links.extend(whole.pins(&made_whole, 0, &told));
+                dealt.wiring(links)
+            };
+            let clock = std::time::Instant::now();
+            let wires = pinned(&settling);
+            std::eprintln!("WIRED the merge's links and pins in {:?}", clock.elapsed());
             assert_eq!(wires.broken(&block, small.z()), None);
+            assert!(
+                pinned(&wrong).broken(&block, small.z()).is_some(),
+                "another target is not the proof's"
+            );
             let clock = std::time::Instant::now();
             let merged =
                 crate::prove_wired(config, &block, &public, &wires, small, &mut challenger())

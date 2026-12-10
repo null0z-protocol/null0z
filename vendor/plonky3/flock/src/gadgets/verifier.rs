@@ -25,9 +25,12 @@ use super::merkle::DIGEST;
 use super::read::Read;
 use super::rounds::LIMBS;
 use super::sumchecks::{self, Sumchecks};
-use crate::Witness;
+use p3_binary_field::Poly64;
+
 use crate::circuit::Circuit;
+use crate::lincheck::Settling;
 use crate::wiring::Link;
+use crate::{Challenge, Witness};
 
 /// The claims opened.
 const CLAIMS: usize = 3;
@@ -220,6 +223,72 @@ impl Verifier {
         links
     }
 
+    /// The links that hold the circuit's free words to what who checks its proof works out for itself: the
+    /// words bound first but the commitment's root, the four headers, and the linear check's settling, which
+    /// is then held to the proven circuit by [`Settling::holds`]. With [`Verifier::links`] they leave free
+    /// only the proof checked.
+    ///
+    /// # Panics
+    ///
+    /// The circuit is not [`Verifier::circuit`]'s, or what is told is not of the shape.
+    #[must_use]
+    pub fn pins(&self, circuit: &Circuit, slot: usize, told: &Told<'_>) -> Vec<Link> {
+        let free = self.words(circuit);
+        let (zero, linear) = (&free.sumchecks.zerocheck, &free.sumchecks.lincheck);
+        let limbs = |element: &Challenge| element.coefficients().map(Poly64::to_bits);
+        let settling = told.settling;
+        let mut links = Vec::new();
+        let mut words = |of: &[usize], values: &[u64]| {
+            assert_eq!(of.len(), values.len(), "what is told is of the shape");
+            links.extend(
+                of.iter()
+                    .zip(values)
+                    .map(|(&word, &value)| Link::fixed((slot, word), value)),
+            );
+        };
+        let bound = &free.sumchecks.bound;
+        words(&bound[..bound.len() - DIGEST], told.bound);
+        words(&free.sumchecks.headers[0], told.headers[0]);
+        words(&free.sumchecks.headers[1], told.headers[1]);
+        words(&free.lead.headers[0], told.headers[2]);
+        words(&free.lead.headers[1], told.headers[3]);
+        let mut elements = |of: Vec<&Range<usize>>, values: Vec<&Challenge>| {
+            assert_eq!(of.len(), values.len(), "what is told is of the shape");
+            for (of, value) in of.into_iter().zip(values) {
+                words(&of.clone().collect::<Vec<_>>(), &limbs(value));
+            }
+        };
+        elements(
+            alloc::vec![&zero.skip],
+            alloc::vec![&settling.zerocheck.skip],
+        );
+        elements(
+            zero.challenges.iter().rev().collect(),
+            settling.zerocheck.rest.iter().collect(),
+        );
+        elements(
+            alloc::vec![&linear.alpha, &linear.target, &linear.expected],
+            alloc::vec![&settling.alpha, &settling.target, &settling.expected],
+        );
+        elements(
+            linear.ports.iter().collect(),
+            settling.ports.iter().collect(),
+        );
+        elements(
+            linear.wires.iter().collect(),
+            settling.wires.iter().collect(),
+        );
+        elements(
+            linear.challenges.iter().collect(),
+            settling.point.iter().collect(),
+        );
+        elements(
+            linear.slices.iter().collect(),
+            settling.slices.iter().collect(),
+        );
+        links
+    }
+
     /// The witness of the verifier, one instance; and what it comes to.
     ///
     /// # Panics
@@ -338,6 +407,17 @@ pub struct Words {
     pub lead: lead::Words,
     /// The opening's.
     pub opening: joined::Words,
+}
+
+/// What who checks a merge works out of the proof merged without reading it.
+#[derive(Clone, Copy, Debug)]
+pub struct Told<'a> {
+    /// The words the transcript binds first, without the commitment's root.
+    pub bound: &'a [u64],
+    /// The zerocheck's header, the linear check's, the reduction's and the opening's.
+    pub headers: [&'a [u64]; 4],
+    /// The linear check's settling, as the merge's maker gives it out.
+    pub settling: &'a Settling,
 }
 
 /// A hidden proof, with what its transcript binds first and the headers.

@@ -43,6 +43,7 @@ pub mod shadow;
 pub mod signature;
 pub mod sponge;
 pub mod stands;
+pub mod sumchecks;
 pub mod switch;
 pub mod weigh;
 pub mod zerocheck;

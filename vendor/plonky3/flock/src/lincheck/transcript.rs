@@ -150,6 +150,14 @@ impl LincheckShape {
         InteractionPattern::new(steps).expect("a flat pattern is always well formed")
     }
 
+    /// The words the transcript binds before the claims: the protocol's name, this shape, the public words, the
+    /// links' digest and the circuit. A circuit that replays the transcript takes them.
+    pub(crate) fn header(&self) -> Vec<u64> {
+        let mut bound = Bound(Vec::new());
+        self.domain_separator().seed(&mut bound);
+        bound.0
+    }
+
     /// Bind the protocol identity, this shape, the public words, their values and the circuit.
     pub(super) fn domain_separator(&self) -> DomainSeparator<Alphabet> {
         let mut separator = DomainSeparator::new(VERSION, NAME, self.pattern());
@@ -163,6 +171,15 @@ impl LincheckShape {
         separator.instance(&self.statement);
         separator.instance(&self.values);
         separator
+    }
+}
+
+/// The words a header binds, kept.
+struct Bound(Vec<u64>);
+
+impl CanObserve<Val> for Bound {
+    fn observe(&mut self, word: Val) {
+        self.0.push(word.to_bits());
     }
 }
 

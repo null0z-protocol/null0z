@@ -130,6 +130,14 @@ impl ZerocheckShape {
         InteractionPattern::new(steps).expect("a flat pattern is always well formed")
     }
 
+    /// The words the transcript binds before its first draw: the protocol's name, this shape and the circuit. A
+    /// circuit that replays the transcript takes them.
+    pub(crate) fn header(&self) -> Vec<u64> {
+        let mut bound = Bound(Vec::new());
+        self.domain_separator().seed(&mut bound);
+        bound.0
+    }
+
     /// Bind the protocol identity, this shape, and the circuit.
     fn domain_separator(&self) -> DomainSeparator<Alphabet> {
         let mut separator = DomainSeparator::new(VERSION, NAME, self.pattern());
@@ -138,6 +146,15 @@ impl ZerocheckShape {
         }
         separator.instance(&self.statement);
         separator
+    }
+}
+
+/// The words a header binds, kept.
+struct Bound(Vec<u64>);
+
+impl CanObserve<Poly64> for Bound {
+    fn observe(&mut self, word: Poly64) {
+        self.0.push(word.to_bits());
     }
 }
 

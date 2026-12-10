@@ -1,0 +1,416 @@
+//! A hidden proof's three sumchecks as one circuit, each handing the next what it leaves (`hidden::checked` up
+//! to the opening; the coin's `docs/recursion.md`, "The sumchecks joined").
+//!
+//! The transcript is one from end to end. Where a piece ends on values bound and the next begins by binding
+//! its header, the next state is the hash of all of it:
+//!
+//! ```text
+//!     state = SHAKE256(what is bound before, the zerocheck's header)                    the zerocheck's first
+//!     state = SHAKE256(state, the evaluations, the linear check's header, the point,
+//!                      the evaluations)                                                 the linear check's
+//! ```
+//!
+//! The mask starts from the state the linear check ends in, three of its lanes left.
+//!
+//! What a piece leaves is the next one's: the zerocheck's evaluations are the linear check's claims; its
+//! weights and what it leaves of its claim are the mask's.
+//!
+//! Left free: what is bound before (the statement's seed and the commitment), the two headers, and each
+//! piece's own messages. The linear check's header holds the digest of the proven circuit's links, which carry
+//! what a payment makes public.
+
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use super::Gadget;
+use super::keccak_rounds::KeccakRounds;
+use super::layout::{Layout, Rows, Run};
+use super::lincheck::{self, Lincheck};
+use super::mask::{self, Mask};
+use super::merkle::DIGEST;
+use super::rounds::LIMBS;
+use super::sponge::{self, PIECES, Place};
+use super::zerocheck::{self, Zerocheck};
+use crate::Witness;
+use crate::circuit::Circuit;
+use crate::wiring::Link;
+
+/// The sumchecks' shape.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sumchecks {
+    /// The variables past the skip: the zerocheck's rounds.
+    pub variables: usize,
+    /// The linear check's rounds: a block's slots and an instance's words.
+    pub rounds: usize,
+    /// The coordinates the linear check draws for the public words and for the links.
+    pub drawn: [usize; 2],
+    /// The words bound before the zerocheck's header.
+    pub bound: usize,
+    /// The words of the zerocheck's header and of the linear check's.
+    pub headers: [usize; 2],
+}
+
+/// The runs: each piece's, then the two joining hashes' permutations and messages.
+pub(super) struct Runs {
+    zerocheck: zerocheck::Runs,
+    lincheck: lincheck::Runs,
+    mask: mask::Runs,
+    pieces: Run,
+    packed: [Run; 2],
+}
+
+impl Sumchecks {
+    /// The zerocheck: its first draw takes a new state.
+    const fn zerocheck(&self) -> Zerocheck {
+        Zerocheck {
+            rounds: self.variables,
+            left: DIGEST,
+        }
+    }
+
+    /// The linear check: as the zerocheck.
+    const fn lincheck(&self) -> Lincheck {
+        Lincheck {
+            rounds: self.rounds,
+            ports: self.drawn[0],
+            wires: self.drawn[1],
+            left: DIGEST,
+        }
+    }
+
+    /// The mask: the linear check's last draw leaves three lanes.
+    const fn mask(&self) -> Mask {
+        let values = self.zerocheck().values();
+        let rounds = (4 * LIMBS * values).next_power_of_two().trailing_zeros() as usize;
+        Mask {
+            rounds,
+            values,
+            left: DIGEST - LIMBS,
+        }
+    }
+
+    /// The bytes each joining hash takes.
+    fn bytes(&self) -> [Vec<usize>; 2] {
+        let evals = 8 * LIMBS * 3;
+        [
+            alloc::vec![8 * self.bound, 8 * self.headers[0]],
+            alloc::vec![
+                8 * DIGEST,
+                evals,
+                8 * self.headers[1],
+                8 * LIMBS * (1 + self.variables),
+                evals
+            ],
+        ]
+    }
+
+    /// A run of each kind in a layout.
+    ///
+    /// # Panics
+    ///
+    /// As each piece's.
+    pub(super) fn take(&self, layout: &mut Layout) -> Runs {
+        let bytes = self.bytes();
+        let blocks: usize = bytes.iter().map(|bytes| sponge::blocks_plain(bytes)).sum();
+        let name = |at: usize| alloc::format!("pack of a join of {:?} bytes", bytes[at]);
+        Runs {
+            zerocheck: self.zerocheck().take(layout),
+            lincheck: self.lincheck().take(layout),
+            mask: self.mask().take(layout),
+            pieces: layout.take("keccak", KeccakRounds::circuit, PIECES * blocks),
+            packed: [0, 1].map(|at| layout.take(&name(at), || sponge::pack_plain(&bytes[at]), 1)),
+        }
+    }
+
+    /// A layout of the sumchecks alone, and their runs in it.
+    fn alone(&self) -> (Layout, Runs) {
+        let mut layout = Layout::default();
+        let runs = self.take(&mut layout);
+        (layout, runs)
+    }
+
+    /// The circuit of the sumchecks alone.
+    ///
+    /// # Panics
+    ///
+    /// As [`Sumchecks::take`].
+    #[must_use]
+    pub fn circuit(&self) -> Circuit {
+        self.alone().0.circuit()
+    }
+
+    /// Where the free values are, in [`Sumchecks::circuit`].
+    ///
+    /// # Panics
+    ///
+    /// The circuit is not [`Sumchecks::circuit`]'s.
+    #[must_use]
+    pub fn words(&self, circuit: &Circuit) -> Words {
+        let (layout, runs) = self.alone();
+        self.words_at(&layout, circuit, &runs).0
+    }
+
+    /// [`Sumchecks::words`] of sumchecks whose runs in a layout are `runs`; and each joining hash's state
+    /// after, with the parts it takes.
+    fn words_at(
+        &self,
+        layout: &Layout,
+        circuit: &Circuit,
+        runs: &Runs,
+    ) -> (Words, [(usize, Vec<Range<usize>>); 2]) {
+        let (bytes, pieces) = (self.bytes(), layout.part(circuit, runs.pieces));
+        let packed = runs.packed.map(|run| layout.part(circuit, run));
+        let join = |at: usize| {
+            let first = if at == 0 {
+                0
+            } else {
+                PIECES * sponge::blocks_plain(&bytes[0])
+            };
+            let place = Place {
+                pieces: &pieces,
+                first,
+                packed: &packed[at],
+                copy: 0,
+            };
+            let parts = (0..bytes[at].len())
+                .map(|part| place.part(part))
+                .collect::<Vec<_>>();
+            (place.output(&bytes[at]).start, parts)
+        };
+        let joins = [join(0), join(1)];
+        let words = Words {
+            bound: joins[0].1[0].clone(),
+            headers: [joins[0].1[1].clone(), joins[1].1[2].clone()],
+            zerocheck: self.zerocheck().words_at(layout, circuit, &runs.zerocheck),
+            lincheck: self.lincheck().words_at(layout, circuit, &runs.lincheck),
+            mask: self.mask().words_at(layout, circuit, &runs.mask),
+        };
+        (words, joins)
+    }
+
+    /// The links of the sumchecks alone, an instance at `slot` of a block.
+    ///
+    /// # Panics
+    ///
+    /// The circuit is not [`Sumchecks::circuit`]'s.
+    #[must_use]
+    pub fn links(&self, circuit: &Circuit, slot: usize) -> Vec<Link> {
+        let (layout, runs) = self.alone();
+        self.links_at(&layout, circuit, &runs, slot)
+    }
+
+    /// [`Sumchecks::links`] of sumchecks whose runs in a layout are `runs`.
+    pub(super) fn links_at(
+        &self,
+        layout: &Layout,
+        circuit: &Circuit,
+        runs: &Runs,
+        slot: usize,
+    ) -> Vec<Link> {
+        let (free, joins) = self.words_at(layout, circuit, runs);
+        let (bytes, pieces) = (self.bytes(), layout.part(circuit, runs.pieces));
+        let packed = runs.packed.map(|run| layout.part(circuit, run));
+        let mut links = self
+            .zerocheck()
+            .links_at(layout, circuit, &runs.zerocheck, slot);
+        links.extend(
+            self.lincheck()
+                .links_at(layout, circuit, &runs.lincheck, slot),
+        );
+        links.extend(self.mask().links_at(layout, circuit, &runs.mask, slot));
+        for at in 0..2 {
+            let first = if at == 0 {
+                0
+            } else {
+                PIECES * sponge::blocks_plain(&bytes[0])
+            };
+            let place = Place {
+                pieces: &pieces,
+                first,
+                packed: &packed[at],
+                copy: 0,
+            };
+            links.extend(sponge::links_plain(&place, &bytes[at], slot));
+        }
+        let mut same = |a: Range<usize>, b: Range<usize>| {
+            assert_eq!(a.len(), b.len(), "the same words");
+            links.extend(a.zip(b).map(|(a, b)| Link::equal((slot, a), (slot, b))));
+        };
+        let (zero, linear, mask) = (&free.zerocheck, &free.lincheck, &free.mask);
+        // The zerocheck starts from the first join; the second takes the state it ends in, its evaluations
+        // twice and its point between, the skip challenge then the rounds' from the last; the linear check
+        // starts from it.
+        same(joins[0].0..joins[0].0 + DIGEST, zero.start.clone());
+        let join = &joins[1].1;
+        same(join[0].clone(), zero.end.clone());
+        let point = [&zero.skip].into_iter().chain(zero.challenges.iter().rev());
+        for (at, coordinate) in point.enumerate() {
+            let from = join[3].start + LIMBS * at;
+            same(from..from + LIMBS, coordinate.clone());
+        }
+        for (at, eval) in zero.evals.iter().enumerate() {
+            for part in [1, 4] {
+                let from = join[part].start + LIMBS * at;
+                same(from..from + LIMBS, eval.clone());
+            }
+            same(linear.evals[at].clone(), eval.clone());
+        }
+        same(joins[1].0..joins[1].0 + DIGEST, linear.start.clone());
+        // The mask starts where the linear check ends, from what the zerocheck leaves.
+        same(linear.end.clone(), mask.start[0].clone());
+        same(zero.left.clone(), mask.start[1].clone());
+        for (of, weight) in zero.weights.iter().zip(&mask.weights) {
+            same(of.clone(), weight.clone());
+        }
+        links
+    }
+
+    /// The witness of the sumchecks alone from what [`Sumchecks::fill`] takes, one instance; and what they
+    /// come to.
+    ///
+    /// # Panics
+    ///
+    /// As [`Sumchecks::fill`].
+    #[must_use]
+    pub fn witness(&self, circuit: &Circuit, given: &Given<'_>) -> (Witness, Ran) {
+        let ((layout, runs), mut filled) = (self.alone(), Rows::default());
+        let ran = self.fill(&runs, &mut filled, given);
+        (layout.witness(circuit, &filled), ran)
+    }
+
+    /// The copies of each run, into `filled`; and what the sumchecks come to.
+    ///
+    /// # Panics
+    ///
+    /// What is given is not of the shape.
+    pub(super) fn fill(&self, runs: &Runs, filled: &mut Rows, given: &Given<'_>) -> Ran {
+        assert_eq!(
+            (
+                given.bound.len(),
+                given.headers[0].len(),
+                given.headers[1].len()
+            ),
+            (self.bound, self.headers[0], self.headers[1]),
+            "the words bound"
+        );
+        let (piece, parts) = (KeccakRounds::circuit(), self.bytes());
+        let bytes = |lanes: &[u64]| -> Vec<u8> {
+            lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect()
+        };
+        let mut pieces = Vec::new();
+        let mut join = |filled: &mut Rows, at: usize, message: &[Vec<u8>]| {
+            let (permutations, input, out) = sponge::rows_plain(&piece, &parts[at], message);
+            pieces.extend(permutations);
+            filled.put(runs.packed[at], [input]);
+            core::array::from_fn::<u64, DIGEST, _>(|lane| out[lane])
+        };
+        let state = join(filled, 0, &[bytes(given.bound), bytes(given.headers[0])]);
+        let zero = self.zerocheck().fill(
+            &runs.zerocheck,
+            filled,
+            &zerocheck::Given {
+                state,
+                first: given.first,
+                rounds: given.zerocheck,
+                evals: given.evals,
+            },
+        );
+        let point = [zero.skip]
+            .into_iter()
+            .chain(zero.challenges.iter().rev().copied());
+        let (point, evals) = (point.flatten().collect::<Vec<u64>>(), given.evals.concat());
+        let message = [
+            bytes(&zero.state),
+            bytes(&evals),
+            bytes(given.headers[1]),
+            bytes(&point),
+            bytes(&evals),
+        ];
+        let state = join(filled, 1, &message);
+        let linear = self.lincheck().fill(
+            &runs.lincheck,
+            filled,
+            &lincheck::Given {
+                state,
+                evals: given.evals,
+                target: given.target,
+                rounds: given.lincheck,
+                slices: given.slices,
+            },
+        );
+        let mask = self.mask().fill(
+            &runs.mask,
+            filled,
+            &mask::Given {
+                state: linear.state,
+                claim: zero.left,
+                weights: &zero.weights,
+                cover_sum: given.cover_sum,
+                first: given.mask_first,
+                rounds: given.mask,
+                value: given.value,
+            },
+        );
+        filled.put_all(runs.pieces, &pieces);
+        Ran {
+            zerocheck: zero,
+            lincheck: linear,
+            mask,
+        }
+    }
+}
+
+/// The words of the sumchecks' free values, and of what they give.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Words {
+    /// What is bound before the zerocheck's header.
+    pub bound: Range<usize>,
+    /// The zerocheck's header and the linear check's.
+    pub headers: [Range<usize>; 2],
+    /// The zerocheck's.
+    pub zerocheck: zerocheck::Words,
+    /// The linear check's.
+    pub lincheck: lincheck::Words,
+    /// The mask's.
+    pub mask: mask::Words,
+}
+
+/// What a hidden proof carries before its opening, with what its transcript binds first.
+#[derive(Clone, Copy, Debug)]
+pub struct Given<'a> {
+    /// What is bound before the zerocheck's header.
+    pub bound: &'a [u64],
+    /// The zerocheck's header and the linear check's.
+    pub headers: [&'a [u64]; 2],
+    /// The zerocheck's first round's values.
+    pub first: &'a [[u64; LIMBS]],
+    /// Each of its rounds' two coefficients.
+    pub zerocheck: &'a [[[u64; LIMBS]; 2]],
+    /// Its three evaluations.
+    pub evals: [[u64; LIMBS]; 3],
+    /// What the public words and the links' constants come to, as told.
+    pub target: [u64; LIMBS],
+    /// Each of the linear check's rounds' messages.
+    pub lincheck: &'a [[[u64; LIMBS]; 2]],
+    /// Its slices.
+    pub slices: &'a [[u64; LIMBS]],
+    /// The cover's sum.
+    pub cover_sum: [u64; LIMBS],
+    /// The mask's first round at infinity.
+    pub mask_first: [u64; LIMBS],
+    /// Its later rounds.
+    pub mask: &'a [[[u64; LIMBS]; 2]],
+    /// The region's extension at the mask's point.
+    pub value: [u64; LIMBS],
+}
+
+/// What the sumchecks come to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ran {
+    /// The zerocheck's.
+    pub zerocheck: zerocheck::Ran,
+    /// The linear check's.
+    pub lincheck: lincheck::Ran,
+    /// The mask's.
+    pub mask: mask::Ran,
+}

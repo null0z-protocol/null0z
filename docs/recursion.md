@@ -1692,3 +1692,32 @@ together, 2% of the merge's circuit. Left of the verifier is the joining:
   evaluations into the linear check; the linear check's claim and the mask's two into the three claims;
 - the headers' own bytes. The linear check's header holds a digest of the links, which carry a payment's
   public values, so it differs by payment and is a node's to give.
+
+### The sumchecks joined (2026-12-10)
+
+`gadgets/sumchecks.rs` is the three sumchecks as one circuit, on one layout, with the two hashes where
+they meet and the links that hand one's results to the next:
+
+- the first hash takes what the transcript binds before the zerocheck (the statement's seed and the
+  commitment, 53 words in the test) and the zerocheck's header; the zerocheck starts from its state;
+- the second takes the zerocheck's last state, its evaluations, the linear check's header, the
+  zerocheck's point and the evaluations again; the linear check starts from its state;
+- the mask starts from the linear check's last state with three lanes left, takes the zerocheck's
+  weights and what it left of its claim.
+
+The headers are whole words (29 and 44), and each is now given by a function (`zerocheck::header`,
+`lincheck::header`), so a merger and a node can make them.
+
+`hidden`'s test `the_sumchecks_circuit_runs_a_hidden_proof_to_its_opening` makes a real hidden proof and
+gives the circuit only what the verifier is given: the words bound first, the headers and the proof's
+messages. The mask closes, the claims left equal the verifier's, the transcript ends in the verifier's
+state, the links hold, and another commitment does not close.
+
+What the opening's transcript does between the mask and its first folds, recorded from the verifier:
+it binds the mask's value and the reduction's statement (a header, then for each claim its point, the 64
+weights of a word's bits and the 320 rows sent), draws ten elements (the batching point's nine and the
+challenge the claims are weighed by), binds the opening's own header of 72 words, draws one element, and
+starts the folds. Two hashes and a run of draws, all on values the circuits already hold.
+
+The region's two claims are not of one shape: the cover's point ends in a one of its own before the
+last one, so it has 11 free coordinates and the mask's 12.

@@ -41,6 +41,13 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
 pub(crate) use self::fixed::fixed_challenges;
+
+/// The words a batch's zerocheck binds before its first draw, which a circuit that replays it takes.
+#[must_use]
+pub fn header(batch: &crate::Batch<'_>, pow_bits: usize) -> alloc::vec::Vec<u64> {
+    transcript::ZerocheckShape::new(batch, pow_bits).header()
+}
+
 pub use self::prover::{prove, prove_masked};
 pub use self::verifier::{verify, verify_masked};
 use crate::point::QuirkyPoint;

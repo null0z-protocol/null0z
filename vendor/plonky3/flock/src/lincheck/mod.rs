@@ -30,6 +30,17 @@ pub use self::prover::{prove, prove_bits, prove_folded};
 pub(crate) use self::sumcheck::ProductSumcheck;
 pub(crate) use self::verifier::eq_at;
 pub use self::verifier::{Settling, reduce, verify};
+
+/// The words a batch's linear check binds before its claims, which a circuit that replays it takes.
+#[must_use]
+pub fn header(
+    batch: &crate::Batch<'_>,
+    public: &crate::ports::PublicPorts,
+    wiring: &crate::wiring::Wiring,
+) -> alloc::vec::Vec<u64> {
+    transcript::LincheckShape::new(batch, public, wiring).header()
+}
+
 use crate::point::{QuirkyClaim, QuirkyPoint};
 use crate::ports::PortsError;
 use crate::skip::{K_SKIP, interpolate};

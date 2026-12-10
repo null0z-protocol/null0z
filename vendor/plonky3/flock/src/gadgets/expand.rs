@@ -314,16 +314,11 @@ pub fn words(entry: &Circuit) -> (core::ops::Range<usize>, Vec<usize>) {
 
 /// The rows of the entry at `row` and `column` under `seed`: its pieces in order, and its sampling's copies.
 #[must_use]
-pub fn rows(
-    pieces: &Circuit,
-    seed: [u64; 4],
-    row: u8,
-    column: u8,
-) -> (Vec<KeccakRounds>, Vec<Sample>) {
+pub fn rows(seed: [u64; 4], row: u8, column: u8) -> (Vec<KeccakRounds>, Vec<Sample>) {
     let (mut state, mut rounds, mut stream) = (start(row, column), Vec::new(), [0; BLOCKS * RATE]);
     state[..4].copy_from_slice(&seed);
     for block in stream.chunks_exact_mut(RATE) {
-        state = sponge::permute(pieces, state, &mut rounds);
+        state = sponge::permute(state, &mut rounds);
         block.copy_from_slice(&state[..RATE]);
     }
     (rounds, samples(&stream))
@@ -337,7 +332,7 @@ pub fn rows(
 #[must_use]
 pub fn witness(entry: &Circuit, seed: [u64; 4], row: u8, column: u8) -> Witness {
     let (pieces, sample) = (&entry.parts()[0], &entry.parts()[1]);
-    let (rounds, stream) = rows(pieces.kind(), seed, row, column);
+    let (rounds, stream) = rows(seed, row, column);
     let rounds = KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]);
     let sample = Sample::witness(sample.kind(), sample.log_copies(), &stream, &stream[0]);
     Witness::composite(entry, &[rounds, sample])

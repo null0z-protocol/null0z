@@ -412,7 +412,6 @@ impl Lincheck {
             (n, SKIP_SIZE),
             "the linear check's shape"
         );
-        let piece = KeccakRounds::circuit();
         let element = |limbs: [u64; LIMBS]| Poly320::new(limbs.map(Poly64::new));
         let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
         let bytes = |lanes: &[u64]| -> Vec<u8> {
@@ -430,7 +429,7 @@ impl Lincheck {
         // The elements drawn.
         let (mut state, mut lanes) = (given.state, given.state.to_vec());
         for _ in 0..self.hashes() {
-            let (permutations, input, out) = sponge::rows_plain(&piece, &DRAW, &[bytes(&state)]);
+            let (permutations, input, out) = sponge::rows_plain(&DRAW, &[bytes(&state)]);
             pieces.extend(permutations);
             draws.push(input);
             state.copy_from_slice(&out[..DIGEST]);
@@ -461,7 +460,7 @@ impl Lincheck {
                 .into_iter()
                 .chain(sent.iter().map(|of| bytes(of)))
                 .collect();
-            let (permutations, input, out) = sponge::rows_plain(&piece, parts, &message);
+            let (permutations, input, out) = sponge::rows_plain(parts, &message);
             pieces.extend(permutations);
             state.copy_from_slice(&out[..DIGEST]);
             let read = Read(core::array::from_fn(|limb| state[DIGEST - 1 - limb]));

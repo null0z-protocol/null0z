@@ -185,7 +185,6 @@ pub fn root_words(path: &Circuit) -> core::ops::Range<usize> {
 /// One path's rows: its pieces in order, its nodes from the leaf up, and the root.
 #[must_use]
 pub fn rows(
-    pieces: &Circuit,
     path: &MerklePath,
     start: &[u64; 25],
 ) -> (Vec<KeccakRounds>, Vec<MerkleNode>, [u64; DIGEST]) {
@@ -199,7 +198,7 @@ pub fn rows(
         };
         let mut state = *start;
         MerkleNode::write_output(&node.children(), &mut state[..2 * DIGEST]);
-        state = super::sponge::permute(pieces, state, &mut rounds);
+        state = super::sponge::permute(state, &mut rounds);
         below.copy_from_slice(&state[..DIGEST]);
         nodes.push(node);
     }
@@ -238,7 +237,7 @@ pub fn witness_with(
             1 << nodes.log_copies(),
             "a sibling per level"
         );
-        let (of, levels, _) = rows(pieces.kind(), p, start);
+        let (of, levels, _) = rows(p, start);
         rounds.extend(of);
         ordered.extend(levels);
     }

@@ -327,7 +327,7 @@ pub fn witness(
     let (mut challenges, mut running) = (Vec::new(), element(start));
     for &[at_zero, at_infinity] in messages {
         let message = [bytes(&state), bytes(&at_zero), bytes(&at_infinity)];
-        let (rounds, input, out) = sponge::rows_plain(parts[0].kind(), &PARTS, &message);
+        let (rounds, input, out) = sponge::rows_plain(&PARTS, &message);
         pieces.extend(rounds);
         packed.push(input);
         state.copy_from_slice(&out[..DIGEST]);

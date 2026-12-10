@@ -722,7 +722,7 @@ fn witness_with<const N: usize>(
     signature: Option<(&[u8; 64], &[u8; signature::SIGNATURE])>,
 ) -> Witness {
     let places = Places::<N>::of(payment);
-    let (nodes, piece) = (places.nodes(), places.pieces[0].kind());
+    let nodes = places.nodes();
     assert!(
         payments.len().is_power_of_two(),
         "a power of two of payments"
@@ -743,8 +743,7 @@ fn witness_with<const N: usize>(
         // Each item's pieces, then every item at its place.
         let mut made: Vec<Vec<KeccakRounds>> = vec![Vec::new(); places.items.len()];
         let mut hashed = |hash: usize, message: Vec<Vec<u8>>, rounds: &mut Vec<KeccakRounds>| {
-            let (of, input, out) =
-                sponge::rows(piece, HASHES[hash], &message, &starts.hashes[hash]);
+            let (of, input, out) = sponge::rows(HASHES[hash], &message, &starts.hashes[hash]);
             *rounds = of;
             packed[hash].push(input);
             bytes(out)
@@ -811,7 +810,7 @@ fn witness_with<const N: usize>(
             for (which, (path, start)) in
                 [(&path, &starts.node), (&nf, name)].into_iter().enumerate()
             {
-                let (of, on, digest) = merkle::rows(piece, path, start);
+                let (of, on, digest) = merkle::rows(path, start);
                 made[item + which] = of;
                 levels.extend(on);
                 if which == 0 {
@@ -831,13 +830,12 @@ fn witness_with<const N: usize>(
         if let Some([pieces, ..]) = places.moved {
             let old = &of.inputs[0];
             let (rounds, fresh, r) = sponge::rows(
-                piece,
                 MOVED[0],
                 &[old.nk.to_vec(), first_nf.clone()],
                 &starts.moved,
             );
             let message = [paid.clone(), bytes(r), old.lock.to_vec()];
-            let (more, inner, out) = sponge::rows(piece, MOVED[1], &message, &starts.hashes[2]);
+            let (more, inner, out) = sponge::rows(MOVED[1], &message, &starts.hashes[2]);
             let filler = rounds[0];
             moved.extend(rounds.into_iter().chain(more));
             moved.resize(

@@ -207,17 +207,15 @@ pub(super) fn fill(
     answer: [u64; LIMBS],
     witness: u64,
 ) -> ([u64; LIMBS], [u64; DIGEST]) {
-    let piece = KeccakRounds::circuit();
     let bytes = |lanes: &[u64]| {
         lanes
             .iter()
             .flat_map(|lane| lane.to_le_bytes())
             .collect::<Vec<u8>>()
     };
-    let (mut pieces, first, out) =
-        sponge::rows_plain(&piece, PARTS[0], &[bytes(&state), bytes(&root)]);
+    let (mut pieces, first, out) = sponge::rows_plain(PARTS[0], &[bytes(&state), bytes(&root)]);
     let message = [bytes(&out[..DIGEST]), bytes(&answer), bytes(&[witness])];
-    let (rounds, second, after) = sponge::rows_plain(&piece, PARTS[1], &message);
+    let (rounds, second, after) = sponge::rows_plain(PARTS[1], &message);
     pieces.extend(rounds);
     let read = Read(core::array::from_fn(|limb| out[DIGEST - 1 - limb]));
     filled.put_all(runs[0], &pieces);

@@ -266,7 +266,6 @@ pub(super) fn fill(
     start: [u64; LIMBS],
     messages: &[[[u64; LIMBS]; 2]],
 ) -> Ran {
-    let piece = KeccakRounds::circuit();
     let element = |limbs: [u64; LIMBS]| Poly320::new(limbs.map(Poly64::new));
     let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
     let lanes =
@@ -279,7 +278,7 @@ pub(super) fn fill(
         if round == 0 {
             message.insert(1, lanes(seed));
         }
-        let (permutations, input, out) = sponge::rows_plain(&piece, bytes(round), &message);
+        let (permutations, input, out) = sponge::rows_plain(bytes(round), &message);
         pieces.extend(permutations);
         packed.push(input);
         state.copy_from_slice(&out[..DIGEST]);

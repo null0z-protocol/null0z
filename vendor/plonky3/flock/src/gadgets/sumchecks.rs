@@ -317,13 +317,13 @@ impl Sumchecks {
             (self.bound, self.headers[0], self.headers[1]),
             "the words bound"
         );
-        let (piece, parts) = (KeccakRounds::circuit(), self.bytes());
+        let parts = self.bytes();
         let bytes = |lanes: &[u64]| -> Vec<u8> {
             lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect()
         };
         let (mut pieces, mut holders) = (Vec::new(), [Vec::new(), Vec::new()]);
         let mut join = |at: usize, message: &[Vec<u8>]| {
-            let (permutations, held, out) = sponge::rows_kept(&piece, &parts[at], message);
+            let (permutations, held, out) = sponge::rows_kept(&parts[at], message);
             pieces.extend(permutations);
             holders[at] = held;
             core::array::from_fn::<u64, DIGEST, _>(|lane| out[lane])

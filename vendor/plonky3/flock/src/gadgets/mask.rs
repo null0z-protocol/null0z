@@ -385,7 +385,6 @@ impl Mask {
             (self.values, n - 1),
             "the mask's shape"
         );
-        let piece = KeccakRounds::circuit();
         let element = |limbs: [u64; LIMBS]| Poly320::new(limbs.map(Poly64::new));
         let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
         let bytes = |lanes: &[u64]| -> Vec<u8> {
@@ -403,7 +402,7 @@ impl Mask {
         // The cover's point.
         let (mut state, mut lanes) = (given.state, given.state.to_vec());
         for _ in 0..self.hashes() {
-            let (permutations, input, out) = sponge::rows_plain(&piece, &DRAW, &[bytes(&state)]);
+            let (permutations, input, out) = sponge::rows_plain(&DRAW, &[bytes(&state)]);
             pieces.extend(permutations);
             draws.push(input);
             state.copy_from_slice(&out[..DIGEST]);
@@ -429,7 +428,7 @@ impl Mask {
                 given.rounds[round - 1]
             };
             let message = [bytes(&state), bytes(&first), bytes(&at_infinity)];
-            let (permutations, input, out) = sponge::rows_plain(&piece, &ROUND, &message);
+            let (permutations, input, out) = sponge::rows_plain(&ROUND, &message);
             pieces.extend(permutations);
             packed.push(input);
             state.copy_from_slice(&out[..DIGEST]);

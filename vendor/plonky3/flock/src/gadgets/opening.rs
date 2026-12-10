@@ -299,8 +299,7 @@ impl Round {
         // The challenge, from the state the draws leave.
         let (drawn, left) = (query::indices(&self.rows, state).1, self.left());
         let message = drawn.iter().flat_map(|lane| lane.to_le_bytes()).collect();
-        let (pieces, packed, renewed) =
-            sponge::rows_plain(&KeccakRounds::circuit(), &STATE, &[message]);
+        let (pieces, packed, renewed) = sponge::rows_plain(&STATE, &[message]);
         let lanes = Read(core::array::from_fn(|limb| {
             if limb < left {
                 drawn[left - 1 - limb]
@@ -505,8 +504,7 @@ impl Last {
             lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect()
         };
         let message = [lanes(&state), lanes(sent.as_flattened()), lanes(&[ground])];
-        let (pieces, packed, out) =
-            sponge::rows_plain(&KeccakRounds::circuit(), &self.bytes(), &message);
+        let (pieces, packed, out) = sponge::rows_plain(&self.bytes(), &message);
         filled.put_all(step[0], &pieces);
         filled.put(step[1], [packed]);
         filled.put(step[2], [alloc::vec![out[DIGEST - 1]]]);

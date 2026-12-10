@@ -264,7 +264,7 @@ impl Lead {
     ///
     /// What is given is not of the shape.
     pub(super) fn fill(&self, runs: &Runs, filled: &mut Rows, given: &Given<'_>) -> Ran {
-        let (piece, parts) = (KeccakRounds::circuit(), self.bytes());
+        let parts = self.bytes();
         let bytes = |lanes: &[u64]| -> Vec<u8> {
             lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect()
         };
@@ -276,19 +276,19 @@ impl Lead {
                 bytes(sent),
             ]);
         }
-        let (mut pieces, held, out) = sponge::rows_kept(&piece, &parts[0], &message);
+        let (mut pieces, held, out) = sponge::rows_kept(&parts[0], &message);
         filled.put_all(runs.held[0], &held);
         let mut state: [u64; DIGEST] = core::array::from_fn(|lane| out[lane]);
         let (mut lanes, mut draws) = (state.to_vec(), Vec::new());
         for _ in 0..DRAWS {
-            let (permutations, input, out) = sponge::rows_plain(&piece, &DRAW, &[bytes(&state)]);
+            let (permutations, input, out) = sponge::rows_plain(&DRAW, &[bytes(&state)]);
             pieces.extend(permutations);
             draws.push(input);
             state.copy_from_slice(&out[..DIGEST]);
             lanes.extend(state);
         }
         let last = [bytes(&state), bytes(given.headers[1])];
-        let (permutations, held, out) = sponge::rows_kept(&piece, &parts[1], &last);
+        let (permutations, held, out) = sponge::rows_kept(&parts[1], &last);
         pieces.extend(permutations);
         filled.put_all(runs.held[1], &held);
         state.copy_from_slice(&out[..DIGEST]);

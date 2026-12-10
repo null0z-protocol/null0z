@@ -173,7 +173,7 @@ pub fn witness(
     siblings: &[[u64; DIGEST]],
 ) -> (Witness, [u64; DIGEST]) {
     let (pieces, nodes) = (&circuit.parts()[0], &circuit.parts()[1]);
-    let (rounds, levels, root) = rows(pieces.kind(), row, index, siblings);
+    let (rounds, levels, root) = rows(row, index, siblings);
     let made = [
         KeccakRounds::witness(pieces.kind(), pieces.log_copies(), &rounds, &rounds[0]),
         MerkleNode::witness(nodes.kind(), nodes.log_copies(), &levels, &levels[0]),
@@ -183,7 +183,6 @@ pub fn witness(
 
 /// The pieces and the nodes of one row with their values, and the root it is under.
 pub(super) fn rows(
-    piece: &Circuit,
     row: &[u64],
     index: usize,
     siblings: &[[u64; DIGEST]],
@@ -191,14 +190,14 @@ pub(super) fn rows(
     let (mut rounds, mut state) = (Vec::new(), [0; 25]);
     for block in row.chunks(RATE) {
         state[..block.len()].copy_from_slice(block);
-        state = sponge::permute(piece, state, &mut rounds);
+        state = sponge::permute(state, &mut rounds);
     }
     let path = MerklePath {
         leaf: core::array::from_fn(|lane| state[lane]),
         index,
         siblings: siblings.to_vec(),
     };
-    let (more, levels, root) = merkle::rows(piece, &path, &PLAIN);
+    let (more, levels, root) = merkle::rows(&path, &PLAIN);
     rounds.extend(more);
     (rounds, levels, root)
 }

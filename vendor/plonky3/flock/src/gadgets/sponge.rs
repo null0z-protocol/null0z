@@ -369,11 +369,10 @@ pub(super) fn links_kept(kept: &Kept<'_>, parts: &[usize], slot: usize) -> Vec<L
 ///
 /// A part has another length than `parts` gives it.
 pub(super) fn rows_kept(
-    pieces: &Circuit,
     parts: &[usize],
     message: &[Vec<u8>],
 ) -> (Vec<KeccakRounds>, Vec<Hold>, [u64; RATE]) {
-    let (rounds, _, out) = rows_plain(pieces, parts, message);
+    let (rounds, _, out) = rows_plain(parts, message);
     let hold = |lanes: &[u64]| {
         Hold(core::array::from_fn(|lane| {
             lanes.get(lane).copied().unwrap_or(0)
@@ -412,7 +411,6 @@ pub fn digest_words(hash: &Circuit, parts: &[usize]) -> core::ops::Range<usize> 
 /// A part has another length than `parts` gives it.
 #[must_use]
 pub fn rows(
-    pieces: &Circuit,
     parts: &[usize],
     message: &[Vec<u8>],
     start: &[u64; 25],
@@ -421,7 +419,7 @@ pub fn rows(
         message.iter().map(Vec::len).eq(parts.iter().copied()),
         "the parts' lengths"
     );
-    let (rounds, input, state) = rows_of(pieces, layout(parts), message, start);
+    let (rounds, input, state) = rows_of(layout(parts), message, start);
     (rounds, input, core::array::from_fn(|lane| state[lane]))
 }
 
@@ -432,7 +430,6 @@ pub fn rows(
 /// A part has another length than `parts` gives it.
 #[must_use]
 pub fn rows_plain(
-    pieces: &Circuit,
     parts: &[usize],
     message: &[Vec<u8>],
 ) -> (Vec<KeccakRounds>, Vec<u64>, [u64; RATE]) {
@@ -440,13 +437,12 @@ pub fn rows_plain(
         message.iter().map(Vec::len).eq(parts.iter().copied()),
         "the parts' lengths"
     );
-    let (rounds, input, state) = rows_of(pieces, plain(parts), message, &[0; 25]);
+    let (rounds, input, state) = rows_of(plain(parts), message, &[0; 25]);
     (rounds, input, core::array::from_fn(|lane| state[lane]))
 }
 
 /// The rows of a hash of `message` in a frame, and the state it ends in.
 fn rows_of(
-    pieces: &Circuit,
     (starts, mut bytes): Frame,
     message: &[Vec<u8>],
     start: &[u64; 25],
@@ -457,7 +453,7 @@ fn rows_of(
     let (mut state, mut rounds) = (*start, Vec::new());
     for block in lanes(&bytes).chunks(RATE) {
         state.iter_mut().zip(block).for_each(|(s, b)| *s ^= b);
-        state = permute(pieces, state, &mut rounds);
+        state = permute(state, &mut rounds);
     }
     (
         rounds,
@@ -467,19 +463,13 @@ fn rows_of(
 }
 
 /// One permutation of `state`, its pieces' rows added to `rounds`.
-pub(super) fn permute(
-    pieces: &Circuit,
-    mut state: [u64; 25],
-    rounds: &mut Vec<KeccakRounds>,
-) -> [u64; 25] {
+pub(super) fn permute(mut state: [u64; 25], rounds: &mut Vec<KeccakRounds>) -> [u64; 25] {
     for i in 0..PIECES {
-        let row = KeccakRounds {
+        rounds.push(KeccakRounds {
             state,
             constants: KeccakRounds::constants(ROUNDS * i),
-        };
-        let one = KeccakRounds::witness(pieces, 0, &[row], &row);
-        state = KeccakRounds::decode_output(pieces.output_words(one.z()));
-        rounds.push(row);
+        });
+        state = KeccakRounds::after(state, ROUNDS * i);
     }
     state
 }
@@ -518,7 +508,7 @@ pub fn witness(
     let log_messages = messages.len().ilog2() as usize;
     let (mut rounds, mut inputs) = (Vec::new(), Vec::new());
     for message in messages {
-        let (of, input, _) = rows(pieces.kind(), parts, message, start);
+        let (of, input, _) = rows(parts, message, start);
         rounds.extend(of);
         rounds.resize(
             rounds.len().next_multiple_of(1 << pieces.log_copies()),

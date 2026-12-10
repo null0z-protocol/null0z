@@ -2077,3 +2077,30 @@ processors of 2013, as the coin is). So the times above are this PC short of mem
 
 **The block rule** is in `docs/block.md`: the header is unchanged, `txs` commits to the merge by its hash,
 and the merge is checked last.
+
+### The slow merge found: a witness built for every hash step (2026-12-10, later)
+
+**The memory claim above was wrong.** Watched while it ran, a merge of two peaks at 8.7 GB with 9 GB
+free. The time went elsewhere, and neither overflow checks nor the thread count changed it.
+
+**The cause.** To fill a hash's rows the filler needs the state after each piece of a permutation
+(three rounds). `sponge::permute` got it by building a whole witness of the rounds' circuit for one
+instance: a program compiled, three tables allocated, a parallel loop started, each time, for every piece
+of every hash of every opened row. Inside the rows now worked side by side these fought each other, so
+in the coin's larger process the filling took 25 s a proof and did not speed up with threads.
+
+**The cure.** `KeccakRounds::after` works the rounds on lanes, tested equal to the circuit's for every
+piece. The circuit argument that was only passed down for this is gone from the helpers.
+
+| | Before | After |
+|---|---|---|
+| Merge of two real payments, in the coin | 59 to 67 s | **18 s** |
+| Tree of four, two levels | 190 s | **57 s** |
+| The fork's own tests | 96 to 113 s | 36 s |
+
+Four payments in a block: 544,576 bytes (two: 512 kB), so about 15 kB for each payment more. Checked in
+1.4 s.
+
+**What is left is the proving.** A merge of two is 2^31 bits and about 16 s to prove on this PC built as
+the coin is, and a tree of N payments has N - 1 of them: about 16 s a payment. 300 payments in a 300 s
+block is about 16 such PCs side by side.

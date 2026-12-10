@@ -491,8 +491,7 @@ impl Signature {
         // The matrix.
         let (mut rounds, mut samples) = (Vec::new(), Vec::new());
         for entry in 0..K * L {
-            let (of, sample) =
-                expand::rows(kind(ROUNDS), seed, (entry / L) as u8, (entry % L) as u8);
+            let (of, sample) = expand::rows(seed, (entry / L) as u8, (entry % L) as u8);
             rounds.extend(of);
             samples.extend(sample);
         }
@@ -501,7 +500,7 @@ impl Signature {
         // The hashes, in order.
         let mut packs = Vec::new();
         let mut hash = |message: Vec<Vec<u8>>| {
-            let (of, input, out) = sponge::rows_plain(kind(ROUNDS), HASHES[packs.len()], &message);
+            let (of, input, out) = sponge::rows_plain(HASHES[packs.len()], &message);
             rounds.extend(of);
             packs.push(input);
             out

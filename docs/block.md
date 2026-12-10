@@ -29,7 +29,7 @@ still its header's with the merge dropped to its hash.
 **The merge** (`proof::merge::Merged`, as `postcard` bytes): the top merge's proof; for every proof under it
 (each merge, then each payment) what its linear check came to and two sums (`Carried`); and for each of the
 three shapes (a payment, a merge of two payments, a merge of two merges) one fold of its proofs' claims.
-Measured: 514,583 bytes for two payments. Each payment more adds about 13 kB.
+Measured: 512 kB for two payments, 545 kB for four: about 15 kB for each payment more.
 
 ## The order a node checks a block in
 
@@ -61,9 +61,10 @@ A block that does not fit carries its proofs as before. Nothing forces a merge.
 
 Whoever makes the block, before mining it: the header commits to it. `proof::merge::merged` makes it from
 the transactions with their proofs. **The node's miner does not call it yet**: it mines blocks with their
-proofs. Measured on this PC, a merge of two payments takes 35 to 59 s and of four 190 s, against a block
-every 300 s, so one PC cannot merge a block of more than a few payments in time. A full block needs many
-machines merging pairs side by side, which is not built: nothing yet passes work between them.
+proofs. Measured on this PC, a merge of two payments takes 18 s and a tree of four 57 s: about 16 s a
+payment, nearly all of it proving, against a block every 300 s. One PC merges under twenty payments in
+time; 300 payments need about 16 such PCs merging pairs side by side, and nothing yet passes work between
+them.
 
 ## Not decided or not built
 

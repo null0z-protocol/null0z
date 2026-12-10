@@ -204,7 +204,7 @@ pub fn witness(
     left: usize,
 ) -> (Witness, Vec<usize>, [u64; DIGEST]) {
     let parts = parts(circuit, draws, bits, left);
-    let (pieces, packed, lanes, indices, after) = rows(parts[0].kind(), state, draws, bits, left);
+    let (pieces, packed, lanes, indices, after) = rows(state, draws, bits, left);
     let copy = |part: &Part, rows: &Vec<Vec<u64>>| {
         Witness::generate(
             part.kind(),
@@ -234,7 +234,6 @@ pub fn witness(
 /// The rows of each kind for the draws from `state`, the indices drawn and the state after.
 #[allow(clippy::type_complexity)]
 pub(super) fn rows(
-    piece: &Circuit,
     state: [u64; DIGEST],
     draws: usize,
     bits: usize,
@@ -252,7 +251,7 @@ pub(super) fn rows(
             .iter()
             .flat_map(|lane| lane.to_le_bytes())
             .collect();
-        let (rounds, input, out) = sponge::rows_plain(piece, &PARTS, &[message]);
+        let (rounds, input, out) = sponge::rows_plain(&PARTS, &[message]);
         pieces.extend(rounds);
         packed.push(input);
         states.push(core::array::from_fn(|lane| out[lane]));

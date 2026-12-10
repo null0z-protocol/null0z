@@ -434,13 +434,7 @@ pub type Row<'a> = (&'a [[u64; LIMBS]], &'a [[u64; DIGEST]]);
 /// The indices the transcript at `state` gives a round's rows, and its state after.
 #[must_use]
 pub fn indices(shape: &Shape, state: [u64; DIGEST]) -> (Vec<usize>, [u64; DIGEST]) {
-    let (.., drawn, after) = draws::rows(
-        &KeccakRounds::circuit(),
-        state,
-        shape.rows,
-        shape.depth,
-        shape.left,
-    );
+    let (.., drawn, after) = draws::rows(state, shape.rows, shape.depth, shape.left);
     let indices = shape.strata().into_iter().zip(drawn);
     (
         indices.map(|(of, drawn)| shape.index(of, drawn)).collect(),
@@ -496,9 +490,8 @@ pub(super) fn fill(
         (shape.rows, shape.outside),
         "the shape's rows and answers"
     );
-    let (piece, per) = (KeccakRounds::circuit(), shape.runs().0);
-    let (hashes, packed, lanes, drawn, _) =
-        draws::rows(&piece, state, shape.rows, shape.depth, shape.left);
+    let per = shape.runs().0;
+    let (hashes, packed, lanes, drawn, _) = draws::rows(state, shape.rows, shape.depth, shape.left);
     let indices = shape.strata().into_iter().zip(drawn);
     let indices: Vec<usize> = indices.map(|(of, drawn)| shape.index(of, drawn)).collect();
     // A row's work is its own: the path's hashes, the fold and the weight. So the rows are worked side by
@@ -510,7 +503,7 @@ pub(super) fn fill(
             .iter()
             .flat_map(|value| value[..limbs].to_vec())
             .collect();
-        let (rounds, levels, root) = opened::rows(&piece, &hashed, index, siblings);
+        let (rounds, levels, root) = opened::rows(&hashed, index, siblings);
         let (factors, elements, value) = fold::rows(row, point, shape.words);
         let stood = stands::point(index, shape.variables);
         let (weighing, weighed, weight) = if shape.last {

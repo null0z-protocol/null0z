@@ -27,7 +27,7 @@ use super::merkle::DIGEST;
 use super::mul64::Mul64;
 use super::opening::{self, Last, Round};
 use super::rounds::{self, Hold, LIMBS};
-use super::{closing, folds, query};
+use super::{closing, folds, query, switch};
 use crate::Witness;
 use crate::circuit::Circuit;
 use crate::wiring::Link;
@@ -46,13 +46,15 @@ pub struct Opening {
 }
 
 /// The opening's runs: each run of folds', each round's, the last round's, the closing check's (products,
-/// elements held), and the element held for the first constraint's weights.
+/// elements held), the element held for the first constraint's weights, and the runs that work those weights
+/// out ([`switch`]).
 struct Runs {
     folds: Vec<folds::Runs>,
     rounds: Vec<opening::Runs>,
     last: opening::Closing,
     closed: [Run; 2],
     weight: Run,
+    switch: [Run; 3],
 }
 
 /// The words of an opening's free values, and of its steps.
@@ -74,6 +76,8 @@ pub struct Words {
     pub last: (Range<usize>, Range<usize>, query::Words),
     /// The closing check's words.
     pub closed: closing::Words,
+    /// The words of the first constraint's weights' working: the claim's point and the batching point are free.
+    pub switch: switch::Words,
 }
 
 /// A row as the proof carries it: its values and its path.
@@ -84,8 +88,9 @@ pub type Shown = (Vec<[u64; LIMBS]>, Vec<[u64; DIGEST]>);
 pub struct Proof<'a> {
     /// The transcript's state and the claim before the first folds.
     pub start: ([u64; DIGEST], [u64; LIMBS]),
-    /// The first constraint's weights at the folding point.
-    pub weight: [u64; LIMBS],
+    /// The point of the claim opened, the coordinates the commitment keeps, and the batching point of the
+    /// reduction before the opening: the first constraint's weights are worked out from them.
+    pub switch: (&'a [[u64; LIMBS]], &'a [[u64; LIMBS]]),
     /// Each run of folds' messages, the last run's too.
     pub folds: &'a [Vec<[[u64; LIMBS]; 2]>],
     /// Each round's root, answer and grind's witness.
@@ -103,6 +108,8 @@ pub struct Ran {
     pub state: [u64; DIGEST],
     /// The claim the last folds end at.
     pub claim: [u64; LIMBS],
+    /// The first constraint's weights at the folding point.
+    pub weight: [u64; LIMBS],
     /// The rounds' weights at the folding point, summed.
     pub weights: [u64; LIMBS],
     /// The weights by the polynomial sent at the last folds' point: the claim, in an honest proof.
@@ -162,6 +169,7 @@ impl Opening {
             layout.take("hold", Hold::circuit, held),
         ];
         let weight = layout.take("hold", Hold::circuit, 1);
+        let switch = switch::take(&mut layout, runs.iter().sum());
         (
             layout,
             Runs {
@@ -170,6 +178,7 @@ impl Opening {
                 last,
                 closed,
                 weight,
+                switch,
             },
         )
     }
@@ -214,6 +223,10 @@ impl Opening {
             weight: weight.word(0, 0)..weight.word(0, LIMBS),
             end: folds[folds.len() - 1].end[0].clone(),
             closed: closing::words_at(&layout.part(circuit, runs.closed[1]), self.closing),
+            switch: switch::words_at(
+                &layout.part(circuit, runs.switch[1]),
+                self.runs().iter().sum(),
+            ),
             folds,
             rounds,
             last,
@@ -254,6 +267,15 @@ impl Opening {
         let mut equal: Vec<(&Range<usize>, &Range<usize>)> = Vec::new();
         let mut zero: Vec<Vec<&Range<usize>>> = Vec::new();
         let drawn: Vec<&Range<usize>> = free.folds.iter().flat_map(|run| &run.challenges).collect();
+        // The first constraint's weights: worked out at every challenge, the last first, and held.
+        let parts = runs.switch.map(|run| layout.part(circuit, run));
+        links.extend(switch::links_at(
+            [&parts[0], &parts[1], &parts[2]],
+            slot,
+            drawn.len(),
+        ));
+        equal.extend(free.switch.folding.iter().zip(drawn.iter().rev().copied()));
+        equal.push((&free.switch.weight, &free.weight));
         // A step's rows, their root and the transcript where they start, folded at the folds before.
         let rows = |at: usize| {
             if at < n {
@@ -477,15 +499,20 @@ impl Opening {
                     .collect();
                 state = self.last.fill(&runs.last, filled, given, &rows, &point).1;
             } else {
+                let folding: Vec<[u64; LIMBS]> = challenges.iter().rev().copied().collect();
+                let (switched, kept, turns, weight) =
+                    switch::rows(proof.switch.0, &folding, proof.switch.1);
                 let (products, held, closes) =
-                    closing::rows(proof.sent.0, &point, add(weights, proof.weight));
+                    closing::rows(proof.sent.0, &point, add(weights, weight));
                 filled.put_all(runs.closed[0], &products);
                 filled.put_all(runs.closed[1], &held);
-                filled.put_all(runs.weight, &[Hold(proof.weight)]);
+                filled.put_all(runs.weight, &[Hold(weight)]);
+                switch::put(filled, runs.switch, (switched, kept, turns));
                 return Ran {
                     challenges,
                     state,
                     claim,
+                    weight,
                     weights,
                     closes,
                 };

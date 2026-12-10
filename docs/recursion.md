@@ -1382,3 +1382,53 @@ Still open here: the values given (roots, messages) differ from proof to proof, 
 shape's; provisional choice, the shape's wiring holds zero there, and the merge adds the few given
 words itself at links the shape names (an `eq` at an index and a word's bits each). And the fold's
 transcript still binds the claims and rounds plainly, with no shape or name bound in.
+
+### The reduction before the opening: its weight as a circuit, joined to the opening (2026-12-09)
+
+The commitment packs 64 bits to a word, so a claim about the bits at a point becomes, by the reduction
+before the opening, a sum against a weight over the words; the opening's first fold closes on that
+weight at the folding point. Until now the opening's circuit took the weight as given. It is now worked
+out inside (`gadgets/switch.rs`):
+
+```text
+    E      = the product over the coordinates of 1 + a ⊗ 1 + 1 ⊗ r      a the claim's point, r the folding point
+    weight = the sum over u of eq(c, u) row u of E                     c the batching point
+```
+
+`E` is an element of the challenge field tensored with itself, a 320 by 320 matrix of bits. A factor
+scales its rows by `1 + r` and adds it with its columns scaled by `a`: 640 field products a coordinate,
+the columns read by turning the matrix, 64 bits square at a time, a kind of no gates (`turn`). The first
+factor needs no product. `eq` of the batching point is 320 products, the last sum 320.
+
+Tested: the weight is `BitTensor`'s and `eq`'s own on random points; the links hold on the witness and
+on no other weight; and in the joined opening, on a real proof, the weight worked out in the circuit is
+the verifier's own `weight_at` (the batching point read back from the reduction's table, by a new
+`DeferredClosing::batching`). The opening's `Proof` no longer carries the weight: it carries the claim's
+point and the batching point. An older hand-built test of the joined opening, whose weight was whatever
+made the product close, is removed: the real proof's test covers it.
+
+Measured, this PC. Alone at a spend's 22 coordinates, dealt over 2,048 instances: 183,040 products in
+`GF(2^64)`, 1,075 squares turned, 438,080 links; an instance of 2^17 bits and 65,610 products; proved in
+0.42 s, checked in 0.04 s.
+
+Joined to the spend-sized opening:
+
+| | before | with the weight inside |
+|---|---|---|
+| products in `GF(2^64)` | 286,388 | 469,428 |
+| links | 2,636,748 | 3,074,943 |
+| an instance of the block | (2^19 bits, 267,308 products) | (2^20 bits, 332,918 products) |
+| proved | 1.45 s | 3.2 s |
+| checked | 0.13 s | 0.17 s |
+
+**The time doubled for 25% more work, by a power of two.** The circuit's bits came to 1.10 thousand
+million, 2.5% past 2^30, so the block is 2^31 bits, half of it empty. What the rest of the verifier adds
+(the reduction's two sums, the zerocheck, the linear check) goes into that empty half until it is full;
+or the weight can be made cheaper to bring the whole back under 2^30. Known ways, not built: the first
+few factors of `E` are of low rank (a factor's rows are sums of a few products chosen by bits), and the
+hold kind keeps 512 bits for 320.
+
+Not yet in the circuit for the reduction: its transcript (the claim's point, the 320 rows of the
+element sent, and the draws of the batching point and of the claims' weights), the claim checked
+against the element's columns, and the sum the opening starts from, taken from its rows. They are 64
+and 320 products.

@@ -1517,3 +1517,42 @@ At a quarter the circuit is 91% of 2^30 bits, with no room for the rest of the v
 eighth** (`RATE` in `crates/proof`). A payment's own proof at an eighth is 456 kB, where it is 561 kB at a
 quarter, and takes the same 5.0 s to make and 0.33 s to check. So at 192 bits a merge is about 2.2 s to
 prove with the reduction inside plus 1.1 s of folds, and 26% of the circuit is free.
+
+### What the whole verifier still needs, counted against the room left (2026-12-09)
+
+Read from the verifier itself (`hidden::checked`), a payment's proof is checked in this order: the
+commitment bound; the masked zerocheck's rounds; the linear check's rounds; the mask's sumcheck; then one
+opening of **three** claims (the linear check's, and two on the mask's region). The circuit built so far
+runs the opening of one claim.
+
+The three claims go through the reduction together: one batching point, each claim its own element sent
+and its own chain of factors, the weights summed by the powers of one challenge. So the reduction's
+weight, the costliest fixed piece (8,320 products in `GF(2^64)` a coordinate), is paid once a claim.
+
+The shapes, printed by `the_claims_of_a_payments_opening_have_these_shapes` for the signed payment of two
+notes: 2^28 bits, so 22 coordinates over the words. The linear check's claim has all 22 free. A region's
+claim has 8 zeros, 5 free, a zero, 7 free and a one.
+
+A coordinate that is 0 or 1 makes its factor `1 ⊗ (1 + r)` or `1 ⊗ r`, a scalar on one side. Scalars commute
+out of the product and the weight is linear in the rows, so every such coordinate is one product at the
+end, where a free one is 640. The verifier in the fork does this for leading zeros only; the circuit can
+do it for all ten.
+
+Counted from the gadget's own formulas at 192 bits and a rate of an eighth (not yet built):
+
+| piece | products in `GF(2^64)` | bits |
+|---|---|---|
+| the circuit as measured, one claim | 351,846 | 797 million |
+| two more claims' weights, 12 free coordinates each | about 183,000 | about 188 million |
+| the three sumchecks' rounds, about 80 | about 2,100, and 160 permutations | about 13 million |
+| the mask's weights at its point (a table over 10 coordinates, 540 values) | about 20,000 | about 21 million |
+| the zerocheck's first round (64 values weighed) and the rest | a few thousand | under 10 million |
+| together | | about 1,030 million of 1,074 million |
+
+It fits in 2^30 bits with about 4% to spare, and only with the shortcut for fixed coordinates. Without it
+the two region claims cost a full 183,000 products each and the circuit passes 2^30, which doubles the
+merger's work. A rate of a sixteenth gives 100 million bits more room for 1.3 s more proving.
+
+Order of building: the reduction for several claims with fixed coordinates, measured on a real opening
+of three claims shaped as above; then the three sumchecks on the shared layout, each run against a real
+payment's proof; then the transcript between them.

@@ -484,6 +484,30 @@ mod tests {
     use super::*;
     use crate::Builder;
 
+    /// The shapes of the three claims a payment's opening carries, which a merge's circuit is sized by: the
+    /// bits, the first kind, and the region's instances, copies and pairs.
+    #[test]
+    fn the_claims_of_a_payments_opening_have_these_shapes() {
+        let mut config = FlockConfig::default();
+        config.pcs.first_folding = 5;
+        let padded = crate::gadgets::payment::signed::<2>().padded(kind_log_bits(&config));
+        let batch = Batch::new(&padded, 0).unwrap();
+        let (kind, log_copies) = first_kind(&batch);
+        std::eprintln!(
+            "SHAPES {:?}",
+            (
+                batch.log_n(),
+                padded.k_log(),
+                kind,
+                log_copies,
+                region(&batch),
+                mask_log_bits(batch.log_n()),
+                SKIP_SIZE,
+                K_SKIP
+            )
+        );
+    }
+
     #[test]
     fn a_masked_proof_verifies_and_a_changed_one_does_not() {
         let log_n = 11;

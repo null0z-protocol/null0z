@@ -900,8 +900,22 @@ point). Provisional. What can be traced depends on where the fault was:
     they cannot be sent in floods, and kept by nodes for a time for a receiver who is away. Slow and small,
     as a mixnet is, so for messages and not for web pages. It helps the coin too: more traffic of the same
     shape hides payments better. It cannot make Tor itself post-quantum: only what travels inside can be
-    sealed from outside, never who Tor shows talking to whom. A general network for browsing or for hosting
-    sites is a different and far larger thing and is not proposed.
+    sealed from outside, never who Tor shows talking to whom. 
+  - **A general post-quantum network (the owner's direction, 2026-12-10; provisional, not built).** The owner
+    wants the routing to carry any traffic at useful speed, not only payments and short messages: the more
+    traffic of every kind, the better payments hide in it, and what people send is not the network's
+    business. Taken as the direction. What follows from it:
+    - Everything moves as cells of one size over links kept at a steady rate, so a payment, a message and a
+      stream cannot be told apart on a link. Payments are one kind of load, not the network's shape.
+    - Two-way circuits through three nodes, each hop keyed with ML-KEM-1024, nodes known by ML-DSA-87 keys.
+    - Services inside the network at addresses that are keys (as onion sites are), by rendezvous. Whether a
+      node also carries traffic out to the ordinary internet is each operator's own choice, off by default.
+    - Relays can be paid in the coin, which Tor cannot do: a reason to run one and to give it bandwidth.
+    - Limits that no key fixes, stated so they are not found later: a watcher of both ends of a fast
+      circuit can match them by timing, as with Tor, so a payment keeps its slow first leg and is not sent
+      as a fast stream; and a new network hides little until many use it.
+    - Order: the cells, the node keys and the keyed hops are built first and in this general form, for
+      payments; circuits, services and paid relays after the coin works end to end.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global

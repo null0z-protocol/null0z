@@ -221,7 +221,7 @@ pub(super) fn links_at(parts: &Parts, slot: usize, shapes: &[Vec<Fixed>]) -> Vec
 
 /// What the claims' rows are made from: for each claim its whole point (a fixed coordinate's value is not
 /// read), the element sent and the bits' weights.
-pub(super) type Given<'a> = (&'a [[u64; LIMBS]], &'a [u64], &'a [[u64; LIMBS]]);
+pub type Given<'a> = (&'a [[u64; LIMBS]], &'a [u64], &'a [[u64; LIMBS]]);
 
 /// The rows of every claim and of what joins them, and what they come to: the weight, the sum, and each
 /// claim's value.

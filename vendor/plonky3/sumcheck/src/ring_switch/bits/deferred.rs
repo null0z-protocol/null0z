@@ -231,6 +231,12 @@ where
         self.sum
     }
 
+    /// The challenge the claims are weighed by: one, of a lone claim.
+    #[must_use]
+    pub fn lambda(&self) -> EF {
+        self.weights.get(1).copied().unwrap_or(EF::ONE)
+    }
+
     /// Each claim's batching weights, one per coordinate of `EF`: `eq` of the batching point, which a circuit
     /// of [`Self::weight_at`] takes with the points.
     #[must_use]

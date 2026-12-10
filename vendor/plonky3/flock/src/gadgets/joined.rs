@@ -27,7 +27,7 @@ use super::merkle::DIGEST;
 use super::mul64::Mul64;
 use super::opening::{self, Last, Round};
 use super::rounds::{self, Hold, LIMBS};
-use super::{closing, folds, query, switch};
+use super::{claims, closing, folds, query};
 use crate::Witness;
 use crate::circuit::Circuit;
 use crate::wiring::Link;
@@ -43,18 +43,20 @@ pub struct Opening {
     pub last: Last,
     /// The variables of the polynomial sent: the rounds of the last run of folds.
     pub closing: usize,
+    /// Each claim opened: its point's coordinates, the commitment's own, free or fixed at a bit.
+    pub claims: Vec<Vec<claims::Fixed>>,
 }
 
 /// The opening's runs: each run of folds', each round's, the last round's, the closing check's (products,
 /// elements held), the element held for the first constraint's weights, and the runs that work those weights
-/// out ([`switch`]).
+/// out ([`claims`]).
 struct Runs {
     folds: Vec<folds::Runs>,
     rounds: Vec<opening::Runs>,
     last: opening::Closing,
     closed: [Run; 2],
     weight: Run,
-    switch: [Run; 3],
+    claims: claims::Runs,
 }
 
 /// The words of an opening's free values, and of its steps.
@@ -76,8 +78,9 @@ pub struct Words {
     pub last: (Range<usize>, Range<usize>, query::Words),
     /// The closing check's words.
     pub closed: closing::Words,
-    /// The words of the first constraint's weights' working: the claim's point and the batching point are free.
-    pub switch: switch::Words,
+    /// The words of the first constraint's weights' working: each claim's point, the batching point and the
+    /// challenge the claims are weighed by are free.
+    pub claims: claims::Words,
 }
 
 /// A row as the proof carries it: its values and its path.
@@ -88,16 +91,11 @@ pub type Shown = (Vec<[u64; LIMBS]>, Vec<[u64; DIGEST]>);
 pub struct Proof<'a> {
     /// The transcript's state and the claim before the first folds.
     pub start: ([u64; DIGEST], [u64; LIMBS]),
-    /// The reduction before the opening: the point of the claim opened, the coordinates the commitment keeps;
-    /// its batching point; the element it sent, a word a row; and the weights of a word's bits. The first
-    /// constraint's weights, the value claimed and the sum the folds start from are worked out from them.
-    #[allow(clippy::type_complexity)]
-    pub switch: (
-        &'a [[u64; LIMBS]],
-        &'a [[u64; LIMBS]],
-        &'a [u64],
-        &'a [[u64; LIMBS]],
-    ),
+    /// The reduction before the opening: for each claim opened its point, the coordinates the commitment
+    /// keeps, the element sent for it, a word a row, and the weights of a word's bits; then the batching point
+    /// and the challenge the claims are weighed by. The first constraint's weights, the values claimed and the
+    /// sum the folds start from are worked out from them.
+    pub claims: (&'a [claims::Given<'a>], &'a [[u64; LIMBS]], [u64; LIMBS]),
     /// Each run of folds' messages, the last run's too.
     pub folds: &'a [Vec<[[u64; LIMBS]; 2]>],
     /// Each round's root, answer and grind's witness.
@@ -117,8 +115,8 @@ pub struct Ran {
     pub claim: [u64; LIMBS],
     /// The first constraint's weights at the folding point.
     pub weight: [u64; LIMBS],
-    /// The value the element the reduction sent stands for: the claim opened.
-    pub value: [u64; LIMBS],
+    /// The value each element the reduction sent stands for: the claims opened.
+    pub values: Vec<[u64; LIMBS]>,
     /// The rounds' weights at the folding point, summed.
     pub weights: [u64; LIMBS],
     /// The weights by the polynomial sent at the last folds' point: the claim, in an honest proof.
@@ -178,7 +176,12 @@ impl Opening {
             layout.take("hold", Hold::circuit, held),
         ];
         let weight = layout.take("hold", Hold::circuit, 1);
-        let switch = switch::take(&mut layout, runs.iter().sum());
+        assert_eq!(
+            self.claims[0].len(),
+            runs.iter().sum::<usize>(),
+            "a coordinate of a claim for each fold"
+        );
+        let claims = claims::take(&mut layout, &self.claims);
         (
             layout,
             Runs {
@@ -187,7 +190,7 @@ impl Opening {
                 last,
                 closed,
                 weight,
-                switch,
+                claims,
             },
         )
     }
@@ -232,13 +235,7 @@ impl Opening {
             weight: weight.word(0, 0)..weight.word(0, LIMBS),
             end: folds[folds.len() - 1].end[0].clone(),
             closed: closing::words_at(&layout.part(circuit, runs.closed[1]), self.closing),
-            switch: switch::words_at(
-                [
-                    &layout.part(circuit, runs.switch[1]),
-                    &layout.part(circuit, runs.switch[2]),
-                ],
-                self.runs().iter().sum(),
-            ),
+            claims: claims::words_at(&claims::parts(layout, circuit, &runs.claims), &self.claims),
             folds,
             rounds,
             last,
@@ -280,16 +277,12 @@ impl Opening {
         let mut zero: Vec<Vec<&Range<usize>>> = Vec::new();
         let drawn: Vec<&Range<usize>> = free.folds.iter().flat_map(|run| &run.challenges).collect();
         // The first constraint's weights: worked out at every challenge, the last first, and held.
-        let parts = runs.switch.map(|run| layout.part(circuit, run));
-        links.extend(switch::links_at(
-            [&parts[0], &parts[1], &parts[2]],
-            slot,
-            drawn.len(),
-        ));
-        equal.extend(free.switch.folding.iter().zip(drawn.iter().rev().copied()));
-        equal.push((&free.switch.weight, &free.weight));
-        // The sum of the element the reduction sent is the claim the first folds start from.
-        equal.push((&free.switch.sum, &free.start[1]));
+        let parts = claims::parts(&layout, circuit, &runs.claims);
+        links.extend(claims::links_at(&parts, slot, &self.claims));
+        equal.extend(free.claims.folding.iter().zip(drawn.iter().rev().copied()));
+        equal.push((&free.claims.weight, &free.weight));
+        // The sum of the elements the reduction sent is the claim the first folds start from.
+        equal.push((&free.claims.sum, &free.start[1]));
         // A step's rows, their root and the transcript where they start, folded at the folds before.
         let rows = |at: usize| {
             if at < n {
@@ -514,21 +507,21 @@ impl Opening {
                 state = self.last.fill(&runs.last, filled, given, &rows, &point).1;
             } else {
                 let folding: Vec<[u64; LIMBS]> = challenges.iter().rev().copied().collect();
-                let (at, batching, element, low) = proof.switch;
-                let (switched, kept, turns, [weight, value, _]) =
-                    switch::rows(at, &folding, batching, element, low);
+                let (given, batching, lambda) = proof.claims;
+                let made = claims::rows(&self.claims, given, &folding, batching, lambda);
+                let (weight, values) = (made.weight, made.values.clone());
                 let (products, held, closes) =
                     closing::rows(proof.sent.0, &point, add(weights, weight));
                 filled.put_all(runs.closed[0], &products);
                 filled.put_all(runs.closed[1], &held);
                 filled.put_all(runs.weight, &[Hold(weight)]);
-                switch::put(filled, runs.switch, (switched, kept, turns));
+                claims::put(filled, &runs.claims, made);
                 return Ran {
                     challenges,
                     state,
                     claim,
                     weight,
-                    value,
+                    values,
                     weights,
                     closes,
                 };

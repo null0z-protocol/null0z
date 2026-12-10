@@ -4129,6 +4129,7 @@ fn an_opening_closes_on_the_product_the_verifier_checks() {
 /// circuits' sizes, and the times to prove and to check.
 #[allow(clippy::type_complexity)]
 fn real_opening(
+    fixed: &[Vec<super::claims::Fixed>],
     bits: usize,
     security: usize,
     log_block: usize,
@@ -4213,40 +4214,54 @@ fn real_opening(
         ..default
     };
     let sponge = Sponge::new(KeccakF {});
-    let commitment = BitCommitment::<Poly64, Poly320, Mmcs, Kept>::new(bits, &params, 1, |_| {
-        Mmcs::new(
-            SerializingHasher::new(sponge),
-            CompressionFunctionFromHasher::new(sponge),
-            0,
-        )
-    })
-    .unwrap();
+    let commitment =
+        BitCommitment::<Poly64, Poly320, Mmcs, Kept>::new(bits, &params, fixed.len(), |_| {
+            Mmcs::new(
+                SerializingHasher::new(sponge),
+                CompressionFunctionFromHasher::new(sponge),
+                0,
+            )
+        })
+        .unwrap();
     let mut rng = SmallRng::seed_from_u64(0x2EA1);
     let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
     let words: Vec<u64> = (0..1 << (bits - 6)).map(|_| rng.random()).collect();
-    let at = Point::new(
-        (0..bits)
-            .map(|_| Poly320::new(rng.random::<[u64; LIMBS]>().map(Poly64::new)))
-            .collect(),
-    );
-    let asked = WeightedOpening::at_point(&at, 6);
-    let weights = Poly::new_from_point(asked.high.as_slice(), Poly320::ONE);
-    let value: Poly320 = (words.iter().zip(weights.as_slice()))
-        .map(|(&word, &weight)| {
-            let bits: Poly320 = (0..64)
-                .filter(|bit| word >> bit & 1 == 1)
-                .map(|bit| asked.low_weights[bit])
+    // A claim of each shape: any point with the shape's coordinates fixed, and the value there.
+    let claims: Vec<WeightedClaim<Poly320>> = (fixed.iter())
+        .map(|shape| {
+            let at = Point::new(
+                (0..bits)
+                    .map(|_| Poly320::new(rng.random::<[u64; LIMBS]>().map(Poly64::new)))
+                    .collect(),
+            );
+            let mut asked = WeightedOpening::at_point(&at, 6);
+            let mut high = asked.high.as_slice().to_vec();
+            for (coordinate, fixed) in high.iter_mut().zip(shape) {
+                if let Some(bit) = fixed {
+                    *coordinate = if *bit { Poly320::ONE } else { Poly320::ZERO };
+                }
+            }
+            asked.high = Point::new(high);
+            let weights = Poly::new_from_point(asked.high.as_slice(), Poly320::ONE);
+            let value: Poly320 = (words.iter().zip(weights.as_slice()))
+                .map(|(&word, &weight)| {
+                    let bits: Poly320 = (0..64)
+                        .filter(|bit| word >> bit & 1 == 1)
+                        .map(|bit| asked.low_weights[bit])
+                        .sum();
+                    weight * bits
+                })
                 .sum();
-            weight * bits
+            WeightedClaim {
+                opening: asked,
+                value,
+            }
         })
-        .sum();
-    let claims = [WeightedClaim {
-        opening: asked,
-        value,
-    }];
+        .collect();
+    let values: Vec<Poly320> = claims.iter().map(|claim| claim.value).collect();
     let mut prover = fresh(None);
     let inner = std::time::Instant::now();
-    let (root, data) = commitment.commit(words, &mut prover).unwrap();
+    let (root, data) = commitment.commit(words.clone(), &mut prover).unwrap();
     let committed = inner.elapsed();
     let proof = commitment.open(data, &claims, &[], &mut prover).unwrap();
     if !whole {
@@ -4266,13 +4281,16 @@ fn real_opening(
     // What the opening starts from: the claim the reduction before it leaves.
     let mut again = fresh(None);
     commitment.observe(&root, &mut again);
-    let reduced = BitRingSwitch::<Poly64, Poly320>::with_low_weights(
-        &claims[0].opening.high,
-        &claims[0].opening.low_weights,
-    );
-    let batch = BitRingSwitchClaims::new(vec![reduced.unwrap()]).unwrap();
+    let reduced = claims.iter().map(|claim| {
+        BitRingSwitch::<Poly64, Poly320>::with_low_weights(
+            &claim.opening.high,
+            &claim.opening.low_weights,
+        )
+        .unwrap()
+    });
+    let batch = BitRingSwitchClaims::new(reduced.collect()).unwrap();
     let closing = batch
-        .verify_deferred(&proof.reduction, &[value], &mut again)
+        .verify_deferred(&proof.reduction, &values, &mut again)
         .unwrap();
     let start = limbs(closing.claimed_sum());
 
@@ -4354,6 +4372,7 @@ fn real_opening(
             rows: shape(n),
         },
         closing: count(last_folds),
+        claims: fixed.to_vec(),
     };
     let all: Vec<Vec<[[u64; LIMBS]; 2]>> = [&whir.initial_sumcheck]
         .into_iter()
@@ -4437,7 +4456,6 @@ fn real_opening(
     // What the first constraint's weights are worked out from: the claim's point as the commitment keeps it,
     // and the reduction's batching point, read back from its table.
     let each = |of: &[Poly320]| of.iter().map(|&x| limbs(x)).collect::<Vec<_>>();
-    let high = each(claims[0].opening.high.as_slice());
     let batching: Vec<[u64; LIMBS]> = {
         use p3_field::Field;
         let table = closing.batching()[0];
@@ -4447,18 +4465,26 @@ fn real_opening(
         };
         (0..super::switch::BATCH).map(coordinate).collect()
     };
-    // The element the reduction sent, a word a row, and the weights of a word's bits.
-    let element: Vec<u64> = proof.reduction.claims[0]
-        .tensor
-        .rows()
-        .iter()
-        .map(|row| row.to_bits())
+    // Each claim's point, the element the reduction sent for it, a word a row, and the weights of a word's
+    // bits.
+    let sent_for: Vec<(Vec<[u64; LIMBS]>, Vec<u64>, Vec<[u64; LIMBS]>)> = (claims.iter())
+        .zip(&proof.reduction.claims)
+        .map(|(claim, sent)| {
+            (
+                each(claim.opening.high.as_slice()),
+                sent.tensor.rows().iter().map(|row| row.to_bits()).collect(),
+                each(&claim.opening.low_weights),
+            )
+        })
         .collect();
-    let low = each(&claims[0].opening.low_weights);
+    let reduction: Vec<super::claims::Given<'_>> = (sent_for.iter())
+        .map(|(point, element, low)| (&point[..], &element[..], &low[..]))
+        .collect();
+    let lambda = limbs(closing.lambda());
     let circuit = joined.circuit();
     let given = |state, start| Proof {
         start: (state, start),
-        switch: (&high, &batching, &element, &low),
+        claims: (&reduction, &batching, lambda),
         folds: &all,
         rounds: &bound,
         sent: (&sent, whir.final_pow_witness.to_bits()),
@@ -4484,9 +4510,9 @@ fn real_opening(
         "the switch circuit's weight is the verifier's"
     );
     assert_eq!(
-        ran.value,
-        limbs(value),
-        "the element sent stands for the value claimed"
+        ran.values,
+        each(&values),
+        "each element sent stands for the value claimed"
     );
     assert_eq!(ran.closes, ran.claim);
 
@@ -4728,20 +4754,41 @@ fn real_opening(
 
 #[test]
 fn a_real_opening_is_checked_by_the_joined_circuit() {
-    let (shapes, sizes, _) = real_opening(20, 32, 8, true);
+    let (shapes, sizes, _) = real_opening(&[vec![None; 14]], 20, 32, 8, true);
     assert_eq!(shapes, (vec![6, 4, 4], vec![19, 9]));
     assert_eq!(sizes, [(29, 211_025_920), (20, 455_323)]);
+}
+
+/// The same of three claims in one opening, two with coordinates fixed as a payment's are: zeros first, a
+/// zero between and a one last.
+#[test]
+fn a_real_opening_of_three_claims_is_checked_by_the_joined_circuit() {
+    let (no, yes) = (Some(false), Some(true));
+    let mut region = vec![None; 14];
+    (region[0], region[1], region[2], region[7], region[13]) = (no, no, no, no, yes);
+    let (shapes, sizes, _) =
+        real_opening(&[vec![None; 14], region.clone(), region], 20, 32, 8, false);
+    assert_eq!(shapes, (vec![6, 4, 4], vec![19, 9]));
+    std::eprintln!("THREE {sizes:?}");
 }
 
 /// The same at a spend's size: a claim on `2^28` bits at 128 bits. Run by hand: minutes and gigabytes.
 #[test]
 #[ignore = "minutes and gigabytes: run by hand"]
 fn a_real_opening_of_a_spends_size_is_proved() {
-    let log_block = std::env::var("FLOCK_LOG_BLOCK").map_or(11, |log| log.parse().unwrap());
+    let log_block = std::env::var("FLOCK_LOG_BLOCK").map_or(9, |log| log.parse().unwrap());
     let bits = std::env::var("FLOCK_BITS").map_or(28, |bits| bits.parse().unwrap());
     let security = std::env::var("FLOCK_SECURITY").map_or(128, |bits| bits.parse().unwrap());
     let whole = std::env::var_os("FLOCK_WHOLE").is_some();
-    std::eprintln!("MERGE {:?}", real_opening(bits, security, log_block, whole));
+    // `FLOCK_CLAIMS` set: the three claims of a payment's opening, which are of `2^28` bits.
+    let shapes = match std::env::var_os("FLOCK_CLAIMS") {
+        Some(_) => payment_claims(),
+        None => vec![vec![None; bits - 6]],
+    };
+    std::eprintln!(
+        "MERGE {:?}",
+        real_opening(&shapes, bits, security, log_block, whole)
+    );
 }
 
 #[test]

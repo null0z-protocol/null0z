@@ -1577,3 +1577,31 @@ million counted. The whole verifier then counts to about 1,070 million of the 1,
 circuit has at a rate of an eighth. That is no margin. Provisional decision: the merge stays at an eighth
 until the joined circuit is measured with three claims; if it passes 2^30 the payments' rate goes to a
 sixteenth, which measured 100 million bits smaller for 1.3 s more merging.
+
+### Three claims joined to the opening, and the rate set to a sixteenth (2026-12-10)
+
+`joined::Opening` has a `claims` field, each claim's coordinates free or fixed, and runs `claims` where it
+ran `switch`. `a_real_opening_of_three_claims_is_checked_by_the_joined_circuit` commits, opens at three
+claims (two with zeros first, a zero between and a one last), has the real verifier accept, and checks
+the circuit's weight and values against the verifier's and that its links hold.
+
+At a payment's size and 192 bits (`FLOCK_CLAIMS=1`), the whole circuit is 2^31 bits and what matters is
+the dealt one:
+
+| rate | instances | mul64 | keccak | an instance | block | proved | checked |
+|---|---|---|---|---|---|---|---|
+| an eighth | 2^11 | 556,715 | 49,760 | 2^20 | 2^31 | 5.8 s | 0.14 s |
+| a sixteenth | 2^11 | 521,255 | 42,176 | 2^20 | 2^31 | 8.4 s | 0.13 s |
+| an eighth | 2^8 | | | 2^22 | 2^30 | 3.1 s | 0.14 s |
+| an eighth | 2^7 | | | 2^23 | 2^30 | 3.6 s | 0.15 s |
+| a sixteenth | 2^9 | | | 2^21 | 2^30 | 4.1 s | 0.12 s |
+| a sixteenth | 2^8 | | | 2^22 | 2^30 | 4.3 s | 0.12 s |
+
+Why 2^11 fails: an instance holds at least one copy of every kind, and the eighteen small kinds (packs,
+draws, points) come to about 57,000 bits an instance, which is 120 million bits over 2,048 instances
+against the 1.3 million they need. The folds of the link claims took 0.3 s and 0.9 to 1.1 s in every row.
+
+Counted from the kinds' copies, an instance at an eighth and 2^8 is about 99% full, and at a sixteenth
+and 2^9 about 91%. The pieces not yet built count to about 34 million bits, 3%. So the rate is a
+sixteenth and the block 2^9 (provisional). `crates/proof` has `RATE = 4`: a payment's proof measured
+400,335 bytes, 6.2 s to make and 0.36 s to check.

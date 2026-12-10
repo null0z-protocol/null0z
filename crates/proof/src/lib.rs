@@ -15,8 +15,11 @@ use tx::Tx;
 use zeroize::Zeroizing;
 
 /// Bits the commitment's opening is proven to: NIST category 3, as the prover this one replaced (owner, 2026-12-08;
-/// provisional). At 128 a payment's proof is 382 kB, at 192 it is 561 kB, and it takes as long to make.
+/// provisional). At a rate of a quarter a payment's proof is 382 kB at 128 and 561 kB at 192, and takes as long to make.
 const BITS: usize = 192;
+/// The code's rate, as the log of its inverse: an eighth. At 192 bits it gives the smallest payment's proof of the
+/// rates measured (456 kB; 561 kB at a quarter) for the same time to make, and the cheapest merge (`docs/recursion.md`).
+const RATE: usize = 3;
 /// Variables the commitment folds first: at 5 a hidden payment's parts keep their size (`payment::HIDDEN`).
 const FOLD: usize = 5;
 /// What a pair's 128 bytes are padded with inside the rate: cSHAKE's `04` after them and `80` in the last byte.
@@ -57,7 +60,7 @@ fn starts() -> Starts {
 /// The settings of a payment's proof, and the bits each of its circuit's parts is widened to.
 fn hiding() -> (FlockConfig, usize) {
     let mut config = FlockConfig::default();
-    (config.pcs.first_folding, config.pcs.security_bits) = (FOLD, BITS);
+    (config.pcs.first_folding, config.pcs.security_bits, config.pcs.log_inv_rate) = (FOLD, BITS, RATE);
     (config, hidden::kind_log_bits(&config))
 }
 

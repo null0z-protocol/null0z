@@ -4645,10 +4645,11 @@ fn real_opening(
     assert!(wires(other).broken(&block, small.z()).is_some());
     let size = |circuit: &Circuit| (circuit.k_log(), circuit.num_ands());
     let sizes = [size(&circuit), size(dealt.circuit())];
-    // The merge's own proof is made as the proof it checks was: at the same rate and grinding.
+    // The merge's own proof is made as the proof it checks was: at the same rate, grinding and bits (128 at
+    // the least, where a small test checks a proof of fewer).
     let config = FlockConfig {
         pcs: CommitmentParams {
-            security_bits: 128,
+            security_bits: security.max(128),
             ..params
         },
         ..FlockConfig::default()

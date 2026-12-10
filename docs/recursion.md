@@ -1500,3 +1500,20 @@ Measured on the spend-sized wiring at a quarter rate (1,994,454 links):
 What is left of the weight's fold: each claim's weights for every link and `eq` over the links (0.14 s),
 the links' rounds (0.06 s), the words' weights at the links' point (0.14 s), and the sums over the
 block's words.
+
+### At 192 bits: the rate set to an eighth (2026-12-09, provisional)
+
+The payment's proof in the node and wallet is proven to 192 bits (the owner's standing decision), and the
+figures above were taken at 128. At 192 a proof shows more rows, so the merge was measured again, every
+proof at the same rate and bits (`FLOCK_SECURITY=192`, `FLOCK_RATE`):
+
+| rate | rows shown a round | products in `GF(2^64)` | permutation pieces | circuit bits of 2^30 | merge proved, checked | the two folds |
+|---|---|---|---|---|---|---|
+| 1/4 | 192, 93, 52, 37 | 420,982 | 64,184 | 982 million | 2.95 s, 0.13 s | 0.31 s + 1.09 s |
+| 1/8 | 125, 74, 46, 33 | 351,846 | 49,760 | 797 million | 2.23 s, 0.11 s | 0.30 s + 0.82 s |
+| 1/16 | 93, 61, 41, 31 | 316,386 | 42,176 | 694 million | 3.49 s, 0.09 s | 0.17 s + 0.64 s |
+
+At a quarter the circuit is 91% of 2^30 bits, with no room for the rest of the verifier. **Chosen: an
+eighth** (`RATE` in `crates/proof`). A payment's own proof at an eighth is 456 kB, where it is 561 kB at a
+quarter, and takes the same 5.0 s to make and 0.33 s to check. So at 192 bits a merge is about 2.2 s to
+prove with the reduction inside plus 1.1 s of folds, and 26% of the circuit is free.

@@ -528,8 +528,8 @@ audit. The period is a range of places in the tree, and locked notes are left ou
 - A block may carry one merge in place of its shielded transactions' proofs (provisional, `docs/block.md`):
   a proof that each of them has a proof. `Header.txs` commits to it as it does to a proof, by its hash, and
   each merged transaction carries 64 bytes where its proof was. A node checks the merge once, after every
-  cheaper rule, from the transactions alone. A merge covers two or more of the block's
-  payments of two notes; the others keep their proofs in the same block. A block mined with its proofs may
+  cheaper rule, from the transactions alone. A merge covers the block's payments of each
+  shape that two or more of them have; the others keep their proofs in the same block. A block mined with its proofs may
   also be held and sent with a merge made later in their place: it is the same block. The
   merge adds a recursion circuit to audit (threat 1), and making it takes far longer than checking it, so a
   miner merges only if asked to (`--merge`), a few payments a block, and never holds a payment back for it.

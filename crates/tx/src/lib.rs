@@ -134,6 +134,15 @@ pub struct Tx {
     pub proof: Vec<u8>,
 }
 
+/// Which of `txs` one merge can cover (`docs/block.md`): the shielded ones whose shape another of them has,
+/// since a merge is a tree for each shape and a tree is of two payments or more.
+#[must_use]
+pub fn merges(txs: &[&Tx]) -> Vec<bool> {
+    let shape = |tx: &Tx| (tx.nullifiers.len(), tx.outputs.len());
+    let twice = |of: (usize, usize)| txs.iter().filter(|tx| shape(tx) == of).count() > 1;
+    txs.iter().map(|tx| SHAPES.contains(&shape(tx)) && twice(shape(tx))).collect()
+}
+
 /// A transaction and `t_in`, the total its transparent inputs bring.
 pub type Paid<'a> = (&'a Tx, u64);
 
@@ -366,6 +375,17 @@ mod tests {
         tx.t_inputs[0].other = keys::t_other(&keys);
         tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [2; 32]);
         tx
+    }
+
+    #[test]
+    fn a_merge_covers_the_shapes_that_two_payments_have() {
+        let of = |notes: usize| Tx {
+            nullifiers: vec![[0; 64]; notes],
+            outputs: (0..notes).map(|_| tx().outputs.remove(0)).collect(),
+            ..tx()
+        };
+        let txs = [of(2), of(4), of(2), of(16), of(0), of(0)];
+        assert_eq!(merges(&txs.iter().collect::<Vec<_>>()), [true, false, true, false, false, false]);
     }
 
     #[test]

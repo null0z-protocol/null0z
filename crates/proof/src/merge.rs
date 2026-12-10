@@ -23,7 +23,7 @@ const LOG_BLOCK: usize = 9;
 
 /// What merges payments of `N` notes and checks the merges: the payment's circuit and links, and the two
 /// shapes of merge. Seconds to make, so made once.
-pub struct Merger<const N: usize> {
+pub struct Merger {
     config: FlockConfig,
     /// A payment's circuit, padded as its proof hides it.
     payment: Circuit,
@@ -63,10 +63,10 @@ fn flat(txs: &[Paid<'_>], under: &[Under], carried: &mut Vec<Carried>) {
     }
 }
 
-impl<const N: usize> Merger<N> {
+impl Merger {
     /// The merger of the coin's settings; `None` if a payment's circuit does not fit them.
     #[must_use]
-    pub fn new() -> Option<Self> {
+    pub fn new<const N: usize>() -> Option<Self> {
         let (circuit, (config, log_bits)) = (payment::signed::<N>(), hiding());
         let (payment, links) = (circuit.padded(log_bits), shape::<N>(&circuit, log_bits));
         let first = Level::new(&config, &Batch::new(&payment, 0).ok()?, &links, true, 2, LOG_BLOCK)?;
@@ -168,32 +168,45 @@ impl<const N: usize> Merger<N> {
     }
 }
 
-/// The merger of payments of two notes, the only shape merged so far. Seconds and gigabytes to make, so made
-/// when the first merge is asked for.
-static MERGER: LazyLock<Option<Merger<2>>> = LazyLock::new(Merger::new);
+/// The mergers of payments, one for each of `tx::SHAPES`: a tree is of one shape. Seconds and gigabytes to
+/// make, so each is made when the first merge of its shape is asked for.
+#[rustfmt::skip]
+static MERGERS: [LazyLock<Option<Merger>>; 3] = [
+    LazyLock::new(Merger::new::<2>),
+    LazyLock::new(Merger::new::<4>),
+    LazyLock::new(Merger::new::<16>),
+];
 
-/// Whether `paid` are payments of two notes each.
-fn fits(paid: &[Paid<'_>]) -> bool {
-    paid.iter().all(|(tx, _)| (tx.nullifiers.len(), tx.outputs.len()) == (2, 2))
+/// The payments `paid` by shape, in their order, with each shape's merger: a shape none has is left out.
+/// `None` if one is of no shape, or is the only one of its shape: that one keeps its proof.
+fn shapes<'a, 'b>(paid: &'a [Paid<'b>]) -> Option<Vec<(&'static Merger, Vec<Paid<'b>>)>> {
+    let of = |shape: (usize, usize)| -> Vec<Paid<'b>> {
+        paid.iter().filter(|(tx, _)| (tx.nullifiers.len(), tx.outputs.len()) == shape).copied().collect()
+    };
+    let by: Vec<Vec<Paid<'b>>> = tx::SHAPES.map(of).into_iter().collect();
+    if by.iter().map(Vec::len).sum::<usize>() != paid.len() || by.iter().any(|of| of.len() == 1) {
+        return None;
+    }
+    let filled = |(merger, of): (&'static LazyLock<Option<Merger>>, Vec<Paid<'b>>)| {
+        let fill = std::iter::repeat_n(*of.last()?, of.len().next_power_of_two() - of.len());
+        Some((merger.as_ref()?, of.iter().copied().chain(fill).collect()))
+    };
+    MERGERS.iter().zip(by).filter(|(_, of)| !of.is_empty()).map(filled).collect()
 }
 
-/// A merge on the wire: the top proof, what is carried, the folds.
 type Wire = (FlockProof, Vec<Carried>, Vec<Option<[FoldProof; 2]>>);
 
-/// The leaves `paid` are merged as: themselves, and the last again up to a power of two. `None` for fewer than
-/// two, or one that is not of two notes.
-fn filled<'a>(paid: &[Paid<'a>]) -> Option<Vec<Paid<'a>>> {
-    let fill = std::iter::repeat_n(*paid.last()?, paid.len().next_power_of_two() - paid.len());
-    (paid.len() > 1 && fits(paid)).then(|| paid.iter().copied().chain(fill).collect())
-}
-
 /// The merge of the payments `paid`, whose proofs the transactions carry, as a block's wire bytes; `None` unless
-/// they are two or more, of two notes each, and each proof is its transaction's.
+/// each shape of them has two or more, and each proof is its transaction's. One tree for each shape, in the
+/// order of `tx::SHAPES`.
 #[must_use]
 pub fn merged(paid: &[Paid<'_>]) -> Option<Vec<u8>> {
     let merged = || {
-        let merged = MERGER.as_ref()?.merge(&filled(paid)?)?;
-        postcard::to_allocvec::<Wire>(&(merged.proof, merged.carried, merged.folds)).ok()
+        let merged = |(merger, of): (&Merger, Vec<Paid<'_>>)| {
+            merger.merge(&of).map(|merged| (merged.proof, merged.carried, merged.folds))
+        };
+        let wire: Vec<Wire> = shapes(paid)?.into_iter().map(merged).collect::<Option<_>>()?;
+        (!wire.is_empty()).then(|| postcard::to_allocvec(&wire).ok())?
     };
     catch_unwind(AssertUnwindSafe(merged)).ok().flatten()
 }
@@ -204,9 +217,12 @@ pub fn merged(paid: &[Paid<'_>]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn checks(paid: &[Paid<'_>], merge: &[u8]) -> bool {
     let checked = || {
-        let (Some(merger), Some(paid)) = (MERGER.as_ref(), filled(paid)) else { return false };
-        let Ok(((proof, carried, folds), [])) = postcard::take_from_bytes::<Wire>(merge) else { return false };
-        merger.checks(&paid, &Merged { proof, carried, folds })
+        let Some(shapes) = shapes(paid) else { return false };
+        let Ok((wire, [])) = postcard::take_from_bytes::<Vec<Wire>>(merge) else { return false };
+        let holds = |((merger, of), (proof, carried, folds)): ((&Merger, Vec<Paid<'_>>), Wire)| {
+            merger.checks(&of, &Merged { proof, carried, folds })
+        };
+        !wire.is_empty() && wire.len() == shapes.len() && shapes.into_iter().zip(wire).all(holds)
     };
     catch_unwind(AssertUnwindSafe(checked)).unwrap_or(false)
 }

@@ -2181,3 +2181,19 @@ as a merge of the first 48. Every payment of the test was the same transaction, 
 tree states exactly what the 49th did. The test's payments are now each another transaction (`not_before`),
 and with them a list one short is refused (run with four). In a block two payments cannot state the same:
 they would spend the same notes.
+
+### Payments of 4 and 16 notes (2026-12-10, late)
+
+The merger no longer knows the count of notes: there is one for each shape, each made when first asked for,
+and a merge is one tree for each shape the payments have. A payment alone in its shape keeps its proof.
+
+| Payments | Proofs | In the block | Merged in | Checked in |
+|---|---|---|---|---|
+| 2 of 4 notes | 838 kB | 513 kB | 27 s | 1.1 s |
+| 2 of 16 notes | 839 kB | 512 kB | 27 s | 1.2 s |
+| 3 of 2 notes and 2 of 4 | 2,042 kB | 1,051 kB | 92 s | 2.2 s |
+
+A payment of 4 or 16 notes is proved in about 10 s (a payment of 2 in 6 s) and merges as fast as one of 2.
+Each shape in a block costs its own top proof of about 490 kB, so a block of all three shapes is about 1 MB
+more than one of a single shape. Each merger is several gigabytes while it is held; all three at once was
+not measured.

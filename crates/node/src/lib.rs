@@ -222,16 +222,18 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(())
     }
 
-    /// Merges the waiting payments of two notes that pay most, at most [`MERGED`] of them, for
+    /// Merges the waiting payments that pay most, at most [`MERGED`] of them and each shape twice or more, for
     /// [`Node::mine`] to carry in a block in place of their proofs. `merge` is `proof::merge::merged`: seconds of
     /// every core for each payment, so a miner's own choice and on its own thread. Returns how many it merged:
     /// none if fewer than two wait, or the same ones are merged already.
     pub fn merge(&self, merge: impl Fn(&[Paid<'_>]) -> Option<Vec<u8>>) -> usize {
         let (forks, pool) = (lock(&self.forks), lock(&self.pool));
-        let fits = |tx: &&Tx| (tx.nullifiers.len(), tx.outputs.len()) == tx::SHAPES[0];
+        let shielded = |tx: &&Tx| !tx.nullifiers.is_empty();
         let brings = |tx: &Tx| Some((Tx::decode(&tx.encode())?, forks.state().admits(tx, |_| true).ok()?));
+        let best: Vec<&Tx> = pool.template(tx::BLOCK).into_iter().filter(shielded).take(MERGED).collect();
+        let merges = tx::merges(&best);
         let waiting: Vec<(Tx, u64)> =
-            pool.template(tx::BLOCK).into_iter().filter(fits).filter_map(brings).take(MERGED).collect();
+            best.into_iter().zip(merges).filter(|(_, merges)| *merges).filter_map(|(tx, _)| brings(tx)).collect();
         drop((forks, pool));
         let light: Vec<Tx> = waiting.iter().filter_map(|(tx, _)| Tx::decode(&tx.light())).collect();
         let same = |held: &(Vec<Tx>, Vec<u8>)| held.0.iter().map(Tx::id).eq(light.iter().map(Tx::id));

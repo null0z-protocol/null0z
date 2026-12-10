@@ -53,14 +53,18 @@ Cheap before dear; the first rule broken refuses the block and changes nothing.
 
 - The block's shielded transactions that carry 64 bytes where their proof was, in the block's order. A
   transaction that keeps its proof is checked by it, in the same block.
-- Two notes in and two out each. Payments of 4 and of 16 notes keep their proofs.
-- Any count from two up, in one tree. A count that is not a power of two is filled to one with the last
+- Payments of every shape (2, 4 and 16 notes). A merge is one tree for each shape the payments have, in the
+  order of the shapes, since a tree is of one shape. A payment that is the only one of its shape keeps its
+  proof (`tx::merges`).
+- Any count from two up of a shape, in one tree. A count that is not a power of two is filled to one with the last
   payment again. Where the two halves of a merge are the same payments, the half is merged once, taken
   twice and carried once, so the filling costs one merge a level and almost no bytes.
 
 A merge is one top proof of about 490 kB and about 14 kB a payment, so it pays from the second payment on.
 Measured on real payments: two 512 kB, three 539 kB, four 545 kB, five 578 kB, eight 603 kB (against
-3,198 kB of proofs), checked in 1.4 to 1.8 s.
+3,198 kB of proofs), checked in 1.4 to 1.8 s; 49, a full
+block, 1,172 kB. Two payments of 4 notes 513 kB, two of 16 notes 512 kB; three of 2 notes with two of 4,
+two trees, 1,051 kB.
 
 ## A merge made after the block was mined
 
@@ -74,7 +78,7 @@ the proofs.
   the chain, keeps the merge and deletes the proofs' files that merges have made needless
   (`Node::merge_old`, `Forks::unmerged`, `Forks::merged`, `Forks::shed`). A mining node merges what waits
   for the next block first.
-- What is merged: the block's payments of two notes that no transparent coin pays into, two or more; the
+- What is merged: the block's payments of two notes that no transparent coin pays into, two or more of a shape; the
   rest keep their proofs. The merge is kept in its own files (`merges`), which are never deleted, and from
   then on the block is read and served with it.
 - After a restart the node looks through the chain again from the first block; blocks that have a merge are
@@ -85,7 +89,7 @@ the proofs.
 Whoever makes the block, before mining it: the header commits to it.
 
 **Built: a miner that merges on its own PC** (`node --merge --mine ...`). A thread of the node takes the
-waiting payments of two notes that pay most, up to 8 of them, and merges them
+waiting payments that pay most, up to 8 of them, and merges them
 (`Node::merge`, `proof::merge::merged`). When the miner next makes a block it carries the merge if every
 payment of it still waits: those first, without their proofs, then whatever else fits with its own proof.
 Otherwise it mines the proofs as before, so a merge never delays a payment.
@@ -100,7 +104,7 @@ nothing yet passes work between them.
 - Many machines merging for one miner, and any market in which others make merges for a miner.
 - A node test with two real payments merged and mined: the merge is tested real in `crates/proof` and the
   node's part with a stand-in merge.
-- Merging payments of 4 and 16 notes.
+- One tree for payments of every shape: each shape present costs its own top proof of about 490 kB.
 - A merged block is fetched whole; the saving of sending a proof once does not apply to its merge.
 - `Forks::forged` (tracing forged payments after a verifier is mended) passes over merged blocks.
 - The node makes the merger (9 s, several GB) the first time it is asked a merge, while holding the chain's

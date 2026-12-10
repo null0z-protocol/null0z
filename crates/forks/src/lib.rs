@@ -162,16 +162,17 @@ impl Forks {
     }
 
     /// The first block of the active chain at height `from` or above that a merge can be made for: one held
-    /// whole, with no merge, and at least two payments of two notes that no transparent coin pays into. Its
+    /// whole, with no merge, and two payments of one shape that no transparent coin pays into. Its
     /// height, the block, and which of its transactions those are: the rest keep their proofs.
     /// Who merges takes the block and works without the chain: `proof::merge::merged` is minutes of work.
     #[must_use]
     pub fn unmerged(&self, from: usize) -> Option<(usize, Block, Vec<usize>)> {
-        let fits = |tx: &Tx| (tx.nullifiers.len(), tx.outputs.len()) == tx::SHAPES[0] && tx.t_inputs.is_empty();
         (from..self.active.len()).find_map(|height| {
             let block = self.block(&self.active[height]).filter(|block| block.merge.is_empty())?;
-            let of: Vec<usize> = (0..block.txs.len()).filter(|&at| fits(&block.txs[at])).collect();
-            (of.len() > 1).then_some((height, block, of))
+            let of: Vec<usize> = (0..block.txs.len()).filter(|&at| block.txs[at].t_inputs.is_empty()).collect();
+            let merges = tx::merges(&of.iter().map(|&at| &block.txs[at]).collect::<Vec<_>>());
+            let of: Vec<usize> = of.into_iter().zip(merges).filter_map(|(at, merges)| merges.then_some(at)).collect();
+            (!of.is_empty()).then_some((height, block, of))
         })
     }
 

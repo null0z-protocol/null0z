@@ -296,9 +296,14 @@ mod tests {
     #[ignore = "minutes of work and gigabytes"]
     fn payments_are_merged_and_the_merge_is_checked() {
         let count: usize = std::env::var("MERGE_PAYMENTS").map_or(2, |count| count.parse().expect("a count"));
-        let (mut txs, time): (Vec<Tx>, _) = ((0..count as u64).map(|at| spent_from(2, at).0).collect(), Instant::now());
+        // `MERGE_NOTES` is the payments' shape: `2`, `4`, `16`, or a list such as `2,4` they take in turn.
+        let shapes = std::env::var("MERGE_NOTES").unwrap_or("2".into());
+        let shapes: Vec<usize> = shapes.split(',').map(|notes| notes.parse().expect("a count")).collect();
+        let notes = |at: u64| shapes[usize::try_from(at).unwrap() % shapes.len()];
+        let (mut txs, time): (Vec<Tx>, _) =
+            ((0..count as u64).map(|at| spent_from(notes(at), at).0).collect(), Instant::now());
         for tx in &mut txs {
-            tx.proof = prove(tx, 0, &spent_from(2, tx.not_before).1).expect("the spend holds");
+            tx.proof = prove(tx, 0, &spent_from(notes(tx.not_before), tx.not_before).1).expect("the spend holds");
         }
         let proved = time.elapsed();
         let time = Instant::now();
@@ -315,7 +320,7 @@ mod tests {
         let time = Instant::now();
         assert!(proves(Proved::Merge(&paid(&txs, 0), &tree)));
         eprintln!(
-            "MERGE of {count} payments ({bytes} bytes of proofs, proved in {proved:?}): merger made in {made:?}, merged in {merging:?}, checked in {:?}, {} bytes in a block",
+            "MERGE of {count} payments of {shapes:?} notes ({bytes} bytes of proofs, proved in {proved:?}): merger made in {made:?}, merged in {merging:?}, checked in {:?}, {} bytes in a block",
             time.elapsed(),
             tree.len()
         );

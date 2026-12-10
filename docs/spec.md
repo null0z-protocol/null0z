@@ -1040,10 +1040,12 @@ point). Provisional. What can be traced depends on where the fault was:
         third and read a payment it knows only came by the first. Nothing built stops a party running many
         nodes; what limits it is the wallet using a node its owner runs, or asking several nodes. Lasting
         node keys would let a wallet keep to nodes it has seen before, and are not built.
-      - *A payment can be lost.* If a node on the path stops or drops the packet, nothing tells the
-        wallet, which does not send again. The payment is not spent and can be sent anew by hand.
+      - *A payment can be dropped on its way,* and nothing tells the wallet. Built 2026-12-10: the wallet
+        keeps each payment it sent, sealed beside its store, and on a later run sends again, by a new
+        path, any that is unmined 2 blocks after (provisional), until it is mined or 24 blocks have passed
+        and its notes are free. The wallet is a program run by hand, so this waits for its next run.
       - *Sizes and times show.* A payment is the one packet of 1 MB on its links at that moment.
-      - Not built: lasting node keys, the wallet sending again, padding and timers, circuits that answer.
+      - Not built: lasting node keys, padding and timers, circuits that answer.
     - **The cure for lying about keys: relays registered on the chain (2026-12-10, after the owner called
       it a security issue, which it is; proposed, provisional, not built).** What a lying node gains is
       never coins: a payment is signed and proved, so it cannot be changed or taken. It gains what the

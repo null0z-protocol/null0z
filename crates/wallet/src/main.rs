@@ -68,6 +68,9 @@ type Followed = (Ledger, Node<TcpStream>, Option<Zeroizing<Vec<u8>>>);
 const ADDRESSES: u32 = 4;
 /// How long the node may take over one message.
 const WAIT: Duration = Duration::from_secs(60);
+/// Blocks a payment may go unmined before the wallet sends it again: wrapped for a path of nodes, it is lost
+/// if one of them drops it, and nothing says so. Provisional.
+const AGAIN: u64 = 2;
 /// The commands that follow a node's chain with the wallet's words.
 const FOLLOWING: [&str; 12] = [
     "balance",
@@ -129,7 +132,8 @@ fn main() -> io::Result<()> {
         }
         [command, store, node, rest @ ..] if FOLLOWING.contains(command) => {
             let (seed, store) = (seed()?, Path::new(store));
-            let followed = chain(&seed, store, node)?;
+            let mut followed = chain(&seed, store, node)?;
+            again(&seed, store, &followed.0, &mut followed.1)?;
             if !held(command, rest, &seed, &followed.0)? {
                 send(command, rest, &seed, store, followed)?;
             }
@@ -333,7 +337,10 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
         Paid { owner: address.owner, amount: *amount, fee, memo: *memo, ..paid }
     });
     let paid: Vec<Paid> = if to.len() > 1 { each.collect() } else { vec![paid] };
-    node.send(wallet::prove(tx, t_in, &witness), *random()?)?;
+    let tx = wallet::prove(tx, t_in, &witness);
+    // Kept before it is sent, so that a payment lost on its way can be sent again.
+    keep(seed, store, &[unmined(seed, store), vec![tx.encode()]].concat())?;
+    node.send(tx, *random()?)?;
     remember(seed, store, saved, &ledger.t_addrs, spent.into_iter().map(|nullifier| (nullifier, at)), paid)?;
     println!("sent; the balance shows it once it is mined");
     Ok(())
@@ -356,6 +363,49 @@ fn remember(
     kept.sent.extend(sent);
     kept.paid.extend(paid);
     save(seed, store, &kept.encode())
+}
+
+/// The transactions the wallet sent and has not seen mined, as it keeps them sealed beside the store.
+fn unmined(seed: &Seed, store: &Path) -> Vec<Vec<u8>> {
+    let kept = std::fs::read(store.with_extension("sent")).ok().and_then(|sealed| wallet::stored(seed, &sealed));
+    let (mut rest, mut txs) = (kept.as_deref().map_or(&[][..], |kept| &kept[..]), vec![]);
+    while let Some((len, after)) = rest.split_first_chunk::<4>() {
+        let Some((tx, after)) = after.split_at_checked(u32::from_le_bytes(*len) as usize) else { break };
+        txs.push(tx.to_vec());
+        rest = after;
+    }
+    txs
+}
+
+/// Keeps `txs` as the transactions sent and not seen mined, or no file when there are none.
+fn keep(seed: &Seed, store: &Path, txs: &[Vec<u8>]) -> io::Result<()> {
+    let file = store.with_extension("sent");
+    if txs.is_empty() {
+        return std::fs::remove_file(file).or(Ok(()));
+    }
+    let sized = |tx: &Vec<u8>| [&u32::try_from(tx.len()).unwrap_or(0).to_le_bytes()[..], tx].concat();
+    std::fs::write(file, wallet::store(seed, &txs.iter().flat_map(sized).collect::<Vec<u8>>(), *random()?))
+}
+
+/// Sends again by `node` each payment kept that `ledger` shows unmined `AGAIN` blocks after it was sent, and
+/// keeps no longer those that are mined or whose time has passed: their notes are free to spend anew.
+fn again(seed: &Seed, store: &Path, ledger: &Ledger, node: &mut Node<TcpStream>) -> io::Result<()> {
+    let kept = unmined(seed, store);
+    let mut waiting = vec![];
+    for bytes in &kept {
+        let Some(tx) = tx::Tx::decode(bytes) else { continue };
+        let paid = ledger.paid.iter().find(|paid| tx.nullifiers.first() == Some(&paid.nullifier));
+        let Some(at) = paid.filter(|paid| paid.mined.is_none()).map(|paid| paid.at) else { continue };
+        if at + wallet::PENDING <= ledger.end.height {
+            continue;
+        }
+        waiting.push(bytes.clone());
+        if at + AGAIN <= ledger.end.height {
+            println!("a payment sent at block {at} is not mined: sending it again");
+            node.send(tx, *random()?)?;
+        }
+    }
+    if waiting.len() == kept.len() { Ok(()) } else { keep(seed, store, &waiting) }
 }
 
 /// Writes in `file` the channel that `tx` opens: its output to `t_addr`, shared by the wallet's transparent
@@ -566,4 +616,21 @@ fn random<const N: usize>() -> io::Result<Zeroizing<[u8; N]>> {
     let mut bytes = Zeroizing::new([0; N]);
     getrandom::fill(&mut bytes[..]).map_err(|_| ErrorKind::Other)?;
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn payments_sent_are_kept_sealed_until_none_is_left() {
+        let (seed, store) = ([3; 32], std::env::temp_dir().join(format!("coin-wallet-sent-{}", std::process::id())));
+        assert_eq!(unmined(&seed, &store).len(), 0);
+        let txs = vec![vec![1; 5], vec![], vec![2; 70_000]];
+        keep(&seed, &store, &txs).unwrap();
+        assert_eq!(unmined(&seed, &store), txs);
+        assert_eq!(unmined(&[4; 32], &store).len(), 0, "another seed reads nothing");
+        keep(&seed, &store, &[]).unwrap();
+        assert!(!store.with_extension("sent").exists());
+    }
 }

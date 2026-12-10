@@ -313,6 +313,23 @@ where
         )
     }
 
+    /// The opening's schedule: the variables each run of folds binds (the first, then the one after each
+    /// round), the rows each round's queries show and then the terminal test's, and the variables of the
+    /// polynomial sent last.
+    #[must_use]
+    pub fn schedule(&self) -> (alloc::vec::Vec<usize>, alloc::vec::Vec<usize>, usize) {
+        let rounds = self.inner.round_parameters();
+        (
+            (0..=rounds.len())
+                .map(|round| self.inner.round_folding_factor(round))
+                .collect(),
+            (rounds.iter().map(|round| round.num_queries))
+                .chain([self.inner.terminal().num_queries])
+                .collect(),
+            self.inner.final_sumcheck_rounds(),
+        )
+    }
+
     /// Variables the proximity argument's first fold binds, the packing's trailing ones.
     #[must_use]
     pub fn first_folding(&self) -> usize {

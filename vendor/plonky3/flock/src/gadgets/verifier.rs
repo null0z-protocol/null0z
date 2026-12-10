@@ -29,9 +29,11 @@ use p3_binary_field::Poly64;
 
 use crate::Witness;
 use crate::circuit::Circuit;
-use crate::lincheck::Settling;
+use crate::lincheck::{self, Settling};
 use crate::ports::PublicPorts;
+use crate::skip::K_SKIP;
 use crate::wiring::Link;
+use crate::wiring::Wiring;
 use crate::{Batch, FlockChallenger, FlockConfig, zerocheck};
 use p3_binary_pcs::whir::preset::keccak320;
 use p3_keccak::Shake256Hash;
@@ -72,6 +74,40 @@ fn spread(shape: &[Fixed], free: &[[u64; LIMBS]]) -> Vec<[u64; LIMBS]> {
 }
 
 impl Verifier {
+    /// The verifier of every proof of `batch` under links as many as `wiring`'s and of its block, hidden
+    /// (`masked`) or not, from the circuit and the parameters alone; and what such a proof states.
+    #[must_use]
+    pub fn of(
+        config: &FlockConfig,
+        batch: &Batch<'_>,
+        wiring: &Wiring,
+        masked: bool,
+    ) -> Option<(Self, Stated)> {
+        let claims = if masked {
+            crate::hidden::claim_shapes(batch).to_vec()
+        } else {
+            alloc::vec![alloc::vec![None; batch.log_n().checked_sub(6)?]]
+        };
+        let widths: Vec<usize> = claims.iter().map(Vec::len).collect();
+        let stated = Stated::new(config, batch, &widths)?;
+        let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, claims.len()).ok()?;
+        let linear = lincheck::header(batch, &PublicPorts::default(), wiring).len();
+        let sumchecks = Sumchecks {
+            variables: batch.log_n() - K_SKIP,
+            rounds: wiring.log_block() + batch.circuit().k_log() - K_SKIP,
+            drawn: [0, wiring.coordinates()],
+            bound: stated.bound.len() + DIGEST,
+            headers: [stated.headers[0].len(), linear],
+            masked,
+        };
+        let verifier = Self {
+            sumchecks,
+            headers: [stated.headers[1].len(), stated.headers[2].len()],
+            opening: read::shape(&pcs, &config.pcs, batch.log_n(), &claims)?,
+        };
+        Some((verifier, stated))
+    }
+
     /// The lead: it binds the mask's last state and its value first.
     fn lead(&self) -> Lead {
         Lead {

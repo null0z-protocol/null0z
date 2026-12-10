@@ -47,6 +47,55 @@ pub fn headers(commitment: &WitnessCommitment, claims: &[usize]) -> Option<[Vec<
     Some([reduction.0, opening.0])
 }
 
+/// The shape of an opening of `claims` under a commitment to `2^bits` bits, from the parameters alone: what
+/// every proof of them has, so a circuit that checks one is made with no proof in hand.
+#[must_use]
+pub fn shape(
+    commitment: &WitnessCommitment,
+    params: &CommitmentParams,
+    bits: usize,
+    claims: &[Vec<Fixed>],
+) -> Option<Opening> {
+    let (folds, rows, closing) = commitment.pcs().schedule();
+    let (ground, folds_ground) = commitment.pcs().grinding();
+    let n = folds.len() - 1;
+    // Each step's queries are ground by the bits the parameters come to, and no fold is ground.
+    if folds_ground != 0 || ground.len() != n + 1 || ground.contains(&0) {
+        return None;
+    }
+    let step = |at: usize| Shape {
+        rows: rows[at],
+        depth: bits - 6 + params.log_inv_rate
+            - if at == 0 {
+                0
+            } else {
+                params.first_reduction + at - 1
+            }
+            - folds[at],
+        log_width: folds[at],
+        words: at == 0,
+        left: opening::LEFT,
+        variables: folds[at + 1..].iter().sum::<usize>() + closing,
+        outside: usize::from(at < n),
+        last: at == n,
+    };
+    Some(Opening {
+        rounds: (0..n)
+            .map(|at| Round {
+                grind: ground[at],
+                rows: step(at),
+            })
+            .collect(),
+        last: Last {
+            grind: ground[n],
+            rows: step(n),
+        },
+        folds,
+        closing,
+        claims: claims.to_vec(),
+    })
+}
+
 /// A step's rows as the proof shows them: whether they are words, each row's values, and the shared proof's
 /// siblings.
 type Opened = (bool, Vec<Vec<[u64; LIMBS]>>, Vec<[u64; DIGEST]>);

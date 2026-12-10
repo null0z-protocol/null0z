@@ -175,6 +175,25 @@ fn region_claims(
     ]
 }
 
+/// The shapes of the three claims a hidden proof of `batch` opens, each coordinate free or fixed at a bit:
+/// the linear check's, the cover's and the mask's. A circuit that checks such a proof is sized by them, with
+/// no proof in hand.
+#[must_use]
+pub fn claim_shapes(batch: &Batch<'_>) -> [Vec<Option<bool>>; 3] {
+    // A point of no bit shows which coordinates the region fixes.
+    let free = Challenge::from(Poly64::new(2));
+    let log_words = mask_log_bits(batch.log_n()) - 6;
+    let (cover, point) = (
+        alloc::vec![free; log_words - 1],
+        alloc::vec![free; log_words],
+    );
+    let [cover, mask] = region_claims(batch, cover, free, point, free).map(|claim| {
+        let fixed = |&at: &Challenge| (at != free).then_some(at == Challenge::ONE);
+        claim.opening.high.as_slice().iter().map(fixed).collect()
+    });
+    [alloc::vec![None; batch.log_n() - 6], cover, mask]
+}
+
 /// The claim that the region's words, each read as a field element, have extension `value` at `point`.
 ///
 /// The region is free words of the witness: zeros at the variables it does not span, a one at the pair's own.
@@ -1191,6 +1210,10 @@ pub(crate) mod tests {
             &proof.opening,
         )
         .expect("an opening's proof");
+        assert_eq!(
+            Some(&read.opening),
+            crate::gadgets::read::shape(&pcs, &config.pcs, shapes[0].len() + 6, &shapes).as_ref()
+        );
         let headers = [
             zerocheck::header(batch, config.pow_bits),
             lincheck::header(batch, &public, wiring),
@@ -1207,6 +1230,8 @@ pub(crate) mod tests {
             headers: [stated.len() - claimed, opening_header.len()],
             opening: read.opening.clone(),
         };
+        let of = Verifier::of(config, batch, wiring, false).expect("a verifier of the parameters");
+        assert_eq!(whole, of.0, "the verifier's shape is the parameters' alone");
         let (first, slices) = (each(&zero.round1), each(&linear.slices));
         let coeffs: Vec<[[u64; 5]; 2]> = zero
             .rounds
@@ -1563,11 +1588,18 @@ pub(crate) mod tests {
             &proof.opening,
         )
         .expect("an opening's proof");
+        let of = Verifier::of(config, batch, wiring, true).expect("a verifier of the parameters");
+        assert_eq!(shapes, claim_shapes(batch));
+        assert_eq!(
+            Some(&read.opening),
+            crate::gadgets::read::shape(&pcs, &config.pcs, shapes[0].len() + 6, &shapes).as_ref()
+        );
         let whole = Verifier {
             sumchecks: shape,
             headers: [stated.len() - claimed, opening_header.len()],
             opening: read.opening.clone(),
         };
+        assert_eq!(whole, of.0, "the verifier's shape is the parameters' alone");
         let made_whole = whole.circuit();
         let given = &verifier::Given {
             sumchecks: Given {

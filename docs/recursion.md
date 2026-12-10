@@ -1992,3 +1992,29 @@ dear part: the walk of the payment's own circuit is (it has many kinds of part; 
 Cutting it further means folding the circuit's form as the links are folded; not done.
 
 This changes what a payment's proof binds (the links' digest), so proofs made before it no longer check.
+
+### A tree's shapes, from the parameters alone (2026-12-10)
+
+A verifier's circuit was sized from a proof read; now it is sized with no proof in hand, so a node makes
+every level's circuit at start-up:
+
+- `read::shape`: the opening's shape (the folds, each round's rows and grinding, the polynomial sent) from
+  the commitment's parameters (`BooleanWhirPcs::schedule`, added to the fork). `hidden::claim_shapes`: the
+  three claims a hidden proof opens, which coordinates the mask's region fixes.
+- `Verifier::of`: the whole verifier of every proof of a circuit under links of a count, hidden or not,
+  with what such a proof states. Both verifier tests hold it equal to the shape read from a real proof.
+- `tree::Level`: the merge of some proofs of the level under it, dealt over a block, with its links.
+
+Listed for a tree of twos over signed two-note payments at the coin's settings (`FLOCK_LEVELS=2` on the
+payment's test):
+
+| Level | Merges | Circuit | Links |
+|---|---|---|---|
+| 1 | two payments | 2^9 instances of 2^22 bits | 5,215,806 |
+| 2 | two merges of level 1 | 2^9 instances of 2^22 bits | 5,009,596 |
+| 3, 4, 5 | two merges of the level under | the same circuit and links as level 2 | |
+
+**A tree has two shapes of merge and no more**: the merge of payments, and the merge of merges, which is
+its own child from the second level up. So a block's checker weighs two wirings of merges and one of
+payments (one for each count of notes), whatever the tree's depth. A level takes 4.4 to 4.8 s to make,
+once, when a node starts.

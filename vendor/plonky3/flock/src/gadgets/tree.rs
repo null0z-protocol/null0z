@@ -10,12 +10,66 @@ use alloc::vec::Vec;
 
 use p3_challenger::{CanObserve, CanSample};
 
-use super::verifier::Stated;
+use super::merge::{Dealt, Merge};
+use super::verifier::{Stated, Verifier};
 use crate::lincheck::{self, Settling};
 use crate::ports::PublicPorts;
 use crate::wiring::Wiring;
 use crate::wiring::fold::{ConstantsClaim, FoldProof, WiringClaim};
-use crate::{Batch, Challenge, Val};
+use crate::{Batch, Challenge, FlockConfig, Val};
+
+/// A level of a tree: the merges of some proofs of the level under it, made from the level under's circuit
+/// and the parameters alone.
+#[derive(Clone, Debug)]
+pub struct Level {
+    /// The merge.
+    pub merge: Merge,
+    /// It dealt over a block.
+    pub dealt: Dealt,
+    /// Its links, the pins unset.
+    pub unpinned: Wiring,
+    /// What a proof under it states.
+    pub under: Stated,
+}
+
+impl Level {
+    /// The merges of `arity` proofs of `batch` under links like `wiring`'s, hidden (`masked`) or not, dealt
+    /// over a block of `2^log_block` instances.
+    ///
+    /// # Panics
+    ///
+    /// As [`Merge::dealt`].
+    #[must_use]
+    pub fn new(
+        config: &FlockConfig,
+        batch: &Batch<'_>,
+        wiring: &Wiring,
+        masked: bool,
+        arity: usize,
+        log_block: usize,
+    ) -> Option<Self> {
+        let (verifier, under) = Verifier::of(config, batch, wiring, masked)?;
+        let merge = Merge(alloc::vec![verifier; arity]);
+        let dealt = merge.dealt(log_block);
+        let unpinned = dealt.wiring(merge.links(&merge.circuit()));
+        Some(Self {
+            merge,
+            dealt,
+            unpinned,
+            under,
+        })
+    }
+
+    /// The level's proofs' batch: the dealt circuit over its block.
+    ///
+    /// # Panics
+    ///
+    /// The block is smaller than a batch may be.
+    #[must_use]
+    pub fn batch(&self) -> Batch<'_> {
+        Batch::new(self.dealt.circuit(), self.dealt.log_block()).expect("a block of a merge")
+    }
+}
 
 /// The merges of one shape.
 #[derive(Clone, Copy, Debug)]

@@ -1856,6 +1856,42 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     let hidden_batch = Batch::new(&padded, 0).unwrap();
     let hidden_witness = witness.padded(&signed, log_bits, || rng.next_u64());
     let hidden_wiring = wiring.clone().padded(&signed, log_bits);
+    // The levels of a tree of merges over signed payments, from the circuits and the parameters alone: each
+    // level merges this many of the level under it (only when asked: each level is gigabytes).
+    if let Ok(arity) = std::env::var("FLOCK_LEVELS") {
+        use super::tree::Level;
+        let mut coin = hiding.clone();
+        (coin.pcs.security_bits, coin.pcs.log_inv_rate) = (192, 4);
+        let log_bits = crate::hidden::kind_log_bits(&coin);
+        let (padded, arity) = (signed.padded(log_bits), arity.parse().unwrap());
+        let mut links = payment::links::<2>(&signed, 0, &starts);
+        links.extend(at.public(0, &alloc::vec![0; stated.len()]));
+        let shape = Wiring::new(0, links).padded(&signed, log_bits);
+        let batch = Batch::new(&padded, 0).unwrap();
+        let clock = std::time::Instant::now();
+        let mut level = Level::new(&coin, &batch, &shape, true, arity, 9).expect("a level");
+        for depth in 1..=4 {
+            std::eprintln!(
+                "LEVEL {depth}: 2^{} instances of 2^{} bits, {} links, made in {:?}",
+                level.dealt.log_block(),
+                level.dealt.circuit().k_log(),
+                level.unpinned.links().len(),
+                clock.elapsed()
+            );
+            let clock = std::time::Instant::now();
+            let next = Level::new(&coin, &level.batch(), &level.unpinned, false, arity, 9)
+                .expect("a level");
+            let same = next.merge == level.merge && next.dealt.circuit() == level.dealt.circuit();
+            std::eprintln!(
+                "LEVEL {}: the same merge as level {depth}: {same}; the same links: {}; made in {:?}",
+                depth + 1,
+                same && next.unpinned.links() == level.unpinned.links(),
+                clock.elapsed()
+            );
+            level = next;
+        }
+        return;
+    }
     // A signed payment's proof checked by the verifier's circuit, dealt over a block of this many instances
     // and proved: a merge of a real payment (some seconds and gigabytes, so only when asked).
     if let Ok(block) = std::env::var("FLOCK_MERGE") {

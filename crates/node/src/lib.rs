@@ -220,7 +220,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(())
     }
 
-    /// Merges the waiting payments of two notes that pay most, a power of two of them and at most [`MERGED`], for
+    /// Merges the waiting payments of two notes that pay most, an even count of them and at most [`MERGED`], for
     /// [`Node::mine`] to carry in a block in place of their proofs. `merge` is `proof::merge::merged`: seconds of
     /// every core for each payment, so a miner's own choice and on its own thread. Returns how many it merged:
     /// none if fewer than two wait, or the same ones are merged already.
@@ -231,7 +231,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let mut waiting: Vec<(Tx, u64)> =
             pool.template(tx::BLOCK).into_iter().filter(fits).filter_map(brings).take(MERGED).collect();
         drop((forks, pool));
-        waiting.truncate(waiting.len().checked_ilog2().map_or(0, |log| 1 << log));
+        waiting.truncate(waiting.len() & !1);
         let light: Vec<Tx> = waiting.iter().filter_map(|(tx, _)| Tx::decode(&tx.light())).collect();
         let same = |held: &(Vec<Tx>, Vec<u8>)| held.0.iter().map(Tx::id).eq(light.iter().map(Tx::id));
         if waiting.len() < 2 || lock(&self.merged).as_ref().is_some_and(same) {
@@ -258,15 +258,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (pool, mut merged) = (lock(&self.pool), lock(&self.merged));
         let again = |tx: &Tx| Tx::decode(&tx.encode());
         let (mut txs, mut merge): (Vec<Tx>, _) = (pool.template(room).into_iter().filter_map(again).collect(), vec![]);
-        // A merge is of all a block's payments. One that waits is carried if each of its payments still waits and
-        // it leaves out none that the block would hold with its own proof; the rest of the block is transparent.
+        // A merge that waits is carried if each of its payments still waits: those first, in the merge's order
+        // and without their proofs, then what else fits.
         merged.take_if(|(of, _)| !of.iter().all(|tx| pool.proof(tx).is_some()));
-        if let Some((of, bytes)) =
-            merged.as_ref().filter(|(of, _)| of.len() >= txs.iter().filter(|tx| tx.shielded()).count())
-        {
+        if let Some((of, bytes)) = merged.as_ref() {
             let taken = bytes.len() + of.iter().map(|tx| 4 + tx.encode().len()).sum::<usize>();
-            let open = pool.template(room.saturating_sub(taken)).into_iter().filter(|tx| !tx.shielded());
-            (txs, merge) = (of.iter().chain(open).filter_map(again).collect(), bytes.clone());
+            let ids: Vec<_> = of.iter().map(Tx::id).collect();
+            let rest = pool.template(room.saturating_sub(taken)).into_iter().filter(|tx| !ids.contains(&tx.id()));
+            (txs, merge) = (of.iter().chain(rest).filter_map(again).collect(), bytes.clone());
         }
         drop((pool, merged));
         let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(false) };
@@ -618,29 +617,17 @@ mod tests {
             let nonce = mempool::stamp(&tx);
             b.submit(tx, nonce).unwrap();
         }
-        // Three wait: a merge is of two, so a block with it would leave one out, and the miner carries the proofs.
+        // Three wait: two are merged, and the block carries the merge, those two without proofs, and the third
+        // with its own.
         let merge = |paid: &[Paid<'_>]| Some(vec![u8::try_from(paid.len()).unwrap(); 100]);
         assert_eq!((b.merge(merge), b.merge(merge)), (2, 0), "merged once");
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
         until(|| a.height() == 3);
-        let block = |node: &Test| {
-            let forks = lock(&node.forks);
-            forks.block(&forks.state().tip()).unwrap()
-        };
-        assert_eq!((block(&b).txs.len(), block(&b).merge.len()), (3, 0));
-        // Four wait and four are merged: the block carries the merge, and a peer takes it whole.
-        for with in 4..=7 {
-            let tx = pays(with);
-            let nonce = mempool::stamp(&tx);
-            b.submit(tx, nonce).unwrap();
-        }
-        assert_eq!(b.merge(merge), 4);
-        assert!(b.mine(&MINER, 1, &b.work).unwrap());
-        until(|| a.height() == 4);
         for node in [&a, &b] {
-            let block = block(node);
-            assert_eq!((block.txs.len(), &block.merge), (4, &vec![4; 100]));
-            assert!(block.txs.iter().all(Tx::pruned));
+            let forks = lock(&node.forks);
+            let block = forks.block(&forks.state().tip()).unwrap();
+            let pruned: Vec<bool> = block.txs.iter().map(Tx::pruned).collect();
+            assert_eq!((pruned, &block.merge), (vec![true, true, false], &vec![2; 100]), "a peer takes it whole");
         }
         assert_eq!(lock(&b.pool).template(tx::BLOCK).len(), 0, "and they wait no more");
     }

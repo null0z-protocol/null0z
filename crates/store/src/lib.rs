@@ -79,6 +79,12 @@ impl Store {
         Ok(record)
     }
 
+    /// The number of the newest file.
+    #[must_use]
+    pub const fn newest(&self) -> u32 {
+        self.number
+    }
+
     /// Starts a new file for the records that follow, and returns its number.
     ///
     /// # Errors

@@ -2104,3 +2104,21 @@ Four payments in a block: 544,576 bytes (two: 512 kB), so about 15 kB for each p
 **What is left is the proving.** A merge of two is 2^31 bits and about 16 s to prove on this PC built as
 the coin is, and a tree of N payments has N - 1 of them: about 16 s a payment. 300 payments in a 300 s
 block is about 16 such PCs side by side.
+
+### Any even count, and merges made after mining (2026-12-10, evening)
+
+**Runs.** A merge is now a list of trees: the payments are cut into the powers of two that make their
+count, the greatest first. Six real payments (four, then two): merged in 86 s with the merger made, 1,057 kB
+in the block against 2,402 kB of proofs, checked in 2.5 s. A transaction that keeps its proof sits in the
+same block and is checked by it.
+
+**Late merges.** A block mined with proofs is accepted with a merge in their place, its ID unchanged; the
+fork store makes one for a held block, keeps it, serves the block with it, and deletes the proofs' files
+(`docs/block.md`).
+
+**What it saves, worked from the measured sizes, not yet run at this size.** A full block of 49 payments
+is 19.6 MB of proofs. Merged: 48 payments in two runs (32 and 16) are two top proofs of about 490 kB and
+about 13 kB carried a payment, and the 49th keeps its 400 kB: about 2 MB. So about a tenth, not the
+twenty-sixth I gave before from the per-payment figure alone: each run's top proof is a fixed cost. A year
+of full 20 MB blocks: about 0.2 TB in place of 2.1 TB. Checking such a block: about 5 s in place of 18 s.
+One tree for any count (dummy leaves) would take it to about 1.1 MB a block.

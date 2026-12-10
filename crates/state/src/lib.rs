@@ -48,6 +48,13 @@ impl Block {
         hash(Tag::Txs, &self.parts(true).iter().map(Vec::as_slice).collect::<Vec<_>>())
     }
 
+    /// What `Header.txs` was when the block was mined with its proofs and no merge: such a block may be held with
+    /// a merge made later in place of proofs, and is still its header's.
+    fn late_root(&self) -> Digest {
+        let parts = self.parts(true);
+        hash(Tag::Txs, &std::iter::once(&[][..]).chain(parts[1..].iter().map(Vec::as_slice)).collect::<Vec<_>>())
+    }
+
     /// The wire bytes: the header's fields in order, then the coinbase and each transaction, each after its length
     /// as a `u32`.
     #[must_use]
@@ -128,8 +135,8 @@ pub enum Reject {
     Spent,
     /// A transaction whose `not_before` is above this block's height.
     Early,
-    /// A transaction proof that does not verify, a merge that is not of the block's shielded transactions, or a
-    /// merged block's transaction with a proof of its own.
+    /// A transaction proof that does not verify, or a merge that is not of the block's transactions that carry no
+    /// proof.
     Proof,
     /// A transparent input that names no unspent output, or one spent twice in this block.
     Unspent,
@@ -316,18 +323,19 @@ impl State {
         check(chain::meets(work, h.difficulty), Reject::Work)?;
         let wire = block.parts(false);
         check(chain::HEADER + wire.iter().map(|part| 4 + part.len()).sum::<usize>() <= tx::BLOCK, Reject::Size)?;
-        check(h.txs == block.txs_root(), Reject::Txs)?;
+        let merged = !block.merge.is_empty();
+        check(h.txs == block.txs_root() || merged && h.txs == block.late_root(), Reject::Txs)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
         let (mut spent, mut t_spent, mut pool) = (HashSet::new(), HashSet::new(), self.pool);
-        // A merged block's shielded transactions carry no proof of their own: the merge is theirs, checked once
-        // every cheaper rule has held.
-        let (merged, mut shielded) = (!block.merge.is_empty(), Vec::new());
+        // In a merged block a shielded transaction with its proof's hash where the proof was is the merge's, which
+        // is checked once every cheaper rule has held; one with a proof of its own is checked by it.
+        let mut shielded = Vec::new();
         for tx in &block.txs {
-            check(!merged || !tx.shielded() || tx.pruned(), Reject::Proof)?;
-            let t_in = self.admits(tx, |asked| merged || proof_ok(asked))?;
-            shielded.extend(tx.shielded().then_some((tx, t_in)));
+            let covered = merged && tx.pruned();
+            let t_in = self.admits(tx, |asked| covered || proof_ok(asked))?;
+            shielded.extend(covered.then_some((tx, t_in)));
             check(tx.nullifiers.iter().all(|nf| spent.insert(*nf)), Reject::Spent)?;
             check(tx.t_inputs.iter().all(|input| t_spent.insert((input.tx, input.index))), Reject::Unspent)?;
             // The proof shows notes in + `t_in` = notes out + `t_out` + fee, so this is what the notes gained.
@@ -425,7 +433,7 @@ mod tests {
             b.header.txs = b.txs_root();
             b
         };
-        // Invariant: a merged block's payment carries no proof of its own, which nothing would check.
+        // Invariant: a merged block's payment that keeps a proof is checked by it, and here it is a bad one.
         let own = merged(&txs, vec![7; 100]);
         assert_eq!(state.clone().apply(&own, &WORK, own.header.time, asked).err(), Some(Reject::Proof));
         for tx in &mut txs {
@@ -444,6 +452,14 @@ mod tests {
         let light = Block::decode(&good.light()).unwrap();
         assert_eq!((light.merge.len(), light.txs_root()), (64, good.header.txs));
         assert_eq!(Block::decode(&good.encode()).unwrap().merge, good.merge);
+        // Invariant: a block mined with its proofs is still its header's with a merge made later in their place,
+        // and only a merge of its payments will do.
+        let mut late = merged(&txs, vec![]);
+        late.merge = vec![8; 100];
+        assert_eq!(state.clone().apply(&late, &WORK, late.header.time, asked).err(), Some(Reject::Proof));
+        late.merge = vec![7; 100];
+        assert_eq!(late.header.id(), bare.header.id());
+        state.clone().apply(&late, &WORK, late.header.time, asked).unwrap();
         state.apply(&good, &WORK, good.header.time, asked).unwrap();
     }
 

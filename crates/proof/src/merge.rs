@@ -43,39 +43,6 @@ pub struct Merged {
     folds: Vec<Option<[FoldProof; 2]>>,
 }
 
-impl Merged {
-    /// The bytes of the top merge's proof.
-    ///
-    /// # Panics
-    /// Never: a proof is wire bytes.
-    #[must_use]
-    pub fn proof_len(&self) -> usize {
-        postcard::to_allocvec(&self.proof).expect("a proof is wire bytes").len()
-    }
-
-    /// The wire bytes.
-    ///
-    /// # Panics
-    /// Never: every part is wire bytes.
-    #[must_use]
-    pub fn encode(&self) -> Vec<u8> {
-        postcard::to_allocvec(&(&self.proof, &self.carried, &self.folds)).expect("a merge is wire bytes")
-    }
-
-    /// A merge from wire bytes, or `None` unless every byte is used and each part decodes.
-    #[must_use]
-    pub fn decode(b: &[u8]) -> Option<Self> {
-        let ((proof, carried, folds), rest) = postcard::take_from_bytes(b).ok()?;
-        rest.is_empty().then_some(Self { proof, carried, folds })
-    }
-
-    /// The proofs under the top that something is carried of.
-    #[must_use]
-    pub const fn carried(&self) -> usize {
-        self.carried.len()
-    }
-}
-
 /// What is carried of a tree's proofs, a merge before what it merges.
 fn flat(under: &[Under], carried: &mut Vec<Carried>) {
     for node in under {
@@ -197,11 +164,33 @@ fn fits(paid: &[Paid<'_>]) -> bool {
     paid.iter().all(|(tx, _)| (tx.nullifiers.len(), tx.outputs.len()) == (2, 2))
 }
 
+/// A merge on the wire: the top proof, what is carried, the folds.
+type Wire = (FlockProof, Vec<Carried>, Vec<Option<[FoldProof; 2]>>);
+
+/// The runs `paid` are merged in, each to one proof: the powers of two that make their count, the greatest
+/// first, so any even count is merged. `None` for an odd count or none: who merges leaves one payment its proof.
+fn runs<'a, 'b>(mut paid: &'a [Paid<'b>]) -> Option<Vec<&'a [Paid<'b>]>> {
+    let (count, powers) = (paid.len(), (1..usize::BITS).rev().map(|bit| 1 << bit));
+    if count < 2 || count % 2 == 1 || !fits(paid) {
+        return None;
+    }
+    let run = |run| {
+        let (of, rest) = paid.split_at(run);
+        paid = rest;
+        of
+    };
+    Some(powers.filter(|run| count & run > 0).map(run).collect())
+}
+
 /// The merge of the payments `paid`, whose proofs the transactions carry, as a block's wire bytes; `None` unless
-/// they are a power of two and at least two, of two notes each, and each proof is its transaction's.
+/// they are an even count, of two notes each, and each proof is its transaction's.
 #[must_use]
 pub fn merged(paid: &[Paid<'_>]) -> Option<Vec<u8>> {
-    let merged = || fits(paid).then(|| MERGER.as_ref()?.merge(paid)).flatten().map(|merged| merged.encode());
+    let merged = || {
+        let merged = |run| MERGER.as_ref()?.merge(run).map(|merged| (merged.proof, merged.carried, merged.folds));
+        let wire: Vec<Wire> = runs(paid)?.into_iter().map(merged).collect::<Option<_>>()?;
+        postcard::to_allocvec(&wire).ok()
+    };
     catch_unwind(AssertUnwindSafe(merged)).ok().flatten()
 }
 
@@ -211,8 +200,11 @@ pub fn merged(paid: &[Paid<'_>]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn checks(paid: &[Paid<'_>], merge: &[u8]) -> bool {
     let checked = || {
-        let (Some(merger), Some(merge)) = (MERGER.as_ref(), Merged::decode(merge)) else { return false };
-        fits(paid) && merger.checks(paid, &merge)
+        let (Some(merger), Some(runs)) = (MERGER.as_ref(), runs(paid)) else { return false };
+        let Ok((wire, [])) = postcard::take_from_bytes::<Vec<Wire>>(merge) else { return false };
+        let holds =
+            |(run, (proof, carried, folds)): (&[Paid<'_>], Wire)| merger.checks(run, &Merged { proof, carried, folds });
+        wire.len() == runs.len() && runs.into_iter().zip(wire).all(holds)
     };
     catch_unwind(AssertUnwindSafe(checked)).unwrap_or(false)
 }

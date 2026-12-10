@@ -32,7 +32,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use store::{At, Store};
-use tx::{Proved, Tx, take};
+use tx::{Paid, Proved, Tx, take};
 
 /// How many blocks a pruned node keeps, and so how far back it can leave its chain by itself: about a week.
 pub const KEEP: usize = if cfg!(test) { 12 } else { 2_016 };
@@ -72,6 +72,13 @@ pub struct Forks {
     store: Store,
     /// The proofs of each block, as one record.
     proofs: Store,
+    /// Merges made after their blocks were mined (`docs/block.md`): a block's ID, then what its record of proofs
+    /// holds once the merge stands for those it is of. Never deleted: this is what an old block is checked by.
+    merges: Store,
+    /// Where each block's merge is in `merges`.
+    late: HashMap<Digest, At>,
+    /// The active chain's blocks below this height need their record of proofs no more.
+    shed: usize,
     blocks: HashMap<Digest, Known>,
     active: Vec<Digest>,
     /// What undoes the last blocks of the active chain, at most `KEEP` of them.
@@ -115,8 +122,12 @@ impl Forks {
         let (store, records) = Store::open(dir, from)?;
         fs::create_dir_all(dir.join("proofs"))?;
         let (proofs, _) = Store::open(&dir.join("proofs"), 0)?;
-        let (dir, saved) = (dir.to_path_buf(), state.height());
-        let mut forks = Forks { dir, archive, state, store, proofs, blocks, active, undos, saved };
+        fs::create_dir_all(dir.join("merges"))?;
+        let (merges, kept) = Store::open(&dir.join("merges"), 0)?;
+        let of = |at| Ok::<_, io::Error>((*merges.read(at)?.first_chunk().ok_or(ErrorKind::InvalidData)?, at));
+        let late = kept.into_iter().map(of).collect::<io::Result<_>>()?;
+        let (dir, saved, shed) = (dir.to_path_buf(), state.height(), 0);
+        let mut forks = Forks { dir, archive, state, store, proofs, merges, late, shed, blocks, active, undos, saved };
         for at in records {
             let (block, work) = forks.read(at, true)?;
             if let Err(Refused::Disk(kind)) = forks.take(&block, |_, _| work, Some(at), now, &proof_ok) {
@@ -148,6 +159,50 @@ impl Forks {
     #[must_use]
     pub fn light(&self, id: &Digest) -> Option<Block> {
         Some(self.read(self.blocks.get(id)?.at, false).ok()?.0)
+    }
+
+    /// Makes the merge of a held block's payments, to stand in place of their proofs from now on: those of two
+    /// notes that no transparent coin pays into, an even count of them; the rest keep their proofs. `merge` is
+    /// `proof::merge::merged`. Returns whether it made one: not for a block that is not held whole, has a merge,
+    /// or has fewer than two such payments.
+    ///
+    /// # Errors
+    /// If the disk fails.
+    pub fn merge(&mut self, id: &Digest, merge: impl Fn(&[Paid<'_>]) -> Option<Vec<u8>>) -> io::Result<bool> {
+        let Some(mut block) = self.block(id).filter(|block| block.merge.is_empty()) else { return Ok(false) };
+        let fits = |tx: &Tx| (tx.nullifiers.len(), tx.outputs.len()) == tx::SHAPES[0] && tx.t_inputs.is_empty();
+        let mut of: Vec<usize> = (0..block.txs.len()).filter(|&at| fits(&block.txs[at])).collect();
+        of.truncate(of.len() & !1);
+        let paid: Vec<Paid<'_>> = of.iter().map(|&at| (&block.txs[at], 0)).collect();
+        let Some(merge) = (!paid.is_empty()).then(|| merge(&paid)).flatten() else { return Ok(false) };
+        for at in of {
+            block.txs[at].proof = hash::hash(hash::Tag::Light, &[&block.txs[at].proof]).to_vec();
+        }
+        let proofs = block.txs.iter().map(|tx| &tx.proof).chain([&merge]);
+        let record: Vec<u8> = proofs.flat_map(|proof| [&len(proof)[..], proof].concat()).collect();
+        let at = self.merges.append(&[&id[..], &record].concat())?;
+        self.late.insert(*id, at);
+        Ok(true)
+    }
+
+    /// Deletes the records of proofs that merges have made needless: those of the active chain's blocks up to
+    /// the first that has a proof and no merge. For a node that keeps every block and merges them in order.
+    ///
+    /// # Errors
+    /// If the disk fails.
+    pub fn shed(&mut self) -> io::Result<()> {
+        let mut first = self.proofs.newest();
+        while let Some(id) = self.active.get(self.shed) {
+            let record = self.store.read(self.blocks[id].at)?;
+            let (file, block) = (record[32..].first_chunk().copied(), record.get(44..).and_then(Block::decode));
+            let (Some(file), Some(block)) = (file, block) else { return Err(ErrorKind::InvalidData.into()) };
+            if !self.late.contains_key(id) && block.txs.iter().any(|tx| !tx.proof.is_empty()) {
+                first = u32::from_le_bytes(file);
+                break;
+            }
+            self.shed += 1;
+        }
+        self.proofs.keep(&(first..self.proofs.newest()).collect())
     }
 
     /// The transactions of the active chain whose proof `proof_ok` refuses, each as its height and ID. Handed a
@@ -401,7 +456,12 @@ impl Forks {
         let (work, file, start) = (take(&mut b).copied(), take(&mut b).copied(), take(&mut b).copied());
         let block = Block::decode(b).zip(work).zip(file.zip(start));
         let ((mut block, work), (file, start)) = block.ok_or(ErrorKind::InvalidData)?;
-        match self.proofs.read((u32::from_le_bytes(file), u64::from_le_bytes(start))) {
+        // A merge made later stands before the proofs: it is less to send and less to check.
+        let held = match self.late.get(&block.header.id()) {
+            Some(&at) if proofs => self.merges.read(at).map(|record| record[64..].to_vec()),
+            _ => self.proofs.read((u32::from_le_bytes(file), u64::from_le_bytes(start))),
+        };
+        match held {
             Ok(held) if proofs => {
                 let mut held = &held[..];
                 for kept in block.txs.iter_mut().map(|tx| &mut tx.proof).chain([&mut block.merge]) {
@@ -682,7 +742,6 @@ mod tests {
         for b in mine(&mut state, 2, 0) {
             add(&mut forks, &b).unwrap();
         }
-        let mut rival = state.clone();
         let first = with(&state, 0, 0, vec![spend(&state, 1)]);
         state.apply(&first, &WORK, NOW, |_| true).unwrap();
         add(&mut forks, &first).unwrap();
@@ -696,6 +755,25 @@ mod tests {
         state.apply(&merged, &WORK, NOW, |_| true).unwrap();
         add(&mut forks, &merged).unwrap();
         assert!(forks.block(&merged.header.id()).unwrap().encode() == merged.encode(), "its merge with its proofs");
+        // A block of three payments, and a merge made of it later: of two, the third keeping its proof.
+        let second = with(&state, 0, 0, vec![spend(&state, 4), spend(&state, 5), spend(&state, 6)]);
+        state.apply(&second, &WORK, NOW, |_| true).unwrap();
+        add(&mut forks, &second).unwrap();
+        let mut rival = state.clone();
+        let merge = |paid: &[Paid<'_>]| Some(vec![u8::try_from(paid.len()).unwrap(); 100]);
+        let made = [&second, &first].map(|b| forks.merge(&b.header.id(), merge).unwrap());
+        assert_eq!(made, [true, false], "one payment keeps its proof");
+        let late = forks.block(&second.header.id()).unwrap();
+        assert_eq!((late.header.id(), &late.merge), (second.header.id(), &vec![2; 100]), "the same block");
+        assert_eq!(late.txs.iter().map(Tx::pruned).collect::<Vec<_>>(), [true, true, false]);
+        // A node that never saw the proofs takes the block with its merge.
+        let (other, mut theirs) = (dir.with_extension("late"), State::default());
+        let mut fresh = open(&other);
+        for b in mine(&mut theirs, 2, 0).iter().chain([&first, &merged, &late]) {
+            add(&mut fresh, b).unwrap();
+        }
+        assert!(*fresh.state() == state);
+        fs::remove_dir_all(&other).unwrap();
         let days = usize::try_from(2 * EVERY).unwrap();
         for b in mine(&mut state, days, 0) {
             add(&mut forks, &b).unwrap();
@@ -703,12 +781,42 @@ mod tests {
         assert!(forks.block(&first.header.id()).is_none(), "its proofs went with the second snapshot");
         let light = forks.light(&first.header.id()).unwrap();
         assert!(light.encode() == first.light() && light.txs_root() == first.header.txs, "the rest is its header's");
+        // Its merge was made before its proofs went, so it is still held whole.
+        assert!(forks.block(&second.header.id()).unwrap().encode() == late.encode());
         // A rival chain with more work takes the old one off and is refused: the old one goes back without proofs.
-        let mut blocks = mine(&mut rival, days + 2, 1);
+        let mut blocks = mine(&mut rival, days, 1);
         blocks.push(block(&rival, 1, 1));
         let refused: Vec<_> = blocks.iter().map(|b| add(&mut forks, b)).collect();
         assert_eq!(refused.last(), Some(&Err(Refused::Invalid(Reject::Coinbase))));
         assert!(*forks.state() == state);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_node_that_keeps_every_block_sheds_the_proofs_its_merges_stand_for() {
+        let dir = dir("shed");
+        let (mut forks, mut state) = (Forks::open(&dir, true, NOW, |_| true).unwrap(), State::default());
+        for b in mine(&mut state, 2, 0) {
+            add(&mut forks, &b).unwrap();
+        }
+        let paid = with(&state, 0, 0, vec![spend(&state, 1), spend(&state, 2)]);
+        state.apply(&paid, &WORK, NOW, |_| true).unwrap();
+        add(&mut forks, &paid).unwrap();
+        for b in mine(&mut state, usize::try_from(EVERY).unwrap(), 0) {
+            add(&mut forks, &b).unwrap();
+        }
+        let files = || fs::read_dir(dir.join("proofs")).unwrap().count();
+        // Nothing is shed before the merge is made: the block's proofs are all that proves it.
+        forks.shed().unwrap();
+        assert_eq!((files(), forks.block(&paid.header.id()).unwrap().merge.len()), (2, 0));
+        assert!(forks.merge(&paid.header.id(), |_| Some(vec![7; 100])).unwrap());
+        forks.shed().unwrap();
+        assert_eq!(files(), 1, "the file of its proofs is gone");
+        drop(forks);
+        // Invariant: the block is still held whole, by its merge, and the chain is checked again from it.
+        let forks = Forks::open(&dir, true, NOW, |_| true).unwrap();
+        let held = forks.block(&paid.header.id()).unwrap();
+        assert!(held.merge == [7; 100] && held.txs.iter().all(Tx::pruned) && *forks.state() == state);
         fs::remove_dir_all(&dir).unwrap();
     }
 

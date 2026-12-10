@@ -286,7 +286,7 @@ mod tests {
     }
 
     /// Payments proved, merged into one proof as a block carries it, and checked as a node checks a block: from
-    /// the transactions without their proofs. Two, and with `MERGE_PAYMENTS` set, that many (a power of two).
+    /// the transactions without their proofs. Two, and with `MERGE_PAYMENTS` set, that many (an even count).
     #[test]
     #[ignore = "minutes of work and gigabytes"]
     fn payments_are_merged_and_the_merge_is_checked() {
@@ -297,7 +297,7 @@ mod tests {
         }
         let proved = time.elapsed();
         let time = Instant::now();
-        assert!(merge::merged(&[]).is_none());
+        assert!(merge::merged(&paid(&txs[..1], 0)).is_none(), "one payment keeps its proof");
         let made = time.elapsed();
         let time = Instant::now();
         let tree = merge::merged(&paid(&txs, 0)).expect("payments to merge");
@@ -317,7 +317,7 @@ mod tests {
         // Invariant: the merge is of these transactions alone, in this order: another fee, another value brought
         // in, fewer of them, or a changed byte is refused.
         assert!(!merge::checks(&paid(&txs, 1), &tree));
-        assert!(!merge::checks(&paid(&txs[..count / 2], 0), &tree));
+        assert!(!merge::checks(&paid(&txs[..count - 2], 0), &tree));
         assert!(!merge::checks(&paid(&txs, 0), &tree[..tree.len() - 1]));
         txs[0].fee += 1;
         assert!(!merge::checks(&paid(&txs, 0), &tree));

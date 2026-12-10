@@ -49,24 +49,40 @@ Cheap before dear; the first rule broken refuses the block and changes nothing.
 7. **In a merged block, the merge**, asked once of all the shielded transactions in their order with what
    each one's transparent inputs bring. It is last because it is the dearest: about 1 s.
 
-## What a merge can cover today
+## What a merge covers
 
-- Every shielded transaction of the block, in the block's order. Not some of them.
-- Two notes in and two out each. Payments of 4 and of 16 notes are not merged yet.
-- A power of two of them, at least two. A block of three or five payments cannot be merged yet.
+- The block's shielded transactions that carry 64 bytes where their proof was, in the block's order. A
+  transaction that keeps its proof is checked by it, in the same block.
+- Two notes in and two out each. Payments of 4 and of 16 notes keep their proofs.
+- Any even count. They are merged in runs: the powers of two that make the count, the greatest first, each
+  run to one proof (six payments: four, then two). One left over keeps its proof.
 
-A block that does not fit carries its proofs as before. Nothing forces a merge.
+Each run costs a top proof of about 490 kB, so a merge pays from the second payment of a run on. Measured:
+two payments 512 kB, four 545 kB, six (two runs) 1,057 kB against 2,402 kB of proofs.
+
+## A merge made after the block was mined
+
+A block mined with its proofs may be held, sent and checked with a merge in their place. It is the same
+block: `txs` is what it was with no merge, and a node takes either form (`State::apply`: the header's hash
+holds with the merge, or without it). So a node that keeps old blocks can merge them at leisure and delete
+the proofs.
+
+- `Forks::merge` makes it for a held block: its payments of two notes that no transparent coin pays into,
+  an even count; the rest keep their proofs. It is kept in its own files (`merges`), which are never
+  deleted, and from then on the block is read and served with the merge.
+- `Forks::shed` deletes the files of proofs the merges have made needless.
+- **Not wired into the node program yet**: nothing calls these but the tests, and the node has no setting
+  to keep every block.
 
 ## Who makes the merge
 
 Whoever makes the block, before mining it: the header commits to it.
 
 **Built: a miner that merges on its own PC** (`node --merge --mine ...`). A thread of the node takes the
-waiting payments of two notes that pay most, the largest power of two of them up to 8, and merges them
+waiting payments of two notes that pay most, an even count of them up to 8, and merges them
 (`Node::merge`, `proof::merge::merged`). When the miner next makes a block it carries the merge if every
-payment of it still waits and no payment would be left out that a block with proofs would hold; the rest of
-that block is transparent transactions. Otherwise it mines the proofs as before, so a merge never delays a
-payment.
+payment of it still waits: those first, without their proofs, then whatever else fits with its own proof.
+Otherwise it mines the proofs as before, so a merge never delays a payment.
 
 **The cost**, measured on this PC: a merge of two payments 18 s, a tree of four 57 s; about 16 s a payment,
 nearly all of it proving, against a block every 300 s. So one PC merges under twenty payments in time, and
@@ -78,7 +94,7 @@ nothing yet passes work between them.
 - Many machines merging for one miner, and any market in which others make merges for a miner.
 - A node test with two real payments merged and mined: the merge is tested real in `crates/proof` and the
   node's part with a stand-in merge.
-- Merging payments of mixed shapes and counts that are not a power of two (dummy leaves).
+- Merging payments of 4 and 16 notes, and one tree for any count in place of runs (dummy leaves).
 - A merged block is fetched whole; the saving of sending a proof once does not apply to its merge.
 - `Forks::forged` (tracing forged payments after a verifier is mended) passes over merged blocks.
 - The node makes the merger (9 s, several GB) the first time it is asked a merge, while holding the chain's

@@ -1080,14 +1080,25 @@ point). Provisional. What can be traced depends on where the fault was:
   costs the node nothing; a peer that holds a place keeps it, so the long-lived are preferred. The place a node
   joins next is drawn by lot from those it knows, one in a part of the network none of its peers is in if there
   is one. This is against one party surrounding a node. Not built: remembering which places proved good.
-- **What merging and checking take in memory, measured 2026-12-10** (this PC, 31.7 GB; item 21 of the plan).
-  Proving and merging in one program: 22.6 GB at its most with one shape's merger, 25.2 GB with all three (six
-  payments, two of each shape). So a machine that merges needs some 32 GB, and holding three mergers adds little
-  to holding one. Checking alone, as a node that merges nothing: 4.7 GB at its most, and 50 s for the first
-  merged block, nearly all of it making the three mergers; a few seconds a block after. So every node that
-  checks merged blocks needs about 5 GB free, which is more than a light machine has. Built: a node makes the
-  mergers as it starts, on its own thread, so no block waits for them. Not done: making what a checker needs
-  without what only a merger needs, which should take much less.
+- **What merging and checking take in memory, measured 2026-12-10** (this PC, 31.7 GB; item 21 of the plan), six
+  payments, two of each shape, so all three mergers are held.
+  - *As first measured.* A node that only checks held 3.5 GB once its mergers were made (4.7 GB at its most) and
+    took 50 s to make them. All of it was a merge's links, millions of them, each kept as a list of its own.
+  - *Built the same day: the links kept as three plain arrays* (`vendor/plonky3/flock/src/wiring`), every word in
+    32 bits. What they bind is unchanged: a merge made before the change checks after it.
+
+    | | before | after |
+    |---|---|---|
+    | A checking node, mergers held | 3.5 GB | 1.3 GB |
+    | A checking node, at its most | 4.7 GB | 2.2 GB |
+    | Making the three mergers | 40 to 50 s | 30 s |
+    | Checking the three merges | 3.2 s | 1.1 s |
+    | Merging, at its most | 25.2 GB | 22.1 GB |
+    | Merging six payments | 98 s | 80 s |
+
+  - So a node needs about 2 GB to check merged blocks, and a machine that merges needs 32 GB. A node makes its
+    mergers as it starts, on its own thread, so no block waits for them.
+  - Not done: what merging itself holds (22 GB), which is the prover's working memory and not the links.
 - **The verifiers tried on spoiled input, 2026-12-10.** 400 spoiled payment proofs and 100 spoiled merges, each
   refused and each check returned (37 s and 21 s): a byte changed anywhere, the first 512 bytes (where lengths
   are) set high, the proof cut short, bytes added. No panic was caught and no memory ran out. The tests run 8 of

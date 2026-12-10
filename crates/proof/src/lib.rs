@@ -420,6 +420,16 @@ mod tests {
         assert!(!merge::checks(&paid(&txs, 0), &tree));
     }
 
+    /// Makes the mergers as a node does at its start and waits, for the memory held to be read from outside.
+    #[test]
+    #[ignore = "a minute and gigabytes"]
+    fn the_mergers_are_made() {
+        let time = Instant::now();
+        merge::ready();
+        eprintln!("MERGERS made in {:?}", time.elapsed());
+        std::thread::sleep(std::time::Duration::from_secs(8));
+    }
+
     #[test]
     fn a_job_that_is_not_one_is_no_work() {
         assert!(merge::work(&[]).is_none() && merge::work(&[9; 40]).is_none());

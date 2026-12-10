@@ -221,11 +221,15 @@ impl Wiring {
 
     /// Each link's constant by the bits' weights; `eq` weighs the links.
     fn constant_weights(&self, eq: &[Challenge], bits: &[Challenge]) -> Vec<Challenge> {
-        let at = |(link, &e): (&super::Link, &Challenge)| -> Challenge {
-            let set = (0..bits.len()).filter(|v| link.constant >> v & 1 == 1);
+        let at = |(&constant, &e): (&u64, &Challenge)| -> Challenge {
+            let set = (0..bits.len()).filter(|v| constant >> v & 1 == 1);
             e * set.map(|v| bits[v]).sum::<Challenge>()
         };
-        self.links.par_iter().zip(eq.par_iter()).map(at).collect()
+        self.constants
+            .par_iter()
+            .zip(eq.par_iter())
+            .map(at)
+            .collect()
     }
 
     /// The links' constants as a claim's coordinates and bit weights weigh them.
@@ -242,7 +246,7 @@ impl Wiring {
     /// unpinned wiring's and this.
     #[must_use]
     pub fn pinned_constants(&self, claim: &ConstantsClaim, constants: &[u64]) -> Challenge {
-        let first = self.links.len() - constants.len();
+        let first = self.len() - constants.len();
         let at = |(pin, &constant): (usize, &u64)| -> Challenge {
             let set = (0..claim.bits.len()).filter(|v| constant >> v & 1 == 1);
             eq_at(&claim.links, first + pin) * set.map(|v| claim.bits[v]).sum::<Challenge>()
@@ -414,7 +418,7 @@ impl Wiring {
                 .as_slice()
                 .to_vec();
             let mut constants =
-                self.constant_weights(&vec![Challenge::ONE; self.links.len()], &claim.bits);
+                self.constant_weights(&vec![Challenge::ONE; self.len()], &claim.bits);
             constants.resize(eq.len(), Challenge::ZERO);
             ProductSumcheck::new(eq, constants)
         });
@@ -434,15 +438,18 @@ impl Wiring {
         let at = Poly::new_from_point(&links, Challenge::ONE);
         // One walk of the links that have a constant: a link's weight into each bit its constant has set.
         let fixed = self
-            .links
+            .constants
             .iter()
             .zip(at.as_slice())
-            .filter(|(link, _)| link.constant != 0);
-        let constants = fixed.fold(Challenge::zero_vec(width), |mut sums, (link, &weight)| {
-            let set = (0..width).filter(|v| link.constant >> v & 1 == 1);
-            set.for_each(|v| sums[v] += weight);
-            sums
-        });
+            .filter(|(constant, _)| **constant != 0);
+        let constants = fixed.fold(
+            Challenge::zero_vec(width),
+            |mut sums, (&constant, &weight)| {
+                let set = (0..width).filter(|v| constant >> v & 1 == 1);
+                set.for_each(|v| sums[v] += weight);
+                sums
+            },
+        );
         let table = ProductSumcheck::new(by.collect(), constants);
         let value = sumcheck.last(table, width.ilog2() as usize, &mut rounds);
         let bits = Poly::new_from_point(&sumcheck.point[links.len()..], Challenge::ONE)

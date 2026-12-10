@@ -66,8 +66,14 @@ impl Link {
 pub struct Wiring {
     /// Instances per block, as a power of two.
     log_block: usize,
-    /// The links, in the order the digest binds them.
-    links: Vec<Link>,
+    /// Every link's words, one link's after another's, in the order the digest binds them: a slot and a
+    /// word of an instance, each in 32 bits. A merge's links are millions, and a list for each is several
+    /// times this in memory, which every checker holds.
+    words: Vec<(u32, u32)>,
+    /// Where each link's words end in `words`.
+    ends: Vec<u32>,
+    /// Each link's constant.
+    constants: Vec<u64>,
     /// SHAKE256 of the block's size and the links, taken once: what a transcript binds, so that who checks a
     /// proof does not hash the links for each.
     digest: [u8; 64],
@@ -108,18 +114,66 @@ pub enum WiringError {
 }
 
 impl Wiring {
-    /// The links.
+    /// The links, each made anew: for a test or a builder, not for a walk of them all.
     #[must_use]
-    pub fn links(&self) -> &[Link] {
-        &self.links
+    pub fn links(&self) -> Vec<Link> {
+        let link = |(words, constant): (&[(u32, u32)], u64)| Link {
+            words: words
+                .iter()
+                .map(|&(slot, word)| (slot as usize, word as usize))
+                .collect(),
+            constant,
+        };
+        self.each().map(link).collect()
+    }
+
+    /// How many links there are.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.constants.len()
+    }
+
+    /// Whether there is no link.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.constants.is_empty()
+    }
+
+    /// The words of the link at `link`.
+    fn of(&self, link: usize) -> &[(u32, u32)] {
+        let from = link.checked_sub(1).map_or(0, |before| self.ends[before]);
+        &self.words[from as usize..self.ends[link] as usize]
+    }
+
+    /// Each link's words and constant, in order.
+    fn each(&self) -> impl Iterator<Item = (&[(u32, u32)], u64)> + '_ {
+        (0..self.len()).map(|link| (self.of(link), self.constants[link]))
     }
 
     /// The links of blocks of `2^log_block` instances.
+    ///
+    /// # Panics
+    ///
+    /// A slot, a word of an instance or the count of all linked words is not below `2^32`.
     #[must_use]
     pub fn new(log_block: usize, links: Vec<Link>) -> Self {
+        let small = |n: usize| u32::try_from(n).expect("below 2^32");
+        let (mut words, mut ends, mut constants) = (Vec::new(), Vec::new(), Vec::new());
+        for link in links {
+            words.extend(
+                link.words
+                    .into_iter()
+                    .map(|(slot, word)| (small(slot), small(word))),
+            );
+            ends.push(small(words.len()));
+            constants.push(link.constant);
+        }
+        words.shrink_to_fit();
         let mut wiring = Self {
             log_block,
-            links,
+            words,
+            ends,
+            constants,
             digest: [0; 64],
         };
         wiring.digest = wiring.hashed();
@@ -142,10 +196,8 @@ impl Wiring {
     #[must_use]
     pub fn pinned(&self, constants: &[u64]) -> Self {
         let mut wiring = self.clone();
-        let first = self.links.len() - constants.len();
-        for (link, &constant) in wiring.links[first..].iter_mut().zip(constants) {
-            link.constant = constant;
-        }
+        let first = self.len() - constants.len();
+        wiring.constants[first..].copy_from_slice(constants);
         wiring.digest = self.digest_pinned(constants);
         wiring
     }
@@ -174,10 +226,11 @@ impl Wiring {
     /// - A link names a word of no kind of a composite.
     #[must_use]
     pub fn padded(mut self, circuit: &Circuit, log_bits: usize) -> Self {
-        for (_, word) in self.links.iter_mut().flat_map(|link| &mut link.words) {
-            *word = circuit
-                .padded_at(log_bits, *word)
+        for (_, word) in &mut self.words {
+            let padded = circuit
+                .padded_at(log_bits, *word as usize)
                 .expect("a word of the circuit");
+            *word = u32::try_from(padded).expect("below 2^32");
         }
         self.digest = self.hashed();
         self
@@ -196,10 +249,11 @@ impl Wiring {
             });
         }
         let words = self.instance_words(batch);
-        let inside = |(slot, word): BlockWord| slot < 1 << self.log_block && word < words;
-        self.links
-            .iter()
-            .position(|l| !l.words.iter().all(|&w| inside(w)))
+        let inside = |&(slot, word): &(u32, u32)| {
+            (slot as usize) < 1 << self.log_block && (word as usize) < words
+        };
+        self.each()
+            .position(|(of, _)| !of.iter().all(inside))
             .map_or(Ok(()), |link| Err(WiringError::OutOfBlock { link }))
     }
 
@@ -211,23 +265,22 @@ impl Wiring {
 
     /// Coordinates the lincheck draws for the links: a skip coordinate and one per bit of a link's index, or none.
     pub(crate) const fn coordinates(&self) -> usize {
-        if self.links.is_empty() {
+        if self.is_empty() {
             0
         } else {
-            1 + log2_ceil_usize(self.links.len())
+            1 + log2_ceil_usize(self.len())
         }
     }
 
     /// The wiring as numbers, for the transcript to bind.
     fn numbers(&self) -> impl Iterator<Item = u64> + '_ {
-        let links = self.links.iter().flat_map(|l| {
-            let words = l
-                .words
+        let links = self.each().flat_map(|(of, constant)| {
+            let words = of
                 .iter()
-                .flat_map(|&(slot, word)| [slot as u64, word as u64]);
-            [l.words.len() as u64, l.constant].into_iter().chain(words)
+                .flat_map(|&(slot, word)| [u64::from(slot), u64::from(word)]);
+            [of.len() as u64, constant].into_iter().chain(words)
         });
-        [self.log_block as u64, self.links.len() as u64]
+        [self.log_block as u64, self.len() as u64]
             .into_iter()
             .chain(links)
     }
@@ -238,8 +291,8 @@ impl Wiring {
     }
 
     /// A block word's index among the block's words.
-    const fn index(&self, batch: &Batch<'_>, (slot, word): BlockWord) -> usize {
-        slot * self.instance_words(batch) + word
+    const fn index(&self, batch: &Batch<'_>, (slot, word): (u32, u32)) -> usize {
+        slot as usize * self.instance_words(batch) + word as usize
     }
 
     /// The first link a witness breaks, if any.
@@ -248,14 +301,10 @@ impl Wiring {
         z.chunks_exact(block_words)
             .enumerate()
             .find_map(|(block, words)| {
-                self.links
-                    .iter()
-                    .position(|l| {
-                        let xor = l
-                            .words
-                            .iter()
-                            .fold(0, |x, &w| x ^ words[self.index(batch, w)]);
-                        xor != l.constant
+                self.each()
+                    .position(|(of, constant)| {
+                        let xor = of.iter().fold(0, |x, &w| x ^ words[self.index(batch, w)]);
+                        xor != constant
                     })
                     .map(|link| WiringError::Broken { block, link })
             })
@@ -270,8 +319,8 @@ impl Wiring {
     ) -> Vec<Challenge> {
         let eq = Poly::new_from_point(link_point, scale);
         let mut weights = Challenge::zero_vec(self.instance_words(batch) << self.log_block);
-        for (link, &e) in self.links.iter().zip(eq.as_slice()) {
-            for &word in &link.words {
+        for ((of, _), &e) in self.each().zip(eq.as_slice()) {
+            for &word in of {
                 weights[self.index(batch, word)] += e;
             }
         }
@@ -300,19 +349,20 @@ impl Wiring {
         let slots = Poly::new_from_point(slot_point, Challenge::ONE);
         let high = Poly::new_from_point(high_point, Challenge::ONE);
         let low = Poly::new_from_point(low_point, Challenge::ONE);
-        let at = |(slot, word): BlockWord| {
+        let at = |(slot, word): (u32, u32)| {
+            let word = word as usize;
             let weight = high.as_slice()[word >> low_point.len()]
                 * low.as_slice()[word & ((1 << low_point.len()) - 1)];
             if self.log_block == 0 {
                 weight
             } else {
-                slots.as_slice()[slot] * weight
+                slots.as_slice()[slot as usize] * weight
             }
         };
         // A product or three a linked word: the links are many, so they are weighed by every core.
-        self.links
-            .par_iter()
-            .map(|link| link.words.iter().map(|&w| at(w)).sum::<Challenge>())
+        (0..self.len())
+            .into_par_iter()
+            .map(|link| self.of(link).iter().map(|&w| at(w)).sum::<Challenge>())
             .collect()
     }
 
@@ -325,11 +375,11 @@ impl Wiring {
                 .map(|v| lagrange[v])
                 .sum()
         };
-        self.links
+        self.constants
             .iter()
             .zip(eq)
-            .filter(|(link, _)| link.constant != 0)
-            .map(|(link, &e)| e * at(link.constant))
+            .filter(|(constant, _)| **constant != 0)
+            .map(|(&constant, &e)| e * at(constant))
             .sum()
     }
 }

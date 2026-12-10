@@ -135,7 +135,11 @@ fn a_chained_batch_proves_and_verifies() {
 
     // Another wiring, or a changed message, is another transcript or a failed check.
     let mut other = wiring.clone();
-    other.links.pop();
+    other.constants.pop();
+    other.ends.pop();
+    other
+        .words
+        .truncate(other.ends.last().map_or(0, |&end| end as usize));
     assert!(
         verify_wired(
             &config,

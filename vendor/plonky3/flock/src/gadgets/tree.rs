@@ -179,7 +179,7 @@ pub fn pins(shapes: &[Shape<'_>], merged: &[Merged], claims: &mut Claims) -> Opt
                 let at = shapes.get(*shape)?;
                 let (batch, settling) = (&at.batch, &carried.settling);
                 let own = self::pins(shapes, under, claims)?;
-                if own.len() > at.unpinned.links().len() {
+                if own.len() > at.unpinned.len() {
                     return None;
                 }
                 let weighed =

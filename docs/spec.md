@@ -961,6 +961,21 @@ point). Provisional. What can be traced depends on where the fault was:
         - Not set: the rate (4% a year was the owner's example), the least bond, and whether the bond
           that earns for one relay has a top. Without a top, one relay with a large bond earns as much as
           many relays do while adding one relay's capacity.
+      - **The rate follows usage (the owner's decision, 2026-12-10; the measure below is proposed, not
+        built).** The yield is not one fixed rate: it is higher when the network is used more and lower
+        when it is used less. What a quiet period does not pay stays in the pool for a busy one.
+        - *The difficulty: whoever is paid by a measure of usage gains by inflating it.* A relay can
+          send itself traffic; a miner can fill its own blocks with its own payments, whose fees come
+          back to it. A measure is safe only where faking a unit of usage costs more than it earns.
+        - *Proposed measure: stamps of work.* A packet already needs a stamp of about a second of its
+          sender's processor. Relays hand in the stamps they were given, counted on the chain; a stamp
+          counts once. Faked usage then costs the work of every stamp, so the pay for one stamp must stay
+          under what one costs to make, and the rate has a top.
+        - *Slow and bounded.* The rate moves between a floor and a top, by usage averaged over a long
+          time, a month say, so a burst bought cheaply does not move it. The floor keeps relays paid
+          while users are few, which is when relays are needed most and usage is least.
+        - Not set: the floor, the top, the time averaged over. Open: counting stamps on the chain without
+          the count showing who sent what to whom.
       - **The term, and what is lost (the owner's decision, 2026-12-10; not built).**
         - *A bond is locked for a term, longer for a larger bond.* To earn more is to commit to running a
           relay for longer.

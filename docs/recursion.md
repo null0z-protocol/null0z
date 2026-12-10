@@ -1708,7 +1708,7 @@ they meet and the links that hand one's results to the next:
 The headers are whole words (29 and 44), and each is now given by a function (`zerocheck::header`,
 `lincheck::header`), so a merger and a node can make them.
 
-`hidden`'s test `the_sumchecks_circuit_runs_a_hidden_proof_to_its_opening` makes a real hidden proof and
+`hidden`'s test `the_verifiers_circuit_checks_a_hidden_proof_whole` makes a real hidden proof and
 gives the circuit only what the verifier is given: the words bound first, the headers and the proof's
 messages. The mask closes, the claims left equal the verifier's, the transcript ends in the verifier's
 state, the links hold, and another commitment does not close.
@@ -1739,3 +1739,31 @@ starts from. It is 2^25 bits alone, 9.8 million products.
 `gadgets/read.rs` reads an opening's proof into what the opening circuit takes (shape, messages, rows with
 their paths rebuilt): it was test code, and the whole verifier needs it in the library. The opening
 circuit can now sit in a layout with other pieces (`take_in`, `links_at`, `fill`).
+
+### The whole verifier (2026-12-10)
+
+`gadgets/verifier.rs` puts the sumchecks, the lead and the opening on one layout and links what one hands
+the next:
+
+- the lead binds the mask's last state and the mask's value; the opening starts from the lead's last
+  state, takes its batching point and challenge, and opens under the root the transcript bound first;
+- the three claims are the sumchecks' own. The linear check's point is the zerocheck's challenges over
+  the instances, the last first, then its own rounds' in the order drawn; its bits' weights are the
+  Lagrange basis at its skip coordinate; its value is the slices' at that coordinate. The cover's claim
+  is on the cover's point and of the cover's sum; the mask's on the mask's point and of the mask's value;
+  both weigh bit `b` of a word by `x^b`. Fixed coordinates are bound as zero or one;
+- each claim's point, weights and element sent are the same words in the lead's hash and in the
+  reduction's working.
+
+`hidden`'s test `the_verifiers_circuit_checks_a_hidden_proof_whole` makes a real hidden proof of a small
+circuit and gives the verifier circuit what a verifier is given: the words bound first, the four headers
+and the proof. The opening closes on the three values claimed, all 2.3 million links hold, and they do
+not hold under another root. As one great instance the circuit is 2^31 bits there; dealt over a block and
+at a payment's size it is the 2^30 measured before plus the 2% the sumchecks and the lead add.
+
+Still free in the circuit, for who checks its proof to settle: the words bound first (the statement's
+seed and the commitment), the four headers (the shapes'), and what the linear check is told the public
+words and the links come to.
+
+Next: the verifier dealt over a block and proven (a real merge of one payment), then two proofs in one
+circuit with the links' claims folded, then the block rule.

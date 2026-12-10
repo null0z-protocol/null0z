@@ -47,6 +47,7 @@ pub mod sponge;
 pub mod stands;
 pub mod sumchecks;
 pub mod switch;
+pub mod verifier;
 pub mod weigh;
 pub mod zerocheck;
 

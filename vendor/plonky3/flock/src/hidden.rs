@@ -909,10 +909,13 @@ mod tests {
     }
 
     #[test]
-    fn the_sumchecks_circuit_runs_a_hidden_proof_to_its_opening() {
+    fn the_verifiers_circuit_checks_a_hidden_proof_whole() {
         // Invariant: from the words a hidden proof's transcript binds first, the three sumchecks joined run as
         // the verifier's do: the mask closes, the claims left are the verifier's, and the transcript ends in
         // the verifier's state. The links hold on that witness and on no other commitment.
+        // Invariant: the whole verifier's circuit, given the same and the opening's proof, hands the sumchecks'
+        // three claims to the opening, which closes on the values claimed; its links hold, and not under
+        // another root.
         use crate::gadgets::sumchecks::{Given, Sumchecks};
 
         let log_n = 11;
@@ -1045,7 +1048,7 @@ mod tests {
             (limbs(claim.point.skip), limbs(claim.value))
         );
         assert_eq!(
-            (ran.mask.cover, ran.mask.point),
+            (ran.mask.cover.clone(), ran.mask.point.clone()),
             (each(&cover), each(&point))
         );
         assert_eq!(ran.mask.state.to_vec(), end[..8]);
@@ -1055,8 +1058,128 @@ mod tests {
         // Another commitment: every draw moves, and the mask no longer closes.
         let mut other = bound.clone();
         *other.last_mut().unwrap() ^= 1;
-        let (_, ran) = run(&other);
-        assert_ne!(ran.mask.closes, ran.mask.claim);
+        let (_, moved) = run(&other);
+        assert_ne!(moved.mask.closes, moved.mask.claim);
+        // The whole verifier: the opening's transcript kept from where the mask leaves it, for the headers.
+        use p3_binary_pcs::whir::BitCommitment;
+        use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
+
+        use crate::gadgets::read::Read;
+        use crate::gadgets::verifier::{self, Verifier};
+        observe(&mut seen, &[proof.mask_value]);
+        let [cover_claim, value_claim] =
+            region_claims(&batch, cover, proof.cover_sum, point, proof.mask_value);
+        let opened = [claim.into_weighted(), cover_claim, value_claim];
+        let sponge = keccak320::Sponge::new(p3_keccak::KeccakF {});
+        let kept = BitCommitment::<Poly64, Challenge, keccak320::Mmcs, Kept>::new(
+            batch.log_n(),
+            &config.pcs,
+            3,
+            |cap| {
+                keccak320::Mmcs::new(
+                    SerializingHasher::new(sponge),
+                    CompressionFunctionFromHasher::new(sponge),
+                    cap,
+                )
+            },
+        )
+        .unwrap();
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let from = seen.inner().buffers().0.to_vec();
+        let mut verifier = Kept::new(Seen {
+            inner: p3_challenger::HashChallenger::new(from, Shake256Hash),
+            log: Some(log.clone()),
+        });
+        kept.verify(&proof.commitment, &opened, &proof.opening, &mut verifier)
+            .unwrap();
+        let events = log.lock().unwrap().clone();
+        let run_from = |from: usize| -> Vec<u64> {
+            let bytes: Vec<u8> = (events[from..].iter())
+                .take_while(|event| event.0)
+                .map(|event| event.1)
+                .collect();
+            lanes(&bytes)
+        };
+        let shapes: Vec<Vec<Option<bool>>> = (opened.iter())
+            .map(|claim| {
+                let fixes = |&x: &Challenge| {
+                    (x == Challenge::ZERO || x == Challenge::ONE).then_some(x == Challenge::ONE)
+                };
+                claim.opening.high.as_slice().iter().map(fixes).collect()
+            })
+            .collect();
+        let claimed: usize = shapes
+            .iter()
+            .map(|shape| 5 * shape.len() + 5 * 64 + 320)
+            .sum();
+        let stated = run_from(0);
+        let opening_header = run_from(8 * stated.len() + 8 * 5 * 10);
+        let read = Read::new(
+            &pcs,
+            &config.pcs,
+            shapes[0].len() + 6,
+            &shapes,
+            &proof.opening,
+        )
+        .expect("an opening's proof");
+        let whole = Verifier {
+            sumchecks: shape,
+            headers: [stated.len() - claimed, opening_header.len()],
+            opening: read.opening.clone(),
+        };
+        let made_whole = whole.circuit();
+        let (filled, ran) = whole.witness(
+            &made_whole,
+            &verifier::Given {
+                sumchecks: Given {
+                    bound: &bound,
+                    headers: [&headers[0], &headers[1]],
+                    first: &first,
+                    zerocheck: &coeffs,
+                    evals: proof.zerocheck.evals.map(limbs),
+                    target: [0; 5],
+                    lincheck: &linear,
+                    slices: &slices,
+                    cover_sum: limbs(proof.cover_sum),
+                    mask_first: limbs(proof.mask_first),
+                    mask: &later,
+                    value: limbs(proof.mask_value),
+                },
+                headers: [&stated[..stated.len() - claimed], &opening_header],
+                read: &read,
+            },
+        );
+        assert_eq!(
+            ran.opening.closes, ran.opening.claim,
+            "an honest proof's opening closes"
+        );
+        assert_eq!(
+            ran.opening.values,
+            opened
+                .iter()
+                .map(|claim| limbs(claim.value))
+                .collect::<Vec<_>>()
+        );
+        let (alone, joins) = (
+            Batch::new(&made_whole, 0).unwrap(),
+            Wiring::new(0, whole.links(&made_whole, 0)),
+        );
+        assert_eq!(joins.broken(&alone, filled.z()), None);
+        // Under another root the links do not hold.
+        let mut other = filled.z().to_vec();
+        other[whole.words(&made_whole).opening.root.start] ^= 1;
+        assert!(joins.broken(&alone, &other).is_some());
+        std::eprintln!(
+            "VERIFIER headers {:?}, shapes {:?}, bits 2^{}, products {}, links {}",
+            whole.headers,
+            shapes
+                .iter()
+                .map(|shape| shape.iter().filter(|fixed| fixed.is_none()).count())
+                .collect::<Vec<_>>(),
+            made_whole.k_log(),
+            made_whole.num_ands(),
+            joins.links().len()
+        );
         std::eprintln!(
             "SUMCHECKS bound {} words, headers {:?}, bits 2^{}, products {}",
             bound.len(),

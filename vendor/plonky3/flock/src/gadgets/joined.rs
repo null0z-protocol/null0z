@@ -466,7 +466,8 @@ impl Opening {
         };
         let first = self.pass(
             runs,
-            &mut Rows::default(),
+            // A copy: what others filled before stays as it is.
+            &mut filled.clone(),
             proof,
             &mut keep,
             &alloc::vec![[0; LIMBS]; total],

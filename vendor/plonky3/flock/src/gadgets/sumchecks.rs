@@ -152,7 +152,7 @@ impl Sumchecks {
 
     /// [`Sumchecks::words`] of sumchecks whose runs in a layout are `runs`; and each joining hash's state
     /// after, with the parts it takes.
-    fn words_at(
+    pub(super) fn words_at(
         &self,
         layout: &Layout,
         circuit: &Circuit,

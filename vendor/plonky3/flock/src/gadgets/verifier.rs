@@ -1,0 +1,332 @@
+//! A hidden proof's whole verifier as one circuit: the sumchecks, the lead into the opening and the opening,
+//! with the three claims the sumchecks leave handed on (`hidden::checked`; the coin's `docs/recursion.md`,
+//! "The whole verifier").
+//!
+//! The claims opened are the linear check's, on the zerocheck's point over the instances then the point of
+//! its own rounds, with the Lagrange basis at its skip coordinate for a word's bits; the cover's, on the cover's point, of the cover's sum; and the
+//! mask's, on the mask's point, of the mask's value. The last two read a word as an element: bit `b` weighs
+//! `x^b`. Where a claim's coordinate is fixed the transcript binds a zero or a one.
+//!
+//! The lead starts from the mask's last state and binds the mask's value; the opening starts from the lead's
+//! last state, under the root the transcript bound first, and takes the lead's batching point and challenge.
+//!
+//! Left free: what the transcript binds first, whose last words are the commitment's root; the four headers;
+//! the proof's messages; and what the linear check is told the public words and the links come to, which
+//! who checks the circuit's proof works out.
+
+use alloc::vec::Vec;
+use core::ops::Range;
+
+use super::claims::{self, Fixed};
+use super::joined::{self, Opening};
+use super::layout::{Layout, Rows};
+use super::lead::{self, Lead};
+use super::merkle::DIGEST;
+use super::read::Read;
+use super::rounds::LIMBS;
+use super::sumchecks::{self, Sumchecks};
+use crate::Witness;
+use crate::circuit::Circuit;
+use crate::wiring::Link;
+
+/// The claims opened.
+const CLAIMS: usize = 3;
+
+/// The bits of a word.
+const WORD: usize = 64;
+
+/// The verifier's shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Verifier {
+    /// The sumchecks'.
+    pub sumchecks: Sumchecks,
+    /// The words of the reduction's header and of the opening's.
+    pub headers: [usize; 2],
+    /// The opening's, of three claims.
+    pub opening: Opening,
+}
+
+/// The runs of each piece.
+struct Runs {
+    sumchecks: sumchecks::Runs,
+    lead: lead::Runs,
+    opening: joined::Runs,
+}
+
+/// A claim's point as the transcript binds it: the free coordinates' values in their places, a zero or a one
+/// in the fixed ones'.
+fn spread(shape: &[Fixed], free: &[[u64; LIMBS]]) -> Vec<[u64; LIMBS]> {
+    let mut free = free.iter().copied();
+    let at = |fixed: &Fixed| match fixed {
+        Some(bit) => [u64::from(*bit), 0, 0, 0, 0],
+        None => free.next().expect("a value for each free coordinate"),
+    };
+    shape.iter().map(at).collect()
+}
+
+impl Verifier {
+    /// The lead: it binds the mask's last state and its value first.
+    fn lead(&self) -> Lead {
+        Lead {
+            bound: DIGEST + LIMBS,
+            headers: self.headers,
+            claims: self.opening.claims.iter().map(Vec::len).collect(),
+        }
+    }
+
+    /// The layout, and each piece's runs in it.
+    ///
+    /// # Panics
+    ///
+    /// The opening is not of three claims, or as each piece's.
+    fn take(&self) -> (Layout, Runs) {
+        assert_eq!(
+            self.opening.claims.len(),
+            CLAIMS,
+            "the linear check's claim, the cover's and the mask's"
+        );
+        let mut layout = Layout::default();
+        let runs = Runs {
+            sumchecks: self.sumchecks.take(&mut layout),
+            lead: self.lead().take(&mut layout),
+            opening: self.opening.take_in(&mut layout),
+        };
+        (layout, runs)
+    }
+
+    /// The circuit of the verifier.
+    ///
+    /// # Panics
+    ///
+    /// As [`Verifier::take`].
+    #[must_use]
+    pub fn circuit(&self) -> Circuit {
+        self.take().0.circuit()
+    }
+
+    /// Where the free values are, in [`Verifier::circuit`].
+    ///
+    /// # Panics
+    ///
+    /// The circuit is not [`Verifier::circuit`]'s.
+    #[must_use]
+    pub fn words(&self, circuit: &Circuit) -> Words {
+        let (layout, runs) = self.take();
+        self.words_at(&layout, circuit, &runs)
+    }
+
+    /// [`Verifier::words`] in a layout.
+    fn words_at(&self, layout: &Layout, circuit: &Circuit, runs: &Runs) -> Words {
+        Words {
+            sumchecks: self.sumchecks.words_at(layout, circuit, &runs.sumchecks).0,
+            lead: self.lead().words_at(layout, circuit, &runs.lead),
+            opening: self.opening.words_at(layout, circuit, &runs.opening),
+        }
+    }
+
+    /// The links of the verifier, an instance at `slot` of a block.
+    ///
+    /// # Panics
+    ///
+    /// The circuit is not [`Verifier::circuit`]'s.
+    #[must_use]
+    pub fn links(&self, circuit: &Circuit, slot: usize) -> Vec<Link> {
+        let (layout, runs) = self.take();
+        let free = self.words_at(&layout, circuit, &runs);
+        let mut links = self
+            .sumchecks
+            .links_at(&layout, circuit, &runs.sumchecks, slot);
+        links.extend(self.lead().links_at(&layout, circuit, &runs.lead, slot));
+        links.extend(self.opening.links_at(&layout, circuit, &runs.opening, slot));
+        let fixed = |links: &mut Vec<Link>, of: &Range<usize>, value: [u64; LIMBS]| {
+            links.extend(
+                of.clone()
+                    .zip(value)
+                    .map(|(word, value)| Link::fixed((slot, word), value)),
+            );
+        };
+        let same = |links: &mut Vec<Link>, a: &Range<usize>, b: &Range<usize>| {
+            assert_eq!(a.len(), b.len(), "the same words");
+            links.extend(
+                a.clone()
+                    .zip(b.clone())
+                    .map(|(a, b)| Link::equal((slot, a), (slot, b))),
+            );
+        };
+        let (sums, lead, opening) = (&free.sumchecks, &free.lead, &free.opening);
+        let (linear, mask) = (&sums.lincheck, &sums.mask);
+        let instances = self.opening.claims[0].len() - linear.challenges.len();
+        let outer = sums.zerocheck.challenges.iter().rev().take(instances);
+        // The lead starts from the mask's last state and its value; the opening from the lead's last state,
+        // under the root bound first, with the lead's batching point and challenge.
+        let bound = lead.bound.start;
+        same(&mut links, &(bound..bound + DIGEST), &mask.end);
+        same(&mut links, &(bound + DIGEST..lead.bound.end), &mask.value);
+        same(&mut links, &lead.end, &opening.start[0]);
+        same(
+            &mut links,
+            &(sums.bound.end - DIGEST..sums.bound.end),
+            &opening.root,
+        );
+        same(&mut links, &lead.lambda, &opening.claims.lambda);
+        for (drawn, taken) in lead.batching.iter().zip(&opening.claims.claims[0].batching) {
+            same(&mut links, drawn, taken);
+        }
+        // Each claim: its free coordinates, the value there, and whether a word's bits weigh as the basis.
+        let own = [
+            (
+                outer.chain(&linear.challenges).collect::<Vec<_>>(),
+                &linear.value,
+                true,
+            ),
+            (mask.cover.iter().collect(), &mask.messages[0][0], false),
+            (mask.challenges.iter().rev().collect(), &mask.value, false),
+        ];
+        let claims = lead
+            .claims
+            .iter()
+            .zip(&opening.claims.claims)
+            .zip(&self.opening.claims);
+        for (((bound, taken), shape), (free, value, basis)) in claims.zip(own) {
+            let (point, low, sent) = bound;
+            let mut at = 0;
+            for (coordinate, fixes) in point.iter().zip(shape) {
+                if let Some(bit) = fixes {
+                    fixed(&mut links, coordinate, [u64::from(*bit), 0, 0, 0, 0]);
+                } else {
+                    same(&mut links, coordinate, free[at]);
+                    same(&mut links, coordinate, &taken.point[at]);
+                    at += 1;
+                }
+            }
+            assert_eq!(at, free.len(), "a value for each free coordinate");
+            for bit in 0..WORD {
+                same(&mut links, &low[bit], &taken.low[bit]);
+                if basis {
+                    same(&mut links, &low[bit], &linear.basis[bit]);
+                } else {
+                    fixed(&mut links, &low[bit], [1 << bit, 0, 0, 0, 0]);
+                }
+            }
+            links.extend(
+                sent.clone()
+                    .zip(&taken.sent)
+                    .map(|(a, &b)| Link::equal((slot, a), (slot, b))),
+            );
+            same(&mut links, &taken.value, value);
+        }
+        links
+    }
+
+    /// The witness of the verifier, one instance; and what it comes to.
+    ///
+    /// # Panics
+    ///
+    /// What is given is not of the shape.
+    #[must_use]
+    pub fn witness(&self, circuit: &Circuit, given: &Given<'_>) -> (Witness, Ran) {
+        let ((layout, runs), mut filled) = (self.take(), Rows::default());
+        let sums = self
+            .sumchecks
+            .fill(&runs.sumchecks, &mut filled, &given.sumchecks);
+        let (linear, mask) = (&sums.lincheck, &sums.mask);
+        let reversed = |of: &[[u64; LIMBS]]| of.iter().rev().copied().collect::<Vec<_>>();
+        let word: Vec<[u64; LIMBS]> = (0..WORD).map(|bit| [1 << bit, 0, 0, 0, 0]).collect();
+        let instances = self.opening.claims[0].len() - linear.challenges.len();
+        let free = [
+            [
+                &reversed(&sums.zerocheck.challenges)[..instances],
+                &linear.challenges[..],
+            ]
+            .concat(),
+            mask.cover.clone(),
+            mask.point.clone(),
+        ];
+        let points: Vec<Vec<[u64; LIMBS]>> = (self.opening.claims.iter().zip(&free))
+            .map(|(shape, free)| spread(shape, free))
+            .collect();
+        let low = [&linear.basis, &word, &word];
+        let claims: Vec<claims::Given<'_>> = (0..CLAIMS)
+            .map(|claim| {
+                (
+                    &points[claim][..],
+                    &given.read.sent[claim][..],
+                    &low[claim][..],
+                )
+            })
+            .collect();
+        let bound: Vec<u64> = mask
+            .state
+            .into_iter()
+            .chain(given.sumchecks.value)
+            .collect();
+        let led = self.lead().fill(
+            &runs.lead,
+            &mut filled,
+            &lead::Given {
+                bound: &bound,
+                headers: given.headers,
+                claims: &claims,
+            },
+        );
+        // The sum the folds start from does not hang on the folding point.
+        let folding = alloc::vec![[0; LIMBS]; points[0].len()];
+        let sum = claims::rows(
+            &self.opening.claims,
+            &claims,
+            &folding,
+            &led.batching,
+            led.lambda,
+        )
+        .sum;
+        let proof = given
+            .read
+            .proof((led.state, sum), (&claims, &led.batching, led.lambda));
+        let opening = self
+            .opening
+            .fill(&runs.opening, &mut filled, &proof, &mut |at, indices| {
+                given.read.shown(at, indices)
+            });
+        (
+            layout.witness(circuit, &filled),
+            Ran {
+                sumchecks: sums,
+                lead: led,
+                opening,
+            },
+        )
+    }
+}
+
+/// The words of the verifier's pieces.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Words {
+    /// The sumchecks'.
+    pub sumchecks: sumchecks::Words,
+    /// The lead's.
+    pub lead: lead::Words,
+    /// The opening's.
+    pub opening: joined::Words,
+}
+
+/// A hidden proof, with what its transcript binds first and the headers.
+#[derive(Clone, Copy, Debug)]
+pub struct Given<'a> {
+    /// The proof before its opening.
+    pub sumchecks: sumchecks::Given<'a>,
+    /// The reduction's header and the opening's.
+    pub headers: [&'a [u64]; 2],
+    /// The opening's proof, read.
+    pub read: &'a Read,
+}
+
+/// What the verifier comes to.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Ran {
+    /// The sumchecks'.
+    pub sumchecks: sumchecks::Ran,
+    /// The lead's.
+    pub lead: lead::Ran,
+    /// The opening's.
+    pub opening: joined::Ran,
+}

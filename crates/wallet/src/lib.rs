@@ -574,10 +574,11 @@ impl<S: Read + Write> Node<S> {
     pub fn send(&mut self, tx: Tx, randomness: [u8; 32]) -> io::Result<()> {
         let nonce = mempool::stamp(&tx);
         let stem = Message::Stem(Box::new(tx), nonce).encode();
-        // Wrapped for the node and one of its peers if it names any (`crates/route`): the node then hands on
-        // what it cannot read, and the peer reads a transaction it cannot tell came from here.
-        let keys = self.ask(&Message::GetRoutes, |answer| match answer {
-            Message::Routes(keys) => Some(keys),
+        // Wrapped for the node, one of its peers and one of that peer's peers, as far as the node names them
+        // (`crates/route`): the node hands on what it cannot read, and the last reads a transaction it cannot
+        // tell came from here.
+        let ways = self.ask(&Message::GetRoutes, |answer| match answer {
+            Message::Paths(ways) => Some(ways),
             _ => None,
         })?;
         let mut count = 0_u8;
@@ -587,8 +588,16 @@ impl<S: Read + Write> Node<S> {
             bytes.copy_from_slice(&hash::hash(hash::Tag::Route, &[&randomness, &[count]])[..32]);
             bytes
         };
-        let peer = keys.get(1 + usize::from(random()[0]) % keys.len().saturating_sub(1).max(1));
-        let packet = peer.and_then(|peer| route::wrap(&[keys[0], *peer], &stem, random));
+        let mut pick = |of: usize| usize::from(u16::from_le_bytes([random()[0], random()[1]])) % of.max(1);
+        let path: Vec<[u8; route::KEY]> = match &ways[..] {
+            [own, peers @ ..] if !own.is_empty() && !peers.is_empty() => {
+                let way = &peers[pick(peers.len())];
+                let on: Vec<_> = way.iter().skip(1).filter(|key| **key != own[0] && **key != way[0]).collect();
+                [own[0], way[0]].into_iter().chain(on.get(pick(on.len())).map(|key| **key)).collect()
+            }
+            _ => vec![],
+        };
+        let packet = route::wrap(&path, &stem, random);
         let message = packet.map_or(stem, |packet| Message::Packet(packet).encode());
         self.seal.send(&mut self.stream, &message)?;
         self.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))

@@ -24,8 +24,10 @@ use tx::{Proved, Tx};
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
 /// The most blocks a node names to say where its chain is: enough for any height.
 const LOCATOR: usize = 64;
-/// The most keys one `Routes` names: a node's own and a peer's each.
-pub const ROUTES: usize = 33;
+/// The most keys one `Routes` names: a node's own and some of its peers'.
+pub const ROUTES: usize = 9;
+/// The most ways one `Paths` names: the node's own key and a way for each peer.
+pub const WAYS: usize = 33;
 /// The most nodes named in one message.
 pub const NAMED: usize = 32;
 /// A node's address on the wire: 16 bytes, an IPv4 address written as IPv6 writes one, then the port.
@@ -58,12 +60,14 @@ pub enum Message {
     /// peer the same way, or tells every peer of it, and does not show meanwhile that it holds it. So the node a
     /// transaction is first seen at by all is not the one it came from.
     Stem(Box<Tx>, u64),
-    /// The sender's key for layers wrapped for it (`crates/route`): said once, when two nodes meet.
-    Route(Box<[u8; route::KEY]>),
-    /// Asks a node for the keys a path through it can use: a wallet's question.
+    /// Asks a node for the keys a path through it can use: a wallet's question, answered with `Paths`.
     GetRoutes,
-    /// The answer: the node's own key, then its peers', at most `ROUTES` in all.
+    /// The sender's own key, then some of its peers', at most `ROUTES` in all: said to each peer whenever they
+    /// change, so a node knows who its peers can hand a packet on to.
     Routes(Vec<[u8; route::KEY]>),
+    /// The ways on from a node: its own key alone first, then for each of its peers that peer's `Routes`. A
+    /// path is the node, a peer, and one of that peer's peers: links that are up as it is said.
+    Paths(Vec<Vec<[u8; route::KEY]>>),
     /// A message wrapped for a path of nodes, this one's layer outermost: of one of `route::SIZES`.
     Packet(Vec<u8>),
     /// The sender holds a waiting transaction with this ID. A node without it asks for it, so a transaction's
@@ -100,10 +104,14 @@ impl Message {
             Message::Have(id) => (12, id.to_vec()),
             Message::GetTx(id) => (13, id.to_vec()),
             Message::Stem(tx, nonce) => (14, [&nonce.to_le_bytes()[..], &tx.encode()].concat()),
-            Message::Route(key) => (15, key.to_vec()),
             Message::GetRoutes => (16, vec![]),
             Message::Routes(keys) => (17, keys.concat()),
             Message::Packet(packet) => (18, packet.clone()),
+            Message::Paths(ways) => {
+                let way =
+                    |way: &Vec<[u8; route::KEY]>| [&[u8::try_from(way.len()).unwrap_or(0)][..], &way.concat()].concat();
+                (19, ways.iter().flat_map(way).collect())
+            }
         };
         [&[kind][..], &body].concat()
     }
@@ -146,10 +154,22 @@ impl Message {
                 let (nonce, tx) = body.split_first_chunk()?;
                 Message::Stem(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
             }
-            15 => Message::Route(Box::new(body.try_into().ok()?)),
             16 if body.is_empty() => Message::GetRoutes,
             17 if keys.1.is_empty() && (1..=ROUTES).contains(&keys.0.len()) => Message::Routes(keys.0.to_vec()),
             18 if route::SIZES.contains(&body.len()) => Message::Packet(body.to_vec()),
+            19 => {
+                let (mut rest, mut ways) = (body, vec![]);
+                while let Some((&count, after)) = rest.split_first() {
+                    let (way, after) = after.split_at_checked(usize::from(count) * route::KEY)?;
+                    ways.push(way.as_chunks::<{ route::KEY }>().0.to_vec());
+                    rest = after;
+                }
+                let fits = |way: &Vec<[u8; route::KEY]>| (1..=ROUTES).contains(&way.len());
+                if ways.len() > WAYS || !ways.iter().all(fits) {
+                    return None;
+                }
+                Message::Paths(ways)
+            }
             _ => return None,
         })
     }

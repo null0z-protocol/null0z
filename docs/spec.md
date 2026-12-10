@@ -930,18 +930,28 @@ point). Provisional. What can be traced depends on where the fault was:
       was inside, filled with fresh random bytes to the size it came at: 8 kB, 64 kB or 1 MB (provisional),
       so a packet has one size along its path and no bytes in common from link to link. A node learns the
       node before, the node after, and about where on the path it is. 
-    - **Built 2026-12-10: payments use it.** A node makes a routing key each time it starts and tells each
-      peer it when they meet (`Message::Route`). A wallet asks its node for the keys a path can use (the
-      node's own and its peers'), wraps its payment for the node and then one peer picked at random, and
-      sends the packet. The node opens its layer and hands on what it cannot read; the peer reads a
-      transaction it cannot tell from one a node made, and takes it on its first leg (Dandelion++). So the
-      node that knows where the wallet is does not see the payment, and the node that sees the payment
-      does not know the wallet. Both together still do. A node with no peers is sent the payment bare.
-    - Limits of this step: paths are two nodes, since a wallet learns only its node's peers; a node can
-      lie about the keys, which leaves the wallet where it was before; a packet costs its sender nothing
-      until its last layer, so a node can be made to carry junk (a limit on packets a peer is not built).
-      Not built: keys signed by a lasting node key and told across the network, paths of three, circuits
-      that answer.
+    - **Built 2026-12-10: payments use it, by three nodes.** A node makes a routing key each time it starts.
+      It tells every peer its key and its peers' keys (`Message::Routes`, at most 8 of them), again whenever
+      they change, so a node knows whom each peer can hand a packet on to over a link that is up. A wallet
+      asks its node for the ways on (`GetRoutes`, `Paths`), picks a peer and one of that peer's peers at
+      random, wraps its payment for the three in turn and sends the packet. The first two open a layer each
+      and hand on what they cannot read; the third reads a transaction it cannot tell from one a node made
+      and takes it on its first leg (Dandelion++). The node that knows where the wallet is does not see the
+      payment; the node that sees it knows neither the wallet nor the node the wallet uses. With one peer
+      only the path is two nodes; with none the payment goes bare.
+    - **A node opens at most 60 packets a minute for one peer** (provisional) and drops the rest: a packet
+      costs its sender nothing that a node on the way can see, so until packets are paid for this is all
+      that bounds the work a peer can ask of a node. It also slows an honest busy relay; payment is the cure.
+    - **What is still wrong, plainly.**
+      - *Lying about keys.* The wallet's own node can name keys it made itself and read the payment: the
+        wallet is then where it was with no wrapping, no worse. The second node can do the same for the
+        third and read a payment it knows only came by the first. Nothing built stops a party running many
+        nodes; what limits it is the wallet using a node its owner runs, or asking several nodes. Lasting
+        node keys would let a wallet keep to nodes it has seen before, and are not built.
+      - *A payment can be lost.* If a node on the path stops or drops the packet, nothing tells the
+        wallet, which does not send again. The payment is not spent and can be sent anew by hand.
+      - *Sizes and times show.* A payment is the one packet of 1 MB on its links at that moment.
+      - Not built: lasting node keys, the wallet sending again, padding and timers, circuits that answer.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global

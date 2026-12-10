@@ -1,6 +1,7 @@
 //! The wallet program (spec: "Keys and addresses", "Wallets", "Transparent pool", "Disclosure"). Each command
 //! that needs the 24 words reads them from standard input, not as an argument, so they are not in the list of
-//! running programs. Amounts are in coins, as `2.5` is.
+//! running programs. Amounts are in coins, as `2.5` is. `wallet --tor <proxy> <command>...` makes every link to a
+//! node by the SOCKS5 proxy at that address, Tor's, so the node does not learn where the wallet is.
 //!
 //! - `wallet new` prints 24 new words.
 //! - `wallet lock` prints the words sealed under a passphrase, to keep on a disk in their place: it reads the
@@ -84,7 +85,11 @@ const FOLLOWING: [&str; 12] = [
 ];
 
 fn main() -> io::Result<()> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    // `--tor <proxy>` before the command: every link to a node goes by that SOCKS5 proxy, Tor's.
+    if args.first().is_some_and(|flag| flag == "--tor") && args.len() > 1 {
+        let _ = TOR.set(args.drain(..2).nth(1).unwrap_or_default());
+    }
     match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["new"] => println!("{}", *wallet::words(&*random()?)),
         ["lock"] => {
@@ -542,9 +547,15 @@ fn follow(
     Ok((ledger, node, settled?))
 }
 
+/// The proxy the links to nodes go by, if `--tor` named one.
+static TOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+
 /// The link to the node at `at`.
 fn connect(at: &str) -> io::Result<Node<TcpStream>> {
-    let stream = TcpStream::connect(at)?;
+    let stream = match TOR.get() {
+        Some(proxy) => link::proxied(proxy, at)?,
+        None => TcpStream::connect(at)?,
+    };
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
     Node::connect(stream, *random()?)

@@ -27,7 +27,7 @@ use mempool::Refused::{Invalid, Stamp};
 use peer::{Message, Peer, Stopped};
 use state::{Block, Reject};
 use std::io::{self, ErrorKind};
-use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -81,6 +81,8 @@ pub struct Node<W, P> {
     merged: Mutex<Option<(Vec<Tx>, Vec<u8>)>>,
     /// The height below which the old blocks have been looked at for merging.
     old: AtomicUsize,
+    /// The SOCKS5 proxy every link it makes goes by, Tor's, if it hides where it is.
+    tor: Option<String>,
 }
 
 /// The places a node knows nodes take connections at.
@@ -110,7 +112,28 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
         let (pool, peers, asked, merged, old) = Default::default();
-        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok, merged, old })
+        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok, merged, old, tor: None })
+    }
+
+    /// The node making every link by the SOCKS5 proxy at `proxy`, Tor's (spec: "Network"). It then tells no
+    /// peer where it takes connections, and takes no peer's word for where that peer does: over Tor both are
+    /// this machine's own address, or the proxy's.
+    #[must_use]
+    pub fn through(mut self, proxy: Option<String>) -> Self {
+        self.tor = proxy;
+        self
+    }
+
+    /// A stream to the node at `to`, by the proxy if there is one, and what the peer is known by here: its
+    /// address, or by a proxy this end's, since every peer's is then the proxy's.
+    fn dial(&self, to: &str) -> io::Result<(TcpStream, SocketAddr)> {
+        let stream = match (&self.tor, to.parse::<SocketAddr>()) {
+            (Some(proxy), _) => link::proxied(proxy, to)?,
+            (None, Ok(at)) => TcpStream::connect_timeout(&at, WAIT)?,
+            (None, Err(_)) => TcpStream::connect(to)?,
+        };
+        let at = if self.tor.is_some() { stream.local_addr()? } else { stream.peer_addr()? };
+        Ok((stream, at))
     }
 
     /// The number of blocks in the active chain.
@@ -144,8 +167,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     drop(book);
                     peers.spawn(move || {
                         // A place that takes no connection is forgotten until a node names it again.
-                        match TcpStream::connect_timeout(&next, WAIT) {
-                            Ok(stream) => _ = self.talk(stream, true),
+                        match self.dial(&next.to_string()) {
+                            Ok((stream, at)) => _ = self.talk(stream, at, true),
                             Err(_) => lock(&self.book).known.retain(|at| *at != next),
                         }
                         lock(&self.book).linked.retain(|(peer, _)| *peer != next);
@@ -159,20 +182,22 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 }
             });
             for stream in listener.incoming().flatten() {
-                peers.spawn(move || self.talk(stream, false));
+                peers.spawn(move || match stream.peer_addr() {
+                    Ok(at) => self.talk(stream, at, false),
+                    Err(e) => e,
+                });
             }
         });
     }
 
     /// Connects to the node at `to` and talks to it until the link ends. Returns why it ended.
-    pub fn connect(&self, to: impl ToSocketAddrs) -> io::Error {
-        let (stream, at) =
-            match TcpStream::connect(to).and_then(|stream| Ok((stream.try_clone()?, stream.peer_addr()?))) {
-                Ok(joined) => joined,
-                Err(e) => return e,
-            };
+    pub fn connect(&self, to: &str) -> io::Error {
+        let (stream, at) = match self.dial(to) {
+            Ok(joined) => joined,
+            Err(e) => return e,
+        };
         lock(&self.book).linked.push((at, at));
-        let end = self.talk(stream, true);
+        let end = self.talk(stream, at, true);
         lock(&self.book).linked.retain(|(peer, _)| *peer != at);
         end
     }
@@ -324,8 +349,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Talks to one peer until the link ends, and returns why it ended.
-    fn talk(&self, mut stream: TcpStream, connected: bool) -> io::Error {
-        let (at, mut peer, mut open) = match self.meet(&mut stream, connected) {
+    fn talk(&self, mut stream: TcpStream, at: SocketAddr, connected: bool) -> io::Error {
+        let (mut peer, mut open) = match self.meet(&mut stream, at, connected) {
             Ok(met) => met,
             Err(e) => return e,
         };
@@ -340,8 +365,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Opens the link, lists the peer and asks it for its chain.
-    fn meet(&self, stream: &mut TcpStream, connected: bool) -> io::Result<(SocketAddr, Peer, Open)> {
-        let at = stream.peer_addr()?;
+    fn meet(&self, stream: &mut TcpStream, at: SocketAddr, connected: bool) -> io::Result<(Peer, Open)> {
         stream.set_read_timeout(Some(WAIT))?;
         stream.set_write_timeout(Some(WAIT))?;
         let randomness = random::<64>()?;
@@ -363,16 +387,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let known: Vec<SocketAddr> =
             book.known.iter().rev().filter(|place| **place != at).take(peer::NAMED).copied().collect();
         drop(book);
-        if connected && port != 0 {
+        if connected && port != 0 && self.tor.is_none() {
             self.send(|to| *to == at, &Message::At(port, self.id).encode());
         }
         if !known.is_empty() {
             self.send(|to| *to == at, &Message::Peers(known).encode());
         }
-        if connected {
+        if connected && self.tor.is_none() {
             self.learn(&[at], at);
         }
-        Ok((at, peer, open))
+        Ok((peer, open))
     }
 
     /// Waits for the peer's next message, answers it, and tells the other peers if the chain has a new last block.
@@ -408,6 +432,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 }
                 return Ok(());
             }
+            Message::At(..) if self.tor.is_some() => return Ok(()),
             Message::At(port, id) => {
                 let place = SocketAddr::new(at.ip(), port);
                 if id == self.id {
@@ -548,8 +573,61 @@ mod tests {
     /// Has `from` connect to the node at `to`, and waits until `node` holds `height` blocks.
     fn joined(from: &Arc<Test>, to: SocketAddr, node: &Test, height: u64) {
         let from = from.clone();
-        thread::spawn(move || from.connect(to));
+        thread::spawn(move || from.connect(&to.to_string()));
         until(|| node.height() == height);
+    }
+
+    /// A SOCKS5 proxy as Tor's is, for links to this machine: where it listens, and the names it was asked for.
+    fn proxy() -> (SocketAddr, Arc<Mutex<Vec<String>>>) {
+        use std::io::{Read, Write};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (at, asked) = (listener.local_addr().unwrap(), Arc::new(Mutex::new(vec![])));
+        let names = asked.clone();
+        thread::spawn(move || {
+            for mut near in listener.incoming().flatten() {
+                let (mut hello, mut ask) = ([0; 3], [0; 5]);
+                near.read_exact(&mut hello).unwrap();
+                near.write_all(&[5, 0]).unwrap();
+                near.read_exact(&mut ask).unwrap();
+                let mut name = vec![0; usize::from(ask[4]) + 2];
+                near.read_exact(&mut name).unwrap();
+                let port = u16::from_le_bytes([name.pop().unwrap(), name.pop().unwrap()]);
+                let name = String::from_utf8(name).unwrap();
+                lock(&names).push(name.clone());
+                let far = TcpStream::connect((name.as_str(), port)).unwrap();
+                near.write_all(&[5, 0, 0, 1, 0, 0, 0, 0, 0, 0]).unwrap();
+                let (mut back, mut forth) = (far.try_clone().unwrap(), near.try_clone().unwrap());
+                thread::spawn(move || std::io::copy(&mut back, &mut near));
+                thread::spawn(move || std::io::copy(&mut forth, &mut { far }));
+            }
+        });
+        (at, asked)
+    }
+
+    #[test]
+    fn a_node_behind_tor_links_by_the_proxy_and_names_no_place() {
+        let (blocks, (proxy, asked)) = (mine(3), proxy());
+        let (a, a_at) = node("tor-a", &blocks);
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-tor-b", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (work, ok): (Work, ProofOk) = (|_, _| [0; 32], |_| true);
+        let b: Arc<Test> = Arc::new(Node::open(&dir, false, work, ok).unwrap().through(Some(proxy.to_string())));
+        let (listener, listening) = (TcpListener::bind("127.0.0.1:0").unwrap(), b.clone());
+        thread::spawn(move || listening.listen(&listener));
+        // The peer is named, not numbered: the proxy looks the name up, as Tor does an onion address.
+        let (joining, to) = (b.clone(), format!("localhost:{}", a_at.port()));
+        thread::spawn(move || joining.connect(&to));
+        until(|| b.height() == 3);
+        assert_eq!(*lock(&asked), ["localhost"], "the link went by the proxy");
+        // It takes connections, but tells the peer no place, and remembers none for the peer.
+        thread::sleep(Duration::from_millis(300));
+        assert!(lock(&a.book).known.is_empty() && lock(&b.book).known.is_empty());
+        // A proxy that is not there is an error, not a link made without it.
+        let alone = Node::open(&dir.with_extension("alone"), false, work, ok).unwrap();
+        let alone: Test = alone.through(Some("127.0.0.1:1".into()));
+        assert_eq!(lock(&alone.peers).len(), 0);
+        let _ = alone.connect(&a_at.to_string());
+        assert_eq!(lock(&alone.peers).len(), 0);
     }
 
     fn until(done: impl Fn() -> bool) {
@@ -724,7 +802,7 @@ mod tests {
         joined(&b, a_at, &b, 0);
         joined(&c, a_at, &c, 0);
         until(|| [&a, &b, &c].iter().all(|node| lock(&node.peers).len() == 2));
-        a.connect(a_at);
+        a.connect(&a_at.to_string());
         until(|| lock(&a.book).own == [a_at] && lock(&a.peers).len() == 2);
         let kept = std::fs::read_to_string(&lock(&b.book).file).unwrap();
         assert!(kept.lines().any(|line| line.parse() == Ok(a_at)), "what a node knows is on disk");

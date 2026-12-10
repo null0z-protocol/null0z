@@ -871,7 +871,10 @@ point). Provisional. What can be traced depends on where the fault was:
   AES-256-GCM with the count of earlier messages as the nonce (16 B added), at most a block and one byte. A
   message changed, dropped, repeated, moved or sent back does not open, and the link is over. Not built:
   pinned identities, and padding (the lengths show).
-- Dandelion++ relay, native Tor and I2P (classical crypto; the inner ML-KEM layer protects content).
+- Dandelion++ relay, native Tor and I2P (classical crypto; the inner ML-KEM layer protects content). Built: the
+  node and the wallet make every link by a SOCKS5 proxy when told (`--tor`, `link::proxied`), names handed to
+  the proxy unresolved, so onion peers work; such a node names no place of its own and keeps none for a peer.
+  Not built: Dandelion++, I2P, onion addresses told from node to node, Tor run by the program itself.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global

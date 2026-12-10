@@ -1,5 +1,5 @@
 //! The node program (spec: "Network", "Consensus"):
-//! `node <directory> <address to listen on> [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]...`.
+//! `node <directory> <address to listen on> [--tor <proxy>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With
@@ -8,7 +8,8 @@
 //! with. What it prints is a log, each line with the time (UTC) and what the line is about, and every ten seconds a mining node says how fast it mines and where the chain is.
 //! With `--archive` it keeps every block for good. With `--merge` a mining node also merges the waiting payments, for its blocks to carry one proof in place of
 //! theirs (`docs/block.md`): every core for about 16 seconds a payment, and gigabytes of memory; and a node
-//! that keeps every block merges the old ones and deletes their proofs. With `--mergers` the merging is done by
+//! that keeps every block merges the old ones and deletes their proofs. With `--tor` every link it makes goes by
+//! the SOCKS5 proxy at that address, Tor's, and a peer may be named by an onion address. With `--mergers` the merging is done by
 //! the machines at those addresses, each running `merger`, a job each at a time. A shielded
 //! transaction is taken if its spend proof checks (`proof::checks`): the whole spend, its signature included.
 
@@ -28,11 +29,13 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(dir), Some(at)) = (args.next(), args.next()) else {
         eprintln!(
-            "usage: node <directory> <address to listen on> [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]..."
+            "usage: node <directory> <address to listen on> [--tor <proxy>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]..."
         );
         return Err(ErrorKind::InvalidInput.into());
     };
     let mut rest: Vec<String> = args.collect();
+    // Tor's proxy, if every link is to go by it.
+    let tor = rest.first().is_some_and(|flag| flag == "--tor").then(|| rest.drain(..2).nth(1)).flatten();
     let mut flag = |flag: &str| rest.first().is_some_and(|first| first == flag).then(|| rest.remove(0)).is_some();
     let (archive, merging) = (flag("--archive"), flag("--merge"));
     // The machines that merge for this one, if any: each does one job at a time.
@@ -55,13 +58,19 @@ fn main() -> io::Result<()> {
         None => None,
     };
     let work = randomx::work();
-    let node = Node::open(Path::new(&dir), archive, &work, proof::proves)?;
+    let node = Node::open(Path::new(&dir), archive, &work, proof::proves)?.through(tor.clone());
     let listener = TcpListener::bind(&at)?;
     say(
         "chain",
         &format!("{} blocks in {dir}{}", node.height(), if cfg!(feature = "test-network") { NOTICE } else { "" }),
     );
-    say("net", &format!("listening on {at}"));
+    say(
+        "net",
+        &format!(
+            "listening on {at}{}",
+            tor.map_or_else(String::new, |tor| format!(", every link by the proxy at {tor}"))
+        ),
+    );
     if file.is_some() {
         say("miner", &format!("threads: {threads}, RandomX in light mode, 256 MB for each after the first"));
     }

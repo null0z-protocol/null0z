@@ -13,6 +13,8 @@ use aes_gcm::aead::{Aead, KeyInit, Nonce};
 use hash::{Tag, hash};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024PublicKey};
 use std::io::{self, ErrorKind, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
 use zeroize::Zeroizing;
 
 /// The most bytes in one message: a block, and the byte that says it is one.
@@ -125,6 +127,41 @@ fn halves(secret: &[u8; 32], key: &[u8], sealed: &[u8]) -> (Half, Half) {
         Half { cipher, count: 0 }
     };
     (half(&keys[..32]), half(&keys[32..]))
+}
+
+/// How long a proxy has to answer: Tor builds a circuit first, which takes seconds and sometimes a minute.
+const PROXIED: Duration = Duration::from_secs(120);
+
+/// A connection to `to`, a name or number and a port (`abc.onion:18444`), made by the SOCKS5 proxy at `proxy`
+/// (spec: "Network"): Tor's is at `127.0.0.1:9050`. The name goes to the proxy as it is, so nothing is looked up
+/// here and the far side sees the proxy's address, not this machine's. The stream is left with a read timeout.
+///
+/// # Errors
+/// If the proxy is not there, is not one, or does not reach `to`.
+pub fn proxied(proxy: &str, to: &str) -> io::Result<TcpStream> {
+    let (host, port) = to.rsplit_once(':').ok_or(ErrorKind::InvalidInput)?;
+    let (host, port) = (host.trim_matches(['[', ']']), port.parse::<u16>().map_err(|_| ErrorKind::InvalidInput)?);
+    let len = u8::try_from(host.len()).ok().filter(|len| *len > 0).ok_or(ErrorKind::InvalidInput)?;
+    let mut stream = TcpStream::connect(proxy)?;
+    stream.set_read_timeout(Some(PROXIED))?;
+    // Version 5, and one way to sign in, which is not to.
+    let mut agreed = [0; 2];
+    stream.write_all(&[5, 1, 0])?;
+    stream.read_exact(&mut agreed)?;
+    // Connect to the name that follows.
+    let mut answer = [0; 5];
+    stream.write_all(&[&[5, 1, 0, 3, len][..], host.as_bytes(), &port.to_be_bytes()].concat())?;
+    stream.read_exact(&mut answer)?;
+    let ([5, 0], [5, 0, _, kind, first]) = (agreed, answer) else { return Err(ErrorKind::ConnectionRefused.into()) };
+    // The address the proxy connected from follows, and its port: read past them.
+    let rest = match kind {
+        1 => 3,
+        4 => 15,
+        3 => usize::from(first),
+        _ => return Err(ErrorKind::InvalidData.into()),
+    };
+    stream.read_exact(&mut vec![0; rest + 2])?;
+    Ok(stream)
 }
 
 #[cfg(test)]

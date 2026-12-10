@@ -67,6 +67,33 @@ checked by a second that had never seen their proofs. `--mergers`, after `--merg
 of yours, each running `merger <address>` (build it with `-p node`): a merger works for anyone who reaches its
 address, so keep it on your own network.
 
+## Over Tor
+
+Tor hides where a node or a wallet is. Run Tor yourself (the Tor expert bundle or Tor Browser's `tor`); its
+SOCKS proxy listens on `127.0.0.1:9050` (Tor Browser's on `9150`).
+
+```
+node chain 127.0.0.1:18444 --tor 127.0.0.1:9050 abcdefgh.onion:18444
+wallet --tor 127.0.0.1:9050 balance my.store abcdefgh.onion:18444 < my.words
+```
+
+- `--tor <proxy>` comes first after the address (node) or before the command (wallet). Every link the program
+  makes then goes by the proxy. A peer or node may be named by an onion address or an ordinary one; the name
+  is handed to Tor, never looked up on your machine. If the proxy is not running the link fails: nothing is
+  sent outside Tor.
+- A node behind Tor tells no peer where it listens and records no place for a peer.
+- To take connections, make an onion service in Tor's `torrc` and listen only on this machine:
+
+  ```
+  HiddenServiceDir C:	or\coin
+  HiddenServicePort 18444 127.0.0.1:18444
+  ```
+
+  Tor writes the onion address in `C:	or\coin\hostname`. Give that address to the nodes that should join you.
+- Not built: nodes telling each other of onion addresses (name your peers by hand), Dandelion++, I2P, and
+  padding (the sizes of messages show). **Not yet run against Tor itself**: tested with a stand-in proxy that
+  speaks the same protocol, since Tor is not on the PC it was written on.
+
 ## Wallet commands
 
 `<store>` is a file the wallet keeps its view of the chain in (made if it is not there). `<node>` is a node's

@@ -48,13 +48,16 @@ pub struct Sumchecks {
     pub bound: usize,
     /// The words of the zerocheck's header and of the linear check's.
     pub headers: [usize; 2],
+    /// Whether the proof is a hidden one: a mask follows, and takes what the zerocheck leaves of its claim.
+    /// Without one the zerocheck leaves nothing.
+    pub masked: bool,
 }
 
 /// The runs: each piece's, then the two joining hashes' permutations and messages.
 pub(super) struct Runs {
     zerocheck: zerocheck::Runs,
     lincheck: lincheck::Runs,
-    mask: mask::Runs,
+    mask: Option<mask::Runs>,
     pieces: Run,
     held: [Run; 2],
 }
@@ -115,7 +118,7 @@ impl Sumchecks {
         Runs {
             zerocheck: self.zerocheck().take(layout),
             lincheck: self.lincheck().take(layout),
-            mask: self.mask().take(layout),
+            mask: self.masked.then(|| self.mask().take(layout)),
             pieces: layout.take("keccak", KeccakRounds::circuit, PIECES * blocks),
             held: [0, 1].map(|at| layout.take("hold", Hold::circuit, sponge::held(&bytes[at]))),
         }
@@ -172,7 +175,10 @@ impl Sumchecks {
             headers: [joins[0].1[1].clone(), joins[1].1[2].clone()],
             zerocheck: self.zerocheck().words_at(layout, circuit, &runs.zerocheck),
             lincheck: self.lincheck().words_at(layout, circuit, &runs.lincheck),
-            mask: self.mask().words_at(layout, circuit, &runs.mask),
+            mask: runs
+                .mask
+                .as_ref()
+                .map(|runs| self.mask().words_at(layout, circuit, runs)),
         };
         (words, joins)
     }
@@ -226,7 +232,9 @@ impl Sumchecks {
             self.lincheck()
                 .links_at(layout, circuit, &runs.lincheck, slot),
         );
-        links.extend(self.mask().links_at(layout, circuit, &runs.mask, slot));
+        if let Some(runs) = &runs.mask {
+            links.extend(self.mask().links_at(layout, circuit, runs, slot));
+        }
         for at in 0..2 {
             links.extend(sponge::links_kept(
                 &Self::kept(&pieces, &held, &bytes, at),
@@ -243,7 +251,7 @@ impl Sumchecks {
             );
         };
         let list = |of: &Range<usize>| of.clone().collect::<Vec<_>>();
-        let (zero, linear, mask) = (&free.zerocheck, &free.lincheck, &free.mask);
+        let (zero, linear) = (&free.zerocheck, &free.lincheck);
         // The zerocheck starts from the first join; the second takes the state it ends in, its evaluations
         // twice and its point between, the skip challenge then the rounds' from the last; the linear check
         // starts from it.
@@ -267,11 +275,16 @@ impl Sumchecks {
             &list(&(joins[1].0..joins[1].0 + DIGEST)),
             &list(&linear.start),
         );
-        // The mask starts where the linear check ends, from what the zerocheck leaves.
-        same(&list(&linear.end), &list(&mask.start[0]));
-        same(&list(&zero.left), &list(&mask.start[1]));
-        for (of, weight) in zero.weights.iter().zip(&mask.weights) {
-            same(&list(of), &list(weight));
+        // The mask starts where the linear check ends, from what the zerocheck leaves; with no mask it
+        // leaves nothing.
+        if let Some(mask) = &free.mask {
+            same(&list(&linear.end), &list(&mask.start[0]));
+            same(&list(&zero.left), &list(&mask.start[1]));
+            for (of, weight) in zero.weights.iter().zip(&mask.weights) {
+                same(&list(of), &list(weight));
+            }
+        } else {
+            links.extend(zero.left.clone().map(|word| Link::fixed((slot, word), 0)));
         }
         links
     }
@@ -349,10 +362,8 @@ impl Sumchecks {
                 slices: given.slices,
             },
         );
-        let mask = self.mask().fill(
-            &runs.mask,
-            filled,
-            &mask::Given {
+        let mask = runs.mask.as_ref().map(|runs| {
+            let given = mask::Given {
                 state: linear.state,
                 claim: zero.left,
                 weights: &zero.weights,
@@ -360,8 +371,9 @@ impl Sumchecks {
                 first: given.mask_first,
                 rounds: given.mask,
                 value: given.value,
-            },
-        );
+            };
+            self.mask().fill(runs, filled, &given)
+        });
         filled.put_all(runs.pieces, &pieces);
         filled.put_all(runs.held[0], &holders[0]);
         filled.put_all(runs.held[1], &holders[1]);
@@ -384,8 +396,8 @@ pub struct Words {
     pub zerocheck: zerocheck::Words,
     /// The linear check's.
     pub lincheck: lincheck::Words,
-    /// The mask's.
-    pub mask: mask::Words,
+    /// The mask's, of a hidden proof.
+    pub mask: Option<mask::Words>,
 }
 
 /// What a hidden proof carries before its opening, with what its transcript binds first.
@@ -424,6 +436,6 @@ pub struct Ran {
     pub zerocheck: zerocheck::Ran,
     /// The linear check's.
     pub lincheck: lincheck::Ran,
-    /// The mask's.
-    pub mask: mask::Ran,
+    /// The mask's, of a hidden proof.
+    pub mask: Option<mask::Ran>,
 }

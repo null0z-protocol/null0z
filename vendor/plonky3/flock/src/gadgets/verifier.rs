@@ -32,7 +32,7 @@ use crate::lincheck::Settling;
 use crate::wiring::Link;
 use crate::{Challenge, Witness};
 
-/// The claims opened.
+/// The claims a hidden proof opens.
 const CLAIMS: usize = 3;
 
 /// The bits of a word.
@@ -71,7 +71,7 @@ impl Verifier {
     /// The lead: it binds the mask's last state and its value first.
     fn lead(&self) -> Lead {
         Lead {
-            bound: DIGEST + LIMBS,
+            bound: DIGEST + if self.sumchecks.masked { LIMBS } else { 0 },
             headers: self.headers,
             claims: self.opening.claims.iter().map(Vec::len).collect(),
         }
@@ -96,8 +96,8 @@ impl Verifier {
     pub(super) fn take_in(&self, layout: &mut Layout) -> Runs {
         assert_eq!(
             self.opening.claims.len(),
-            CLAIMS,
-            "the linear check's claim, the cover's and the mask's"
+            if self.sumchecks.masked { CLAIMS } else { 1 },
+            "the linear check's claim, and a hidden proof's cover's and mask's"
         );
         Runs {
             sumchecks: self.sumchecks.take(layout),
@@ -185,8 +185,12 @@ impl Verifier {
         let outer = sums.zerocheck.challenges.iter().rev().take(instances);
         // The lead starts from the mask's last state and its value; the opening from the lead's last state,
         // under the root bound first, with the lead's batching point and challenge.
-        equal(&mut links, &lead.bound[..DIGEST], &mask.end);
-        equal(&mut links, &lead.bound[DIGEST..], &mask.value);
+        if let Some(mask) = mask {
+            equal(&mut links, &lead.bound[..DIGEST], &mask.end);
+            equal(&mut links, &lead.bound[DIGEST..], &mask.value);
+        } else {
+            equal(&mut links, &lead.bound, &linear.end);
+        }
         same(&mut links, &lead.end, &opening.start[0]);
         equal(
             &mut links,
@@ -198,15 +202,15 @@ impl Verifier {
             same(&mut links, drawn, taken);
         }
         // Each claim: its free coordinates, the value there, and whether a word's bits weigh as the basis.
-        let own = [
-            (
-                outer.chain(&linear.challenges).collect::<Vec<_>>(),
-                &linear.value,
-                true,
-            ),
-            (mask.cover.iter().collect(), &mask.messages[0][0], false),
-            (mask.challenges.iter().rev().collect(), &mask.value, false),
-        ];
+        let mut own = alloc::vec![(
+            outer.chain(&linear.challenges).collect::<Vec<_>>(),
+            &linear.value,
+            true,
+        )];
+        if let Some(mask) = mask {
+            own.push((mask.cover.iter().collect(), &mask.messages[0][0], false));
+            own.push((mask.challenges.iter().rev().collect(), &mask.value, false));
+        }
         let claims = lead
             .claims
             .iter()
@@ -363,20 +367,22 @@ impl Verifier {
         let reversed = |of: &[[u64; LIMBS]]| of.iter().rev().copied().collect::<Vec<_>>();
         let word: Vec<[u64; LIMBS]> = (0..WORD).map(|bit| [1 << bit, 0, 0, 0, 0]).collect();
         let instances = self.opening.claims[0].len() - linear.challenges.len();
-        let free = [
+        let mut free = alloc::vec![
             [
                 &reversed(&sums.zerocheck.challenges)[..instances],
                 &linear.challenges[..],
             ]
-            .concat(),
-            mask.cover.clone(),
-            mask.point.clone(),
+            .concat()
         ];
+        free.extend(
+            mask.iter()
+                .flat_map(|mask| [mask.cover.clone(), mask.point.clone()]),
+        );
         let points: Vec<Vec<[u64; LIMBS]>> = (self.opening.claims.iter().zip(&free))
             .map(|(shape, free)| spread(shape, free))
             .collect();
         let low = [&linear.basis, &word, &word];
-        let claims: Vec<claims::Given<'_>> = (0..CLAIMS)
+        let claims: Vec<claims::Given<'_>> = (0..free.len())
             .map(|claim| {
                 (
                     &points[claim][..],
@@ -385,11 +391,12 @@ impl Verifier {
                 )
             })
             .collect();
-        let bound: Vec<u64> = mask
-            .state
-            .into_iter()
-            .chain(given.sumchecks.value)
-            .collect();
+        let bound: Vec<u64> = mask.as_ref().map_or(linear.state.to_vec(), |mask| {
+            mask.state
+                .into_iter()
+                .chain(given.sumchecks.value)
+                .collect()
+        });
         let led = self.lead().fill(
             &runs.lead,
             filled,

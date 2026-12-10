@@ -1839,3 +1839,39 @@ What follows for a block: on one machine a flat merge takes five to six seconds 
 are about half an hour, six block times. A block of hundreds needs the merging shared between machines
 and a merge of merges, whose proof is not a hidden one (no mask, links over a block, one claim opened) and
 is of a 2^30-bit witness and more: its verifier is a variant of this one and is the next piece.
+
+### A merge of a merge (2026-12-10)
+
+A merge's own proof is not a hidden one: it has links over a block, no mask, and one claim opened. Its
+verifier is the same pieces with three differences, now a flag of the shape (`Sumchecks::masked`):
+
+- the zerocheck must leave nothing of its claim (the words are linked to zero) where a hidden proof's
+  mask took what it left;
+- the linear check draws coordinates for the links, which a payment-sized test never did;
+- the lead binds the linear check's last state alone, and one claim goes to the opening.
+
+`hidden`'s test `the_verifiers_circuit_checks_a_proof_with_links_and_no_mask` runs it on a real proof with
+links (chained multiplications over blocks of 32): the opening closes on the claim, the links and the pins
+hold, another target breaks them.
+
+At size, in the ignored test with `FLOCK_AGAIN` (the block the second merge is dealt over):
+
+| Merged | Its witness | Circuit | Proved | Checked | Proof | Its settling |
+|---|---|---|---|---|---|---|
+| a merge of one payment | 2^30 bits | 2^30 bits | 4.2 s | 0.11 s | 473 kB | 0.11 s |
+| a merge of two payments | 2^31 bits | 2^30 bits | 4.2 s | 0.11 s | 472 kB | 0.23 s |
+
+So the tree closes: a merge costs the same to merge again whatever it stands for, about the cost of one
+payment, and the proof stays 472 kB. A node of two children is the 9.3 s measured for two proofs.
+
+From these, not measured as a whole: about nine seconds of one machine for each payment in a tree of
+twos, so 300 payments in a block time take about ten machines, and nine levels of nine seconds each.
+
+**What is not solved: the settlings.** Who checks a node must hold the child's free words to the child's
+statement, headers and settling, and check the settling against the child's circuit and links
+(`Settling::holds`: 0.11 to 0.23 s) with the child's wiring made (seconds today). The child's wiring holds
+the pins of its own children, so its digest is its own. Done by the block's checker for every node of
+the tree this is minutes a block, which defeats the merge. The way through is in the library already and
+not yet joined: every merge node has the same links, so their weights' claims fold into one
+(`Wiring::fold`), the pins' constants likewise (`fold_constants`), and the folded claim is carried up and
+weighed once at the top.

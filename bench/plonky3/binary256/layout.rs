@@ -81,21 +81,34 @@ impl Layout {
             .collect()
     }
 
+    /// The kind, the copy and the word in it that a word of the circuit is, for every word asked: for a test to
+    /// say what a link joins.
     #[cfg(test)]
-    pub(super) fn named(&self, circuit: &Circuit, word: usize) -> (String, usize, usize) {
+    pub(super) fn named(&self, circuit: &Circuit, words: &[usize]) -> Vec<(String, usize, usize)> {
         let place = self.order().1;
-        for (kind, (name, of, copies)) in self.0.iter().enumerate() {
-            let (part, words) = (&circuit.parts()[place[kind]], 1usize << (of.k_log() - 6));
-            let first = part.word(0, 0);
-            if (first..first + (words << part.log_copies())).contains(&word) {
-                return (
-                    alloc::format!("{name} ({copies} copies)"),
-                    (word - first) / words,
-                    (word - first) % words,
-                );
-            }
-        }
-        (String::new(), 0, 0)
+        let spans: Vec<(usize, usize, usize)> = (0..self.0.len())
+            .map(|kind| {
+                let part = &circuit.parts()[place[kind]];
+                (
+                    part.word(0, 0),
+                    1usize << (self.0[kind].1.k_log() - 6),
+                    part.log_copies(),
+                )
+            })
+            .collect();
+        let each = words.iter().map(|&word| {
+            let within = |&(first, words, log): &(usize, usize, usize)| {
+                (first..first + (words << log)).contains(&word)
+            };
+            let kind = spans.iter().position(within).expect("a word of a kind");
+            let (first, words, _) = spans[kind];
+            (
+                self.0[kind].0.clone(),
+                (word - first) / words,
+                (word - first) % words,
+            )
+        });
+        each.collect()
     }
 
     /// The part of `circuit`, which is this layout's, that starts at a run.

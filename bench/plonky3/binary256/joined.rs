@@ -363,14 +363,15 @@ impl Opening {
         self.take().0.kinds()
     }
 
-    /// The kind, the copy and the word in it that a word of the circuit is: for a failing test to say.
+    /// The kind, the copy and the word in it that each word of the circuit is: for a test to say what a link
+    /// joins.
     #[cfg(test)]
     pub(super) fn named(
         &self,
         circuit: &Circuit,
-        word: usize,
-    ) -> (alloc::string::String, usize, usize) {
-        self.take().0.named(circuit, word)
+        words: &[usize],
+    ) -> Vec<(alloc::string::String, usize, usize)> {
+        self.take().0.named(circuit, words)
     }
 
     /// What the opening comes to, without its witness.

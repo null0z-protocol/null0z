@@ -4149,10 +4149,10 @@ index 0000000..a307715
 +}
 diff --git a/flock/src/gadgets/joined.rs b/flock/src/gadgets/joined.rs
 new file mode 100644
-index 0000000..4494bb5
+index 0000000..60c9ebb
 --- /dev/null
 +++ b/flock/src/gadgets/joined.rs
-@@ -0,0 +1,495 @@
+@@ -0,0 +1,496 @@
 +//! An opening whole, as who checks it runs it (`WhirVerifier::replay`), in one circuit (the coin's
 +//! `docs/recursion.md`, "The opening joined").
 +//!
@@ -4518,14 +4518,15 @@ index 0000000..4494bb5
 +        self.take().0.kinds()
 +    }
 +
-+    /// The kind, the copy and the word in it that a word of the circuit is: for a failing test to say.
++    /// The kind, the copy and the word in it that each word of the circuit is: for a test to say what a link
++    /// joins.
 +    #[cfg(test)]
 +    pub(super) fn named(
 +        &self,
 +        circuit: &Circuit,
-+        word: usize,
-+    ) -> (alloc::string::String, usize, usize) {
-+        self.take().0.named(circuit, word)
++        words: &[usize],
++    ) -> Vec<(alloc::string::String, usize, usize)> {
++        self.take().0.named(circuit, words)
 +    }
 +
 +    /// What the opening comes to, without its witness.
@@ -4835,10 +4836,10 @@ index 0000000..8960c23
 +}
 diff --git a/flock/src/gadgets/layout.rs b/flock/src/gadgets/layout.rs
 new file mode 100644
-index 0000000..3127551
+index 0000000..0c54b2d
 --- /dev/null
 +++ b/flock/src/gadgets/layout.rs
-@@ -0,0 +1,314 @@
+@@ -0,0 +1,327 @@
 +//! Gadgets joined in one circuit: each takes a run of copies of the kinds it needs, a kind shared by all that
 +//! use it (the coin's `docs/recursion.md`, "One layout for the opening").
 +//!
@@ -4922,21 +4923,34 @@ index 0000000..3127551
 +            .collect()
 +    }
 +
++    /// The kind, the copy and the word in it that a word of the circuit is, for every word asked: for a test to
++    /// say what a link joins.
 +    #[cfg(test)]
-+    pub(super) fn named(&self, circuit: &Circuit, word: usize) -> (String, usize, usize) {
++    pub(super) fn named(&self, circuit: &Circuit, words: &[usize]) -> Vec<(String, usize, usize)> {
 +        let place = self.order().1;
-+        for (kind, (name, of, copies)) in self.0.iter().enumerate() {
-+            let (part, words) = (&circuit.parts()[place[kind]], 1usize << (of.k_log() - 6));
-+            let first = part.word(0, 0);
-+            if (first..first + (words << part.log_copies())).contains(&word) {
-+                return (
-+                    alloc::format!("{name} ({copies} copies)"),
-+                    (word - first) / words,
-+                    (word - first) % words,
-+                );
-+            }
-+        }
-+        (String::new(), 0, 0)
++        let spans: Vec<(usize, usize, usize)> = (0..self.0.len())
++            .map(|kind| {
++                let part = &circuit.parts()[place[kind]];
++                (
++                    part.word(0, 0),
++                    1usize << (self.0[kind].1.k_log() - 6),
++                    part.log_copies(),
++                )
++            })
++            .collect();
++        let each = words.iter().map(|&word| {
++            let within = |&(first, words, log): &(usize, usize, usize)| {
++                (first..first + (words << log)).contains(&word)
++            };
++            let kind = spans.iter().position(within).expect("a word of a kind");
++            let (first, words, _) = spans[kind];
++            (
++                self.0[kind].0.clone(),
++                (word - first) / words,
++                (word - first) % words,
++            )
++        });
++        each.collect()
 +    }
 +
 +    /// The part of `circuit`, which is this layout's, that starts at a run.
@@ -11481,7 +11495,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..2d43c48 100644
+index 559d41f..856675c 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11585,7 +11599,7 @@ index 559d41f..2d43c48 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3835 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3923 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15337,10 +15351,10 @@ index 559d41f..2d43c48 100644
 +        if let Some(crate::wiring::WiringError::Broken { link, .. }) = broken {
 +            let whole = fixed(start);
 +            let words = &whole.links()[link].words;
-+            let named: Vec<_> = words
-+                .iter()
-+                .map(|&(_, word)| joined.named(&circuit, word))
-+                .collect();
++            let named = joined.named(
++                &circuit,
++                &words.iter().map(|&(_, word)| word).collect::<Vec<_>>(),
++            );
 +            let placed = dealt.map_or(&whole, |dealt| dealt).links()[link].clone();
 +            let words_in = z.len() >> dealt.map_or(0, Wiring::log_block);
 +            let held: Vec<u64> = placed
@@ -15378,6 +15392,58 @@ index 559d41f..2d43c48 100644
 +            );
 +        }
 +    }
++    if !whole {
++        // The links by shape, a shape being the kinds and words joined; and a shape's runs, a run being links
++        // whose copies step alike from one to the next.
++        use std::collections::BTreeMap;
++        let wiring = fixed(start);
++        let flat: Vec<usize> = wiring
++            .links()
++            .iter()
++            .flat_map(|link| link.words.iter().map(|&(_, word)| word))
++            .collect();
++        let mut all = joined.named(&circuit, &flat).into_iter();
++        let mut shapes: BTreeMap<Vec<(std::string::String, usize)>, Vec<Vec<isize>>> =
++            BTreeMap::new();
++        for link in wiring.links() {
++            let named: Vec<_> = all.by_ref().take(link.words.len()).collect();
++            let shape = named
++                .iter()
++                .map(|(name, _, word)| (name.clone(), *word))
++                .collect();
++            shapes
++                .entry(shape)
++                .or_default()
++                .push(named.iter().map(|&(_, copy, _)| copy as isize).collect());
++        }
++        // By the kinds joined: links, shapes, runs.
++        let mut joins: BTreeMap<Vec<std::string::String>, [usize; 3]> = BTreeMap::new();
++        for (shape, copies) in &mut shapes {
++            copies.sort_unstable();
++            let step = |pair: &[Vec<isize>]| -> Vec<isize> {
++                pair[1]
++                    .iter()
++                    .zip(&pair[0])
++                    .map(|(to, from)| to - from)
++                    .collect()
++            };
++            let steps: Vec<Vec<isize>> = copies.windows(2).map(step).collect();
++            let runs = 1 + steps.windows(2).filter(|pair| pair[0] != pair[1]).count();
++            let entry = joins
++                .entry(shape.iter().map(|(name, _)| name.clone()).collect())
++                .or_default();
++            *entry = [entry[0] + copies.len(), entry[1] + 1, entry[2] + runs];
++        }
++        let total = joins.values().fold([0; 3], |sum, of| {
++            [sum[0] + of[0], sum[1] + of[1], sum[2] + of[2]]
++        });
++        std::eprintln!("LINKS {total:?} links, shapes, runs");
++        let mut most: Vec<_> = joins.iter().collect();
++        most.sort_unstable_by_key(|(_, of)| core::cmp::Reverse(of[0]));
++        for (kinds, of) in most.iter().take(45) {
++            std::eprintln!("LINKS {of:>8?} {kinds:?}");
++        }
++    }
 +    // The same circuit dealt over a block of small instances, which is what the prover can take: the same
 +    // links, across the instances; proved and checked.
 +    let dealt = joined.dealt(log_block);
@@ -15401,7 +15467,43 @@ index 559d41f..2d43c48 100644
 +        crate::prove_wired(&config, &block, &public, &wiring, small, &mut sponge()).unwrap();
 +    let proved = clock.elapsed();
 +    crate::verify_wired(&config, &block, &public, &wiring, &merged, &mut sponge()).unwrap();
-+    (shapes, sizes, [proved, clock.elapsed() - proved])
++    let times = [proved, clock.elapsed() - proved];
++    if !whole {
++        // Two claims of this wiring's weight folded into one, and the one weighed.
++        use crate::wiring::fold::WiringClaim;
++        let mut coordinates = |n: usize| {
++            (0..n)
++                .map(|_| Poly320::new(rng.random::<[u64; LIMBS]>().map(Poly64::new)))
++                .collect::<Vec<_>>()
++        };
++        let count = wiring.links().len().next_power_of_two().ilog2() as usize;
++        let width = dealt.log_block() + dealt.circuit().k_log() - 6;
++        let mut claims: Vec<WiringClaim> = (0..2)
++            .map(|_| WiringClaim {
++                links: coordinates(count),
++                words: coordinates(width),
++                value: Poly320::ZERO,
++            })
++            .collect();
++        let clock = std::time::Instant::now();
++        for claim in &mut claims {
++            claim.value = wiring.weight(claim);
++        }
++        let weighed = clock.elapsed();
++        let (proof, one) = wiring.fold(&block, &claims, &mut sponge());
++        let folded = clock.elapsed() - weighed;
++        assert_eq!(
++            Wiring::folded(&claims, &proof, &mut sponge()),
++            Ok(one.clone())
++        );
++        let replayed = clock.elapsed() - weighed - folded;
++        assert!(wiring.holds(&one));
++        std::eprintln!(
++            "FOLD two weighed in {weighed:?}, folded in {folded:?}, the fold checked in {replayed:?}, rounds {}",
++            proof.rounds.len()
++        );
++    }
++    (shapes, sizes, times)
 +}
 +
 +#[test]
@@ -16772,7 +16874,7 @@ index 0000000..3f5cedf
 +    }
 +}
 diff --git a/flock/src/lincheck/mod.rs b/flock/src/lincheck/mod.rs
-index a909027..2c4cc84 100644
+index a909027..9545834 100644
 --- a/flock/src/lincheck/mod.rs
 +++ b/flock/src/lincheck/mod.rs
 @@ -2,7 +2,7 @@
@@ -16797,13 +16899,14 @@ index a909027..2c4cc84 100644
  mod transcript;
  mod verifier;
  
-@@ -24,11 +26,13 @@ use p3_challenger::fs::TranscriptError;
+@@ -24,11 +26,14 @@ use p3_challenger::fs::TranscriptError;
  use serde::{Deserialize, Serialize};
  use thiserror::Error;
  
 -pub use self::prover::{prove, prove_folded};
 -pub use self::verifier::verify;
 +pub use self::prover::{prove, prove_bits, prove_folded};
++pub(crate) use self::sumcheck::ProductSumcheck;
 +pub(crate) use self::verifier::eq_at;
 +pub use self::verifier::{Settling, reduce, verify};
  use crate::point::{QuirkyClaim, QuirkyPoint};
@@ -16813,7 +16916,7 @@ index a909027..2c4cc84 100644
  use crate::{Batch, Challenge};
  
  /// Every prover message of one lincheck.
-@@ -74,6 +78,9 @@ pub enum LincheckError {
+@@ -74,6 +79,9 @@ pub enum LincheckError {
      /// The public words do not fit the batch.
      #[error(transparent)]
      Ports(#[from] PortsError),
@@ -16823,7 +16926,7 @@ index a909027..2c4cc84 100644
      /// The sumcheck's final value is not the circuit's terms at its point.
      #[error("the sumcheck's final claim does not match the circuit")]
      FinalCheck,
-@@ -99,7 +106,7 @@ fn split_point<'p>(
+@@ -99,7 +107,7 @@ fn split_point<'p>(
  }
  
  /// The claim the slices leave: their interpolant at a fresh skip coordinate, at the instance and sumcheck coordinates.
@@ -18804,12 +18907,325 @@ index c7aaa80..c4987ee 100644
 +fn diff(after: [u64; 2], before: [u64; 2]) -> [u64; 2] {
 +    [after[0] - before[0], after[1] - before[1]]
 +}
+diff --git a/flock/src/wiring/fold.rs b/flock/src/wiring/fold.rs
+new file mode 100644
+index 0000000..ce8f52c
+--- /dev/null
++++ b/flock/src/wiring/fold.rs
+@@ -0,0 +1,307 @@
++//! Claims of a wiring's weight at a point, folded into one.
++//!
++//! Whoever checks a wired proof weighs the wiring at a point: a product or three for every link. For a node
++//! that is nothing; inside a merge, which checks a proof in a circuit, it would be the dearest thing done. So
++//! a merge takes the weight as given and hands the claim on, and since the wiring is fixed by the circuit's
++//! shape, claims of it fold: claims `W(l_k, w_k) = v_k` become one by the sumcheck of
++//!
++//! ```text
++//!     sum_y W(y) sum_k c^k eq((l_k, w_k), y)        W(l, w) = sum_links eq(l, link) sum_(word of link) eq(w, word)
++//! ```
++//!
++//! over the links' variables and then the words'. Whoever ends the chain weighs the wiring once.
++
++use alloc::vec::Vec;
++
++use p3_challenger::{CanObserve, CanSample};
++use p3_field::{BasedVectorSpace, PrimeCharacteristicRing};
++use p3_maybe_rayon::prelude::*;
++use p3_multilinear_util::poly::Poly;
++use p3_sumcheck::lagrange::extrapolate_01inf;
++use thiserror::Error;
++
++use super::Wiring;
++use crate::lincheck::ProductSumcheck;
++use crate::{Batch, Challenge, Val};
++
++/// The wiring's weight at a point: the links' coordinates, a block's words' coordinates, and the weight.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct WiringClaim {
++    /// The links' coordinates.
++    pub links: Vec<Challenge>,
++    /// The coordinates of a block's words: the slot's, then the word's in an instance.
++    pub words: Vec<Challenge>,
++    /// The weight claimed.
++    pub value: Challenge,
++}
++
++/// The rounds of a fold, each `(q(0), q(inf))`, and the weight claimed where they end.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct FoldProof {
++    /// A round's message, the links' variables first.
++    pub rounds: Vec<[Challenge; 2]>,
++    /// The wiring's weight where the rounds end.
++    pub value: Challenge,
++}
++
++/// Why a fold is refused.
++#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
++pub enum FoldError {
++    /// The claims are none, or not all of one wiring's width, or the rounds are not one a variable.
++    #[error("claims or rounds of the wrong shape")]
++    Shape,
++    /// The rounds do not end on the claims' weights times the weight claimed.
++    #[error("the rounds do not end on the weight claimed")]
++    Sum,
++}
++
++/// Bind the claims and draw the challenge that weighs them; each claim's weight.
++fn weigh<C: CanObserve<Val> + CanSample<Val>>(
++    claims: &[WiringClaim],
++    challenger: &mut C,
++) -> Vec<Challenge> {
++    for claim in claims {
++        let bound = claim.links.iter().chain(&claim.words).chain([&claim.value]);
++        bound.for_each(|element| challenger.observe_slice(element.as_basis_coefficients_slice()));
++    }
++    let c = draw(challenger);
++    c.powers().take(claims.len()).collect()
++}
++
++/// A challenge drawn.
++fn draw<C: CanSample<Val>>(challenger: &mut C) -> Challenge {
++    Challenge::from_basis_coefficients_fn(|_| challenger.sample())
++}
++
++/// A round's message bound and its challenge drawn.
++fn round<C: CanObserve<Val> + CanSample<Val>>(
++    message: [Challenge; 2],
++    challenger: &mut C,
++) -> Challenge {
++    message
++        .iter()
++        .for_each(|element| challenger.observe_slice(element.as_basis_coefficients_slice()));
++    draw(challenger)
++}
++
++impl Wiring {
++    /// The wiring's weight at a claim's point.
++    #[must_use]
++    pub fn weight(&self, claim: &WiringClaim) -> Challenge {
++        let links = Poly::new_from_point(&claim.links, Challenge::ONE);
++        self.evaluate(links.as_slice(), &claim.words)
++    }
++
++    /// Whether the wiring weighs what a claim says.
++    #[must_use]
++    pub fn holds(&self, claim: &WiringClaim) -> bool {
++        self.weight(claim) == claim.value
++    }
++
++    /// Fold true claims of this wiring into one.
++    ///
++    /// # Panics
++    ///
++    /// There is no claim, or a claim is not of the wiring's width in the batch.
++    pub fn fold<C>(
++        &self,
++        batch: &Batch<'_>,
++        claims: &[WiringClaim],
++        challenger: &mut C,
++    ) -> (FoldProof, WiringClaim)
++    where
++        C: CanObserve<Val> + CanSample<Val>,
++    {
++        let weights = weigh(claims, challenger);
++        // Over the links: each claim's `eq` at the links against what it weighs each link's words.
++        let mut over: Vec<ProductSumcheck> = (claims.iter().zip(&weights))
++            .map(|(claim, &weight)| {
++                let eq = Poly::new_from_point(&claim.links, weight)
++                    .as_slice()
++                    .to_vec();
++                let mut weighed = self.link_weights(&claim.words);
++                weighed.resize(eq.len(), Challenge::ZERO);
++                ProductSumcheck::new(eq, weighed)
++            })
++            .collect();
++        let mut running: Challenge = claims
++            .iter()
++            .zip(&weights)
++            .map(|(claim, &weight)| weight * claim.value)
++            .sum();
++        let (mut rounds, mut links) = (Vec::new(), Vec::new());
++        let mut step =
++            |(q1, q_inf): (Challenge, Challenge), running: &mut Challenge, challenger: &mut C| {
++                let q0 = *running + q1;
++                rounds.push([q0, q_inf]);
++                let r = round([q0, q_inf], challenger);
++                *running = extrapolate_01inf(q0, q1, q_inf, r);
++                r
++            };
++        for _ in 0..claims[0].links.len() {
++            let sum = over
++                .iter()
++                .map(ProductSumcheck::round)
++                .fold((Challenge::ZERO, Challenge::ZERO), |sum, of| {
++                    (sum.0 + of.0, sum.1 + of.1)
++                });
++            let r = step(sum, &mut running, challenger);
++            over.iter_mut().for_each(|table| table.bind(r));
++            links.push(r);
++        }
++        // Over the words: the claims' `eq` at the words, by their `eq` at the links' point, against each word's
++        // weight from the links at that point.
++        let mut by = Challenge::zero_vec(self.instance_words(batch) << self.log_block);
++        for (claim, table) in claims.iter().zip(&over) {
++            let eq = Poly::new_from_point(&claim.words, table.weights()[0]);
++            by.par_iter_mut()
++                .zip(eq.as_slice().par_iter())
++                .for_each(|(sum, &of)| *sum += of);
++        }
++        let mut table = ProductSumcheck::new(by, self.word_weights(batch, &links, Challenge::ONE));
++        let mut words = Vec::new();
++        for at in 0..claims[0].words.len() {
++            let r = step(table.round(), &mut running, challenger);
++            if at + 1 < claims[0].words.len() {
++                table.bind(r);
++            } else {
++                table.bind_last(r);
++            }
++            words.push(r);
++        }
++        let value = table.into_z()[0];
++        (
++            FoldProof { rounds, value },
++            WiringClaim {
++                links,
++                words,
++                value,
++            },
++        )
++    }
++
++    /// The one claim a fold leaves of the claims given: true if they are, and if any is false, false but
++    /// with negligible chance.
++    ///
++    /// # Errors
++    ///
++    /// The shapes disagree, or the rounds do not end on the weight claimed.
++    pub fn folded<C>(
++        claims: &[WiringClaim],
++        proof: &FoldProof,
++        challenger: &mut C,
++    ) -> Result<WiringClaim, FoldError>
++    where
++        C: CanObserve<Val> + CanSample<Val>,
++    {
++        let first = claims.first().ok_or(FoldError::Shape)?;
++        let (links, words) = (first.links.len(), first.words.len());
++        let alike = claims
++            .iter()
++            .all(|claim| claim.links.len() == links && claim.words.len() == words);
++        if !alike || proof.rounds.len() != links + words {
++            return Err(FoldError::Shape);
++        }
++        let weights = weigh(claims, challenger);
++        let mut running: Challenge = claims
++            .iter()
++            .zip(&weights)
++            .map(|(claim, &weight)| weight * claim.value)
++            .sum();
++        let mut point = Vec::with_capacity(links + words);
++        for &[q0, q_inf] in &proof.rounds {
++            let r = round([q0, q_inf], challenger);
++            running = extrapolate_01inf(q0, running + q0, q_inf, r);
++            point.push(r);
++        }
++        let eq = |to: &[Challenge], at: &[Challenge]| -> Challenge {
++            to.iter()
++                .zip(at)
++                .map(|(&x, &y)| x * y + (Challenge::ONE + x) * (Challenge::ONE + y))
++                .product()
++        };
++        let at = |claim: &WiringClaim| {
++            eq(&claim.links, &point[..links]) * eq(&claim.words, &point[links..])
++        };
++        let weight: Challenge = claims
++            .iter()
++            .zip(&weights)
++            .map(|(claim, &weight)| weight * at(claim))
++            .sum();
++        if running != weight * proof.value {
++            return Err(FoldError::Sum);
++        }
++        let words = point.split_off(links);
++        Ok(WiringClaim {
++            links: point,
++            words,
++            value: proof.value,
++        })
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use rand::rngs::SmallRng;
++    use rand::{RngExt, SeedableRng};
++
++    use super::*;
++    use crate::gadgets::mul64::Mul64;
++    use crate::skip::K_SKIP;
++    use crate::wiring::Link;
++    use crate::{FlockChallenger, Gadget};
++
++    #[test]
++    fn claims_of_a_wiring_fold_into_one_that_holds() {
++        // Invariant: true claims fold to a true claim, the verifier's the prover's; a false claim among them
++        // folds to a false one or is refused.
++        let circuit = Mul64::circuit();
++        let (log_instances, log_block) = (4, 2);
++        let batch = Batch::new(&circuit, log_instances).unwrap();
++        let words = 1usize << (circuit.k_log() - K_SKIP);
++        let mut rng = SmallRng::seed_from_u64(0xF01D);
++        let links: Vec<Link> = (0..11)
++            .map(|i| Link {
++                words: (0..1 + i % 3)
++                    .map(|j| ((i + j) % (1 << log_block), (5 * i + j) % words))
++                    .collect(),
++                constant: rng.random(),
++            })
++            .collect();
++        let wiring = Wiring::new(log_block, links);
++        let sponge = || FlockChallenger::from_hasher(Vec::new(), p3_keccak::Shake256Hash);
++        let random = |rng: &mut SmallRng, n: usize| -> Vec<Challenge> {
++            (0..n).map(|_| rng.random()).collect()
++        };
++        let mut claims: Vec<WiringClaim> = (0..3)
++            .map(|_| {
++                let (links, words) = (
++                    random(&mut rng, 4),
++                    random(&mut rng, log_block + circuit.k_log() - K_SKIP),
++                );
++                let value = wiring.evaluate(
++                    Poly::new_from_point(&links, Challenge::ONE).as_slice(),
++                    &words,
++                );
++                WiringClaim {
++                    links,
++                    words,
++                    value,
++                }
++            })
++            .collect();
++        for count in 1..=3 {
++            let (proof, one) = wiring.fold(&batch, &claims[..count], &mut sponge());
++            assert_eq!(
++                Wiring::folded(&claims[..count], &proof, &mut sponge()),
++                Ok(one.clone())
++            );
++            assert!(wiring.holds(&one));
++        }
++        claims[1].value += Challenge::ONE;
++        let (proof, _) = wiring.fold(&batch, &claims, &mut sponge());
++        assert!(
++            !Wiring::folded(&claims, &proof, &mut sponge()).is_ok_and(|one| wiring.holds(&one))
++        );
++    }
++}
 diff --git a/flock/src/wiring/mod.rs b/flock/src/wiring/mod.rs
 new file mode 100644
-index 0000000..b169ffd
+index 0000000..4a8014e
 --- /dev/null
 +++ b/flock/src/wiring/mod.rs
-@@ -0,0 +1,295 @@
+@@ -0,0 +1,305 @@
 +//! Wires between the instances of a batch: words whose XOR is a constant, the same in every block of instances.
 +//!
 +//! A block is `2^log_block` consecutive instances; a link names words of its instances and the constant they XOR to.
@@ -18837,6 +19253,7 @@ index 0000000..b169ffd
 +use crate::skip::{K_SKIP, SKIP_SIZE, lagrange_weights};
 +use crate::{Batch, Challenge, Circuit};
 +
++pub mod fold;
 +#[cfg(test)]
 +mod tests;
 +
@@ -19060,10 +19477,20 @@ index 0000000..b169ffd
 +    }
 +
 +    /// The word weights' multilinear extension at a point over the block's words, `eq` the links' weights.
++    pub(crate) fn evaluate(&self, eq: &[Challenge], point: &[Challenge]) -> Challenge {
++        let weighed = self.link_weights(point);
++        weighed
++            .par_iter()
++            .zip(eq.par_iter())
++            .map(|(&of, &e)| e * of)
++            .sum()
++    }
++
++    /// What a point over the block's words weighs each link's words, summed.
 +    ///
 +    /// The point's equality table is a product of one over the slots and one over an instance's words,
 +    /// so the work is linear in the slots, the words of one instance and the links.
-+    pub(crate) fn evaluate(&self, eq: &[Challenge], point: &[Challenge]) -> Challenge {
++    pub(crate) fn link_weights(&self, point: &[Challenge]) -> Vec<Challenge> {
 +        let (slot_point, word_point) = point.split_at(self.log_block);
 +        // A word's weight is a product of one over its high bits and one over its low: two short tables
 +        // and a product a linked word, where one table over the words is a product a word of the instance.
@@ -19083,9 +19510,8 @@ index 0000000..b169ffd
 +        // A product or three a linked word: the links are many, so they are weighed by every core.
 +        self.links
 +            .par_iter()
-+            .zip(eq.par_iter())
-+            .map(|(link, &e)| e * link.words.iter().map(|&w| at(w)).sum::<Challenge>())
-+            .sum()
++            .map(|link| link.words.iter().map(|&w| at(w)).sum::<Challenge>())
++            .collect()
 +    }
 +
 +    /// What the weighed sums must add up to: each link's constant at the skip coordinate, by the link's weight.

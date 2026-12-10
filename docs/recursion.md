@@ -1313,3 +1313,42 @@ million field products, thirty times the opening's whole count of mul64. A merge
 a form that is weighed in few steps: they repeat by row and by kind, so a rule for a row's links and a
 count of rows could stand for them; or the wiring's weights committed once for a shape and opened at the
 point. Neither is built. This is to be settled before the merge tree, not after.
+
+### The links' cost to a merge above: counted, and settled by handing the claim on (2026-12-09)
+
+Counted on the spend-sized opening's wiring (the ignored test's `LINKS` lines): 2,636,748 links are 1,284
+shapes, a shape being the kinds and words joined. 1.5 million of them join one piece of a keccak
+permutation to the next. Under the numbering copies have today the shapes fall into 608,010 runs.
+
+A rule for each shape, weighed in closed form, was weighed and set aside: it needs every shape's copies
+numbered in aligned powers of two, which is the padding just removed, and even then some fifty thousand
+field products inside a merge, about what the opening's own circuit costs. A commitment to the wiring
+costs another opening to check.
+
+What is built instead (`wiring/fold.rs`): **a merge does not weigh the wiring. It takes the weight as
+given and hands the claim on**: "the wiring's weight at these coordinates is v". The wiring is fixed by
+the circuit's shape, so claims of it fold. Claims `W(l_k, w_k) = v_k` become one by a sumcheck of
+`sum_y W(y) sum_k c^k eq((l_k, w_k), y)`, over the links' variables first (each claim's `eq` against what
+it weighs each link's words), then over the words' (the claims' `eq` against each word's weight from the
+links at the point bound). Whoever ends the chain, the block's verifier, weighs the wiring once.
+
+`Wiring::fold` makes it, `Wiring::folded` replays it without the wiring, `Wiring::holds` weighs. Tested:
+true claims fold to a true claim, the same for prover and verifier; a false claim among them is refused
+or leaves a false claim.
+
+Measured on the real spend-sized wiring (2,636,748 links and the given values; 46 rounds), this PC:
+
+| | |
+|---|---|
+| weighing the wiring at a point, as the verifier does today | 0.09 s on every core (0.85 s on one) |
+| folding two claims into one | 1.1 s |
+| checking the fold | 91 microseconds: 46 rounds and two `eq`, some three hundred field products |
+
+So inside a merge above, the links cost a few hundred products where they cost eight million. The fold
+is a second or so of the merger's work for each pair of proofs joined, on tables a field element for each
+word of the block; nothing has been done yet to make it cheap.
+
+Not yet done for this: the linear check's verifier still weighs the wiring itself (it needs a form that
+takes the weight as given and returns the claim); the fold's transcript binds the claims and the rounds
+plainly, with no shape or name bound in; and the values a merge is given (roots, messages) are constants
+of links, whose sum the verifier also takes over the links.

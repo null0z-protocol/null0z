@@ -1721,3 +1721,21 @@ starts the folds. Two hashes and a run of draws, all on values the circuits alre
 
 The region's two claims are not of one shape: the cover's point ends in a one of its own before the
 last one, so it has 11 free coordinates and the mask's 12.
+
+### The lead into the opening (2026-12-10)
+
+`gadgets/lead.rs` is the transcript between the last sumcheck and the opening's first folds:
+
+- one hash of what is bound before, the reduction's header (33 words for three claims) and, for each
+  claim, its point, the 64 weights of a word's bits and the 320 rows sent: 17 kB for a test's three claims;
+- ten elements read from that state and six more hashes of a state: the batching point's nine coordinates
+  and the challenge the claims are weighed by;
+- one hash of the state and the opening's header (72 words); the folds start from its state.
+
+In `a_real_opening_of_three_claims_is_checked_by_the_joined_circuit` the lead is given the verifier's own
+bytes and draws the verifier's batching point and challenge, and ends in the state the opening circuit
+starts from. It is 2^25 bits alone, 9.8 million products.
+
+`gadgets/read.rs` reads an opening's proof into what the opening circuit takes (shape, messages, rows with
+their paths rebuilt): it was test code, and the whole verifier needs it in the library. The opening
+circuit can now sit in a layout with other pieces (`take_in`, `links_at`, `fill`).

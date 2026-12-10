@@ -1078,6 +1078,7 @@ dependencies = [
  "p3-sumcheck",
  "p3-symmetric",
  "p3-util",
+ "p3-whir",
  "serde",
  "thiserror 2.0.21",
  "tracing",

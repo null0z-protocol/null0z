@@ -1,0 +1,207 @@
+//! An opening's proof read into what the opening's circuit takes: its shape, its messages, and the rows it
+//! shows with their paths rebuilt from the shared proofs (the coin's `docs/recursion.md`, "The opening").
+
+use alloc::vec::Vec;
+
+use p3_binary_field::{Poly64, Poly320};
+use p3_binary_pcs::whir::CommitmentParams;
+use p3_binary_pcs::whir::preset::keccak320::{OpeningProof, WitnessCommitment};
+use p3_sumcheck::SumcheckData;
+use p3_whir::pcs::proof::QueryOpenings;
+
+use super::claims::{Fixed, Given};
+use super::joined::{Opening, Proof, Shown};
+use super::merkle::DIGEST;
+use super::opening::{self, Last, Round};
+use super::paths;
+use super::query::Shape;
+use super::rounds::LIMBS;
+
+/// A step's rows as the proof shows them: whether they are words, each row's values, and the shared proof's
+/// siblings.
+type Opened = (bool, Vec<Vec<[u64; LIMBS]>>, Vec<[u64; DIGEST]>);
+
+/// An opening's proof, read.
+#[derive(Clone, Debug)]
+pub struct Read {
+    /// The opening's shape.
+    pub opening: Opening,
+    /// For each claim, the element the reduction sent: a word a row.
+    pub sent: Vec<Vec<u64>>,
+    /// Each run of folds' messages, the last run's too.
+    folds: Vec<Vec<[[u64; LIMBS]; 2]>>,
+    /// Each round's root, answer and grind's witness.
+    rounds: Vec<([u64; DIGEST], [u64; LIMBS], u64)>,
+    /// The polynomial sent, and the last grind's witness.
+    last: (Vec<[u64; LIMBS]>, u64),
+    /// Each step's rows.
+    opened: Vec<Opened>,
+}
+
+/// An element's limbs.
+fn limbs(element: Poly320) -> [u64; LIMBS] {
+    element.coefficients().map(Poly64::to_bits)
+}
+
+impl Read {
+    /// The proof of an opening of claims of these shapes under `commitment`, which is of `2^bits` bits and
+    /// was made with `params`. Nothing when the proof is not of an opening's form.
+    #[must_use]
+    pub fn new(
+        commitment: &WitnessCommitment,
+        params: &CommitmentParams,
+        bits: usize,
+        claims: &[Vec<Fixed>],
+        proof: &OpeningProof,
+    ) -> Option<Self> {
+        let whir = &proof.opening;
+        let count = |data: &SumcheckData<Poly64, Poly320>| data.polynomial_evaluations.len();
+        let messages = |data: &SumcheckData<Poly64, Poly320>| -> Vec<[[u64; LIMBS]; 2]> {
+            (data.polynomial_evaluations.iter())
+                .map(|pair| pair.map(limbs))
+                .collect()
+        };
+        let last_folds = whir.final_sumcheck.as_ref()?;
+        let steps = || {
+            [&whir.initial_sumcheck]
+                .into_iter()
+                .chain(whir.rounds.iter().map(|round| &round.sumcheck))
+        };
+        let runs: Vec<usize> = steps().map(count).collect();
+        let n = whir.rounds.len();
+        let opened: Vec<Opened> = (whir.rounds.iter().map(|round| &round.openings))
+            .chain([&whir.final_openings])
+            .map(|openings| match openings {
+                QueryOpenings::Base(shown) => {
+                    let rows = (shown.rows.iter()).map(|row| {
+                        row.iter()
+                            .map(|word| [word.to_bits(), 0, 0, 0, 0])
+                            .collect()
+                    });
+                    (true, rows.collect(), shown.proof.sibling_hashes.clone())
+                }
+                QueryOpenings::Extension(shown) => {
+                    let rows = (shown.rows.iter())
+                        .map(|row| row.iter().map(|&element| limbs(element)).collect());
+                    (false, rows.collect(), shown.proof.sibling_hashes.clone())
+                }
+            })
+            .collect();
+        let domain = |at: usize| {
+            bits - 6 + params.log_inv_rate
+                - if at == 0 {
+                    0
+                } else {
+                    params.first_reduction + at - 1
+                }
+        };
+        let shape = |at: usize| Shape {
+            rows: opened[at].1.len(),
+            depth: domain(at) - runs[at],
+            log_width: runs[at],
+            words: opened[at].0,
+            left: opening::LEFT,
+            variables: runs[at + 1..].iter().sum::<usize>() + count(last_folds),
+            outside: usize::from(at < n),
+            last: at == n,
+        };
+        // Each step's queries are ground by the bits the parameters come to, and no fold is ground.
+        let (ground, folds_ground) = commitment.pcs().grinding();
+        if folds_ground != 0 || ground.len() != n + 1 || ground.contains(&0) {
+            return None;
+        }
+        let rounds = (whir.rounds.iter())
+            .map(|round| match (&round.commitment, &round.ood_answers[..]) {
+                (Some(commitment), &[answer]) => Some((
+                    commitment.roots()[0],
+                    limbs(answer),
+                    round.pow_witness.to_bits(),
+                )),
+                _ => None,
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            opening: Opening {
+                folds: runs.clone(),
+                rounds: (0..n)
+                    .map(|at| Round {
+                        grind: ground[at],
+                        rows: shape(at),
+                    })
+                    .collect(),
+                last: Last {
+                    grind: ground[n],
+                    rows: shape(n),
+                },
+                closing: count(last_folds),
+                claims: claims.to_vec(),
+            },
+            sent: (proof.reduction.claims.iter())
+                .map(|claim| {
+                    claim
+                        .tensor
+                        .rows()
+                        .iter()
+                        .map(|row| row.to_bits())
+                        .collect()
+                })
+                .collect(),
+            folds: steps().chain([last_folds]).map(messages).collect(),
+            rounds,
+            last: (
+                whir.final_poly
+                    .as_ref()?
+                    .as_slice()
+                    .iter()
+                    .map(|&x| limbs(x))
+                    .collect(),
+                whir.final_pow_witness.to_bits(),
+            ),
+            opened,
+        })
+    }
+
+    /// The rows of step `at` at the indices drawn for it, each with its path.
+    ///
+    /// # Panics
+    ///
+    /// The shared proof does not hold the siblings the indices need.
+    #[must_use]
+    pub fn shown(&self, at: usize, indices: &[usize]) -> Vec<Shown> {
+        let (words, rows, shared) = &self.opened[at];
+        let lanes = |row: &Vec<[u64; LIMBS]>| -> Vec<u64> {
+            (row.iter())
+                .flat_map(|value| value[..if *words { 1 } else { LIMBS }].to_vec())
+                .collect()
+        };
+        let placed: Vec<(usize, Vec<u64>)> = indices
+            .iter()
+            .copied()
+            .zip(rows.iter().map(lanes))
+            .collect();
+        let depth = if at < self.opening.rounds.len() {
+            self.opening.rounds[at].rows.depth
+        } else {
+            self.opening.last.rows.depth
+        };
+        let restored = paths::restore(depth, &placed, shared).expect("the shared proof's siblings");
+        rows.iter().cloned().zip(restored).collect()
+    }
+
+    /// What the circuit takes of the proof, with what the opening starts from: the transcript's state and the
+    /// claim before the first folds, and the reduction's claims, batching point and weighing challenge.
+    #[must_use]
+    pub fn proof<'a>(
+        &'a self,
+        start: ([u64; DIGEST], [u64; LIMBS]),
+        claims: (&'a [Given<'a>], &'a [[u64; LIMBS]], [u64; LIMBS]),
+    ) -> Proof<'a> {
+        Proof {
+            start,
+            claims,
+            folds: &self.folds,
+            rounds: &self.rounds,
+            sent: (&self.last.0, self.last.1),
+        }
+    }
+}

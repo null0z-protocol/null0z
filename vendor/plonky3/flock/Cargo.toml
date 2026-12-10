@@ -38,6 +38,7 @@ p3-multilinear-util.workspace = true
 p3-sumcheck.workspace = true
 p3-symmetric.workspace = true
 p3-util.workspace = true
+p3-whir.workspace = true
 
 serde = { workspace = true, features = ["derive", "alloc"] }
 thiserror.workspace = true
@@ -54,7 +55,6 @@ blake3.workspace = true
 postcard = { workspace = true, features = ["alloc"] }
 proptest.workspace = true
 serde_json.workspace = true
-p3-whir.workspace = true
 rand = { workspace = true, features = ["std_rng"] }
 sha2.workspace = true
 tiny-keccak = { workspace = true, features = ["keccak"] }

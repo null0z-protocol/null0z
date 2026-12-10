@@ -50,7 +50,7 @@ pub struct Opening {
 /// The opening's runs: each run of folds', each round's, the last round's, the closing check's (products,
 /// elements held), the element held for the first constraint's weights, and the runs that work those weights
 /// out ([`claims`]).
-struct Runs {
+pub(super) struct Runs {
     folds: Vec<folds::Runs>,
     rounds: Vec<opening::Runs>,
     last: opening::Closing,
@@ -141,6 +141,17 @@ impl Opening {
     /// The shape is not an opening's: a run of folds for each round and one more, each round's rows as wide
     /// as the folds before it and its weights over the variables left after it.
     fn take(&self) -> (Layout, Runs) {
+        let mut layout = Layout::default();
+        let runs = self.take_in(&mut layout);
+        (layout, runs)
+    }
+
+    /// The opening's runs in a layout that may hold more.
+    ///
+    /// # Panics
+    ///
+    /// As the shape's own check.
+    pub(super) fn take_in(&self, layout: &mut Layout) -> Runs {
         let (runs, n) = (self.runs(), self.rounds.len());
         assert_eq!(
             self.folds.len(),
@@ -161,15 +172,14 @@ impl Opening {
                 "round {at}'s rows"
             );
         }
-        let mut layout = Layout::default();
-        let mut taken = alloc::vec![folds::take(&mut layout, runs[0])];
+        let mut taken = alloc::vec![folds::take(layout, runs[0])];
         let mut rounds = Vec::new();
         for (at, round) in self.rounds.iter().enumerate() {
-            rounds.push(round.take(&mut layout));
-            taken.push(folds::take(&mut layout, runs[at + 1]));
+            rounds.push(round.take(layout));
+            taken.push(folds::take(layout, runs[at + 1]));
         }
-        let last = self.last.take(&mut layout);
-        taken.push(folds::take(&mut layout, self.closing));
+        let last = self.last.take(layout);
+        taken.push(folds::take(layout, self.closing));
         let [products, held] = closing::copies(self.closing);
         let closed = [
             layout.take("mul64", Mul64::circuit, products),
@@ -181,18 +191,15 @@ impl Opening {
             runs.iter().sum::<usize>(),
             "a coordinate of a claim for each fold"
         );
-        let claims = claims::take(&mut layout, &self.claims);
-        (
-            layout,
-            Runs {
-                folds: taken,
-                rounds,
-                last,
-                closed,
-                weight,
-                claims,
-            },
-        )
+        let claims = claims::take(layout, &self.claims);
+        Runs {
+            folds: taken,
+            rounds,
+            last,
+            closed,
+            weight,
+            claims,
+        }
     }
 
     /// The circuit of the opening.
@@ -217,7 +224,7 @@ impl Opening {
     }
 
     /// [`Opening::words`] in a layout.
-    fn words_at(&self, layout: &Layout, circuit: &Circuit, runs: &Runs) -> Words {
+    pub(super) fn words_at(&self, layout: &Layout, circuit: &Circuit, runs: &Runs) -> Words {
         let folds: Vec<rounds::Words> = (self.runs().iter().zip(&runs.folds))
             .map(|(&rounds, runs)| folds::words_at(layout, circuit, runs, rounds))
             .collect();
@@ -249,12 +256,24 @@ impl Opening {
     /// The circuit is not [`Opening::circuit`]'s.
     #[must_use]
     pub fn links(&self, circuit: &Circuit, slot: usize) -> Vec<Link> {
-        let ((layout, runs), n) = (self.take(), self.rounds.len());
-        let free = self.words_at(&layout, circuit, &runs);
+        let (layout, runs) = self.take();
+        self.links_at(&layout, circuit, &runs, slot)
+    }
+
+    /// [`Opening::links`] of an opening whose runs in a layout are `runs`.
+    pub(super) fn links_at(
+        &self,
+        layout: &Layout,
+        circuit: &Circuit,
+        runs: &Runs,
+        slot: usize,
+    ) -> Vec<Link> {
+        let n = self.rounds.len();
+        let free = self.words_at(layout, circuit, runs);
         let mut links = Vec::new();
         for (&rounds, runs) in self.runs().iter().zip(&runs.folds) {
             links.extend(folds::links_at(
-                &layout,
+                layout,
                 circuit,
                 runs,
                 slot,
@@ -263,9 +282,9 @@ impl Opening {
             ));
         }
         for (round, runs) in self.rounds.iter().zip(&runs.rounds) {
-            links.extend(round.links_at(&layout, circuit, runs, slot));
+            links.extend(round.links_at(layout, circuit, runs, slot));
         }
-        links.extend(self.last.links_at(&layout, circuit, &runs.last, slot));
+        links.extend(self.last.links_at(layout, circuit, &runs.last, slot));
         let closed = runs.closed.map(|run| layout.part(circuit, run));
         links.extend(closing::links_at(
             [&closed[0], &closed[1]],
@@ -277,7 +296,7 @@ impl Opening {
         let mut zero: Vec<Vec<&Range<usize>>> = Vec::new();
         let drawn: Vec<&Range<usize>> = free.folds.iter().flat_map(|run| &run.challenges).collect();
         // The first constraint's weights: worked out at every challenge, the last first, and held.
-        let parts = claims::parts(&layout, circuit, &runs.claims);
+        let parts = claims::parts(layout, circuit, &runs.claims);
         links.extend(claims::links_at(&parts, slot, &self.claims));
         equal.extend(free.claims.folding.iter().zip(drawn.iter().rev().copied()));
         equal.push((&free.claims.weight, &free.weight));
@@ -424,6 +443,19 @@ impl Opening {
         proof: &Proof<'_>,
         shown: &mut dyn FnMut(usize, &[usize]) -> Vec<Shown>,
     ) -> (Rows, Ran) {
+        let mut filled = Rows::default();
+        let ran = self.fill(runs, &mut filled, proof, shown);
+        (filled, ran)
+    }
+
+    /// The copies of each run, into `filled`; and what the opening comes to.
+    pub(super) fn fill(
+        &self,
+        runs: &Runs,
+        filled: &mut Rows,
+        proof: &Proof<'_>,
+        shown: &mut dyn FnMut(usize, &[usize]) -> Vec<Shown>,
+    ) -> Ran {
         // A round's weights are taken at challenges drawn after it: the transcript is run once to learn them,
         // then again to fill the copies.
         let total = self.runs().iter().sum();
@@ -439,15 +471,13 @@ impl Opening {
             &mut keep,
             &alloc::vec![[0; LIMBS]; total],
         );
-        let mut filled = Rows::default();
-        let ran = self.pass(
+        self.pass(
             runs,
-            &mut filled,
+            filled,
             proof,
             &mut |at, _| kept[at].clone(),
             &first.challenges,
-        );
-        (filled, ran)
+        )
     }
 
     /// The transcript run through, each step's copies into `filled`, the rounds' weights taken at `drawn`.

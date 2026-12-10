@@ -4495,6 +4495,64 @@ fn real_opening(
         (ran.state == end).then_some((state, ran))
     });
     let (state, ran) = found.expect("the opening's first folds");
+    // The lead into the opening, from the verifier's own bytes: what it binds before its first draw (the
+    // root, the reduction's header, the claims), and the opening's header after the draws.
+    {
+        use super::lead::{Given, Lead};
+        let bound = |from: usize| -> Vec<u64> {
+            let bytes: Vec<u8> = (events[from..].iter())
+                .take_while(|&&(observed, _)| observed)
+                .map(|&(_, byte)| byte)
+                .collect();
+            bytes
+                .chunks(8)
+                .map(|lane| u64::from_le_bytes(lane.try_into().unwrap()))
+                .collect()
+        };
+        let first = bound(0);
+        let drawn = 8 * first.len() + 8 * LIMBS * (super::switch::BATCH + 1);
+        let header = bound(drawn);
+        let claimed: usize = fixed
+            .iter()
+            .map(|shape| LIMBS * shape.len() + LIMBS * 64 + 64 * LIMBS)
+            .sum();
+        let root = 8;
+        let lead = Lead {
+            bound: root,
+            headers: [first.len() - root - claimed, header.len()],
+            claims: fixed.iter().map(Vec::len).collect(),
+        };
+        let made = lead.circuit();
+        let given = Given {
+            bound: &first[..root],
+            headers: [&first[root..first.len() - claimed], &header],
+            claims: &reduction,
+        };
+        let (witness, led) = lead.witness(&made, &given);
+        assert_eq!(
+            led.batching, batching,
+            "the lead draws as the verifier draws"
+        );
+        // One claim alone is weighed by one, whatever is drawn.
+        assert!(fixed.len() == 1 || led.lambda == lambda);
+        assert_eq!(
+            led.state, state,
+            "the opening starts from the lead's last state"
+        );
+        let alone = Batch::new(&made, 0).unwrap();
+        assert_eq!(
+            Wiring::new(0, lead.links(&made, 0)).broken(&alone, witness.z()),
+            None
+        );
+        if !whole {
+            std::eprintln!(
+                "LEAD headers {:?}, bits 2^{}, products {}",
+                lead.headers,
+                made.k_log(),
+                made.num_ands()
+            );
+        }
+    }
     // The first constraint's weights, as the verifier takes them: at every challenge, the last first.
     let folded = Point::new(
         ran.challenges

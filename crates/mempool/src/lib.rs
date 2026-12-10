@@ -7,7 +7,7 @@
 //! make way for one paying more.
 //!
 //! These are relay rules, not consensus: a block may hold a transaction this pool would refuse. Every number here
-//! is provisional until proofs are measured. Not here yet: the one verification budget and the choice of peers
+//! is provisional until proofs are measured. Not here yet: the choice of peers
 //! (peer-to-peer), and putting back the transactions of blocks a reorganization undid (wallets send them again).
 
 use hash::{Digest, Tag, hash};

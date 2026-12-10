@@ -1069,6 +1069,11 @@ point). Provisional. What can be traced depends on where the fault was:
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global
   verification budget, it prefers outbound and long-lived peers, and a peer that sends an invalid proof is dropped.
+- **The verification budget, built 2026-12-10.** A node checks at most 60 proofs a minute for relay
+  (provisional: a block holds some 49 payments and comes every five minutes), whoever sends them. Peers that came
+  to the node have half of that between them; peers the node chose can use all of it; the node's own payments are
+  always checked. A transaction past the budget is let go unread and its sender kept: its wallet sends it again.
+  Blocks are not under this budget. Not built: preferring long-lived peers.
 - The waiting transactions (`crates/mempool`), checked cheapest rule first. The stamp: a nonce that gives
   `hash(stamp, hash(stamp, transaction bytes), nonce)` 20 leading zero bits, over the proof too, so one stamp
   cannot carry many forged proofs. The fee floor: 10,000 units (0.0001 coin) for 2 outputs, twice that for 4,

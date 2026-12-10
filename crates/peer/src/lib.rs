@@ -8,7 +8,7 @@
 //! nothing to make.
 //!
 //! This is the conversation only: it takes a message and gives the reply. Not here yet: the encrypted link the
-//! messages travel over, timeouts, choosing among peers, the verification budget, relaying transactions, and a
+//! messages travel over, timeouts, choosing among peers, relaying transactions, and a
 //! pruned node fetching a chain that branches off below the blocks it has (`Stopped::Deep`).
 
 use chain::{End, HEADER, Header};

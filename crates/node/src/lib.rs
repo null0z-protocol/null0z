@@ -15,7 +15,7 @@
 //! passes on each such place it had not heard of, and a node with fewer than `WANT` peers joins one it knows of.
 //! Nothing checks that a place named is a node until it is tried. What a node knows is kept in the file `peers` of
 //! its directory, one place a line, so it finds the network again without being told. Not
-//! here yet: choosing among peers, the verification budget, and a pruned node fetching a deep fork from an archive
+//! here yet: choosing among peers, and a pruned node fetching a deep fork from an archive
 //! node.
 
 use chain::Header;
@@ -66,6 +66,11 @@ const FLUFF: u64 = 5;
 const EMBARGO: u64 = if cfg!(test) { 1 } else { 30 };
 /// The most transactions handed on and not yet heard of. Provisional.
 const STEMMED: usize = 1_024;
+/// The most proofs a node checks for relay in a minute, whoever sends them: the one verification budget (spec:
+/// "Network"). A block holds some 49 payments and comes every five minutes, so this is several times what the
+/// chain can take. Peers that came to this node have half of it between them, so that those it chose, whom an
+/// attacker cannot be at will, are still heard when the others spend theirs. Provisional.
+const PROOFS: u32 = 60;
 /// The most packets a node opens for one peer in a minute; the rest are dropped. Provisional: a packet costs
 /// its sender nothing a node on its way can see, so this is all that bounds the work a peer can ask for.
 const PACKETS: u32 = 60;
@@ -108,6 +113,9 @@ pub struct Node<W, P> {
     routes: Mutex<Vec<Way>>,
     /// Each peer's packets in the minute that began at the time beside the count. Locked alone.
     packets: Mutex<Vec<(SocketAddr, u64, u32)>>,
+    /// The proofs checked for relay in the minute that began at the first number: all, and those for peers that
+    /// came to this node. Locked alone.
+    proofs: Mutex<(u64, u32, u32)>,
 }
 
 /// A peer, its key for packets, and its peers' such keys.
@@ -142,7 +150,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
-        let (pool, peers, asked, merged, old, stem, routes, packets) = Default::default();
+        let (pool, peers, asked, merged, old, stem, routes, packets, proofs) = Default::default();
         let (seed, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
         let tor = None;
         Ok(Node {
@@ -163,6 +171,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             route,
             routes,
             packets,
+            proofs,
         })
     }
 
@@ -346,6 +355,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
+    /// Says whether the proof of the transaction `id` from `from` may be checked, and counts it against `PROOFS`
+    /// for this minute if so. One the node holds already costs no check; its own are always checked. One past
+    /// the budget is let go unread and its sender kept: whoever made it sends it again.
+    fn budgeted(&self, id: &[u8; 64], from: Option<SocketAddr>) -> bool {
+        if lock(&self.pool).held(id).is_some() {
+            return true;
+        }
+        let came = from.is_some_and(|from| !lock(&self.book).dialed.contains(&from));
+        let (now, mut proofs) = (now(), lock(&self.proofs));
+        if proofs.0 + 60 <= now {
+            *proofs = (now, 0, 0);
+        }
+        if from.is_some() && (proofs.1 >= PROOFS || came && proofs.2 >= PROOFS / 2) {
+            return false;
+        }
+        proofs.1 += 1;
+        proofs.2 += u32::from(came);
+        true
+    }
+
     /// Counts a packet from the peer at `at`, and says whether it is within `PACKETS` for this minute.
     fn counted(&self, at: SocketAddr) -> bool {
         let (now, mut packets) = (now(), lock(&self.packets));
@@ -370,6 +399,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let bytes = message.encode();
         let Message::Stem(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
+        if !self.budgeted(&id, from) {
+            return Ok(());
+        }
         let forks = lock(&self.forks);
         lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
         drop(forks);
@@ -394,15 +426,18 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(())
     }
 
-    /// Takes the transaction of `message` into the mempool and tells the peers `to` picks that it waits here: its
+    /// Takes the transaction of `message` into the mempool and tells every peer but `from` that it waits here: its
     /// ID, not its bytes, which a proof makes megabytes and a peer may hold already.
-    fn take(&self, message: Message, to: impl Fn(&SocketAddr) -> bool) -> Result<(), mempool::Refused> {
+    fn take(&self, message: Message, from: SocketAddr) -> Result<(), mempool::Refused> {
         let Message::Tx(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
+        if !self.budgeted(&id, Some(from)) {
+            return Ok(());
+        }
         let forks = lock(&self.forks);
         lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
         drop(forks);
-        self.send(to, &Message::Have(id).encode());
+        self.send(|to| *to != from, &Message::Have(id).encode());
         Ok(())
     }
 
@@ -575,7 +610,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let message = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
         match message {
             Message::Tx(..) => {
-                return match self.take(message, |to| *to != at) {
+                return match self.take(message, at) {
                     Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
                     _ => Ok(()),
                 };
@@ -951,8 +986,19 @@ mod tests {
         seal.send(&mut stream, &Message::Packet(stray).encode()).unwrap();
         seal.send(&mut stream, &Message::GetRoutes.encode()).unwrap();
         while !matches!(Message::decode(&open.receive(&mut stream).unwrap()), Some(Message::Paths(_))) {}
-        // A peer's packets are opened up to a count a minute, and no further.
         let peer = "10.0.0.1:1".parse().unwrap();
+        // Proofs are checked up to a count a minute: half of it for peers that came, all of it for those the
+        // node chose, and its own always.
+        let (came, chosen, id) = (peer, "10.0.0.2:1".parse().unwrap(), [9; 64]);
+        lock(&a.book).dialed.push(chosen);
+        *lock(&a.proofs) = (now(), 0, 0);
+        assert!((0..PROOFS / 2).all(|_| a.budgeted(&id, Some(came))) && !a.budgeted(&id, Some(came)));
+        assert!((0..PROOFS / 2).all(|_| a.budgeted(&id, Some(chosen))) && !a.budgeted(&id, Some(chosen)));
+        assert!(
+            a.budgeted(&id, None) && c.budgeted(&tx.id(), Some(came)),
+            "its own, and one held, are not counted out"
+        );
+        // A peer's packets are opened up to a count a minute, and no further.
         assert!((0..PACKETS).all(|_| a.counted(peer)) && !a.counted(peer));
     }
 

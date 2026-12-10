@@ -1875,3 +1875,34 @@ the tree this is minutes a block, which defeats the merge. The way through is in
 not yet joined: every merge node has the same links, so their weights' claims fold into one
 (`Wiring::fold`), the pins' constants likewise (`fold_constants`), and the folded claim is carried up and
 weighed once at the top.
+
+### The settlings: the plan (2026-12-10, provisional)
+
+No new circuit is needed. Every node's settling travels with the block, and the block's checker settles
+them all itself, cheaply, because every merge node has the same circuit and the same links.
+
+What a settling's check is made of (`Settling::terminal`, `Settling::constants`):
+
+1. the circuit's form at the point, a walk of the kinds: a millisecond a node;
+2. the links' weight at the point, `W(l, w)`: 0.1 to 0.2 s a node if weighed, but `W` hangs on which
+   words the links join and not on their constants, so it is one function for every merge node. The
+   node is told the weight, `Settling::weighed` gives the claim, all the nodes' claims fold into one
+   (`Wiring::fold`, checked by `Wiring::folded`, a sumcheck's rounds), and the one is weighed once;
+3. the links' constants at the coordinates drawn, `T(l, b)`, which the target rests on. `T` is linear in
+   the constants: the shape's (round constants, fixed zeros and ones), the same for every node, and the
+   pins', a node's own. The pins are about 700 words, weighed directly in well under a millisecond; the
+   shape's part is told, the claims of it fold (`fold_constants`) and are weighed once.
+
+A pin is a link of one word and a constant, so which words are pinned is the shape's and only the values
+are a node's. The wiring's digest, which a node's linear check binds and its parent pins, must then be
+cheap to make for a node: the digest of the shape once, then hashed with the node's pins' values. Today it
+is one hash of every link (2.6 million); that is the first change.
+
+What a block then carries for N payments: the top proof (472 kB); for each of about 2N nodes its settling
+(4.8 kB, most of it the 64 slices) and two elements told; and the folds' rounds. About 10 kB a payment:
+300 payments are 3.5 MB where their proofs were 120 MB, and a 20 MB block holds about 1,900 where it
+held 49. The checker's work is a few milliseconds a node and two weighings.
+
+Order of work: the compositional digest; the tree's checker as a function (given the top proof, the
+transactions and the settlings); a tree of merges made and checked by it in a test; then the block rule
+in the node.

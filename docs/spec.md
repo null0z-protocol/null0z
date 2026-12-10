@@ -948,11 +948,18 @@ point). Provisional. What can be traced depends on where the fault was:
         in the chain's state that every node adds to with each block, as public as the treasury's coins.
         Only the rules pay out of it. What a period does not pay stays for later periods, so coins saved
         while relays are few pay for them when they are many.
-      - **What a relay is paid.** Each period a relay that passed its checks is paid a set fraction of its
-        bond, out of the pool; a larger bond is paid more. If the pool cannot cover every relay at that
-        fraction, each is paid less by the same proportion, so the pool is never overdrawn. The fraction
-        is not set. A cap on the bond that counts for one relay is needed, or the pay goes to whoever
-        locks most coins and not to who carries most: not set either.
+      - **What a relay is paid (proposed 2026-12-10 in place of pay by the size of a bond, which the owner
+        doubted; provisional).** The bond and the pay are kept apart, each doing one thing:
+        - *The bond is one size for every relay.* It is what a relay stands to lose, and what makes a
+          thousand false relays cost a thousand bonds. It measures no work and sets no pay.
+        - *A period's pay is shared evenly* among the relays that passed that period's checks. Few relays:
+          each is paid much, which draws more. Many: each is paid less. No rate has to be guessed.
+        - *The checks are the measure of work, as far as work can be measured.* A relay must carry test
+          traffic at a least speed, set in the rules, through the period. Below it, no pay.
+        - *More pay means more relays.* Who wants more locks another bond and runs another relay, which
+          must pass the checks itself: so more pay is more capacity, not only more coins locked.
+        - *A period pays out* what came into the pool in it and a set part of what was saved before.
+        - Not set: the bond, the least speed, the part of the savings a period pays.
       - Also open: the checks in detail, and whether pay can follow traffic at all without someone
         trusted to measure it.
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a

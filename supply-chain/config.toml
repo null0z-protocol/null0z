@@ -35,6 +35,10 @@ criteria = "safe-to-deploy"
 version = "1.1.5"
 criteria = "safe-to-deploy"
 
+[[exemptions.allocator-api2]]
+version = "0.2.22"
+criteria = "safe-to-deploy"
+
 [[exemptions.argon2]]
 version = "0.6.0"
 criteria = "safe-to-deploy"
@@ -155,8 +159,16 @@ criteria = "safe-to-deploy"
 version = "1.19.0"
 criteria = "safe-to-deploy"
 
+[[exemptions.equivalent]]
+version = "1.0.3"
+criteria = "safe-to-deploy"
+
 [[exemptions.find-msvc-tools]]
 version = "0.1.17"
+criteria = "safe-to-deploy"
+
+[[exemptions.foldhash]]
+version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.futures-task]]
@@ -177,6 +189,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.glob]]
 version = "0.3.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.hashbrown]]
+version = "0.17.2"
 criteria = "safe-to-deploy"
 
 [[exemptions.hax-lib]]
@@ -205,6 +221,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.hex-conservative]]
 version = "0.2.3"
+criteria = "safe-to-deploy"
+
+[[exemptions.hex-literal]]
+version = "1.1.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.hmac]]

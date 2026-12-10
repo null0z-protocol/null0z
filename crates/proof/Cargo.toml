@@ -13,23 +13,13 @@ hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 note = { version = "0.1.0", path = "../note" }
 spend = { version = "0.1.0", path = "../spend" }
-tree = { version = "0.1.0", path = "../tree" }
 tx = { version = "0.1.0", path = "../tx" }
+p3-flock = { version = "0.8.0", path = "../../vendor/plonky3/flock", features = ["parallel"] } # the binary-field prover, the coin's fork of Plonky3 (`vendor/plonky3`): the payment's circuit and its hidden proof; `parallel`: all cores
+p3-keccak = { version = "0.8.0", path = "../../vendor/plonky3/keccak" } # the same fork: the SHAKE256 its transcript is drawn from
 postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] } # the proof as wire bytes
-p3-air = "=0.9.0-rc.2" # Plonky3, the proof system (spec decisions, 2026-12-06): the constraint interface
-p3-challenger = "=0.9.0-rc.2" # Plonky3: the Fiat-Shamir transcript
-p3-dft = "=0.9.0-rc.2" # Plonky3: Reed-Solomon encoding for WHIR
-p3-field = "=0.9.0-rc.2" # Plonky3: field traits and the degree-5 extension
-p3-goldilocks = "=0.9.0-rc.2" # Plonky3: the Goldilocks field
-p3-keccak = "=0.9.0-rc.2" # Plonky3: Keccak for the proof's Merkle trees and transcript
-p3-keccak-air = "=0.9.0-rc.2" # Plonky3: constraints of Keccak-f[1600], the permutation under every hash of ours
-p3-matrix = "=0.9.0-rc.2" # Plonky3: the trace
-p3-merkle-tree = "=0.9.0-rc.2" # Plonky3: the Merkle trees WHIR commits with
-p3-symmetric = "=0.9.0-rc.2" # Plonky3: sponge and compression wrappers
-p3-whir = { version = "=0.9.0-rc.2", features = ["parallel"] } # Plonky3: the hiding WHIR commitment; `parallel`: threads
-p3-commit = "=0.9.0-rc.2" # Plonky3: the interface the hiding commitment is used through
-p3-multilinear-util = "=0.9.0-rc.2" # Plonky3: multilinear polynomials and points, what the hiding commitment takes
-rand = { version = "=0.10.4", default-features = false, features = ["std_rng"] } # the generator Plonky3's hiding commitment draws its masks from, seeded from the operating system
-serde = { version = "=1.0.230", default-features = false, features = ["derive"] } # the proof's parts as postcard encodes them
-zeroize = "=1.9.2" # wipes the seed a proof is hidden with when dropped
+sha2 = { version = "=0.11.3", default-features = false } # SHA-512's compression, for the state a second commitment starts from
 getrandom = "=0.4.3" # the operating system's randomness, for what hides a proof's witness
+zeroize = "=1.9.2" # wipes the randomness that hides a proof
+
+[dev-dependencies]
+tree = { version = "0.1.0", path = "../tree" }

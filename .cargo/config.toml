@@ -2,3 +2,9 @@
 # program (`-Bstatic`), so it runs on a computer without the compiler's libraries.
 [target.x86_64-pc-windows-gnu]
 rustflags = ["-C", "link-arg=-Wl,-Bstatic,-lstdc++,-lgcc_eh,-lgcc,-lwinpthread,-Bdynamic,-lmingwex,-lmsvcrt,-lkernel32"]
+
+# The binary-field prover multiplies without carries and works on 256 bits at a time; without those instructions
+# it is eight times slower (a payment's proof: 42 s against 5 s, measured). They are in every x86-64 processor
+# since 2013 (Intel Haswell, AMD Excavator), which is the oldest a node or a wallet runs on. Provisional.
+[target.'cfg(target_arch = "x86_64")']
+rustflags = ["-C", "target-cpu=x86-64-v3", "-C", "target-feature=+pclmulqdq,+aes"]

@@ -49,6 +49,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "allocator-api2"
+version = "0.2.22"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
+
+[[package]]
 name = "argon2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -419,10 +425,22 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "edd0f118536f44f5ccd48bcb8b111bdc3de888b58c74639dfb034a357d0f206d"
 
 [[package]]
+name = "equivalent"
+version = "1.0.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.17"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f35b0b9b788e7109a8eb0607f5c8a13495edee3ef8e246f60f0664a7cd25b277"
+
+[[package]]
+name = "foldhash"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "forks"
@@ -497,6 +515,17 @@ version = "0.1.0"
 dependencies = [
  "cshake",
  "keccak",
+]
+
+[[package]]
+name = "hashbrown"
+version = "0.17.2"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
+dependencies = [
+ "allocator-api2",
+ "equivalent",
+ "foldhash",
 ]
 
 [[package]]
@@ -580,6 +609,12 @@ checksum = "db3fef046dca3ca91ee1408a8c1b80ab777e80a4d308d1bf4e7adb3fcb047e08"
 dependencies = [
  "arrayvec",
 ]
+
+[[package]]
+name = "hex-literal"
+version = "1.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e712f64ec3850b98572bffac52e2c6f282b29fe6c5fa6d42334b30be438d95c1"
 
 [[package]]
 name = "hmac"
@@ -908,10 +943,9 @@ dependencies = [
 
 [[package]]
 name = "p3-air"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8b020ac789aec9b2c68f44f380e844d416be00f54cb5b3baf57f1c09f33ecac5"
+version = "0.8.0"
 dependencies = [
+ "hashbrown",
  "p3-field",
  "p3-matrix",
  "serde",
@@ -920,10 +954,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-binary-dft"
+version = "0.8.0"
+dependencies = [
+ "p3-binary-field",
+ "p3-commit",
+ "p3-field",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "p3-util",
+]
+
+[[package]]
 name = "p3-binary-field"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e9aa4e1da9c58a4603209cc6eb2cc302398f857859516d2415d059de02c432b4"
+version = "0.8.0"
 dependencies = [
  "num-bigint 0.5.1",
  "p3-challenger",
@@ -937,10 +981,36 @@ dependencies = [
 ]
 
 [[package]]
+name = "p3-binary-pcs"
+version = "0.8.0"
+dependencies = [
+ "p3-air",
+ "p3-binary-dft",
+ "p3-binary-field",
+ "p3-challenger",
+ "p3-commit",
+ "p3-field",
+ "p3-keccak",
+ "p3-matrix",
+ "p3-maybe-rayon",
+ "p3-merkle-tree",
+ "p3-multilinear-util",
+ "p3-security",
+ "p3-sumcheck",
+ "p3-symmetric",
+ "p3-util",
+ "p3-whir",
+ "postcard",
+ "rand",
+ "serde",
+ "thiserror 2.0.21",
+ "tiny-keccak",
+ "tracing",
+]
+
+[[package]]
 name = "p3-challenger"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6e8f9ccf2210aa7b450e5ae0202090558e972f108b0dd2e6ea98cf3853f0c3e5"
+version = "0.8.0"
 dependencies = [
  "p3-field",
  "p3-keccak",
@@ -953,9 +1023,7 @@ dependencies = [
 
 [[package]]
 name = "p3-commit"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e42c4f9a1d5cb79a948cfd991982bd2ae7d2c7378cc003750b981cafd050c342"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "p3-dft",
@@ -969,9 +1037,7 @@ dependencies = [
 
 [[package]]
 name = "p3-dft"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "17bacf8fba4636e78e56fb82cd52594c1980d43231e2506985c2eed24fa4da1c"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "p3-field",
@@ -984,9 +1050,7 @@ dependencies = [
 
 [[package]]
 name = "p3-field"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b99e10cccce2dd21e870b993166773ab4136460eee92d5d757e164e2f6321557"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "num-bigint 0.5.1",
@@ -999,29 +1063,29 @@ dependencies = [
 ]
 
 [[package]]
-name = "p3-goldilocks"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "72cb81b61c286ec2c4bdab68294970d2de519b2673275290d14e11a27dce7556"
+name = "p3-flock"
+version = "0.8.0"
 dependencies = [
- "num-bigint 0.5.1",
- "p3-dft",
+ "hex-literal",
+ "p3-binary-dft",
+ "p3-binary-field",
+ "p3-binary-pcs",
+ "p3-challenger",
  "p3-field",
- "p3-mds",
- "p3-poseidon1",
- "p3-poseidon2",
+ "p3-keccak",
+ "p3-maybe-rayon",
+ "p3-multilinear-util",
+ "p3-sumcheck",
  "p3-symmetric",
  "p3-util",
- "rand",
  "serde",
- "spin",
+ "thiserror 2.0.21",
+ "tracing",
 ]
 
 [[package]]
 name = "p3-keccak"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7b70bd62db2f6dd68e8dd949bab9a88e2c77b69fa5ccec7398f5239581374c06"
+version = "0.8.0"
 dependencies = [
  "cpufeatures",
  "p3-symmetric",
@@ -1030,25 +1094,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "p3-keccak-air"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "94a7df88a38fce5ab2d1cf59a7c2056b1de1694441361393f44257b116f46a5b"
-dependencies = [
- "p3-air",
- "p3-field",
- "p3-matrix",
- "p3-maybe-rayon",
- "p3-util",
- "rand",
- "tracing",
-]
-
-[[package]]
 name = "p3-matrix"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "14afbbbb66f3ade6f37cfe22b0c9fe09b0c14a7151bc4f68cd0dc3bd9c0ab524"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "p3-field",
@@ -1061,31 +1108,14 @@ dependencies = [
 
 [[package]]
 name = "p3-maybe-rayon"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e0ee24f4ebb11df4ee411eb7cd236100dfa06ba8695956dcb409560c9b2d6880"
+version = "0.8.0"
 dependencies = [
  "rayon",
 ]
 
 [[package]]
-name = "p3-mds"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fcbcdea7c987cc7425a46bbbb651af302f7f1bf22e42c5fb4a2f40039cbbb11d"
-dependencies = [
- "p3-dft",
- "p3-field",
- "p3-symmetric",
- "p3-util",
- "rand",
-]
-
-[[package]]
 name = "p3-merkle-tree"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "76c3255f4483fff346c8d6cd390b3ce585af080acdd14ed550462cd34c59e836"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "p3-commit",
@@ -1103,9 +1133,7 @@ dependencies = [
 
 [[package]]
 name = "p3-multilinear-util"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "685f04f890714f46e30fb94129000099d3de658e6845bc60f65fbb55a9cc6556"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "p3-field",
@@ -1117,36 +1145,8 @@ dependencies = [
 ]
 
 [[package]]
-name = "p3-poseidon1"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1146fdd5fb74f14ed2d012cbd7023bf8c8d2149c7f2e2db9736e5b349f486f1a"
-dependencies = [
- "p3-field",
- "p3-mds",
- "p3-symmetric",
- "rand",
-]
-
-[[package]]
-name = "p3-poseidon2"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "71b34c88fc6c81a4ad2b42639c0dac565564896decf423bc9d1eb56e461313c4"
-dependencies = [
- "p3-field",
- "p3-mds",
- "p3-symmetric",
- "p3-util",
- "rand",
- "thiserror 2.0.21",
-]
-
-[[package]]
 name = "p3-security"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "b2870c11c4efef7dd9e95e5af892b271e7c9b32cc6297d85c91ff6a5f630530e"
+version = "0.8.0"
 dependencies = [
  "libm",
  "p3-air",
@@ -1158,9 +1158,7 @@ dependencies = [
 
 [[package]]
 name = "p3-sumcheck"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e7fe0fb9a13955baedcefce40e72110bcabb60ee020f34d36cc8c902d5dc8d"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "p3-binary-field",
@@ -1181,9 +1179,7 @@ dependencies = [
 
 [[package]]
 name = "p3-symmetric"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "8583f712a9158e1f92168be2bccea2a218d522d02211a49ff6ab027d99e1ee6a"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "p3-field",
@@ -1194,9 +1190,7 @@ dependencies = [
 
 [[package]]
 name = "p3-util"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cacb3a964026837cc630c83d6b7b0a0f4f61df9d776531ef6f77061550af8173"
+version = "0.8.0"
 dependencies = [
  "p3-maybe-rayon",
  "serde",
@@ -1204,9 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "p3-whir"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "434706b878b07247c42fe8a64b68cc32ea8a748c6afba129e67cf03ca63d5b63"
+version = "0.8.0"
 dependencies = [
  "itertools",
  "libm",
@@ -1232,9 +1224,7 @@ dependencies = [
 
 [[package]]
 name = "p3-zk-codes"
-version = "0.9.0-rc.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f0fba624ddb1cfe44da658a20302adb227477de2243c71e1dbffd8f89744e305"
+version = "0.8.0"
 dependencies = [
  "p3-dft",
  "p3-field",
@@ -1384,22 +1374,10 @@ dependencies = [
  "hash",
  "keys",
  "note",
- "p3-air",
- "p3-challenger",
- "p3-commit",
- "p3-dft",
- "p3-field",
- "p3-goldilocks",
+ "p3-flock",
  "p3-keccak",
- "p3-keccak-air",
- "p3-matrix",
- "p3-merkle-tree",
- "p3-multilinear-util",
- "p3-symmetric",
- "p3-whir",
  "postcard",
- "rand",
- "serde",
+ "sha2",
  "spend",
  "tree",
  "tx",

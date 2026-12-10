@@ -680,10 +680,11 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
 }
 
 /// `tx` with its proof, made from the `witness` [`spend`] gave with it, where `t_in` is the total of the
-/// transparent coins it shields: seconds of work on every thread (`docs/benchmarks.md`).
+/// transparent coins it shields: seconds of work on every thread. A witness that does not make `tx` a spend gives no
+/// proof, and the transaction is then taken by no node.
 #[must_use]
 pub fn prove(mut tx: Tx, t_in: u64, witness: &Witness) -> Tx {
-    tx.proof = proof::prove(&proof::Witness::of(witness), &proof::Statement::of(&tx, t_in)).encode();
+    tx.proof = proof::prove(&tx, t_in, witness).unwrap_or_default();
     tx
 }
 

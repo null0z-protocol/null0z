@@ -6,7 +6,7 @@
 //! `--mine` it mines too, paying the address whose text is in the file (`wallet address` writes it): on one thread
 //! unless `--threads` asks for more, each after the first with 256 MB more than the 256 MB a node checks work
 //! with. What it prints is a log, each line with the time (UTC) and what the line is about, and every ten seconds a mining node says how fast it mines and where the chain is. A shielded
-//! transaction is taken if its spend proof checks (`proof::checks`), which so far proves no signature.
+//! transaction is taken if its spend proof checks (`proof::checks`): the whole spend, its signature included.
 
 use keys::Address;
 use node::Node;

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
+exclude = ["vendor"] # the binary prover's fork of Plonky3, a workspace of its own
 
 [workspace.package]
 edition = "2024"

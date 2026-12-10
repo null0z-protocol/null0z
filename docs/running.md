@@ -66,7 +66,10 @@ its first block; with `--merge` it also merges the payments of old blocks, one b
 the proofs the merges stand for: about a tenth of the storage. Tried live 2026-12-10: two payments in one block, merged by the first node and
 checked by a second that had never seen their proofs. `--mergers`, after `--merge`, gives the merging to other machines
 of yours, each running `merger <address>` (build it with `-p node`): a merger works for anyone who reaches its
-address, so keep it on your own network.
+address, so keep it on your own network. A machine that merges should be built for its own processor,
+`cargo build --release --config .cargo/native.toml --target-dir target/native -p node`: on a processor with
+512-bit instructions a merge job then takes 10 s, not 14 s. Programs built so run only on processors like the
+one they were built on; the merges they make are the same.
 
 ## Over Tor
 

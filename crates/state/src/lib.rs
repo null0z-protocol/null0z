@@ -128,7 +128,7 @@ pub enum Reject {
     Difficulty,
     /// The proof of work does not meet the difficulty.
     Work,
-    /// The coinbase and transactions take more than `tx::BLOCK` bytes.
+    /// The coinbase and transactions take more than `tx::BLOCK` bytes, or the proofs more than `tx::PROOFS`.
     Size,
     /// `Header.txs` does not match the contents.
     Txs,
@@ -324,8 +324,9 @@ impl State {
         check(chain::time_ok(h.time, &times, now), Reject::Time)?;
         check(h.difficulty == self.next_difficulty(), Reject::Difficulty)?;
         check(chain::meets(work, h.difficulty), Reject::Work)?;
-        let wire = block.parts(false);
-        check(chain::HEADER + wire.iter().map(|part| 4 + part.len()).sum::<usize>() <= tx::BLOCK, Reject::Size)?;
+        let whole = chain::HEADER + block.parts(false).iter().map(|part| 4 + part.len()).sum::<usize>();
+        let proofs = block.txs.iter().map(Tx::beside).sum::<usize>() + block.merge.len().saturating_sub(64);
+        check(whole - proofs <= tx::BLOCK && proofs <= tx::PROOFS, Reject::Size)?;
         let merged = !block.merge.is_empty();
         check(block.rooted(), Reject::Txs)?;
 
@@ -683,9 +684,11 @@ mod tests {
     fn a_block_has_a_size_limit() {
         let mut state = State::default();
         grow(&mut state, 2);
-        let big = |nf| Tx { proof: vec![1; tx::BLOCK / 2], ..spend(&state, [[nf; 64], [nf + 1; 64]], 0) };
-        assert_eq!(next(&mut state.clone(), vec![big(1), big(3)]), Err(Reject::Size));
-        next(&mut state.clone(), vec![big(1)]).unwrap();
+        // Proofs have a limit of their own, beside the block's.
+        let big = |nf| Tx { proof: vec![1; tx::PROOFS / 8], ..spend(&state, [[nf; 64], [nf + 1; 64]], 0) };
+        let many = |count: u8| (0..count).map(|at| big(1 + 2 * at)).collect::<Vec<_>>();
+        assert_eq!(next(&mut state.clone(), many(9)), Err(Reject::Size));
+        next(&mut state.clone(), many(8)).unwrap();
     }
 
     #[test]

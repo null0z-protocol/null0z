@@ -337,7 +337,7 @@ impl Forks {
         let at = if let Some(at) = at {
             at
         } else {
-            if block.encode().len() > tx::BLOCK || unproven(block) {
+            if block.encode().len() > tx::BLOCK + tx::PROOFS || unproven(block) {
                 return Err(Refused::Header);
             }
             let disk = |e: io::Error| Refused::Disk(e.kind());

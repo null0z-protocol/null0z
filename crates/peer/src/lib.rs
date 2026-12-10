@@ -132,7 +132,7 @@ impl Message {
             1 => Message::Headers(headers(body).filter(|headers| headers.len() <= BATCH)?),
             2 => Message::Tip(headers(body).filter(|headers| headers.len() == 1)?.pop()?),
             3 => Message::GetBlock(body.try_into().ok()?),
-            4 if body.len() <= tx::BLOCK => Message::Block(Box::new(Block::decode(body)?)),
+            4 if body.len() <= tx::BLOCK + tx::PROOFS => Message::Block(Box::new(Block::decode(body)?)),
             5 => Message::Missing(body.try_into().ok()?),
             6 => {
                 let (nonce, tx) = body.split_first_chunk()?;

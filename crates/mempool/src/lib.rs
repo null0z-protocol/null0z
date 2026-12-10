@@ -19,7 +19,7 @@ use tx::{Proved, Tx};
 /// Leading zero bits a stamp's hash must have: about a million hashes, a second beside a proof that takes ten.
 pub const STAMP: u32 = if cfg!(test) { 4 } else { 20 };
 /// Most bytes of transactions held: ten full blocks.
-const ROOM: usize = if cfg!(test) { 16_000 } else { 10 * tx::BLOCK };
+const ROOM: usize = if cfg!(test) { 16_000 } else { 2 * tx::PROOFS };
 
 /// Why a transaction was not taken.
 #[derive(Debug, PartialEq, Eq)]
@@ -138,17 +138,19 @@ impl Mempool {
         self.txs.get(&tx.id()).is_some_and(|held| held.tx.proof == tx.proof)
     }
 
-    /// Transactions for the next block, the best paying per byte first, in at most `room` bytes of block.
+    /// Transactions for the next block, the best paying per byte first, in at most `room` bytes of block and
+    /// `proofs` bytes of proofs beside it (`tx::BLOCK`, `tx::PROOFS`).
     #[must_use]
-    pub fn template(&self, mut room: usize) -> Vec<&Tx> {
+    pub fn template(&self, mut room: usize, mut proofs: usize) -> Vec<&Tx> {
         let mut best: Vec<&Held> = self.txs.values().collect();
         best.sort_by(|a, b| b.rate(a));
         let mut transparent = tx::TRANSPARENT;
         let fits = |held: &&Held| {
-            let (size, t) = (4 + held.size, held.tx.transparent());
-            let fits = size <= room && t <= transparent;
+            let (beside, t) = (held.tx.beside(), held.tx.transparent());
+            let size = 4 + held.size - beside;
+            let fits = size <= room && beside <= proofs && t <= transparent;
             if fits {
-                (room, transparent) = (room - size, transparent - t);
+                (room, proofs, transparent) = (room - size, proofs - beside, transparent - t);
             }
             fits
         };
@@ -270,13 +272,13 @@ mod tests {
         }
         let size = 4 + txs[0].encode().len();
         let fees = |txs: Vec<&Tx>| txs.iter().map(|tx| tx.fee / STEP).collect::<Vec<_>>();
-        assert_eq!(fees(pool.template(3 * size)), [3, 2, 1]);
-        assert_eq!(fees(pool.template(2 * size)), [3, 2]);
-        assert_eq!(fees(pool.template(size - 1)), []);
+        assert_eq!(fees(pool.template(3 * size, usize::MAX)), [3, 2, 1]);
+        assert_eq!(fees(pool.template(2 * size, usize::MAX)), [3, 2]);
+        assert_eq!(fees(pool.template(size - 1, usize::MAX)), []);
 
-        apply(&mut state, pool.template(2 * size).into_iter().map(copy).collect());
+        apply(&mut state, pool.template(2 * size, usize::MAX).into_iter().map(copy).collect());
         pool.settle(&state);
-        assert_eq!(fees(pool.template(usize::MAX)), [1]);
+        assert_eq!(fees(pool.template(usize::MAX, usize::MAX)), [1]);
         assert_eq!(add(&mut pool, &state, &txs[1]), Err(Refused::Invalid(Reject::Spent)));
     }
 
@@ -294,7 +296,7 @@ mod tests {
             "no better than the worst"
         );
         assert_eq!(add(&mut pool, &state, &spend(&state, 50, 3 * STEP)), Ok(()));
-        let fees: Vec<u64> = pool.template(usize::MAX).iter().map(|tx| tx.fee / STEP).collect();
+        let fees: Vec<u64> = pool.template(usize::MAX, usize::MAX).iter().map(|tx| tx.fee / STEP).collect();
         assert!(!fees.contains(&2) && fees.len() == held, "the worst made way: {fees:?}");
         assert_eq!(add(&mut pool, &state, &spend(&state, 0, 9 * STEP)), Ok(()), "what it spent is free again");
     }

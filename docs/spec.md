@@ -542,8 +542,17 @@ audit. The period is a range of places in the tree, and locked notes are left ou
   ones it holds from relaying the transactions, and asks for the whole block only if one is missing. A proof
   checked when its transaction was relayed is not checked again in the block. A wallet reads blocks without
   proofs: it checks none.
-- 20,000,000 bytes per block on the wire, header and proofs included (provisional): 10 times Bitcoin's data rate, about 67 KB/s per peer,
-  2.1 TB a year with every proof kept. Set again once the real spend circuit is proven in zero knowledge.
+- Two limits a block (provisional, 2026-12-10). 20,000,000 bytes for the header, coinbase and transactions
+  with each proof and the merge counted as the 64 bytes of its hash: what is kept for good. 128,000,000 bytes
+  for the proofs and the merge themselves, which travel beside the block and are dropped after a day or two
+  by every node that is not an archive. So a block holds about 316 payments of two notes with their own
+  proofs and no merge (a payment is 5.1 kB without its proof and 404 kB with it), and one computer checks
+  those in 19 s (measured on 16 threads; 96 s on one), nothing for a proof it checked when the payment
+  waited. The cost is traffic and a pruning node's disk: a full block is 121 MB, 0.4 MB a second to each
+  node, and one to two days of full blocks' proofs are 35 to 70 GB. Until this day the one limit of 20 MB
+  counted the proofs, a block held 49 payments, and hundreds needed a merge inside the block's time, which
+  takes 16 computers (`state.md`, "Where a merge job's time goes"). The merge stays for what it is good at:
+  an archive node replacing old proofs at leisure, and a miner that has one may still carry it.
 - A block must verify (every proof in it) in a small fraction of the 300 seconds, or slow verification raises the
   orphan rate and favours large miners. Block size is lowered if measured verification time requires it.
 - A block may carry one merge in place of its shielded transactions' proofs (provisional, `docs/block.md`):
@@ -1328,5 +1337,6 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-09 | Moves between pools pay no fee, and miners earn 20,000 units a move, twice an ordinary fee, out of the subsidy, inside the 21 million (the owner's decision; the moves a block is paid for not chosen) | A fee every period is a cost of holding; without pay a miner has no reason to merge a move. The part unearned carries forward, so supply is unchanged and only the timing of a small part moves. Miners can earn it with moves of their own coins: wasteful, bounded, not inflation |
 | 2026-12-09 | The binary prover hides by a free random word beside every circuit word inside the witness, the side set by the word's top index bit, and a mask region of 2,048 words (`zero-knowledge-binary.md`; provisional, chosen without the owner) | A pad outside the circuit left the lincheck and the opened cells showing the witness. Measured on small instances: nothing outside in any section, under three conditions (first fold of 4 or more, instances of 8 leaves or more, three random words a mask word). Not proven, not reviewed. Cost: 75 to 80 KiB and twice the proving time |
 | 2026-12-10 | The shadow commitment is in the coin's own crates: `owner2` in every address, `cm2` in every output, on the wire, in the ID, in the coinbase and in the proof's statement; a note whose `cm2` is not to the receiver's `owner2` is not received (provisional, chosen without the owner) | It cannot be added after genesis: a note made without `cm2` has no second chain. It voids every earlier address, transaction and test chain |
+| 2026-12-10 | Proofs have a limit of their own beside the block, 128 MB, and no longer count in the 20 MB (provisional, chosen without the owner, who called 32 and then 16 merging computers for 300 payments a block unacceptable) | Checking 300 proofs takes one computer 19 s; merging them takes one computer 50 minutes. The merge is taken off the block's time and left to archive nodes |
 | 2026-12-10 | A transparent address is 128 bytes, a half under each hash, and a spend must open both (provisional, chosen without the owner; the spec had only named a `t_addr2` beside `t_addr`) | A public pool can check both hashes at every spend for 64 bytes more an input and an output, so a break of one hash alone takes no transparent coin, with no switch needed |
 | 2026-12-10 | The coin is named Null0z, ticker NLZ (the owner) | The pages, the programs' names and the network's name still say "coin"; renaming the network's name changes every transaction ID, so it is done once, before any public network |

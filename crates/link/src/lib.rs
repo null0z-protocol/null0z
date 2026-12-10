@@ -17,8 +17,8 @@ use std::net::TcpStream;
 use std::time::Duration;
 use zeroize::Zeroizing;
 
-/// The most bytes in one message: a block, and the byte that says it is one.
-pub const MOST: usize = tx::BLOCK + 1;
+/// The most bytes in one message: a block with its proofs, and the byte that says it is one.
+pub const MOST: usize = tx::BLOCK + tx::PROOFS + 1;
 /// Bytes of an ML-KEM-1024 key, and of a secret sealed to one.
 const KEM: usize = 1568;
 /// Bytes sealing adds to a message.

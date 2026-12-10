@@ -41,8 +41,14 @@ pub fn fee_floor(outputs: usize) -> u64 {
     STEP * (outputs as u64 / 2).max(1)
 }
 const KEM: usize = 1_568;
-/// Most bytes a block's coinbase and transactions may take, proofs included. Provisional (spec: "Blocks").
+/// Most bytes a block's coinbase and transactions may take, each proof and the merge counted as the 64 bytes of
+/// its hash: what a node keeps of a block for good. Provisional (spec: "Blocks").
 pub const BLOCK: usize = 20_000_000;
+/// Most bytes a block's proofs and its merge may take beyond their hashes. They travel beside the block and a
+/// node drops them after a day or two, so they have a limit of their own: about 316 payments with their own
+/// proofs, which one computer checks in 19 s (measured), where counting them in `BLOCK` held 49 and made
+/// hundreds of payments wait for a merge no one computer makes in a block's time. Provisional.
+pub const PROOFS: usize = 128_000_000;
 
 const T_INPUT: usize = 64 + 4 + SIGNER + 1;
 /// Bytes of a key, what its address holds beside it and its signature.
@@ -248,6 +254,12 @@ impl Tx {
             b.extend(hash(Tag::Light, &[&self.proof]));
         }
         b
+    }
+
+    /// The bytes the proof takes beyond its hash: what counts against [`PROOFS`].
+    #[must_use]
+    pub fn beside(&self) -> usize {
+        self.proof.len().saturating_sub(64)
     }
 
     /// Whether the proof's hash stands where the proof was. No proof is this short, so none is taken for one.

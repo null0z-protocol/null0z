@@ -208,7 +208,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// peers.
     pub fn status(&self) -> (u64, usize, usize) {
         let difficulty = lock(&self.forks).state().next_difficulty();
-        (difficulty, lock(&self.pool).template(usize::MAX).len(), lock(&self.peers).len())
+        (difficulty, lock(&self.pool).template(usize::MAX, usize::MAX).len(), lock(&self.peers).len())
     }
 
     /// Takes connections for as long as the listener lives, talking to each peer on a thread of its own, tells
@@ -455,7 +455,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (forks, pool) = (lock(&self.forks), lock(&self.pool));
         let shielded = |tx: &&Tx| !tx.nullifiers.is_empty();
         let brings = |tx: &Tx| Some((Tx::decode(&tx.encode())?, forks.state().admits(tx, |_| true).ok()?));
-        let best: Vec<&Tx> = pool.template(tx::BLOCK).into_iter().filter(shielded).take(MERGED).collect();
+        let best: Vec<&Tx> = pool.template(tx::BLOCK, tx::PROOFS).into_iter().filter(shielded).take(MERGED).collect();
         let merges = tx::merges(&best);
         let waiting: Vec<(Tx, u64)> =
             best.into_iter().zip(merges).filter(|(_, merges)| *merges).filter_map(|(tx, _)| brings(tx)).collect();
@@ -505,14 +505,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let room = tx::BLOCK - chain::HEADER - 8 - pay(0)?.encode().len();
         let (pool, mut merged) = (lock(&self.pool), lock(&self.merged));
         let again = |tx: &Tx| Tx::decode(&tx.encode());
-        let (mut txs, mut merge): (Vec<Tx>, _) = (pool.template(room).into_iter().filter_map(again).collect(), vec![]);
+        let (mut txs, mut merge): (Vec<Tx>, _) =
+            (pool.template(room, tx::PROOFS).into_iter().filter_map(again).collect(), vec![]);
         // A merge that waits is carried if each of its payments still waits: those first, in the merge's order
         // and without their proofs, then what else fits.
         merged.take_if(|(of, _)| !of.iter().all(|tx| pool.proof(tx).is_some()));
         if let Some((of, bytes)) = merged.as_ref() {
-            let taken = bytes.len() + of.iter().map(|tx| 4 + tx.encode().len()).sum::<usize>();
-            let ids: Vec<_> = of.iter().map(Tx::id).collect();
-            let rest = pool.template(room.saturating_sub(taken)).into_iter().filter(|tx| !ids.contains(&tx.id()));
+            let taken = 64 + of.iter().map(|tx| 4 + tx.encode().len()).sum::<usize>();
+            let (ids, proofs): (Vec<_>, _) = (of.iter().map(Tx::id).collect(), tx::PROOFS.saturating_sub(bytes.len()));
+            let rest =
+                pool.template(room.saturating_sub(taken), proofs).into_iter().filter(|tx| !ids.contains(&tx.id()));
             (txs, merge) = (of.iter().chain(rest).filter_map(again).collect(), bytes.clone());
         }
         drop((pool, merged));
@@ -1057,7 +1059,7 @@ mod tests {
         let nonce = mempool::stamp(&tx);
         assert_eq!(a.submit(Tx::decode(&tx.encode()).unwrap(), nonce.wrapping_add(1)), Err(Stamp));
         assert_eq!(a.submit(tx, nonce), Ok(()));
-        let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK).len();
+        let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK, tx::PROOFS).len();
         until(|| waiting(&b) == 1);
         // Handed it on its first leg, or told of it and asking once: as the node's part this epoch has it.
         assert!(lock(&a.asked).is_empty() && lock(&b.asked).len() <= 1);
@@ -1106,7 +1108,7 @@ mod tests {
             let pruned: Vec<bool> = block.txs.iter().map(Tx::pruned).collect();
             assert_eq!((pruned, &block.merge), (vec![true; 3], &vec![3; 100]), "a peer takes it whole");
         }
-        assert_eq!(lock(&b.pool).template(tx::BLOCK).len(), 0, "and they wait no more");
+        assert_eq!(lock(&b.pool).template(tx::BLOCK, tx::PROOFS).len(), 0, "and they wait no more");
         // Two more are mined with their proofs, and merged once the block is old: the same block, held by its
         // merge from then on.
         for with in 4..=5 {
@@ -1151,7 +1153,7 @@ mod tests {
         let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.end.height, [2; 32]).unwrap();
         let tx = wallet::prove(tx, 0, &witness);
         link(a_at).send(tx, [8; 32]).unwrap();
-        until(|| lock(&b.pool).template(tx::BLOCK).len() == 1);
+        until(|| lock(&b.pool).template(tx::BLOCK, tx::PROOFS).len() == 1);
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
 
         let (mut theirs, mut paid) = (link(b_at), Ledger::new(Viewer::new(&[6; 32], 1)));

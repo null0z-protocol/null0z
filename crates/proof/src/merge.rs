@@ -248,7 +248,8 @@ pub fn merged(paid: &[Paid<'_>]) -> Option<Vec<u8>> {
 }
 
 /// Whether `merge` is the merge of the payments `paid`, their own proofs unread. The bytes come from strangers
-/// and the verifier is not yet fuzzed, so if it panics on a merge whose parts have a shape it did not expect,
+/// and the verifier has been tried on spoiled merges only by the hundred, so if it panics on one whose parts have
+/// a shape it did not expect,
 /// that is a merge of nothing.
 #[must_use]
 pub fn checks(paid: &[Paid<'_>], merge: &[u8]) -> bool {

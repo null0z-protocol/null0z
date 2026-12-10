@@ -186,8 +186,8 @@ pub fn prove(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Option<Vec<u8>> {
 }
 
 /// Whether `tx`, whose transparent inputs bring `t_in`, carries a proof of its shielded part. The proof comes from
-/// strangers and the verifier is not yet fuzzed, so if it panics on a proof whose parts have a shape it did not
-/// expect, that is a proof of nothing.
+/// strangers and the verifier has been tried on spoiled proofs only by the hundred, so if it panics on a proof
+/// whose parts have a shape it did not expect, that is a proof of nothing.
 #[must_use]
 pub fn checks(tx: &Tx, t_in: u64) -> bool {
     let checked = || match (tx.nullifiers.len(), tx.outputs.len()) {
@@ -362,6 +362,33 @@ mod tests {
         assert!(!merge::checks(&paid(&txs, 1), &tree));
         assert!(!merge::checks(&paid(&txs[..count - 1], 0), &tree));
         assert!(!merge::checks(&paid(&txs, 0), &tree[..tree.len() - 1]));
+        // A merge spoiled in any way is refused, and the check comes back: as for a payment's proof, `FUZZ` of
+        // each kind, 8 unless set.
+        let (rounds, time) = (std::env::var("FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(8_u64), Instant::now());
+        for round in 0..rounds {
+            let drawn = hash::hash(hash::Tag::Stamp, &[&round.to_le_bytes()]);
+            let lot =
+                |i: usize, of: usize| usize::from(u16::from_le_bytes([drawn[2 * i], drawn[2 * i + 1]])) * of / 65_536;
+            let spoiled: [Vec<u8>; 4] = [
+                {
+                    let mut p = tree.clone();
+                    p[lot(0, tree.len())] ^= drawn[40] | 1;
+                    p
+                },
+                {
+                    let mut p = tree.clone();
+                    let at = lot(1, 512);
+                    p[at..=at + lot(2, 8)].fill(0xff);
+                    p
+                },
+                tree[..lot(3, tree.len())].to_vec(),
+                [&tree[..], &drawn[..=lot(4, 63)]].concat(),
+            ];
+            for (kind, merge) in spoiled.into_iter().enumerate() {
+                assert!(!merge::checks(&paid(&txs, 0), &merge), "round {round}, kind {kind}");
+            }
+        }
+        eprintln!("FUZZ {} spoiled merges refused in {:?}", 4 * rounds, time.elapsed());
         txs[0].fee += 1;
         assert!(!merge::checks(&paid(&txs, 0), &tree));
     }
@@ -419,8 +446,41 @@ mod tests {
         let middle = tx.proof.len() / 2;
         tx.proof[middle] ^= 1;
         assert!(!checks(&tx, 0));
-        tx.proof.truncate(middle);
-        assert!(!checks(&tx, 0));
+        tx.proof[middle] ^= 1;
+
+        // The verifier takes bytes from strangers: a proof spoiled in any way is refused, and the check comes
+        // back. Bytes changed anywhere, the first bytes (where lengths are) set high, the proof cut short or
+        // run long: `FUZZ` of each, 8 unless set, drawn the same way each run.
+        let (good, rounds) =
+            (tx.proof.clone(), std::env::var("FUZZ").ok().and_then(|n| n.parse().ok()).unwrap_or(8_u64));
+        let time = Instant::now();
+        for round in 0..rounds {
+            let drawn = hash::hash(hash::Tag::Stamp, &[&round.to_le_bytes()]);
+            let lot =
+                |i: usize, of: usize| usize::from(u16::from_le_bytes([drawn[2 * i], drawn[2 * i + 1]])) * of / 65_536;
+            let spoiled: [Vec<u8>; 4] = [
+                {
+                    let mut p = good.clone();
+                    p[lot(0, good.len())] ^= drawn[40] | 1;
+                    p
+                },
+                {
+                    let mut p = good.clone();
+                    let at = lot(1, 512);
+                    p[at..at + 1 + lot(2, 8)].fill(0xff);
+                    p
+                },
+                good[..lot(3, good.len())].to_vec(),
+                [&good[..], &drawn[..=lot(4, 63)]].concat(),
+            ];
+            for (kind, proof) in spoiled.into_iter().enumerate() {
+                tx.proof = proof;
+                assert!(!checks(&tx, 0), "round {round}, kind {kind}");
+            }
+        }
+        eprintln!("FUZZ {} spoiled proofs refused in {:?}", 4 * rounds, time.elapsed());
+        tx.proof = good;
+        assert!(checks(&tx, 0));
     }
 
     #[test]

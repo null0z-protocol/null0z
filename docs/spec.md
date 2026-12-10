@@ -1080,6 +1080,11 @@ point). Provisional. What can be traced depends on where the fault was:
   costs the node nothing; a peer that holds a place keeps it, so the long-lived are preferred. The place a node
   joins next is drawn by lot from those it knows, one in a part of the network none of its peers is in if there
   is one. This is against one party surrounding a node. Not built: remembering which places proved good.
+- **The verifiers tried on spoiled input, 2026-12-10.** 400 spoiled payment proofs and 100 spoiled merges, each
+  refused and each check returned (37 s and 21 s): a byte changed anywhere, the first 512 bytes (where lengths
+  are) set high, the proof cut short, bytes added. No panic was caught and no memory ran out. The tests run 8 of
+  each kind by default and more with `FUZZ=<n>`. This is spoiling a good proof by lot, not a fuzzer led by
+  which code it reaches: that, run for days, is still to do, and so is the same for blocks and messages.
 - **Limits on the chain conversation, built 2026-12-10.** A peer whose chain changes while it is read is asked
   for it from the start, which has the node check headers anew: after 3 such starts with no block taken and no
   end reached, the peer is dropped. A peer that says other things and leaves a question about its chain

@@ -1365,9 +1365,20 @@ Counted at a spend's size (field products of the verifier of the merge circuit's
 So with the weight handed on, what a merge above must itself do for the last check is 34 thousand
 products, the size of the opening's own.
 
-Still open here, **the links' constants**: 71,762 of the links fix a word to a value that is not zero
-(paddings and domain words of the shape, and the few values given: roots, messages). Their sum over the
-links is the target's other part. Provisional choice: the shape's constants are a second claim that
-folds the same way (a multilinear over the links and the 64 bits of a word), and the given values, a
-few tens of words at links the shape names, the merge weighs itself. The fold's transcript also still
-binds the claims and rounds plainly, with no shape or name bound in.
+**The links' constants, folded the same way.** 71,762 of the links fix a word to a value that is not
+zero (paddings and domain words of the shape, and the few values given: roots, messages). Their sum over
+the links is the target's other part: `T(l, b) = sum_links eq(l, link) sum_v b[v] c_link[v]`, `v` a bit
+of a word, `b` the weights the check gives the 64 bits. `Settling::constants` takes the sum as given,
+checks it against the target with the public words, and returns the claim; `Wiring::fold_constants` and
+`folded_constants` fold such claims over the links' variables and then the six of a bit, and the claim
+left weighs the bits by `eq` of a point. Tested as the weights are, on a real wired proof and with a
+false claim. Measured on the spend-sized wiring: two claims folded in 1.7 s (28 rounds; each bit's
+constants are walked apart, which one walk would do), the fold checked in 0.14 ms.
+
+With both claims handed on, a merge above reads no link. What it does itself for the last check is the
+34 thousand products of the rest.
+
+Still open here: the values given (roots, messages) differ from proof to proof, so they are not the
+shape's; provisional choice, the shape's wiring holds zero there, and the merge adds the few given
+words itself at links the shape names (an `eq` at an index and a word's bits each). And the fold's
+transcript still binds the claims and rounds plainly, with no shape or name bound in.

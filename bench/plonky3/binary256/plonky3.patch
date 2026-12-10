@@ -11495,7 +11495,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..f1ac714 100644
+index 559d41f..b5b0534 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11599,7 +11599,7 @@ index 559d41f..f1ac714 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3928 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3952 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15503,6 +15503,30 @@ index 559d41f..f1ac714 100644
 +        );
 +        let replayed = clock.elapsed() - weighed - folded;
 +        assert!(wiring.holds(&one));
++        use crate::wiring::fold::ConstantsClaim;
++        let mut fixed: Vec<ConstantsClaim> = (0..2)
++            .map(|_| ConstantsClaim {
++                links: coordinates(count),
++                bits: coordinates(64),
++                value: Poly320::ZERO,
++            })
++            .collect();
++        fixed
++            .iter_mut()
++            .for_each(|claim| claim.value = wiring.constants(claim));
++        let clock = std::time::Instant::now();
++        let (proof_fixed, one) = wiring.fold_constants(&fixed, &mut sponge());
++        let took = clock.elapsed();
++        assert_eq!(
++            Wiring::folded_constants(&fixed, &proof_fixed, &mut sponge()),
++            Ok(one.clone())
++        );
++        let checked = clock.elapsed() - took;
++        assert_eq!(wiring.constants(&one), one.value);
++        std::eprintln!(
++            "FOLD constants: two folded in {took:?}, checked in {checked:?}, rounds {}",
++            proof_fixed.rounds.len()
++        );
 +        std::eprintln!(
 +            "FOLD two weighed in {weighed:?}, folded in {folded:?}, the fold checked in {replayed:?}, rounds {}",
 +            proof.rounds.len()
@@ -17652,7 +17676,7 @@ index 0a1a420..0dcecd3 100644
  
      /// Bind one round's `q(0)` and `q(inf)`, then draw its challenge.
 diff --git a/flock/src/lincheck/verifier.rs b/flock/src/lincheck/verifier.rs
-index 1d32685..accefb9 100644
+index 1d32685..53f077f 100644
 --- a/flock/src/lincheck/verifier.rs
 +++ b/flock/src/lincheck/verifier.rs
 @@ -11,35 +11,144 @@ use tracing::instrument;
@@ -17666,7 +17690,7 @@ index 1d32685..accefb9 100644
 -use crate::skip::{SKIP_SIZE, interpolate, lagrange_weights};
 +use crate::skip::{K_SKIP, SKIP_SIZE, interpolate, lagrange_weights};
 +use crate::wiring::Wiring;
-+use crate::wiring::fold::WiringClaim;
++use crate::wiring::fold::{ConstantsClaim, WiringClaim};
  use crate::zerocheck::ZerocheckClaims;
  use crate::{Batch, Challenge, Val};
  
@@ -17833,7 +17857,7 @@ index 1d32685..accefb9 100644
      let mut point = Vec::with_capacity(rounds);
      for &[q0, q_inf] in &proof.rounds {
          let r = transcript.round([q0, q_inf]);
-@@ -73,43 +180,217 @@ where
+@@ -73,43 +180,241 @@ where
          point.push(r);
      }
      let skip = transcript.slices(&proof.slices)?;
@@ -17883,10 +17907,6 @@ index 1d32685..accefb9 100644
 -                            .sum::<Challenge>()
 -                })
 -                .sum()
--        });
--    if running != form + alpha_sq * c_term + alpha_cube * pin_term + alpha_4 * port_term {
--        transcript.abort();
--        return Err(LincheckError::FinalCheck);
 +impl Settling {
 +    /// Whether the circuit, the public words and the links come to what the sumcheck took and ended at.
 +    #[must_use]
@@ -17916,9 +17936,7 @@ index 1d32685..accefb9 100644
 +                    wiring.log_block(),
 +                    self.weight(wiring, links.as_ref()),
 +                )
-     }
--    transcript.finish();
--    Ok(slice_claim(skip, outer, &point, s))
++    }
 +
 +    /// The public words' sum and the links' constants at the coordinates drawn: what [`reduce`] is to be told
 +    /// by who cannot read the circuit.
@@ -17967,6 +17985,35 @@ index 1d32685..accefb9 100644
 +            }
 +        })
 +    }
++
++    /// The claim of the links' constants that the sumcheck's target rests on, if with `value` for their sum
++    /// the public words come to the target taken: as [`Settling::weighed`], the links unread.
++    #[must_use]
++    pub fn constants(
++        &self,
++        batch: &Batch<'_>,
++        public: &PublicPorts,
++        value: Challenge,
++    ) -> Option<ConstantsClaim> {
++        let (&skip, links) = self.wires.split_first()?;
++        let alpha_4 = self.alpha.square().square();
++        let (outer, _) = split_point(&self.zerocheck, batch).ok()?;
++        public.check(batch).ok()?;
++        let ports = self.ports.split_first();
++        let words = ports.map_or(Challenge::ZERO, |(&skip, region)| {
++            public.evaluate(outer, skip, region)
+         });
+-    if running != form + alpha_sq * c_term + alpha_cube * pin_term + alpha_4 * port_term {
+-        transcript.abort();
+-        return Err(LincheckError::FinalCheck);
++        (self.target == alpha_4 * (words + self.alpha * value)).then(|| ConstantsClaim {
++            links: links.to_vec(),
++            bits: lagrange_weights(skip, SKIP_SIZE).to_vec(),
++            value,
++        })
+     }
+-    transcript.finish();
+-    Ok(slice_claim(skip, outer, &point, s))
 +
 +    /// The links' weights at their coordinates.
 +    fn links(&self) -> Option<Poly<Challenge>> {
@@ -18961,10 +19008,10 @@ index c7aaa80..c4987ee 100644
 +}
 diff --git a/flock/src/wiring/fold.rs b/flock/src/wiring/fold.rs
 new file mode 100644
-index 0000000..ce8f52c
+index 0000000..5638b77
 --- /dev/null
 +++ b/flock/src/wiring/fold.rs
-@@ -0,0 +1,307 @@
+@@ -0,0 +1,544 @@
 +//! Claims of a wiring's weight at a point, folded into one.
 +//!
 +//! Whoever checks a wired proof weighs the wiring at a point: a product or three for every link. For a node
@@ -18977,7 +19024,12 @@ index 0000000..ce8f52c
 +//! ```
 +//!
 +//! over the links' variables and then the words'. Whoever ends the chain weighs the wiring once.
++//!
++//! The links' constants are the same again: `T(l, b) = sum_links eq(l, link) sum_v b[v] c_link[v]`, `v` a bit of
++//! a word and `b` a weight for each bit, is what a check takes for its target; claims of it fold over the
++//! links' variables and then the six of a bit, and the one left weighs the bits by `eq` of a point.
 +
++use alloc::vec;
 +use alloc::vec::Vec;
 +
 +use p3_challenger::{CanObserve, CanSample};
@@ -19011,6 +19063,17 @@ index 0000000..ce8f52c
 +    pub value: Challenge,
 +}
 +
++/// The links' constants weighed: `sum_links eq(links, link) sum_v bits[v] c_link[v]`, `v` a bit of a word.
++#[derive(Clone, Debug, PartialEq, Eq)]
++pub struct ConstantsClaim {
++    /// The links' coordinates.
++    pub links: Vec<Challenge>,
++    /// A weight for each bit of a word.
++    pub bits: Vec<Challenge>,
++    /// The sum claimed.
++    pub value: Challenge,
++}
++
 +/// Why a fold is refused.
 +#[derive(Clone, Copy, Debug, PartialEq, Eq, Error)]
 +pub enum FoldError {
@@ -19022,17 +19085,12 @@ index 0000000..ce8f52c
 +    Sum,
 +}
 +
-+/// Bind the claims and draw the challenge that weighs them; each claim's weight.
-+fn weigh<C: CanObserve<Val> + CanSample<Val>>(
-+    claims: &[WiringClaim],
-+    challenger: &mut C,
-+) -> Vec<Challenge> {
-+    for claim in claims {
-+        let bound = claim.links.iter().chain(&claim.words).chain([&claim.value]);
-+        bound.for_each(|element| challenger.observe_slice(element.as_basis_coefficients_slice()));
-+    }
-+    let c = draw(challenger);
-+    c.powers().take(claims.len()).collect()
++/// `eq` of two points.
++fn eq(to: &[Challenge], at: &[Challenge]) -> Challenge {
++    to.iter()
++        .zip(at)
++        .map(|(&x, &y)| x * y + (Challenge::ONE + x) * (Challenge::ONE + y))
++        .product()
 +}
 +
 +/// A challenge drawn.
@@ -19040,15 +19098,124 @@ index 0000000..ce8f52c
 +    Challenge::from_basis_coefficients_fn(|_| challenger.sample())
 +}
 +
-+/// A round's message bound and its challenge drawn.
-+fn round<C: CanObserve<Val> + CanSample<Val>>(
-+    message: [Challenge; 2],
-+    challenger: &mut C,
-+) -> Challenge {
-+    message
-+        .iter()
-+        .for_each(|element| challenger.observe_slice(element.as_basis_coefficients_slice()));
-+    draw(challenger)
++/// A fold's sumcheck as both sides run it: what the rounds must sum to, and the point drawn so far.
++struct Rounds<'a, C> {
++    /// The sum the next round's message must come to.
++    running: Challenge,
++    /// The challenges drawn.
++    point: Vec<Challenge>,
++    /// The transcript.
++    challenger: &'a mut C,
++}
++
++impl<'a, C: CanObserve<Val> + CanSample<Val>> Rounds<'a, C> {
++    /// Bind the claims' elements, each claim's value last, and draw the challenge that weighs the claims.
++    fn new(
++        claims: &[(Vec<&Challenge>, Challenge)],
++        challenger: &'a mut C,
++    ) -> (Self, Vec<Challenge>) {
++        for (elements, value) in claims {
++            let bound = elements.iter().copied().chain([value]);
++            bound.for_each(|element| {
++                challenger.observe_slice(element.as_basis_coefficients_slice())
++            });
++        }
++        let weights: Vec<Challenge> = draw(challenger).powers().take(claims.len()).collect();
++        let running = claims
++            .iter()
++            .zip(&weights)
++            .map(|((_, value), &weight)| weight * *value)
++            .sum();
++        (
++            Self {
++                running,
++                point: Vec::new(),
++                challenger,
++            },
++            weights,
++        )
++    }
++
++    /// A round's message `(q(0), q(inf))` bound and its challenge drawn.
++    fn round(&mut self, [q0, q_inf]: [Challenge; 2]) -> Challenge {
++        [q0, q_inf].iter().for_each(|element| {
++            self.challenger
++                .observe_slice(element.as_basis_coefficients_slice())
++        });
++        let r = draw(self.challenger);
++        self.running = extrapolate_01inf(q0, self.running + q0, q_inf, r);
++        self.point.push(r);
++        r
++    }
++
++    /// A prover's round: the message from `(q(1), q(inf))`, kept in `rounds`.
++    fn step(
++        &mut self,
++        (q1, q_inf): (Challenge, Challenge),
++        rounds: &mut Vec<[Challenge; 2]>,
++    ) -> Challenge {
++        rounds.push([self.running + q1, q_inf]);
++        self.round([self.running + q1, q_inf])
++    }
++
++    /// The rounds over tables that share their variables, all bound; the tables as bound.
++    fn over(
++        &mut self,
++        mut tables: Vec<ProductSumcheck>,
++        variables: usize,
++        rounds: &mut Vec<[Challenge; 2]>,
++    ) -> Vec<ProductSumcheck> {
++        for _ in 0..variables {
++            let sum = |sum: (Challenge, Challenge), of: (Challenge, Challenge)| {
++                (sum.0 + of.0, sum.1 + of.1)
++            };
++            let message = tables
++                .iter()
++                .map(ProductSumcheck::round)
++                .fold((Challenge::ZERO, Challenge::ZERO), sum);
++            let r = self.step(message, rounds);
++            tables.iter_mut().for_each(|table| table.bind(r));
++        }
++        tables
++    }
++
++    /// The rounds over one table to its end: the value its second factor is bound to.
++    fn last(
++        &mut self,
++        mut table: ProductSumcheck,
++        variables: usize,
++        rounds: &mut Vec<[Challenge; 2]>,
++    ) -> Challenge {
++        for at in 0..variables {
++            let r = self.step(table.round(), rounds);
++            if at + 1 < variables {
++                table.bind(r);
++            } else {
++                table.bind_last(r);
++            }
++        }
++        table.into_z()[0]
++    }
++
++    /// A verifier's rounds, all of them.
++    fn replay(&mut self, rounds: &[[Challenge; 2]]) {
++        for &message in rounds {
++            let _ = self.round(message);
++        }
++    }
++}
++
++/// A wiring claim as the transcript binds it.
++fn bound(claim: &WiringClaim) -> (Vec<&Challenge>, Challenge) {
++    (
++        claim.links.iter().chain(&claim.words).collect(),
++        claim.value,
++    )
++}
++
++/// A constants claim as the transcript binds it.
++fn bound_bits(claim: &ConstantsClaim) -> (Vec<&Challenge>, Challenge) {
++    (claim.links.iter().chain(&claim.bits).collect(), claim.value)
 +}
 +
 +impl Wiring {
@@ -19065,6 +19232,24 @@ index 0000000..ce8f52c
 +        self.weight(claim) == claim.value
 +    }
 +
++    /// Each link's constant by the bits' weights; `eq` weighs the links.
++    fn constant_weights(&self, eq: &[Challenge], bits: &[Challenge]) -> Vec<Challenge> {
++        let at = |(link, &e): (&super::Link, &Challenge)| -> Challenge {
++            let set = (0..bits.len()).filter(|v| link.constant >> v & 1 == 1);
++            e * set.map(|v| bits[v]).sum::<Challenge>()
++        };
++        self.links.par_iter().zip(eq.par_iter()).map(at).collect()
++    }
++
++    /// The links' constants as a claim's coordinates and bit weights weigh them.
++    #[must_use]
++    pub fn constants(&self, claim: &ConstantsClaim) -> Challenge {
++        let links = Poly::new_from_point(&claim.links, Challenge::ONE);
++        self.constant_weights(links.as_slice(), &claim.bits)
++            .into_par_iter()
++            .sum()
++    }
++
 +    /// Fold true claims of this wiring into one.
 +    ///
 +    /// # Panics
@@ -19079,43 +19264,20 @@ index 0000000..ce8f52c
 +    where
 +        C: CanObserve<Val> + CanSample<Val>,
 +    {
-+        let weights = weigh(claims, challenger);
++        let (mut sumcheck, weights) =
++            Rounds::new(&claims.iter().map(bound).collect::<Vec<_>>(), challenger);
 +        // Over the links: each claim's `eq` at the links against what it weighs each link's words.
-+        let mut over: Vec<ProductSumcheck> = (claims.iter().zip(&weights))
-+            .map(|(claim, &weight)| {
-+                let eq = Poly::new_from_point(&claim.links, weight)
-+                    .as_slice()
-+                    .to_vec();
-+                let mut weighed = self.link_weights(&claim.words);
-+                weighed.resize(eq.len(), Challenge::ZERO);
-+                ProductSumcheck::new(eq, weighed)
-+            })
-+            .collect();
-+        let mut running: Challenge = claims
-+            .iter()
-+            .zip(&weights)
-+            .map(|(claim, &weight)| weight * claim.value)
-+            .sum();
-+        let (mut rounds, mut links) = (Vec::new(), Vec::new());
-+        let mut step =
-+            |(q1, q_inf): (Challenge, Challenge), running: &mut Challenge, challenger: &mut C| {
-+                let q0 = *running + q1;
-+                rounds.push([q0, q_inf]);
-+                let r = round([q0, q_inf], challenger);
-+                *running = extrapolate_01inf(q0, q1, q_inf, r);
-+                r
-+            };
-+        for _ in 0..claims[0].links.len() {
-+            let sum = over
-+                .iter()
-+                .map(ProductSumcheck::round)
-+                .fold((Challenge::ZERO, Challenge::ZERO), |sum, of| {
-+                    (sum.0 + of.0, sum.1 + of.1)
-+                });
-+            let r = step(sum, &mut running, challenger);
-+            over.iter_mut().for_each(|table| table.bind(r));
-+            links.push(r);
-+        }
++        let tables = (claims.iter().zip(&weights)).map(|(claim, &weight)| {
++            let eq = Poly::new_from_point(&claim.links, weight)
++                .as_slice()
++                .to_vec();
++            let mut weighed = self.link_weights(&claim.words);
++            weighed.resize(eq.len(), Challenge::ZERO);
++            ProductSumcheck::new(eq, weighed)
++        });
++        let mut rounds = Vec::new();
++        let over = sumcheck.over(tables.collect(), claims[0].links.len(), &mut rounds);
++        let links = sumcheck.point.clone();
 +        // Over the words: the claims' `eq` at the words, by their `eq` at the links' point, against each word's
 +        // weight from the links at that point.
 +        let mut by = Challenge::zero_vec(self.instance_words(batch) << self.log_block);
@@ -19125,18 +19287,9 @@ index 0000000..ce8f52c
 +                .zip(eq.as_slice().par_iter())
 +                .for_each(|(sum, &of)| *sum += of);
 +        }
-+        let mut table = ProductSumcheck::new(by, self.word_weights(batch, &links, Challenge::ONE));
-+        let mut words = Vec::new();
-+        for at in 0..claims[0].words.len() {
-+            let r = step(table.round(), &mut running, challenger);
-+            if at + 1 < claims[0].words.len() {
-+                table.bind(r);
-+            } else {
-+                table.bind_last(r);
-+            }
-+            words.push(r);
-+        }
-+        let value = table.into_z()[0];
++        let table = ProductSumcheck::new(by, self.word_weights(batch, &links, Challenge::ONE));
++        let value = sumcheck.last(table, claims[0].words.len(), &mut rounds);
++        let words = sumcheck.point.split_off(links.len());
 +        (
 +            FoldProof { rounds, value },
 +            WiringClaim {
@@ -19169,24 +19322,10 @@ index 0000000..ce8f52c
 +        if !alike || proof.rounds.len() != links + words {
 +            return Err(FoldError::Shape);
 +        }
-+        let weights = weigh(claims, challenger);
-+        let mut running: Challenge = claims
-+            .iter()
-+            .zip(&weights)
-+            .map(|(claim, &weight)| weight * claim.value)
-+            .sum();
-+        let mut point = Vec::with_capacity(links + words);
-+        for &[q0, q_inf] in &proof.rounds {
-+            let r = round([q0, q_inf], challenger);
-+            running = extrapolate_01inf(q0, running + q0, q_inf, r);
-+            point.push(r);
-+        }
-+        let eq = |to: &[Challenge], at: &[Challenge]| -> Challenge {
-+            to.iter()
-+                .zip(at)
-+                .map(|(&x, &y)| x * y + (Challenge::ONE + x) * (Challenge::ONE + y))
-+                .product()
-+        };
++        let (mut sumcheck, weights) =
++            Rounds::new(&claims.iter().map(bound).collect::<Vec<_>>(), challenger);
++        sumcheck.replay(&proof.rounds);
++        let point = &sumcheck.point;
 +        let at = |claim: &WiringClaim| {
 +            eq(&claim.links, &point[..links]) * eq(&claim.words, &point[links..])
 +        };
@@ -19195,13 +19334,133 @@ index 0000000..ce8f52c
 +            .zip(&weights)
 +            .map(|(claim, &weight)| weight * at(claim))
 +            .sum();
-+        if running != weight * proof.value {
++        if sumcheck.running != weight * proof.value {
 +            return Err(FoldError::Sum);
 +        }
-+        let words = point.split_off(links);
++        let words = sumcheck.point.split_off(links);
 +        Ok(WiringClaim {
-+            links: point,
++            links: sumcheck.point,
 +            words,
++            value: proof.value,
++        })
++    }
++
++    /// Fold true claims of this wiring's constants into one, whose bits are weighed by `eq` of a point.
++    ///
++    /// # Panics
++    ///
++    /// There is no claim, or a claim's bits are not a power of two.
++    pub fn fold_constants<C>(
++        &self,
++        claims: &[ConstantsClaim],
++        challenger: &mut C,
++    ) -> (FoldProof, ConstantsClaim)
++    where
++        C: CanObserve<Val> + CanSample<Val>,
++    {
++        let (mut sumcheck, weights) = Rounds::new(
++            &claims.iter().map(bound_bits).collect::<Vec<_>>(),
++            challenger,
++        );
++        // Over the links: each claim's `eq` at the links against each link's constant as the claim weighs its bits.
++        let tables = (claims.iter().zip(&weights)).map(|(claim, &weight)| {
++            let eq = Poly::new_from_point(&claim.links, weight)
++                .as_slice()
++                .to_vec();
++            let mut constants =
++                self.constant_weights(&vec![Challenge::ONE; self.links.len()], &claim.bits);
++            constants.resize(eq.len(), Challenge::ZERO);
++            ProductSumcheck::new(eq, constants)
++        });
++        let mut rounds = Vec::new();
++        let over = sumcheck.over(tables.collect(), claims[0].links.len(), &mut rounds);
++        let links = sumcheck.point.clone();
++        // Over a word's bits: the claims' weights for a bit, by their `eq` at the links' point, against the
++        // links' constants at that bit.
++        let width = claims[0].bits.len();
++        let by = (0..width).map(|v| {
++            claims
++                .iter()
++                .zip(&over)
++                .map(|(claim, table)| table.weights()[0] * claim.bits[v])
++                .sum()
++        });
++        let at = Poly::new_from_point(&links, Challenge::ONE);
++        let unit = |v: usize| {
++            (0..width)
++                .map(|bit| {
++                    if bit == v {
++                        Challenge::ONE
++                    } else {
++                        Challenge::ZERO
++                    }
++                })
++                .collect::<Vec<_>>()
++        };
++        let constants = (0..width).map(|v| {
++            self.constant_weights(at.as_slice(), &unit(v))
++                .into_par_iter()
++                .sum()
++        });
++        let table = ProductSumcheck::new(by.collect(), constants.collect());
++        let value = sumcheck.last(table, width.ilog2() as usize, &mut rounds);
++        let bits = Poly::new_from_point(&sumcheck.point[links.len()..], Challenge::ONE)
++            .as_slice()
++            .to_vec();
++        (
++            FoldProof { rounds, value },
++            ConstantsClaim { links, bits, value },
++        )
++    }
++
++    /// The one claim a fold leaves of the constants' claims given, as [`Wiring::folded`] for the weights.
++    ///
++    /// # Errors
++    ///
++    /// The shapes disagree, or the rounds do not end on the sum claimed.
++    pub fn folded_constants<C>(
++        claims: &[ConstantsClaim],
++        proof: &FoldProof,
++        challenger: &mut C,
++    ) -> Result<ConstantsClaim, FoldError>
++    where
++        C: CanObserve<Val> + CanSample<Val>,
++    {
++        let first = claims.first().ok_or(FoldError::Shape)?;
++        let (links, width) = (first.links.len(), first.bits.len());
++        let alike = claims
++            .iter()
++            .all(|claim| claim.links.len() == links && claim.bits.len() == width);
++        if !alike
++            || !width.is_power_of_two()
++            || proof.rounds.len() != links + width.ilog2() as usize
++        {
++            return Err(FoldError::Shape);
++        }
++        let (mut sumcheck, weights) = Rounds::new(
++            &claims.iter().map(bound_bits).collect::<Vec<_>>(),
++            challenger,
++        );
++        sumcheck.replay(&proof.rounds);
++        let bits = Poly::new_from_point(&sumcheck.point[links..], Challenge::ONE)
++            .as_slice()
++            .to_vec();
++        let at = |claim: &ConstantsClaim| -> Challenge {
++            let weighed: Challenge = claim.bits.iter().zip(&bits).map(|(&of, &by)| of * by).sum();
++            eq(&claim.links, &sumcheck.point[..links]) * weighed
++        };
++        let weight: Challenge = claims
++            .iter()
++            .zip(&weights)
++            .map(|(claim, &weight)| weight * at(claim))
++            .sum();
++        if sumcheck.running != weight * proof.value {
++            return Err(FoldError::Sum);
++        }
++        sumcheck.point.truncate(links);
++        Ok(ConstantsClaim {
++            links: sumcheck.point,
++            bits,
 +            value: proof.value,
 +        })
 +    }
@@ -19270,6 +19529,31 @@ index 0000000..ce8f52c
 +        assert!(
 +            !Wiring::folded(&claims, &proof, &mut sponge()).is_ok_and(|one| wiring.holds(&one))
 +        );
++
++        // The constants alike: the first claims weigh a word's bits as they please, the folded one by a point.
++        let mut claims: Vec<ConstantsClaim> = (0..3)
++            .map(|_| {
++                let mut claim = ConstantsClaim {
++                    links: random(&mut rng, 4),
++                    bits: random(&mut rng, 64),
++                    value: Challenge::ZERO,
++                };
++                claim.value = wiring.constants(&claim);
++                claim
++            })
++            .collect();
++        for count in 1..=3 {
++            let (proof, one) = wiring.fold_constants(&claims[..count], &mut sponge());
++            assert_eq!(
++                Wiring::folded_constants(&claims[..count], &proof, &mut sponge()),
++                Ok(one.clone())
++            );
++            assert_eq!(wiring.constants(&one), one.value);
++        }
++        claims[2].value += Challenge::ONE;
++        let (proof, _) = wiring.fold_constants(&claims, &mut sponge());
++        let kept = Wiring::folded_constants(&claims, &proof, &mut sponge());
++        assert!(!kept.is_ok_and(|one| wiring.constants(&one) == one.value));
 +    }
 +}
 diff --git a/flock/src/wiring/mod.rs b/flock/src/wiring/mod.rs
@@ -19585,10 +19869,10 @@ index 0000000..4a8014e
 +}
 diff --git a/flock/src/wiring/tests.rs b/flock/src/wiring/tests.rs
 new file mode 100644
-index 0000000..3c41580
+index 0000000..4b95c96
 --- /dev/null
 +++ b/flock/src/wiring/tests.rs
-@@ -0,0 +1,579 @@
+@@ -0,0 +1,601 @@
 +use alloc::vec::Vec;
 +
 +use p3_binary_field::{Poly64, Poly320};
@@ -20145,6 +20429,28 @@ index 0000000..3c41580
 +        Ok(one.clone())
 +    );
 +    assert!(wiring.holds(&one));
++    // The constants alike: the target taken is the public words' sum and the claim's value.
++    let mut told = fold::ConstantsClaim {
++        links: settling.wires[1..].to_vec(),
++        bits: crate::skip::lagrange_weights(settling.wires[0], 64).to_vec(),
++        value: Challenge::ZERO,
++    };
++    told.value = wiring.constants(&told);
++    assert_eq!(
++        settling.constants(&batch, &public, told.value),
++        Some(told.clone())
++    );
++    assert_eq!(
++        settling.constants(&batch, &public, told.value + Challenge::ONE),
++        None
++    );
++    let both = [told.clone(), told];
++    let (folding, one) = wiring.fold_constants(&both, &mut sponge());
++    assert_eq!(
++        Wiring::folded_constants(&both, &folding, &mut sponge()),
++        Ok(one.clone())
++    );
++    assert_eq!(wiring.constants(&one), one.value);
 +
 +    let limbs = |element: Challenge| element.coefficients().map(Poly64::to_bits);
 +    let alpha = settling.alpha;

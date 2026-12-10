@@ -204,29 +204,31 @@ mod tests {
         })
     }
 
-    /// A wallet spending notes of 70 and 30 it was paid, both in a fresh tree, into notes of 60 and 35 to itself
-    /// with a fee of 5: the transaction signed, and its witness.
-    fn spent() -> (Tx, spend::Witness) {
+    /// A wallet spending `notes` notes it was paid, of 70 and then 30 each, all in a fresh tree, into as many to
+    /// itself, the first 5 less for the fee: the transaction signed, and its witness.
+    fn spent(notes: usize) -> (Tx, spend::Witness) {
         let seed = [1; 32];
         let (keys, nk) = (keys::spend(&seed), keys::nk(&seed));
         let (ml_dsa, slh_dsa) = keys::public(&keys);
         let enroll_cm = keys::enroll_cm(&keys);
         let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, &enroll_cm, 0);
         let to = keys::Address { kem: keys::view(&seed, 0).public_key().clone(), owner };
-        let coins =
-            [70, 30].map(|value| Note { value, rho: [u8::try_from(value).unwrap(); 64], memo: [0; MEMO], lock: None });
-        let r = |i: usize| Zeroizing::new([20 + u8::try_from(i).unwrap(); 64]);
-        let leaves: Vec<Digest> = coins.iter().enumerate().map(|(i, coin)| note::commit(coin, &owner, &r(i))).collect();
+        let byte = |i: usize| u8::try_from(i).unwrap();
+        let value = |i: usize| if i == 0 { 70 } else { 30 };
+        let coin = |i: usize| Note { value: value(i), rho: [100 + byte(i); 64], memo: [0; MEMO], lock: None };
+        let r = |i: usize| Zeroizing::new([20 + byte(i); 64]);
+        let leaves: Vec<Digest> = (0..notes).map(|i| note::commit(&coin(i), &owner, &r(i))).collect();
         let mut tree = Tree::default();
         for cm in &leaves {
             assert!(tree.append(*cm).is_some());
         }
-        let nullifiers: Vec<Digest> =
-            coins.iter().enumerate().map(|(i, coin)| note::nullifier(coin, &nk, &r(i))).collect();
-        let seal = |(value, i): (u64, u32)| {
-            note::seal(&Note { value, rho: note::rho(&nullifiers[0], i), memo: [0; MEMO], lock: None }, &to, [3; 32])
+        let nullifiers: Vec<Digest> = (0..notes).map(|i| note::nullifier(&coin(i), &nk, &r(i))).collect();
+        let made = |i: usize| value(i) - if i == 0 { 5 } else { 0 };
+        let seal = |i: usize| {
+            let rho = note::rho(&nullifiers[0], u32::from(byte(i)));
+            note::seal(&Note { value: made(i), rho, memo: [0; MEMO], lock: None }, &to, [3; 32])
         };
-        let (outputs, inners): (Vec<_>, Vec<_>) = [60, 35].into_iter().zip(0..).map(seal).unzip();
+        let (outputs, inners): (Vec<_>, Vec<_>) = (0..notes).map(seal).unzip();
         let tx = Tx {
             version: tx::VERSION,
             anchor: tree.root(),
@@ -240,22 +242,44 @@ mod tests {
             proof: vec![],
         };
         let signature = keys::sign(&keys, &tx.id(), [5; 32]);
-        let input = |(i, coin): (usize, &Note)| spend::Input {
-            note: coin.clone(),
+        let input = |i: usize| spend::Input {
+            note: coin(i),
             owner,
             r: r(i),
             position: i as u64,
             path: path(&leaves, i),
             index: 0,
         };
-        let inputs = coins.iter().enumerate().map(input).collect();
-        let outputs = [60, 35].into_iter().zip(inners).map(|(value, inner)| spend::Output { value, inner }).collect();
+        let inputs = (0..notes).map(input).collect();
+        let outputs =
+            inners.into_iter().enumerate().map(|(i, inner)| spend::Output { value: made(i), inner }).collect();
         (tx, spend::Witness { ml_dsa, slh_dsa, enroll_cm, nk, signature, inputs, outputs })
+    }
+
+    /// The other shapes a transaction may have. Minutes of work, so run when asked for.
+    #[test]
+    #[ignore = "minutes of work"]
+    fn spends_of_four_and_of_sixteen_notes_are_proven_and_checked() {
+        for notes in [4, 16] {
+            let (mut tx, witness) = spent(notes);
+            let time = Instant::now();
+            tx.proof = prove(&tx, 0, &witness).expect("the spend holds");
+            let proved = time.elapsed();
+            let time = Instant::now();
+            assert!(checks(&tx, 0));
+            eprintln!(
+                "PAYMENT of {notes}: proved in {proved:?}, checked in {:?}, {} bytes",
+                time.elapsed(),
+                tx.proof.len()
+            );
+            tx.fee += 1;
+            assert!(!checks(&tx, 0));
+        }
     }
 
     #[test]
     fn a_signed_spend_of_the_coins_is_proven_and_checked() {
-        let (mut tx, witness) = spent();
+        let (mut tx, witness) = spent(2);
         assert!(spend::holds(&tx, 0, &witness));
         let time = Instant::now();
         tx.proof = prove(&tx, 0, &witness).expect("the spend holds");
@@ -285,7 +309,7 @@ mod tests {
 
     #[test]
     fn no_proof_is_made_of_a_spend_that_does_not_hold() {
-        let (tx, mut witness) = spent();
+        let (tx, mut witness) = spent(2);
         witness.outputs[0].value += 1;
         assert!(prove(&tx, 0, &witness).is_none());
     }

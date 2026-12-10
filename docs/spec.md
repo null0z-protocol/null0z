@@ -1080,6 +1080,14 @@ point). Provisional. What can be traced depends on where the fault was:
   costs the node nothing; a peer that holds a place keeps it, so the long-lived are preferred. The place a node
   joins next is drawn by lot from those it knows, one in a part of the network none of its peers is in if there
   is one. This is against one party surrounding a node. Not built: remembering which places proved good.
+- **What merging and checking take in memory, measured 2026-12-10** (this PC, 31.7 GB; item 21 of the plan).
+  Proving and merging in one program: 22.6 GB at its most with one shape's merger, 25.2 GB with all three (six
+  payments, two of each shape). So a machine that merges needs some 32 GB, and holding three mergers adds little
+  to holding one. Checking alone, as a node that merges nothing: 4.7 GB at its most, and 50 s for the first
+  merged block, nearly all of it making the three mergers; a few seconds a block after. So every node that
+  checks merged blocks needs about 5 GB free, which is more than a light machine has. Built: a node makes the
+  mergers as it starts, on its own thread, so no block waits for them. Not done: making what a checker needs
+  without what only a merger needs, which should take much less.
 - **The verifiers tried on spoiled input, 2026-12-10.** 400 spoiled payment proofs and 100 spoiled merges, each
   refused and each check returned (37 s and 21 s): a byte changed anywhere, the first 512 bytes (where lengths
   are) set high, the proof cut short, bytes added. No panic was caught and no memory ran out. The tests run 8 of

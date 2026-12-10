@@ -76,6 +76,8 @@ fn main() -> io::Result<()> {
     }
     let tried = AtomicU64::new(0);
     thread::scope(|scope| {
+        // Not when the first merged block comes: that block would wait most of a minute to be checked.
+        scope.spawn(proof::merge::ready);
         for peer in peers {
             let node = &node;
             // A peer named is one to stay with: when the link ends it is tried again.

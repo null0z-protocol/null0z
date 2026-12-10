@@ -290,12 +290,34 @@ mod tests {
         txs.iter().enumerate().map(|(at, tx)| (tx, if at == 1 { t_in } else { 0 })).collect()
     }
 
+    /// Checks the merge of `count` payments that an earlier run wrote in `file` under `MERGE_FILE`, as a node that
+    /// merges nothing does: to measure what checking alone takes. False if there is no such file yet.
+    fn checked_alone(file: &str, count: usize) -> bool {
+        let Ok(bytes) = std::fs::read(file) else { return false };
+        let mut rest = &bytes[..];
+        let mut part = || {
+            let (len, after) = rest.split_first_chunk::<4>().unwrap();
+            let (part, after) = after.split_at(u32::from_le_bytes(*len) as usize);
+            rest = after;
+            part
+        };
+        let txs: Vec<Tx> = (0..count).map(|_| Tx::decode(part()).unwrap()).collect();
+        let (tree, time) = (part(), Instant::now());
+        assert!(merge::checks(&paid(&txs, 0), tree));
+        eprintln!("CHECK alone of {count} payments in {:?}", time.elapsed());
+        true
+    }
+
     /// Payments proved, merged into one proof as a block carries it, and checked as a node checks a block: from
     /// the transactions without their proofs. Two, and with `MERGE_PAYMENTS` set, that many.
     #[test]
     #[ignore = "minutes of work and gigabytes"]
     fn payments_are_merged_and_the_merge_is_checked() {
         let count: usize = std::env::var("MERGE_PAYMENTS").map_or(2, |count| count.parse().expect("a count"));
+        let kept = std::env::var("MERGE_FILE").ok();
+        if kept.as_ref().is_some_and(|file| checked_alone(file, count)) {
+            return;
+        }
         // `MERGE_NOTES` is the payments' shape: `2`, `4`, `16`, or a list such as `2,4` they take in turn.
         let shapes = std::env::var("MERGE_NOTES").unwrap_or("2".into());
         let shapes: Vec<usize> = shapes.split(',').map(|notes| notes.parse().expect("a count")).collect();
@@ -345,6 +367,11 @@ mod tests {
         let tree = tree.expect("payments to merge");
         eprintln!("jobs: {}", jobs.lock().unwrap());
         let merging = time.elapsed();
+        if let Some(file) = kept {
+            let sized = |part: Vec<u8>| [&u32::try_from(part.len()).unwrap().to_le_bytes()[..], &part].concat();
+            std::fs::write(file, txs.iter().map(Tx::light).chain([tree.clone()]).flat_map(sized).collect::<Vec<u8>>())
+                .unwrap();
+        }
         // Who checks holds the transactions without their proofs.
         let bytes: usize = txs.iter().map(|tx| tx.proof.len()).sum();
         for tx in &mut txs {

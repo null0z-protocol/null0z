@@ -213,6 +213,14 @@ static MERGERS: [LazyLock<Option<Merger>>; 3] = [
     LazyLock::new(Merger::new::<16>),
 ];
 
+/// Makes the mergers of every shape now: most of a minute and gigabytes (measured: 50 s, 4.7 GB). A node does
+/// it as it starts, on a thread of its own, so that the first merged block it is given is checked in seconds.
+pub fn ready() {
+    for merger in &MERGERS {
+        LazyLock::force(merger);
+    }
+}
+
 /// The payments `paid` by shape, in their order, with each shape's merger: a shape none has is left out.
 /// `None` if one is of no shape, or is the only one of its shape: that one keeps its proof.
 fn shapes<'a, 'b>(paid: &'a [Paid<'b>]) -> Option<Vec<(&'static Merger, Vec<Paid<'b>>)>> {

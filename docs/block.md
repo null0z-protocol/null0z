@@ -67,12 +67,16 @@ block: `txs` is what it was with no merge, and a node takes either form (`State:
 holds with the merge, or without it). So a node that keeps old blocks can merge them at leisure and delete
 the proofs.
 
-- `Forks::merge` makes it for a held block: its payments of two notes that no transparent coin pays into,
-  an even count; the rest keep their proofs. It is kept in its own files (`merges`), which are never
-  deleted, and from then on the block is read and served with the merge.
-- `Forks::shed` deletes the files of proofs the merges have made needless.
-- **Not wired into the node program yet**: nothing calls these but the tests, and the node has no setting
-  to keep every block.
+- **How to run it:** `node <dir> <address> --archive --merge ...`. `--archive` keeps every block for good;
+  with `--merge` a thread takes the oldest block that has payments to merge, merges them without holding
+  the chain, keeps the merge and deletes the proofs' files that merges have made needless
+  (`Node::merge_old`, `Forks::unmerged`, `Forks::merged`, `Forks::shed`). A mining node merges what waits
+  for the next block first.
+- What is merged: the block's payments of two notes that no transparent coin pays into, an even count; the
+  rest keep their proofs. The merge is kept in its own files (`merges`), which are never deleted, and from
+  then on the block is read and served with it.
+- After a restart the node looks through the chain again from the first block; blocks that have a merge are
+  passed over.
 
 ## Who makes the merge
 

@@ -32,7 +32,7 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use store::{At, Store};
-use tx::{Paid, Proved, Tx, take};
+use tx::{Proved, Tx, take};
 
 /// How many blocks a pruned node keeps, and so how far back it can leave its chain by itself: about a week.
 pub const KEEP: usize = if cfg!(test) { 12 } else { 2_016 };
@@ -161,28 +161,37 @@ impl Forks {
         Some(self.read(self.blocks.get(id)?.at, false).ok()?.0)
     }
 
-    /// Makes the merge of a held block's payments, to stand in place of their proofs from now on: those of two
-    /// notes that no transparent coin pays into, an even count of them; the rest keep their proofs. `merge` is
-    /// `proof::merge::merged`. Returns whether it made one: not for a block that is not held whole, has a merge,
-    /// or has fewer than two such payments.
+    /// The first block of the active chain at height `from` or above that a merge can be made for: one held
+    /// whole, with no merge, and at least two payments of two notes that no transparent coin pays into. Its
+    /// height, the block, and which of its transactions those are, an even count: the rest keep their proofs.
+    /// Who merges takes the block and works without the chain: `proof::merge::merged` is minutes of work.
+    #[must_use]
+    pub fn unmerged(&self, from: usize) -> Option<(usize, Block, Vec<usize>)> {
+        let fits = |tx: &Tx| (tx.nullifiers.len(), tx.outputs.len()) == tx::SHAPES[0] && tx.t_inputs.is_empty();
+        (from..self.active.len()).find_map(|height| {
+            let block = self.block(&self.active[height]).filter(|block| block.merge.is_empty())?;
+            let mut of: Vec<usize> = (0..block.txs.len()).filter(|&at| fits(&block.txs[at])).collect();
+            of.truncate(of.len() & !1);
+            (!of.is_empty()).then_some((height, block, of))
+        })
+    }
+
+    /// Keeps `merge`, the merge of the transactions `of` of `block` as [`Forks::unmerged`] gave them, to stand in
+    /// place of their proofs from now on.
     ///
     /// # Errors
     /// If the disk fails.
-    pub fn merge(&mut self, id: &Digest, merge: impl Fn(&[Paid<'_>]) -> Option<Vec<u8>>) -> io::Result<bool> {
-        let Some(mut block) = self.block(id).filter(|block| block.merge.is_empty()) else { return Ok(false) };
-        let fits = |tx: &Tx| (tx.nullifiers.len(), tx.outputs.len()) == tx::SHAPES[0] && tx.t_inputs.is_empty();
-        let mut of: Vec<usize> = (0..block.txs.len()).filter(|&at| fits(&block.txs[at])).collect();
-        of.truncate(of.len() & !1);
-        let paid: Vec<Paid<'_>> = of.iter().map(|&at| (&block.txs[at], 0)).collect();
-        let Some(merge) = (!paid.is_empty()).then(|| merge(&paid)).flatten() else { return Ok(false) };
-        for at in of {
-            block.txs[at].proof = hash::hash(hash::Tag::Light, &[&block.txs[at].proof]).to_vec();
+    pub fn merged(&mut self, mut block: Block, of: &[usize], merge: &[u8]) -> io::Result<()> {
+        for &at in of {
+            let tx = block.txs.get_mut(at).ok_or(ErrorKind::InvalidInput)?;
+            tx.proof = hash::hash(hash::Tag::Light, &[&tx.proof]).to_vec();
         }
-        let proofs = block.txs.iter().map(|tx| &tx.proof).chain([&merge]);
+        let proofs = block.txs.iter().map(|tx| &tx.proof[..]).chain([merge]);
         let record: Vec<u8> = proofs.flat_map(|proof| [&len(proof)[..], proof].concat()).collect();
+        let id = block.header.id();
         let at = self.merges.append(&[&id[..], &record].concat())?;
-        self.late.insert(*id, at);
-        Ok(true)
+        self.late.insert(id, at);
+        Ok(())
     }
 
     /// Deletes the records of proofs that merges have made needless: those of the active chain's blocks up to
@@ -760,9 +769,10 @@ mod tests {
         state.apply(&second, &WORK, NOW, |_| true).unwrap();
         add(&mut forks, &second).unwrap();
         let mut rival = state.clone();
-        let merge = |paid: &[Paid<'_>]| Some(vec![u8::try_from(paid.len()).unwrap(); 100]);
-        let made = [&second, &first].map(|b| forks.merge(&b.header.id(), merge).unwrap());
-        assert_eq!(made, [true, false], "one payment keeps its proof");
+        let (at, held, of) = forks.unmerged(2).unwrap();
+        assert_eq!((at, &of[..]), (4, &[0, 1][..]), "the block of one payment is passed over: it keeps its proof");
+        forks.merged(held, &of, &[2; 100]).unwrap();
+        assert!(forks.unmerged(0).is_none());
         let late = forks.block(&second.header.id()).unwrap();
         assert_eq!((late.header.id(), &late.merge), (second.header.id(), &vec![2; 100]), "the same block");
         assert_eq!(late.txs.iter().map(Tx::pruned).collect::<Vec<_>>(), [true, true, false]);
@@ -809,7 +819,8 @@ mod tests {
         // Nothing is shed before the merge is made: the block's proofs are all that proves it.
         forks.shed().unwrap();
         assert_eq!((files(), forks.block(&paid.header.id()).unwrap().merge.len()), (2, 0));
-        assert!(forks.merge(&paid.header.id(), |_| Some(vec![7; 100])).unwrap());
+        let (_, held, of) = forks.unmerged(0).unwrap();
+        forks.merged(held, &of, &[7; 100]).unwrap();
         forks.shed().unwrap();
         assert_eq!(files(), 1, "the file of its proofs is gone");
         drop(forks);

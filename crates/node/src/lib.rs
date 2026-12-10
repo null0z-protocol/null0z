@@ -29,7 +29,7 @@ use state::{Block, Reject};
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -79,6 +79,8 @@ pub struct Node<W, P> {
     /// Payments merged for a block to come, each as a block carries it, and their merge (`docs/block.md`).
     /// Locked last, or alone.
     merged: Mutex<Option<(Vec<Tx>, Vec<u8>)>>,
+    /// The height below which the old blocks have been looked at for merging.
+    old: AtomicUsize,
 }
 
 /// The places a node knows nodes take connections at.
@@ -95,20 +97,20 @@ struct Book {
 }
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
-    /// A node keeping its chain in `dir`, with no peers yet.
+    /// A node keeping its chain in `dir`, with no peers yet; every block of it for good if `archive`.
     ///
     /// # Errors
     /// As for [`Forks::open`].
-    pub fn open(dir: &Path, work: W, proof_ok: P) -> io::Result<Self> {
-        let forks = Mutex::new(Forks::open(dir, false, now(), &proof_ok)?);
+    pub fn open(dir: &Path, archive: bool, work: W, proof_ok: P) -> io::Result<Self> {
+        let forks = Mutex::new(Forks::open(dir, archive, now(), &proof_ok)?);
         // A line that names no place is passed over: the file is only a help to find peers sooner.
         let file = dir.join("peers");
         let known = std::fs::read_to_string(&file).unwrap_or_default();
         let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
-        let (pool, peers, asked, merged) = Default::default();
-        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok, merged })
+        let (pool, peers, asked, merged, old) = Default::default();
+        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok, merged, old })
     }
 
     /// The number of blocks in the active chain.
@@ -241,6 +243,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let Some(bytes) = merge(&paid) else { return 0 };
         *lock(&self.merged) = Some((light, bytes));
         waiting.len()
+    }
+
+    /// Makes the merge of the next old block that has payments to merge, to stand in place of their proofs,
+    /// and deletes the proofs that merges have made needless (`docs/block.md`): for a node that keeps every
+    /// block. `merge` is as for [`Node::merge`], and works without holding the chain. Returns the block's height,
+    /// or `None` when no block is left to merge.
+    ///
+    /// # Errors
+    /// If the disk fails.
+    pub fn merge_old(&self, merge: impl Fn(&[Paid<'_>]) -> Option<Vec<u8>>) -> io::Result<Option<usize>> {
+        let Some((height, block, of)) = lock(&self.forks).unmerged(self.old.load(Relaxed)) else { return Ok(None) };
+        let paid: Vec<Paid<'_>> = of.iter().map(|&at| (&block.txs[at], 0)).collect();
+        let bytes = merge(&paid);
+        self.old.store(height + 1, Relaxed);
+        if let Some(bytes) = bytes {
+            let mut forks = lock(&self.forks);
+            forks.merged(block, &of, &bytes)?;
+            forks.shed()?;
+        }
+        Ok(Some(height))
     }
 
     /// Tries `tries` nonces for the next block of the active chain: the waiting transactions that pay most, the
@@ -488,7 +510,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("coin-node-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let work: Work = |_, _| [0; 32];
-        let node = Arc::new(Node::open(&dir, work, proof_ok).unwrap());
+        let node = Arc::new(Node::open(&dir, false, work, proof_ok).unwrap());
         for b in blocks {
             lock(&node.forks).add(b, |_, _| [0; 32], now(), |_| true).unwrap();
         }
@@ -630,6 +652,19 @@ mod tests {
             assert_eq!((pruned, &block.merge), (vec![true, true, false], &vec![2; 100]), "a peer takes it whole");
         }
         assert_eq!(lock(&b.pool).template(tx::BLOCK).len(), 0, "and they wait no more");
+        // Two more are mined with their proofs, and merged once the block is old: the same block, held by its
+        // merge from then on.
+        for with in 4..=5 {
+            let tx = pays(with);
+            let nonce = mempool::stamp(&tx);
+            b.submit(tx, nonce).unwrap();
+        }
+        assert!(b.mine(&MINER, 1, &b.work).unwrap());
+        let tip = lock(&b.forks).state().tip();
+        assert_eq!(b.merge_old(|paid| Some(vec![9; paid.len()])).unwrap(), Some(3));
+        assert_eq!(b.merge_old(|_| unreachable!("none is left")).unwrap(), None);
+        let held = lock(&b.forks).block(&tip).unwrap();
+        assert!(held.merge == [9; 2] && held.txs.iter().all(Tx::pruned) && held.header.id() == tip);
     }
 
     /// The whole way with the real proof: a wallet follows one node's chain, pays, the proof is checked by both

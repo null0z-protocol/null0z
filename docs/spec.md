@@ -1080,6 +1080,10 @@ point). Provisional. What can be traced depends on where the fault was:
   costs the node nothing; a peer that holds a place keeps it, so the long-lived are preferred. The place a node
   joins next is drawn by lot from those it knows, one in a part of the network none of its peers is in if there
   is one. This is against one party surrounding a node. Not built: remembering which places proved good.
+- **Limits on the chain conversation, built 2026-12-10.** A peer whose chain changes while it is read is asked
+  for it from the start, which has the node check headers anew: after 3 such starts with no block taken and no
+  end reached, the peer is dropped. A peer that says other things and leaves a question about its chain
+  unanswered for 600 seconds is dropped. Both provisional. A peer that says nothing at all is dropped as before.
 - The waiting transactions (`crates/mempool`), checked cheapest rule first. The stamp: a nonce that gives
   `hash(stamp, hash(stamp, transaction bytes), nonce)` 20 leading zero bits, over the proof too, so one stamp
   cannot carry many forged proofs. The fee floor: 10,000 units (0.0001 coin) for 2 outputs, twice that for 4,

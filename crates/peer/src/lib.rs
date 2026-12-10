@@ -204,8 +204,17 @@ pub enum Stopped {
     Disk(ErrorKind),
 }
 
-/// One side of the conversation with one peer.
-pub struct Peer(Stage);
+/// The most times running a peer's chain may be asked for from the start because it changed while it was being
+/// read, with no block taken and no end reached between: a chain changes now and then, not without end, and
+/// each start has this node check headers anew. Provisional.
+const AGAIN: u8 = 3;
+/// Seconds a peer may leave a question about its chain unanswered while it says other things. Long enough for
+/// the largest block over a slow line. Provisional.
+const PATIENCE: u64 = 600;
+
+/// One side of the conversation with one peer: where it stands, the times its chain was asked for anew, and
+/// when the question it has yet to answer was put.
+pub struct Peer(Stage, u8, u64);
 
 enum Stage {
     /// Nothing asked.
@@ -222,7 +231,7 @@ impl Peer {
     /// A peer that has just connected, and the question to send it.
     #[must_use]
     pub fn new(forks: &Forks) -> (Peer, Message) {
-        (Peer(Stage::Measuring(None, vec![])), Message::GetHeaders(forks.locator()))
+        (Peer(Stage::Measuring(None, vec![]), 0, 0), Message::GetHeaders(forks.locator()))
     }
 
     /// Takes a message from the peer and gives the one to send back, if any. `work`, `proof_ok` and `now` are as
@@ -232,6 +241,28 @@ impl Peer {
     /// # Errors
     /// Why nothing more should be taken from this peer.
     pub fn receive(
+        &mut self,
+        message: Message,
+        forks: &mut Forks,
+        now: u64,
+        work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
+        proof_ok: impl Fn(Proved<'_>) -> bool,
+        held: impl Fn(&Tx) -> Option<Vec<u8>>,
+    ) -> Result<Option<Message>, Stopped> {
+        let answer = self.answer(message, forks, now, work, proof_ok, held)?;
+        let asks = matches!(answer, Some(Message::GetHeaders(_) | Message::GetBlock(_) | Message::GetLight(_)));
+        if asks || self.2 == 0 || matches!(self.0, Stage::Idle) {
+            self.2 = now;
+        }
+        // It talks, and has left what it was asked unanswered too long, or changed its chain too often.
+        if self.1 > AGAIN || now > self.2.saturating_add(PATIENCE) {
+            return self.stop(Stopped::Bad);
+        }
+        Ok(answer)
+    }
+
+    /// Takes a message and gives the one to send back, as [`Peer::receive`] has it.
+    fn answer(
         &mut self,
         message: Message,
         forks: &mut Forks,
@@ -300,7 +331,10 @@ impl Peer {
         proof_ok: impl Fn(Proved<'_>) -> bool,
     ) -> Result<Option<Message>, Stopped> {
         match forks.add(block, work, now, proof_ok) {
-            Ok(_) => Ok(Some(self.next(forks))),
+            Ok(_) => {
+                self.1 = 0;
+                Ok(Some(self.next(forks)))
+            }
             Err(Refused::Deep) => self.stop(Stopped::Deep),
             Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
             Err(_) => self.stop(Stopped::Bad),
@@ -364,13 +398,12 @@ impl Peer {
 
     /// Asks from the start, from where this node's chain is now.
     fn again(&mut self, forks: &Forks) -> Message {
-        let (peer, ask) = Peer::new(forks);
-        *self = peer;
-        ask
+        (self.0, self.1) = (Stage::Measuring(None, vec![]), self.1.saturating_add(1));
+        Message::GetHeaders(forks.locator())
     }
 
     fn idle(&mut self) -> Option<Message> {
-        self.0 = Stage::Idle;
+        (self.0, self.1) = (Stage::Idle, 0);
         None
     }
 
@@ -563,6 +596,34 @@ mod tests {
         let wrong = Message::Block(Box::new(mine(&mut State::default(), 1, 7).remove(0)));
         assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Bad));
         assert_eq!(forks.state().height(), 0, "nothing was stored");
+        close(vec![a]);
+    }
+
+    #[test]
+    fn a_peer_whose_chain_keeps_changing_or_that_leaves_a_question_unanswered_is_stopped() {
+        let blocks = mine(&mut State::default(), BATCH + 1, 0);
+        let headers =
+            |of: std::ops::Range<usize>| Message::Headers(blocks[of].iter().map(|b| b.header.clone()).collect());
+        let (mut a, _) = node("patient", &[]);
+        let Node(forks, peer, ..) = &mut a;
+        let mut hears =
+            |peer: &mut Peer, message, now| peer.receive(message, forks, now, |_, _| [0; 32], |_| true, |_| None);
+
+        // A full batch, then one that does not follow it: the chain changed, and it is asked for from the start.
+        // That is borne a few times with no block taken between, not without end.
+        for round in 0..=AGAIN {
+            assert!(matches!(hears(peer, headers(0..BATCH), NOW), Ok(Some(Message::GetHeaders(_)))));
+            let anew = hears(peer, headers(0..1), NOW);
+            assert_eq!(anew.is_err(), round == AGAIN, "round {round}");
+        }
+
+        // A question may wait while the peer says other things, for a time.
+        *peer = Peer(Stage::Measuring(None, vec![]), 0, 0);
+        assert!(matches!(hears(peer, Message::Quiet, NOW), Ok(None)));
+        assert!(matches!(hears(peer, Message::Quiet, NOW + PATIENCE), Ok(None)));
+        assert_eq!(hears(peer, Message::Quiet, NOW + PATIENCE + 1).err(), Some(Stopped::Bad));
+        // With nothing asked, a peer may be quiet as long as it likes.
+        assert!(matches!(hears(peer, Message::Quiet, NOW + 9 * PATIENCE), Ok(None)));
         close(vec![a]);
     }
 

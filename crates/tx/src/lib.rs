@@ -45,10 +45,11 @@ const KEM: usize = 1_568;
 /// its hash: what a node keeps of a block for good. Provisional (spec: "Blocks").
 pub const BLOCK: usize = 20_000_000;
 /// Most bytes a block's proofs and its merge may take beyond their hashes. They travel beside the block and a
-/// node drops them after a day or two, so they have a limit of their own: about 316 payments with their own
-/// proofs, which one computer checks in 19 s (measured), where counting them in `BLOCK` held 49 and made
-/// hundreds of payments wait for a merge no one computer makes in a block's time. Provisional.
-pub const PROOFS: usize = 128_000_000;
+/// node drops them after a day or two, so they have a limit of their own: about 98 payments with their own
+/// proofs and no merge, twice what counting them in `BLOCK` held. It was 128 MB for a day (316 payments, a
+/// full block 121 MB of traffic); the chain is for settling and for opening and closing channels, and fast
+/// payments are the channels' (the owner, 2026-12-10), so the chain need not carry hundreds. Provisional.
+pub const PROOFS: usize = 40_000_000;
 
 const T_INPUT: usize = 64 + 4 + SIGNER + 1;
 /// Bytes of a key, what its address holds beside it and its signature.

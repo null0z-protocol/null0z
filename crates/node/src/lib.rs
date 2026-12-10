@@ -71,7 +71,7 @@ const EMBARGO: u64 = if cfg!(test) { 1 } else { 30 };
 /// The most transactions handed on and not yet heard of. Provisional.
 const STEMMED: usize = 1_024;
 /// The most proofs a node checks for relay in a minute, whoever sends them: the one verification budget (spec:
-/// "Network"). A block holds some 316 payments and comes every five minutes, so this is three times what the
+/// "Network"). A block holds some 98 payments and comes every five minutes, so this is nine times what the
 /// chain can take, and all of one core (a check is a third of a second). A payment past it is not lost: it is
 /// asked for when the minute is over ([`Node::ask`]). Peers that came to this node have half of it between them,
 /// so that those it chose, whom an attacker cannot be at will, are still heard when the others spend theirs.
@@ -1213,14 +1213,14 @@ mod tests {
         proof::proves(Proved::Tx(REAL.get().expect("a payment"), 0))
     }
 
-    /// A full block's way between nodes, timed: `FULL` payments (300 unless set), each with a proof of a real
+    /// A full block's way between nodes, timed: `FULL` payments (98 unless set, a block's most), each with a proof of a real
     /// one's size that costs a real check. First as it should go: the payments relayed, then the block mined and
     /// taken by a node that holds them. Then the worst: a node that saw none of them takes the block.
     #[test]
     #[ignore = "minutes of work and gigabytes"]
     fn a_full_block_passes_between_nodes() {
         use wallet::{Ledger, Payment, Viewer};
-        let count: u16 = std::env::var("FULL").map_or(300, |count| count.parse().expect("a count"));
+        let count: u16 = std::env::var("FULL").map_or(98, |count| count.parse().expect("a count"));
         let blocks = mine(usize::try_from(money::MATURITY).unwrap() + 2);
         let ((a, a_at), (b, b_at), (c, _)) = (
             checking("full-a", &blocks, costly),

@@ -572,7 +572,7 @@ impl<S: Read + Write> Node<S> {
     /// If the stream fails, as it does when the node drops the sender of a transaction no honest wallet makes.
     pub fn send(&mut self, tx: Tx) -> io::Result<()> {
         let nonce = mempool::stamp(&tx);
-        self.seal.send(&mut self.stream, &Message::Tx(Box::new(tx), nonce).encode())?;
+        self.seal.send(&mut self.stream, &Message::Stem(Box::new(tx), nonce).encode())?;
         self.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
     }
 

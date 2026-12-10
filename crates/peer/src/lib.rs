@@ -52,6 +52,10 @@ pub enum Message {
     /// A transaction for the next block, and the nonce that stamps it for relay. The node takes it into its
     /// mempool; it is no part of the conversation about the chain.
     Tx(Box<Tx>, u64),
+    /// A transaction on the first leg of its way (Dandelion++, spec: "Network"): the receiver hands it to one
+    /// peer the same way, or tells every peer of it, and does not show meanwhile that it holds it. So the node a
+    /// transaction is first seen at by all is not the one it came from.
+    Stem(Box<Tx>, u64),
     /// The sender holds a waiting transaction with this ID. A node without it asks for it, so a transaction's
     /// bytes come to a node once however many of its peers hold it.
     Have(Digest),
@@ -85,6 +89,7 @@ impl Message {
             Message::Light(block) => (11, block.light()),
             Message::Have(id) => (12, id.to_vec()),
             Message::GetTx(id) => (13, id.to_vec()),
+            Message::Stem(tx, nonce) => (14, [&nonce.to_le_bytes()[..], &tx.encode()].concat()),
         };
         [&[kind][..], &body].concat()
     }
@@ -123,6 +128,10 @@ impl Message {
             11 if body.len() <= tx::BLOCK => Message::Light(Box::new(Block::decode(body)?)),
             12 => Message::Have(body.try_into().ok()?),
             13 => Message::GetTx(body.try_into().ok()?),
+            14 => {
+                let (nonce, tx) = body.split_first_chunk()?;
+                Message::Stem(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
+            }
             _ => return None,
         })
     }

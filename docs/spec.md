@@ -871,10 +871,29 @@ point). Provisional. What can be traced depends on where the fault was:
   AES-256-GCM with the count of earlier messages as the nonce (16 B added), at most a block and one byte. A
   message changed, dropped, repeated, moved or sent back does not open, and the link is over. Not built:
   pinned identities, and padding (the lengths show).
-- Dandelion++ relay, native Tor and I2P (classical crypto; the inner ML-KEM layer protects content). Built: the
-  node and the wallet make every link by a SOCKS5 proxy when told (`--tor`, `link::proxied`), names handed to
-  the proxy unresolved, so onion peers work; such a node names no place of its own and keeps none for a peer.
-  Not built: Dandelion++, I2P, onion addresses told from node to node, Tor run by the program itself.
+- Where a payment came from, hidden in two layers that fail differently (2026-12-10).
+  - **Dandelion++, built** (`Message::Stem`, `Node::stemmed`). A wallet's transaction goes to its node on a
+    first leg; the node takes it into its mempool, tells no one it holds it, and hands it to one peer it
+    chose itself, the same peer for an epoch of 10 minutes. One epoch in five a node instead tells all its
+    peers. A node that hears nothing of a transaction it handed on tells all itself after 30 to 60 s. So the
+    node everyone first hears a payment from is some hops from the one it entered at. Every hop is one of the
+    coin's own ML-KEM links, so this layer does not rest on any elliptic curve. All numbers provisional.
+  - **Tor, first piece built** (`--tor`, `link::proxied`): the node and the wallet make every link by a SOCKS5
+    proxy, names handed to it unresolved, so onion peers work; such a node names no place of its own and
+    keeps none for a peer.
+  - **Tor is not quantum-resistant (the owner's point, 2026-12-10).** Its circuits are keyed with X25519 and
+    its relays and onion services are named by Ed25519 keys. Whoever records Tor traffic today can, with a
+    quantum computer later, open the layers and read which address reached which node or onion service: the
+    one thing Tor is used here to hide. The payment's content stays shut, since the ML-KEM link is inside.
+    So Tor hides a node from today's observers and is an extra, never what the coin's privacy is said to
+    rest on. (Tor has proposals for post-quantum handshakes; whether any is deployed was not checked.)
+  - **What the first layer does not hide.** A watcher of many links sees a message of a payment's size move
+    hop by hop, and when: no key is needed for that. Proposed, provisional, not built: every message padded
+    to a few sizes and sent on a timer with empty ones between; and a first leg wrapped by the wallet for
+    three nodes in turn under their ML-KEM keys, so no node on it sees both ends (this needs nodes to have
+    keys they are known by, which are not built either).
+  - Not built: I2P (classical as Tor is), onion addresses told from node to node, Tor run by the program
+    itself.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global
@@ -898,7 +917,7 @@ point). Provisional. What can be traced depends on where the fault was:
   refused. Built: this conversation. Not built: the encrypted link, timeouts, choosing among peers, the
   verification budget (headers are checked twice in a long catch-up, and a peer whose chain changes makes the
   node start again). A transaction travels as one message with its stamp: a node that takes it into its mempool
-  sends it to every other peer (plain flooding until Dandelion++), and drops a sender only for no stamp, a proof
+  tells every other peer it holds it, or hands it on alone if it came on its first leg (Dandelion++, above), and drops a sender only for no stamp, a proof
   that does not check or a transparent signature that is not the owner's, since a late or doubled transaction
   is no fault.
 - Releases are dual-signed.

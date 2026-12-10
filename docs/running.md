@@ -85,11 +85,15 @@ wallet --tor 127.0.0.1:9050 balance my.store abcdefgh.onion:18444 < my.words
 - To take connections, make an onion service in Tor's `torrc` and listen only on this machine:
 
   ```
-  HiddenServiceDir C:	or\coin
+  HiddenServiceDir C:\tor\coin
   HiddenServicePort 18444 127.0.0.1:18444
   ```
 
-  Tor writes the onion address in `C:	or\coin\hostname`. Give that address to the nodes that should join you.
+  Tor writes the onion address in `C:\tor\coin\hostname`. Give that address to the nodes that should join you.
+- Tor's own keys are elliptic-curve, so recorded Tor traffic can be opened by a quantum computer later and
+  show which address reached which node. Use it against today's observers; the coin's own protection of
+  where a payment came from is the first leg each payment takes from node to node (`docs/spec.md`,
+  "Network"), which needs no setting.
 - Not built: nodes telling each other of onion addresses (name your peers by hand), Dandelion++, I2P, and
   padding (the sizes of messages show). **Not yet run against Tor itself**: tested with a stand-in proxy that
   speaks the same protocol, since Tor is not on the PC it was written on.

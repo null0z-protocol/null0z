@@ -56,6 +56,16 @@ const MERGED: usize = 8;
 
 /// The most transactions asked for and not yet come. Provisional.
 const ASKED: usize = 1_024;
+/// Seconds a node keeps one part in the first leg of transactions (Dandelion++): for each it either hands them
+/// on or tells everyone, and hands them to the same peer. Provisional.
+const EPOCH: u64 = if cfg!(test) { u64::MAX } else { 600 };
+/// One epoch in this many a node tells everyone of the transactions handed to it. Provisional.
+const FLUFF: u64 = 5;
+/// Seconds a node waits to hear from others of a transaction it handed on, before it tells everyone itself: this
+/// many and up to as many again, so the wait does not say how far along the transaction was. Provisional.
+const EMBARGO: u64 = if cfg!(test) { 1 } else { 30 };
+/// The most transactions handed on and not yet heard of. Provisional.
+const STEMMED: usize = 1_024;
 /// How often a node tells its peers it is still there.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
 
@@ -83,6 +93,11 @@ pub struct Node<W, P> {
     old: AtomicUsize,
     /// The SOCKS5 proxy every link it makes goes by, Tor's, if it hides where it is.
     tor: Option<String>,
+    /// Transactions handed on to one peer and not yet heard of from another, and when each is told to all
+    /// regardless. Locked alone.
+    stem: Mutex<Vec<([u8; 64], u64)>>,
+    /// What decides its part in each epoch and the peer it hands on to: random, and told to no one.
+    seed: u64,
 }
 
 /// The places a node knows nodes take connections at.
@@ -94,6 +109,9 @@ struct Book {
     own: Vec<SocketAddr>,
     /// Each peer that named its place or was joined at it, and the place: these are not joined again.
     linked: Vec<(SocketAddr, SocketAddr)>,
+    /// The peers this node chose and joined: a transaction's first leg goes by these, which an attacker cannot
+    /// make itself as it can a peer that joins.
+    dialed: Vec<SocketAddr>,
     /// The file `known` is kept in.
     file: PathBuf,
 }
@@ -111,8 +129,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
-        let (pool, peers, asked, merged, old) = Default::default();
-        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok, merged, old, tor: None })
+        let (pool, peers, asked, merged, old, stem) = Default::default();
+        let seed = u64::from_le_bytes(*random()?);
+        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok, merged, old, tor: None, stem, seed })
     }
 
     /// The node making every link by the SOCKS5 proxy at `proxy`, Tor's (spec: "Network"). It then tells no
@@ -177,6 +196,19 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             });
             peers.spawn(|| {
                 loop {
+                    // A transaction handed on and not heard of since is told to all: the peer may have dropped it.
+                    thread::sleep(Duration::from_secs(1));
+                    let (now, mut stem) = (now(), lock(&self.stem));
+                    let due: Vec<[u8; 64]> = stem.iter().filter(|(_, at)| *at <= now).map(|(id, _)| *id).collect();
+                    stem.retain(|(_, at)| *at > now);
+                    drop(stem);
+                    for id in due.into_iter().filter(|id| lock(&self.pool).held(id).is_some()) {
+                        self.send(|_| true, &Message::Have(id).encode());
+                    }
+                }
+            });
+            peers.spawn(|| {
+                loop {
                     thread::sleep(QUIET);
                     self.send(|_| true, &Message::Quiet.encode());
                 }
@@ -232,7 +264,43 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// The relay rule it breaks.
     pub fn submit(&self, tx: Tx, nonce: u64) -> Result<(), mempool::Refused> {
-        self.take(Message::Tx(Box::new(tx), nonce), |_| true)
+        self.stemmed(Message::Stem(Box::new(tx), nonce), None)
+    }
+
+    /// This epoch's number from the node's secret: its part in the first leg, and the peer it hands on to.
+    fn part(&self) -> u64 {
+        (self.seed ^ (now() / EPOCH)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32
+    }
+
+    /// Takes a transaction on its first leg (`Message::Stem`), from the peer at `from` or from this node's own
+    /// wallet: into the mempool, then on to this epoch's one peer, or to all if this epoch it tells all, has no
+    /// other peer, or holds too many handed on already.
+    fn stemmed(&self, message: Message, from: Option<SocketAddr>) -> Result<(), mempool::Refused> {
+        let bytes = message.encode();
+        let Message::Stem(tx, nonce) = message else { return Ok(()) };
+        let id = tx.id();
+        let forks = lock(&self.forks);
+        lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
+        drop(forks);
+        let book = lock(&self.book);
+        let mut next: Vec<SocketAddr> = book.dialed.iter().filter(|at| Some(**at) != from).copied().collect();
+        drop(book);
+        if next.is_empty() {
+            next = lock(&self.peers).iter().map(|(at, ..)| *at).filter(|at| Some(*at) != from).collect();
+        }
+        next.sort_unstable();
+        let (part, mut stem) = (self.part(), lock(&self.stem));
+        let next = next.get(usize::try_from(part / FLUFF).unwrap_or(0) % next.len().max(1)).copied();
+        if let Some(next) = next.filter(|_| part % FLUFF != 0 && stem.len() < STEMMED) {
+            let wait = EMBARGO + random::<8>().map_or(0, |more| u64::from_le_bytes(*more) % (EMBARGO + 1));
+            stem.push((id, now() + wait));
+            drop(stem);
+            self.send(|to| *to == next, &bytes);
+        } else {
+            drop(stem);
+            self.send(|to| Some(*to) != from, &Message::Have(id).encode());
+        }
+        Ok(())
     }
 
     /// Takes the transaction of `message` into the mempool and tells the peers `to` picks that it waits here: its
@@ -360,7 +428,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
         };
         lock(&self.peers).retain(|(peer, ..)| *peer != at);
-        lock(&self.book).linked.retain(|(peer, _)| *peer != at);
+        let mut book = lock(&self.book);
+        book.linked.retain(|(peer, _)| *peer != at);
+        book.dialed.retain(|peer| *peer != at);
+        drop(book);
         end
     }
 
@@ -393,6 +464,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if !known.is_empty() {
             self.send(|to| *to == at, &Message::Peers(known).encode());
         }
+        if connected {
+            lock(&self.book).dialed.push(at);
+        }
         if connected && self.tor.is_none() {
             self.learn(&[at], at);
         }
@@ -411,7 +485,22 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     _ => Ok(()),
                 };
             }
+            Message::Stem(..) => {
+                return match self.stemmed(message, Some(at)) {
+                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
+                    _ => Ok(()),
+                };
+            }
             Message::Have(id) => {
+                // One handed on has come round by another way: all may know of it now.
+                let mut stem = lock(&self.stem);
+                let handed = stem.len();
+                stem.retain(|(stemmed, _)| *stemmed != id);
+                let told = stem.len() < handed;
+                drop(stem);
+                if told {
+                    self.send(|to| *to != at, &Message::Have(id).encode());
+                }
                 if lock(&self.pool).held(&id).is_none() {
                     // One peer is asked. If it does not send, the next to say it holds this is asked after `ASK`,
                     // and a block with the transaction is fetched whole.
@@ -659,16 +748,12 @@ mod tests {
         until(|| b.height() == 1);
     }
 
-    #[test]
-    fn a_transaction_reaches_a_peer_which_mines_it_with_its_fee() {
-        let blocks = mine(2);
-        let ((a, a_at), (b, _)) = (node("pays", &blocks), node("mines", &blocks));
-        joined(&b, a_at, &b, 2);
-        until(|| !lock(&a.peers).is_empty());
+    /// A payment that fits `node`'s chain, its proof a byte: the tests' nodes check none.
+    fn payment(node: &Test) -> Tx {
         let outputs = coinbase::pay(0, &[(MINER.clone(), 1), (MINER.clone(), 2)], [1; 32]).rewards;
-        let tx = Tx {
+        Tx {
             version: tx::VERSION,
-            anchor: lock(&a.forks).state().tree().root(),
+            anchor: lock(&node.forks).state().tree().root(),
             not_before: 0,
             reveal: [0; 32],
             nullifiers: vec![[1; 64], [2; 64]],
@@ -677,13 +762,77 @@ mod tests {
             t_outputs: vec![],
             fee: tx::STEP,
             proof: vec![1],
+        }
+    }
+
+    #[test]
+    fn a_transaction_goes_to_one_peer_first_and_to_all_when_that_peer_says_nothing() {
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-stem", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (work, ok): (Work, ProofOk) = (|_, _| [0; 32], |_| true);
+        let mut a: Test = Node::open(&dir, false, work, ok).unwrap();
+        // A node whose part this epoch is to hand transactions on.
+        while a.part().is_multiple_of(FLUFF) {
+            a.seed += 1;
+        }
+        let a = Arc::new(a);
+        for b in mine(2) {
+            lock(&a.forks).add(&b, |_, _| [0; 32], now(), |_| true).unwrap();
+        }
+        let (listener, listening) = (TcpListener::bind("127.0.0.1:0").unwrap(), a.clone());
+        let a_at = listener.local_addr().unwrap();
+        thread::spawn(move || listening.listen(&listener));
+        // Two peers that only listen: one the node joins, one that joins the node. Each notes what it hears.
+        let hears = |mut stream: TcpStream, mut open: Open| {
+            let heard = Arc::new(Mutex::new(vec![]));
+            let notes = heard.clone();
+            thread::spawn(move || {
+                while let Ok(bytes) = open.receive(&mut stream) {
+                    lock(&notes).push(bytes);
+                }
+            });
+            heard
         };
+        let chosen = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (joining, to) = (a.clone(), chosen.local_addr().unwrap().to_string());
+        thread::spawn(move || joining.connect(&to));
+        let mut stream = chosen.accept().unwrap().0;
+        let (_seal, open) = link::accept(&mut stream, [3; 32]).unwrap();
+        let chosen = hears(stream, open);
+        let mut stream = TcpStream::connect(a_at).unwrap();
+        let (_sealed, open) = link::connect(&mut stream, [7; 64]).unwrap();
+        let joined = hears(stream, open);
+        until(|| lock(&a.peers).len() == 2 && lock(&a.book).dialed.len() == 1);
+        let tx = payment(&a);
+        let (id, nonce) = (tx.id(), mempool::stamp(&tx));
+        let got = |by: &Mutex<Vec<Vec<u8>>>, kind: fn(&Message) -> bool| {
+            lock(by).iter().filter_map(|bytes| Message::decode(bytes)).any(|message| kind(&message))
+        };
+        let stem: fn(&Message) -> bool = |message| matches!(message, Message::Stem(..));
+        let have: fn(&Message) -> bool = |message| matches!(message, Message::Have(_));
+        a.submit(tx, nonce).unwrap();
+        // The peer the node chose is handed it; the peer that joined is told nothing.
+        until(|| got(&chosen, stem));
+        assert!(!got(&joined, have) && !got(&joined, stem) && !got(&chosen, have));
+        // The chosen peer tells no one, so the node tells all itself.
+        until(|| got(&joined, have) && got(&chosen, have));
+        assert!(lock(&a.stem).is_empty() && lock(&a.pool).held(&id).is_some());
+    }
+
+    #[test]
+    fn a_transaction_reaches_a_peer_which_mines_it_with_its_fee() {
+        let blocks = mine(2);
+        let ((a, a_at), (b, _)) = (node("pays", &blocks), node("mines", &blocks));
+        joined(&b, a_at, &b, 2);
+        until(|| !lock(&a.peers).is_empty());
+        let tx = payment(&a);
         let nonce = mempool::stamp(&tx);
         assert_eq!(a.submit(Tx::decode(&tx.encode()).unwrap(), nonce.wrapping_add(1)), Err(Stamp));
         assert_eq!(a.submit(tx, nonce), Ok(()));
         let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK).len();
         until(|| waiting(&b) == 1);
-        assert_eq!((lock(&a.asked).len(), lock(&b.asked).len()), (0, 1), "told of it, the peer asked for it once");
+        // Handed it on its first leg, or told of it and asking once: as the node's part this epoch has it.
+        assert!(lock(&a.asked).is_empty() && lock(&b.asked).len() <= 1);
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
         until(|| a.height() == 3);
         let forks = lock(&a.forks);

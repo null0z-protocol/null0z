@@ -27,5 +27,6 @@ mempool = { version = "0.1.0", path = "../mempool" }
 peer = { version = "0.1.0", path = "../peer" }
 proof = { version = "0.1.0", path = "../proof" }
 randomx = { version = "0.1.0", path = "../randomx" }
+route = { version = "0.1.0", path = "../route" }
 tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes secrets when dropped

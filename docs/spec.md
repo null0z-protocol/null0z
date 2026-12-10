@@ -929,8 +929,19 @@ point). Provisional. What can be traced depends on where the fault was:
       layer inside (AES-256-GCM, two keys a layer from the secret). A node opens its layer and hands on what
       was inside, filled with fresh random bytes to the size it came at: 8 kB, 64 kB or 1 MB (provisional),
       so a packet has one size along its path and no bytes in common from link to link. A node learns the
-      node before, the node after, and about where on the path it is. Not built: nodes holding and telling
-      such keys, the node and wallet using packets, circuits that answer.
+      node before, the node after, and about where on the path it is. 
+    - **Built 2026-12-10: payments use it.** A node makes a routing key each time it starts and tells each
+      peer it when they meet (`Message::Route`). A wallet asks its node for the keys a path can use (the
+      node's own and its peers'), wraps its payment for the node and then one peer picked at random, and
+      sends the packet. The node opens its layer and hands on what it cannot read; the peer reads a
+      transaction it cannot tell from one a node made, and takes it on its first leg (Dandelion++). So the
+      node that knows where the wallet is does not see the payment, and the node that sees the payment
+      does not know the wallet. Both together still do. A node with no peers is sent the payment bare.
+    - Limits of this step: paths are two nodes, since a wallet learns only its node's peers; a node can
+      lie about the keys, which leaves the wallet where it was before; a packet costs its sender nothing
+      until its last layer, so a node can be made to carry junk (a limit on packets a peer is not built).
+      Not built: keys signed by a lasting node key and told across the network, paths of three, circuits
+      that answer.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global

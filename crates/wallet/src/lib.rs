@@ -564,15 +564,33 @@ impl<S: Read + Write> Node<S> {
         }
     }
 
-    /// Stamps `tx` for relay, which takes about a second, and sends it to the node. The node does not say whether
+    /// Stamps `tx` for relay, which takes about a second, and sends it to the node, wrapped for a path if the
+    /// node names one: `randomness` must be fresh and secret. The node does not say whether
     /// it took it: the transaction shows in the chain once it is mined. So that the link is not closed under a
     /// transaction still on its way, this then asks for a block there is not and waits for the answer.
     ///
     /// # Errors
     /// If the stream fails, as it does when the node drops the sender of a transaction no honest wallet makes.
-    pub fn send(&mut self, tx: Tx) -> io::Result<()> {
+    pub fn send(&mut self, tx: Tx, randomness: [u8; 32]) -> io::Result<()> {
         let nonce = mempool::stamp(&tx);
-        self.seal.send(&mut self.stream, &Message::Stem(Box::new(tx), nonce).encode())?;
+        let stem = Message::Stem(Box::new(tx), nonce).encode();
+        // Wrapped for the node and one of its peers if it names any (`crates/route`): the node then hands on
+        // what it cannot read, and the peer reads a transaction it cannot tell came from here.
+        let keys = self.ask(&Message::GetRoutes, |answer| match answer {
+            Message::Routes(keys) => Some(keys),
+            _ => None,
+        })?;
+        let mut count = 0_u8;
+        let mut random = || {
+            count += 1;
+            let mut bytes = [0; 32];
+            bytes.copy_from_slice(&hash::hash(hash::Tag::Route, &[&randomness, &[count]])[..32]);
+            bytes
+        };
+        let peer = keys.get(1 + usize::from(random()[0]) % keys.len().saturating_sub(1).max(1));
+        let packet = peer.and_then(|peer| route::wrap(&[keys[0], *peer], &stem, random));
+        let message = packet.map_or(stem, |packet| Message::Packet(packet).encode());
+        self.seal.send(&mut self.stream, &message)?;
         self.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
     }
 

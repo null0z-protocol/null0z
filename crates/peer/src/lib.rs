@@ -24,6 +24,8 @@ use tx::{Proved, Tx};
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
 /// The most blocks a node names to say where its chain is: enough for any height.
 const LOCATOR: usize = 64;
+/// The most keys one `Routes` names: a node's own and a peer's each.
+pub const ROUTES: usize = 33;
 /// The most nodes named in one message.
 pub const NAMED: usize = 32;
 /// A node's address on the wire: 16 bytes, an IPv4 address written as IPv6 writes one, then the port.
@@ -56,6 +58,14 @@ pub enum Message {
     /// peer the same way, or tells every peer of it, and does not show meanwhile that it holds it. So the node a
     /// transaction is first seen at by all is not the one it came from.
     Stem(Box<Tx>, u64),
+    /// The sender's key for layers wrapped for it (`crates/route`): said once, when two nodes meet.
+    Route(Box<[u8; route::KEY]>),
+    /// Asks a node for the keys a path through it can use: a wallet's question.
+    GetRoutes,
+    /// The answer: the node's own key, then its peers', at most `ROUTES` in all.
+    Routes(Vec<[u8; route::KEY]>),
+    /// A message wrapped for a path of nodes, this one's layer outermost: of one of `route::SIZES`.
+    Packet(Vec<u8>),
     /// The sender holds a waiting transaction with this ID. A node without it asks for it, so a transaction's
     /// bytes come to a node once however many of its peers hold it.
     Have(Digest),
@@ -90,6 +100,10 @@ impl Message {
             Message::Have(id) => (12, id.to_vec()),
             Message::GetTx(id) => (13, id.to_vec()),
             Message::Stem(tx, nonce) => (14, [&nonce.to_le_bytes()[..], &tx.encode()].concat()),
+            Message::Route(key) => (15, key.to_vec()),
+            Message::GetRoutes => (16, vec![]),
+            Message::Routes(keys) => (17, keys.concat()),
+            Message::Packet(packet) => (18, packet.clone()),
         };
         [&[kind][..], &body].concat()
     }
@@ -98,7 +112,7 @@ impl Message {
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Message> {
         let (&kind, body) = b.split_first()?;
-        let (ids, nodes) = (body.as_chunks::<64>(), body.as_chunks::<NODE>());
+        let (ids, nodes, keys) = (body.as_chunks::<64>(), body.as_chunks::<NODE>(), body.as_chunks::<{ route::KEY }>());
         let headers = |mut b: &[u8]| -> Option<Vec<Header>> {
             let most = b.len() / HEADER;
             let headers =
@@ -132,6 +146,10 @@ impl Message {
                 let (nonce, tx) = body.split_first_chunk()?;
                 Message::Stem(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
             }
+            15 => Message::Route(Box::new(body.try_into().ok()?)),
+            16 if body.is_empty() => Message::GetRoutes,
+            17 if keys.1.is_empty() && (1..=ROUTES).contains(&keys.0.len()) => Message::Routes(keys.0.to_vec()),
+            18 if route::SIZES.contains(&body.len()) => Message::Packet(body.to_vec()),
             _ => return None,
         })
     }

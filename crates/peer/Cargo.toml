@@ -13,6 +13,7 @@ chain = { version = "0.1.0", path = "../chain" }
 forks = { version = "0.1.0", path = "../forks" }
 hash = { version = "0.1.0", path = "../hash" }
 state = { version = "0.1.0", path = "../state" }
+route = { version = "0.1.0", path = "../route" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]

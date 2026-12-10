@@ -874,6 +874,7 @@ dependencies = [
  "peer",
  "proof",
  "randomx",
+ "route",
  "state",
  "tx",
  "wallet",
@@ -1266,6 +1267,7 @@ dependencies = [
  "keys",
  "money",
  "note",
+ "route",
  "state",
  "tx",
 ]
@@ -1859,6 +1861,7 @@ dependencies = [
  "peer",
  "proof",
  "randomx",
+ "route",
  "spend",
  "state",
  "tree",

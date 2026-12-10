@@ -98,6 +98,10 @@ pub struct Node<W, P> {
     stem: Mutex<Vec<([u8; 64], u64)>>,
     /// What decides its part in each epoch and the peer it hands on to: random, and told to no one.
     seed: u64,
+    /// Its key for the layers of packets wrapped for it, new each time it starts (`crates/route`).
+    route: route::Keys,
+    /// Each peer's such key, once it has said it. Locked alone.
+    routes: Mutex<Vec<(SocketAddr, [u8; route::KEY])>>,
 }
 
 /// The places a node knows nodes take connections at.
@@ -129,9 +133,27 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
-        let (pool, peers, asked, merged, old, stem) = Default::default();
-        let seed = u64::from_le_bytes(*random()?);
-        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok, merged, old, tor: None, stem, seed })
+        let (pool, peers, asked, merged, old, stem, routes) = Default::default();
+        let (seed, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
+        let tor = None;
+        Ok(Node {
+            forks,
+            pool,
+            peers,
+            book,
+            asked,
+            port,
+            id,
+            work,
+            proof_ok,
+            merged,
+            old,
+            tor,
+            stem,
+            seed,
+            route,
+            routes,
+        })
     }
 
     /// The node making every link by the SOCKS5 proxy at `proxy`, Tor's (spec: "Network"). It then tells no
@@ -265,6 +287,39 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// The relay rule it breaks.
     pub fn submit(&self, tx: Tx, nonce: u64) -> Result<(), mempool::Refused> {
         self.stemmed(Message::Stem(Box::new(tx), nonce), None)
+    }
+
+    /// Takes from the peer at `at` what concerns paths (`crates/route`): its key, a wallet's question for the
+    /// keys a path here can use, or a packet.
+    fn routed(&self, at: SocketAddr, message: Message) {
+        match message {
+            Message::Route(key) => {
+                let mut routes = lock(&self.routes);
+                routes.retain(|(peer, _)| *peer != at);
+                routes.push((at, *key));
+            }
+            Message::GetRoutes => {
+                let peers: Vec<_> = lock(&self.routes).iter().map(|(_, key)| *key).take(peer::ROUTES - 1).collect();
+                let keys = [vec![self.route.public()], peers].concat();
+                self.send(|to| *to == at, &Message::Routes(keys).encode());
+            }
+            // Its layer opened: on to the peer the layer names, or, as the path's last, a transaction on its
+            // first leg. A packet that opens to nothing is dropped: who handed it on did not make it.
+            Message::Packet(packet) => match random().ok().and_then(|fresh| self.route.peel(&packet, &fresh)) {
+                Some(route::Peeled::Next(name, packet)) => {
+                    let named = |(_, key): &&(SocketAddr, [u8; route::KEY])| route::name(key) == name;
+                    let next = lock(&self.routes).iter().find(named).map(|(to, _)| *to);
+                    self.send(|to| Some(*to) == next, &Message::Packet(packet).encode());
+                }
+                Some(route::Peeled::Last(bytes)) => {
+                    if let Some(stem @ Message::Stem(..)) = Message::decode(&bytes) {
+                        let _ = self.stemmed(stem, Some(at));
+                    }
+                }
+                None => {}
+            },
+            _ => {}
+        }
     }
 
     /// This epoch's number from the node's secret: its part in the first leg, and the peer it hands on to.
@@ -428,6 +483,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
         };
         lock(&self.peers).retain(|(peer, ..)| *peer != at);
+        lock(&self.routes).retain(|(peer, _)| *peer != at);
         let mut book = lock(&self.book);
         book.linked.retain(|(peer, _)| *peer != at);
         book.dialed.retain(|peer| *peer != at);
@@ -454,6 +510,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         peers.push((at, seal, stream.try_clone()?));
         drop(peers);
         self.send(|to| *to == at, &ask.encode());
+        self.send(|to| *to == at, &Message::Route(Box::new(self.route.public())).encode());
         let (port, book) = (self.port.load(Relaxed), lock(&self.book));
         let known: Vec<SocketAddr> =
             book.known.iter().rev().filter(|place| **place != at).take(peer::NAMED).copied().collect();
@@ -484,6 +541,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
                     _ => Ok(()),
                 };
+            }
+            Message::Route(..) | Message::GetRoutes | Message::Packet(..) => {
+                self.routed(at, message);
+                return Ok(());
             }
             Message::Stem(..) => {
                 return match self.stemmed(message, Some(at)) {
@@ -820,6 +881,37 @@ mod tests {
     }
 
     #[test]
+    fn a_wrapped_transaction_passes_a_node_that_cannot_read_it() {
+        let blocks = mine(2);
+        let ((a, a_at), (b, _)) = (node("wraps-a", &blocks), node("wraps-b", &blocks));
+        joined(&b, a_at, &b, 2);
+        until(|| lock(&a.routes).len() == 1 && lock(&b.routes).len() == 1);
+        assert_eq!(lock(&a.routes)[0].1, b.route.public(), "each said its key when they met");
+        // A wallet's part: it asks the node for the keys, wraps for the node and then its peer, and sends.
+        let mut stream = TcpStream::connect(a_at).unwrap();
+        let (mut seal, mut open) = link::connect(&mut stream, [7; 64]).unwrap();
+        seal.send(&mut stream, &Message::GetRoutes.encode()).unwrap();
+        let keys = loop {
+            if let Some(Message::Routes(keys)) = Message::decode(&open.receive(&mut stream).unwrap()) {
+                break keys;
+            }
+        };
+        assert_eq!(keys, [a.route.public(), b.route.public()]);
+        let tx = payment(&a);
+        let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), mempool::stamp(&tx)).encode();
+        let packet = route::wrap(&keys, &stem, || [5; 32]).unwrap();
+        seal.send(&mut stream, &Message::Packet(packet).encode()).unwrap();
+        // The peer reads it and takes it; the node that handed it on never held it.
+        until(|| lock(&b.pool).held(&tx.id()).is_some());
+        assert!(lock(&a.pool).held(&tx.id()).is_none());
+        // A packet wrapped for no one here is dropped, and the link stays.
+        let stray = route::wrap(&[route::Keys::new([4; 64]).public()], &stem, || [5; 32]).unwrap();
+        seal.send(&mut stream, &Message::Packet(stray).encode()).unwrap();
+        seal.send(&mut stream, &Message::GetRoutes.encode()).unwrap();
+        while !matches!(Message::decode(&open.receive(&mut stream).unwrap()), Some(Message::Routes(_))) {}
+    }
+
+    #[test]
     fn a_transaction_reaches_a_peer_which_mines_it_with_its_fee() {
         let blocks = mine(2);
         let ((a, a_at), (b, _)) = (node("pays", &blocks), node("mines", &blocks));
@@ -922,7 +1014,7 @@ mod tests {
         };
         let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.end.height, [2; 32]).unwrap();
         let tx = wallet::prove(tx, 0, &witness);
-        link(a_at).send(tx).unwrap();
+        link(a_at).send(tx, [8; 32]).unwrap();
         until(|| lock(&b.pool).template(tx::BLOCK).len() == 1);
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
 
@@ -964,6 +1056,7 @@ mod tests {
         let mut stream = TcpStream::connect(at).unwrap();
         let (mut seal, mut open) = link::connect(&mut stream, [7; 64]).unwrap();
         assert_eq!(open.receive(&mut stream).unwrap()[0], 0, "it asks for headers");
+        assert_eq!(open.receive(&mut stream).unwrap()[0], 15, "and says its key for paths");
         seal.send(&mut stream, &[9]).unwrap();
         assert!(open.receive(&mut stream).is_err());
         assert_eq!(node.height(), 0);

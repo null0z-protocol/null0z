@@ -118,13 +118,13 @@ fn main() -> io::Result<()> {
                 return Err(Error::other("the payment is not the payer's word for that total"));
             }
             let tx = channel.closed(total, signed, &own(&seed, &channel.receiver)?, *random()?);
-            connect(node)?.send(tx.ok_or(ErrorKind::InvalidInput)?)?;
+            connect(node)?.send(tx.ok_or(ErrorKind::InvalidInput)?, *random()?)?;
             println!("sent; {} is this wallet's in the open once it is mined: shield it", coins(total));
         }
         ["channel-refund", node, channel] => {
             let (seed, channel) = (seed()?, channel_in(channel)?);
             let tx = channel.refund(&own(&seed, &channel.payer())?, *random()?).ok_or(ErrorKind::InvalidInput)?;
-            connect(node)?.send(tx)?;
+            connect(node)?.send(tx, *random()?)?;
             println!("sent; a node takes it from block {} on, if the channel was not closed", channel.height);
         }
         [command, store, node, rest @ ..] if FOLLOWING.contains(command) => {
@@ -333,7 +333,7 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
         Paid { owner: address.owner, amount: *amount, fee, memo: *memo, ..paid }
     });
     let paid: Vec<Paid> = if to.len() > 1 { each.collect() } else { vec![paid] };
-    node.send(wallet::prove(tx, t_in, &witness))?;
+    node.send(wallet::prove(tx, t_in, &witness), *random()?)?;
     remember(seed, store, saved, &ledger.t_addrs, spent.into_iter().map(|nullifier| (nullifier, at)), paid)?;
     println!("sent; the balance shows it once it is mined");
     Ok(())

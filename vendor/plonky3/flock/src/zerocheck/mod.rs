@@ -40,6 +40,7 @@ use p3_multilinear_util::point::Point;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
+pub(crate) use self::fixed::fixed_challenges;
 pub use self::prover::{prove, prove_masked};
 pub use self::verifier::{verify, verify_masked};
 use crate::point::QuirkyPoint;

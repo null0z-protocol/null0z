@@ -633,6 +633,139 @@ mod tests {
         );
     }
 
+    /// The transcript's bytes, kept as a verifier binds and draws them.
+    struct Seen {
+        inner: p3_challenger::HashChallenger<u8, Shake256Hash, 64>,
+        log: Option<std::sync::Arc<std::sync::Mutex<Vec<(bool, u8)>>>>,
+    }
+    // A copy is a grind's trial: it keeps nothing.
+    impl Clone for Seen {
+        fn clone(&self) -> Self {
+            Self {
+                inner: self.inner.clone(),
+                log: None,
+            }
+        }
+    }
+    impl CanObserve<u8> for Seen {
+        fn observe(&mut self, byte: u8) {
+            if let Some(log) = &self.log {
+                log.lock().unwrap().push((true, byte));
+            }
+            self.inner.observe(byte);
+        }
+    }
+    impl CanSample<u8> for Seen {
+        fn sample(&mut self) -> u8 {
+            let byte = self.inner.sample();
+            if let Some(log) = &self.log {
+                log.lock().unwrap().push((false, byte));
+            }
+            byte
+        }
+    }
+    type Kept = p3_binary_field::BinaryChallenger<Poly64, Seen>;
+
+    #[test]
+    fn the_zerochecks_circuit_replays_a_proofs_own_zerocheck() {
+        // Invariant: from the state the transcript's header leaves, the circuit draws the coordinates and the
+        // challenges as the verifier does and comes to its weights and to what it leaves for the mask; its
+        // links hold on that witness and on no other evaluation.
+        use p3_symmetric::CryptographicHasher;
+
+        use crate::gadgets::zerocheck::{Given, Zerocheck};
+
+        let log_n = 11;
+        let mut rng = SmallRng::seed_from_u64(12);
+        let mut c = Builder::new(&[64, 64], &[64]);
+        let (x, y) = (c.input(0).to_vec(), c.input(1).to_vec());
+        for (bit, wire) in c.and_word(&x, &y).iter().copied().enumerate() {
+            c.output(0, bit, wire);
+        }
+        let circuit = c.finish();
+        let rows: Vec<Vec<u64>> = (0..1 << log_n)
+            .map(|_| alloc::vec![rng.next_u64(), rng.next_u64()])
+            .collect();
+        let batch = Batch::new(&circuit, log_n).unwrap();
+        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
+            words.copy_from_slice(row)
+        });
+        let values: Vec<Challenge> = (0..SKIP_SIZE + 2 * (batch.log_n() - K_SKIP))
+            .map(|_| Poly320::new(core::array::from_fn(|_| Poly64::new(rng.next_u64()))))
+            .collect();
+        let fresh = |log| {
+            Kept::new(Seen {
+                inner: p3_challenger::HashChallenger::new(Vec::new(), Shake256Hash),
+                log,
+            })
+        };
+        let (proof, _) = zerocheck::prove_masked(&batch, &witness, &values, 0, &mut fresh(None));
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (claims, left, weights) =
+            zerocheck::verify_masked(&batch, &proof, 0, &mut fresh(Some(log.clone()))).unwrap();
+        // The header is all that is bound before the first draw, and the state is its hash.
+        let events = log.lock().unwrap().clone();
+        let header = events
+            .iter()
+            .take_while(|event| event.0)
+            .map(|event| event.1);
+        let hashed: [u8; 64] = Shake256Hash.hash_iter(header);
+        let state: [u64; 8] = core::array::from_fn(|lane| {
+            u64::from_le_bytes(hashed[8 * lane..8 * lane + 8].try_into().unwrap())
+        });
+        let limbs = |element: Challenge| element.coefficients().map(Poly64::to_bits);
+        let each = |of: &[Challenge]| of.iter().map(|&x| limbs(x)).collect::<Vec<_>>();
+        let (first, rounds) = (
+            each(&proof.round1),
+            proof.rounds.iter().map(|round| round.coeffs.map(limbs)),
+        );
+        let rounds: Vec<[[u64; 5]; 2]> = rounds.collect();
+        let given = |evals: [Challenge; 3]| Given {
+            state,
+            first: &first,
+            rounds: &rounds,
+            evals: evals.map(limbs),
+        };
+        let shape = Zerocheck {
+            rounds: batch.log_n() - K_SKIP,
+            left: 8,
+        };
+        let made = shape.circuit();
+        let (filled, ran) = shape.witness(&made, &given(proof.evals));
+        assert_eq!(ran.skip, limbs(claims.point.skip));
+        let mut point = ran.challenges.clone();
+        point.reverse();
+        assert_eq!(point, each(&claims.point.rest));
+        assert_eq!(ran.weights, each(&weights));
+        assert_eq!(ran.left, limbs(left));
+        let links = Wiring::new(0, shape.links(&made, 0));
+        let alone = Batch::new(&made, 0).unwrap();
+        assert_eq!(links.broken(&alone, filled.z()), None);
+        // Another evaluation leaves another claim: with what is left held to the proof's, a link breaks.
+        let words = shape.words(&made);
+        let mut fixed = shape.links(&made, 0);
+        fixed.extend(
+            words
+                .left
+                .clone()
+                .zip(limbs(left))
+                .map(|(word, limb)| crate::wiring::Link::fixed((0, word), limb)),
+        );
+        let fixed = Wiring::new(0, fixed);
+        assert_eq!(fixed.broken(&alone, filled.z()), None);
+        let mut evals = proof.evals;
+        evals[2] += Challenge::ONE;
+        let (other, _) = shape.witness(&made, &given(evals));
+        assert!(fixed.broken(&alone, other.z()).is_some());
+        std::eprintln!(
+            "ZEROCHECK rounds {}, values {}, bits 2^{}, products {}",
+            shape.rounds,
+            shape.values(),
+            made.k_log(),
+            made.num_ands()
+        );
+    }
+
     #[test]
     fn a_masked_proof_verifies_and_a_changed_one_does_not() {
         let log_n = 11;

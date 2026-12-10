@@ -1633,3 +1633,29 @@ The fork's transcript types gained a way to read what is bound and what is left 
 
 Left for the mask: the weights come from the zerocheck, the state from the linear check, and the value and
 the points go to the opening's claims. Those joins wait for the zerocheck's and the linear check's circuits.
+
+### The masked zerocheck as a circuit (2026-12-10)
+
+`gadgets/zerocheck.rs` replays `zerocheck::verify_masked`: the coordinates drawn, the first round's 64
+values bound and the skip challenge read, the rounds, and from them the weight of each of the mask's
+values and what the three evaluations leave of the claim, which is the claim the mask's sumcheck starts
+from.
+
+The transcript was recorded from the real verifier first. It is plainer than its code reads: one header
+of 232 bytes bound at the start (the protocol's name, the shape, the circuit's digest), then draws and
+values with no labels between. With no grinding (the coin's setting) a round is the rounds gadget's hash.
+
+`hidden`'s test `the_zerochecks_circuit_replays_a_proofs_own_zerocheck` makes a real masked zerocheck, has
+the verifier replay it, and gives the circuit the state the header leaves. The circuit's skip challenge,
+its point, every weight and what is left equal the verifier's; the links hold; and with what is left held
+to the proof's, another evaluation breaks a link.
+
+The Lagrange basis at the skip challenge is 252 products: the 64 nodes the polynomial is zero on are in
+every basis value, so their product is made once.
+
+At a payment's shape (22 rounds): 469 products in the challenge field, so 6,097 in `GF(2^64)`, 73
+permutations (20 of them the first round's hash of 64 values) and 248 elements held. About 7 million bits.
+
+With the mask's sumcheck that is two of the three sumchecks. Left: the linear check's rounds, and the
+transcript between the pieces (the header's hash, the commitment bound before it, the evaluations bound
+after).

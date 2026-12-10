@@ -44,6 +44,7 @@ pub mod sponge;
 pub mod stands;
 pub mod switch;
 pub mod weigh;
+pub mod zerocheck;
 
 #[cfg(test)]
 mod tests;

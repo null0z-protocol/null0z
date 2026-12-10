@@ -4149,10 +4149,10 @@ index 0000000..a307715
 +}
 diff --git a/flock/src/gadgets/joined.rs b/flock/src/gadgets/joined.rs
 new file mode 100644
-index 0000000..7aaaed3
+index 0000000..1791563
 --- /dev/null
 +++ b/flock/src/gadgets/joined.rs
-@@ -0,0 +1,523 @@
+@@ -0,0 +1,539 @@
 +//! An opening whole, as who checks it runs it (`WhirVerifier::replay`), in one circuit (the coin's
 +//! `docs/recursion.md`, "The opening joined").
 +//!
@@ -4243,9 +4243,16 @@ index 0000000..7aaaed3
 +pub struct Proof<'a> {
 +    /// The transcript's state and the claim before the first folds.
 +    pub start: ([u64; DIGEST], [u64; LIMBS]),
-+    /// The point of the claim opened, the coordinates the commitment keeps, and the batching point of the
-+    /// reduction before the opening: the first constraint's weights are worked out from them.
-+    pub switch: (&'a [[u64; LIMBS]], &'a [[u64; LIMBS]]),
++    /// The reduction before the opening: the point of the claim opened, the coordinates the commitment keeps;
++    /// its batching point; the element it sent, a word a row; and the weights of a word's bits. The first
++    /// constraint's weights, the value claimed and the sum the folds start from are worked out from them.
++    #[allow(clippy::type_complexity)]
++    pub switch: (
++        &'a [[u64; LIMBS]],
++        &'a [[u64; LIMBS]],
++        &'a [u64],
++        &'a [[u64; LIMBS]],
++    ),
 +    /// Each run of folds' messages, the last run's too.
 +    pub folds: &'a [Vec<[[u64; LIMBS]; 2]>],
 +    /// Each round's root, answer and grind's witness.
@@ -4265,6 +4272,8 @@ index 0000000..7aaaed3
 +    pub claim: [u64; LIMBS],
 +    /// The first constraint's weights at the folding point.
 +    pub weight: [u64; LIMBS],
++    /// The value the element the reduction sent stands for: the claim opened.
++    pub value: [u64; LIMBS],
 +    /// The rounds' weights at the folding point, summed.
 +    pub weights: [u64; LIMBS],
 +    /// The weights by the polynomial sent at the last folds' point: the claim, in an honest proof.
@@ -4379,7 +4388,10 @@ index 0000000..7aaaed3
 +            end: folds[folds.len() - 1].end[0].clone(),
 +            closed: closing::words_at(&layout.part(circuit, runs.closed[1]), self.closing),
 +            switch: switch::words_at(
-+                &layout.part(circuit, runs.switch[1]),
++                [
++                    &layout.part(circuit, runs.switch[1]),
++                    &layout.part(circuit, runs.switch[2]),
++                ],
 +                self.runs().iter().sum(),
 +            ),
 +            folds,
@@ -4431,6 +4443,8 @@ index 0000000..7aaaed3
 +        ));
 +        equal.extend(free.switch.folding.iter().zip(drawn.iter().rev().copied()));
 +        equal.push((&free.switch.weight, &free.weight));
++        // The sum of the element the reduction sent is the claim the first folds start from.
++        equal.push((&free.switch.sum, &free.start[1]));
 +        // A step's rows, their root and the transcript where they start, folded at the folds before.
 +        let rows = |at: usize| {
 +            if at < n {
@@ -4655,8 +4669,9 @@ index 0000000..7aaaed3
 +                state = self.last.fill(&runs.last, filled, given, &rows, &point).1;
 +            } else {
 +                let folding: Vec<[u64; LIMBS]> = challenges.iter().rev().copied().collect();
-+                let (switched, kept, turns, weight) =
-+                    switch::rows(proof.switch.0, &folding, proof.switch.1);
++                let (at, batching, element, low) = proof.switch;
++                let (switched, kept, turns, [weight, value, _]) =
++                    switch::rows(at, &folding, batching, element, low);
 +                let (products, held, closes) =
 +                    closing::rows(proof.sent.0, &point, add(weights, weight));
 +                filled.put_all(runs.closed[0], &products);
@@ -4668,6 +4683,7 @@ index 0000000..7aaaed3
 +                    state,
 +                    claim,
 +                    weight,
++                    value,
 +                    weights,
 +                    closes,
 +                };
@@ -11524,10 +11540,10 @@ index 0000000..6af10a0
 +}
 diff --git a/flock/src/gadgets/switch.rs b/flock/src/gadgets/switch.rs
 new file mode 100644
-index 0000000..0256bbe
+index 0000000..370da72
 --- /dev/null
 +++ b/flock/src/gadgets/switch.rs
-@@ -0,0 +1,345 @@
+@@ -0,0 +1,451 @@
 +//! The weight the reduction before an opening leaves, at the opening's folding point: what who checks an
 +//! opening works out once at the end, to close the first fold's claim (the coin's `docs/recursion.md`, "The
 +//! reduction before the opening").
@@ -11545,7 +11561,17 @@ index 0000000..0256bbe
 +//! each, the columns read by turning the matrix, 64 bits square at a time, which is a kind of no gates. The first factor is known
 +//! without a product: `a`'s bits a row each, and `1 + r` on the first row.
 +//!
-+//! The points and the weight are left free.
++//! The reduction's two sums are here too. It sends an element of the field tensored with the words' field, a
++//! 320 by 64 matrix of bits, whose columns are the bits' planes at the point and whose rows the opening sums:
++//!
++//! ```text
++//!     value = the sum over v of low(v) column v       low: the weights of a word's 64 bits
++//!     sum   = the sum over u of eq(c, u) row u        what the opening's first folds start from
++//! ```
++//!
++//! 64 products, and 320 of an element by a word, five in `GF(2^64)` each.
++//!
++//! The points, the element sent, the bits' weights, the value, the sum and the weight are left free.
 +
 +use alloc::vec;
 +use alloc::vec::Vec;
@@ -11611,6 +11637,16 @@ index 0000000..0256bbe
 +/// There is no coordinate.
 +#[must_use]
 +pub fn copies(variables: usize) -> [usize; 3] {
++    let [products, held, turns] = weight_copies(variables);
++    [
++        products + WHOLE * 64 + LIMBS * BITS,
++        held + 64 + 2,
++        turns + LIMBS,
++    ]
++}
++
++/// [`copies`] of the weight alone: the sums' come after.
++fn weight_copies(variables: usize) -> [usize; 3] {
 +    let table: usize = (2..=BATCH).map(needed).sum();
 +    let products: usize = (2..=BATCH).map(|level| needed(level).div_ceil(2)).sum();
 +    [
@@ -11641,17 +11677,34 @@ index 0000000..0256bbe
 +    pub batching: Vec<Range<usize>>,
 +    /// The weight.
 +    pub weight: Range<usize>,
++    /// Each row of the element sent, a word.
++    pub sent: Vec<usize>,
++    /// The weight of each bit of a word.
++    pub low: Vec<Range<usize>>,
++    /// The value claimed at the point.
++    pub value: Range<usize>,
++    /// The sum the opening starts from.
++    pub sum: Range<usize>,
 +}
 +
-+/// Where the free values are, the elements held in the copies of `held`: after the one, which is the first.
-+pub(super) fn words_at(held: &Part, variables: usize) -> Words {
++/// Where the free values are: the elements held in the copies of `held`, after the one, which is the first;
++/// and the element sent in the squares of `turns`.
++pub(super) fn words_at([held, turns]: [&Part; 2], variables: usize) -> Words {
 +    let element = |copy: usize| held.word(copy, 0)..held.word(copy, LIMBS);
 +    let run = |from: usize, count: usize| (from..from + count).map(element).collect();
++    let [_, after, squares] = weight_copies(variables);
++    let first = turns.kind().port(Port::Input(0)).expect("a turn").start;
 +    Words {
 +        point: run(1, variables),
 +        folding: run(1 + variables, variables),
 +        batching: run(1 + 2 * variables, BATCH),
 +        weight: element(1 + 2 * variables + BATCH),
++        sent: (0..BITS)
++            .map(|row| turns.word(squares + row / 64, first + row % 64))
++            .collect(),
++        low: run(after, 64),
++        value: element(after + 64),
++        sum: element(after + 65),
 +    }
 +}
 +
@@ -11661,7 +11714,7 @@ index 0000000..0256bbe
 +    slot: usize,
 +    variables: usize,
 +) -> Vec<Link> {
-+    let free = words_at(held, variables);
++    let free = words_at([held, turns], variables);
 +    let element =
 +        |copy: usize| (held.word(copy, 0)..held.word(copy, LIMBS)).collect::<Vec<usize>>();
 +    let (mut links, mut at, mut holds) = (Vec::new(), 0, 2 + 2 * variables + BATCH);
@@ -11774,19 +11827,66 @@ index 0000000..0256bbe
 +            .into_iter()
 +            .map(|words| rounds::zero(slot, words)),
 +    );
++    // The element sent: its columns, the rows' squares turned, by the bits' weights are the value.
++    let squares = weight_copies(variables)[2];
++    let out = turns.kind().port(Port::Output(0)).expect("a turn").start;
++    let column = |v: usize| -> Element {
++        (0..LIMBS)
++            .map(|limb| vec![turns.word(squares + limb, out + v)])
++            .collect()
++    };
++    let planes: Vec<Element> = (free.low.iter().enumerate())
++        .map(|(v, low)| product(&mut links, [&rounds::held(low), &column(v)]))
++        .collect();
++    let value = rounds::held(&free.value);
++    let all: Vec<&Element> = planes.iter().chain([&value]).collect();
++    links.extend(
++        rounds::sum(&all)
++            .into_iter()
++            .map(|words| rounds::zero(slot, words)),
++    );
++    // Its rows by `eq` of the batching point are the sum: a limb of the table's entry by the row's word.
++    let word = |copy: usize, port: Port| {
++        products.word(copy, products.kind().port(port).expect("a product").start)
++    };
++    for limb in 0..LIMBS {
++        let mut sum = vec![free.sum.start + limb];
++        for (row, entry) in table.iter().enumerate() {
++            let copy = at + LIMBS * row + limb;
++            links.push(Link::equal(
++                (slot, entry[limb][0]),
++                (slot, word(copy, Port::Input(0))),
++            ));
++            links.push(Link::equal(
++                (slot, free.sent[row]),
++                (slot, word(copy, Port::Input(1))),
++            ));
++            sum.push(word(copy, Port::Output(0)));
++        }
++        links.push(rounds::zero(slot, sum));
++    }
 +    links
 +}
 +
-+/// The products, the elements held and the squares turned of the weight, and the weight.
++/// The products, the elements held and the squares turned, and what they come to: the weight, the value and
++/// the sum.
 +///
 +/// # Panics
 +///
-+/// The points are not of one length, or the batching point is not of [`BATCH`] coordinates.
++/// The points are not of one length, the batching point is not of [`BATCH`] coordinates, or the element sent
++/// is not of [`BITS`] rows and the bits' weights 64.
 +pub(super) fn rows(
 +    point: &[[u64; LIMBS]],
 +    folding: &[[u64; LIMBS]],
 +    batching: &[[u64; LIMBS]],
-+) -> (Vec<Mul64>, Vec<Hold>, Vec<Vec<u64>>, [u64; LIMBS]) {
++    sent: &[u64],
++    low: &[[u64; LIMBS]],
++) -> (Vec<Mul64>, Vec<Hold>, Vec<Vec<u64>>, [[u64; LIMBS]; 3]) {
++    assert_eq!(
++        (sent.len(), low.len()),
++        (BITS, 64),
++        "a row for each bit of an element, a weight for each of a word"
++    );
 +    assert_eq!(
 +        point.len(),
 +        folding.len(),
@@ -11859,8 +11959,30 @@ index 0000000..0256bbe
 +        .chain(folding)
 +        .chain(batching)
 +        .chain([&weight]);
-+    let held = first.map(|&of| Hold(of)).chain(later).collect();
-+    (products, held, turns, weight)
++    let mut held: Vec<Hold> = first.map(|&of| Hold(of)).chain(later).collect();
++    // The element sent: a square a limb of its columns.
++    let columns: Vec<[u64; LIMBS]> = (0..64)
++        .map(|v| {
++            core::array::from_fn(|limb| {
++                (0..64).fold(0, |word, i| word | (sent[64 * limb + i] >> v & 1) << i)
++            })
++        })
++        .collect();
++    let value = low
++        .iter()
++        .zip(&columns)
++        .fold([0; LIMBS], |sum, (&by, &column)| {
++            add(sum, product(by, column))
++        });
++    let mut sum = [0; LIMBS];
++    for (&row, entry) in sent.iter().zip(&table) {
++        products.extend(entry.map(|limb| Mul64(limb, row)));
++        (0..LIMBS)
++            .for_each(|limb| sum[limb] ^= (Poly64::new(entry[limb]) * Poly64::new(row)).to_bits());
++    }
++    turns.extend(sent.chunks(64).map(<[u64]>::to_vec));
++    held.extend(low.iter().chain([&value, &sum]).map(|&of| Hold(of)));
++    (products, held, turns, [weight, value, sum])
 +}
 +
 +/// The weight's rows put in their runs.
@@ -11874,7 +11996,7 @@ index 0000000..0256bbe
 +    rows.put(turns, made.2);
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..80fa28f 100644
+index 559d41f..db11cd8 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11978,7 +12100,7 @@ index 559d41f..80fa28f 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3809 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3855 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15402,10 +15524,18 @@ index 559d41f..80fa28f 100644
 +        };
 +        (0..super::switch::BATCH).map(coordinate).collect()
 +    };
++    // The element the reduction sent, a word a row, and the weights of a word's bits.
++    let element: Vec<u64> = proof.reduction.claims[0]
++        .tensor
++        .rows()
++        .iter()
++        .map(|row| row.to_bits())
++        .collect();
++    let low = each(&claims[0].opening.low_weights);
 +    let circuit = joined.circuit();
 +    let given = |state, start| Proof {
 +        start: (state, start),
-+        switch: (&high, &batching),
++        switch: (&high, &batching, &element, &low),
 +        folds: &all,
 +        rounds: &bound,
 +        sent: (&sent, whir.final_pow_witness.to_bits()),
@@ -15429,6 +15559,11 @@ index 559d41f..80fa28f 100644
 +    assert_eq!(
 +        ran.weight, weight,
 +        "the switch circuit's weight is the verifier's"
++    );
++    assert_eq!(
++        ran.value,
++        limbs(value),
++        "the element sent stands for the value claimed"
 +    );
 +    assert_eq!(ran.closes, ran.claim);
 +
@@ -15663,7 +15798,7 @@ index 559d41f..80fa28f 100644
 +fn a_real_opening_is_checked_by_the_joined_circuit() {
 +    let (shapes, sizes, _) = real_opening(20, 32, 8, true);
 +    assert_eq!(shapes, (vec![6, 4, 4], vec![40, 12]));
-+    assert_eq!(sizes, [(29, 230_686_720), (20, 537_160)]);
++    assert_eq!(sizes, [(29, 230_686_720), (20, 544_450)]);
 +}
 +
 +/// The same at a spend's size: a claim on `2^28` bits at 128 bits. Run by hand: minutes and gigabytes.
@@ -15714,9 +15849,32 @@ index 559d41f..80fa28f 100644
 +        .sum();
 +
 +    let each = |of: &[Poly320]| of.iter().map(|&x| limbs(x)).collect::<Vec<_>>();
-+    let (products, held, turns, weight) =
-+        switch::rows(&each(&point), &each(&folding), &each(&batching));
-+    assert_eq!(weight, limbs(expected));
++    // The element sent: any rows, and any weights for a word's bits; its value by its columns.
++    let sent: Vec<u64> = random(64).iter().flat_map(|&x| limbs(x)).collect();
++    let low = random(64);
++    let columns = BitTensor::<Poly320, Poly64>::try_from(
++        sent.iter().map(|&row| Poly64::new(row)).collect::<Vec<_>>(),
++    )
++    .unwrap()
++    .columns();
++    let value: Poly320 = columns
++        .iter()
++        .zip(&low)
++        .map(|(&column, &by)| by * column)
++        .sum();
++    let sum: Poly320 = sent
++        .iter()
++        .zip(eq.as_slice())
++        .map(|(&row, &by)| by * Poly64::new(row))
++        .sum();
++    let (products, held, turns, ends) = switch::rows(
++        &each(&point),
++        &each(&folding),
++        &each(&batching),
++        &sent,
++        &each(&low),
++    );
++    assert_eq!(ends, [expected, value, sum].map(limbs));
 +
 +    let mut layout = Layout::default();
 +    let runs = switch::take(&mut layout, variables);
@@ -15733,9 +15891,17 @@ index 559d41f..80fa28f 100644
 +    );
 +    let batch = Batch::new(&circuit, 0).unwrap();
 +    assert_eq!(wiring.broken(&batch, filled(held.clone()).z()), None);
-+    let mut other = held;
-+    other[1 + 2 * variables + switch::BATCH].0[2] ^= 1 << 17;
-+    assert!(wiring.broken(&batch, filled(other).z()).is_some());
++    // Each of the three ends is held: another weight, value or sum breaks a link.
++    let ends = [
++        1 + 2 * variables + switch::BATCH,
++        held.len() - 2,
++        held.len() - 1,
++    ];
++    for end in ends {
++        let mut other = held.clone();
++        other[end].0[2] ^= 1 << 17;
++        assert!(wiring.broken(&batch, filled(other).z()).is_some());
++    }
 +    std::eprintln!(
 +        "SWITCH copies at 22 coordinates {:?}, links here {}",
 +        switch::copies(22),
@@ -15758,7 +15924,9 @@ index 559d41f..80fa28f 100644
 +    let (variables, log_block) = (22, 11);
 +    let mut random = |n: usize| -> Vec<[u64; 5]> { (0..n).map(|_| rng.random()).collect() };
 +    let (point, folding, batching) = (random(variables), random(variables), random(switch::BATCH));
-+    let (products, held, turns, _) = switch::rows(&point, &folding, &batching);
++    let (sent, low): (Vec<u64>, Vec<[u64; 5]>) =
++        (random(64).into_iter().flatten().collect(), random(64));
++    let (products, held, turns, _) = switch::rows(&point, &folding, &batching, &sent, &low);
 +    let mut layout = Layout::default();
 +    let runs = switch::take(&mut layout, variables);
 +    let circuit = layout.circuit();

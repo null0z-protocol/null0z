@@ -1428,7 +1428,21 @@ or the weight can be made cheaper to bring the whole back under 2^30. Known ways
 few factors of `E` are of low rank (a factor's rows are sums of a few products chosen by bits), and the
 hold kind keeps 512 bits for 320.
 
-Not yet in the circuit for the reduction: its transcript (the claim's point, the 320 rows of the
-element sent, and the draws of the batching point and of the claims' weights), the claim checked
-against the element's columns, and the sum the opening starts from, taken from its rows. They are 64
-and 320 products.
+**The reduction's two sums, in the same circuit.** The reduction sends an element of the field tensored
+with the words' field, 320 rows of a word each. Its columns, by the weights of a word's 64 bits, must be
+the value claimed; its rows, by `eq` of the batching point, are the sum the opening's first folds start
+from. Both are in `switch.rs` now: the rows are held as the inputs of five more squares turned, whose
+outputs are the columns; 64 field products for the value; 320 products of an element by a word, five in
+`GF(2^64)` each, for the sum, which reuse the weight's `eq` table. In the joined opening the sum is
+linked to the claim the first folds start from, so that claim is no longer given. Tested: on random
+elements against `BitTensor`'s columns; another weight, value or sum each breaks a link; and on the real
+proof the value worked out is the value the proof was made for, and the links hold with the start claim
+tied to the sum.
+
+Measured again at a spend's size with the sums inside: 471,860 products in `GF(2^64)`, 3,079,822 links,
+an instance of (2^20 bits, 333,647 products); proved in 2.7 s on this run (3.2 s on the last: the block
+is the same 2^31 bits, the difference is the machine's), checked in 0.16 s.
+
+Not yet in the circuit for the reduction: its transcript (binding the claim's point, the bits' weights
+and the 320 rows, and drawing the batching point and the claims' weights), and the bits' weights worked
+out from the point's last six coordinates (63 products).

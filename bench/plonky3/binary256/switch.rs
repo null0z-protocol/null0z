@@ -15,7 +15,17 @@
 //! each, the columns read by turning the matrix, 64 bits square at a time, which is a kind of no gates. The first factor is known
 //! without a product: `a`'s bits a row each, and `1 + r` on the first row.
 //!
-//! The points and the weight are left free.
+//! The reduction's two sums are here too. It sends an element of the field tensored with the words' field, a
+//! 320 by 64 matrix of bits, whose columns are the bits' planes at the point and whose rows the opening sums:
+//!
+//! ```text
+//!     value = the sum over v of low(v) column v       low: the weights of a word's 64 bits
+//!     sum   = the sum over u of eq(c, u) row u        what the opening's first folds start from
+//! ```
+//!
+//! 64 products, and 320 of an element by a word, five in `GF(2^64)` each.
+//!
+//! The points, the element sent, the bits' weights, the value, the sum and the weight are left free.
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -81,6 +91,16 @@ fn needed(level: usize) -> usize {
 /// There is no coordinate.
 #[must_use]
 pub fn copies(variables: usize) -> [usize; 3] {
+    let [products, held, turns] = weight_copies(variables);
+    [
+        products + WHOLE * 64 + LIMBS * BITS,
+        held + 64 + 2,
+        turns + LIMBS,
+    ]
+}
+
+/// [`copies`] of the weight alone: the sums' come after.
+fn weight_copies(variables: usize) -> [usize; 3] {
     let table: usize = (2..=BATCH).map(needed).sum();
     let products: usize = (2..=BATCH).map(|level| needed(level).div_ceil(2)).sum();
     [
@@ -111,17 +131,34 @@ pub struct Words {
     pub batching: Vec<Range<usize>>,
     /// The weight.
     pub weight: Range<usize>,
+    /// Each row of the element sent, a word.
+    pub sent: Vec<usize>,
+    /// The weight of each bit of a word.
+    pub low: Vec<Range<usize>>,
+    /// The value claimed at the point.
+    pub value: Range<usize>,
+    /// The sum the opening starts from.
+    pub sum: Range<usize>,
 }
 
-/// Where the free values are, the elements held in the copies of `held`: after the one, which is the first.
-pub(super) fn words_at(held: &Part, variables: usize) -> Words {
+/// Where the free values are: the elements held in the copies of `held`, after the one, which is the first;
+/// and the element sent in the squares of `turns`.
+pub(super) fn words_at([held, turns]: [&Part; 2], variables: usize) -> Words {
     let element = |copy: usize| held.word(copy, 0)..held.word(copy, LIMBS);
     let run = |from: usize, count: usize| (from..from + count).map(element).collect();
+    let [_, after, squares] = weight_copies(variables);
+    let first = turns.kind().port(Port::Input(0)).expect("a turn").start;
     Words {
         point: run(1, variables),
         folding: run(1 + variables, variables),
         batching: run(1 + 2 * variables, BATCH),
         weight: element(1 + 2 * variables + BATCH),
+        sent: (0..BITS)
+            .map(|row| turns.word(squares + row / 64, first + row % 64))
+            .collect(),
+        low: run(after, 64),
+        value: element(after + 64),
+        sum: element(after + 65),
     }
 }
 
@@ -131,7 +168,7 @@ pub(super) fn links_at(
     slot: usize,
     variables: usize,
 ) -> Vec<Link> {
-    let free = words_at(held, variables);
+    let free = words_at([held, turns], variables);
     let element =
         |copy: usize| (held.word(copy, 0)..held.word(copy, LIMBS)).collect::<Vec<usize>>();
     let (mut links, mut at, mut holds) = (Vec::new(), 0, 2 + 2 * variables + BATCH);
@@ -244,19 +281,66 @@ pub(super) fn links_at(
             .into_iter()
             .map(|words| rounds::zero(slot, words)),
     );
+    // The element sent: its columns, the rows' squares turned, by the bits' weights are the value.
+    let squares = weight_copies(variables)[2];
+    let out = turns.kind().port(Port::Output(0)).expect("a turn").start;
+    let column = |v: usize| -> Element {
+        (0..LIMBS)
+            .map(|limb| vec![turns.word(squares + limb, out + v)])
+            .collect()
+    };
+    let planes: Vec<Element> = (free.low.iter().enumerate())
+        .map(|(v, low)| product(&mut links, [&rounds::held(low), &column(v)]))
+        .collect();
+    let value = rounds::held(&free.value);
+    let all: Vec<&Element> = planes.iter().chain([&value]).collect();
+    links.extend(
+        rounds::sum(&all)
+            .into_iter()
+            .map(|words| rounds::zero(slot, words)),
+    );
+    // Its rows by `eq` of the batching point are the sum: a limb of the table's entry by the row's word.
+    let word = |copy: usize, port: Port| {
+        products.word(copy, products.kind().port(port).expect("a product").start)
+    };
+    for limb in 0..LIMBS {
+        let mut sum = vec![free.sum.start + limb];
+        for (row, entry) in table.iter().enumerate() {
+            let copy = at + LIMBS * row + limb;
+            links.push(Link::equal(
+                (slot, entry[limb][0]),
+                (slot, word(copy, Port::Input(0))),
+            ));
+            links.push(Link::equal(
+                (slot, free.sent[row]),
+                (slot, word(copy, Port::Input(1))),
+            ));
+            sum.push(word(copy, Port::Output(0)));
+        }
+        links.push(rounds::zero(slot, sum));
+    }
     links
 }
 
-/// The products, the elements held and the squares turned of the weight, and the weight.
+/// The products, the elements held and the squares turned, and what they come to: the weight, the value and
+/// the sum.
 ///
 /// # Panics
 ///
-/// The points are not of one length, or the batching point is not of [`BATCH`] coordinates.
+/// The points are not of one length, the batching point is not of [`BATCH`] coordinates, or the element sent
+/// is not of [`BITS`] rows and the bits' weights 64.
 pub(super) fn rows(
     point: &[[u64; LIMBS]],
     folding: &[[u64; LIMBS]],
     batching: &[[u64; LIMBS]],
-) -> (Vec<Mul64>, Vec<Hold>, Vec<Vec<u64>>, [u64; LIMBS]) {
+    sent: &[u64],
+    low: &[[u64; LIMBS]],
+) -> (Vec<Mul64>, Vec<Hold>, Vec<Vec<u64>>, [[u64; LIMBS]; 3]) {
+    assert_eq!(
+        (sent.len(), low.len()),
+        (BITS, 64),
+        "a row for each bit of an element, a weight for each of a word"
+    );
     assert_eq!(
         point.len(),
         folding.len(),
@@ -329,8 +413,30 @@ pub(super) fn rows(
         .chain(folding)
         .chain(batching)
         .chain([&weight]);
-    let held = first.map(|&of| Hold(of)).chain(later).collect();
-    (products, held, turns, weight)
+    let mut held: Vec<Hold> = first.map(|&of| Hold(of)).chain(later).collect();
+    // The element sent: a square a limb of its columns.
+    let columns: Vec<[u64; LIMBS]> = (0..64)
+        .map(|v| {
+            core::array::from_fn(|limb| {
+                (0..64).fold(0, |word, i| word | (sent[64 * limb + i] >> v & 1) << i)
+            })
+        })
+        .collect();
+    let value = low
+        .iter()
+        .zip(&columns)
+        .fold([0; LIMBS], |sum, (&by, &column)| {
+            add(sum, product(by, column))
+        });
+    let mut sum = [0; LIMBS];
+    for (&row, entry) in sent.iter().zip(&table) {
+        products.extend(entry.map(|limb| Mul64(limb, row)));
+        (0..LIMBS)
+            .for_each(|limb| sum[limb] ^= (Poly64::new(entry[limb]) * Poly64::new(row)).to_bits());
+    }
+    turns.extend(sent.chunks(64).map(<[u64]>::to_vec));
+    held.extend(low.iter().chain([&value, &sum]).map(|&of| Hold(of)));
+    (products, held, turns, [weight, value, sum])
 }
 
 /// The weight's rows put in their runs.

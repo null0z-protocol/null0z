@@ -530,8 +530,8 @@ audit. The period is a range of places in the tree, and locked notes are left ou
   each merged transaction carries 64 bytes where its proof was. A node checks the merge once, after every
   cheaper rule, from the transactions alone. Today a merge covers all the block's shielded transactions, of
   two notes each, a power of two of them; any other block carries its proofs and nodes verify each one. The
-  merge adds a recursion circuit to audit (threat 1), and making it takes far longer than checking it, so the
-  node's own miner does not merge yet.
+  merge adds a recursion circuit to audit (threat 1), and making it takes far longer than checking it, so a
+  miner merges only if asked to (`--merge`), a few payments a block, and never holds a payment back for it.
 - Nodes check nullifiers against the spent set and append commitments.
 - A block on the wire: the header's fields in order (226 B), then the merge (empty if none), the coinbase and
   each transaction, each after its length as a `u32`. A node keeps blocks in numbered files that only grow, each block after its RandomX hash.

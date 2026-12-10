@@ -1,11 +1,13 @@
 //! The node program (spec: "Network", "Consensus"):
-//! `node <directory> <address to listen on> [--mine <file> [--threads <number>]] [peer]...`.
+//! `node <directory> <address to listen on> [--merge] [--mine <file> [--threads <number>]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With
 //! `--mine` it mines too, paying the address whose text is in the file (`wallet address` writes it): on one thread
 //! unless `--threads` asks for more, each after the first with 256 MB more than the 256 MB a node checks work
-//! with. What it prints is a log, each line with the time (UTC) and what the line is about, and every ten seconds a mining node says how fast it mines and where the chain is. A shielded
+//! with. What it prints is a log, each line with the time (UTC) and what the line is about, and every ten seconds a mining node says how fast it mines and where the chain is.
+//! With `--merge` a mining node also merges the waiting payments, for its blocks to carry one proof in place of
+//! theirs (`docs/block.md`): every core for about 16 seconds a payment, and gigabytes of memory. A shielded
 //! transaction is taken if its spend proof checks (`proof::checks`): the whole spend, its signature included.
 
 use keys::Address;
@@ -22,10 +24,14 @@ use tx::Proved;
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(dir), Some(at)) = (args.next(), args.next()) else {
-        eprintln!("usage: node <directory> <address to listen on> [--mine <file> [--threads <number>]] [peer]...");
+        eprintln!(
+            "usage: node <directory> <address to listen on> [--merge] [--mine <file> [--threads <number>]] [peer]..."
+        );
         return Err(ErrorKind::InvalidInput.into());
     };
-    let rest: Vec<String> = args.collect();
+    let mut rest: Vec<String> = args.collect();
+    let merging = rest.first().is_some_and(|flag| flag == "--merge");
+    rest.drain(..usize::from(merging));
     let (file, threads, peers) = match &rest[..] {
         [mine, file, flag, threads, peers @ ..] if mine == "--mine" && flag == "--threads" => {
             (Some(file), threads.parse().map_err(|_| ErrorKind::InvalidInput)?, peers)
@@ -68,6 +74,16 @@ fn main() -> io::Result<()> {
                 scope.spawn(move || match thread {
                     0 => mine(node, miner, tried, work),
                     _ => mine(node, miner, tried, randomx::work()),
+                });
+            }
+            if merging {
+                scope.spawn(|| {
+                    loop {
+                        match node.merge(proof::merge::merged) {
+                            0 => thread::sleep(RATE),
+                            merged => say("miner", &format!("merged {merged} payments for the next block")),
+                        }
+                    }
                 });
             }
             scope.spawn(|| {

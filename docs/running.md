@@ -48,13 +48,16 @@ to give out.
 node chain 127.0.0.1:18444
 node chain 127.0.0.1:18444 --mine my.addr
 node chain 127.0.0.1:18444 --mine my.addr --threads 4
+node chain 127.0.0.1:18444 --merge --mine my.addr
 node chain2 127.0.0.1:18445 127.0.0.1:18444
 ```
 
 `chain` is the directory the node keeps the chain in. The address is where it listens. Any further addresses are
 nodes to connect to. `--mine` pays rewards and fees to the address in the file. Mining uses one thread unless
 `--threads` gives more; a mining node takes 256 MB, and each thread after the first 256 MB more. The node prints a log with the time (UTC) on each line: each
-block it mines, and every ten seconds its hash rate and where the chain is.
+block it mines, and every ten seconds its hash rate and where the chain is. `--merge`, before `--mine`, also merges up to 8 waiting payments of two notes into one proof for the
+next block (`docs/block.md`): it takes every core for about 16 seconds a payment and several gigabytes, so it
+is off unless asked for.
 
 ## Wallet commands
 

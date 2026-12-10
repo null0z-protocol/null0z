@@ -59,16 +59,25 @@ A block that does not fit carries its proofs as before. Nothing forces a merge.
 
 ## Who makes the merge
 
-Whoever makes the block, before mining it: the header commits to it. `proof::merge::merged` makes it from
-the transactions with their proofs. **The node's miner does not call it yet**: it mines blocks with their
-proofs. Measured on this PC, a merge of two payments takes 18 s and a tree of four 57 s: about 16 s a
-payment, nearly all of it proving, against a block every 300 s. One PC merges under twenty payments in
-time; 300 payments need about 16 such PCs merging pairs side by side, and nothing yet passes work between
-them.
+Whoever makes the block, before mining it: the header commits to it.
+
+**Built: a miner that merges on its own PC** (`node --merge --mine ...`). A thread of the node takes the
+waiting payments of two notes that pay most, the largest power of two of them up to 8, and merges them
+(`Node::merge`, `proof::merge::merged`). When the miner next makes a block it carries the merge if every
+payment of it still waits and no payment would be left out that a block with proofs would hold; the rest of
+that block is transparent transactions. Otherwise it mines the proofs as before, so a merge never delays a
+payment.
+
+**The cost**, measured on this PC: a merge of two payments 18 s, a tree of four 57 s; about 16 s a payment,
+nearly all of it proving, against a block every 300 s. So one PC merges under twenty payments in time, and
+the limit of 8 is about two minutes. 300 payments need about 16 such PCs merging pairs side by side, and
+nothing yet passes work between them.
 
 ## Not decided or not built
 
-- The miner's side, and any market in which others make merges for a miner.
+- Many machines merging for one miner, and any market in which others make merges for a miner.
+- A node test with two real payments merged and mined: the merge is tested real in `crates/proof` and the
+  node's part with a stand-in merge.
 - Merging payments of mixed shapes and counts that are not a power of two (dummy leaves).
 - A merged block is fetched whole; the saving of sending a proof once does not apply to its merge.
 - `Forks::forged` (tracing forged payments after a verifier is mended) passes over merged blocks.

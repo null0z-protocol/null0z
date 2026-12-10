@@ -33,7 +33,7 @@ use std::sync::atomic::{AtomicU16, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tx::{Proved, Tx};
+use tx::{Paid, Proved, Tx};
 use zeroize::Zeroizing;
 
 /// The most peers at once.
@@ -50,6 +50,10 @@ const WAIT: Duration = Duration::from_secs(30);
 const SILENT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 1_200 });
 /// Seconds before a transaction asked of one peer is asked of another. Provisional.
 const ASK: u64 = 60;
+/// The most payments a miner merges for one block: about two minutes of a desktop, of the five between blocks.
+/// Provisional.
+const MERGED: usize = 8;
+
 /// The most transactions asked for and not yet come. Provisional.
 const ASKED: usize = 1_024;
 /// How often a node tells its peers it is still there.
@@ -72,6 +76,9 @@ pub struct Node<W, P> {
     id: u64,
     work: W,
     proof_ok: P,
+    /// Payments merged for a block to come, each as a block carries it, and their merge (`docs/block.md`).
+    /// Locked last, or alone.
+    merged: Mutex<Option<(Vec<Tx>, Vec<u8>)>>,
 }
 
 /// The places a node knows nodes take connections at.
@@ -100,8 +107,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
-        let (pool, peers, asked) = Default::default();
-        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok })
+        let (pool, peers, asked, merged) = Default::default();
+        Ok(Node { forks, pool, peers, book, asked, port, id, work, proof_ok, merged })
     }
 
     /// The number of blocks in the active chain.
@@ -213,6 +220,29 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(())
     }
 
+    /// Merges the waiting payments of two notes that pay most, a power of two of them and at most [`MERGED`], for
+    /// [`Node::mine`] to carry in a block in place of their proofs. `merge` is `proof::merge::merged`: seconds of
+    /// every core for each payment, so a miner's own choice and on its own thread. Returns how many it merged:
+    /// none if fewer than two wait, or the same ones are merged already.
+    pub fn merge(&self, merge: impl Fn(&[Paid<'_>]) -> Option<Vec<u8>>) -> usize {
+        let (forks, pool) = (lock(&self.forks), lock(&self.pool));
+        let fits = |tx: &&Tx| (tx.nullifiers.len(), tx.outputs.len()) == tx::SHAPES[0];
+        let brings = |tx: &Tx| Some((Tx::decode(&tx.encode())?, forks.state().admits(tx, |_| true).ok()?));
+        let mut waiting: Vec<(Tx, u64)> =
+            pool.template(tx::BLOCK).into_iter().filter(fits).filter_map(brings).take(MERGED).collect();
+        drop((forks, pool));
+        waiting.truncate(waiting.len().checked_ilog2().map_or(0, |log| 1 << log));
+        let light: Vec<Tx> = waiting.iter().filter_map(|(tx, _)| Tx::decode(&tx.light())).collect();
+        let same = |held: &(Vec<Tx>, Vec<u8>)| held.0.iter().map(Tx::id).eq(light.iter().map(Tx::id));
+        if waiting.len() < 2 || lock(&self.merged).as_ref().is_some_and(same) {
+            return 0;
+        }
+        let paid: Vec<Paid<'_>> = waiting.iter().map(|(tx, t_in)| (tx, *t_in)).collect();
+        let Some(bytes) = merge(&paid) else { return 0 };
+        *lock(&self.merged) = Some((light, bytes));
+        waiting.len()
+    }
+
     /// Tries `tries` nonces for the next block of the active chain: the waiting transactions that pay most, the
     /// reward and their fees paid to `to`. If one meets the difficulty the block joins the chain and every peer is
     /// told. Returns whether one did. `work` is RandomX again, the caller's own: a machine hashes for one thread
@@ -224,15 +254,28 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let forks = lock(&self.forks);
         let (state, height) = (forks.state(), forks.state().height());
         let pay = |fees| Ok::<_, io::Error>(coinbase::pay(height, &[(to.clone(), fees)], *random()?));
-        let room = tx::BLOCK - chain::HEADER - 4 - pay(0)?.encode().len();
-        let txs: Vec<Tx> = lock(&self.pool).template(room).iter().filter_map(|tx| Tx::decode(&tx.encode())).collect();
+        let room = tx::BLOCK - chain::HEADER - 8 - pay(0)?.encode().len();
+        let (pool, mut merged) = (lock(&self.pool), lock(&self.merged));
+        let again = |tx: &Tx| Tx::decode(&tx.encode());
+        let (mut txs, mut merge): (Vec<Tx>, _) = (pool.template(room).into_iter().filter_map(again).collect(), vec![]);
+        // A merge is of all a block's payments. One that waits is carried if each of its payments still waits and
+        // it leaves out none that the block would hold with its own proof; the rest of the block is transparent.
+        merged.take_if(|(of, _)| !of.iter().all(|tx| pool.proof(tx).is_some()));
+        if let Some((of, bytes)) =
+            merged.as_ref().filter(|(of, _)| of.len() >= txs.iter().filter(|tx| tx.shielded()).count())
+        {
+            let taken = bytes.len() + of.iter().map(|tx| 4 + tx.encode().len()).sum::<usize>();
+            let open = pool.template(room.saturating_sub(taken)).into_iter().filter(|tx| !tx.shielded());
+            (txs, merge) = (of.iter().chain(open).filter_map(again).collect(), bytes.clone());
+        }
+        drop((pool, merged));
         let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(false) };
         let (version, prev, difficulty) = (state::VERSION, state.tip(), state.next_difficulty());
         drop(forks);
         let header =
             Header { aux: vec![], version, height, prev, time: now(), difficulty, tree, txs: [0; 64], nonce: 0 };
         let coinbase = pay(money::reward(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
-        let mut block = Block { header, coinbase, txs, merge: vec![] };
+        let mut block = Block { header, coinbase, txs, merge };
         block.header.txs = block.txs_root();
         for nonce in 0..tries {
             block.header.nonce = nonce;
@@ -547,6 +590,59 @@ mod tests {
         let block = forks.block(&forks.state().tip()).unwrap();
         assert_eq!((block.txs.len(), block.coinbase.rewards[0].value), (1, money::reward(2) + tx::STEP));
         assert_eq!((waiting(&a), waiting(&b)), (0, 0), "and it waits no more");
+    }
+
+    #[test]
+    fn a_miner_carries_a_merge_in_place_of_its_payments_proofs() {
+        let blocks = mine(2);
+        let ((a, a_at), (b, _)) = (node("merged", &blocks), node("merges", &blocks));
+        joined(&b, a_at, &b, 2);
+        let pays = |with: u8| {
+            let outputs = coinbase::pay(0, &[(MINER.clone(), 1), (MINER.clone(), 2)], [with; 32]).rewards;
+            Tx {
+                version: tx::VERSION,
+                anchor: lock(&b.forks).state().tree().root(),
+                not_before: 0,
+                reveal: [0; 32],
+                nullifiers: vec![[with; 64], [with + 100; 64]],
+                outputs: outputs.into_iter().map(|reward| reward.output).collect(),
+                t_inputs: vec![],
+                t_outputs: vec![],
+                fee: tx::STEP,
+                proof: vec![with],
+            }
+        };
+        assert_eq!(b.merge(|_| unreachable!("nothing waits")), 0);
+        for with in 1..=3 {
+            let tx = pays(with);
+            let nonce = mempool::stamp(&tx);
+            b.submit(tx, nonce).unwrap();
+        }
+        // Three wait: a merge is of two, so a block with it would leave one out, and the miner carries the proofs.
+        let merge = |paid: &[Paid<'_>]| Some(vec![u8::try_from(paid.len()).unwrap(); 100]);
+        assert_eq!((b.merge(merge), b.merge(merge)), (2, 0), "merged once");
+        assert!(b.mine(&MINER, 1, &b.work).unwrap());
+        until(|| a.height() == 3);
+        let block = |node: &Test| {
+            let forks = lock(&node.forks);
+            forks.block(&forks.state().tip()).unwrap()
+        };
+        assert_eq!((block(&b).txs.len(), block(&b).merge.len()), (3, 0));
+        // Four wait and four are merged: the block carries the merge, and a peer takes it whole.
+        for with in 4..=7 {
+            let tx = pays(with);
+            let nonce = mempool::stamp(&tx);
+            b.submit(tx, nonce).unwrap();
+        }
+        assert_eq!(b.merge(merge), 4);
+        assert!(b.mine(&MINER, 1, &b.work).unwrap());
+        until(|| a.height() == 4);
+        for node in [&a, &b] {
+            let block = block(node);
+            assert_eq!((block.txs.len(), &block.merge), (4, &vec![4; 100]));
+            assert!(block.txs.iter().all(Tx::pruned));
+        }
+        assert_eq!(lock(&b.pool).template(tx::BLOCK).len(), 0, "and they wait no more");
     }
 
     /// The whole way with the real proof: a wallet follows one node's chain, pays, the proof is checked by both

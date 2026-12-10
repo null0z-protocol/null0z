@@ -8,7 +8,8 @@ worth nothing. The real rules (2-minute blocks, 200 blocks before a reward can b
 
 Double-click `start.cmd`. The first time it builds the programs (which needs Rust, a C compiler and CMake; after
 that it needs nothing). It makes a wallet if there is none and starts a node that mines to it on one thread.
-The node takes about 265 MB of memory and only the processor time nothing else wants.
+The node takes about 265 MB of memory for mining, and 1.3 GB more (2.2 GB at its most) for the checkers of merged
+blocks it makes ready as it starts; it takes only the processor time nothing else wants.
 The window shows the node's log: each block mined, and every ten seconds the hash rate, the height, the
 difficulty, the transactions waiting and the peers. Type a letter and Enter: `b` balance, `a` my address, `p`
 pay, `s` sent, `r` received, `q` stop and close. Everything it keeps is in

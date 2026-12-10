@@ -52,7 +52,7 @@
 
 use channel::public::Channel;
 use hash::Digest;
-use keys::Seed;
+use keys::{Seed, TAddr};
 use std::io::{self, Error, ErrorKind, Read};
 use std::net::TcpStream;
 use std::path::Path;
@@ -286,13 +286,13 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
         }
         ("unshield", [file, amount]) => {
             t_to.push(TOutput { value: units(amount)?, t_addr: t_address(file)? });
-            (t_to[0].value, t_to[0].t_addr)
+            (t_to[0].value, listed(&t_to[0].t_addr))
         }
         ("channel-open", [file, amount, blocks, _]) => {
             let (receiver, payer) = (t_address(file)?, ledger.t_addrs.first().ok_or(ErrorKind::Other)?);
             let t_addr = keys::t_shared(payer, &receiver, height.saturating_add(number(blocks)?));
             t_to.push(TOutput { value: units(amount)?, t_addr });
-            (t_to[0].value, t_addr)
+            (t_to[0].value, listed(&t_addr))
         }
         ("shield", []) => {
             // A second shielding would spend the same public coins, and the node would refuse it. A saving waiting
@@ -326,7 +326,7 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     let amount = if public.is_empty() { amount } else { amount.saturating_sub(fee) };
     if let ("channel-open", [file, _, blocks, channel]) = (command, rest) {
         // The channel is written before the payment is sent: without it the coins wait for the refund.
-        opened(seed, &tx, &owner, t_address(file)?, height.saturating_add(number(blocks)?), channel)?;
+        opened(seed, &tx, t_address(file)?, height.saturating_add(number(blocks)?), channel)?;
     }
     println!("paying {} and a fee of {}; proving", wallet::coins(amount), wallet::coins(fee));
     let (spent, at) = (tx.nullifiers.clone(), height);
@@ -352,7 +352,7 @@ fn remember(
     seed: &Seed,
     store: &Path,
     saved: Option<Zeroizing<Vec<u8>>>,
-    t_addrs: &[Digest],
+    t_addrs: &[TAddr],
     sent: impl Iterator<Item = (Digest, u64)>,
     paid: Vec<Paid>,
 ) -> io::Result<()> {
@@ -408,17 +408,24 @@ fn again(seed: &Seed, store: &Path, ledger: &Ledger, node: &mut Node<TcpStream>)
     if waiting.len() == kept.len() { Ok(()) } else { keep(seed, store, &waiting) }
 }
 
-/// Writes in `file` the channel that `tx` opens: its output to `t_addr`, shared by the wallet's transparent
-/// address 0 and `receiver` until `height`.
-fn opened(seed: &Seed, tx: &tx::Tx, t_addr: &Digest, receiver: Digest, height: u64, file: &str) -> io::Result<()> {
-    let (out, keys) = ((0u32..).zip(&tx.t_outputs).find(|(_, out)| out.t_addr == *t_addr), keys::transparent(seed, 0));
-    let (index, value) = out.map(|(index, out)| (index, out.value)).ok_or(ErrorKind::Other)?;
+/// Writes in `file` the channel that `tx` opens: its output to the address the wallet's transparent address 0
+/// and `receiver` share until `height`.
+fn opened(seed: &Seed, tx: &tx::Tx, receiver: TAddr, height: u64, file: &str) -> io::Result<()> {
+    let keys = keys::transparent(seed, 0);
     let (key, other) = (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(&keys));
+    let t_addr = keys::t_shared(&keys::t_addr(&key, &other), &receiver, height);
+    let out = (0u32..).zip(&tx.t_outputs).find(|(_, out)| out.t_addr == t_addr);
+    let (index, value) = out.map(|(index, out)| (index, out.value)).ok_or(ErrorKind::Other)?;
     std::fs::write(file, wallet::channel_text(&Channel { tx: tx.id(), index, value, key, other, receiver, height }))
 }
 
+/// A transparent address as the list of payments sent names it: its first half, where a note's owner tag goes.
+fn listed(t_addr: &TAddr) -> Digest {
+    std::array::from_fn(|i| t_addr[i])
+}
+
 /// The transparent address whose text is in `file`.
-fn t_address(file: &str) -> io::Result<Digest> {
+fn t_address(file: &str) -> io::Result<TAddr> {
     Ok(wallet::t_parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
 }
 
@@ -481,7 +488,7 @@ fn payment_in(file: &str) -> io::Result<(u64, [u8; keys::T_SIGNATURE])> {
 }
 
 /// The keys of the watched transparent address `t_addr`, which is slow.
-fn own(seed: &Seed, t_addr: &Digest) -> io::Result<keys::Spend> {
+fn own(seed: &Seed, t_addr: &TAddr) -> io::Result<keys::Spend> {
     let keys = (0..ADDRESSES).map(|index| keys::transparent(seed, index)).find(|keys| keys::t_address(keys) == *t_addr);
     keys.ok_or_else(|| Error::other("the channel is not this wallet's"))
 }

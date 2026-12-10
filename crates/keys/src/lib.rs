@@ -16,6 +16,11 @@ use zeroize::Zeroizing;
 /// The wallet seed: 256 bits, written down as 24 words.
 pub type Seed = [u8; 32];
 
+/// A transparent address, or what one holds beside its ML-DSA key: a half under each hash, SHAKE256 then SHA-512.
+/// A spend must open both, so taking a transparent coin with keys that are not its owner's needs a second
+/// preimage under both (spec: "Changing a primitive quickly").
+pub type TAddr = [u8; 128];
+
 /// Bytes in an ML-DSA-87 public key, as a transparent input shows it.
 pub const T_KEY: usize = 2_592;
 /// Bytes in an ML-DSA-87 signature.
@@ -199,31 +204,43 @@ pub fn verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]) 
     provable(ml_dsa) && sampled(signature) && verify_as(CONTEXT, ml_dsa, id, signature)
 }
 
-/// The transparent address of `keys`: what a payer is given, 64 bytes, public on chain.
+/// The transparent address of `keys`: what a payer is given, 128 bytes, public on chain.
 #[must_use]
-pub fn t_address(keys: &Spend) -> Digest {
+pub fn t_address(keys: &Spend) -> TAddr {
     t_addr(keys.ml_dsa.verification_key.as_ref(), &t_other(keys))
 }
 
-/// `hash(t_other, hash of the SLH-DSA key, enroll_cm)` of `keys`: what a transparent input shows in place of
-/// what its address holds beside the ML-DSA key.
+/// `hash(t_other, hash of the SLH-DSA key, enroll_cm)` of `keys`, then `second(t_other2, SLH-DSA key, enroll2)`:
+/// what a transparent input shows in place of what its address holds beside the ML-DSA key.
 #[must_use]
-pub fn t_other(keys: &Spend) -> Digest {
-    hash(Tag::TOther, &[&t_key(&public(keys).1), &enroll_cm(keys)])
+pub fn t_other(keys: &Spend) -> TAddr {
+    let slh_dsa = public(keys).1;
+    let first = hash(Tag::TOther, &[&t_key(&slh_dsa), &enroll_cm(keys)]);
+    halves(first, second(Second::TOther, &[&slh_dsa, &enroll2(keys)]))
 }
 
-/// `hash(t_addr, hash of the ML-DSA key, other)`, from the ML-DSA key a transparent input shows and the hash of
-/// what it keeps back ([`t_other`]). Committing to all three keeps the SLH-DSA fallback and the enroll secret.
+/// `hash(t_addr, hash of the ML-DSA key, other's first half)`, then `second(t_addr2, ML-DSA key, other's second
+/// half)`: from the ML-DSA key a transparent input shows and what it keeps back ([`t_other`]). Committing to all
+/// three keeps the SLH-DSA fallback and the enroll secret.
 #[must_use]
-pub fn t_addr(ml_dsa: &[u8; T_KEY], other: &Digest) -> Digest {
-    hash(Tag::TAddr, &[&t_key(ml_dsa), other])
+pub fn t_addr(ml_dsa: &[u8; T_KEY], other: &TAddr) -> TAddr {
+    let (first, other2) = other.split_at(64);
+    halves(hash(Tag::TAddr, &[&t_key(ml_dsa), first]), second(Second::TAddr, &[ml_dsa, other2]))
 }
 
-/// `hash(t_shared, payer's address, receiver's address, height)`: the transparent address of coins both must sign
-/// to spend, or the payer alone from `height` on. What a payment channel locks (`docs/channels.md`).
+/// `hash(t_shared, payer's address, receiver's address, height)`, each half from the addresses' own halves: the
+/// transparent address of coins both must sign to spend, or the payer alone from `height` on. What a payment
+/// channel locks (`docs/channels.md`).
 #[must_use]
-pub fn t_shared(payer: &Digest, receiver: &Digest, height: u64) -> Digest {
-    hash(Tag::TShared, &[payer, receiver, &height.to_le_bytes()])
+pub fn t_shared(payer: &TAddr, receiver: &TAddr, height: u64) -> TAddr {
+    let (height, (payer, payer2), (receiver, receiver2)) =
+        (height.to_le_bytes(), payer.split_at(64), receiver.split_at(64));
+    halves(hash(Tag::TShared, &[payer, receiver, &height]), second(Second::TShared, &[payer2, receiver2, &height]))
+}
+
+/// The two halves as one.
+fn halves(first: Digest, second: Digest) -> TAddr {
+    std::array::from_fn(|i| if i < 64 { first[i] } else { second[i - 64] })
 }
 
 /// Signs transaction `id` for a transparent input of `keys`. `randomness` must be fresh.
@@ -326,7 +343,8 @@ mod tests {
         assert_ne!(*one.enroll, *other.enroll);
         let before = t_address(&one);
         one.enroll = other.enroll;
-        assert_ne!(t_address(&one), before);
+        let after = t_address(&one);
+        assert!(after[..64] != before[..64] && after[64..] != before[64..], "in each half");
     }
 
     /// The second owner tag binds what the first does: another key, `nk`, index or enroll secret is another tag.

@@ -12,10 +12,10 @@ workspace = true
 chain = { version = "0.1.0", path = "../chain" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
+keys = { version = "0.1.0", path = "../keys" }
 money = { version = "0.1.0", path = "../money" }
 tree = { version = "0.1.0", path = "../tree" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]
-keys = { path = "../keys" }
 note = { path = "../note" }

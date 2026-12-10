@@ -5,11 +5,12 @@
 
 use super::{State, Undo};
 use hash::Digest;
+use keys::TAddr;
 use tree::Tree;
 use tx::take;
 
 /// A transparent output and the value and `t_addr` it holds.
-type Coin = ((Digest, u32), (u64, Digest));
+type Coin = ((Digest, u32), (u64, TAddr));
 
 impl State {
     /// The state as bytes.
@@ -108,7 +109,7 @@ fn point(b: &mut Vec<u8>, (tx, index): &(Digest, u32)) {
     b.extend([&tx[..], &index.to_le_bytes()].concat());
 }
 
-fn coin(b: &mut Vec<u8>, (at, (value, t_addr)): (&(Digest, u32), &(u64, Digest))) {
+fn coin(b: &mut Vec<u8>, (at, (value, t_addr)): (&(Digest, u32), &(u64, TAddr))) {
     point(b, at);
     b.extend([&value.to_le_bytes()[..], t_addr].concat());
 }

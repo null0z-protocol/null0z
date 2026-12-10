@@ -264,7 +264,8 @@ What is not, in order of what a break would cost:
    chain a locked note keeps its owner's way out and loses its refund's. Locked notes are short-lived (swaps,
    channels, savings renewed yearly), so a second refund tag can be added to notes made later without a gap;
    (e) the pointer note of a saving gives the backup wallet the first owner tag only, so the backup cannot
-   check the saved note's `cm2`; (c) above, the transparent `t_addr2`, is still not built.
+   check the saved note's `cm2`. (c) above is built the same day: a transparent address is two halves, one
+   under each hash, and a spend opens both ("Transparent pool").
 2. **ML-KEM alone hides who is paid.** A break gives no coins but opens every payment ever recorded to its
    reader. The hedge is a second key agreement of another family beside it (NIST chose the code-based HQC in
    2025), both secrets hashed into the note key. Addresses grow by its key and each output by its ciphertext.
@@ -398,25 +399,30 @@ the public chain, amount included; the wallet should say so.
 Added 2026-12-07 by the owner's decision: with privacy forced on every transaction, no exchange could list the
 coin. The model is Zcash's: two pools, coins move between them in the open.
 
-- A transparent output is a value (8 B) and a transparent address (64 B). Unspent ones are a public set, as in
+- A transparent output is a value (8 B) and a transparent address (128 B). Unspent ones are a public set, as in
   Bitcoin; the set's total is the transparent pool's balance, exact and checkable by anyone.
 - Transparent address `t_addr = hash(t_addr, hash of an ML-DSA-87 public key, other)` with
-  `other = hash(t_other, hash of an SLH-DSA public key, enroll_cm)`, each address with an enroll secret of its own. The
+  `other = hash(t_other, hash of an SLH-DSA public key, enroll_cm)`, each address with an enroll secret of its own.
+  Since 2026-12-10 that is the address's first half. Its second half is the same under SHA-512,
+  `second(t_addr2, ML-DSA key, second(t_other2, SLH-DSA key, second(enroll2, s)))`, and likewise `other` and a
+  shared address have two halves. A spend must open both: the node compares the whole 128 bytes, so taking a
+  coin with keys that are not its owner's needs a second preimage under SHAKE256 and under SHA-512 at once.
+  This is stronger than the shielded pool's second commitment, which nothing reads until a switch. The
   keys are derived from the seed for this use and are never the shielded spend keys, so a transparent payment says
   nothing about a wallet's shielded notes. Committing to both keys keeps the SLH-DSA fallback of the owner tag.
 - A shared address is `hash(t_shared, payer's address, receiver's address, height)`. An input spends from it
   with both keys' signatures, or with the payer's alone when the transaction's `not_before` is at least `height`.
   It is what a payment channel locks (`channels.md`, "In the transparent pool").
 - A transparent input names the output it spends (transaction ID 64 B, index 4 B) and carries the ML-DSA-87 public
-  key (2,592 B), the hash of the other key (64 B) and a signature over the transaction ID (4,627 B), context
-  string "coin-transparent": about 7,350 bytes. After a break of ML-DSA a consensus height switches transparent
+  key (2,592 B), what the address holds beside it (128 B) and a signature over the transaction ID (4,627 B),
+  context string "coin-transparent": 7,416 bytes. After a break of ML-DSA a consensus height switches transparent
   spends to SLH-DSA, as for shielded ones.
 - One transaction format. A transaction may have transparent inputs and outputs, shielded ones, or both:
   - Transparent only: no proof. Inputs = outputs + fee, checked by every node directly.
   - Shielding (transparent in, notes out) and unshielding (notes in, transparent out): the proof's balance takes
     the public totals `t_in` and `t_out`. The amounts crossing are public; which notes are involved is not.
 - Standard shapes apply to the shielded part only. A transparent payment is about 7.5 KB.
-- As text a transparent address is `t`, then the 64 bytes and a 4-byte checksum in hex (137 characters). The
+- As text a transparent address is `t`, then the 128 bytes and a 4-byte checksum in hex (265 characters). The
   checksum is `hash(check, network, t_addr)`, so a typo or an address from another network is refused. Provisional.
 - The transaction ID covers everything but the proof and the transparent signatures, so a signature made again
   does not change the ID that later inputs name.
@@ -1322,4 +1328,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-09 | Moves between pools pay no fee, and miners earn 20,000 units a move, twice an ordinary fee, out of the subsidy, inside the 21 million (the owner's decision; the moves a block is paid for not chosen) | A fee every period is a cost of holding; without pay a miner has no reason to merge a move. The part unearned carries forward, so supply is unchanged and only the timing of a small part moves. Miners can earn it with moves of their own coins: wasteful, bounded, not inflation |
 | 2026-12-09 | The binary prover hides by a free random word beside every circuit word inside the witness, the side set by the word's top index bit, and a mask region of 2,048 words (`zero-knowledge-binary.md`; provisional, chosen without the owner) | A pad outside the circuit left the lincheck and the opened cells showing the witness. Measured on small instances: nothing outside in any section, under three conditions (first fold of 4 or more, instances of 8 leaves or more, three random words a mask word). Not proven, not reviewed. Cost: 75 to 80 KiB and twice the proving time |
 | 2026-12-10 | The shadow commitment is in the coin's own crates: `owner2` in every address, `cm2` in every output, on the wire, in the ID, in the coinbase and in the proof's statement; a note whose `cm2` is not to the receiver's `owner2` is not received (provisional, chosen without the owner) | It cannot be added after genesis: a note made without `cm2` has no second chain. It voids every earlier address, transaction and test chain |
+| 2026-12-10 | A transparent address is 128 bytes, a half under each hash, and a spend must open both (provisional, chosen without the owner; the spec had only named a `t_addr2` beside `t_addr`) | A public pool can check both hashes at every spend for 64 bytes more an input and an output, so a break of one hash alone takes no transparent coin, with no switch needed |
 | 2026-12-10 | The coin is named Null0z, ticker NLZ (the owner) | The pages, the programs' names and the network's name still say "coin"; renaming the network's name changes every transaction ID, so it is done once, before any public network |

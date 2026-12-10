@@ -15,6 +15,7 @@
 use chain::Header;
 use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
+use keys::TAddr;
 use std::collections::{HashMap, HashSet, VecDeque};
 use tree::Tree;
 use tx::{Proved, Tx};
@@ -167,7 +168,7 @@ pub struct Undo {
     past: Option<(u64, u64)>,
     matured: Option<(u64, Vec<Digest>)>,
     spent: HashSet<Digest>,
-    t_spent: Vec<((Digest, u32), (u64, Digest))>,
+    t_spent: Vec<((Digest, u32), (u64, TAddr))>,
     t_made: Vec<(Digest, u32)>,
 }
 
@@ -182,7 +183,7 @@ pub struct State {
     maturing: VecDeque<(u64, Vec<Digest>)>,
     history: VecDeque<(u64, u64)>,
     pool: u64,
-    unspent: HashMap<(Digest, u32), (u64, Digest)>,
+    unspent: HashMap<(Digest, u32), (u64, TAddr)>,
 }
 
 impl Default for State {
@@ -229,7 +230,7 @@ impl State {
 
     /// The value and `t_addr` of transparent output `index` of transaction `tx`, if it is unspent.
     #[must_use]
-    pub fn unspent(&self, tx: &Digest, index: u32) -> Option<(u64, Digest)> {
+    pub fn unspent(&self, tx: &Digest, index: u32) -> Option<(u64, TAddr)> {
         self.unspent.get(&(*tx, index)).copied()
     }
 

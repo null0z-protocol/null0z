@@ -188,7 +188,7 @@ mod tests {
         let coins = [(coin(70, 1, None), me), (coin(0, 2, None), me)];
         let (tx, witness) = spend(&ME, &coins, &[60, 25], |tx| {
             tx.fee = 5;
-            tx.t_outputs = vec![TOutput { value: 10, t_addr: [9; 64] }];
+            tx.t_outputs = vec![TOutput { value: 10, t_addr: [9; 128] }];
         });
         assert!(holds(&tx, 30, &witness), "70 + 0 + 30 in, 60 + 25 + 10 + 5 out");
         assert!(!holds(&tx, 29, &witness) && !holds(&tx, 31, &witness), "the balance is exact");

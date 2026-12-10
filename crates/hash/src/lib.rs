@@ -83,6 +83,12 @@ pub enum Second {
     Nk,
     /// What `owner2` holds of the enroll secret.
     Enroll,
+    /// The second half of a transparent address.
+    TAddr,
+    /// The second half of what a transparent address holds beside its ML-DSA key.
+    TOther,
+    /// The second half of a transparent address two keys share.
+    TShared,
 }
 
 /// Hashes `parts` under `tag`.
@@ -162,6 +168,9 @@ fn named(name: Second) -> [u8; 128] {
         Second::Owner  => b"owner2",
         Second::Nk     => b"nk2",
         Second::Enroll => b"enroll2",
+        Second::TAddr  => b"t_addr2",
+        Second::TOther => b"t_other2",
+        Second::TShared => b"t_shared2",
     };
     let mut block = [0; 128];
     block[..name.len()].copy_from_slice(name);

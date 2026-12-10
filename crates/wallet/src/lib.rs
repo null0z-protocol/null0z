@@ -14,7 +14,7 @@ use chain::End;
 use channel::public::{CHANNEL, Channel};
 use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
-use keys::{Address, Seed};
+use keys::{Address, Seed, TAddr};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
 use link::{Open, Seal};
 use note::{Lock, LockHash, MEMO, Note, Output};
@@ -289,7 +289,7 @@ pub struct Ledger {
     pub paid: Vec<Paid>,
     /// The wallet's transparent addresses, `keys::t_address` of each index from 0, kept because making one is
     /// slow. Empty until the wallet sets them: then no transparent coin is looked for.
-    pub t_addrs: Vec<Digest>,
+    pub t_addrs: Vec<TAddr>,
     /// The unspent transparent coins paid to `t_addrs`.
     pub public: Vec<Public>,
     /// Commitments still looked for, each at its place in the tree: one is dropped when the tree takes it there.
@@ -391,7 +391,7 @@ impl Ledger {
         while !coinbases.is_empty() {
             maturing.push_back(Coinbase::decode(chunked(&mut coinbases)?)?);
         }
-        let (t_addrs, part) = chunked(b)?.as_chunks::<64>();
+        let (t_addrs, part) = chunked(b)?.as_chunks::<128>();
         let (public, torn) = chunked(b)?.as_chunks::<PUBLIC>();
         let public = public.iter().map(|b| {
             let b = &mut &b[..];
@@ -461,8 +461,7 @@ impl Ledger {
         self.public.retain(|coin| !spent.contains(&(coin.tx, coin.index)));
         self.public.extend(transparent(&self.t_addrs, &block.txs));
         // The treasury's coin of the block, if this is the treasury's wallet.
-        let ours =
-            |t_addr: &Digest| (0u32..).zip(&self.t_addrs).find(|(_, own)| *own == t_addr).map(|(index, _)| index);
+        let ours = |t_addr: &TAddr| (0u32..).zip(&self.t_addrs).find(|(_, own)| *own == t_addr).map(|(index, _)| index);
         let share =
             coinbase::treasury(header.height).and_then(|(at, coin)| Some((at, coin.value, ours(&coin.t_addr)?)));
         self.public.extend(share.map(|((tx, index), value, address)| Public { tx, index, address, value }));
@@ -911,7 +910,7 @@ pub struct Public {
 /// (`keys::t_address`), which the wallet keeps because making one is slow. Whether an output is still unspent is
 /// for the chain to say.
 #[must_use]
-pub fn transparent<'a>(t_addrs: &[Digest], txs: impl IntoIterator<Item = &'a Tx>) -> Vec<Public> {
+pub fn transparent<'a>(t_addrs: &[TAddr], txs: impl IntoIterator<Item = &'a Tx>) -> Vec<Public> {
     let mut found = Vec::new();
     for tx in txs {
         for (index, out) in (0u32..).zip(&tx.t_outputs) {
@@ -960,17 +959,17 @@ pub fn parse(text: &str) -> Option<Address> {
     mlkem1024::validate_public_key(&address.kem).then_some(address)
 }
 
-/// A transparent address as text: `t`, then the address and a four-byte checksum in hex. The checksum covers the
+/// A transparent address as text: `t`, then the address and a four-byte checksum in hex (265 characters). The checksum covers the
 /// network, so a mistyped address, or one from another network, is refused before coins are sent. Provisional.
 #[must_use]
-pub fn t_text(t_addr: &Digest) -> String {
+pub fn t_text(t_addr: &TAddr) -> String {
     coded('t', t_addr)
 }
 
 /// The transparent address in `text`, or `None` if it is not one or its checksum fails.
 #[must_use]
-pub fn t_parse(text: &str) -> Option<Digest> {
-    decoded('t', 64, text)?.try_into().ok()
+pub fn t_parse(text: &str) -> Option<TAddr> {
+    decoded('t', 128, text)?.try_into().ok()
 }
 
 /// A channel in the transparent pool as text, for its payer to hand its receiver: `c`, then the channel and a
@@ -1505,7 +1504,7 @@ mod tests {
     fn a_transparent_payment_is_signed_by_each_coins_address() {
         let t_addrs = [0, 1].map(|index| keys::t_address(&keys::transparent(&SEED, index)));
         let coin = |address: u32, value| Public { tx: [address.to_le_bytes()[0]; 64], index: 0, address, value };
-        let (coins, to) = ([coin(0, 40), coin(1, 60)], || vec![TOutput { value: 95, t_addr: [9; 64] }]);
+        let (coins, to) = ([coin(0, 40), coin(1, 60)], || vec![TOutput { value: 95, t_addr: [9; 128] }]);
         let tx = pay(&SEED, &coins, to(), 5, 7, [1; 32]).unwrap();
         let back = Tx::decode(&tx.encode()).unwrap();
         assert!(back.t_inputs[0].authorized(&t_addrs[0], &back.id(), 0));
@@ -1516,13 +1515,13 @@ mod tests {
 
     #[test]
     fn a_transparent_address_survives_text_and_typos_do_not() {
-        let t_addr = [0xab; 64];
+        let t_addr = [0xab; 128];
         let text = t_text(&t_addr);
-        assert_eq!((text.len(), t_parse(&text)), (137, Some(t_addr)));
+        assert_eq!((text.len(), t_parse(&text)), (265, Some(t_addr)));
         assert_eq!(t_parse(&text.replacen("ab", "ac", 1)), None, "one digit wrong");
         assert_eq!(t_parse(&text.to_uppercase()), None);
         assert_eq!(t_parse(&text[1..]), None, "no prefix");
-        assert_eq!(t_parse(&format!("t{}", "é".repeat(68))), None, "not hex, and no panic on its byte boundaries");
+        assert_eq!(t_parse(&format!("t{}", "é".repeat(132))), None, "not hex, and no panic on its byte boundaries");
         let address = keys::address(&SEED, 3);
         let long = super::text(&address);
         let parsed = parse(&long).unwrap();
@@ -1544,7 +1543,7 @@ mod tests {
             nullifiers: vec![],
             outputs: vec![],
             t_inputs: vec![],
-            t_outputs: vec![pays(7, t_addrs[1]), pays(8, [9; 64]), pays(9, t_addrs[0])],
+            t_outputs: vec![pays(7, t_addrs[1]), pays(8, [9; 128]), pays(9, t_addrs[0])],
             fee: 0,
             proof: vec![],
         };

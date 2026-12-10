@@ -5,11 +5,11 @@
 //! at a new split. It names no anchor, so it never runs out; the receiver adds its own signature to close.
 
 use hash::Digest;
-use keys::{Spend, T_KEY, T_SIGNATURE};
+use keys::{Spend, T_KEY, T_SIGNATURE, TAddr};
 use tx::{Shared, TInput, TOutput, Tx, take};
 
 /// Bytes of a channel as [`Channel::encode`] writes it.
-pub const CHANNEL: usize = 64 + 4 + 8 + T_KEY + 64 + 64 + 8;
+pub const CHANNEL: usize = 64 + 4 + 8 + T_KEY + 128 + 128 + 8;
 
 /// What both ends know of an open channel.
 pub struct Channel {
@@ -21,10 +21,10 @@ pub struct Channel {
     pub value: u64,
     /// The payer's ML-DSA-87 key, made for this channel.
     pub key: [u8; T_KEY],
-    /// The hash of the payer's SLH-DSA key.
-    pub other: Digest,
+    /// What the payer's address holds beside the key (`keys::t_other`).
+    pub other: TAddr,
     /// The receiver's transparent address, made for this channel.
-    pub receiver: Digest,
+    pub receiver: TAddr,
     /// The height from which the payer takes the coins back alone.
     pub height: u64,
 }
@@ -48,19 +48,19 @@ impl Channel {
 
     /// The payer's own address, which the change of a close and a refund go to.
     #[must_use]
-    pub fn payer(&self) -> Digest {
+    pub fn payer(&self) -> TAddr {
         keys::t_addr(&self.key, &self.other)
     }
 
     /// The address the channel's output must be at. That it is there, with `value`, deep enough in the chain and
     /// far enough from `height`, is the receiver's to check before taking a payment.
     #[must_use]
-    pub fn address(&self) -> Digest {
+    pub fn address(&self) -> TAddr {
         keys::t_shared(&self.payer(), &self.receiver, self.height)
     }
 
     /// The transaction that spends the channel's output into `values`, unsigned.
-    fn spend(&self, not_before: u64, values: &[(u64, Digest)]) -> Tx {
+    fn spend(&self, not_before: u64, values: &[(u64, TAddr)]) -> Tx {
         let shared = Shared { height: self.height, receiver: self.receiver, second: None };
         let (key, other, signature) = (self.key, self.other, [0; T_SIGNATURE]);
         Tx {

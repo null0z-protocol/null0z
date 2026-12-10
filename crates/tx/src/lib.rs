@@ -8,11 +8,11 @@
 //!
 //! Wire format, little-endian: version u16 | anchor 64 | `not_before` u64 | reveal 32 | inputs u8 | nullifiers 64
 //! each | outputs u8 | (cm 64 | cm2 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | transparent inputs u16 | (transaction
-//! ID 64 | index u32 | ML-DSA-87 key 2,592 | other key's hash 64 | signature 4,627) each | transparent outputs u16 |
-//! (value u64 | `t_addr` 64) each | fee u64 | proof length u32 | proof.
+//! ID 64 | index u32 | ML-DSA-87 key 2,592 | what the address holds beside it 128 | signature 4,627) each |
+//! transparent outputs u16 | (value u64 | `t_addr` 128) each | fee u64 | proof length u32 | proof.
 
 use hash::{Digest, Tag, hash};
-use keys::{T_KEY, T_SIGNATURE};
+use keys::{T_KEY, T_SIGNATURE, TAddr};
 use libcrux_ml_kem::mlkem1024::MlKem1024Ciphertext;
 use note::{Output, SEALED};
 use std::collections::HashSet;
@@ -45,9 +45,9 @@ const KEM: usize = 1_568;
 pub const BLOCK: usize = 20_000_000;
 
 const T_INPUT: usize = 64 + 4 + SIGNER + 1;
-/// Bytes of a key, the hash of its other key and its signature.
-const SIGNER: usize = T_KEY + 64 + T_SIGNATURE;
-const T_OUTPUT: usize = 8 + 64;
+/// Bytes of a key, what its address holds beside it and its signature.
+const SIGNER: usize = T_KEY + 128 + T_SIGNATURE;
+const T_OUTPUT: usize = 8 + 128;
 
 /// A transparent input: the output it spends, and its owner's leave to spend it.
 pub struct TInput {
@@ -57,8 +57,9 @@ pub struct TInput {
     pub index: u32,
     /// The address's ML-DSA-87 public key.
     pub key: [u8; T_KEY],
-    /// Hash of the address's SLH-DSA public key, which stays unseen unless ML-DSA is broken.
-    pub other: Digest,
+    /// What the address holds beside `key` (`keys::t_other`): its SLH-DSA key, which stays unseen unless ML-DSA
+    /// is broken, and its enroll secret, under each hash.
+    pub other: TAddr,
     /// By `key`, over the spending transaction's ID.
     pub signature: [u8; T_SIGNATURE],
     /// The rest of the address, when the output is one two keys share.
@@ -70,19 +71,21 @@ pub struct Shared {
     /// The height from which the payer spends alone.
     pub height: u64,
     /// The receiver's transparent address.
-    pub receiver: Digest,
-    /// The receiver's leave: its ML-DSA-87 key, the hash of its SLH-DSA key and its signature over the ID. Without
+    pub receiver: TAddr,
+    /// The receiver's leave: its ML-DSA-87 key, what its address holds beside it and its signature over the ID. Without
     /// it the payer is taking the coins back.
     pub second: Option<Box<Second>>,
 }
 
-/// A receiver's ML-DSA-87 key, the hash of its SLH-DSA key and its signature over the spending transaction's ID.
-pub type Second = ([u8; T_KEY], Digest, [u8; T_SIGNATURE]);
+/// A receiver's ML-DSA-87 key, what its address holds beside it and its signature over the spending
+/// transaction's ID.
+pub type Second = ([u8; T_KEY], TAddr, [u8; T_SIGNATURE]);
 
 impl TInput {
     /// Whether this input may spend an output paid to `t_addr`, in the transaction with this `id` and `not_before`.
+    /// The address is compared whole: the keys shown must be the address's under SHAKE256 and under SHA-512.
     #[must_use]
-    pub fn authorized(&self, t_addr: &Digest, id: &Digest, not_before: u64) -> bool {
+    pub fn authorized(&self, t_addr: &TAddr, id: &Digest, not_before: u64) -> bool {
         let own = keys::t_addr(&self.key, &self.other);
         let (paid_to, agreed) = match &self.shared {
             None => (own, true),
@@ -98,7 +101,7 @@ impl TInput {
 
     /// Its bytes on the wire.
     fn len(&self) -> usize {
-        T_INPUT + self.shared.as_ref().map_or(0, |shared| 8 + 64 + shared.second.as_ref().map_or(0, |_| SIGNER))
+        T_INPUT + self.shared.as_ref().map_or(0, |shared| 8 + 128 + shared.second.as_ref().map_or(0, |_| SIGNER))
     }
 }
 
@@ -107,7 +110,7 @@ pub struct TOutput {
     /// Amount in smallest units.
     pub value: u64,
     /// Who may spend it.
-    pub t_addr: Digest,
+    pub t_addr: TAddr,
 }
 
 /// A transaction.
@@ -357,7 +360,7 @@ mod tests {
     }
 
     fn input() -> TInput {
-        TInput { tx: [5; 64], index: 1, key: [0; T_KEY], other: [0; 64], signature: [0; T_SIGNATURE], shared: None }
+        TInput { tx: [5; 64], index: 1, key: [0; T_KEY], other: [0; 128], signature: [0; T_SIGNATURE], shared: None }
     }
 
     /// Spends one transparent output of 100 to two addresses, signed by its owner.
@@ -367,7 +370,7 @@ mod tests {
             nullifiers: vec![],
             outputs: vec![],
             t_inputs: vec![TInput { key: *keys.ml_dsa.verification_key.as_ref(), ..input() }],
-            t_outputs: vec![TOutput { value: 60, t_addr: [6; 64] }, TOutput { value: 30, t_addr: [7; 64] }],
+            t_outputs: vec![TOutput { value: 60, t_addr: [6; 128] }, TOutput { value: 30, t_addr: [7; 128] }],
             fee: 10,
             proof: vec![],
             ..tx()
@@ -400,7 +403,7 @@ mod tests {
     fn the_spec_size_holds() {
         let without_proof = tx().encode().len() - 4 - 100;
         assert_eq!(without_proof, 2 + 64 + 8 + 32 + 1 + 2 * 64 + 1 + 2 * (128 + KEM + SEALED) + 2 + 2 + 8);
-        assert_eq!(payment().encode().len(), 2 + 64 + 8 + 32 + 1 + 1 + 2 + 7_352 + 2 + 2 * 72 + 8 + 4);
+        assert_eq!(payment().encode().len(), 2 + 64 + 8 + 32 + 1 + 1 + 2 + 7_416 + 2 + 2 * 136 + 8 + 4);
     }
 
     #[test]
@@ -408,17 +411,26 @@ mod tests {
         let (tx, keys) = (payment(), keys::transparent(&[1; 32], 0));
         let back = Tx::decode(&tx.encode()).unwrap();
         assert_eq!((back.id(), back.encode()), (tx.id(), tx.encode()));
-        assert_eq!((back.t_out(), back.transparent(), back.shielded()), (90, 7_352 + 2 * 72, false));
+        assert_eq!((back.t_out(), back.transparent(), back.shielded()), (90, 7_416 + 2 * 136, false));
         let t_addr = keys::t_address(&keys);
         assert!(back.t_inputs[0].authorized(&t_addr, &tx.id(), 0));
-        assert!(!back.t_inputs[0].authorized(&[0; 64], &tx.id(), 0), "another address");
+        assert!(!back.t_inputs[0].authorized(&[0; 128], &tx.id(), 0), "another address");
+        // An address is its keys' under both hashes: one half right is not enough.
+        for half in [0, 64] {
+            let mut other = t_addr;
+            other[half] ^= 1;
+            assert!(!back.t_inputs[0].authorized(&other, &tx.id(), 0));
+            let mut shown = payment();
+            shown.t_inputs[0].other[half] ^= 1;
+            assert!(!shown.t_inputs[0].authorized(&t_addr, &shown.id(), 0), "nor what the input shows of it");
+        }
         assert!(!back.t_inputs[0].authorized(&t_addr, &[0; 64], 0), "another transaction");
 
         let mut resigned = payment();
         resigned.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [6; 32]);
         assert_eq!(resigned.id(), tx.id(), "a fresh signature leaves the ID alone");
         let mut redirected = payment();
-        redirected.t_outputs[0].t_addr = [0; 64];
+        redirected.t_outputs[0].t_addr = [0; 128];
         assert_ne!(redirected.id(), tx.id());
         assert!(!redirected.t_inputs[0].authorized(&t_addr, &redirected.id(), 0), "the outputs are signed");
     }
@@ -434,8 +446,8 @@ mod tests {
         assert!(spoiled(|tx| tx.t_inputs.clear()), "nothing spent");
         assert!(spoiled(|tx| tx.t_inputs.push(payment().t_inputs.remove(0))), "the same output twice");
         assert!(spoiled(|tx| tx.t_outputs[0].value = u64::MAX), "a total that overflows");
-        assert!(spoiled(|tx| tx.t_inputs = (0..273).map(|i| TInput { index: i, ..input() }).collect()), "over the cap");
-        assert!(!spoiled(|tx| tx.t_inputs = (0..272).map(|i| TInput { index: i, ..input() }).collect()));
+        assert!(spoiled(|tx| tx.t_inputs = (0..270).map(|i| TInput { index: i, ..input() }).collect()), "over the cap");
+        assert!(!spoiled(|tx| tx.t_inputs = (0..269).map(|i| TInput { index: i, ..input() }).collect()));
 
         let mut mixed = tx();
         mixed.t_outputs = payment().t_outputs;

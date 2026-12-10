@@ -474,7 +474,7 @@ fn checked<T>(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use alloc::vec::Vec;
 
     use p3_keccak::Shake256Hash;
@@ -929,7 +929,7 @@ mod tests {
             words.copy_from_slice(row)
         })
         .padded(&circuit, log_bits, || rng.next_u64());
-        verifier_checks(&config, &batch, witness, None);
+        verifier_checks(&config, &batch, (&Wiring::default(), &[]), witness, None);
     }
 
     /// A merge of one: a hidden proof the size of a payment's, at a payment's settings, checked by the
@@ -966,6 +966,7 @@ mod tests {
         verifier_checks(
             &config,
             &Batch::new(&padded, 0).unwrap(),
+            (&Wiring::default(), &[]),
             witness,
             Some(set("FLOCK_LOG_BLOCK", 9)),
         );
@@ -1365,9 +1366,10 @@ mod tests {
 
     /// A hidden proof of `witness` made, and its verifier's circuits run on it; with `deal`, the whole
     /// verifier dealt over a block of that many instances, as a power of two, and proved.
-    fn verifier_checks(
+    pub(crate) fn verifier_checks(
         config: &FlockConfig,
         batch: &Batch<'_>,
+        leaf: (&Wiring, &[u64]),
         witness: Witness,
         deal: Option<usize>,
     ) {
@@ -1380,8 +1382,9 @@ mod tests {
         use crate::gadgets::sumchecks::{Given, Sumchecks};
 
         let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
-        let (public, wiring) = (PublicPorts::default(), Wiring::default());
-        let proof = prove(config, batch, &public, &wiring, witness, &mut challenger()).unwrap();
+        // The proof's links: a shape's, pinned by its own values.
+        let (public, wiring) = (PublicPorts::default(), &leaf.0.pinned(leaf.1));
+        let proof = prove(config, batch, &public, wiring, witness, &mut challenger()).unwrap();
 
         // The verifier's own run, to the opening.
         let lanes = |bytes: &[u8]| -> Vec<u64> {
@@ -1397,16 +1400,15 @@ mod tests {
         let bound = lanes(seen.inner().buffers().0);
         let (claims, _, _) =
             zerocheck::verify_masked(batch, &proof.zerocheck, config.pow_bits, &mut seen).unwrap();
-        let (claim, settling) = lincheck::reduce(
-            batch,
-            &claims,
-            &public,
-            &wiring,
-            &proof.lincheck,
-            &mut seen,
-            |_, _, _| Challenge::ZERO,
-        )
-        .unwrap();
+        // The target the verifier is told is the links' own.
+        let reduce = |seen: &mut FlockChallenger, target: Challenge| {
+            let told = |_: &[Challenge], _: &[Challenge], _: Challenge| target;
+            lincheck::reduce(batch, &claims, &public, wiring, &proof.lincheck, seen, told).unwrap()
+        };
+        let target = reduce(&mut seen.clone(), Challenge::ZERO)
+            .1
+            .target(batch, &public, wiring);
+        let (claim, settling) = reduce(&mut seen, target);
         let cover = cover_point(&mut seen, batch.log_n());
         let (mut running, r) = round(
             &mut seen,
@@ -1430,7 +1432,7 @@ mod tests {
             |of: &[[Challenge; 2]]| of.iter().map(|pair| pair.map(limbs)).collect::<Vec<_>>();
         let headers = [
             zerocheck::header(batch, config.pow_bits),
-            lincheck::header(batch, &public, &wiring),
+            lincheck::header(batch, &public, wiring),
         ];
         let (first, slices) = (each(&proof.zerocheck.round1), each(&proof.lincheck.slices));
         let coeffs: Vec<[[u64; 5]; 2]> = proof
@@ -1444,7 +1446,7 @@ mod tests {
             let shape = Sumchecks {
                 variables: batch.log_n() - K_SKIP,
                 rounds: linear.len(),
-                drawn: [0, 0],
+                drawn: [0, settling.wires.len()],
                 bound: bound.len(),
                 headers: [headers[0].len(), headers[1].len()],
                 masked: true,
@@ -1462,7 +1464,7 @@ mod tests {
                     first: &first,
                     zerocheck: &coeffs,
                     evals: proof.zerocheck.evals.map(limbs),
-                    target: [0; 5],
+                    target: limbs(target),
                     lincheck: &linear,
                     slices: &slices,
                     cover_sum: limbs(proof.cover_sum),
@@ -1574,7 +1576,7 @@ mod tests {
                 first: &first,
                 zerocheck: &coeffs,
                 evals: proof.zerocheck.evals.map(limbs),
-                target: [0; 5],
+                target: limbs(target),
                 lincheck: &linear,
                 slices: &slices,
                 cover_sum: limbs(proof.cover_sum),
@@ -1609,7 +1611,7 @@ mod tests {
             let dealt = merge.dealt(log_block);
             // What is left to who checks the merge: the walk of the proven circuit that settles its linear check.
             let clock = std::time::Instant::now();
-            assert!(settling.holds(batch, &public, &wiring));
+            assert!(settling.holds(batch, &public, wiring));
             std::eprintln!(
                 "SETTLED the merged proof's linear check in {:?}",
                 clock.elapsed()
@@ -1654,6 +1656,51 @@ mod tests {
                 proofs
             ]);
             assert_eq!(wires.digest(), &unpinned.digest_pinned(&values));
+            // The proofs merged are leaves of the tree: who checks settles each lightly too, when its links are a
+            // shape's pinned by what its transaction states.
+            if !leaf.0.links().is_empty() {
+                use crate::gadgets::tree::{self, Carried, Merged, Shape};
+                use crate::wiring::fold::{ConstantsClaim, WiringClaim};
+                let widths: Vec<usize> = shapes.iter().map(Vec::len).collect();
+                let stated = verifier::Stated::new(config, batch, &widths).expect("a statement");
+                let links = settling.wires[1..].to_vec();
+                let at = WiringClaim {
+                    links: links.clone(),
+                    words: settling.point.clone(),
+                    value: Challenge::ZERO,
+                };
+                let bits = crate::skip::lagrange_weights(settling.wires[0], 64).to_vec();
+                let carried = Carried {
+                    settling: settling.clone(),
+                    weight: leaf.0.weight(&at),
+                    constants: leaf.0.constants(&ConstantsClaim {
+                        links,
+                        bits,
+                        value: Challenge::ZERO,
+                    }),
+                };
+                let level = [Shape {
+                    batch: *batch,
+                    unpinned: leaf.0,
+                    stated: &stated,
+                }];
+                let node = Merged::Node(0, alloc::vec![Merged::Leaf(leaf.1.to_vec())], carried);
+                let clock = std::time::Instant::now();
+                let mut left = alloc::vec![Default::default()];
+                let walked = tree::pins(&level, &alloc::vec![node; proofs], &mut left)
+                    .expect("proofs of the shape");
+                let took = clock.elapsed();
+                assert_eq!(walked, values);
+                let folds = tree::fold(&level, &left, &mut challenger());
+                let clock = std::time::Instant::now();
+                assert!(tree::holds(&level, &left, &folds, &mut challenger()));
+                std::eprintln!(
+                    "LEAVES {proofs} of {} links and {} pins walked in {took:?}; the shape's folds checked and its wiring weighed in {:?}",
+                    leaf.0.links().len(),
+                    leaf.1.len(),
+                    clock.elapsed()
+                );
+            }
             use rand::RngExt;
             let mut rng = SmallRng::seed_from_u64(3);
             let claim = crate::wiring::fold::ConstantsClaim {

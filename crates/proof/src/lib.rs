@@ -69,8 +69,11 @@ fn sponge() -> FlockChallenger {
 }
 
 /// The links of a payment of `N` notes and what `tx` makes public of it: the anchor, the nullifiers, the
-/// commitments, the transparent values and the fee, the two hashes of `reveal`, `not_before` and the id.
-fn wiring<const N: usize>(circuit: &Circuit, tx: &Tx, t_in: u64) -> Wiring {
+/// commitments, the transparent values and the fee, the two hashes of `reveal`, `not_before` and the id. The
+/// links are every such payment's, each public word pinned last, and the transaction's values pin them
+/// (`Wiring::pinned`): so who checks a block of merged payments weighs the links once for them all
+/// (`docs/recursion.md`, "The settlings").
+fn wiring<const N: usize>(circuit: &Circuit, log_bits: usize, tx: &Tx, t_in: u64) -> Wiring {
     let at = payment::statement::<N>(circuit);
     let reveal = [note::LockHash::Sha256, note::LockHash::Keccak256].map(|with| note::locked_by(with, &tx.reveal));
     let locks: Vec<u64> = reveal.iter().flat_map(|hash| lanes::<4>(hash)).chain([tx.not_before]).collect();
@@ -81,9 +84,10 @@ fn wiring<const N: usize>(circuit: &Circuit, tx: &Tx, t_in: u64) -> Wiring {
     let digests = digests.flat_map(|(words, digest)| words.zip(lanes::<8>(&digest)));
     let amounts = at.amounts.into_iter().zip([t_in, tx.t_out(), tx.fee]);
     let stated = digests.chain(amounts).chain(at.locks.zip(locks));
+    let (words, values): (Vec<usize>, Vec<u64>) = stated.unzip();
     let mut links = payment::links::<N>(circuit, 0, &starts());
-    links.extend(stated.map(|(word, value)| Link::fixed((0, word), value)));
-    Wiring::new(0, links)
+    links.extend(words.into_iter().map(|word| Link::fixed((0, word), 0)));
+    Wiring::new(0, links).padded(circuit, log_bits).pinned(&values)
 }
 
 /// The payment of `witness` in `tx`, as the circuit takes it.
@@ -135,7 +139,7 @@ fn proven<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Optio
         })
         .collect();
     let made = payment::signed_witness(&circuit, &paid, &blinds, &starts(), &tx.id(), &witness.signature);
-    let (padded, wiring) = (circuit.padded(log_bits), wiring::<N>(&circuit, tx, t_in).padded(&circuit, log_bits));
+    let (padded, wiring) = (circuit.padded(log_bits), wiring::<N>(&circuit, log_bits, tx, t_in));
     let batch = Batch::new(&padded, 0).ok()?;
     let made = made.padded(&circuit, log_bits, random);
     let proof = hidden::prove(&config, &batch, &PublicPorts::default(), &wiring, made, &mut sponge()).ok()?;
@@ -149,7 +153,7 @@ fn checked<const N: usize>(tx: &Tx, t_in: u64) -> bool {
         return false;
     }
     let (circuit, (config, log_bits)) = (payment::signed::<N>(), hiding());
-    let (padded, wiring) = (circuit.padded(log_bits), wiring::<N>(&circuit, tx, t_in).padded(&circuit, log_bits));
+    let (padded, wiring) = (circuit.padded(log_bits), wiring::<N>(&circuit, log_bits, tx, t_in));
     let Ok(batch) = Batch::new(&padded, 0) else { return false };
     hidden::verify(&config, &batch, &PublicPorts::default(), &wiring, &proof, &mut sponge()).is_ok()
 }

@@ -1965,3 +1965,30 @@ merge's, about 13 kB, so 300 payments are about 4 MB and a 20 MB block holds abo
 Not done: the leaves here are still the stand-in proof with its values given (a payment's own statement
 and settling, with its links, are not walked); the shapes of a deep tree (one a level until sizes repeat)
 are not listed; the block rule.
+
+### A real payment merged, and walked as a leaf (2026-12-10)
+
+The stand-in is no longer the only thing merged. `gadgets::tests`' signed payment (two notes, an ML-DSA
+signature over the id, the coin's hashes), proved hidden at the coin's settings, goes through the same
+test when `FLOCK_MERGE` gives a block (`FLOCK_MERGE=9`): its proof has links, so the verifier's circuit
+draws the links' coordinates and is told the links' target.
+
+| | |
+|---|---|
+| The payment's proof | 400,813 bytes |
+| Its merge | 2^9 instances of 2^21 bits, proved in 4.4 s, checked in 0.12 s, 472 kB |
+| Pins of the merge | 873 words (778 for the stand-in, which had no links) |
+
+So a real payment merges at the cost measured for the stand-in.
+
+**A payment as a leaf of the walk.** A payment's links are now a shape's too: every payment of N notes has
+the same links, with one pin for each public word last, and the transaction's values pin them
+(`crates/proof`'s `wiring`, by `Wiring::pinned`). `tree::pins` then takes a payment as a node whose only
+child is the leaf of its stated values. Measured on the signed payment (204,560 links, 76 pins): the
+walk returns the pins the merge was proved under in **43 ms a payment**, and the shape's fold and
+weighing take 8 ms once. The full settling took 51 to 69 ms, so for a payment the links were never the
+dear part: the walk of the payment's own circuit is (it has many kinds of part; a merge has few and takes
+2.5 ms). 300 payments are about 13 s of one core, and payments are independent, so it divides over cores.
+Cutting it further means folding the circuit's form as the links are folded; not done.
+
+This changes what a payment's proof binds (the links' digest), so proofs made before it no longer check.

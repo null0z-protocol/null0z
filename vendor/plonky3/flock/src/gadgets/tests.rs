@@ -1855,7 +1855,27 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     assert_eq!(padded.k_log(), 28);
     let hidden_batch = Batch::new(&padded, 0).unwrap();
     let hidden_witness = witness.padded(&signed, log_bits, || rng.next_u64());
-    let hidden_wiring = wiring.padded(&signed, log_bits);
+    let hidden_wiring = wiring.clone().padded(&signed, log_bits);
+    // A signed payment's proof checked by the verifier's circuit, dealt over a block of this many instances
+    // and proved: a merge of a real payment (some seconds and gigabytes, so only when asked).
+    if let Ok(block) = std::env::var("FLOCK_MERGE") {
+        // The coin's settings: 192 bits at a rate of a sixteenth.
+        let mut coin = hiding.clone();
+        (coin.pcs.security_bits, coin.pcs.log_inv_rate) = (192, 4);
+        let log_bits = crate::hidden::kind_log_bits(&coin);
+        let padded = signed.padded(log_bits);
+        let merged = sign(&spent, &id, &signature).padded(&signed, log_bits, || rng.next_u64());
+        let (batch, block) = (
+            Batch::new(&padded, 0).unwrap(),
+            Some(block.parse().unwrap()),
+        );
+        // The payment's links, then a pin of zero for each word stated: the shape of every payment of two
+        // notes, pinned by what this one states.
+        let mut links = payment::links::<2>(&signed, 0, &starts);
+        links.extend(at.public(0, &alloc::vec![0; stated.len()]));
+        let shape = Wiring::new(0, links).padded(&signed, log_bits);
+        crate::hidden::tests::verifier_checks(&coin, &batch, (&shape, &stated), merged, block);
+    }
     let proof = crate::hidden::prove(
         &hiding,
         &hidden_batch,

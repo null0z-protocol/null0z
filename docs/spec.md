@@ -968,13 +968,16 @@ point). Provisional. What can be traced depends on where the fault was:
           with the bond and comes free when the term ends.
         - *A relay that stops loses everything.* Down for longer than a set time, a day say, within its
           term, a relay gives up its whole bond and all the yield held with it.
-        - Provisional, not the owner's: what is given up goes to the pool, so it pays the relays that
-          stayed. It could be destroyed instead.
+        - What is given up goes to the treasury's address (the owner's suggestion, 2026-12-10, as it was
+          understood; provisional). Then no relay gains by another's fall. But whoever holds the
+          treasury's key does, and the same party must not be among those who judge a relay down. The
+          address outlives the treasury's four-year share.
         - Not set: the terms for each size of bond, the time down that is allowed.
         - **Risks of losing everything for a day down, plainly.**
           - *An attack that pays.* Who can keep a relay off the network for a day (flooding its line is
-            enough) makes it lose its bond. If what is lost goes to the pool, the other relays gain by
-            it. Destroying what is lost takes that gain away; nothing takes away the harm.
+            enough) makes it lose its bond. What is lost goes to the treasury, so no relay gains by
+            it; the harm to the relay stays, and so does the gain to a rival of fewer relays to share
+            the pool with when it is short.
           - *Who judges "down".* The chain sees no traffic: a relay is down when the checks say so, and
             whoever does the checking can say so falsely. The checks must come from many, picked by lot.
           - *Homes fall out.* A power cut or a line fault of a day is common at home and rare in a hall

@@ -984,6 +984,21 @@ point). Provisional. What can be traced depends on where the fault was:
             of machines. The rule moves relays to a few large hosts, who can all be watched at once.
           - A milder rule that keeps the owner's aim: a day down loses the term's yield; the bond is lost
             only for staying down, or for a proved wrong such as signing two routing keys at once.
+      - **Who judges a relay down: the network, and no one party (the owner's decision, 2026-12-10; the
+        way below is proposed, not built).** Not the treasury, not a relay's rivals by their own word, not
+        a set of trusted measurers.
+        - *Checkers are drawn by lot.* For each relay and each stretch of blocks, a few of the other
+          registered relays are picked by the hash of a block, which no one chooses. A relay cannot pick
+          who checks it, and a checker cannot pick whom it checks.
+        - *A check is a test packet* sent by a path, so the relay cannot tell it from other traffic or
+          who is asking.
+        - *Reports are signed and put in blocks,* so the count is on the chain for anyone to recount.
+        - *A relay is down only when most of its checkers say so, stretch after stretch, for the whole
+          time allowed.* One checker, or one bad hour, decides nothing.
+        - *A checker that does not report loses its own period's yield,* so checking is part of the work.
+        - What this rests on: most relays, counted as the lot counts them, being honest. Who holds most
+          of them can condemn the rest; the same party could already see most paths. And a relay cut
+          off from part of the network looks down to the checkers on the other side.
       - Also open: the checks in detail, and whether pay can follow traffic at all without someone
         trusted to measure it.
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a

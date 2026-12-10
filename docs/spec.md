@@ -952,6 +952,25 @@ point). Provisional. What can be traced depends on where the fault was:
         wallet, which does not send again. The payment is not spent and can be sent anew by hand.
       - *Sizes and times show.* A payment is the one packet of 1 MB on its links at that moment.
       - Not built: lasting node keys, the wallet sending again, padding and timers, circuits that answer.
+    - **The cure for lying about keys: relays registered on the chain (2026-12-10, after the owner called
+      it a security issue, which it is; proposed, provisional, not built).** What a lying node gains is
+      never coins: a payment is signed and proved, so it cannot be changed or taken. It gains what the
+      routing exists to hide, which wallet address on the network sent which payment. The fault is that a
+      wallet learns the keys from the node it must not trust with them. So the keys come from the chain,
+      which a wallet already checks for itself by its proof of work, from several nodes if it likes:
+      - A relay registers by a transparent transaction that locks a bond and names its lasting key
+        (ML-DSA-87). The chain's state holds the relays registered. The bond comes back some time after
+        the relay leaves.
+      - A relay's routing key and its place change, so it signs them with its lasting key and nodes pass
+        them on; anyone checks the signature against the chain.
+      - A wallet picks all three nodes of a path at random from the registered relays, and joins the first
+        itself. No node it talks to chooses for it, and a key not on the chain is no relay.
+      - Running many relays then costs many bonds. Who holds a share `f` of the relays is both ends of a
+        path about `f²` of the time, as with Tor, where the same is kept in check by a few trusted
+        directory servers; here it is by cost, with no one trusted.
+      - This is also where a relay's pay would attach: to a key the chain knows.
+      - Not settled: the size of the bond, how long it stays locked, whether relays are picked evenly or by
+        bond. A new kind of transaction and a new part of the state: a consensus change.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global

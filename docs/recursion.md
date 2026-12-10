@@ -1224,8 +1224,8 @@ Measured on the real proof's circuit (2^28 bits, 256 instances of 2^20, 240,733 
 
 | | before | now |
 |---|---|---|
-| proving | 56 s, about 21 GB | 0.88 s |
-| checking | 0.6 to 0.7 s | 0.48 s |
+| proving | 56 s, about 21 GB | 0.45 s |
+| checking | 0.6 to 0.7 s | 0.09 s |
 
 The proof is now made and checked in the normal test run. Memory for the links is one challenge-field
 element for each word of the block, twice (0.3 GB here; 2.7 GB at 2^31 bits).
@@ -1241,17 +1241,21 @@ and 4.
 |---|---|
 | the circuit, whole | 2^31 bits, 1,015,545,856 products |
 | dealt | 2,048 instances of 2^20 bits, 495,872 products each; 2,636,380 links and the given values |
-| proving it | 7.3 s |
-| checking its proof | 4.6 s |
+| proving it | 3.1 s |
+| checking its proof | 0.81 s |
 
 A step smaller, two rounds (2^24 bits committed, 128 bits): 2^30 bits, 509,870,080 products, proved in
-5.1 s, checked in 3.9 s.
+1.7 s, checked in 0.64 s.
 
 What this is and is not. It is the opening's verifier alone, for one claim: the reduction before it, the
 zerocheck and the linear check of the spend's proof are not in it, and a spend's opening carries two
-claims. It is one PC's time with every core at work. So one payment's merge costs at least 7 s here, not
-the 1.2 s reckoned from bits before anything was proved. Checking at 4.6 s is slow for a proof that a
-merge above it must check again; where both times go (the links' weights among them) is not yet measured.
+claims. It is one PC's time with every core at work. So one payment's merge costs at least 3 s here, not
+the 1.2 s reckoned from bits before anything was proved.
+
+A correction to the first figures recorded for these runs (7.3 s and 4.6 s here, 0.88 s and 0.48 s for the
+small one): the test built the wiring (2.6 million links, placed and hashed) inside the clock, on both
+sides. The wiring is fixed by the opening's shape and is made once, not for each proof; the figures above
+are proving and checking alone.
 
 Two things the larger runs found:
 

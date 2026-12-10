@@ -11445,7 +11445,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..ff955d6 100644
+index 559d41f..28caf6e 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11549,7 +11549,7 @@ index 559d41f..ff955d6 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3837 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3824 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15347,26 +15347,13 @@ index 559d41f..ff955d6 100644
 +    let sizes = [size(&circuit), size(dealt.circuit())];
 +    let (config, public) = (FlockConfig::default(), PublicPorts::default());
 +    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
++    // The wiring is made once for a shape, not for each proof: outside the clock.
++    let wiring = wires(start);
 +    let clock = std::time::Instant::now();
-+    let merged = crate::prove_wired(
-+        &config,
-+        &block,
-+        &public,
-+        &wires(start),
-+        small,
-+        &mut sponge(),
-+    )
-+    .unwrap();
++    let merged =
++        crate::prove_wired(&config, &block, &public, &wiring, small, &mut sponge()).unwrap();
 +    let proved = clock.elapsed();
-+    crate::verify_wired(
-+        &config,
-+        &block,
-+        &public,
-+        &wires(start),
-+        &merged,
-+        &mut sponge(),
-+    )
-+    .unwrap();
++    crate::verify_wired(&config, &block, &public, &wiring, &merged, &mut sponge()).unwrap();
 +    (shapes, sizes, [proved, clock.elapsed() - proved])
 +}
 +

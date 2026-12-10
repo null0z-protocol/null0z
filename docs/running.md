@@ -1,7 +1,7 @@
 # Running a node, mining and the wallet
 
 This is the test network: 5-second blocks, and a reward can be spent 2 blocks after it is mined. Its coins are
-worth nothing. The real rules (2-minute blocks, 200 blocks before a reward can be spent) are the build without
+worth nothing. The real rules (5-minute blocks, 200 blocks before a reward can be spent) are the build without
 `--features test-network`.
 
 ## One click
@@ -12,9 +12,11 @@ The node takes about 265 MB of memory for mining, and 1.3 GB more (2.2 GB at its
 blocks it makes ready as it starts; it takes only the processor time nothing else wants.
 The window shows the node's log: each block mined, and every ten seconds the hash rate, the height, the
 difficulty, the transactions waiting and the peers. Type a letter and Enter: `b` balance, `a` my address, `p`
-pay, `s` sent, `r` received, `q` stop and close. Everything it keeps is in
-the directory `data`; `data\words` is the wallet's seed sealed under the passphrase you chose at the first start (a words file from an earlier version holds the 24 words in plain text until you type `l`). Write the 24 words down when they are shown: the passphrase only opens this file, and the words alone recover the coins. The rest
-of this page is the same things by hand.
+pay, `s` sent, `r` received, `l` seal the words, `q` stop and close. Everything it keeps is in the directory
+`data`; `data\words` is the wallet's seed sealed under the passphrase you chose at the first start (a words file
+from an earlier version holds the 24 words in plain text until you type `l`). Write the 24 words down when they
+are shown: the passphrase only opens this file, and the words alone recover the coins. The rest of this page is
+the same things by hand.
 
 To join other computers, write their addresses in the file `data\peers`, one a line (`192.168.1.20:18444`), and
 start again. One is enough: nodes tell each other of the rest. A node remembers the nodes it has heard of
@@ -63,8 +65,7 @@ block it mines, and every ten seconds its hash rate and where the chain is. `--m
 next block (`docs/block.md`): it takes every core for about 16 seconds a payment and several gigabytes, so it
 is off unless asked for. `--archive`, first of all, keeps every block for good, so new nodes can check the chain from
 its first block; with `--merge` it also merges the payments of old blocks, one block at a time, and deletes
-the proofs the merges stand for: about a tenth of the storage. Tried live 2026-12-10: two payments in one block, merged by the first node and
-checked by a second that had never seen their proofs. `--mergers`, after `--merge`, gives the merging to other machines
+the proofs the merges stand for: about a tenth of the storage. `--mergers`, after `--merge`, gives the merging to other machines
 of yours, each running `merger <address>` (build it with `-p node`): a merger works for anyone who reaches its
 address, so keep it on your own network. A machine that merges should be built for its own processor,
 `cargo build --release --config .cargo/native.toml --target-dir target/native -p node`: on a processor with
@@ -98,9 +99,9 @@ wallet --tor 127.0.0.1:9050 balance my.store abcdefgh.onion:18444 < my.words
   show which address reached which node. Use it against today's observers; the coin's own protection of
   where a payment came from is the first leg each payment takes from node to node (`docs/spec.md`,
   "Network"), which needs no setting.
-- Not built: nodes telling each other of onion addresses (name your peers by hand), Dandelion++, I2P, and
-  padding (the sizes of messages show). **Not yet run against Tor itself**: tested with a stand-in proxy that
-  speaks the same protocol, since Tor is not on the PC it was written on.
+- Not built: nodes telling each other of onion addresses (name your peers by hand), I2P, and padding (the
+  sizes of messages show). **Not yet run against Tor itself**: tested with a stand-in proxy that speaks the
+  same protocol.
 
 ## Wallet commands
 
@@ -143,7 +144,7 @@ second wallet finds the note from its own words alone (`balance` lists it as sav
 `received` gives its place and the block its lock opens) and `take` moves it into the second wallet from that
 block on. The lock is 105,120 blocks, about a year; `balance` says when a saved note is within 26,280 blocks of
 it, and `renew` saves it again. On the test network the two numbers are 40 and 10, so the whole of it can be
-tried in minutes. Tried live 2026-12-08: saved, taken back, saved, renewed, and taken by the backup wallet.
+tried in minutes.
 
 Whoever holds the backup wallet's words can take the savings once the lock opens, so keep them as safe as the
 first. A saving costs the fee of four outputs, a taking that of two.

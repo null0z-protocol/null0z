@@ -94,11 +94,11 @@ pub fn seal(note: &Note, to: &Address, randomness: [u8; 32]) -> (Output, Digest,
     (Output { cm, cm2, kem, sealed }, inner, inner2)
 }
 
-/// Opens `output` with the view key of the address whose owner tags are `owner` and `owner2`. `None` if the note
-/// is not ours, or if its second commitment is not to our second tag: the proof holds `cm2` to the note's value
-/// and `rho` but takes `inner2` from the payer, so only the receiver can tell that it was made honestly, and a
-/// note without it would be lost if SHAKE256 fell.
-/// Returns the note and its randomness `r`, the rest of the opening the spend proof needs.
+/// Opens `output` with the view key of the address whose owner tags are `owner` and `owner2`. `None` if the note is not
+/// that address's, or if its second commitment is not to its second tag: the proof holds `cm2` to the note's value and
+/// `rho` but takes `inner2` from the payer, so only the receiver can tell that it was made honestly, and a note without
+/// it would be lost if SHAKE256 fell. Returns the note and its randomness `r`, the rest of the opening the spend proof
+/// needs.
 #[must_use]
 pub fn receive(
     output: &Output,

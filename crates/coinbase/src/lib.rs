@@ -17,9 +17,9 @@ use keys::Address;
 use note::{Note, Output};
 use tx::TOutput;
 
-/// The treasury's transparent address. PLACEHOLDER: this is address 0 of the wallet whose seed is 32 bytes of
-/// `0x69`, which anyone can spend from. Before any network whose coins have value it is replaced by the owner's:
-/// the 256 characters after the `t` of `wallet public-address 0`.
+/// The treasury's transparent address. PLACEHOLDER: this is address 0 of the wallet whose seed is 32 bytes of `0x69`,
+/// which anyone can spend from. Before any network whose coins have value it is replaced by the treasury's real
+/// address: the 256 characters after the `t` of `wallet public-address 0`.
 pub const TREASURY: keys::TAddr = unhex(b"9729bc5224b299e486766ab738e1ea267d811782a87994e0afff4ed35ec6237535de362cec6de881597c92362920a138e00b80325e9c8c02aa205c05a63de8d5241f16fa063a4dffc4f079fd2d9216ba25ef79e4423970220f1176d4ef5862bcbf3f5166e95e908d7cca52d5e4384edfa77dceced573d0ca675ac02690617c92");
 
 /// 128 bytes from 256 hex characters.
@@ -106,9 +106,8 @@ pub fn pay(height: u64, to: &[(Address, u64)], randomness: [u8; 32]) -> Coinbase
 }
 
 /// Whether `coinbase` is valid in a block whose transactions pay `fees`: it pays exactly the miner's part of the
-/// subsidy (`money::reward`) plus the fees,
-/// both commitments of every output open to its public value and the height's `rho`, every sealed note has the standard size, and
-/// there are at most `OUTPUTS` outputs.
+/// subsidy (`money::reward`) plus the fees, both commitments of every output open to its public value and the height's
+/// `rho`, every sealed note has the standard size, and there are at most `OUTPUTS` outputs.
 #[must_use]
 pub fn valid(coinbase: &Coinbase, fees: u64) -> bool {
     let due = money::reward(coinbase.height).checked_add(fees);

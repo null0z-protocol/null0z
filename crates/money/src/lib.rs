@@ -30,7 +30,7 @@ pub fn subsidy(height: u64) -> u64 {
 }
 
 /// The treasury's share of the new coins in block `height`: 6.9% for the first four years, nothing from the first
-/// halving on (owner, 2026-12-09). It is taken from the subsidy, not added to it: the supply is as before.
+/// halving on (spec: "Governance and funding"). It is taken from the subsidy, not added to it: the supply is as before.
 #[must_use]
 pub fn treasury(height: u64) -> u64 {
     if height < HALVING { subsidy(height) / PER * SHARE } else { 0 }

@@ -7,9 +7,9 @@
 //! parent is always there before it, and a peer cannot fill memory or disk with headers or blocks that cost it
 //! nothing to make.
 //!
-//! This is the conversation only: it takes a message and gives the reply. Not here yet: the encrypted link the
-//! messages travel over, timeouts, choosing among peers, relaying transactions, and a
-//! pruned node fetching a chain that branches off below the blocks it has (`Stopped::Deep`).
+//! This is the conversation only: it takes a message and gives the reply. The link the messages travel over is
+//! `link`; who is joined, for how long, and which transactions are passed on are `node`'s. Not here yet: a pruned
+//! node fetching a chain that branches off below the blocks it has (`Stopped::Deep`).
 
 use chain::{End, HEADER, Header};
 use forks::{Forks, Refused};

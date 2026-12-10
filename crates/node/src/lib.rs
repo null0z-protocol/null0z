@@ -773,7 +773,6 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 }
 
-/// A lock, whether or not a thread died holding it: what it guards is changed only by calls that leave it whole.
 /// The part of the network a place is in: the first half of an IPv4 address, the first quarter of an IPv6 one.
 /// One who has many addresses mostly has them in few such parts.
 fn group(at: &SocketAddr) -> u64 {
@@ -805,6 +804,7 @@ fn pick(free: &[SocketAddr], peers: &[SocketAddr], lot: u64) -> Option<SocketAdd
     of.get(usize::try_from(lot % u64::try_from(of.len().max(1)).unwrap_or(1)).unwrap_or(0)).copied()
 }
 
+/// A lock, whether or not a thread died holding it: what it guards is changed only by calls that leave it whole.
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1213,8 +1213,8 @@ mod tests {
         proof::proves(Proved::Tx(REAL.get().expect("a payment"), 0))
     }
 
-    /// A full block's way between nodes, timed: `FULL` payments (98 unless set, a block's most), each with a proof of a real
-    /// one's size that costs a real check. First as it should go: the payments relayed, then the block mined and
+    /// A full block's way between nodes, timed: `FULL` payments (98 unless set, a block's most), each with a proof of a
+    /// real one's size that costs a real check. First as it should go: the payments relayed, then the block mined and
     /// taken by a node that holds them. Then the worst: a node that saw none of them takes the block.
     #[test]
     #[ignore = "minutes of work and gigabytes"]

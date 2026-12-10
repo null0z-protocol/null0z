@@ -15,7 +15,7 @@
 //! - `wallet sent <store> <node>` lists the payments the wallet sent, and whether each is mined.
 //! - `wallet pay <store> <node> <file> <amount> [memo]` pays the address whose text is in the file, with the fee
 //!   of the transaction's shape. Proving takes seconds. `wallet pay <store> <node> <list file>` pays several in one
-//!   transaction, with one proof: the list has a line for each, written as those words are.
+//!   transaction, with one proof: the list has a line for each: the file, the amount and the memo, as after `<node>`.
 //! - `wallet unshield <store> <node> <file> <amount>` pays the transparent address in the file, in the open.
 //! - `wallet shield <store> <node>` moves every transparent coin paid to the wallet into a note.
 //! - `wallet save <store> <node> <file> <amount>` saves that much: the note is the wallet's to take back at any

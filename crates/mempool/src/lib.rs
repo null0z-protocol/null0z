@@ -7,8 +7,8 @@
 //! make way for one paying more.
 //!
 //! These are relay rules, not consensus: a block may hold a transaction this pool would refuse. Every number here
-//! is provisional until proofs are measured. Not here yet: the choice of peers
-//! (peer-to-peer), and putting back the transactions of blocks a reorganization undid (wallets send them again).
+//! is provisional. Not here yet: putting back the transactions of blocks a reorganization undid (wallets send
+//! them again).
 
 use hash::{Digest, Tag, hash};
 use state::{Reject, State};
@@ -16,9 +16,9 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use tx::{Proved, Tx};
 
-/// Leading zero bits a stamp's hash must have: about a million hashes, a second beside a proof that takes ten.
+/// Leading zero bits a stamp's hash must have: about a million hashes, a second beside a proof that takes six.
 pub const STAMP: u32 = if cfg!(test) { 4 } else { 20 };
-/// Most bytes of transactions held: ten full blocks.
+/// Most bytes of transactions held: two blocks' worth of proofs.
 const ROOM: usize = if cfg!(test) { 16_000 } else { 2 * tx::PROOFS };
 
 /// Why a transaction was not taken.

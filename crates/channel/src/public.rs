@@ -20,7 +20,7 @@ pub const CHANNEL: usize = 64 + 4 + 8 + T_KEY + 128 + 128 + 8;
 /// Coins of a channel held on their way through a hub.
 #[derive(Clone, Copy)]
 pub struct Held {
-    /// How many.
+    /// In smallest units, the fee of taking them included.
     pub amount: u64,
     /// The SHA-256 of the secret the receiver takes them with.
     pub lock: [u8; 32],

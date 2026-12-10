@@ -6,10 +6,10 @@
 //! A transaction has a shielded part (nullifiers, notes and a proof), a transparent part (spec: "Transparent pool"),
 //! or both. With no shielded part there is no proof, and the chain checks the amounts itself.
 //!
-//! Wire format, little-endian: version u16 | anchor 64 | `not_before` u64 | reveal 32 | inputs u8 | nullifiers 64
-//! each | outputs u8 | (cm 64 | cm2 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | transparent inputs u16 | (transaction
-//! ID 64 | index u32 | ML-DSA-87 key 2,592 | what the address holds beside it 128 | signature 4,627) each |
-//! transparent outputs u16 | (value u64 | `t_addr` 128) each | fee u64 | proof length u32 | proof.
+//! Wire format, little-endian: version u16 | anchor 64 | `not_before` u64 | reveal 32 | inputs u8 | nullifiers 64 each
+//! | outputs u8 | (cm 64 | cm2 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | transparent inputs u16 |
+//! (transaction ID 64 | index u32 | ML-DSA-87 key 2,592 | what the address holds beside it 128 | signature 4,627) each
+//! | transparent outputs u16 | (value u64 | `t_addr` 128) each | fee u64 | proof length u32 | proof.
 
 use hash::{Digest, Tag, hash};
 use keys::{T_KEY, T_SIGNATURE, TAddr};
@@ -19,7 +19,8 @@ use std::collections::HashSet;
 
 /// The proof format this build understands.
 pub const VERSION: u16 = 1;
-/// The largest proof that still lets the largest transaction fit a block (spec: "Blocks").
+/// The largest proof a transaction may carry: what let the largest transaction fit a block when proofs counted
+/// in `BLOCK`, kept as the bound on one proof (spec: "Blocks").
 pub const MAX_PROOF: usize =
     BLOCK - (2 + 64 + 8 + 32 + 1 + 16 * 64 + 1 + 16 * (128 + KEM + SEALED) + 2 + 2 + TRANSPARENT + 8 + 4);
 /// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: a tenth of a block, so the
@@ -46,9 +47,9 @@ const KEM: usize = 1_568;
 pub const BLOCK: usize = 20_000_000;
 /// Most bytes a block's proofs and its merge may take beyond their hashes. They travel beside the block and a
 /// node drops them after a day or two, so they have a limit of their own: about 98 payments with their own
-/// proofs and no merge, twice what counting them in `BLOCK` held. It was 128 MB for a day (316 payments, a
-/// full block 121 MB of traffic); the chain is for settling and for opening and closing channels, and fast
-/// payments are the channels' (the owner, 2026-12-10), so the chain need not carry hundreds. Provisional.
+/// proofs and no merge, twice what counting them in `BLOCK` held. The chain settles, and opens and closes
+/// channels; fast payments are the channels', so a block need not carry hundreds (spec: decisions log,
+/// 2026-12-10). Provisional.
 pub const PROOFS: usize = 40_000_000;
 
 const T_INPUT: usize = 64 + 4 + SIGNER + 1;
@@ -142,7 +143,7 @@ pub struct TOutput {
     pub t_addr: TAddr,
 }
 
-/// A transaction.
+/// A transaction: a shielded part, a transparent part, or both.
 pub struct Tx {
     /// Proof format.
     pub version: u16,
@@ -162,7 +163,7 @@ pub struct Tx {
     pub t_outputs: Vec<TOutput>,
     /// Public, in smallest units.
     pub fee: u64,
-    /// The STARK, relayed with the transaction. Empty when nothing is shielded.
+    /// The spend's proof, relayed with the transaction. Empty when nothing is shielded.
     pub proof: Vec<u8>,
 }
 

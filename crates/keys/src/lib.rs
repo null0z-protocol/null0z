@@ -30,8 +30,8 @@ pub const CONTEXT: &[u8] = b"coin-tx";
 /// ML-DSA context string of a transparent spend.
 const T_CONTEXT: &[u8] = b"coin-transparent";
 
-/// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. Only the
-/// hardware wallet holds these.
+/// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. They
+/// never leave the wallet.
 pub struct Spend {
     /// ML-DSA-87: authorizes spends today.
     pub ml_dsa: MLDSA87KeyPair,

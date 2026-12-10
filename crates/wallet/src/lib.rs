@@ -960,8 +960,9 @@ pub fn parse(text: &str) -> Option<Address> {
     mlkem1024::validate_public_key(&address.kem).then_some(address)
 }
 
-/// A transparent address as text: `t`, then the address and a four-byte checksum in hex (265 characters). The checksum covers the
-/// network, so a mistyped address, or one from another network, is refused before coins are sent. Provisional.
+/// A transparent address as text: `t`, then the address and a four-byte checksum in hex (265 characters). The checksum
+/// covers the network, so a mistyped address, or one from another network, is refused before coins are sent.
+/// Provisional.
 #[must_use]
 pub fn t_text(t_addr: &TAddr) -> String {
     coded('t', t_addr)

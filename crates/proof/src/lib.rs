@@ -14,11 +14,12 @@ use zeroize::Zeroizing;
 
 pub mod merge;
 
-/// Bits the commitment's opening is proven to: NIST category 3, as the prover this one replaced (owner, 2026-12-08;
-/// provisional). At a rate of a quarter a payment's proof is 382 kB at 128 and 561 kB at 192, and takes as long to make.
+/// Bits the commitment's opening is proven to: NIST category 3 (spec: decisions log, 2026-12-08; provisional). At a
+/// rate of a quarter a payment's proof is 382 kB at 128 and 561 kB at 192, and takes as long to make.
 const BITS: usize = 192;
 /// The code's rate, as the log of its inverse: a sixteenth. A payment's proof is 400 kB and 6.2 s to make (456 kB and
-/// 5.0 s at an eighth), and it is the rate at which the whole verifier of one fits a merge's circuit (`docs/recursion.md`).
+/// 5.0 s at an eighth), and it is the rate at which the whole verifier of one fits a merge's circuit
+/// (`docs/recursion.md`).
 const RATE: usize = 4;
 /// Variables the commitment folds first: at 5 a hidden payment's parts keep their size (`payment::HIDDEN`).
 const FOLD: usize = 5;

@@ -2,10 +2,10 @@
 //! programs beside it: makes a wallet the first time, starts a node that mines to it on one thread and prints
 //! its log here, and takes a letter for each thing to do.
 //!
-//! All it keeps is in the directory `data` where it is started: `words` (the 24 words sealed under a passphrase the person chooses; a file from
-//! before that holds them as plain text until `l` seals it, and whoever reads such a file has the coins), `address`, `store`, `chain`, and `peers` if the person wrote one: the
-//! addresses of other computers' nodes to join, one a line. Closing
-//! the window stops the node.
+//! All it keeps is in the directory `data` where it is started: `words` (the 24 words sealed under a passphrase the
+//! person chooses; a file from before that holds them as plain text until `l` seals it, and whoever reads such a file
+//! has the coins), `address`, `store`, `chain`, and `peers` if the person wrote one: the addresses of other computers'
+//! nodes to join, one a line. Closing the window stops the node.
 
 use std::env::current_exe;
 use std::fs;

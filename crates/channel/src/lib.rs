@@ -5,8 +5,8 @@
 //! over the transaction that closes the channel at a new split. The receiver keeps the newest and proves it to
 //! close. Nothing here touches the network or the chain: these are the checks and the transactions.
 //!
-//! This file is the channel in the shielded pool, which waits on the proof checking the signature. `public` is
-//! the channel in the transparent pool, which waits on nothing.
+//! This file is the channel in the shielded pool, checked here against `spend::holds` and not yet run against
+//! the proof. `public` is the channel in the transparent pool, the one the wallet uses.
 
 pub mod public;
 
@@ -41,7 +41,7 @@ pub struct Channel {
     pub owner2: Digest,
     /// The second nullifier of the close, [`dummy`] of the receiver's `nk`: the payer cannot work it out.
     pub dummy: Digest,
-    /// The locked note.
+    /// The note the channel's coins are in, under the lock.
     pub note: Note,
     /// Its randomness.
     pub r: Zeroizing<Digest>,
@@ -91,8 +91,9 @@ pub fn dummy(nk: &Digest) -> Digest {
 }
 
 impl Channel {
-    /// The channel `output` opens, read with the receiver's `view` key: `None` unless it pays this channel's
-    /// tags, `enroll` being the payer's `keys::enroll_cm` and `keys::enroll2`, a note under a channel's lock. Its value, its height and its depth in the chain are the caller's to judge.
+    /// The channel `output` opens, read with the receiver's `view` key: `None` unless it pays this channel's tags,
+    /// `enroll` being the payer's `keys::enroll_cm` and `keys::enroll2`, a note under a channel's lock. Its value, its
+    /// height and its depth in the chain are the caller's to judge.
     #[must_use]
     pub fn opened(
         output: &Output,
@@ -152,8 +153,8 @@ impl Channel {
         Some(Payment { anchor, outputs: [paid, rest], change, change2, signature })
     }
 
-    /// What `payment` brings the receiver's total to, the close it signs and the witness that proves it: `None`
-    /// unless the payer signed a close that pays the address `to`, whose view key is `view`, that total and no more than the
+    /// What `payment` brings the receiver's total to, the close it signs and the witness that proves it: `None` unless
+    /// the payer signed a close that pays the address `to`, whose view key is `view`, that total and no more than the
     /// rest in change. The receiver takes it only if the total is above the last and the anchor is a recent one.
     /// `position` and `path` are the channel note's under that anchor.
     #[must_use]

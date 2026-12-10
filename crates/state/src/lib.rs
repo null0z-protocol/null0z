@@ -8,9 +8,8 @@
 //! `apply` returns what `undo` needs to take the block off again, which is how a node goes back to a fork point
 //! (`crates/forks`).
 //!
-//! Not here yet: the RandomX hash (passed in as
-//! `work`) and proof verification (passed in as `proof_ok` until the proof system exists), and the
-//! height that switches transparent spends to SLH-DSA.
+//! The RandomX hash and the check of a proof are the caller's, passed in as `work` and `proof_ok`. Not here yet:
+//! the height that switches transparent spends to SLH-DSA.
 
 use chain::Header;
 use coinbase::Coinbase;
@@ -32,9 +31,9 @@ pub const ANCHORS: usize = 200;
 pub struct Block {
     /// What the miner committed to.
     pub header: Header,
-    /// The mining reward.
+    /// Pays the subsidy and the block's fees, and is checked against both.
     pub coinbase: Coinbase,
-    /// The transactions.
+    /// Applied in this order.
     pub txs: Vec<Tx>,
     /// One proof in place of the shielded transactions' own (spec: "Scalability"; `docs/block.md`), or empty.
     /// 64 bytes are its hash, standing where it was.
@@ -426,7 +425,8 @@ mod tests {
     use note::{Note, send};
 
     const MINER: keys::Seed = [9; 32];
-    /// Deriving an address makes an SLH-DSA key, which is slow; tests that run a maturity's worth of blocks derive it once.
+    /// Deriving an address makes an SLH-DSA key, which is slow; tests that run a maturity's worth of blocks derive it
+    /// once.
     static MINER_ADDRESS: std::sync::LazyLock<keys::Address> = std::sync::LazyLock::new(|| keys::address(&MINER, 0));
     const WORK: [u8; 32] = [0; 32]; // meets any difficulty above zero
 

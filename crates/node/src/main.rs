@@ -2,16 +2,16 @@
 //! `node <directory> <address to listen on> [--tor <proxy>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
-//! whenever that link ends. With
-//! `--mine` it mines too, paying the address whose text is in the file (`wallet address` writes it): on one thread
-//! unless `--threads` asks for more, each after the first with 256 MB more than the 256 MB a node checks work
-//! with. What it prints is a log, each line with the time (UTC) and what the line is about, and every ten seconds a mining node says how fast it mines and where the chain is.
-//! With `--archive` it keeps every block for good. With `--merge` a mining node also merges the waiting payments, for its blocks to carry one proof in place of
-//! theirs (`docs/block.md`): every core for about 16 seconds a payment, and gigabytes of memory; and a node
-//! that keeps every block merges the old ones and deletes their proofs. With `--tor` every link it makes goes by
-//! the SOCKS5 proxy at that address, Tor's, and a peer may be named by an onion address. With `--mergers` the merging is done by
-//! the machines at those addresses, each running `merger`, a job each at a time. A shielded
-//! transaction is taken if its spend proof checks (`proof::checks`): the whole spend, its signature included.
+//! whenever that link ends. With `--mine` it mines too, paying the address whose text is in the file (`wallet address`
+//! writes it): on one thread unless `--threads` asks for more, each after the first with 256 MB more than the 256 MB a
+//! node checks work with. What it prints is a log, each line with the time (UTC) and what the line is about, and every
+//! ten seconds a mining node says how fast it mines and where the chain is. With `--archive` it keeps every block for
+//! good. With `--merge` a mining node also merges the waiting payments, for its blocks to carry one proof in place of
+//! theirs (`docs/block.md`): every core for about 16 seconds a payment, and gigabytes of memory; and a node that keeps
+//! every block merges the old ones and deletes their proofs. With `--tor` every link it makes goes by the SOCKS5 proxy
+//! at that address, Tor's, and a peer may be named by an onion address. With `--mergers` the merging is done by the
+//! machines at those addresses, each running `merger`, a job each at a time. A shielded transaction is taken if its
+//! spend proof checks (`proof::checks`): the whole spend, its signature included.
 
 use keys::Address;
 use node::Node;
@@ -149,7 +149,6 @@ const COLOURS: [(&str, u8); 4] = [
     ("block", 32),
 ];
 
-/// Prints one line of the log: the time of day (UTC), what it is about and the text.
 /// Merges for ever: what waits for the next block first, if the node mines; then, if it keeps every block, the
 /// old blocks.
 fn merges<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync>(
@@ -211,6 +210,7 @@ const MERGED: Duration = Duration::from_secs(600);
 /// The longest part taken from a merger: a proof of half a megabyte and what it carries, with room.
 const PART: u32 = 1 << 25;
 
+/// Prints one line of the log: the time of day (UTC), what it is about and the text.
 fn say(about: &str, text: &str) {
     let day = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs() % 86_400);
     let colour = COLOURS.iter().find(|(name, _)| *name == about).filter(|_| io::stdout().is_terminal());

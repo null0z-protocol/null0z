@@ -921,9 +921,18 @@ point). Provisional. What can be traced depends on where the fault was:
       the chain; relays, who carry traffic and are paid for it without mining; and users, who pay for
       privacy that still holds against a quantum computer. Tor has the last and neither of the others: its
       relays are volunteers.
-    - **Open, not designed: how a relay is paid.** A payment a relay can tie to a packet would name the
-      sender to it. Channels today are in the transparent pool. What is needed is a payment a relay can
-      check and cash without learning who paid or which circuit it was for.
+    - **How a relay is paid: by the period, not by the packet (the owner's idea, 2026-12-10; proposed,
+      provisional, not built).** Nothing is paid as traffic moves. What a relay is owed is counted, and
+      paid on the chain once a period, a week say, in one payment a relay. So no payment has to be fast,
+      and none sits beside a packet to name its sender. Two things must then hold:
+      - *The count must be honest.* A relay cannot be taken at its word for what it carried. A user buys
+        access ahead, with an ordinary shielded payment into a pool, and gets tickets; a ticket goes with
+        traffic; a relay keeps the tickets it is handed and is paid from the pool by its share of them.
+      - *A ticket must not name its buyer.* It is shown with a zero-knowledge proof that it was paid for
+        and not used before, as a note is spent without saying which note: the coin's prover already does
+        this.
+      - Not settled: a ticket shown to two relays at once before either can know; how long a period is;
+        whether the pool also draws on the block reward while users are few.
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a
       layer each: a secret sealed to the node's ML-KEM-1024 key, and under it the next node's name and the
       layer inside (AES-256-GCM, two keys a layer from the secret). A node opens its layer and hands on what

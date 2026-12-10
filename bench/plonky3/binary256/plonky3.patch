@@ -11363,7 +11363,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..fe0a9ee 100644
+index 559d41f..b395395 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11467,7 +11467,7 @@ index 559d41f..fe0a9ee 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3795 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3782 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15223,21 +15223,8 @@ index 559d41f..fe0a9ee 100644
 +        (dealt.circuit().k_log(), dealt.circuit().num_ands()),
 +        (20, 341_248)
 +    );
-+    // Proving it takes about a minute and 21 GB as the prover stands (its linear check is dense over a
-+    // block): run only when asked, `FLOCK_PROVE_MERGE=1`.
-+    if std::env::var_os("FLOCK_PROVE_MERGE").is_none() {
-+        return;
-+    }
 +    let (config, public) = (FlockConfig::default(), PublicPorts::default());
 +    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
-+    let (plain, _) = joined.witness_dealt(&dealt, &given(state, start, weight), &mut shown);
-+    let clock = std::time::Instant::now();
-+    let _ = crate::prove(&config, &block, &public, plain, &mut sponge()).unwrap();
-+    std::eprintln!(
-+        "TIME unwired {:?}, links {}",
-+        clock.elapsed(),
-+        wires(start).links().len()
-+    );
 +    let clock = std::time::Instant::now();
 +    let merged = crate::prove_wired(
 +        &config,
@@ -16457,8 +16444,150 @@ index 0000000..c9bee9e
 +        ProductSumcheck::new(comb, z)
 +    }
 +}
+diff --git a/flock/src/lincheck/linked.rs b/flock/src/lincheck/linked.rs
+new file mode 100644
+index 0000000..22fb23f
+--- /dev/null
++++ b/flock/src/lincheck/linked.rs
+@@ -0,0 +1,136 @@
++//! The linear check's rounds over a block's slots, without tables the size of the block.
++//!
++//! Over a block of `2^b` instances the weights are `eq(slot) x instance + links`: one instance's weights at each
++//! slot, and each linked word's weight spread over its bits by the skip weights. While the slots are bound the
++//! first part is a product of `2^b` values, each instance's bits against the instance's weights, and the second
++//! a product of one value a word. Once they are bound, what is left is one instance's tables.
++
++use alloc::vec::Vec;
++
++use p3_field::{Field, PrimeCharacteristicRing};
++use p3_maybe_rayon::prelude::*;
++use p3_multilinear_util::poly::Poly;
++
++use super::sumcheck::ProductSumcheck;
++use crate::Challenge;
++use crate::skip::SKIP_SIZE;
++
++/// Add each linked word's weight to its bits, spread by the skip weights.
++pub(super) fn add_links(comb: &mut [Challenge], words: &[Challenge], skip: &[Challenge]) {
++    comb.par_chunks_exact_mut(SKIP_SIZE)
++        .zip(words.par_iter())
++        .filter(|(_, weight)| !weight.is_zero())
++        .for_each(|(word, &weight)| {
++            for (c, &l) in word.iter_mut().zip(skip) {
++                *c += weight * l;
++            }
++        });
++}
++
++/// The sumcheck of a block while its slots are bound.
++pub(super) struct Linked {
++    /// `eq` over the slots, against each instance's bits summed at the instance's weights.
++    circuit: ProductSumcheck,
++    /// Each word's link weight against its bits summed at the skip weights, and the skip weights.
++    links: Option<(ProductSumcheck, Vec<Challenge>)>,
++    /// One instance's weights.
++    weights: Vec<Challenge>,
++}
++
++impl Linked {
++    /// The sumcheck of the witness bits `z`, folded over the blocks, against a block's weights: one instance's,
++    /// and the links' as a weight for each word of a block with the skip weights of a word's bits.
++    pub(super) fn new(
++        z: &[u64],
++        weights: Vec<Challenge>,
++        [blocks, slot]: [&[Challenge]; 2],
++        links: Option<(Vec<Challenge>, Vec<Challenge>)>,
++    ) -> Self {
++        let eq = Poly::new_from_point(blocks, Challenge::ONE);
++        let words = weights.len() / SKIP_SIZE;
++        let block = words << slot.len();
++        // A value of every block's words from `at`, folded over the blocks.
++        let folded = |at: usize, value: &(dyn Fn(&[u64]) -> Challenge + Sync)| -> Challenge {
++            let each = eq.as_slice().iter().enumerate();
++            each.map(|(of, &e)| e * value(&z[of * block + at..])).sum()
++        };
++        let set = |word: u64, of: &[Challenge]| -> Challenge {
++            (0..of.len())
++                .filter(|bit| word >> bit & 1 == 1)
++                .map(|bit| of[bit])
++                .sum()
++        };
++        let sums = (0..1usize << slot.len()).into_par_iter().map(|slot| {
++            folded(slot * words, &|bits| {
++                let each = bits.iter().zip(weights.chunks_exact(SKIP_SIZE));
++                each.map(|(&word, of)| set(word, of)).sum()
++            })
++        });
++        let circuit = ProductSumcheck::new(
++            Poly::new_from_point(slot, Challenge::ONE)
++                .as_slice()
++                .to_vec(),
++            sums.collect(),
++        );
++        let links = links.map(|(weights, skip)| {
++            // A word's sum a byte at a time.
++            let bytes: Vec<Vec<Challenge>> = skip
++                .chunks(8)
++                .map(|of| (0..256).map(|byte| set(byte, of)).collect())
++                .collect();
++            let sum = |bits: &[u64]| {
++                let each = bits[0].to_le_bytes().into_iter().zip(&bytes);
++                each.map(|(byte, of)| of[usize::from(byte)]).sum()
++            };
++            let read = (0..block)
++                .into_par_iter()
++                .map(|at| folded(at, &sum))
++                .collect();
++            (ProductSumcheck::new(weights, read), skip)
++        });
++        Self {
++            circuit,
++            links,
++            weights,
++        }
++    }
++
++    /// The whole sum.
++    pub(super) fn claim(&self) -> Challenge {
++        self.circuit.claim()
++            + self
++                .links
++                .as_ref()
++                .map_or(Challenge::ZERO, |(links, _)| links.claim())
++    }
++
++    /// The current round's `(q(1), q(inf))`.
++    pub(super) fn round(&self) -> (Challenge, Challenge) {
++        let (one, inf) = self.circuit.round();
++        let (linked_one, linked_inf) = self
++            .links
++            .as_ref()
++            .map_or((Challenge::ZERO, Challenge::ZERO), |(links, _)| {
++                links.round()
++            });
++        (one + linked_one, inf + linked_inf)
++    }
++
++    /// Bind the top slot variable at `r`.
++    pub(super) fn bind(&mut self, r: Challenge) {
++        self.circuit.bind(r);
++        if let Some((links, _)) = &mut self.links {
++            links.bind(r);
++        }
++    }
++
++    /// One instance's sumcheck once every slot is bound, on the witness folded over the instances.
++    pub(super) fn tables(self, folded: Vec<Challenge>) -> ProductSumcheck {
++        let (eq, mut comb) = (self.circuit.weights()[0], self.weights);
++        comb.par_iter_mut().for_each(|c| *c *= eq);
++        if let Some((links, skip)) = &self.links {
++            add_links(&mut comb, links.weights(), skip);
++        }
++        ProductSumcheck::new(comb, folded)
++    }
++}
 diff --git a/flock/src/lincheck/mod.rs b/flock/src/lincheck/mod.rs
-index a909027..8ca23fe 100644
+index a909027..2c4cc84 100644
 --- a/flock/src/lincheck/mod.rs
 +++ b/flock/src/lincheck/mod.rs
 @@ -2,7 +2,7 @@
@@ -16470,19 +16599,20 @@ index a909027..8ca23fe 100644
  //!
  //! The verifier closes it by one forward walk, then folds the 64 slices left into one claim at a fresh skip coordinate.
  //!
-@@ -10,8 +10,9 @@
+@@ -10,8 +10,10 @@
  //!
  //! Public words add `L (1 + log_instances + 63 + p) / |E|`, `2^p` words the region they lie in.
  
 -mod prover;
 -mod sumcheck;
 +mod early;
++mod linked;
 +pub(crate) mod prover;
 +pub(crate) mod sumcheck;
  mod transcript;
  mod verifier;
  
-@@ -24,11 +25,13 @@ use p3_challenger::fs::TranscriptError;
+@@ -24,11 +26,13 @@ use p3_challenger::fs::TranscriptError;
  use serde::{Deserialize, Serialize};
  use thiserror::Error;
  
@@ -16498,7 +16628,7 @@ index a909027..8ca23fe 100644
  use crate::{Batch, Challenge};
  
  /// Every prover message of one lincheck.
-@@ -74,6 +77,9 @@ pub enum LincheckError {
+@@ -74,6 +78,9 @@ pub enum LincheckError {
      /// The public words do not fit the batch.
      #[error(transparent)]
      Ports(#[from] PortsError),
@@ -16508,7 +16638,7 @@ index a909027..8ca23fe 100644
      /// The sumcheck's final value is not the circuit's terms at its point.
      #[error("the sumcheck's final claim does not match the circuit")]
      FinalCheck,
-@@ -99,7 +105,7 @@ fn split_point<'p>(
+@@ -99,7 +106,7 @@ fn split_point<'p>(
  }
  
  /// The claim the slices leave: their interpolant at a fresh skip coordinate, at the instance and sumcheck coordinates.
@@ -16518,10 +16648,10 @@ index a909027..8ca23fe 100644
      outer: &[Challenge],
      inner: &[Challenge],
 diff --git a/flock/src/lincheck/prover.rs b/flock/src/lincheck/prover.rs
-index cb14736..be7cb51 100644
+index cb14736..29a12f9 100644
 --- a/flock/src/lincheck/prover.rs
 +++ b/flock/src/lincheck/prover.rs
-@@ -1,56 +1,97 @@
+@@ -1,56 +1,99 @@
  //! The lincheck prover: column weights by a backward walk, the witness folded over its instances, then a product sumcheck.
  
 +use alloc::collections::BTreeMap;
@@ -16537,6 +16667,7 @@ index cb14736..be7cb51 100644
  use tracing::{info_span, instrument};
  
 +use super::early::{EARLY, Early};
++use super::linked::{Linked, add_links};
  use super::sumcheck::ProductSumcheck;
  use super::transcript::{LincheckShape, ProverTranscript};
  use super::{LincheckProof, slice_claim, split_point};
@@ -16590,10 +16721,11 @@ index cb14736..be7cb51 100644
  }
  
 -/// As [`prove`] over the witness bits alone, also returning them folded over the instances.
-+/// As [`prove`] over the witness bits alone, also returning them folded over the wiring's blocks.
++/// As [`prove`] over the witness bits alone, also returning them folded over the instances: at the instance
++/// coordinates of the claim, a block's slots being bound by the sumcheck's first rounds.
  ///
 -/// Entry `64 i + v` is the folded bit `v` of inner row `i`, before the sumcheck binds anything.
-+/// Entry `64 i + v` is the folded bit `v` of word `i` of a block, before the sumcheck binds anything.
++/// Entry `64 i + v` is the folded bit `v` of word `i` of an instance.
  ///
  /// # Panics
  ///
@@ -16626,7 +16758,7 @@ index cb14736..be7cb51 100644
  ) -> (LincheckProof, QuirkyClaim, Vec<Challenge>)
  where
      C: CanObserve<Val> + CanSample<Val>,
-@@ -62,59 +103,136 @@ where
+@@ -62,81 +105,163 @@ where
          "the witness is the batch's"
      );
      let (outer, inner) = split_point(&claims.point, batch).expect("the claims are the batch's");
@@ -16695,8 +16827,8 @@ index cb14736..be7cb51 100644
 +                words.into_iter().collect(),
 +            )
 +        });
-+    let tables = || {
-+        // Phase 2: the column weights of A_0 + alpha B_0 by one backward walk, then C = I and the pin.
++    // Phase 2: one instance's column weights, of A_0 + alpha B_0 by one backward walk, then C = I and the pin.
++    let weights = || {
 +        let eq_inner = info_span!("eq table").in_scope(|| claims.point.eq_weights(inner.len()));
 +        let mut comb = Challenge::zero_vec(eq_inner.len());
 +        info_span!("fold transpose")
@@ -16724,7 +16856,7 @@ index cb14736..be7cb51 100644
              }
          }
 -    }
- 
+-
 -    // Phase 3: the witness folded at the instance coordinates.
 -    let folded = info_span!("partial fold").in_scope(|| {
 -        let eq_outer = Poly::new_from_point(outer, Challenge::ONE);
@@ -16735,73 +16867,65 @@ index cb14736..be7cb51 100644
 -            eq_outer.as_slice(),
 -        )
 -    });
-+        // The same weights in every instance of a block, by the instance's weight; then each link's at its words.
-+        if !slot.is_empty() {
-+            comb = Poly::new_from_point(slot, Challenge::ONE)
-+                .iter()
-+                .flat_map(|&e| comb.iter().map(move |&c| e * c))
-+                .collect();
-+        }
-+        if let Some((&skip, link_point)) = wires.split_first() {
-+            let lagrange = lagrange_weights(skip, SKIP_SIZE);
++        comb
++    };
++    // The links' weight of each word of a block, and the skip weights of a word's bits.
++    let links = || {
++        wires.split_first().map(|(&skip, link_point)| {
 +            let alpha_5 = alpha_sq.square() * alpha;
-+            let words = wiring.word_weights(batch, link_point);
-+            // Few words of a large instance are in a link.
-+            comb.par_chunks_exact_mut(SKIP_SIZE)
-+                .zip(words.par_iter())
-+                .filter(|(_, weight)| !weight.is_zero())
-+                .for_each(|(word, &weight)| {
-+                    for (c, &l) in word.iter_mut().zip(&lagrange) {
-+                        *c += alpha_5 * weight * l;
-+                    }
-+                });
++            let mut words = wiring.word_weights(batch, link_point);
++            words.par_iter_mut().for_each(|weight| *weight *= alpha_5);
++            (words, lagrange_weights(skip, SKIP_SIZE))
++        })
++    };
++    // Phase 3: the witness folded over the instances at these coordinates.
++    let fold = |outer: &[Challenge]| {
++        let eq = Poly::new_from_point(outer, Challenge::ONE);
++        info_span!("partial fold")
++            .in_scope(|| fold_rows(z, circuit.k_log(), circuit.useful_bits(), eq.as_slice()))
++    };
++    // A block of instances binds its slots first, without tables its size; one instance has its tables at once.
++    let mut linked = (!slot.is_empty()).then(|| Linked::new(z, weights(), [blocks, slot], links()));
++    let (mut sumcheck, mut folded) = match (&early, &linked) {
++        (None, None) => {
++            let (mut comb, folded) = (weights(), fold(blocks));
++            if let Some((words, skip)) = links() {
++                add_links(&mut comb, &words, &skip);
++            }
++            (Some(ProductSumcheck::new(comb, folded.clone())), folded)
 +        }
++        _ => (None, Vec::new()),
++    };
  
 -    // Phase 4: the product sumcheck over the inner variables past the skip, top first.
 -    let rounds = shape.rounds();
 -    let mut sumcheck = ProductSumcheck::new(comb, folded.clone());
 -    let mut running = sumcheck.claim();
-+        // Phase 3: the witness folded at the block coordinates.
-+        let folded = info_span!("partial fold").in_scope(|| {
-+            let eq_blocks = Poly::new_from_point(blocks, Challenge::ONE);
-+            // Only the last instance of a block has unused bits past its own.
-+            let last = (1 << wiring.log_block()) - 1;
-+            fold_rows(
-+                z,
-+                wiring.log_block() + circuit.k_log(),
-+                (last << circuit.k_log()) + circuit.useful_bits(),
-+                eq_blocks.as_slice(),
-+            )
-+        });
-+        (ProductSumcheck::new(comb, folded.clone()), folded)
-+    };
-+    let (mut sumcheck, folded) = match &early {
-+        Some(_) => (None, Vec::new()),
-+        None => {
-+            let (sumcheck, folded) = tables();
-+            (Some(sumcheck), folded)
-+        }
-+    };
-+
 +    // Phase 4: the product sumcheck over a block's variables past the skip, top first.
-+    let first = early.as_ref().map_or(0, |_| EARLY);
-+    let mut running = early
-+        .as_ref()
-+        .map_or_else(|| sumcheck.as_ref().expect("tables").claim(), Early::claim);
++    let first = early.as_ref().map_or(slot.len(), |_| EARLY);
++    let mut running = match (&early, &linked) {
++        (Some(early), _) => early.claim(),
++        (_, Some(linked)) => linked.claim(),
++        _ => sumcheck.as_ref().expect("tables").claim(),
++    };
      let mut messages = Vec::with_capacity(rounds);
      let mut point = Vec::with_capacity(rounds);
 -    let mut next = if rounds > 0 {
 -        sumcheck.round()
 -    } else {
 -        (Challenge::ZERO, Challenge::ZERO)
-+    let mut next = match (&early, &sumcheck) {
-+        (Some(early), _) => early.round(&[]),
-+        (None, Some(sumcheck)) if rounds > 0 => sumcheck.round(),
++    let mut next = match (&early, &linked, &sumcheck) {
++        (Some(early), ..) => early.round(&[]),
++        (_, Some(linked), _) => linked.round(),
++        (_, _, Some(sumcheck)) if rounds > 0 => sumcheck.round(),
 +        _ => (Challenge::ZERO, Challenge::ZERO),
      };
      info_span!("product sumcheck").in_scope(|| {
          for t in 0..rounds {
-@@ -125,18 +243,24 @@ where
+-            // q(0) + q(1) = claim in characteristic two.
+             let (q1, q_inf) = next;
+             let q0 = running + q1;
+             messages.push([q0, q_inf]);
              let r = transcript.round([q0, q_inf]);
              running = extrapolate_01inf(q0, q1, q_inf, r);
              point.push(r);
@@ -16809,16 +16933,28 @@ index cb14736..be7cb51 100644
 -                next = sumcheck.bind_and_round(r);
 -            } else {
 -                sumcheck.bind_last(r);
-+            match (&early, &mut sumcheck) {
-+                (Some(early), _) if t + 1 < first => next = early.round(&point),
-+                (Some(early), tables) if t + 1 == first => {
++            match (&early, &mut linked, &mut sumcheck) {
++                (Some(early), ..) if t + 1 < first => next = early.round(&point),
++                (Some(early), _, tables) if t + 1 == first => {
 +                    let bound = early.tables(&point);
 +                    next = bound.round();
 +                    *tables = Some(bound);
 +                }
-+                (_, Some(sumcheck)) if t + 1 < rounds => next = sumcheck.bind_and_round(r),
-+                (_, Some(sumcheck)) => sumcheck.bind_last(r),
-+                (_, None) => unreachable!("the tables are made when the early rounds end"),
++                (_, Some(slots), _) if t + 1 < first => {
++                    slots.bind(r);
++                    next = slots.round();
++                }
++                (_, slots @ Some(_), tables) => {
++                    let mut slots = slots.take().expect("the slots' rounds");
++                    slots.bind(r);
++                    folded = fold(&[blocks, &point[..]].concat());
++                    let bound = slots.tables(folded.clone());
++                    next = bound.round();
++                    *tables = Some(bound);
++                }
++                (_, _, Some(sumcheck)) if t + 1 < rounds => next = sumcheck.bind_and_round(r),
++                (_, _, Some(sumcheck)) => sumcheck.bind_last(r),
++                (_, _, None) => unreachable!("the tables are made when the early rounds end"),
              }
          }
      });
@@ -16833,7 +16969,7 @@ index cb14736..be7cb51 100644
          LincheckProof {
              rounds: messages,
 diff --git a/flock/src/lincheck/sumcheck.rs b/flock/src/lincheck/sumcheck.rs
-index 50ba6ee..8359b53 100644
+index 50ba6ee..b7e417d 100644
 --- a/flock/src/lincheck/sumcheck.rs
 +++ b/flock/src/lincheck/sumcheck.rs
 @@ -53,7 +53,11 @@ impl ProductSumcheck {
@@ -16849,6 +16985,30 @@ index 50ba6ee..8359b53 100644
      }
  
      /// The current round's `(q(1), q(inf))`, splitting both tables at their top variable.
+@@ -146,6 +150,23 @@ impl ProductSumcheck {
+         self.comb = Vec::new();
+     }
+ 
++    /// Bind the top variable at `r` in both tables.
++    pub(crate) fn bind(&mut self, r: Challenge) {
++        let half = self.z.len() / 2;
++        for table in [&mut self.comb, &mut self.z] {
++            let (lo, hi) = table.split_at_mut(half);
++            lo.par_iter_mut()
++                .zip(hi.par_iter())
++                .for_each(|(l, &h)| *l += r * (h + *l));
++            table.truncate(half);
++        }
++    }
++
++    /// The weights as they stand.
++    pub(crate) fn weights(&self) -> &[Challenge] {
++        &self.comb
++    }
++
+     /// The witness as it stands.
+     pub(crate) fn into_z(self) -> Vec<Challenge> {
+         self.z
 diff --git a/flock/src/lincheck/tests.rs b/flock/src/lincheck/tests.rs
 index 02d6d1b..696aace 100644
 --- a/flock/src/lincheck/tests.rs
@@ -17718,7 +17878,7 @@ index 0594b58..c71c4d4 100644
      assert!(split.is_some(), "k_log {k_log} leaves no split");
  
 diff --git a/flock/src/piop/mod.rs b/flock/src/piop/mod.rs
-index 77c6f2f..27d774c 100644
+index 77c6f2f..4df116b 100644
 --- a/flock/src/piop/mod.rs
 +++ b/flock/src/piop/mod.rs
 @@ -3,9 +3,9 @@
@@ -17788,7 +17948,7 @@ index 77c6f2f..27d774c 100644
      witness: &Witness,
      placement: &Placement<'_>,
      data: &ProverData,
-@@ -119,18 +123,22 @@ pub fn prove(
+@@ -119,12 +123,15 @@ pub fn prove(
          .region
          .words(WitnessCommitment::committed_words(data));
      public.check_words(batch, z)?;
@@ -17804,21 +17964,9 @@ index 77c6f2f..27d774c 100644
 +    let (lincheck, claim, folded) =
 +        lincheck::prove_folded(batch, z, &claims, public, wiring, challenger);
  
--    // The selector's eq is one on the region, so the fold over the instances is the fold over the commitment.
--    let split =
--        placement
--            .commitment
--            .suffix_tensors(&folded, &claim.point.rest, batch.log_instances());
-+    // The selector's eq is one on the region, so the fold over the blocks is the fold over the commitment.
-+    let split = placement.commitment.suffix_tensors(
-+        &folded,
-+        &claim.point.rest,
-+        batch.log_instances() - wiring.log_block(),
-+    );
-     let claim = placement.lift(claim);
-     Ok((
-         PiopProof {
-@@ -147,18 +155,19 @@ pub fn prove(
+     // The selector's eq is one on the region, so the fold over the instances is the fold over the commitment.
+     let split =
+@@ -147,18 +154,19 @@ pub fn prove(
  ///
  /// # Errors
  ///

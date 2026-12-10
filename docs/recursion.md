@@ -1200,3 +1200,32 @@ What it rules out is this way of proving the links, not the circuits. The ways o
    between parts made public words and matched outside, at a cost in proof size and checking.
 
 No merge time for a payment is known until one of these is built.
+
+### The links' cost removed: the slot rounds without block-sized tables (2026-12-09)
+
+Way 1 above, built (`lincheck/linked.rs`). The proof and the verifier are unchanged: only how the prover
+finds its round messages. The sumcheck binds a block's slot variables first. Over a block the weights are
+`eq(slot) x instance + links`, and the witness enters linearly, so while the slots are bound:
+
+- the first part is a product of `2^b` values: `eq` over the slots against each instance's bits summed at
+  one instance's weights;
+- the second is a product of one value a word of the block: the word's link weight against its bits
+  summed at the skip weights (a byte at a time).
+
+Once the slots are bound, what is left is one instance's tables, as an unlinked proof has: the instance's
+weights times `eq(slot)` at the bound point, plus the links' weights folded over the slots, against the
+witness folded over all instances. The fold kept for the opening's split is this one-instance fold, which
+gives the same split (the split folds the same leading coordinates).
+
+Checked before the old path was removed: on blocks of 8 of 8, 4 of 32 and 2 of 16 instances, with and
+without links, the proof was equal, message for message, to the old prover's.
+
+Measured on the real proof's circuit (2^28 bits, 256 instances of 2^20, 240,733 links), this PC:
+
+| | before | now |
+|---|---|---|
+| proving | 56 s, about 21 GB | 0.88 s |
+| checking | 0.6 to 0.7 s | 0.48 s |
+
+The proof is now made and checked in the normal test run. Memory for the links is one challenge-field
+element for each word of the block, twice (0.3 GB here; 2.7 GB at 2^31 bits).

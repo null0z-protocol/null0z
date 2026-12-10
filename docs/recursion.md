@@ -2018,3 +2018,35 @@ payment's test):
 its own child from the second level up. So a block's checker weighs two wirings of merges and one of
 payments (one for each count of notes), whatever the tree's depth. A level takes 4.4 to 4.8 s to make,
 once, when a node starts.
+
+### Two real payments merged and checked end to end in the coin (2026-12-10)
+
+**A merge made from proofs.** `gadgets::taken::Taken` reads a proof (hidden, or a merge's own) into what
+its verifier's circuit is given and what the merge's checker is told, replaying the transcript for the
+settling; `tree::Level::prove` makes the merge's proof from the proofs taken; `tree::Carried::of` makes
+what a block carries of a proof. The tests' inline derivations are now a library's.
+
+**The coin's side** (`crates/proof/src/merge.rs`): `Merger::<N>::new` makes a payment's circuit and links
+and the merge of two payments (4.7 s, once); `merge` takes two transactions with their proofs and gives
+the merge's proof, what is carried of each payment, and the fold; `checks` takes the two transactions
+**without their proofs** and says whether the merge is theirs. The ignored test
+`two_payments_are_merged_and_the_merge_is_checked` runs it on two signed spends of the coin's:
+
+| | |
+|---|---|
+| The two payments' proofs | 799 kB, 11.3 s to make both |
+| The merge | 494 kB, **54.7 s to make** |
+| Checked from the transactions alone | **0.98 s** |
+| Another fee, or another value brought in | refused |
+
+**The merge's time is not the proving.** Of the 54.7 s, proving is about 9 s. The rest is making the
+merge's witness: the verifier's own work done in software to fill the circuit's rows, 14.4 s a proof
+merged on one thread (timed in the fork's test: rows filled in 14.4 s, dealt into a witness in 0.08 s),
+and the remainder in copies of the links and rows. Every figure given before for "the merger's work per
+payment" was the proving alone, so it was low by this much: today a payment costs its merger about 27 s,
+not 4.4. The filling is plain single-threaded code that was written to be checked, not to be fast: it
+runs the opening's pass twice over a copy of all rows, and the proofs of one merge are filled one after
+another though they share nothing. It is the next thing to cut.
+
+The check's 0.98 s is mostly a copy of the merge's five million links to set its pins (0.4 s) and the
+merge's own proof (0.25 s); the walk of the two payments is under 0.1 s.

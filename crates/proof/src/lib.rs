@@ -14,6 +14,8 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use tx::Tx;
 use zeroize::Zeroizing;
 
+pub mod merge;
+
 /// Bits the commitment's opening is proven to: NIST category 3, as the prover this one replaced (owner, 2026-12-08;
 /// provisional). At a rate of a quarter a payment's proof is 382 kB at 128 and 561 kB at 192, and takes as long to make.
 const BITS: usize = 192;
@@ -68,26 +70,32 @@ fn sponge() -> FlockChallenger {
     FlockChallenger::from_hasher(Vec::new(), Shake256Hash)
 }
 
-/// The links of a payment of `N` notes and what `tx` makes public of it: the anchor, the nullifiers, the
-/// commitments, the transparent values and the fee, the two hashes of `reveal`, `not_before` and the id. The
-/// links are every such payment's, each public word pinned last, and the transaction's values pin them
-/// (`Wiring::pinned`): so who checks a block of merged payments weighs the links once for them all
-/// (`docs/recursion.md`, "The settlings").
-fn wiring<const N: usize>(circuit: &Circuit, log_bits: usize, tx: &Tx, t_in: u64) -> Wiring {
+/// The links of every payment of `N` notes, then a pin of zero for each word a transaction makes public, in the
+/// order of [`stated`]: a transaction's values pin them (`Wiring::pinned`), so who checks a block of merged
+/// payments weighs the links once for them all (`docs/recursion.md`, "The settlings").
+fn shape<const N: usize>(circuit: &Circuit, log_bits: usize) -> Wiring {
     let at = payment::statement::<N>(circuit);
-    let reveal = [note::LockHash::Sha256, note::LockHash::Keccak256].map(|with| note::locked_by(with, &tx.reveal));
-    let locks: Vec<u64> = reveal.iter().flat_map(|hash| lanes::<4>(hash)).chain([tx.not_before]).collect();
-    let digests =
-        [(at.root, tx.anchor)].into_iter().chain(at.nullifiers.into_iter().zip(tx.nullifiers.iter().copied()));
-    let digests = digests.chain(at.commitments.into_iter().zip(tx.outputs.iter().map(|output| output.cm)));
-    let digests = digests.chain(at.id.map(|id| (id, tx.id())));
-    let digests = digests.flat_map(|(words, digest)| words.zip(lanes::<8>(&digest)));
-    let amounts = at.amounts.into_iter().zip([t_in, tx.t_out(), tx.fee]);
-    let stated = digests.chain(amounts).chain(at.locks.zip(locks));
-    let (words, values): (Vec<usize>, Vec<u64>) = stated.unzip();
+    let digests = [at.root].into_iter().chain(at.nullifiers).chain(at.commitments).chain(at.id);
+    let words = digests.flatten().chain(at.amounts).chain(at.locks);
     let mut links = payment::links::<N>(circuit, 0, &starts());
-    links.extend(words.into_iter().map(|word| Link::fixed((0, word), 0)));
-    Wiring::new(0, links).padded(circuit, log_bits).pinned(&values)
+    links.extend(words.map(|word| Link::fixed((0, word), 0)));
+    Wiring::new(0, links).padded(circuit, log_bits)
+}
+
+/// What `tx` makes public of a payment: the anchor, the nullifiers, the commitments, the id, the transparent
+/// values and the fee, the two hashes of `reveal` and `not_before`.
+fn stated(tx: &Tx, t_in: u64) -> Vec<u64> {
+    let reveal = [note::LockHash::Sha256, note::LockHash::Keccak256].map(|with| note::locked_by(with, &tx.reveal));
+    let digests = [tx.anchor].into_iter().chain(tx.nullifiers.iter().copied());
+    let digests = digests.chain(tx.outputs.iter().map(|output| output.cm)).chain([tx.id()]);
+    let amounts = [t_in, tx.t_out(), tx.fee];
+    let locks = reveal.iter().flat_map(|hash| lanes::<4>(hash)).chain([tx.not_before]);
+    digests.flat_map(|digest| lanes::<8>(&digest)).chain(amounts).chain(locks).collect()
+}
+
+/// The links of the payment `tx` states.
+fn wiring<const N: usize>(circuit: &Circuit, log_bits: usize, tx: &Tx, t_in: u64) -> Wiring {
+    shape::<N>(circuit, log_bits).pinned(&stated(tx, t_in))
 }
 
 /// The payment of `witness` in `tx`, as the circuit takes it.
@@ -261,6 +269,39 @@ mod tests {
         let outputs =
             inners.into_iter().enumerate().map(|(i, inner)| spend::Output { value: made(i), inner }).collect();
         (tx, spend::Witness { ml_dsa, slh_dsa, enroll_cm, nk, signature, inputs, outputs })
+    }
+
+    /// Two payments proved, merged into one proof, and checked from the transactions without their proofs.
+    #[test]
+    #[ignore = "a minute of work and gigabytes"]
+    fn two_payments_are_merged_and_the_merge_is_checked() {
+        let (mut txs, time) = ([spent(2).0, spent(2).0], Instant::now());
+        for tx in &mut txs {
+            tx.proof = prove(tx, 0, &spent(2).1).expect("the spend holds");
+        }
+        let proved = time.elapsed();
+        let time = Instant::now();
+        let merger = merge::Merger::<2>::new().expect("a merger of the settings");
+        let made = time.elapsed();
+        let time = Instant::now();
+        let both = merger.merge([(&txs[0], 0), (&txs[1], 0)]).expect("two payments");
+        let merging = time.elapsed();
+        // Who checks holds the transactions without their proofs.
+        let bytes: usize = txs.iter().map(|tx| tx.proof.len()).sum();
+        for tx in &mut txs {
+            tx.proof.clear();
+        }
+        let time = Instant::now();
+        assert!(merger.checks([(&txs[0], 0), (&txs[1], 0)], &both));
+        eprintln!(
+            "MERGE of two payments ({bytes} bytes of proofs, proved in {proved:?}): merger made in {made:?}, both in {merging:?}, checked in {:?}, the merge's proof {} bytes",
+            time.elapsed(),
+            both.proof_len()
+        );
+        // Invariant: the merge is of these transactions alone: another fee, or another value brought in, is refused.
+        assert!(!merger.checks([(&txs[0], 0), (&txs[1], 1)], &both));
+        txs[0].fee += 1;
+        assert!(!merger.checks([(&txs[0], 0), (&txs[1], 0)], &both));
     }
 
     /// The other shapes a transaction may have. Minutes of work, so run when asked for.

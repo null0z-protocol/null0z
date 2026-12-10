@@ -9,14 +9,20 @@
 use alloc::vec::Vec;
 
 use p3_challenger::{CanObserve, CanSample};
+use p3_field::PrimeCharacteristicRing;
 
 use super::merge::{Dealt, Merge};
-use super::verifier::{Stated, Verifier};
+use super::taken::Taken;
+use super::verifier::{Given, Stated, Verifier};
 use crate::lincheck::{self, Settling};
 use crate::ports::PublicPorts;
+use crate::skip::{SKIP_SIZE, lagrange_weights};
 use crate::wiring::Wiring;
 use crate::wiring::fold::{ConstantsClaim, FoldProof, WiringClaim};
-use crate::{Batch, Challenge, FlockConfig, Val};
+use crate::{
+    Batch, Challenge, FlockChallenger, FlockConfig, FlockProof, ProvingError, Val, prove_wired,
+};
+use p3_keccak::Shake256Hash;
 
 /// A level of a tree: the merges of some proofs of the level under it, made from the level under's circuit
 /// and the parameters alone.
@@ -60,6 +66,36 @@ impl Level {
         })
     }
 
+    /// The merge of the proofs `taken`, proved: its proof, and the pins it is checked under.
+    ///
+    /// # Errors
+    ///
+    /// The prover's.
+    ///
+    /// # Panics
+    ///
+    /// The proofs are not as many as the level merges, or one is not of the shape it merges.
+    pub fn prove(
+        &self,
+        config: &FlockConfig,
+        taken: &[Taken],
+    ) -> Result<(FlockProof, Vec<u64>), ProvingError> {
+        let given: Vec<Given<'_>> = taken.iter().map(Taken::given).collect();
+        let (witness, _) = self.merge.witness_dealt(&self.dealt, &given);
+        let pins = Merge::values(&taken.iter().map(Taken::told).collect::<Vec<_>>());
+        let mut challenger = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
+        let wiring = self.unpinned.pinned(&pins);
+        let proof = prove_wired(
+            config,
+            &self.batch(),
+            &PublicPorts::default(),
+            &wiring,
+            witness,
+            &mut challenger,
+        )?;
+        Ok((proof, pins))
+    }
+
     /// The level's proofs' batch: the dealt circuit over its block.
     ///
     /// # Panics
@@ -91,6 +127,31 @@ pub struct Carried {
     pub weight: Challenge,
     /// The sum of the shape's constants at the settling's coordinates, as told.
     pub constants: Challenge,
+}
+
+impl Carried {
+    /// What is carried of a proof whose linear check came to `settling`, by who made it and holds its links
+    /// `unpinned`: the two sums worked out. `None` for a proof with no links.
+    #[must_use]
+    pub fn of(unpinned: &Wiring, settling: Settling) -> Option<Self> {
+        let (&skip, links) = settling.wires.split_first()?;
+        let at = WiringClaim {
+            links: links.to_vec(),
+            words: settling.point.clone(),
+            value: Challenge::ZERO,
+        };
+        let bits = lagrange_weights(skip, SKIP_SIZE).to_vec();
+        let constants = unpinned.constants(&ConstantsClaim {
+            links: links.to_vec(),
+            bits,
+            value: Challenge::ZERO,
+        });
+        Some(Self {
+            weight: unpinned.weight(&at),
+            constants,
+            settling,
+        })
+    }
 }
 
 /// A proof merged.

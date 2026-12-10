@@ -231,6 +231,11 @@ mod tests {
     /// A wallet spending `notes` notes it was paid, of 70 and then 30 each, all in a fresh tree, into as many to
     /// itself, the first 5 less for the fee: the transaction signed, and its witness.
     fn spent(notes: usize) -> (Tx, spend::Witness) {
+        spent_from(notes, 0)
+    }
+
+    /// The same spend, good from the height `not_before`: each height's is another transaction.
+    fn spent_from(notes: usize, not_before: u64) -> (Tx, spend::Witness) {
         let seed = [1; 32];
         let (keys, nk) = (keys::spend(&seed), keys::nk(&seed));
         let (ml_dsa, slh_dsa) = keys::public(&keys);
@@ -256,7 +261,7 @@ mod tests {
         let tx = Tx {
             version: tx::VERSION,
             anchor: tree.root(),
-            not_before: 0,
+            not_before,
             reveal: [0; 32],
             nullifiers,
             outputs,
@@ -290,10 +295,10 @@ mod tests {
     #[test]
     #[ignore = "minutes of work and gigabytes"]
     fn payments_are_merged_and_the_merge_is_checked() {
-        let count = std::env::var("MERGE_PAYMENTS").map_or(2, |count| count.parse().expect("a count"));
-        let (mut txs, time): (Vec<Tx>, _) = ((0..count).map(|_| spent(2).0).collect(), Instant::now());
+        let count: usize = std::env::var("MERGE_PAYMENTS").map_or(2, |count| count.parse().expect("a count"));
+        let (mut txs, time): (Vec<Tx>, _) = ((0..count as u64).map(|at| spent_from(2, at).0).collect(), Instant::now());
         for tx in &mut txs {
-            tx.proof = prove(tx, 0, &spent(2).1).expect("the spend holds");
+            tx.proof = prove(tx, 0, &spent_from(2, tx.not_before).1).expect("the spend holds");
         }
         let proved = time.elapsed();
         let time = Instant::now();

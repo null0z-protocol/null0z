@@ -2161,3 +2161,23 @@ Eight is the first tree of three levels run on real payments. Six payments in ru
 one tree are 578 kB. Worked from these (490 kB and about 14 kB a payment), not yet run: a full block of 49
 payments is about 1.2 MB in place of 19.6 MB, a sixteenth, and a year of full blocks about 0.13 TB in place
 of 2.1 TB.
+
+### A full block merged for real (2026-12-10, late)
+
+49 real payments, the most a 20 MB block holds, filled to 64 leaves, on this PC:
+
+| | |
+|---|---|
+| The payments' proofs | 19,590 kB, proved in 268 s |
+| Merged in | 907 s (15 min), 18.5 s a payment |
+| In the block | 1,172 kB: a seventeenth |
+| Checked from the transactions alone | 5.1 s |
+
+So the worked figure (about 1.2 MB) holds: a year of full blocks is about 0.12 TB in place of 2.1 TB.
+Peak memory was not measured in this run.
+
+**The test, not the merge, was wrong.** The run ended on a failed assertion: the merge of 49 also checked
+as a merge of the first 48. Every payment of the test was the same transaction, so the 48th filling the
+tree states exactly what the 49th did. The test's payments are now each another transaction (`not_before`),
+and with them a list one short is refused (run with four). In a block two payments cannot state the same:
+they would spend the same notes.

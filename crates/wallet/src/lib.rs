@@ -420,7 +420,7 @@ impl Ledger {
     pub fn add(&mut self, block: Block, now: u64, work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32]) -> bool {
         let (header, key, mut end) = (&block.header, self.end.key(), self.end.clone());
         let worked = end.push(header, now) && chain::meets(&work(&key, &header.encode()), header.difficulty);
-        if !worked || header.txs != block.txs_root() {
+        if !worked || !block.rooted() {
             return false; // and the view is as it was
         }
         self.end = end;

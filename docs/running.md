@@ -60,7 +60,8 @@ block it mines, and every ten seconds its hash rate and where the chain is. `--m
 next block (`docs/block.md`): it takes every core for about 16 seconds a payment and several gigabytes, so it
 is off unless asked for. `--archive`, first of all, keeps every block for good, so new nodes can check the chain from
 its first block; with `--merge` it also merges the payments of old blocks, one block at a time, and deletes
-the proofs the merges stand for: about a tenth of the storage.
+the proofs the merges stand for: about a tenth of the storage. Tried live 2026-12-10: two payments in one block, merged by the first node and
+checked by a second that had never seen their proofs.
 
 ## Wallet commands
 

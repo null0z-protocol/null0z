@@ -2122,3 +2122,24 @@ about 13 kB carried a payment, and the 49th keeps its 400 kB: about 2 MB. So abo
 twenty-sixth I gave before from the per-payment figure alone: each run's top proof is a fixed cost. A year
 of full 20 MB blocks: about 0.2 TB in place of 2.1 TB. Checking such a block: about 5 s in place of 18 s.
 One tree for any count (dummy leaves) would take it to about 1.1 MB a block.
+
+### Live: real payments mined, merged later and synced through two nodes (2026-12-10, night)
+
+On the test network (5 s blocks), on this PC, ports 18551 and 18552, three wallets:
+
+1. Node 1 runs `--archive --merge --mine`. The miner's wallet pays a second wallet; then both pay a third
+   at the same moment, and the two payments land in block 30 with their proofs.
+2. 45 s later node 1 logs `block 30: a merge stands for its proofs`: the real merge, made in the background
+   while it went on mining. Its record is 514,383 bytes against 801 kB of the two proofs.
+3. Node 2 starts empty, with node 1 as its peer. It is at the tip 20 s later, having taken block 30 with the
+   merge and checked it with the real verifier. It holds 916 kB of proofs for the chain where node 1, which
+   has not shed yet, holds 1,202 kB.
+4. Stopped and started again, node 2 checks its stored chain, the merged block with it. The third wallet,
+   reading through node 2, finds its two payments of 5.
+
+**A fault the run showed.** The wallet refused node 2's chain (`invalid data`): it checked each block
+against its header by the hash with the merge in it, which a block merged later does not have. One check now
+serves the node and the wallet (`Block::rooted`), and a test holds it for the light form.
+
+Not seen live: the miner's own merge before mining. With blocks 5 s apart a payment is mined long before a
+merge of 18 s is ready, which is the rule working as meant: a merge never holds a payment back.

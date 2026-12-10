@@ -48,11 +48,13 @@ impl Block {
         hash(Tag::Txs, &self.parts(true).iter().map(Vec::as_slice).collect::<Vec<_>>())
     }
 
-    /// What `Header.txs` was when the block was mined with its proofs and no merge: such a block may be held with
-    /// a merge made later in place of proofs, and is still its header's.
-    fn late_root(&self) -> Digest {
+    /// Whether the block is its header's: `Header.txs` is [`Block::txs_root`], or what that was when the block
+    /// was mined with its proofs and no merge, if it is held with a merge made later in their place.
+    #[must_use]
+    pub fn rooted(&self) -> bool {
         let parts = self.parts(true);
-        hash(Tag::Txs, &std::iter::once(&[][..]).chain(parts[1..].iter().map(Vec::as_slice)).collect::<Vec<_>>())
+        let late = std::iter::once(&[][..]).chain(parts[1..].iter().map(Vec::as_slice)).collect::<Vec<_>>();
+        self.header.txs == self.txs_root() || !self.merge.is_empty() && self.header.txs == hash(Tag::Txs, &late)
     }
 
     /// The wire bytes: the header's fields in order, then the coinbase and each transaction, each after its length
@@ -324,7 +326,7 @@ impl State {
         let wire = block.parts(false);
         check(chain::HEADER + wire.iter().map(|part| 4 + part.len()).sum::<usize>() <= tx::BLOCK, Reject::Size)?;
         let merged = !block.merge.is_empty();
-        check(h.txs == block.txs_root() || merged && h.txs == block.late_root(), Reject::Txs)?;
+        check(block.rooted(), Reject::Txs)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
@@ -459,6 +461,7 @@ mod tests {
         assert_eq!(state.clone().apply(&late, &WORK, late.header.time, asked).err(), Some(Reject::Proof));
         late.merge = vec![7; 100];
         assert_eq!(late.header.id(), bare.header.id());
+        assert!(Block::decode(&late.light()).unwrap().rooted(), "and so it is with the merge as its hash");
         state.clone().apply(&late, &WORK, late.header.time, asked).unwrap();
         state.apply(&good, &WORK, good.header.time, asked).unwrap();
     }

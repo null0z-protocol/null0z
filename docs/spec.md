@@ -921,18 +921,26 @@ point). Provisional. What can be traced depends on where the fault was:
       the chain; relays, who carry traffic and are paid for it without mining; and users, who pay for
       privacy that still holds against a quantum computer. Tor has the last and neither of the others: its
       relays are volunteers.
-    - **How a relay is paid: by the period, not by the packet (the owner's idea, 2026-12-10; proposed,
-      provisional, not built).** Nothing is paid as traffic moves. What a relay is owed is counted, and
-      paid on the chain once a period, a week say, in one payment a relay. So no payment has to be fast,
-      and none sits beside a packet to name its sender. Two things must then hold:
-      - *The count must be honest.* A relay cannot be taken at its word for what it carried. A user buys
-        access ahead, with an ordinary shielded payment into a pool, and gets tickets; a ticket goes with
-        traffic; a relay keeps the tickets it is handed and is paid from the pool by its share of them.
-      - *A ticket must not name its buyer.* It is shown with a zero-knowledge proof that it was paid for
-        and not used before, as a note is spent without saying which note: the coin's prover already does
-        this.
-      - Not settled: a ticket shown to two relays at once before either can know; how long a period is;
-        whether the pool also draws on the block reward while users are few.
+    - **How a relay is paid: by the network, by the period (the owner's direction, 2026-12-10; proposed,
+      provisional, not built).** Using the network costs a user no coins: people do not pay to go online,
+      and a network that charges stays small, which is the one thing an anonymity network cannot afford.
+      Relays are paid out of the block reward, a share of each block set aside as the treasury's is, and
+      paid once a period, a week say, to the relays registered on the chain. Nothing is paid as traffic
+      moves, so no payment sits beside a packet to name its sender.
+      - *The hard part: paying for work done, not for being listed.* The chain cannot see traffic. Paid
+        evenly or by bond, a relay earns the same carrying nothing: that is interest on a bond, and it
+        buys a list of relays, not bandwidth. Paid by what a relay says it carried, every relay says the
+        most, and can send itself traffic to show for it. No network has a measure here that needs no one
+        trusted; Tor uses a few trusted measurers.
+      - *What can be built:* pay by bond, and take the pay away from a relay that fails checks. Miners and
+        other relays send test packets by random paths that look like any other; a relay that does not
+        hand on loses the period's pay, and its bond if it keeps failing. This proves a relay is up and
+        hands on, not how much it carries.
+      - *Free must still be bounded.* What costs nothing is used up by whoever sends most. A packet
+        carries a stamp of work, as a transaction does for relay (about a second of the sender's
+        processor, no coins), or a ticket from an allowance a period, shown in zero knowledge.
+      - Not settled, and the owner's to set: the share of the block reward. Also open: the checks in
+        detail, and whether pay can follow traffic at all without someone trusted to measure it.
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a
       layer each: a secret sealed to the node's ML-KEM-1024 key, and under it the next node's name and the
       layer inside (AES-256-GCM, two keys a layer from the secret). A node opens its layer and hands on what

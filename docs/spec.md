@@ -939,8 +939,22 @@ point). Provisional. What can be traced depends on where the fault was:
       - *Free must still be bounded.* What costs nothing is used up by whoever sends most. A packet
         carries a stamp of work, as a transaction does for relay (about a second of the sender's
         processor, no coins), or a ticket from an allowance a period, shown in zero knowledge.
-      - Not settled, and the owner's to set: the share of the block reward. Also open: the checks in
-        detail, and whether pay can follow traffic at all without someone trusted to measure it.
+      - **The share (the owner's decision, 2026-12-10; not built).** 3.1% of each block's subsidy for the
+        first four years, 0.775 coins a block, beside the treasury's 6.9%: a tenth set aside and nine
+        tenths the miner's. From the first halving the treasury's share ends and the relays' is 5%, 0.625
+        coins a block then: the miner has 95%. A larger share of a halved subsidy is fewer coins a block
+        than before.
+      - **The pool.** The share is not paid to an address and no one holds a key to it: it is a balance
+        in the chain's state that every node adds to with each block, as public as the treasury's coins.
+        Only the rules pay out of it. What a period does not pay stays for later periods, so coins saved
+        while relays are few pay for them when they are many.
+      - **What a relay is paid.** Each period a relay that passed its checks is paid a set fraction of its
+        bond, out of the pool; a larger bond is paid more. If the pool cannot cover every relay at that
+        fraction, each is paid less by the same proportion, so the pool is never overdrawn. The fraction
+        is not set. A cap on the bond that counts for one relay is needed, or the pay goes to whoever
+        locks most coins and not to who carries most: not set either.
+      - Also open: the checks in detail, and whether pay can follow traffic at all without someone
+        trusted to measure it.
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a
       layer each: a secret sealed to the node's ML-KEM-1024 key, and under it the next node's name and the
       layer inside (AES-256-GCM, two keys a layer from the secret). A node opens its layer and hands on what
@@ -1128,6 +1142,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-07 | Governance off chain; miner signaling; private non-binding polls later | Safest for a coin whose top threat is inflation |
 | 2026-12-07 | No development fund in consensus; donations and grants | Keeps Bitcoin's economics and no pre-mine |
 | 2026-12-09 | A treasury share: 6.9% of the subsidy for the first four years, to a transparent address fixed in the rules (owner). Replaces the line above | The owner's decision. Taken from the subsidy, so the supply is unchanged; in the open, so anyone can audit what the treasury is paid |
+| 2026-12-10 | A relay share: 3.1% of the subsidy for the first four years, 5% from the first halving, kept in a pool in the chain's state that only the rules pay from; a relay is paid by its bond; users pay nothing (owner). Not built | The owner's decision. An anonymity network needs many users, and a charge keeps them away; relays need a reason to run that volunteers do not have |
 | 2026-12-07 | Optional privacy: a transparent pool beside the shielded one, as Zcash; shielded is the wallet default | Owner chose: with forced privacy the coin could not be listed. Costs a smaller anonymity set |
 | 2026-12-07 | Coinbase shielded only; transparent bytes capped at a tenth of a block (provisional); no fee discount for transparent | Owner asked for privacy better than Zcash's: keeps the shielded pool the main one |
 | 2026-12-06 | Proof system: Plonky3, Goldilocks degree-5 extension (provisional) | Only one of three that can reach 256 proven bits (`docs/benchmarks.md`) |

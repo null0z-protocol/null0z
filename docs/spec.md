@@ -968,8 +968,8 @@ point). Provisional. What can be traced depends on where the fault was:
           with the bond and comes free when the term ends.
         - *A relay that stops loses everything.* Down for longer than a set time, a day say, within its
           term, a relay gives up its whole bond and all the yield held with it.
-        - What is given up goes to the treasury's address (the owner's suggestion, 2026-12-10, as it was
-          understood; provisional). Then no relay gains by another's fall. But whoever holds the
+        - What is given up goes to the treasury's address (the owner's decision,
+          2026-12-10). Then no relay gains by another's fall. But whoever holds the
           treasury's key does, and the same party must not be among those who judge a relay down. The
           address outlives the treasury's four-year share.
         - Not set: the terms for each size of bond, the time down that is allowed.

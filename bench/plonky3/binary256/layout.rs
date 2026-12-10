@@ -29,14 +29,22 @@ impl Layout {
         circuit: impl FnOnce() -> Circuit,
         copies: usize,
     ) -> Run {
+        let made = circuit();
         let kind = self
             .0
             .iter()
             .position(|(of, ..)| of == name)
             .unwrap_or_else(|| {
-                self.0.push((name.into(), circuit(), 0));
+                self.0.push((name.into(), made.clone(), 0));
                 self.0.len() - 1
             });
+        let size =
+            |circuit: &Circuit| (circuit.k_log(), circuit.num_ands(), circuit.n_input_words());
+        assert_eq!(
+            size(&self.0[kind].1),
+            size(&made),
+            "two circuits named {name}"
+        );
         self.0[kind].2 += copies;
         (kind, self.0[kind].2 - copies)
     }
@@ -63,6 +71,23 @@ impl Layout {
     /// The circuit of all that was taken.
     pub(super) fn circuit(&self) -> Circuit {
         Circuit::composite(self.order().0)
+    }
+
+    #[cfg(test)]
+    pub(super) fn named(&self, circuit: &Circuit, word: usize) -> (String, usize, usize) {
+        let place = self.order().1;
+        for (kind, (name, of, copies)) in self.0.iter().enumerate() {
+            let (part, words) = (&circuit.parts()[place[kind]], 1usize << (of.k_log() - 6));
+            let first = part.word(0, 0);
+            if (first..first + (words << part.log_copies())).contains(&word) {
+                return (
+                    alloc::format!("{name} ({copies} copies)"),
+                    (word - first) / words,
+                    (word - first) % words,
+                );
+            }
+        }
+        (String::new(), 0, 0)
     }
 
     /// The part of `circuit`, which is this layout's, that starts at a run.

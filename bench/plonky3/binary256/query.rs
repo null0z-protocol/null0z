@@ -120,6 +120,8 @@ impl Shape {
 
     /// A run of each kind in a layout, for all the rows.
     pub(super) fn take(&self, layout: &mut Layout) -> Runs {
+        // The indices are read from the lanes left and at least one hash after them.
+        assert!(self.left < self.rows, "more rows than the lanes left");
         let (runs, sums) = (self.runs().0, self.sum());
         let copies = [runs[0], runs[1], runs[2], runs[3]].map(|run| run * self.rows);
         let copies = [

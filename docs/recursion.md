@@ -1229,3 +1229,38 @@ Measured on the real proof's circuit (2^28 bits, 256 instances of 2^20, 240,733 
 
 The proof is now made and checked in the normal test run. Memory for the links is one challenge-field
 element for each word of the block, twice (0.3 GB here; 2.7 GB at 2^31 bits).
+
+### A real opening at a spend's size, proved: the first merge time that is a measurement (2026-12-09)
+
+`a_real_opening_of_a_spends_size_is_proved` (ignored; run by hand, about 90 s in all): the library's prover
+opens one claim on a commitment to 2^28 bits at 128 bits of security, its verifier accepts, and the joined
+circuit checks that same proof: three rounds and the last, of 266, 80, 39 and 26 rows, folds of 6, 4, 4, 4
+and 4.
+
+| | |
+|---|---|
+| the circuit, whole | 2^31 bits, 1,015,545,856 products |
+| dealt | 2,048 instances of 2^20 bits, 495,872 products each; 2,636,380 links and the given values |
+| proving it | 7.3 s |
+| checking its proof | 4.6 s |
+
+A step smaller, two rounds (2^24 bits committed, 128 bits): 2^30 bits, 509,870,080 products, proved in
+5.1 s, checked in 3.9 s.
+
+What this is and is not. It is the opening's verifier alone, for one claim: the reduction before it, the
+zerocheck and the linear check of the spend's proof are not in it, and a spend's opening carries two
+claims. It is one PC's time with every core at work. So one payment's merge costs at least 7 s here, not
+the 1.2 s reckoned from bits before anything was proved. Checking at 4.6 s is slow for a proof that a
+merge above it must check again; where both times go (the links' weights among them) is not yet measured.
+
+Two things the larger runs found:
+
+- **Each step has its own grinding.** The library grinds each round's queries by the bits its parameters
+  come to, at most the 16 asked, and the terminal test by its own: here the last was fewer than 16, and a
+  circuit holding it to 16 fails on a true proof. The step's bits are now read from the library
+  (`BooleanWhirPcs::grinding`, added to the fork), which also says no fold is ground at these parameters;
+  the circuits check no grind in a fold.
+- **A step of seven rows or fewer cannot be laid out**: its indices are read from the lanes the transcript
+  has left and at least one hash after them. Only toy security has so few; the layout now refuses it
+  rather than wiring to a copy that is not there. The layout also refuses two different circuits under
+  one name.

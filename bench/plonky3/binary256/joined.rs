@@ -357,6 +357,30 @@ impl Opening {
         (dealt.witness(&filled), ran)
     }
 
+    /// The kind, the copy and the word in it that a word of the circuit is: for a failing test to say.
+    #[cfg(test)]
+    pub(super) fn named(
+        &self,
+        circuit: &Circuit,
+        word: usize,
+    ) -> (alloc::string::String, usize, usize) {
+        self.take().0.named(circuit, word)
+    }
+
+    /// What the opening comes to, without its witness.
+    ///
+    /// # Panics
+    ///
+    /// The proof is not of the opening's shape.
+    #[must_use]
+    pub fn ran(
+        &self,
+        proof: &Proof<'_>,
+        shown: &mut dyn FnMut(usize, &[usize]) -> Vec<Shown>,
+    ) -> Ran {
+        self.filled(&self.take().1, proof, shown).1
+    }
+
     /// Each kind's copies, and what the opening comes to.
     fn filled(
         &self,

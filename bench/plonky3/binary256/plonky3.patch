@@ -694,6 +694,37 @@ index 143268c..5b4f895 100644
  pub use grouped_mmcs::GroupedCodewordMmcs;
  pub use mixed_trace::{
      MixedTraceCommitment, MixedTraceData, MixedTracePcs, committed_shapes, coordinate_basis,
+diff --git a/binary-pcs/src/whir/boolean.rs b/binary-pcs/src/whir/boolean.rs
+index 2d9825a..423b82d 100644
+--- a/binary-pcs/src/whir/boolean.rs
++++ b/binary-pcs/src/whir/boolean.rs
+@@ -293,6 +293,26 @@ where
+         + CanSampleUniformBits<F>
+         + CanObserve<MT::Commitment>,
+ {
++    /// The grinding the opening asks: the bits of each round's queries then of the terminal test's, and the most
++    /// any run of folds asks.
++    #[must_use]
++    pub fn grinding(&self) -> (alloc::vec::Vec<usize>, usize) {
++        let rounds = self.inner.round_parameters();
++        let folds = [
++            self.inner.starting_folding_pow_bits(),
++            self.inner.final_folding_pow_bits(),
++        ];
++        (
++            (rounds.iter().map(|round| round.pow_bits))
++                .chain([self.inner.terminal().pow_bits])
++                .collect(),
++            (rounds.iter().map(|round| round.folding_pow_bits))
++                .chain(folds)
++                .max()
++                .unwrap_or(0),
++        )
++    }
++
+     /// Variables the proximity argument's first fold binds, the packing's trailing ones.
+     #[must_use]
+     pub fn first_folding(&self) -> usize {
 diff --git a/binary-pcs/src/whir/preset.rs b/binary-pcs/src/whir/preset.rs
 index c5ba782..f067b23 100644
 --- a/binary-pcs/src/whir/preset.rs
@@ -4118,10 +4149,10 @@ index 0000000..a307715
 +}
 diff --git a/flock/src/gadgets/joined.rs b/flock/src/gadgets/joined.rs
 new file mode 100644
-index 0000000..fa84c20
+index 0000000..c1bcb78
 --- /dev/null
 +++ b/flock/src/gadgets/joined.rs
-@@ -0,0 +1,465 @@
+@@ -0,0 +1,489 @@
 +//! An opening whole, as who checks it runs it (`WhirVerifier::replay`), in one circuit (the coin's
 +//! `docs/recursion.md`, "The opening joined").
 +//!
@@ -4481,6 +4512,30 @@ index 0000000..fa84c20
 +        (dealt.witness(&filled), ran)
 +    }
 +
++    /// The kind, the copy and the word in it that a word of the circuit is: for a failing test to say.
++    #[cfg(test)]
++    pub(super) fn named(
++        &self,
++        circuit: &Circuit,
++        word: usize,
++    ) -> (alloc::string::String, usize, usize) {
++        self.take().0.named(circuit, word)
++    }
++
++    /// What the opening comes to, without its witness.
++    ///
++    /// # Panics
++    ///
++    /// The proof is not of the opening's shape.
++    #[must_use]
++    pub fn ran(
++        &self,
++        proof: &Proof<'_>,
++        shown: &mut dyn FnMut(usize, &[usize]) -> Vec<Shown>,
++    ) -> Ran {
++        self.filled(&self.take().1, proof, shown).1
++    }
++
 +    /// Each kind's copies, and what the opening comes to.
 +    fn filled(
 +        &self,
@@ -4774,10 +4829,10 @@ index 0000000..8960c23
 +}
 diff --git a/flock/src/gadgets/layout.rs b/flock/src/gadgets/layout.rs
 new file mode 100644
-index 0000000..7c80e6a
+index 0000000..05c5430
 --- /dev/null
 +++ b/flock/src/gadgets/layout.rs
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,284 @@
 +//! Gadgets joined in one circuit: each takes a run of copies of the kinds it needs, a kind shared by all that
 +//! use it (the coin's `docs/recursion.md`, "One layout for the opening").
 +//!
@@ -4809,14 +4864,22 @@ index 0000000..7c80e6a
 +        circuit: impl FnOnce() -> Circuit,
 +        copies: usize,
 +    ) -> Run {
++        let made = circuit();
 +        let kind = self
 +            .0
 +            .iter()
 +            .position(|(of, ..)| of == name)
 +            .unwrap_or_else(|| {
-+                self.0.push((name.into(), circuit(), 0));
++                self.0.push((name.into(), made.clone(), 0));
 +                self.0.len() - 1
 +            });
++        let size =
++            |circuit: &Circuit| (circuit.k_log(), circuit.num_ands(), circuit.n_input_words());
++        assert_eq!(
++            size(&self.0[kind].1),
++            size(&made),
++            "two circuits named {name}"
++        );
 +        self.0[kind].2 += copies;
 +        (kind, self.0[kind].2 - copies)
 +    }
@@ -4843,6 +4906,23 @@ index 0000000..7c80e6a
 +    /// The circuit of all that was taken.
 +    pub(super) fn circuit(&self) -> Circuit {
 +        Circuit::composite(self.order().0)
++    }
++
++    #[cfg(test)]
++    pub(super) fn named(&self, circuit: &Circuit, word: usize) -> (String, usize, usize) {
++        let place = self.order().1;
++        for (kind, (name, of, copies)) in self.0.iter().enumerate() {
++            let (part, words) = (&circuit.parts()[place[kind]], 1usize << (of.k_log() - 6));
++            let first = part.word(0, 0);
++            if (first..first + (words << part.log_copies())).contains(&word) {
++                return (
++                    alloc::format!("{name} ({copies} copies)"),
++                    (word - first) / words,
++                    (word - first) % words,
++                );
++            }
++        }
++        (String::new(), 0, 0)
 +    }
 +
 +    /// The part of `circuit`, which is this layout's, that starts at a run.
@@ -8883,10 +8963,10 @@ index 0000000..d1a34f4
 +}
 diff --git a/flock/src/gadgets/query.rs b/flock/src/gadgets/query.rs
 new file mode 100644
-index 0000000..183c94b
+index 0000000..e666817
 --- /dev/null
 +++ b/flock/src/gadgets/query.rs
-@@ -0,0 +1,564 @@
+@@ -0,0 +1,566 @@
 +//! The rows an opening shows in one of its rounds, taken into the round's claim: what who checks an opening
 +//! does with the rows it asked for (the coin's `docs/recursion.md`, "The opening").
 +//!
@@ -9009,6 +9089,8 @@ index 0000000..183c94b
 +
 +    /// A run of each kind in a layout, for all the rows.
 +    pub(super) fn take(&self, layout: &mut Layout) -> Runs {
++        // The indices are read from the lanes left and at least one hash after them.
++        assert!(self.left < self.rows, "more rows than the lanes left");
 +        let (runs, sums) = (self.runs().0, self.sum());
 +        let copies = [runs[0], runs[1], runs[2], runs[3]].map(|run| run * self.rows);
 +        let copies = [
@@ -11363,7 +11445,7 @@ index 0000000..6af10a0
 +    c.finish()
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..b395395 100644
+index 559d41f..ff955d6 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -11467,7 +11549,7 @@ index 559d41f..b395395 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3782 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3837 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -14855,8 +14937,21 @@ index 559d41f..b395395 100644
 +/// A real opening, made by the library's prover and accepted by its verifier, checked by the joined circuit:
 +/// the transcript is the verifier's own byte for byte, the rows are under the proof's roots by paths rebuilt
 +/// from its shared proofs, and the product closes on the weights the verifier takes.
-+#[test]
-+fn a_real_opening_is_checked_by_the_joined_circuit() {
++///
++/// A claim on `2^bits` bits at `security` bits; the circuit dealt over `2^log_block` instances; `whole` also
++/// makes the one great instance's witness. Returns the folds of each run with the rows of each step, the two
++/// circuits' sizes, and the times to prove and to check.
++#[allow(clippy::type_complexity)]
++fn real_opening(
++    bits: usize,
++    security: usize,
++    log_block: usize,
++    whole: bool,
++) -> (
++    (Vec<usize>, Vec<usize>),
++    [(usize, usize); 2],
++    [std::time::Duration; 2],
++) {
 +    use std::sync::{Arc, Mutex};
 +
 +    use p3_binary_field::{BinaryChallenger, Poly64, Poly320};
@@ -14919,13 +15014,12 @@ index 559d41f..b395395 100644
 +        })
 +    };
 +
-+    const N: usize = 20;
 +    let params = CommitmentParams {
-+        security_bits: 32,
++        security_bits: security,
 +        ..CommitmentParams::default()
 +    };
 +    let sponge = Sponge::new(KeccakF {});
-+    let commitment = BitCommitment::<Poly64, Poly320, Mmcs, Kept>::new(N, &params, 1, |_| {
++    let commitment = BitCommitment::<Poly64, Poly320, Mmcs, Kept>::new(bits, &params, 1, |_| {
 +        Mmcs::new(
 +            SerializingHasher::new(sponge),
 +            CompressionFunctionFromHasher::new(sponge),
@@ -14935,9 +15029,9 @@ index 559d41f..b395395 100644
 +    .unwrap();
 +    let mut rng = SmallRng::seed_from_u64(0x2EA1);
 +    let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
-+    let words: Vec<u64> = (0..1 << (N - 6)).map(|_| rng.random()).collect();
++    let words: Vec<u64> = (0..1 << (bits - 6)).map(|_| rng.random()).collect();
 +    let at = Point::new(
-+        (0..N)
++        (0..bits)
 +            .map(|_| Poly320::new(rng.random::<[u64; LIMBS]>().map(Poly64::new)))
 +            .collect(),
 +    );
@@ -15018,7 +15112,7 @@ index 559d41f..b395395 100644
 +            })
 +            .collect();
 +    let domain = |at: usize| {
-+        N - 6 + params.log_inv_rate
++        bits - 6 + params.log_inv_rate
 +            - if at == 0 {
 +                0
 +            } else {
@@ -15035,25 +15129,26 @@ index 559d41f..b395395 100644
 +        outside: usize::from(at < n),
 +        last: at == n,
 +    };
-+    assert_eq!(
-+        (
-+            runs.clone(),
-+            count(last_folds),
-+            shape(0).rows,
-+            shape(n).rows
-+        ),
-+        (vec![6, 4], 4, 40, 12)
++    let shapes = (
++        [runs.clone(), vec![count(last_folds)]].concat(),
++        (0..=n).map(|at| shape(at).rows).collect(),
++    );
++    // Each step's queries are ground by the bits the parameters come to, and no fold is ground.
++    let (ground, folds_ground) = commitment.pcs().grinding();
++    assert!(
++        folds_ground == 0 && ground.iter().all(|&bits| bits > 0),
++        "{ground:?} {folds_ground}"
 +    );
 +    let joined = Opening {
 +        folds: runs.clone(),
 +        rounds: (0..n)
 +            .map(|at| Round {
-+                grind: params.query_grinding,
++                grind: ground[at],
 +                rows: shape(at),
 +            })
 +            .collect(),
 +        last: Last {
-+            grind: params.query_grinding,
++            grind: ground[n],
 +            rows: shape(n),
 +        },
 +        closing: count(last_folds),
@@ -15147,7 +15242,7 @@ index 559d41f..b395395 100644
 +    };
 +    // The run of folds that is the opening's first is the one the transcript ends from.
 +    let found = starts.iter().copied().find_map(|state| {
-+        let (_, ran) = joined.witness(&circuit, &given(state, start, [0; LIMBS]), &mut shown);
++        let ran = joined.ran(&given(state, start, [0; LIMBS]), &mut shown);
 +        (ran.state == end).then_some((state, ran))
 +    });
 +    let (state, ran) = found.expect("the opening's first folds");
@@ -15160,7 +15255,7 @@ index 559d41f..b395395 100644
 +            .collect(),
 +    );
 +    let weight = limbs(closing.weight_at(&folded).unwrap());
-+    let (witness, ran) = joined.witness(&circuit, &given(state, start, weight), &mut shown);
++    let ran = joined.ran(&given(state, start, weight), &mut shown);
 +    assert_eq!(ran.closes, ran.claim);
 +
 +    let free = joined.words(&circuit);
@@ -15201,28 +15296,55 @@ index 559d41f..b395395 100644
 +        links.extend(given.map(|(word, value)| Link::fixed((0, word), value)));
 +        Wiring::new(0, links)
 +    };
-+    let batch = Batch::new(&circuit, 0).unwrap();
-+    assert!(fixed(start).broken(&batch, witness.z()).is_none());
-+    assert_eq!(witness.z()[free.end.clone()], end);
++    // A broken link named: its words' kinds and copies, and what the witness holds there.
++    let sound = |broken: Option<crate::wiring::WiringError>, z: &[u64], dealt: Option<&Wiring>| {
++        if let Some(crate::wiring::WiringError::Broken { link, .. }) = broken {
++            let whole = fixed(start);
++            let words = &whole.links()[link].words;
++            let named: Vec<_> = words
++                .iter()
++                .map(|&(_, word)| joined.named(&circuit, word))
++                .collect();
++            let placed = dealt.map_or(&whole, |dealt| dealt).links()[link].clone();
++            let words_in = z.len() >> dealt.map_or(0, Wiring::log_block);
++            let held: Vec<u64> = placed
++                .words
++                .iter()
++                .map(|&(slot, word)| z[slot * words_in + word])
++                .collect();
++            panic!(
++                "link {link} of {} own: {named:?} placed {placed:?} holds {held:x?}",
++                joined.links(&circuit, 0).len()
++            );
++        }
++    };
 +    // Another claim than the one the proof was made for does not close.
 +    let mut other = start;
 +    other[0] ^= 1;
-+    let (moved, _) = joined.witness(&circuit, &given(state, other, weight), &mut shown);
-+    assert!(fixed(other).broken(&batch, moved.z()).is_some());
-+    assert_eq!((circuit.k_log(), circuit.num_ands()), (28, 87_359_488));
++    if whole {
++        let batch = Batch::new(&circuit, 0).unwrap();
++        let (witness, _) = joined.witness(&circuit, &given(state, start, weight), &mut shown);
++        sound(fixed(start).broken(&batch, witness.z()), witness.z(), None);
++
++        assert_eq!(witness.z()[free.end.clone()], end);
++        let (moved, _) = joined.witness(&circuit, &given(state, other, weight), &mut shown);
++        assert!(fixed(other).broken(&batch, moved.z()).is_some());
++    }
 +
 +    // The same circuit dealt over a block of small instances, which is what the prover can take: the same
 +    // links, across the instances; proved and checked.
-+    let dealt = joined.dealt(8);
++    let dealt = joined.dealt(log_block);
 +    let (small, _) = joined.witness_dealt(&dealt, &given(state, start, weight), &mut shown);
 +    let wires = |start: [u64; LIMBS]| dealt.wiring(fixed(start).links().to_vec());
 +    let block = Batch::new(dealt.circuit(), dealt.log_block()).unwrap();
-+    assert!(wires(start).broken(&block, small.z()).is_none());
-+    assert!(wires(other).broken(&block, small.z()).is_some());
-+    assert_eq!(
-+        (dealt.circuit().k_log(), dealt.circuit().num_ands()),
-+        (20, 341_248)
++    sound(
++        wires(start).broken(&block, small.z()),
++        small.z(),
++        Some(&wires(start)),
 +    );
++    assert!(wires(other).broken(&block, small.z()).is_some());
++    let size = |circuit: &Circuit| (circuit.k_log(), circuit.num_ands());
++    let sizes = [size(&circuit), size(dealt.circuit())];
 +    let (config, public) = (FlockConfig::default(), PublicPorts::default());
 +    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +    let clock = std::time::Instant::now();
@@ -15245,10 +15367,25 @@ index 559d41f..b395395 100644
 +        &mut sponge(),
 +    )
 +    .unwrap();
-+    std::eprintln!(
-+        "TIME proved in {proved:?}, checked in {:?}",
-+        clock.elapsed() - proved
-+    );
++    (shapes, sizes, [proved, clock.elapsed() - proved])
++}
++
++#[test]
++fn a_real_opening_is_checked_by_the_joined_circuit() {
++    let (shapes, sizes, _) = real_opening(20, 32, 8, true);
++    assert_eq!(shapes, (vec![6, 4, 4], vec![40, 12]));
++    assert_eq!(sizes, [(28, 87_359_488), (20, 341_248)]);
++}
++
++/// The same at a spend's size: a claim on `2^28` bits at 128 bits. Run by hand: minutes and gigabytes.
++#[test]
++#[ignore = "minutes and gigabytes: run by hand"]
++fn a_real_opening_of_a_spends_size_is_proved() {
++    let log_block = std::env::var("FLOCK_LOG_BLOCK").map_or(11, |log| log.parse().unwrap());
++    let bits = std::env::var("FLOCK_BITS").map_or(28, |bits| bits.parse().unwrap());
++    let security = std::env::var("FLOCK_SECURITY").map_or(128, |bits| bits.parse().unwrap());
++    let whole = std::env::var_os("FLOCK_WHOLE").is_some();
++    std::eprintln!("MERGE {:?}", real_opening(bits, security, log_block, whole));
 +}
 diff --git a/flock/src/gadgets/vectors/ml_dsa.txt b/flock/src/gadgets/vectors/ml_dsa.txt
 new file mode 100644

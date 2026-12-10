@@ -328,6 +328,9 @@ mod tests {
         let mergers = std::env::var("MERGE_BY").unwrap_or_default();
         let free = std::sync::Mutex::new(mergers.split(',').filter(|at| at.contains(':')).collect::<Vec<_>>());
         let jobs = std::sync::Mutex::new(0);
+        // Each job's time when it has the whole machine, in the order of the rounds: what a machine of its
+        // own would take, so the time many machines need is worked out from one.
+        let alone = std::sync::Mutex::new(Vec::new());
         let sent = |at: &str, job: &[u8]| {
             use std::io::{Read, Write};
             let (mut link, mut len) = (std::net::TcpStream::connect(at).ok()?, [0; 4]);
@@ -340,7 +343,9 @@ mod tests {
             if mergers.is_empty() || !mergers.contains(':') {
                 let mut jobs = jobs.lock().unwrap();
                 *jobs += 1;
-                return merge::work(job);
+                let (time, part) = (Instant::now(), merge::work(job));
+                alone.lock().unwrap().push(time.elapsed().as_secs_f32());
+                return part;
             }
             *jobs.lock().unwrap() += 1;
             let at = loop {
@@ -356,7 +361,7 @@ mod tests {
         let by = std::env::var("MERGE_BY").is_ok();
         let tree = if by { merge::merged_by(&paid(&txs, 0), &work) } else { merge::merged(&paid(&txs, 0)) };
         let tree = tree.expect("payments to merge");
-        eprintln!("jobs: {}", jobs.lock().unwrap());
+        eprintln!("jobs: {}, each alone: {:.1?} s", jobs.lock().unwrap(), alone.lock().unwrap());
         let merging = time.elapsed();
         if let Some(file) = kept {
             let sized = |part: Vec<u8>| [&u32::try_from(part.len()).unwrap().to_le_bytes()[..], &part].concat();

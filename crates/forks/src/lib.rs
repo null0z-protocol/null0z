@@ -101,7 +101,12 @@ impl Forks {
     ///
     /// # Errors
     /// If the directory cannot be opened or read, or holds a snapshot or a block that does not parse.
-    pub fn open(dir: &Path, archive: bool, now: u64, proof_ok: impl Fn(Proved<'_>) -> bool) -> io::Result<Forks> {
+    pub fn open(
+        dir: &Path,
+        archive: bool,
+        now: u64,
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
+    ) -> io::Result<Forks> {
         fs::create_dir_all(dir)?;
         let (from, state, undos, blocks) = match fs::read(dir.join("snapshot")) {
             Ok(bytes) => snapshot(&bytes).ok_or(ErrorKind::InvalidData)?,
@@ -307,7 +312,7 @@ impl Forks {
         block: &Block,
         work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32],
         now: u64,
-        proof_ok: impl Fn(Proved<'_>) -> bool,
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
     ) -> Result<bool, Refused> {
         let changed = self.take(block, work, None, now, &proof_ok)?;
         if self.state.height() >= self.saved + EVERY {
@@ -323,7 +328,7 @@ impl Forks {
         work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32],
         at: Option<At>,
         now: u64,
-        proof_ok: &impl Fn(Proved<'_>) -> bool,
+        proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync),
     ) -> Result<bool, Refused> {
         let (id, header) = (block.header.id(), block.header.clone());
         if self.blocks.contains_key(&id) {
@@ -374,7 +379,12 @@ impl Forks {
     }
 
     /// Makes the chain ending in `tip` the active one, or puts the old one back and forgets the block that failed.
-    fn switch(&mut self, tip: Digest, now: u64, proof_ok: &impl Fn(Proved<'_>) -> bool) -> Result<(), Refused> {
+    fn switch(
+        &mut self,
+        tip: Digest,
+        now: u64,
+        proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync),
+    ) -> Result<(), Refused> {
         let mut branch = vec![];
         let mut at = tip;
         let fork = loop {
@@ -443,7 +453,7 @@ impl Forks {
         &mut self,
         ids: impl Iterator<Item = &'a Digest>,
         now: u64,
-        proof_ok: &impl Fn(Proved<'_>) -> bool,
+        proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync),
         proven: bool,
     ) -> Result<(), (Digest, Refused)> {
         for id in ids {

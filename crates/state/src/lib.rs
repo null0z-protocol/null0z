@@ -17,8 +17,9 @@ use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
 use keys::TAddr;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use tree::Tree;
-use tx::{Proved, Tx};
+use tx::{Paid, Proved, Tx};
 
 mod saved;
 
@@ -103,6 +104,26 @@ impl Block {
         let tx = if light { Tx::light } else { Tx::encode };
         [merge, self.coinbase.encode()].into_iter().chain(self.txs.iter().map(tx)).collect()
     }
+}
+
+/// Whether every one of these transactions' own proofs holds, checked on every core: a block of hundreds that
+/// this node has not seen waiting is a minute and a half of work on one (measured: 300 in 96 s, 19 s on 16).
+fn all_hold(own: &[Paid<'_>], proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync)) -> bool {
+    let (next, cores) = (AtomicUsize::new(0), std::thread::available_parallelism().map_or(1, usize::from));
+    let check = || {
+        // One that fails ends the others' work.
+        while let Some(&(tx, t_in)) = own.get(next.fetch_add(1, Ordering::Relaxed)) {
+            if !proof_ok(Proved::Tx(tx, t_in)) {
+                next.store(own.len(), Ordering::Relaxed);
+                return false;
+            }
+        }
+        true
+    };
+    std::thread::scope(|scope| {
+        let others: Vec<_> = (1..cores.min(own.len())).map(|_| scope.spawn(check)).collect();
+        check() & others.into_iter().all(|other| other.join().unwrap_or(false))
+    })
 }
 
 /// Takes a `u32` length and that many bytes from the front of `b`.
@@ -314,7 +335,7 @@ impl State {
         block: &Block,
         work: &[u8; 32],
         now: u64,
-        proof_ok: impl Fn(Proved<'_>) -> bool,
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
     ) -> Result<Undo, Reject> {
         let h = &block.header;
         let times: Vec<u64> = self.history.iter().map(|&(time, _)| time).collect();
@@ -333,13 +354,15 @@ impl State {
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
         let (mut spent, mut t_spent, mut pool) = (HashSet::new(), HashSet::new(), self.pool);
-        // In a merged block a shielded transaction with its proof's hash where the proof was is the merge's, which
-        // is checked once every cheaper rule has held; one with a proof of its own is checked by it.
-        let mut shielded = Vec::new();
+        // In a merged block a shielded transaction with its proof's hash where the proof was is the merge's; one
+        // with a proof of its own is checked by it. Both once every cheaper rule has held.
+        let (mut shielded, mut own) = (Vec::new(), Vec::new());
         for tx in &block.txs {
             let covered = merged && tx.pruned();
-            let t_in = self.admits(tx, |asked| covered || proof_ok(asked))?;
-            shielded.extend(covered.then_some((tx, t_in)));
+            let t_in = self.admits(tx, |_| true)?;
+            if tx.shielded() {
+                if covered { &mut shielded } else { &mut own }.push((tx, t_in));
+            }
             check(tx.nullifiers.iter().all(|nf| spent.insert(*nf)), Reject::Spent)?;
             check(tx.t_inputs.iter().all(|input| t_spent.insert((input.tx, input.index))), Reject::Unspent)?;
             // The proof shows notes in + `t_in` = notes out + `t_out` + fee, so this is what the notes gained.
@@ -353,6 +376,7 @@ impl State {
 
         let tree = self.grown(&block.txs).ok_or(Reject::Full)?;
         check(h.tree == tree.root(), Reject::Tree)?;
+        check(all_hold(&own, &proof_ok), Reject::Proof)?;
         check(!merged || proof_ok(Proved::Merge(&shielded, &block.merge)), Reject::Proof)?;
 
         let matured = self.maturing.pop_front_if(|(at, _)| *at == h.height);

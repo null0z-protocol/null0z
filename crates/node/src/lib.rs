@@ -26,6 +26,7 @@ use mempool::Mempool;
 use mempool::Refused::{Invalid, Stamp};
 use peer::{Message, Peer, Stopped};
 use state::{Block, Reject};
+use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -70,10 +71,12 @@ const EMBARGO: u64 = if cfg!(test) { 1 } else { 30 };
 /// The most transactions handed on and not yet heard of. Provisional.
 const STEMMED: usize = 1_024;
 /// The most proofs a node checks for relay in a minute, whoever sends them: the one verification budget (spec:
-/// "Network"). A block holds some 49 payments and comes every five minutes, so this is several times what the
-/// chain can take. Peers that came to this node have half of it between them, so that those it chose, whom an
-/// attacker cannot be at will, are still heard when the others spend theirs. Provisional.
-const PROOFS: u32 = 60;
+/// "Network"). A block holds some 316 payments and comes every five minutes, so this is three times what the
+/// chain can take, and all of one core (a check is a third of a second). A payment past it is not lost: it is
+/// asked for when the minute is over ([`Node::ask`]). Peers that came to this node have half of it between them,
+/// so that those it chose, whom an attacker cannot be at will, are still heard when the others spend theirs.
+/// Provisional.
+const PROOFS: u32 = 180;
 /// The most packets a node opens for one peer in a minute; the rest are dropped. Provisional: a packet costs
 /// its sender nothing a node on its way can see, so this is all that bounds the work a peer can ask for.
 const PACKETS: u32 = 60;
@@ -91,6 +94,9 @@ pub struct Node<W, P> {
     book: Mutex<Book>,
     /// Transactions asked of a peer and when, at most `ASKED`. Locked alone.
     asked: Mutex<Vec<([u8; 64], u64)>>,
+    /// Transactions a peer holds that wait to be asked for, at most `ASKED`: heard of, or come and let go, while
+    /// the minute's proofs were spent. Locked alone.
+    later: Mutex<VecDeque<([u8; 64], SocketAddr)>>,
     /// The port it takes connections at, or 0 while it takes none.
     port: AtomicU16,
     /// Its own number for as long as it runs, by which it knows a link to itself.
@@ -154,6 +160,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
         let (pool, peers, asked, merged, old, stem, routes, packets, proofs) = Default::default();
+        let later = Mutex::default();
         let (seed, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
         let tor = None;
         Ok(Node {
@@ -162,6 +169,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             peers,
             book,
             asked,
+            later,
             port,
             id,
             work,
@@ -252,6 +260,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     for id in due.into_iter().filter(|id| lock(&self.pool).held(id).is_some()) {
                         self.send(|_| true, &Message::Have(id).encode());
                     }
+                    self.ask();
                 }
             });
             peers.spawn(|| {
@@ -381,6 +390,42 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         true
     }
 
+    /// Notes that the peer at `from` holds the waiting transaction `id`, to be asked for when a proof may be
+    /// checked: so one that comes when the minute's proofs are spent is fetched the next minute, not lost.
+    fn wait(&self, id: [u8; 64], from: SocketAddr) {
+        let mut later = lock(&self.later);
+        if later.len() < ASKED && later.iter().all(|(waits, _)| *waits != id) {
+            later.push_back((id, from));
+        }
+    }
+
+    /// Asks for the transactions that wait to be asked for, as many as this minute still has proofs for beyond
+    /// those asked for and not yet come. One peer is asked for each. If it does not send, the next to say it
+    /// holds the transaction is asked after `ASK`, and a block with it brings its proof.
+    fn ask(&self) {
+        loop {
+            let (now, proofs) = (now(), *lock(&self.proofs));
+            let spent = if proofs.0 + 60 > now { proofs.1 } else { 0 };
+            let mut asked = lock(&self.asked);
+            asked.retain(|(_, at)| at + ASK > now);
+            let coming = asked.len();
+            drop(asked);
+            if coming >= ASKED || u32::try_from(coming).map_or(true, |coming| spent + coming >= PROOFS) {
+                return;
+            }
+            let Some((id, from)) = lock(&self.later).pop_front() else { return };
+            if lock(&self.pool).held(&id).is_some() {
+                continue;
+            }
+            let mut asked = lock(&self.asked);
+            if asked.iter().all(|(asked, _)| *asked != id) {
+                asked.push((id, now));
+                drop(asked);
+                self.send(|to| *to == from, &Message::GetTx(id).encode());
+            }
+        }
+    }
+
     /// Counts a packet from the peer at `at`, and says whether it is within `PACKETS` for this minute.
     fn counted(&self, at: SocketAddr) -> bool {
         let (now, mut packets) = (now(), lock(&self.packets));
@@ -406,6 +451,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let Message::Stem(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
         if !self.budgeted(&id, from) {
+            // Its sender tells all of it when it hears nothing, and it is asked for then.
             return Ok(());
         }
         let forks = lock(&self.forks);
@@ -437,7 +483,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn take(&self, message: Message, from: SocketAddr) -> Result<(), mempool::Refused> {
         let Message::Tx(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
+        lock(&self.asked).retain(|(asked, _)| *asked != id);
         if !self.budgeted(&id, Some(from)) {
+            self.wait(id, from);
             return Ok(());
         }
         let forks = lock(&self.forks);
@@ -649,15 +697,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     self.send(|to| *to != at, &Message::Have(id).encode());
                 }
                 if lock(&self.pool).held(&id).is_none() {
-                    // One peer is asked. If it does not send, the next to say it holds this is asked after `ASK`,
-                    // and a block with the transaction is fetched whole.
-                    let (now, mut asked) = (now(), lock(&self.asked));
-                    asked.retain(|(_, at)| at + ASK > now);
-                    if asked.len() < ASKED && asked.iter().all(|(asked, _)| *asked != id) {
-                        asked.push((id, now));
-                        drop(asked);
-                        self.send(|to| *to == at, &Message::GetTx(id).encode());
-                    }
+                    self.wait(id, at);
+                    self.ask();
                 }
                 return Ok(());
             }
@@ -1162,6 +1203,97 @@ mod tests {
         until(|| a.height() == b.height());
         link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
         assert_eq!(held(&ledger), money::reward(1) + money::reward(2) - 7 - fee, "from where it had got to");
+    }
+
+    /// A real payment, for [`costly`].
+    static REAL: std::sync::OnceLock<Tx> = std::sync::OnceLock::new();
+
+    /// Says yes to any proof after doing the work of checking a real one.
+    fn costly(_: Proved<'_>) -> bool {
+        proof::proves(Proved::Tx(REAL.get().expect("a payment"), 0))
+    }
+
+    /// A full block's way between nodes, timed: `FULL` payments (300 unless set), each with a proof of a real
+    /// one's size that costs a real check. First as it should go: the payments relayed, then the block mined and
+    /// taken by a node that holds them. Then the worst: a node that saw none of them takes the block.
+    #[test]
+    #[ignore = "minutes of work and gigabytes"]
+    fn a_full_block_passes_between_nodes() {
+        use wallet::{Ledger, Payment, Viewer};
+        let count: u16 = std::env::var("FULL").map_or(300, |count| count.parse().expect("a count"));
+        let blocks = mine(usize::try_from(money::MATURITY).unwrap() + 2);
+        let ((a, a_at), (b, b_at), (c, _)) = (
+            checking("full-a", &blocks, costly),
+            checking("full-b", &blocks, costly),
+            checking("full-c", &blocks, costly),
+        );
+        joined(&b, a_at, &b, a.height());
+        until(|| !lock(&a.peers).is_empty());
+        let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
+        let link = wallet::Node::connect(TcpStream::connect(a_at).unwrap(), [7; 64]).unwrap();
+        { link }.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        let (coins, fee) = wallet::choose(&ledger.notes, 1, 7).unwrap();
+        let to = [(keys::address(&[6; 32], 0), 7, [0; 512])];
+        let pay = Payment { coins: &coins, public: &[], to: &to, t_to: vec![], fee, save: None };
+        let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.end.height, [2; 32]).unwrap();
+        let real = REAL.get_or_init(|| wallet::prove(tx, 0, &witness));
+
+        // The payments: the real one's bytes, each with nullifiers and a proof of its own.
+        let paid = |at: u16| {
+            let mut tx = Tx::decode(&real.encode()).unwrap();
+            for (which, nf) in (1u8..).zip(&mut tx.nullifiers) {
+                nf[..2].copy_from_slice(&at.to_le_bytes());
+                nf[2] = which;
+            }
+            let end = tx.proof.len() - 2;
+            tx.proof[end..].copy_from_slice(&at.to_le_bytes());
+            tx
+        };
+        let time = Instant::now();
+        let stamped: Vec<(Tx, u64)> = thread::scope(|scope| {
+            let made: Vec<_> = (0..16u16)
+                .map(|part| {
+                    scope.spawn(move || {
+                        (part..count).step_by(16).map(|at| (paid(at), mempool::stamp(&paid(at)))).collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            made.into_iter().flat_map(|made| made.join().unwrap()).collect()
+        });
+        let bytes: usize = stamped.iter().map(|(tx, _)| tx.encode().len()).sum();
+        eprintln!("FULL {count} payments, {bytes} bytes, stamped in {:?}", time.elapsed());
+
+        let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK, tx::PROOFS).len();
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let time = Instant::now();
+            while !done() {
+                assert!(time.elapsed() < Duration::from_mins(20), "{what}");
+                thread::sleep(Duration::from_millis(5));
+            }
+        };
+        let time = Instant::now();
+        for (tx, nonce) in stamped {
+            a.submit(tx, nonce).unwrap();
+        }
+        eprintln!("FULL taken by the first node in {:?}", time.elapsed());
+        wait("relayed", &|| waiting(&b) == usize::from(count));
+        eprintln!("FULL all waiting at the second node {:?} after the first was given the first", time.elapsed());
+
+        let (height, time) = (b.height(), Instant::now());
+        assert!(b.mine(&MINER, 1, &b.work).unwrap());
+        let mined = time.elapsed();
+        wait("the block", &|| a.height() == height + 1);
+        eprintln!(
+            "FULL block made in {mined:?}; at a node that held its payments {:?} after it was made",
+            time.elapsed().saturating_sub(mined)
+        );
+
+        let (from, time) = (c.clone(), Instant::now());
+        thread::spawn(move || from.connect(&b_at.to_string()));
+        wait("the block, unseen", &|| c.height() == height + 1);
+        eprintln!("FULL block at a node that had seen none of its payments in {:?}", time.elapsed());
+        let forks = lock(&c.forks);
+        assert_eq!(forks.block(&forks.state().tip()).unwrap().txs.len(), usize::from(count));
     }
 
     #[test]

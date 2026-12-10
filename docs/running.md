@@ -57,7 +57,7 @@ node chain2 127.0.0.1:18445 127.0.0.1:18444
 
 `chain` is the directory the node keeps the chain in. The address is where it listens. Any further addresses are
 nodes to connect to. `--mine` pays rewards and fees to the address in the file. Mining uses one thread unless
-`--threads` gives more; a mining node takes 256 MB, and each thread after the first 256 MB more. The node prints a log with the time (UTC) on each line: each
+`--threads` gives more; a mining node takes about 265 MB (measured on one thread), and each thread after the first 256 MB more. The node prints a log with the time (UTC) on each line: each
 block it mines, and every ten seconds its hash rate and where the chain is. `--merge`, before `--mine`, also merges up to 8 waiting payments of two notes into one proof for the
 next block (`docs/block.md`): it takes every core for about 16 seconds a payment and several gigabytes, so it
 is off unless asked for. `--archive`, first of all, keeps every block for good, so new nodes can check the chain from
@@ -108,7 +108,7 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet balance <store> <node>` | What the wallet holds: notes, savings, public coins |
 | `wallet received <store> <node>` | Each note held, with its place and memo |
 | `wallet sent <store> <node>` | Each payment sent, and whether it is mined |
-| `wallet pay <store> <node> <address file> <amount> [memo]` | A private payment; proving takes about 5 seconds |
+| `wallet pay <store> <node> <address file> <amount> [memo]` | A private payment; proving takes about 6 seconds |
 | `wallet pay <store> <node> <list file>` | Pays up to 15 people in one payment, with one proof: the list has a line for each, `<address file> <amount> [memo]` |
 | `wallet public-address <index>` | A transparent address, for coins held in the open |
 | `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open |

@@ -22,8 +22,8 @@ use super::claims;
 use super::keccak_rounds::KeccakRounds;
 use super::layout::{Layout, Rows, Run};
 use super::merkle::DIGEST;
-use super::rounds::{LIMBS, Read};
-use super::sponge::{self, PIECES, Place};
+use super::rounds::{Hold, LIMBS, Read};
+use super::sponge::{self, Kept, PIECES, Place};
 use super::switch::{BATCH, BITS};
 use crate::Witness;
 use crate::circuit::{Circuit, Part, Port};
@@ -52,10 +52,11 @@ pub struct Lead {
     pub claims: Vec<usize>,
 }
 
-/// The runs: the permutations' pieces, the two hashes' messages, the draws' and the elements read.
+/// The runs: the permutations' pieces, the two hashes' messages' holders, the draws' messages and the elements
+/// read.
 pub(super) struct Runs {
     pieces: Run,
-    packed: [Run; 2],
+    held: [Run; 2],
     draws: Run,
     read: Run,
 }
@@ -63,7 +64,7 @@ pub(super) struct Runs {
 /// The parts of a layout the runs are.
 struct Parts {
     pieces: Part,
-    packed: [Part; 2],
+    held: [Part; 2],
     draws: Part,
     read: Part,
 }
@@ -93,14 +94,13 @@ impl Lead {
         ]
     }
 
-    /// A run of each kind in a layout.
+    /// A run of each kind in a layout. The messages are held, not packed: the first is 17 kB.
     pub(super) fn take(&self, layout: &mut Layout) -> Runs {
         let bytes = self.bytes();
         let blocks: usize = bytes.iter().map(|bytes| sponge::blocks_plain(bytes)).sum();
-        let name = |at: usize| alloc::format!("pack of a lead of {:?} bytes", bytes[at]);
         Runs {
             pieces: layout.take("keccak", KeccakRounds::circuit, PIECES * (blocks + DRAWS)),
-            packed: [0, 1].map(|at| layout.take(&name(at), || sponge::pack_plain(&bytes[at]), 1)),
+            held: [0, 1].map(|at| layout.take("hold", Hold::circuit, sponge::held(&bytes[at]))),
             draws: layout.take("pack of a state", || sponge::pack_plain(&DRAW), DRAWS),
             read: layout.take("read", Read::circuit, DRAWN + 1),
         }
@@ -119,53 +119,43 @@ impl Lead {
         self.alone().0.circuit()
     }
 
-    /// The parts, and each hash's place and bytes in the order the transcript takes them.
+    /// The parts of a layout the runs are.
     fn parts(layout: &Layout, circuit: &Circuit, runs: &Runs) -> Parts {
         Parts {
             pieces: layout.part(circuit, runs.pieces),
-            packed: runs.packed.map(|run| layout.part(circuit, run)),
+            held: runs.held.map(|run| layout.part(circuit, run)),
             draws: layout.part(circuit, runs.draws),
             read: layout.part(circuit, runs.read),
         }
     }
 
-    /// The place of hash `hash`: the first, the draws', the last.
-    fn place<'a>(
-        &self,
-        parts: &'a Parts,
-        bytes: &'a [Vec<usize>; 2],
-        hash: usize,
-    ) -> (Place<'a>, &'a [usize]) {
-        let first = sponge::blocks_plain(&bytes[0]);
-        let (pieces, at) = (&parts.pieces, PIECES * (first + hash.saturating_sub(1)));
-        match hash {
-            0 => (
-                Place {
-                    pieces,
-                    first: 0,
-                    packed: &parts.packed[0],
-                    copy: 0,
-                },
-                &bytes[0],
-            ),
-            _ if hash <= DRAWS => (
-                Place {
-                    pieces,
-                    first: at,
-                    packed: &parts.draws,
-                    copy: hash - 1,
-                },
-                &DRAW,
-            ),
-            _ => (
-                Place {
-                    pieces,
-                    first: at,
-                    packed: &parts.packed[1],
-                    copy: 0,
-                },
-                &bytes[1],
-            ),
+    /// The places of the first hash and of the last.
+    fn kept<'a>(parts: &'a Parts, bytes: &[Vec<usize>; 2]) -> [Kept<'a>; 2] {
+        let last = PIECES * (sponge::blocks_plain(&bytes[0]) + DRAWS);
+        [
+            Kept {
+                pieces: &parts.pieces,
+                first: 0,
+                held: &parts.held[0],
+                copy: 0,
+            },
+            Kept {
+                pieces: &parts.pieces,
+                first: last,
+                held: &parts.held[1],
+                copy: 0,
+            },
+        ]
+    }
+
+    /// The place of the draws' hash `draw`.
+    fn draw<'a>(parts: &'a Parts, bytes: &[Vec<usize>; 2], draw: usize) -> Place<'a> {
+        let first = PIECES * (sponge::blocks_plain(&bytes[0]) + draw);
+        Place {
+            pieces: &parts.pieces,
+            first,
+            packed: &parts.draws,
+            copy: draw,
         }
     }
 
@@ -183,20 +173,20 @@ impl Lead {
     /// [`Lead::words`] of a lead whose runs in a layout are `runs`.
     pub(super) fn words_at(&self, layout: &Layout, circuit: &Circuit, runs: &Runs) -> Words {
         let (parts, bytes) = (Self::parts(layout, circuit, runs), self.bytes());
-        let (first, _) = self.place(&parts, &bytes, 0);
-        let (last, _) = self.place(&parts, &bytes, DRAWS + 1);
+        let [first, last] = Self::kept(&parts, &bytes);
         let read = |copy: usize| at(&parts.read, copy, Port::Output(0));
         let end = last.output(&bytes[1]).start;
         Words {
-            bound: first.part(0),
-            headers: [first.part(1), last.part(1)],
+            bound: first.part(&bytes[0], 0),
+            headers: [first.part(&bytes[0], 1), last.part(&bytes[1], 1)],
             claims: (0..self.claims.len())
                 .map(|claim| {
-                    let part = |part: usize| first.part(2 + 3 * claim + part);
-                    let elements = |of: Range<usize>| {
-                        of.step_by(LIMBS).map(|from| from..from + LIMBS).collect()
-                    };
-                    (elements(part(0)), elements(part(1)), part(2))
+                    let part = 2 + 3 * claim;
+                    (
+                        first.elements(&bytes[0], part),
+                        first.elements(&bytes[0], part + 1),
+                        first.part(&bytes[0], part + 2),
+                    )
                 })
                 .collect(),
             batching: (0..BATCH).map(read).collect(),
@@ -225,18 +215,22 @@ impl Lead {
         slot: usize,
     ) -> Vec<Link> {
         let (parts, bytes) = (Self::parts(layout, circuit, runs), self.bytes());
+        let [first, last] = Self::kept(&parts, &bytes);
         let equal = |from: usize, to: usize| Link::equal((slot, from), (slot, to));
         // The transcript: each hash after the first takes the state the one before left.
-        let (mut links, mut states) = (Vec::new(), Vec::new());
-        for hash in 0..DRAWS + 2 {
-            let (place, bytes) = self.place(&parts, &bytes, hash);
-            links.extend(sponge::links_plain(&place, bytes, slot));
-            if let Some(&from) = states.last() {
-                links
-                    .extend((0..DIGEST).map(|lane| equal(from + lane, place.part(0).start + lane)));
-            }
-            states.push(place.output(bytes).start);
+        let mut links = sponge::links_kept(&first, &bytes[0], slot);
+        let mut states = alloc::vec![first.output(&bytes[0]).start];
+        for draw in 0..DRAWS {
+            let place = Self::draw(&parts, &bytes, draw);
+            links.extend(sponge::links_plain(&place, &DRAW, slot));
+            links.extend(
+                (0..DIGEST).map(|lane| equal(states[draw] + lane, place.part(0).start + lane)),
+            );
+            states.push(place.output(&DRAW).start);
         }
+        links.extend(sponge::links_kept(&last, &bytes[1], slot));
+        let state = last.part(&bytes[1], 0);
+        links.extend((0..DIGEST).map(|lane| equal(states[DRAWS] + lane, state[lane])));
         // The elements drawn: lane after lane of each state from its last down; then the one after the
         // opening's header, the end of the last state.
         let input = |copy: usize| at(&parts.read, copy, Port::Input(0)).start;
@@ -247,8 +241,8 @@ impl Lead {
                 input(drawn / LIMBS) + drawn % LIMBS,
             ));
         }
-        let last = states[DRAWS + 1];
-        links.extend((0..LIMBS).map(|limb| equal(last + DIGEST - 1 - limb, input(DRAWN) + limb)));
+        let end = last.output(&bytes[1]).start;
+        links.extend((0..LIMBS).map(|limb| equal(end + DIGEST - 1 - limb, input(DRAWN) + limb)));
         links
     }
 
@@ -282,8 +276,8 @@ impl Lead {
                 bytes(sent),
             ]);
         }
-        let (mut pieces, input, out) = sponge::rows_plain(&piece, &parts[0], &message);
-        filled.put(runs.packed[0], [input]);
+        let (mut pieces, held, out) = sponge::rows_kept(&piece, &parts[0], &message);
+        filled.put_all(runs.held[0], &held);
         let mut state: [u64; DIGEST] = core::array::from_fn(|lane| out[lane]);
         let (mut lanes, mut draws) = (state.to_vec(), Vec::new());
         for _ in 0..DRAWS {
@@ -293,10 +287,10 @@ impl Lead {
             state.copy_from_slice(&out[..DIGEST]);
             lanes.extend(state);
         }
-        let (permutations, input, out) =
-            sponge::rows_plain(&piece, &parts[1], &[bytes(&state), bytes(given.headers[1])]);
+        let last = [bytes(&state), bytes(given.headers[1])];
+        let (permutations, held, out) = sponge::rows_kept(&piece, &parts[1], &last);
         pieces.extend(permutations);
-        filled.put(runs.packed[1], [input]);
+        filled.put_all(runs.held[1], &held);
         state.copy_from_slice(&out[..DIGEST]);
         let drawn = |at: usize| {
             let (state, within) = lane(at);
@@ -324,12 +318,12 @@ impl Lead {
 /// The words of the lead's free values, and of what it gives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Words {
-    /// What is bound before the reduction's header.
-    pub bound: Range<usize>,
+    /// What is bound before the reduction's header, a word a lane.
+    pub bound: Vec<usize>,
     /// The reduction's header and the opening's.
-    pub headers: [Range<usize>; 2],
+    pub headers: [Vec<usize>; 2],
     /// Each claim's point, a coordinate each; the weight of each bit of a word; the element sent, a word a row.
-    pub claims: Vec<(Vec<Range<usize>>, Vec<Range<usize>>, Range<usize>)>,
+    pub claims: Vec<(Vec<Range<usize>>, Vec<Range<usize>>, Vec<usize>)>,
     /// Each coordinate of the batching point.
     pub batching: Vec<Range<usize>>,
     /// The challenge the claims are weighed by.

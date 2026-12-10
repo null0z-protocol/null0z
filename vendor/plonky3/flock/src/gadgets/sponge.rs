@@ -13,6 +13,7 @@ use alloc::vec::Vec;
 use super::Gadget;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
 use super::merkle::DIGEST;
+use super::rounds::{Hold, LIMBS};
 use crate::Witness;
 use crate::circuit::{Builder, Circuit, Part, Port};
 use crate::wiring::{BlockWord, Link};
@@ -220,13 +221,11 @@ fn links_of(
     start: &[u64; 25],
 ) -> Vec<Link> {
     let (pieces, packed) = (place.pieces, place.packed);
-    let word = |c: &Circuit, port| c.port(port).expect("a hash's circuit").start;
-    let (state_in, constants, state_out) = (
-        word(pieces.kind(), Port::Input(0)),
-        word(pieces.kind(), Port::Input(1)),
-        word(pieces.kind(), Port::Output(0)),
-    );
-    let message = word(packed.kind(), Port::Output(0));
+    let message = packed
+        .kind()
+        .port(Port::Output(0))
+        .expect("a hash's circuit")
+        .start;
     let fixed = lanes(fixed);
     // Each lane of the message where the packing put it, or where the part it is of came in.
     let mut message: Vec<usize> = (message..message + fixed.len()).collect();
@@ -242,7 +241,30 @@ fn links_of(
                 .for_each(|(lane, word)| *lane = word);
         }
     }
-    let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(place.first + i, word)) };
+    let message: Vec<Option<usize>> = message
+        .iter()
+        .map(|&word| Some(packed.word(place.copy, word)))
+        .collect();
+    absorb(pieces, place.first, slot, start, &fixed, &message)
+}
+
+/// The links of the permutations that take a message's lanes from `start`: each lane's fixed bytes, and the
+/// word that holds the rest of it, if any does.
+fn absorb(
+    pieces: &Part,
+    first: usize,
+    slot: usize,
+    start: &[u64; 25],
+    fixed: &[u64],
+    message: &[Option<usize>],
+) -> Vec<Link> {
+    let word = |c: &Circuit, port| c.port(port).expect("a hash's circuit").start;
+    let (state_in, constants, state_out) = (
+        word(pieces.kind(), Port::Input(0)),
+        word(pieces.kind(), Port::Input(1)),
+        word(pieces.kind(), Port::Output(0)),
+    );
+    let piece = |i: usize, word: usize| -> BlockWord { (slot, pieces.word(first + i, word)) };
     let mut links = Vec::new();
     for i in 0..fixed.len() / RATE * PIECES {
         links.push(Link::fixed(
@@ -261,13 +283,106 @@ fn links_of(
             }
             if i % PIECES == 0 && lane < RATE {
                 let at = RATE * block + lane;
-                words.push((slot, packed.word(place.copy, message[at])));
+                words.extend(message[at].map(|word| (slot, word)));
                 constant ^= fixed[at];
             }
             links.push(Link { words, constant });
         }
     }
     links
+}
+
+/// The copies of [`Hold`] that hold the parts of a message of whole lanes, each part from a copy of its own,
+/// five lanes a copy: a great message kept so costs its own words, where a packing of its own is a kind with
+/// one copy, which a circuit dealt over a block repeats in every instance.
+pub(super) fn held(parts: &[usize]) -> usize {
+    parts.iter().map(|part| (part / 8).div_ceil(LIMBS)).sum()
+}
+
+/// Where one SHAKE256 hash of a held message sits: its pieces from `first` on, and its holders from `copy`.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct Kept<'a> {
+    /// The part of [`KeccakRounds`].
+    pub pieces: &'a Part,
+    /// The hash's first piece.
+    pub first: usize,
+    /// The part of [`Hold`].
+    pub held: &'a Part,
+    /// The hash's first holder.
+    pub copy: usize,
+}
+
+impl Kept<'_> {
+    /// The word that holds each lane of part `part` of a message of `parts` bytes.
+    pub(super) fn part(&self, parts: &[usize], part: usize) -> Vec<usize> {
+        let input = self
+            .held
+            .kind()
+            .port(Port::Input(0))
+            .expect("a holder")
+            .start;
+        let copy = self.copy + held(&parts[..part]);
+        (0..parts[part] / 8)
+            .map(|lane| self.held.word(copy + lane / LIMBS, input + lane % LIMBS))
+            .collect()
+    }
+
+    /// The elements of part `part`, five lanes each: a holder's words.
+    pub(super) fn elements(&self, parts: &[usize], part: usize) -> Vec<core::ops::Range<usize>> {
+        self.part(parts, part)
+            .chunks(LIMBS)
+            .map(|words| words[0]..words[0] + LIMBS)
+            .collect()
+    }
+
+    /// The words that hold the first block of output.
+    pub(super) fn output(&self, parts: &[usize]) -> core::ops::Range<usize> {
+        Place {
+            pieces: self.pieces,
+            first: self.first,
+            packed: self.held,
+            copy: 0,
+        }
+        .output(parts)
+    }
+}
+
+/// The links of the hash at `kept` of the instance at `slot` of a block.
+///
+/// # Panics
+///
+/// A part is not whole lanes.
+pub(super) fn links_kept(kept: &Kept<'_>, parts: &[usize], slot: usize) -> Vec<Link> {
+    assert!(parts.iter().all(|part| part % 8 == 0), "whole lanes");
+    let fixed = lanes(&plain(parts).1);
+    let mut message: Vec<Option<usize>> = (0..parts.len())
+        .flat_map(|part| kept.part(parts, part))
+        .map(Some)
+        .collect();
+    message.resize(fixed.len(), None);
+    absorb(kept.pieces, kept.first, slot, &[0; 25], &fixed, &message)
+}
+
+/// One held hash's rows: its pieces in order, its holders, and the first block of output.
+///
+/// # Panics
+///
+/// A part has another length than `parts` gives it.
+pub(super) fn rows_kept(
+    pieces: &Circuit,
+    parts: &[usize],
+    message: &[Vec<u8>],
+) -> (Vec<KeccakRounds>, Vec<Hold>, [u64; RATE]) {
+    let (rounds, _, out) = rows_plain(pieces, parts, message);
+    let hold = |lanes: &[u64]| {
+        Hold(core::array::from_fn(|lane| {
+            lanes.get(lane).copied().unwrap_or(0)
+        }))
+    };
+    let holders = message
+        .iter()
+        .flat_map(|part| lanes(part).chunks(LIMBS).map(hold).collect::<Vec<_>>());
+    (rounds, holders.collect(), out)
 }
 
 /// The words of a hash that hold part `part`.

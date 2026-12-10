@@ -18,7 +18,7 @@ use alloc::vec::Vec;
 use core::ops::Range;
 
 use super::claims::{self, Fixed};
-use super::joined::{self, Opening};
+use super::joined::{self, Dealt, Opening};
 use super::layout::{Layout, Rows};
 use super::lead::{self, Lead};
 use super::merkle::DIGEST;
@@ -145,13 +145,16 @@ impl Verifier {
                     .map(|(word, value)| Link::fixed((slot, word), value)),
             );
         };
-        let same = |links: &mut Vec<Link>, a: &Range<usize>, b: &Range<usize>| {
+        let equal = |links: &mut Vec<Link>, a: &[usize], b: &Range<usize>| {
             assert_eq!(a.len(), b.len(), "the same words");
             links.extend(
-                a.clone()
+                a.iter()
                     .zip(b.clone())
-                    .map(|(a, b)| Link::equal((slot, a), (slot, b))),
+                    .map(|(&a, b)| Link::equal((slot, a), (slot, b))),
             );
+        };
+        let same = |links: &mut Vec<Link>, a: &Range<usize>, b: &Range<usize>| {
+            equal(links, &a.clone().collect::<Vec<_>>(), b);
         };
         let (sums, lead, opening) = (&free.sumchecks, &free.lead, &free.opening);
         let (linear, mask) = (&sums.lincheck, &sums.mask);
@@ -159,13 +162,12 @@ impl Verifier {
         let outer = sums.zerocheck.challenges.iter().rev().take(instances);
         // The lead starts from the mask's last state and its value; the opening from the lead's last state,
         // under the root bound first, with the lead's batching point and challenge.
-        let bound = lead.bound.start;
-        same(&mut links, &(bound..bound + DIGEST), &mask.end);
-        same(&mut links, &(bound + DIGEST..lead.bound.end), &mask.value);
+        equal(&mut links, &lead.bound[..DIGEST], &mask.end);
+        equal(&mut links, &lead.bound[DIGEST..], &mask.value);
         same(&mut links, &lead.end, &opening.start[0]);
-        same(
+        equal(
             &mut links,
-            &(sums.bound.end - DIGEST..sums.bound.end),
+            &sums.bound[sums.bound.len() - DIGEST..],
             &opening.root,
         );
         same(&mut links, &lead.lambda, &opening.claims.lambda);
@@ -209,9 +211,9 @@ impl Verifier {
                 }
             }
             links.extend(
-                sent.clone()
+                sent.iter()
                     .zip(&taken.sent)
-                    .map(|(a, &b)| Link::equal((slot, a), (slot, b))),
+                    .map(|(&a, &b)| Link::equal((slot, a), (slot, b))),
             );
             same(&mut links, &taken.value, value);
         }
@@ -225,7 +227,36 @@ impl Verifier {
     /// What is given is not of the shape.
     #[must_use]
     pub fn witness(&self, circuit: &Circuit, given: &Given<'_>) -> (Witness, Ran) {
-        let ((layout, runs), mut filled) = (self.take(), Rows::default());
+        let (layout, runs) = self.take();
+        let (filled, ran) = self.filled(&runs, given);
+        (layout.witness(circuit, &filled), ran)
+    }
+
+    /// The verifier dealt over a block of `2^log_block` instances: [`Verifier::links`] of the whole circuit go
+    /// through [`Dealt::wiring`].
+    ///
+    /// # Panics
+    ///
+    /// As [`Verifier::circuit`].
+    #[must_use]
+    pub fn dealt(&self, log_block: usize) -> Dealt {
+        self.take().0.deal(log_block)
+    }
+
+    /// [`Verifier::witness`] of a block of instances.
+    ///
+    /// # Panics
+    ///
+    /// What is given is not of the shape.
+    #[must_use]
+    pub fn witness_dealt(&self, dealt: &Dealt, given: &Given<'_>) -> (Witness, Ran) {
+        let (filled, ran) = self.filled(&self.take().1, given);
+        (dealt.witness(&filled), ran)
+    }
+
+    /// Each kind's copies, and what the verifier comes to.
+    fn filled(&self, runs: &Runs, given: &Given<'_>) -> (Rows, Ran) {
+        let mut filled = Rows::default();
         let sums = self
             .sumchecks
             .fill(&runs.sumchecks, &mut filled, &given.sumchecks);
@@ -288,7 +319,7 @@ impl Verifier {
                 given.read.shown(at, indices)
             });
         (
-            layout.witness(circuit, &filled),
+            filled,
             Ran {
                 sumchecks: sums,
                 lead: led,

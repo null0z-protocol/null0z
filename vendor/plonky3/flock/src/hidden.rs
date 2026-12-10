@@ -910,14 +910,6 @@ mod tests {
 
     #[test]
     fn the_verifiers_circuit_checks_a_hidden_proof_whole() {
-        // Invariant: from the words a hidden proof's transcript binds first, the three sumchecks joined run as
-        // the verifier's do: the mask closes, the claims left are the verifier's, and the transcript ends in
-        // the verifier's state. The links hold on that witness and on no other commitment.
-        // Invariant: the whole verifier's circuit, given the same and the opening's proof, hands the sumchecks'
-        // three claims to the opening, which closes on the values claimed; its links hold, and not under
-        // another root.
-        use crate::gadgets::sumchecks::{Given, Sumchecks};
-
         let log_n = 11;
         let mut rng = SmallRng::seed_from_u64(14);
         let mut c = Builder::new(&[64, 64], &[64]);
@@ -937,17 +929,67 @@ mod tests {
             words.copy_from_slice(row)
         })
         .padded(&circuit, log_bits, || rng.next_u64());
+        verifier_checks(&config, &batch, witness, None);
+    }
+
+    /// A merge of one: a hidden proof the size of a payment's, at a payment's settings, checked by the
+    /// verifier's circuit dealt over a block, and that circuit's own proof made and checked.
+    #[test]
+    #[ignore = "gigabytes and a minute: run alone, by name"]
+    fn the_verifiers_circuit_of_a_payments_size_is_proved() {
+        use crate::gadgets::Gadget;
+        use crate::gadgets::keccak_rounds::KeccakRounds;
+        use rand::RngExt;
+
+        let set = |name: &str, default: usize| {
+            std::env::var(name).map_or(default, |value| value.parse().unwrap())
+        };
+        let mut config = FlockConfig::default();
+        (
+            config.pcs.first_folding,
+            config.pcs.security_bits,
+            config.pcs.log_inv_rate,
+        ) = (5, 192, set("FLOCK_RATE", 4));
+        let (log_bits, log_copies) = (kind_log_bits(&config), 14);
+        let circuit = crate::Circuit::composite(alloc::vec![(KeccakRounds::circuit(), log_copies)]);
+        let mut rng = SmallRng::seed_from_u64(0x28);
+        let rows: Vec<KeccakRounds> = (0..1 << log_copies)
+            .map(|_| KeccakRounds {
+                state: rng.random(),
+                constants: KeccakRounds::constants(0),
+            })
+            .collect();
+        let pieces = KeccakRounds::witness(circuit.parts()[0].kind(), log_copies, &rows, &rows[0]);
+        let witness =
+            Witness::composite(&circuit, &[pieces]).padded(&circuit, log_bits, || rng.next_u64());
+        let padded = circuit.padded(log_bits);
+        verifier_checks(
+            &config,
+            &Batch::new(&padded, 0).unwrap(),
+            witness,
+            Some(set("FLOCK_LOG_BLOCK", 9)),
+        );
+    }
+
+    /// A hidden proof of `witness` made, and its verifier's circuits run on it; with `deal`, the whole
+    /// verifier dealt over a block of that many instances, as a power of two, and proved.
+    fn verifier_checks(
+        config: &FlockConfig,
+        batch: &Batch<'_>,
+        witness: Witness,
+        deal: Option<usize>,
+    ) {
+        // Invariant: from the words a hidden proof's transcript binds first, the three sumchecks joined run as
+        // the verifier's do: the mask closes, the claims left are the verifier's, and the transcript ends in
+        // the verifier's state. The links hold on that witness and on no other commitment.
+        // Invariant: the whole verifier's circuit, given the same and the opening's proof, hands the sumchecks'
+        // three claims to the opening, which closes on the values claimed; its links hold, and not under
+        // another root.
+        use crate::gadgets::sumchecks::{Given, Sumchecks};
+
         let challenger = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
         let (public, wiring) = (PublicPorts::default(), Wiring::default());
-        let proof = prove(
-            &config,
-            &batch,
-            &public,
-            &wiring,
-            witness,
-            &mut challenger(),
-        )
-        .unwrap();
+        let proof = prove(config, batch, &public, &wiring, witness, &mut challenger()).unwrap();
 
         // The verifier's own run, to the opening.
         let lanes = |bytes: &[u8]| -> Vec<u64> {
@@ -957,14 +999,14 @@ mod tests {
                 .collect()
         };
         let mut seen = challenger();
-        public.bind(&batch, &mut seen).unwrap();
+        public.bind(batch, &mut seen).unwrap();
         let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, 3).unwrap();
         pcs.observe(&proof.commitment, &mut seen);
         let bound = lanes(seen.inner().buffers().0);
         let (claims, _, _) =
-            zerocheck::verify_masked(&batch, &proof.zerocheck, config.pow_bits, &mut seen).unwrap();
+            zerocheck::verify_masked(batch, &proof.zerocheck, config.pow_bits, &mut seen).unwrap();
         let (claim, settling) = lincheck::reduce(
-            &batch,
+            batch,
             &claims,
             &public,
             &wiring,
@@ -995,8 +1037,8 @@ mod tests {
         let pairs =
             |of: &[[Challenge; 2]]| of.iter().map(|pair| pair.map(limbs)).collect::<Vec<_>>();
         let headers = [
-            zerocheck::header(&batch, config.pow_bits),
-            lincheck::header(&batch, &public, &wiring),
+            zerocheck::header(batch, config.pow_bits),
+            lincheck::header(batch, &public, &wiring),
         ];
         let (first, slices) = (each(&proof.zerocheck.round1), each(&proof.lincheck.slices));
         let coeffs: Vec<[[u64; 5]; 2]> = proof
@@ -1068,7 +1110,7 @@ mod tests {
         use crate::gadgets::verifier::{self, Verifier};
         observe(&mut seen, &[proof.mask_value]);
         let [cover_claim, value_claim] =
-            region_claims(&batch, cover, proof.cover_sum, point, proof.mask_value);
+            region_claims(batch, cover, proof.cover_sum, point, proof.mask_value);
         let opened = [claim.into_weighted(), cover_claim, value_claim];
         let sponge = keccak320::Sponge::new(p3_keccak::KeccakF {});
         let kept = BitCommitment::<Poly64, Challenge, keccak320::Mmcs, Kept>::new(
@@ -1128,47 +1170,73 @@ mod tests {
             opening: read.opening.clone(),
         };
         let made_whole = whole.circuit();
-        let (filled, ran) = whole.witness(
-            &made_whole,
-            &verifier::Given {
-                sumchecks: Given {
-                    bound: &bound,
-                    headers: [&headers[0], &headers[1]],
-                    first: &first,
-                    zerocheck: &coeffs,
-                    evals: proof.zerocheck.evals.map(limbs),
-                    target: [0; 5],
-                    lincheck: &linear,
-                    slices: &slices,
-                    cover_sum: limbs(proof.cover_sum),
-                    mask_first: limbs(proof.mask_first),
-                    mask: &later,
-                    value: limbs(proof.mask_value),
-                },
-                headers: [&stated[..stated.len() - claimed], &opening_header],
-                read: &read,
+        let given = &verifier::Given {
+            sumchecks: Given {
+                bound: &bound,
+                headers: [&headers[0], &headers[1]],
+                first: &first,
+                zerocheck: &coeffs,
+                evals: proof.zerocheck.evals.map(limbs),
+                target: [0; 5],
+                lincheck: &linear,
+                slices: &slices,
+                cover_sum: limbs(proof.cover_sum),
+                mask_first: limbs(proof.mask_first),
+                mask: &later,
+                value: limbs(proof.mask_value),
             },
-        );
-        assert_eq!(
-            ran.opening.closes, ran.opening.claim,
-            "an honest proof's opening closes"
-        );
-        assert_eq!(
-            ran.opening.values,
-            opened
-                .iter()
-                .map(|claim| limbs(claim.value))
-                .collect::<Vec<_>>()
-        );
-        let (alone, joins) = (
-            Batch::new(&made_whole, 0).unwrap(),
-            Wiring::new(0, whole.links(&made_whole, 0)),
-        );
-        assert_eq!(joins.broken(&alone, filled.z()), None);
-        // Under another root the links do not hold.
-        let mut other = filled.z().to_vec();
-        other[whole.words(&made_whole).opening.root.start] ^= 1;
-        assert!(joins.broken(&alone, &other).is_some());
+            headers: [&stated[..stated.len() - claimed], &opening_header],
+            read: &read,
+        };
+        let joins = whole.links(&made_whole, 0);
+        let count = joins.len();
+        let root = whole.words(&made_whole).opening.root.start;
+        let closes = |ran: &verifier::Ran| {
+            assert_eq!(
+                ran.opening.closes, ran.opening.claim,
+                "an honest proof's opening closes"
+            );
+            assert_eq!(
+                ran.opening.values,
+                opened
+                    .iter()
+                    .map(|claim| limbs(claim.value))
+                    .collect::<Vec<_>>()
+            );
+        };
+        if let Some(log_block) = deal {
+            // Dealt over a block, which is what the prover takes; the wiring is a shape's, made once.
+            let dealt = whole.dealt(log_block);
+            let (small, ran) = whole.witness_dealt(&dealt, &given);
+            closes(&ran);
+            let block = Batch::new(dealt.circuit(), dealt.log_block()).unwrap();
+            let wires = dealt.wiring(joins);
+            assert_eq!(wires.broken(&block, small.z()), None);
+            let clock = std::time::Instant::now();
+            let merged =
+                crate::prove_wired(config, &block, &public, &wires, small, &mut challenger())
+                    .unwrap();
+            let proved = clock.elapsed();
+            crate::verify_wired(config, &block, &public, &wires, &merged, &mut challenger())
+                .unwrap();
+            std::eprintln!(
+                "MERGED one proof of {} bytes: 2^{} instances of 2^{} bits, proved in {proved:?}, checked in {:?}, {} bytes",
+                postcard::to_allocvec(&proof).unwrap().len(),
+                dealt.log_block(),
+                dealt.circuit().k_log(),
+                clock.elapsed() - proved,
+                postcard::to_allocvec(&merged).unwrap().len()
+            );
+        } else {
+            let (filled, ran) = whole.witness(&made_whole, &given);
+            closes(&ran);
+            let (alone, joins) = (Batch::new(&made_whole, 0).unwrap(), Wiring::new(0, joins));
+            assert_eq!(joins.broken(&alone, filled.z()), None);
+            // Under another root the links do not hold.
+            let mut other = filled.z().to_vec();
+            other[root] ^= 1;
+            assert!(joins.broken(&alone, &other).is_some());
+        }
         std::eprintln!(
             "VERIFIER headers {:?}, shapes {:?}, bits 2^{}, products {}, links {}",
             whole.headers,
@@ -1178,7 +1246,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             made_whole.k_log(),
             made_whole.num_ands(),
-            joins.links().len()
+            count
         );
         std::eprintln!(
             "SUMCHECKS bound {} words, headers {:?}, bits 2^{}, products {}",

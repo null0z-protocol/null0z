@@ -28,11 +28,11 @@ use super::layout::{Layout, Rows, Run};
 use super::lincheck::{self, Lincheck};
 use super::mask::{self, Mask};
 use super::merkle::DIGEST;
-use super::rounds::LIMBS;
-use super::sponge::{self, PIECES, Place};
+use super::rounds::{Hold, LIMBS};
+use super::sponge::{self, Kept, PIECES};
 use super::zerocheck::{self, Zerocheck};
 use crate::Witness;
-use crate::circuit::Circuit;
+use crate::circuit::{Circuit, Part};
 use crate::wiring::Link;
 
 /// The sumchecks' shape.
@@ -56,7 +56,7 @@ pub(super) struct Runs {
     lincheck: lincheck::Runs,
     mask: mask::Runs,
     pieces: Run,
-    packed: [Run; 2],
+    held: [Run; 2],
 }
 
 impl Sumchecks {
@@ -112,13 +112,12 @@ impl Sumchecks {
     pub(super) fn take(&self, layout: &mut Layout) -> Runs {
         let bytes = self.bytes();
         let blocks: usize = bytes.iter().map(|bytes| sponge::blocks_plain(bytes)).sum();
-        let name = |at: usize| alloc::format!("pack of a join of {:?} bytes", bytes[at]);
         Runs {
             zerocheck: self.zerocheck().take(layout),
             lincheck: self.lincheck().take(layout),
             mask: self.mask().take(layout),
             pieces: layout.take("keccak", KeccakRounds::circuit, PIECES * blocks),
-            packed: [0, 1].map(|at| layout.take(&name(at), || sponge::pack_plain(&bytes[at]), 1)),
+            held: [0, 1].map(|at| layout.take("hold", Hold::circuit, sponge::held(&bytes[at]))),
         }
     }
 
@@ -157,25 +156,15 @@ impl Sumchecks {
         layout: &Layout,
         circuit: &Circuit,
         runs: &Runs,
-    ) -> (Words, [(usize, Vec<Range<usize>>); 2]) {
+    ) -> (Words, [(usize, Vec<Vec<usize>>); 2]) {
         let (bytes, pieces) = (self.bytes(), layout.part(circuit, runs.pieces));
-        let packed = runs.packed.map(|run| layout.part(circuit, run));
+        let held = runs.held.map(|run| layout.part(circuit, run));
         let join = |at: usize| {
-            let first = if at == 0 {
-                0
-            } else {
-                PIECES * sponge::blocks_plain(&bytes[0])
-            };
-            let place = Place {
-                pieces: &pieces,
-                first,
-                packed: &packed[at],
-                copy: 0,
-            };
+            let kept = Self::kept(&pieces, &held, &bytes, at);
             let parts = (0..bytes[at].len())
-                .map(|part| place.part(part))
+                .map(|part| kept.part(&bytes[at], part))
                 .collect::<Vec<_>>();
-            (place.output(&bytes[at]).start, parts)
+            (kept.output(&bytes[at]).start, parts)
         };
         let joins = [join(0), join(1)];
         let words = Words {
@@ -186,6 +175,26 @@ impl Sumchecks {
             mask: self.mask().words_at(layout, circuit, &runs.mask),
         };
         (words, joins)
+    }
+
+    /// The place of joining hash `at`.
+    fn kept<'a>(
+        pieces: &'a Part,
+        held: &'a [Part; 2],
+        bytes: &[Vec<usize>; 2],
+        at: usize,
+    ) -> Kept<'a> {
+        let first = if at == 0 {
+            0
+        } else {
+            PIECES * sponge::blocks_plain(&bytes[0])
+        };
+        Kept {
+            pieces,
+            first,
+            held: &held[at],
+            copy: 0,
+        }
     }
 
     /// The links of the sumchecks alone, an instance at `slot` of a block.
@@ -209,7 +218,7 @@ impl Sumchecks {
     ) -> Vec<Link> {
         let (free, joins) = self.words_at(layout, circuit, runs);
         let (bytes, pieces) = (self.bytes(), layout.part(circuit, runs.pieces));
-        let packed = runs.packed.map(|run| layout.part(circuit, run));
+        let held = runs.held.map(|run| layout.part(circuit, run));
         let mut links = self
             .zerocheck()
             .links_at(layout, circuit, &runs.zerocheck, slot);
@@ -219,48 +228,50 @@ impl Sumchecks {
         );
         links.extend(self.mask().links_at(layout, circuit, &runs.mask, slot));
         for at in 0..2 {
-            let first = if at == 0 {
-                0
-            } else {
-                PIECES * sponge::blocks_plain(&bytes[0])
-            };
-            let place = Place {
-                pieces: &pieces,
-                first,
-                packed: &packed[at],
-                copy: 0,
-            };
-            links.extend(sponge::links_plain(&place, &bytes[at], slot));
+            links.extend(sponge::links_kept(
+                &Self::kept(&pieces, &held, &bytes, at),
+                &bytes[at],
+                slot,
+            ));
         }
-        let mut same = |a: Range<usize>, b: Range<usize>| {
+        let mut same = |a: &[usize], b: &[usize]| {
             assert_eq!(a.len(), b.len(), "the same words");
-            links.extend(a.zip(b).map(|(a, b)| Link::equal((slot, a), (slot, b))));
+            links.extend(
+                a.iter()
+                    .zip(b)
+                    .map(|(&a, &b)| Link::equal((slot, a), (slot, b))),
+            );
         };
+        let list = |of: &Range<usize>| of.clone().collect::<Vec<_>>();
         let (zero, linear, mask) = (&free.zerocheck, &free.lincheck, &free.mask);
         // The zerocheck starts from the first join; the second takes the state it ends in, its evaluations
         // twice and its point between, the skip challenge then the rounds' from the last; the linear check
         // starts from it.
-        same(joins[0].0..joins[0].0 + DIGEST, zero.start.clone());
+        same(
+            &list(&(joins[0].0..joins[0].0 + DIGEST)),
+            &list(&zero.start),
+        );
         let join = &joins[1].1;
-        same(join[0].clone(), zero.end.clone());
+        same(&join[0], &list(&zero.end));
         let point = [&zero.skip].into_iter().chain(zero.challenges.iter().rev());
         for (at, coordinate) in point.enumerate() {
-            let from = join[3].start + LIMBS * at;
-            same(from..from + LIMBS, coordinate.clone());
+            same(&join[3][LIMBS * at..][..LIMBS], &list(coordinate));
         }
         for (at, eval) in zero.evals.iter().enumerate() {
             for part in [1, 4] {
-                let from = join[part].start + LIMBS * at;
-                same(from..from + LIMBS, eval.clone());
+                same(&join[part][LIMBS * at..][..LIMBS], &list(eval));
             }
-            same(linear.evals[at].clone(), eval.clone());
+            same(&list(&linear.evals[at]), &list(eval));
         }
-        same(joins[1].0..joins[1].0 + DIGEST, linear.start.clone());
+        same(
+            &list(&(joins[1].0..joins[1].0 + DIGEST)),
+            &list(&linear.start),
+        );
         // The mask starts where the linear check ends, from what the zerocheck leaves.
-        same(linear.end.clone(), mask.start[0].clone());
-        same(zero.left.clone(), mask.start[1].clone());
+        same(&list(&linear.end), &list(&mask.start[0]));
+        same(&list(&zero.left), &list(&mask.start[1]));
         for (of, weight) in zero.weights.iter().zip(&mask.weights) {
-            same(of.clone(), weight.clone());
+            same(&list(of), &list(weight));
         }
         links
     }
@@ -297,14 +308,14 @@ impl Sumchecks {
         let bytes = |lanes: &[u64]| -> Vec<u8> {
             lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect()
         };
-        let mut pieces = Vec::new();
-        let mut join = |filled: &mut Rows, at: usize, message: &[Vec<u8>]| {
-            let (permutations, input, out) = sponge::rows_plain(&piece, &parts[at], message);
+        let (mut pieces, mut holders) = (Vec::new(), [Vec::new(), Vec::new()]);
+        let mut join = |at: usize, message: &[Vec<u8>]| {
+            let (permutations, held, out) = sponge::rows_kept(&piece, &parts[at], message);
             pieces.extend(permutations);
-            filled.put(runs.packed[at], [input]);
+            holders[at] = held;
             core::array::from_fn::<u64, DIGEST, _>(|lane| out[lane])
         };
-        let state = join(filled, 0, &[bytes(given.bound), bytes(given.headers[0])]);
+        let state = join(0, &[bytes(given.bound), bytes(given.headers[0])]);
         let zero = self.zerocheck().fill(
             &runs.zerocheck,
             filled,
@@ -326,7 +337,7 @@ impl Sumchecks {
             bytes(&point),
             bytes(&evals),
         ];
-        let state = join(filled, 1, &message);
+        let state = join(1, &message);
         let linear = self.lincheck().fill(
             &runs.lincheck,
             filled,
@@ -352,6 +363,8 @@ impl Sumchecks {
             },
         );
         filled.put_all(runs.pieces, &pieces);
+        filled.put_all(runs.held[0], &holders[0]);
+        filled.put_all(runs.held[1], &holders[1]);
         Ran {
             zerocheck: zero,
             lincheck: linear,
@@ -364,9 +377,9 @@ impl Sumchecks {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Words {
     /// What is bound before the zerocheck's header.
-    pub bound: Range<usize>,
+    pub bound: Vec<usize>,
     /// The zerocheck's header and the linear check's.
-    pub headers: [Range<usize>; 2],
+    pub headers: [Vec<usize>; 2],
     /// The zerocheck's.
     pub zerocheck: zerocheck::Words,
     /// The linear check's.

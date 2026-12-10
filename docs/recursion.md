@@ -1767,3 +1767,29 @@ words and the links come to.
 
 Next: the verifier dealt over a block and proven (a real merge of one payment), then two proofs in one
 circuit with the links' claims folded, then the block rule.
+
+### A merge of one payment-sized proof, proved (2026-12-10)
+
+`hidden`'s ignored test `the_verifiers_circuit_of_a_payments_size_is_proved` makes a hidden proof the size
+of a payment's at a payment's settings (192 bits, rate a sixteenth, first fold 5; 399 kB), fills the whole
+verifier's circuit dealt over a block, checks every link, proves the circuit and checks that proof.
+
+| Block | Circuit | Proved | Checked | Merge's proof |
+|---|---|---|---|---|
+| 2^9 instances of 2^21 bits | 2^30 bits | 4.3 s | 0.12 s | 472 kB |
+
+The first run came to 2^31 bits and 8.2 to 9.6 s at blocks of 2^8, 2^9 and 2^10. The circuit's own work
+is 986 million bits, but a circuit dealt over a block holds a copy of every kind in every instance, and
+the hashes with a message of their own shape each had a packing kind with one copy: the lead's first
+hash, 17 kB, was a kind of 2^19 bits, 268 million bits over 512 instances. Those messages are now held
+in the common holders of an element (`sponge::Kept`, `links_kept`, `rows_kept`), five lanes a copy, and
+the absorbing is links as before: the lead's two hashes and the sumchecks' two. The whole fits 2^30 again.
+
+Kinds with one or two copies that remain: the packing of a skip's 64 values (two copies of 2^16 bits),
+the last polynomial's (2^15), and small ones. They fit; they are the first place to look if the circuit
+grows.
+
+What this is not yet: the public words bound first, the headers and the linear check's target are free
+in the circuit, and the proof checked is of a stand-in circuit of a payment's size, not a payment's.
+The merge's proof is larger than the proof it checks, 472 kB against 399 kB: one merge saves nothing; the
+saving is a block carrying one proof for many payments.

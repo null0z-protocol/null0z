@@ -1091,7 +1091,7 @@ mod tests {
         };
         let bits = crate::skip::lagrange_weights(settling.wires[0], 64).to_vec();
         let weight = unpinned.weight(&at);
-        let told = unpinned.constants(&ConstantsClaim {
+        let sum_told = unpinned.constants(&ConstantsClaim {
             links,
             bits,
             value: Challenge::ZERO,
@@ -1102,7 +1102,7 @@ mod tests {
             .weighed(batch, &public, wiring.log_block(), weight)
             .expect("the links' weight");
         let summed = settling
-            .pinned(batch, &public, told, own)
+            .pinned(batch, &public, sum_told, own)
             .expect("the constants' sum");
         let light = clock.elapsed();
         assert!(
@@ -1112,7 +1112,7 @@ mod tests {
         );
         assert!(
             settling
-                .pinned(batch, &public, told + Challenge::ONE, own)
+                .pinned(batch, &public, sum_told + Challenge::ONE, own)
                 .is_none()
         );
         // The claims folded (here the one), and the wiring weighed at what is left.
@@ -1176,6 +1176,12 @@ mod tests {
         let claimed = 5 * shapes[0].len() + 5 * 64 + 320;
         let stated = run_from(0);
         let opening_header = run_from(8 * stated.len() + 8 * 5 * 10);
+        // The same headers from the parameters and the claims' widths alone.
+        let widths: Vec<usize> = shapes.iter().map(Vec::len).collect();
+        let worked =
+            crate::gadgets::read::headers(&pcs, &widths).expect("claims of the commitment");
+        assert_eq!(worked[0], stated[..stated.len() - claimed]);
+        assert_eq!(worked[1], opening_header);
         let read = Read::new(
             &pcs,
             &config.pcs,
@@ -1249,16 +1255,77 @@ mod tests {
             );
             assert_eq!(ran.sumchecks.lincheck.expected, limbs(settling.expected));
         };
-        let merge = Merge(alloc::vec![whole.clone()]);
+        let nodes: usize = std::env::var("FLOCK_NODES").map_or(1, |nodes| nodes.parse().unwrap());
+        let merge = Merge(alloc::vec![whole.clone(); if deal.is_some() { nodes } else { 1 }]);
         let great = merge.circuit();
         if let Some(log_block) = deal {
             let dealt = merge.dealt(log_block);
-            let (small, ran) = merge.witness_dealt(&dealt, &[given]);
+            let (small, ran) = merge.witness_dealt(&dealt, &alloc::vec![given; nodes]);
             closes(&ran[0]);
             let block = Batch::new(dealt.circuit(), dealt.log_block()).unwrap();
-            let wires = dealt
-                .wiring(merge.links(&great))
-                .pinned(&Merge::values(&[told(&settling)]));
+            // What who checks the top does of the merges under it: from each one's pins and what is carried of
+            // it, the top's pins, and the claims left of the shape's wiring, folded and weighed once.
+            use crate::gadgets::tree::{self, Carried, Merged, Shape};
+            let stated =
+                verifier::Stated::new(config, batch, &[shapes[0].len()]).expect("a statement");
+            assert_eq!(
+                stated.told(&headers[1], &settling).values(),
+                told(&settling).values()
+            );
+            let level = [Shape {
+                batch: *batch,
+                unpinned,
+                stated: &stated,
+            }];
+            let carried = Carried {
+                settling: settling.clone(),
+                weight,
+                constants: sum_told,
+            };
+            let under = |carried: &Carried| alloc::vec![Merged::Node(0, alloc::vec![Merged::Leaf(pins.to_vec())], carried.clone()); nodes];
+            let clock = std::time::Instant::now();
+            let mut left = alloc::vec![Default::default()];
+            let values =
+                tree::pins(&level, &under(&carried), &mut left).expect("merges of the shape");
+            let walked = clock.elapsed();
+            assert_eq!(values, Merge::values(&alloc::vec![told(&settling); nodes]));
+            let other = Carried {
+                weight: weight + Challenge::ONE,
+                ..carried.clone()
+            };
+            assert!(
+                tree::pins(&level, &under(&other), &mut alloc::vec![Default::default()]).is_none()
+            );
+            let folds = tree::fold(&level, &left, &mut challenger());
+            let clock = std::time::Instant::now();
+            assert!(tree::holds(&level, &left, &folds, &mut challenger()));
+            let rounds: Vec<_> = folds
+                .iter()
+                .flatten()
+                .flatten()
+                .map(|fold| &fold.rounds)
+                .collect();
+            std::eprintln!(
+                "TREE of {nodes} merges under a top: walked in {walked:?}, the shape's folds checked and its wiring weighed in {:?}; carried {} bytes a merge, the folds {} bytes",
+                clock.elapsed(),
+                postcard::to_allocvec(&(
+                    &settling.zerocheck.rest,
+                    &settling.slices,
+                    &settling.point,
+                    &settling.wires,
+                    [
+                        settling.alpha,
+                        settling.target,
+                        settling.expected,
+                        weight,
+                        sum_told
+                    ]
+                ))
+                .unwrap()
+                .len(),
+                postcard::to_allocvec(&rounds).unwrap().len()
+            );
+            let wires = dealt.wiring(merge.links(&great)).pinned(&values);
             assert_eq!(wires.broken(&block, small.z()), None);
             let clock = std::time::Instant::now();
             let merged =
@@ -1268,7 +1335,7 @@ mod tests {
             crate::verify_wired(config, &block, &public, &wires, &merged, &mut challenger())
                 .unwrap();
             std::eprintln!(
-                "MERGED A MERGE of 2^{} bits ({} bytes, settled in {settled:?}): 2^{} instances of 2^{} bits, proved in {proved:?}, checked in {:?}, {} bytes",
+                "MERGED {nodes} MERGES of 2^{} bits ({} bytes, settled in {settled:?}): 2^{} instances of 2^{} bits, proved in {proved:?}, checked in {:?}, {} bytes",
                 batch.log_n(),
                 postcard::to_allocvec(proof).unwrap().len(),
                 dealt.log_block(),
@@ -1480,6 +1547,12 @@ mod tests {
             .sum();
         let stated = run_from(0);
         let opening_header = run_from(8 * stated.len() + 8 * 5 * 10);
+        // The same headers from the parameters and the claims' widths alone.
+        let widths: Vec<usize> = shapes.iter().map(Vec::len).collect();
+        let worked =
+            crate::gadgets::read::headers(&pcs, &widths).expect("claims of the commitment");
+        assert_eq!(worked[0], stated[..stated.len() - claimed]);
+        assert_eq!(worked[1], opening_header);
         let read = Read::new(
             &pcs,
             &config.pcs,

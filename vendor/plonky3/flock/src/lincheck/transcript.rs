@@ -92,6 +92,12 @@ impl LincheckShape {
         }
     }
 
+    /// The shape with `unpinned` pinned by these constants ([`Wiring::pinned`]), the links not copied.
+    pub(crate) fn pinned(mut self, unpinned: &Wiring, constants: &[u64]) -> Self {
+        self.wiring = unpinned.digest_pinned(constants);
+        self
+    }
+
     /// Coordinates the public port weights draw: none without public words, else the skip and the region's.
     pub(crate) const fn port_coordinates(&self) -> usize {
         if self.ports.is_empty() {

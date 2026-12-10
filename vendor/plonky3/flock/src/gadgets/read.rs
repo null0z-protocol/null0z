@@ -4,8 +4,11 @@
 use alloc::vec::Vec;
 
 use p3_binary_field::{Poly64, Poly320};
-use p3_binary_pcs::whir::CommitmentParams;
 use p3_binary_pcs::whir::preset::keccak320::{OpeningProof, WitnessCommitment};
+use p3_binary_pcs::whir::{CommitmentParams, WeightedOpening};
+use p3_challenger::CanObserve;
+use p3_field::PrimeCharacteristicRing;
+use p3_multilinear_util::point::Point;
 use p3_sumcheck::SumcheckData;
 use p3_whir::pcs::proof::QueryOpenings;
 
@@ -16,6 +19,33 @@ use super::opening::{self, Last, Round};
 use super::paths;
 use super::query::Shape;
 use super::rounds::LIMBS;
+
+/// The words a transcript is given to bind, kept.
+struct Bound(Vec<u64>);
+
+impl CanObserve<Poly64> for Bound {
+    fn observe(&mut self, word: Poly64) {
+        self.0.push(word.to_bits());
+    }
+}
+
+/// The words an opening binds before its claims and before its folds, which the lead's circuit takes
+/// ([`Lead`](super::lead::Lead)'s headers): the same for every proof of the commitment's parameters and of
+/// claims of these many coordinates, so who checks a merge works them out with no proof in hand.
+#[must_use]
+pub fn headers(commitment: &WitnessCommitment, claims: &[usize]) -> Option<[Vec<u64>; 2]> {
+    let openings: Vec<WeightedOpening<Poly320>> = (claims.iter())
+        .map(|&coordinates| WeightedOpening {
+            high: Point::new(alloc::vec![Poly320::ZERO; coordinates]),
+            low_weights: alloc::vec![Poly320::ZERO; 64],
+        })
+        .collect();
+    let (mut reduction, mut opening) = (Bound(Vec::new()), Bound(Vec::new()));
+    commitment
+        .headers(&openings, &mut reduction, &mut opening)
+        .ok()?;
+    Some([reduction.0, opening.0])
+}
 
 /// A step's rows as the proof shows them: whether they are words, each row's values, and the shared proof's
 /// siblings.

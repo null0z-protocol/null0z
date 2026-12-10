@@ -22,7 +22,7 @@ use super::joined::{self, Dealt, Opening};
 use super::layout::{Layout, Rows};
 use super::lead::{self, Lead};
 use super::merkle::DIGEST;
-use super::read::Read;
+use super::read::{self, Read};
 use super::rounds::LIMBS;
 use super::sumchecks::{self, Sumchecks};
 use p3_binary_field::Poly64;
@@ -30,7 +30,11 @@ use p3_binary_field::Poly64;
 use crate::Witness;
 use crate::circuit::Circuit;
 use crate::lincheck::Settling;
+use crate::ports::PublicPorts;
 use crate::wiring::Link;
+use crate::{Batch, FlockChallenger, FlockConfig, zerocheck};
+use p3_binary_pcs::whir::preset::keccak320;
+use p3_keccak::Shake256Hash;
 
 /// The claims a hidden proof opens.
 const CLAIMS: usize = 3;
@@ -408,6 +412,56 @@ pub struct Told<'a> {
     pub headers: [&'a [u64]; 4],
     /// The linear check's settling, as the merge's maker gives it out.
     pub settling: &'a Settling,
+}
+
+/// What a proof's transcript binds that its circuit and the parameters fix: who checks a merge works it out
+/// with no proof in hand.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stated {
+    /// The words bound first, without the commitment's root.
+    pub bound: Vec<u64>,
+    /// The zerocheck's header, the reduction's and the opening's; the linear check's is each proof's own, as
+    /// its links' constants are.
+    pub headers: [Vec<u64>; 3],
+}
+
+impl Stated {
+    /// Of a proof of `batch` with no public words that opens claims of `claims` coordinates each.
+    #[must_use]
+    pub fn new(config: &FlockConfig, batch: &Batch<'_>, claims: &[usize]) -> Option<Self> {
+        // The commitment is bound under words of its own before its root: any root shows them.
+        let mut bound = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
+        PublicPorts::default().bind(batch, &mut bound).ok()?;
+        let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, claims.len()).ok()?;
+        pcs.observe(
+            &p3_symmetric::MerkleCap::new(alloc::vec![[0; DIGEST]]),
+            &mut bound,
+        );
+        let bytes = bound.inner().buffers().0;
+        let lanes = bytes
+            .chunks_exact(8)
+            .map(|lane| u64::from_le_bytes(lane.try_into().expect("eight bytes")));
+        let bound: Vec<u64> = lanes.take((bytes.len() / 8).checked_sub(DIGEST)?).collect();
+        let [reduction, opening] = read::headers(&pcs, claims)?;
+        let headers = [
+            zerocheck::header(batch, config.pow_bits),
+            reduction,
+            opening,
+        ];
+        Some(Self { bound, headers })
+    }
+
+    /// What is told of a proof whose linear check's header is `linear` (`lincheck::header`) and settling
+    /// this.
+    #[must_use]
+    pub fn told<'a>(&'a self, linear: &'a [u64], settling: &'a Settling) -> Told<'a> {
+        let [zero, reduction, opening] = &self.headers;
+        Told {
+            bound: &self.bound,
+            headers: [zero, linear, reduction, opening],
+            settling,
+        }
+    }
 }
 
 impl Told<'_> {

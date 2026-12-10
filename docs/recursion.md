@@ -1928,3 +1928,40 @@ wiring is weighed at what is left, twice, in **113 ms, once for every node of th
 Still to build: the function that walks a whole tree with these (the nodes' statements worked out from the
 transactions upward), a tree of several nodes run through it, and the block rule. A tree's shapes: the
 leaves' merge, then one shape a level until the sizes repeat, each with its own fold.
+
+### A tree walked by its checker (2026-12-10)
+
+**A proof's statement with no proof in hand.** What a merge's pins hold a child's free words to is now
+worked out from the child's circuit and the parameters alone (`verifier::Stated`): the words bound first
+(the statement's, and the commitment's own before its root), the zerocheck's header, and the opening's
+two headers (`read::headers`, through three small additions to the fork: `deferred_header`,
+`batching_header`, `BitCommitment::headers`). The opening's second header turned out to be two: the
+opening's and the first fold's batching draw's. The linear check's header is each proof's own
+(`lincheck::header_pinned`, from the shape's digest and the pins' values). Both verifier tests hold these
+against the bytes the real verifier bound.
+
+**The walk** (`gadgets::tree`). `tree::pins` takes the merges under a top as a tree (`Merged::Leaf` with
+the values its statement gives, `Merged::Node` with its shape, what it merges and what is carried of it:
+its settling and the two sums told), settles each node lightly, and returns the top's pins; the claims left
+are folded by the maker (`tree::fold`) and checked once a shape (`tree::holds`). The top's proof is then
+checked whole with those pins.
+
+Run at size (`FLOCK_NODES=2 FLOCK_AGAIN=9`): two merges of a payment-sized proof under one top.
+
+| | |
+|---|---|
+| The top: two merges merged | 2^31 bits, proved in 8.4 s, checked in 0.20 s, 492 kB |
+| The walk of the two merges under it | 6.2 ms |
+| The shape's folds checked and its wiring weighed | 119 ms, once |
+| Carried of a merge | 6.7 kB (its settling and two elements) |
+| The folds' rounds | 7.0 kB a shape |
+
+A wrong weight told is refused by the walk. The pins the walk returns are the ones the top was proved
+under, so nothing of the two merges' proofs is read by who checks.
+
+Carried is 6.7 kB a node where the plan said 4.8: a payment costs a block its own settling and about one
+merge's, about 13 kB, so 300 payments are about 4 MB and a 20 MB block holds about 1,500.
+
+Not done: the leaves here are still the stand-in proof with its values given (a payment's own statement
+and settling, with its links, are not walked); the shapes of a deep tree (one a level until sizes repeat)
+are not listed; the block rule.

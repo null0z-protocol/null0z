@@ -18,7 +18,8 @@ use crate::fold::BitChallengeField;
 use crate::packing::{Coordinates, PackedWords};
 use crate::whir::{
     BinaryWhirDomain, BinaryWhirProfile, BooleanWhirData, BooleanWhirDeferredProof, BooleanWhirPcs,
-    BooleanWhirProver, CommitmentError, ProfileError, WeightedClaim, recommended_cap_height,
+    BooleanWhirProver, CommitmentError, ProfileError, WeightedClaim, WeightedOpening,
+    recommended_cap_height,
 };
 
 /// Bits of one packed word, as a base-two logarithm.
@@ -331,6 +332,21 @@ where
         Ok(self
             .inner
             .verify_weighted_deferred(commitment, claims, proof, challenger)?)
+    }
+
+    /// What an opening of claims at `openings` binds before the claims and before its folds, kept in
+    /// `reduction` and `opening`: the same for every proof of these parameters and shapes.
+    ///
+    /// # Errors
+    ///
+    /// A refused opening.
+    pub fn headers(
+        &self,
+        openings: &[WeightedOpening<EF>],
+        reduction: &mut impl CanObserve<F>,
+        opening: &mut impl CanObserve<F>,
+    ) -> Result<(), CommitmentError> {
+        Ok(self.inner.headers(openings.iter(), reduction, opening)?)
     }
 
     /// Refuse more claims than were certified, or a point that does not name the kept coordinates, before the transcript moves.

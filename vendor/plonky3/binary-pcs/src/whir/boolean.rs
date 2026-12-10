@@ -638,6 +638,33 @@ where
         self.verify_claims(commitment, &batch, &readings, proof, challenger)
     }
 
+    /// What a deferred opening of claims at `openings` binds before the claims (`reduction`) and before its
+    /// folds (`opening`): fixed by the parameters and the claims' shapes, for who replays the transcript in a
+    /// circuit.
+    ///
+    /// # Errors
+    ///
+    /// A refused opening.
+    pub fn headers<'a>(
+        &self,
+        openings: impl ExactSizeIterator<Item = &'a WeightedOpening<EF>>,
+        reduction: &mut impl CanObserve<F>,
+        opening: &mut impl CanObserve<F>,
+    ) -> Result<(), BooleanWhirError>
+    where
+        EF: 'a,
+    {
+        self.weighted_claims(openings)?.deferred_header(reduction);
+        p3_whir::WhirShape::new(&*self.inner, 0)
+            .domain_separator::<F, EF>()
+            .seed(opening);
+        // The first fold's batching draw names itself too, before anything of the proof is read.
+        let strategy = <SuffixProver<F, EF> as Layout<F, EF>>::strategy();
+        let shapes = [TableShape::new(self.inner.num_variables(), 1)];
+        p3_sumcheck::layout::Verifier::<F, EF>::new(&shapes, strategy).batching_header(opening);
+        Ok(())
+    }
+
     /// Every weighted claim's reduction, gathered into one batch.
     fn weighted_claims<'a>(
         &self,

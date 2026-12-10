@@ -41,6 +41,19 @@ pub fn header(
     transcript::LincheckShape::new(batch, public, wiring).header()
 }
 
+/// [`header`] of `unpinned` pinned by these constants (`Wiring::pinned`), the links not copied.
+#[must_use]
+pub fn header_pinned(
+    batch: &crate::Batch<'_>,
+    public: &crate::ports::PublicPorts,
+    unpinned: &crate::wiring::Wiring,
+    constants: &[u64],
+) -> alloc::vec::Vec<u64> {
+    transcript::LincheckShape::new(batch, public, unpinned)
+        .pinned(unpinned, constants)
+        .header()
+}
+
 use crate::point::{QuirkyClaim, QuirkyPoint};
 use crate::ports::PortsError;
 use crate::skip::{K_SKIP, interpolate};

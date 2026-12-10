@@ -254,6 +254,14 @@ where
     F: TranscriptField + TowerLevel,
     EF: BitCoordinates + ExtensionField<F>,
 {
+    /// What a deferred batch's transcript binds before its claims: for who replays the transcript in a
+    /// circuit and must know these words without a proof in hand.
+    pub fn deferred_header(&self, bound: &mut impl p3_challenger::CanObserve<F>) {
+        self.deferred_shape()
+            .domain_separator::<F, EF>()
+            .seed(bound);
+    }
+
     /// Each claim's second stage, over the challenges the batch drew.
     fn batches(&self, draws: &ClaimsDraws<EF>) -> Vec<BitRingSwitchBatch<'_, F, EF>> {
         self.reductions

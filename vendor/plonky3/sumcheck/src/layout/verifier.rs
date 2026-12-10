@@ -334,6 +334,17 @@ impl<F: Field, EF: ExtensionField<F>> Verifier<F, EF> {
         verifier_batching_challenge::<Ch, F, EF>(challenger, &shape)
     }
 
+    /// What [`Self::batching_challenge`] binds before its draw: for who replays the draw in a circuit and
+    /// must know these words without a proof in hand.
+    pub fn batching_header(&self, bound: &mut impl p3_challenger::CanObserve<F>)
+    where
+        F: TranscriptField,
+    {
+        BatchingShape::new(self.binding(), self.num_claims(), self.virtual_claims.len())
+            .domain_separator::<F, EF>()
+            .seed(bound);
+    }
+
     /// Returns the layout geometry every claim of this run is bound against.
     ///
     /// The prover derives the same numbers from its own configuration.

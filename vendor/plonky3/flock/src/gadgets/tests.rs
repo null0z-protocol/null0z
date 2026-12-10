@@ -4888,3 +4888,178 @@ fn the_reductions_weight_at_a_spends_size_is_proved() {
         "SWITCH an instance's bits and products, and the links {size:?}; proved {proved:?}, checked {checked:?}"
     );
 }
+
+/// The shapes of the claims of a payment's opening (`hidden`'s test of them): the linear check's, every
+/// coordinate free, and the two on the mask's region.
+fn payment_claims() -> Vec<Vec<super::claims::Fixed>> {
+    let region = [
+        (8, Some(false)),
+        (5, None),
+        (1, Some(false)),
+        (7, None),
+        (1, Some(true)),
+    ];
+    let region: Vec<_> = (region.iter())
+        .flat_map(|&(count, fixed)| vec![fixed; count])
+        .collect();
+    vec![vec![None; 22], region.clone(), region]
+}
+
+#[test]
+fn several_claims_weigh_as_the_verifier_weighs_them() {
+    // Invariant: the weight and the sum are the claims' own by the powers of `lambda`, a claim's weight the
+    // rows of its whole equality element, fixed coordinates and all, by `eq` of the batching point.
+    use p3_binary_field::{Poly64, Poly320};
+    use p3_field::PrimeCharacteristicRing;
+    use p3_multilinear_util::poly::Poly;
+    use p3_sumcheck::ring_switch::bits::BitTensor;
+
+    use super::claims;
+    use super::layout::{Layout, Rows};
+    use super::switch;
+    use crate::wiring::Link;
+    use crate::{Batch, Wiring};
+
+    let mut rng = SmallRng::seed_from_u64(0xC1A1);
+    let limbs = |element: Poly320| element.coefficients().map(Poly64::to_bits);
+    let mut random = |n: usize| -> Vec<Poly320> {
+        (0..n)
+            .map(|_| Poly320::new(rng.random::<[u64; 5]>().map(Poly64::new)))
+            .collect()
+    };
+    let (no, yes) = (Some(false), Some(true));
+    let shapes = vec![
+        vec![None; 5],
+        vec![no, None, no, None, yes],
+        vec![no, yes, None, None, None],
+    ];
+    let (folding, batching, lambda) = (random(5), random(switch::BATCH), random(1)[0]);
+    let eq = Poly::new_from_point(&batching, Poly320::ONE);
+    let (mut points, mut sents, mut lows) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut weight, mut sum, mut power) = (Poly320::ZERO, Poly320::ZERO, Poly320::ONE);
+    for shape in &shapes {
+        let mut point = random(5);
+        for (at, fixed) in shape.iter().enumerate() {
+            if let Some(bit) = fixed {
+                point[at] = if *bit { Poly320::ONE } else { Poly320::ZERO };
+            }
+        }
+        let mut element = BitTensor::<Poly320, Poly320>::one();
+        (point.iter().zip(&folding)).for_each(|(&a, &b)| element.mul_equality_factor(a, b));
+        let own: Poly320 = (element.rows().iter().zip(eq.as_slice()))
+            .map(|(&row, &by)| by * row)
+            .sum();
+        let sent: Vec<u64> = random(64).iter().flat_map(|&x| limbs(x)).collect();
+        let part: Poly320 = (sent.iter().zip(eq.as_slice()))
+            .map(|(&row, &by)| by * Poly64::new(row))
+            .sum();
+        (weight, sum) = (weight + power * own, sum + power * part);
+        power *= lambda;
+        points.push(point.iter().map(|&x| limbs(x)).collect::<Vec<_>>());
+        sents.push(sent);
+        lows.push(random(64).iter().map(|&x| limbs(x)).collect::<Vec<_>>());
+    }
+    let each = |of: &[Poly320]| of.iter().map(|&x| limbs(x)).collect::<Vec<_>>();
+    let given: Vec<claims::Given<'_>> = (0..3)
+        .map(|i| (&points[i][..], &sents[i][..], &lows[i][..]))
+        .collect();
+    let made = claims::rows(
+        &shapes,
+        &given,
+        &each(&folding),
+        &each(&batching),
+        limbs(lambda),
+    );
+    assert_eq!((made.weight, made.sum), (limbs(weight), limbs(sum)));
+
+    let mut layout = Layout::default();
+    let runs = claims::take(&mut layout, &shapes);
+    let circuit = layout.circuit();
+    let parts = claims::parts(&layout, &circuit, &runs);
+    let (words, links) = (
+        claims::words_at(&parts, &shapes),
+        claims::links_at(&parts, 0, &shapes),
+    );
+    let mut rows = Rows::default();
+    claims::put(&mut rows, &runs, made);
+    let witness = layout.witness(&circuit, &rows);
+    let batch = Batch::new(&circuit, 0).unwrap();
+    // The links hold with the weight and the sum fixed at the verifier's, and with another of either do not.
+    let ends = [
+        (words.weight.clone(), limbs(weight)),
+        (words.sum.clone(), limbs(sum)),
+    ];
+    for wrong in [None, Some(0), Some(1)] {
+        let mut all = links.clone();
+        for (end, (at, value)) in ends.iter().enumerate() {
+            let flip = |limb: usize| u64::from(wrong == Some(end) && limb == 3) << 9;
+            all.extend(
+                (at.clone().zip(value).enumerate())
+                    .map(|(limb, (word, &value))| Link::fixed((0, word), value ^ flip(limb))),
+            );
+        }
+        let broken = Wiring::new(0, all).broken(&batch, witness.z());
+        assert_eq!(broken.is_none(), wrong.is_none(), "{wrong:?}");
+    }
+}
+
+/// The three claims of a payment's opening through the reduction, dealt over a block and proved: what the
+/// reduction is in a merge of a real payment's proof.
+#[test]
+#[ignore = "a gigabit; run alone"]
+fn a_payments_three_claims_are_weighed_and_proved() {
+    use p3_keccak::Shake256Hash;
+
+    use super::claims;
+    use super::layout::{Layout, Rows};
+    use super::switch;
+    use crate::ports::PublicPorts;
+    use crate::{Batch, FlockChallenger, FlockConfig};
+
+    let mut rng = SmallRng::seed_from_u64(0xC1A2);
+    let (shapes, log_block) = (payment_claims(), 11);
+    let mut random = |n: usize| -> Vec<[u64; 5]> { (0..n).map(|_| rng.random()).collect() };
+    let (folding, batching, lambda) = (random(22), random(switch::BATCH), random(1)[0]);
+    let all: Vec<(Vec<[u64; 5]>, Vec<u64>, Vec<[u64; 5]>)> = (0..3)
+        .map(|_| {
+            (
+                random(22),
+                random(64).into_iter().flatten().collect(),
+                random(64),
+            )
+        })
+        .collect();
+    let given: Vec<claims::Given<'_>> = all
+        .iter()
+        .map(|(point, sent, low)| (&point[..], &sent[..], &low[..]))
+        .collect();
+    let made = claims::rows(&shapes, &given, &folding, &batching, lambda);
+    let mut layout = Layout::default();
+    let runs = claims::take(&mut layout, &shapes);
+    let circuit = layout.circuit();
+    let links = claims::links_at(&claims::parts(&layout, &circuit, &runs), 0, &shapes);
+    let dealt = layout.deal(log_block);
+    let mut rows = Rows::default();
+    claims::put(&mut rows, &runs, made);
+    let witness = dealt.witness(&rows);
+    let wiring = dealt.wiring(links);
+    let block = Batch::new(dealt.circuit(), dealt.log_block()).unwrap();
+    assert_eq!(wiring.broken(&block, witness.z()), None);
+    let (config, public) = (FlockConfig::default(), PublicPorts::default());
+    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
+    let size = (
+        layout.kinds(),
+        dealt.circuit().k_log(),
+        dealt.circuit().num_ands(),
+        wiring.links().len(),
+    );
+    let clock = std::time::Instant::now();
+    let proof =
+        crate::prove_wired(&config, &block, &public, &wiring, witness, &mut sponge()).unwrap();
+    let proved = clock.elapsed();
+    crate::verify_wired(&config, &block, &public, &wiring, &proof, &mut sponge()).unwrap();
+    let checked = clock.elapsed() - proved;
+    std::eprintln!(
+        "CLAIMS kinds, an instance's bits and products, and the links {size:?}; proved {proved:?}, checked {checked:?}"
+    );
+}

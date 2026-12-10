@@ -1556,3 +1556,24 @@ merger's work. A rate of a sixteenth gives 100 million bits more room for 1.3 s 
 Order of building: the reduction for several claims with fixed coordinates, measured on a real opening
 of three claims shaped as above; then the three sumchecks on the shared layout, each run against a real
 payment's proof; then the transcript between them.
+
+### The reduction for three claims, built and measured (2026-12-09)
+
+`gadgets/claims.rs` runs several claims through the reduction as the verifier does: one folding point and
+one batching point, each claim's weight on its free coordinates alone, a product for each fixed one, and
+the weights and sums added by the powers of one challenge. Its small test checks the weight and the sum
+against the verifier's own tensor arithmetic, fixed coordinates included, and that another weight or sum
+breaks a link.
+
+At a payment's shapes (22 free; and twice 12 free with 10 fixed), dealt over 2^11 instances:
+
+| | products in `GF(2^64)` | squares turned | proved alone | checked |
+|---|---|---|---|---|
+| one claim, as before | about 185,600 | 1,080 | | |
+| three claims | 390,341 | 2,240 | 0.89 s | 0.05 s |
+
+So the two extra claims add about 204,700 products and 1,160 squares: about 229 million bits, not the 188
+million counted. The whole verifier then counts to about 1,070 million of the 1,074 million bits the
+circuit has at a rate of an eighth. That is no margin. Provisional decision: the merge stays at an eighth
+until the joined circuit is measured with three claims; if it passes 2^30 the payments' rate goes to a
+sixteenth, which measured 100 million bits smaller for 1.3 s more merging.

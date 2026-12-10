@@ -8,6 +8,7 @@ pub mod balance;
 pub mod blake2s;
 pub mod blake3;
 pub mod blind;
+pub mod claims;
 pub mod closing;
 pub mod combine;
 pub mod draws;

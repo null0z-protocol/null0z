@@ -1,5 +1,5 @@
 //! The node program (spec: "Network", "Consensus"):
-//! `node <directory> <address to listen on> [--archive] [--merge] [--mine <file> [--threads <number>]] [peer]...`.
+//! `node <directory> <address to listen on> [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With
@@ -8,16 +8,18 @@
 //! with. What it prints is a log, each line with the time (UTC) and what the line is about, and every ten seconds a mining node says how fast it mines and where the chain is.
 //! With `--archive` it keeps every block for good. With `--merge` a mining node also merges the waiting payments, for its blocks to carry one proof in place of
 //! theirs (`docs/block.md`): every core for about 16 seconds a payment, and gigabytes of memory; and a node
-//! that keeps every block merges the old ones and deletes their proofs. A shielded
+//! that keeps every block merges the old ones and deletes their proofs. With `--mergers` the merging is done by
+//! the machines at those addresses, each running `merger`, a job each at a time. A shielded
 //! transaction is taken if its spend proof checks (`proof::checks`): the whole spend, its signature included.
 
 use keys::Address;
 use node::Node;
 use std::fs;
-use std::io::{self, ErrorKind, IsTerminal};
-use std::net::TcpListener;
+use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tx::Proved;
@@ -26,13 +28,21 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(dir), Some(at)) = (args.next(), args.next()) else {
         eprintln!(
-            "usage: node <directory> <address to listen on> [--archive] [--merge] [--mine <file> [--threads <number>]] [peer]..."
+            "usage: node <directory> <address to listen on> [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]..."
         );
         return Err(ErrorKind::InvalidInput.into());
     };
     let mut rest: Vec<String> = args.collect();
     let mut flag = |flag: &str| rest.first().is_some_and(|first| first == flag).then(|| rest.remove(0)).is_some();
     let (archive, merging) = (flag("--archive"), flag("--merge"));
+    // The machines that merge for this one, if any: each does one job at a time.
+    let mergers = rest.first().is_some_and(|flag| flag == "--mergers").then(|| rest.drain(..2).nth(1)).flatten();
+    let mergers: Vec<String> = mergers.iter().flat_map(|list| list.split(',')).map(String::from).collect();
+    let (free, freed) = (Mutex::new(mergers.clone()), Condvar::new());
+    let ask = |job: &[u8]| ask(&free, &freed, job);
+    let merge = |paid: &[tx::Paid<'_>]| {
+        if mergers.is_empty() { proof::merge::merged(paid) } else { proof::merge::merged_by(paid, &ask) }
+    };
     let (file, threads, peers) = match &rest[..] {
         [mine, file, flag, threads, peers @ ..] if mine == "--mine" && flag == "--threads" => {
             (Some(file), threads.parse().map_err(|_| ErrorKind::InvalidInput)?, peers)
@@ -68,25 +78,8 @@ fn main() -> io::Result<()> {
             });
         }
         if merging {
-            // What waits for the next block first; then, on a node that keeps every block, the old blocks.
             let (node, mining) = (&node, miner.is_some());
-            scope.spawn(move || {
-                loop {
-                    let waiting = if mining { node.merge(proof::merge::merged) } else { 0 };
-                    let old = if waiting == 0 && archive { node.merge_old(proof::merge::merged) } else { Ok(None) };
-                    match (waiting, old) {
-                        (0, Ok(None)) => thread::sleep(RATE),
-                        (0, Ok(Some(height))) => {
-                            say("merge", &format!("block {height}: a merge stands for its proofs"));
-                        }
-                        (0, Err(e)) => {
-                            say("merge", &format!("the disk failed: {e}"));
-                            thread::sleep(RATE);
-                        }
-                        (merged, _) => say("miner", &format!("merged {merged} payments for the next block")),
-                    }
-                }
-            });
+            scope.spawn(move || merges(node, mining, archive, merge));
         }
         if let Some(miner) = &miner {
             for thread in 0..threads {
@@ -146,6 +139,67 @@ const COLOURS: [(&str, u8); 4] = [
 ];
 
 /// Prints one line of the log: the time of day (UTC), what it is about and the text.
+/// Merges for ever: what waits for the next block first, if the node mines; then, if it keeps every block, the
+/// old blocks.
+fn merges<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync>(
+    node: &Node<W, P>,
+    mining: bool,
+    archive: bool,
+    merge: impl Fn(&[tx::Paid<'_>]) -> Option<Vec<u8>> + Copy,
+) {
+    loop {
+        let waiting = if mining { node.merge(merge) } else { 0 };
+        let old = if waiting == 0 && archive { node.merge_old(merge) } else { Ok(None) };
+        match (waiting, old) {
+            (0, Ok(None)) => thread::sleep(RATE),
+            (0, Ok(Some(height))) => say("merge", &format!("block {height}: a merge stands for its proofs")),
+            (0, Err(e)) => {
+                say("merge", &format!("the disk failed: {e}"));
+                thread::sleep(RATE);
+            }
+            (merged, _) => say("miner", &format!("merged {merged} payments for the next block")),
+        }
+    }
+}
+
+/// Takes a job to the first of the mergers `free` that has none, waiting for one, and brings its part back.
+fn ask(free: &Mutex<Vec<String>>, freed: &Condvar, job: &[u8]) -> Option<Vec<u8>> {
+    let mut waiting = free.lock().unwrap_or_else(PoisonError::into_inner);
+    let merger = loop {
+        match waiting.pop() {
+            Some(merger) => break merger,
+            None => waiting = freed.wait(waiting).unwrap_or_else(PoisonError::into_inner),
+        }
+    };
+    drop(waiting);
+    let part = asked(&merger, job);
+    if let Err(e) = &part {
+        say("merge", &format!("{merger}: {e}"));
+    }
+    free.lock().unwrap_or_else(PoisonError::into_inner).push(merger);
+    freed.notify_one();
+    part.ok()
+}
+
+/// Sends a merger its job and takes the part it answers with: four bytes of length before each.
+fn asked(merger: &str, job: &[u8]) -> io::Result<Vec<u8>> {
+    let mut link = TcpStream::connect(merger)?;
+    link.set_read_timeout(Some(MERGED))?;
+    let len = u32::try_from(job.len()).map_err(|_| ErrorKind::InvalidInput)?;
+    link.write_all(&[&len.to_le_bytes()[..], job].concat())?;
+    let mut len = [0; 4];
+    link.read_exact(&mut len)?;
+    let len = Some(u32::from_le_bytes(len)).filter(|len| (1..=PART).contains(len)).ok_or(ErrorKind::InvalidData)?;
+    let mut part = vec![0; len as usize];
+    link.read_exact(&mut part)?;
+    Ok(part)
+}
+
+/// How long a merger has for a job: minutes on a slow machine.
+const MERGED: Duration = Duration::from_secs(600);
+/// The longest part taken from a merger: a proof of half a megabyte and what it carries, with room.
+const PART: u32 = 1 << 25;
+
 fn say(about: &str, text: &str) {
     let day = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs() % 86_400);
     let colour = COLOURS.iter().find(|(name, _)| *name == about).filter(|_| io::stdout().is_terminal());

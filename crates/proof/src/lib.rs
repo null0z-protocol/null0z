@@ -310,7 +310,40 @@ mod tests {
         assert!(merge::merged(&paid(&txs[..1], 0)).is_none(), "one payment keeps its proof");
         let made = time.elapsed();
         let time = Instant::now();
-        let tree = merge::merged(&paid(&txs, 0)).expect("payments to merge");
+        // With `MERGE_BY` set the merge is cut into jobs as for many machines: done here one at a time, or by
+        // the `merger` programs at the addresses it lists, a job each at a time.
+        let mergers = std::env::var("MERGE_BY").unwrap_or_default();
+        let free = std::sync::Mutex::new(mergers.split(',').filter(|at| at.contains(':')).collect::<Vec<_>>());
+        let jobs = std::sync::Mutex::new(0);
+        let sent = |at: &str, job: &[u8]| {
+            use std::io::{Read, Write};
+            let (mut link, mut len) = (std::net::TcpStream::connect(at).ok()?, [0; 4]);
+            link.write_all(&[&u32::try_from(job.len()).ok()?.to_le_bytes()[..], job].concat()).ok()?;
+            link.read_exact(&mut len).ok()?;
+            let mut part = vec![0; u32::from_le_bytes(len) as usize];
+            link.read_exact(&mut part).ok().map(|()| part)
+        };
+        let work = |job: &[u8]| {
+            if mergers.is_empty() || !mergers.contains(':') {
+                let mut jobs = jobs.lock().unwrap();
+                *jobs += 1;
+                return merge::work(job);
+            }
+            *jobs.lock().unwrap() += 1;
+            let at = loop {
+                match free.lock().unwrap().pop() {
+                    Some(at) => break at,
+                    None => std::thread::sleep(std::time::Duration::from_millis(100)),
+                }
+            };
+            let part = sent(at, job);
+            free.lock().unwrap().push(at);
+            part
+        };
+        let by = std::env::var("MERGE_BY").is_ok();
+        let tree = if by { merge::merged_by(&paid(&txs, 0), &work) } else { merge::merged(&paid(&txs, 0)) };
+        let tree = tree.expect("payments to merge");
+        eprintln!("jobs: {}", jobs.lock().unwrap());
         let merging = time.elapsed();
         // Who checks holds the transactions without their proofs.
         let bytes: usize = txs.iter().map(|tx| tx.proof.len()).sum();
@@ -331,6 +364,12 @@ mod tests {
         assert!(!merge::checks(&paid(&txs, 0), &tree[..tree.len() - 1]));
         txs[0].fee += 1;
         assert!(!merge::checks(&paid(&txs, 0), &tree));
+    }
+
+    #[test]
+    fn a_job_that_is_not_one_is_no_work() {
+        assert!(merge::work(&[]).is_none() && merge::work(&[9; 40]).is_none());
+        assert!(merge::merged_by(&[], &|_| unreachable!("nothing to merge")).is_none());
     }
 
     /// The other shapes a transaction may have. Minutes of work, so run when asked for.

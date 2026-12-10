@@ -99,6 +99,23 @@ nearly all of it proving, against a block every 300 s. So one PC merges under tw
 the limit of 8 is about two minutes. 300 payments need about 16 such PCs merging pairs side by side, and
 nothing yet passes work between them.
 
+## Many machines
+
+A merge is a tree, so its pieces can be made on different machines and the miner only puts them together.
+
+- `merger <address>` is a program that does one job at a time for whoever reaches it: every core and
+  several gigabytes for about 18 s a job. The link is in the clear and anyone who reaches the address can
+  make it work, so it listens on a network of the miner's own.
+- `node ... --merge --mergers <address>,<address>,...` cuts each merge into jobs: the payments in twos,
+  then the merges in twos, a round at a time, each round's jobs handed out at once (`merge::merged_by`). A
+  job carries two payments with their proofs, or the two parts under it; the answer is a part: a proof and
+  what it carries, about 0.5 MB.
+- The finished merge is checked before it is used, so a merger that answers wrongly or not at all costs
+  that merge and nothing else: the block is mined with its proofs.
+- Rounds for a full block (64 leaves): six. With one job taking about 18 s, 32 machines would take about
+  2 minutes and 8 machines about 3 (ten job-times). **Worked out, not run**: tried only on one PC, where
+  two mergers share the same cores and are slower together than one.
+
 ## Not decided or not built
 
 - Many machines merging for one miner, and any market in which others make merges for a miner.

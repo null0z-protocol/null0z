@@ -2197,3 +2197,18 @@ A payment of 4 or 16 notes is proved in about 10 s (a payment of 2 in 6 s) and m
 Each shape in a block costs its own top proof of about 490 kB, so a block of all three shapes is about 1 MB
 more than one of a single shape. Each merger is several gigabytes while it is held; all three at once was
 not measured.
+
+### Many machines (2026-12-10, night)
+
+A merge is cut into jobs (`merge::merged_by`, `merge::work`): the leaves in twos, then the merges in twos,
+each round's jobs at once; a part made once serves its twins. A `merger` program does jobs over TCP and the
+node hands them out with `--mergers`.
+
+- Five real payments cut into six jobs and done one at a time here: the same merge (579 kB), checked.
+- The same through two `merger` programs on this PC, jobs two at a time: the same merge, checked. 153 s
+  against 94 s for one process: two provers on the same cores, each job 45 s in place of 18 s. So one PC
+  shows the jobs and the links work and says nothing of the gain.
+- Live on the test network: the node gave a waiting pair, then block 79's pair, to a merger, and stored
+  the merge.
+
+A job is 0.4 to 1.1 MB out and 0.5 MB back. Not run: more than one machine.

@@ -50,6 +50,8 @@ node chain 127.0.0.1:18444 --mine my.addr
 node chain 127.0.0.1:18444 --mine my.addr --threads 4
 node chain 127.0.0.1:18444 --merge --mine my.addr
 node chain 127.0.0.1:18444 --archive --merge
+merger 192.168.1.21:18500
+node chain 127.0.0.1:18444 --merge --mergers 192.168.1.21:18500,192.168.1.22:18500 --mine my.addr
 node chain2 127.0.0.1:18445 127.0.0.1:18444
 ```
 
@@ -61,7 +63,9 @@ next block (`docs/block.md`): it takes every core for about 16 seconds a payment
 is off unless asked for. `--archive`, first of all, keeps every block for good, so new nodes can check the chain from
 its first block; with `--merge` it also merges the payments of old blocks, one block at a time, and deletes
 the proofs the merges stand for: about a tenth of the storage. Tried live 2026-12-10: two payments in one block, merged by the first node and
-checked by a second that had never seen their proofs.
+checked by a second that had never seen their proofs. `--mergers`, after `--merge`, gives the merging to other machines
+of yours, each running `merger <address>` (build it with `-p node`): a merger works for anyone who reaches its
+address, so keep it on your own network.
 
 ## Wallet commands
 

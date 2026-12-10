@@ -108,7 +108,7 @@ fn main() -> io::Result<()> {
         ["check", node, file, address @ ..] if address.len() <= 1 => check(node, file, address.first().copied())?,
         ["channel-pay", channel, total, file] => {
             let (seed, channel) = (seed()?, channel_in(channel)?);
-            let signed = channel.pay(&own(&seed, &channel.payer())?, units(total)?, *random()?);
+            let signed = channel.pay(&own(&seed, &channel.payer())?, units(total)?, None, *random()?);
             let signed = signed.ok_or_else(|| Error::other("more than the channel holds less the fee"))?;
             std::fs::write(file, wallet::payment_text(units(total)?, &signed))?;
         }
@@ -117,10 +117,10 @@ fn main() -> io::Result<()> {
         }
         ["channel-close", node, channel, payment] => {
             let (seed, channel, (total, signed)) = (seed()?, channel_in(channel)?, payment_in(payment)?);
-            if !channel.paid(total, &signed) {
+            if !channel.paid(total, None, &signed) {
                 return Err(Error::other("the payment is not the payer's word for that total"));
             }
-            let tx = channel.closed(total, signed, &own(&seed, &channel.receiver)?, *random()?);
+            let tx = channel.closed(total, None, signed, &own(&seed, &channel.receiver)?, *random()?);
             connect(node)?.send(tx.ok_or(ErrorKind::InvalidInput)?, *random()?)?;
             println!("sent; {} is this wallet's in the open once it is mined: shield it", coins(total));
         }
@@ -471,7 +471,7 @@ fn channel_check(node: &str, channel: &Channel, payment: Option<&str>) -> io::Re
     }
     if let Some(payment) = payment {
         let (total, signed) = payment_in(payment)?;
-        let good = if channel.paid(total, &signed) { "good" } else { "NOT the payer's word" };
+        let good = if channel.paid(total, None, &signed) { "good" } else { "NOT the payer's word" };
         println!("the payment of {} in all is {good}; close before block {ends} (now {height})", coins(total));
     }
     Ok(())

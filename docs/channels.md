@@ -109,8 +109,20 @@ Code: `crates/channel/src/public.rs` (`pay`, `paid`, `closed`, `refund`) and the
 from its notes, as `unshield` pays, so opening takes one proof and does not show where the coins came from. The
 two wallets pass the channel and each payment as files. `channel-check` reads the whole chain each time.
 
-Not built: passing those files over the link, the wallet keeping its channels and totals itself, a hub's third
-output (which needs a hash-locked transparent output: one more rule).
+Not built: passing those files over the link, the wallet keeping its channels and totals itself.
+
+Through a hub, built 2026-12-10 (`channel::public`: `Held`, `pay` and `paid` with coins held, `closed`,
+`claim`, `back`; the chain's rule is `tx::Locked` and `keys::t_locked`). A split may hold coins as a second
+output at a locked address: the receiver's with the secret, the payer's again from the lock's height. Carol
+makes a secret and gives Alice its SHA-256. Alice signs a split that holds the amount and the hub's fee for
+the hub under it; the hub signs one that holds the amount for Carol, with a height some blocks sooner. Carol
+shows the hub the secret and the hub signs her the plain total; the hub shows Alice and she does the same.
+Refused, Carol closes with the held split and takes the coins on the chain, where the secret is then for the
+hub to read and use against Alice's split. With no secret each payer has its coins back at its lock's
+height. Tested for both ways and for what must fail: another secret, the payer claiming, the receiver
+refunding, a refund a block early, an amount that could not pay its own fee. A held amount must be more than
+the fee of taking it (10,000 units now), so the smallest payments cannot go this way safely. Not built: the
+hub as a program, the wallet's commands for it, and more than one held payment in a channel at a time.
 
 ## Both ways, and through a hub
 

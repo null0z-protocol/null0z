@@ -62,6 +62,8 @@ pub enum Tag {
     NkCm,
     /// A transparent address two keys share (`docs/channels.md`).
     TShared,
+    /// A transparent address under a hash lock: its owner's with the secret, the refund's from a height.
+    TLocked,
     /// What an owner tag or a transparent address holds of the enroll secret (spec: "A third switch").
     EnrollCm,
     /// What a transparent address holds beside its ML-DSA key: its SLH-DSA key's hash and its enroll commitment.
@@ -89,6 +91,8 @@ pub enum Second {
     TOther,
     /// The second half of a transparent address two keys share.
     TShared,
+    /// The second half of a transparent address under a hash lock.
+    TLocked,
 }
 
 /// Hashes `parts` under `tag`.
@@ -171,6 +175,7 @@ fn named(name: Second) -> [u8; 128] {
         Second::TAddr  => b"t_addr2",
         Second::TOther => b"t_other2",
         Second::TShared => b"t_shared2",
+        Second::TLocked => b"t_locked2",
     };
     let mut block = [0; 128];
     block[..name.len()].copy_from_slice(name);
@@ -226,6 +231,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Light => b"light",
         Tag::NkCm  => b"nk_cm",
         Tag::TShared => b"t_shared",
+        Tag::TLocked => b"t_locked",
         Tag::EnrollCm => b"enroll_cm",
         Tag::TOther => b"t_other",
         Tag::Treasury => b"treasury",

@@ -589,6 +589,7 @@ mod tests {
             other: keys::t_other(keys),
             signature: [0; keys::T_SIGNATURE],
             shared: None,
+            locked: None,
         };
         let mut tx = Tx {
             nullifiers: vec![],

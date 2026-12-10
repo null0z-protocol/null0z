@@ -737,6 +737,7 @@ fn funded(seed: &Seed, coins: &[Public], mut tx: Tx, randomness: [u8; 32]) -> Tx
         other: keys::t_other(&keys[&coin.address]),
         signature: [0; keys::T_SIGNATURE],
         shared: None,
+        locked: None,
     };
     tx.t_inputs = coins.iter().map(input).collect();
     let id = tx.id();

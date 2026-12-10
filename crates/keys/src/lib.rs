@@ -238,6 +238,18 @@ pub fn t_shared(payer: &TAddr, receiver: &TAddr, height: u64) -> TAddr {
     halves(hash(Tag::TShared, &[payer, receiver, &height]), second(Second::TShared, &[payer2, receiver2, &height]))
 }
 
+/// `hash(t_locked, owner's address, refund's address, height, lock)`, each half from the addresses' own halves:
+/// the transparent address of coins the owner spends with the secret `lock` is the SHA-256 of, or the refund
+/// alone from `height` on. What a payment through a hub waits in (`docs/channels.md`, "Through a hub").
+#[must_use]
+pub fn t_locked(owner: &TAddr, refund: &TAddr, height: u64, lock: &[u8; 32]) -> TAddr {
+    let (height, (owner, owner2), (refund, refund2)) = (height.to_le_bytes(), owner.split_at(64), refund.split_at(64));
+    halves(
+        hash(Tag::TLocked, &[owner, refund, &height, lock]),
+        second(Second::TLocked, &[owner2, refund2, &height, lock]),
+    )
+}
+
 /// The two halves as one.
 fn halves(first: Digest, second: Digest) -> TAddr {
     std::array::from_fn(|i| if i < 64 { first[i] } else { second[i - 64] })

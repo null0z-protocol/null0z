@@ -14,7 +14,7 @@
 use hash::{Digest, Tag, hash};
 use keys::{T_KEY, T_SIGNATURE, TAddr};
 use libcrux_ml_kem::mlkem1024::MlKem1024Ciphertext;
-use note::{Output, SEALED};
+use note::{LockHash, Output, SEALED};
 use std::collections::HashSet;
 
 /// The proof format this build understands.
@@ -71,6 +71,19 @@ pub struct TInput {
     pub signature: [u8; T_SIGNATURE],
     /// The rest of the address, when the output is one two keys share.
     pub shared: Option<Shared>,
+    /// The rest of the address, when the output is under a hash lock: never with `shared`.
+    pub locked: Option<Locked>,
+}
+
+/// What spends an output at a hash-locked address (`keys::t_locked`) besides the spender's key and signature.
+pub struct Locked {
+    /// The height from which the refund spends alone.
+    pub height: u64,
+    /// The other party's transparent address: the refund's when the owner claims, the owner's on a refund.
+    pub other: TAddr,
+    /// The owner's claim: the secret, which the chain then shows to all. `Err` with the lock itself, its
+    /// SHA-256, when the refund takes the coins back.
+    pub secret: Result<[u8; 32], [u8; 32]>,
 }
 
 /// What spends an output at a shared address (`keys::t_shared`) besides the payer's key and signature.
@@ -95,7 +108,15 @@ impl TInput {
     pub fn authorized(&self, t_addr: &TAddr, id: &Digest, not_before: u64) -> bool {
         let own = keys::t_addr(&self.key, &self.other);
         let (paid_to, agreed) = match &self.shared {
-            None => (own, true),
+            None => match &self.locked {
+                None => (own, true),
+                Some(Locked { height, other, secret: Ok(secret) }) => {
+                    (keys::t_locked(&own, other, *height, &note::locked_by(LockHash::Sha256, secret)), true)
+                }
+                Some(Locked { height, other, secret: Err(lock) }) => {
+                    (keys::t_locked(other, &own, *height, lock), not_before >= *height)
+                }
+            },
             Some(shared) => (
                 keys::t_shared(&own, &shared.receiver, shared.height),
                 shared.second.as_deref().map_or(not_before >= shared.height, |(key, other, signature)| {
@@ -108,7 +129,8 @@ impl TInput {
 
     /// Its bytes on the wire.
     fn len(&self) -> usize {
-        T_INPUT + self.shared.as_ref().map_or(0, |shared| 8 + 128 + shared.second.as_ref().map_or(0, |_| SIGNER))
+        let shared = |shared: &Shared| 8 + 128 + shared.second.as_ref().map_or(0, |_| SIGNER);
+        T_INPUT + self.shared.as_ref().map_or(0, shared) + self.locked.as_ref().map_or(0, |_| 8 + 128 + 32)
     }
 }
 
@@ -225,8 +247,13 @@ impl Tx {
         for input in &self.t_inputs {
             let index = input.index.to_le_bytes();
             b.extend([&input.tx[..], &index, &input.key, &input.other, &input.signature].concat());
-            // 0 for an address of one key, 1 for a shared one taken back, 2 for one both sign for.
-            b.push(input.shared.as_ref().map_or(0, |shared| 1 + u8::from(shared.second.is_some())));
+            // 0 for an address of one key, 1 for a shared one taken back, 2 for one both sign for, 3 for a
+            // locked one claimed with its secret, 4 for a locked one taken back.
+            let locked = input.locked.as_ref().map_or(0, |locked| 3 + u8::from(locked.secret.is_err()));
+            b.push(input.shared.as_ref().map_or(locked, |shared| 1 + u8::from(shared.second.is_some())));
+            if let Some(Locked { height, other, secret: Ok(hash) | Err(hash) }) = &input.locked {
+                b.extend([&height.to_le_bytes()[..], other, hash].concat());
+            }
             if let Some(shared) = &input.shared {
                 b.extend([&shared.height.to_le_bytes()[..], &shared.receiver].concat());
                 if let Some((key, other, signature)) = shared.second.as_deref() {
@@ -321,16 +348,20 @@ pub fn output(b: &mut &[u8]) -> Option<Output> {
 fn t_input(b: &mut &[u8]) -> Option<TInput> {
     let (tx, index) = (*take(b)?, u32::from_le_bytes(*take(b)?));
     let (key, other, signature) = (*take(b)?, *take(b)?, *take(b)?);
-    let shared = match take::<1>(b)?[0] {
-        0 => None,
+    let (shared, locked) = match take::<1>(b)?[0] {
+        0 => (None, None),
         kind @ (1 | 2) => {
             let (height, receiver) = (u64::from_le_bytes(*take(b)?), *take(b)?);
             let second = if kind == 2 { Some(Box::new((*take(b)?, *take(b)?, *take(b)?))) } else { None };
-            Some(Shared { height, receiver, second })
+            (Some(Shared { height, receiver, second }), None)
+        }
+        kind @ (3 | 4) => {
+            let (height, other, hash) = (u64::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
+            (None, Some(Locked { height, other, secret: if kind == 3 { Ok(hash) } else { Err(hash) } }))
         }
         _ => return None,
     };
-    Some(TInput { tx, index, key, other, signature, shared })
+    Some(TInput { tx, index, key, other, signature, shared, locked })
 }
 
 fn t_output(b: &mut &[u8]) -> Option<TOutput> {
@@ -373,7 +404,15 @@ mod tests {
     }
 
     fn input() -> TInput {
-        TInput { tx: [5; 64], index: 1, key: [0; T_KEY], other: [0; 128], signature: [0; T_SIGNATURE], shared: None }
+        TInput {
+            tx: [5; 64],
+            index: 1,
+            key: [0; T_KEY],
+            other: [0; 128],
+            signature: [0; T_SIGNATURE],
+            shared: None,
+            locked: None,
+        }
     }
 
     /// Spends one transparent output of 100 to two addresses, signed by its owner.
@@ -446,6 +485,20 @@ mod tests {
         redirected.t_outputs[0].t_addr = [0; 128];
         assert_ne!(redirected.id(), tx.id());
         assert!(!redirected.t_inputs[0].authorized(&t_addr, &redirected.id(), 0), "the outputs are signed");
+    }
+
+    #[test]
+    fn a_locked_input_round_trips_and_no_input_is_both_shared_and_locked() {
+        for secret in [Ok([4; 32]), Err([5; 32])] {
+            let mut tx = payment();
+            tx.t_inputs[0].locked = Some(Locked { height: 9, other: [3; 128], secret });
+            let (bytes, back) = (tx.encode(), Tx::decode(&tx.encode()).unwrap());
+            let locked = back.t_inputs[0].locked.as_ref().unwrap();
+            assert!(back.encode() == bytes && bytes.len() == payment().encode().len() + 168);
+            assert!((locked.height, locked.other, locked.secret) == (9, [3; 128], secret) && back.id() == tx.id());
+            // The keys alone no longer spend their own address: the lock is part of where the coins are.
+            assert!(!back.t_inputs[0].authorized(&keys::t_address(&keys::transparent(&[1; 32], 0)), &back.id(), 9));
+        }
     }
 
     #[test]

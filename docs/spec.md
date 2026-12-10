@@ -894,6 +894,14 @@ point). Provisional. What can be traced depends on where the fault was:
     keys they are known by, which are not built either).
   - Not built: I2P (classical as Tor is), onion addresses told from node to node, Tor run by the program
     itself.
+  - **A practical use for the wrapped first leg (the owner's wish, 2026-12-10; proposed, provisional, not
+    built).** The same wrapped, fixed-size messages could carry short private messages between addresses,
+    which already hold ML-KEM keys: sealed to the receiver, routed through three nodes, stamped or paid so
+    they cannot be sent in floods, and kept by nodes for a time for a receiver who is away. Slow and small,
+    as a mixnet is, so for messages and not for web pages. It helps the coin too: more traffic of the same
+    shape hides payments better. It cannot make Tor itself post-quantum: only what travels inside can be
+    sealed from outside, never who Tor shows talking to whom. A general network for browsing or for hosting
+    sites is a different and far larger thing and is not proposed.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global

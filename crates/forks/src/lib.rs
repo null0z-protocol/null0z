@@ -163,16 +163,15 @@ impl Forks {
 
     /// The first block of the active chain at height `from` or above that a merge can be made for: one held
     /// whole, with no merge, and at least two payments of two notes that no transparent coin pays into. Its
-    /// height, the block, and which of its transactions those are, an even count: the rest keep their proofs.
+    /// height, the block, and which of its transactions those are: the rest keep their proofs.
     /// Who merges takes the block and works without the chain: `proof::merge::merged` is minutes of work.
     #[must_use]
     pub fn unmerged(&self, from: usize) -> Option<(usize, Block, Vec<usize>)> {
         let fits = |tx: &Tx| (tx.nullifiers.len(), tx.outputs.len()) == tx::SHAPES[0] && tx.t_inputs.is_empty();
         (from..self.active.len()).find_map(|height| {
             let block = self.block(&self.active[height]).filter(|block| block.merge.is_empty())?;
-            let mut of: Vec<usize> = (0..block.txs.len()).filter(|&at| fits(&block.txs[at])).collect();
-            of.truncate(of.len() & !1);
-            (!of.is_empty()).then_some((height, block, of))
+            let of: Vec<usize> = (0..block.txs.len()).filter(|&at| fits(&block.txs[at])).collect();
+            (of.len() > 1).then_some((height, block, of))
         })
     }
 
@@ -764,18 +763,18 @@ mod tests {
         state.apply(&merged, &WORK, NOW, |_| true).unwrap();
         add(&mut forks, &merged).unwrap();
         assert!(forks.block(&merged.header.id()).unwrap().encode() == merged.encode(), "its merge with its proofs");
-        // A block of three payments, and a merge made of it later: of two, the third keeping its proof.
+        // A block of three payments, and a merge made of it later.
         let second = with(&state, 0, 0, vec![spend(&state, 4), spend(&state, 5), spend(&state, 6)]);
         state.apply(&second, &WORK, NOW, |_| true).unwrap();
         add(&mut forks, &second).unwrap();
         let mut rival = state.clone();
         let (at, held, of) = forks.unmerged(2).unwrap();
-        assert_eq!((at, &of[..]), (4, &[0, 1][..]), "the block of one payment is passed over: it keeps its proof");
+        assert_eq!((at, &of[..]), (4, &[0, 1, 2][..]), "the block of one payment is passed over: it keeps its proof");
         forks.merged(held, &of, &[2; 100]).unwrap();
         assert!(forks.unmerged(0).is_none());
         let late = forks.block(&second.header.id()).unwrap();
         assert_eq!((late.header.id(), &late.merge), (second.header.id(), &vec![2; 100]), "the same block");
-        assert_eq!(late.txs.iter().map(Tx::pruned).collect::<Vec<_>>(), [true, true, false]);
+        assert!(late.txs.iter().all(Tx::pruned));
         // A node that never saw the proofs takes the block with its merge.
         let (other, mut theirs) = (dir.with_extension("late"), State::default());
         let mut fresh = open(&other);

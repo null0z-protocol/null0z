@@ -222,7 +222,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(())
     }
 
-    /// Merges the waiting payments of two notes that pay most, an even count of them and at most [`MERGED`], for
+    /// Merges the waiting payments of two notes that pay most, at most [`MERGED`] of them, for
     /// [`Node::mine`] to carry in a block in place of their proofs. `merge` is `proof::merge::merged`: seconds of
     /// every core for each payment, so a miner's own choice and on its own thread. Returns how many it merged:
     /// none if fewer than two wait, or the same ones are merged already.
@@ -230,10 +230,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (forks, pool) = (lock(&self.forks), lock(&self.pool));
         let fits = |tx: &&Tx| (tx.nullifiers.len(), tx.outputs.len()) == tx::SHAPES[0];
         let brings = |tx: &Tx| Some((Tx::decode(&tx.encode())?, forks.state().admits(tx, |_| true).ok()?));
-        let mut waiting: Vec<(Tx, u64)> =
+        let waiting: Vec<(Tx, u64)> =
             pool.template(tx::BLOCK).into_iter().filter(fits).filter_map(brings).take(MERGED).collect();
         drop((forks, pool));
-        waiting.truncate(waiting.len() & !1);
         let light: Vec<Tx> = waiting.iter().filter_map(|(tx, _)| Tx::decode(&tx.light())).collect();
         let same = |held: &(Vec<Tx>, Vec<u8>)| held.0.iter().map(Tx::id).eq(light.iter().map(Tx::id));
         if waiting.len() < 2 || lock(&self.merged).as_ref().is_some_and(same) {
@@ -639,17 +638,16 @@ mod tests {
             let nonce = mempool::stamp(&tx);
             b.submit(tx, nonce).unwrap();
         }
-        // Three wait: two are merged, and the block carries the merge, those two without proofs, and the third
-        // with its own.
+        // Three wait: they are merged, and the block carries the merge and the three without proofs.
         let merge = |paid: &[Paid<'_>]| Some(vec![u8::try_from(paid.len()).unwrap(); 100]);
-        assert_eq!((b.merge(merge), b.merge(merge)), (2, 0), "merged once");
+        assert_eq!((b.merge(merge), b.merge(merge)), (3, 0), "merged once");
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
         until(|| a.height() == 3);
         for node in [&a, &b] {
             let forks = lock(&node.forks);
             let block = forks.block(&forks.state().tip()).unwrap();
             let pruned: Vec<bool> = block.txs.iter().map(Tx::pruned).collect();
-            assert_eq!((pruned, &block.merge), (vec![true, true, false], &vec![2; 100]), "a peer takes it whole");
+            assert_eq!((pruned, &block.merge), (vec![true; 3], &vec![3; 100]), "a peer takes it whole");
         }
         assert_eq!(lock(&b.pool).template(tx::BLOCK).len(), 0, "and they wait no more");
         // Two more are mined with their proofs, and merged once the block is old: the same block, held by its

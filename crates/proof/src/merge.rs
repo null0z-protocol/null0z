@@ -2,7 +2,9 @@
 //! payments' own proofs check, so who checks a block reads the transactions and the merge, not the proofs.
 //!
 //! The payments are merged in twos, and the merges in twos, to one. A tree has two shapes of merge: of two
-//! payments, and of two merges, which is its own child from the second level up.
+//! payments, and of two merges, which is its own child from the second level up. A count that is not a power
+//! of two is filled to one with the last payment again: where a merge's two halves are the same payments, the
+//! half is merged once and taken twice, and carried once, so the filling costs one merge a level.
 
 use crate::{hiding, shape, sponge, stated};
 use p3_flock::gadgets::payment;
@@ -43,12 +45,20 @@ pub struct Merged {
     folds: Vec<Option<[FoldProof; 2]>>,
 }
 
-/// What is carried of a tree's proofs, a merge before what it merges.
-fn flat(under: &[Under], carried: &mut Vec<Carried>) {
-    for node in under {
+/// Whether two halves of a merge are the same payments: the filling of a count that is not a power of two.
+fn twins(one: &[Paid<'_>], other: &[Paid<'_>]) -> bool {
+    one.iter().zip(other).all(|(one, other)| std::ptr::eq(one.0, other.0) && one.1 == other.1)
+}
+
+/// What is carried of the proofs under a merge of `txs`, a merge before what it merges, a twin left out.
+fn flat(txs: &[Paid<'_>], under: &[Under], carried: &mut Vec<Carried>) {
+    let (left, right) = txs.split_at(txs.len() / 2);
+    for (txs, node) in [left, right].into_iter().zip(under).take(2 - usize::from(twins(left, right))) {
         if let Under::Node(_, under, of) = node {
             carried.push(of.clone());
-            flat(under, carried);
+            if txs.len() > 1 {
+                flat(txs, under, carried);
+            }
         }
     }
 }
@@ -92,7 +102,9 @@ impl<const N: usize> Merger<N> {
                 let carried = Carried::of(&self.links, taken.settling.clone())?;
                 Some((taken, Under::Node(0, vec![Under::Leaf(values)], carried)))
             };
-            [read(one)?, read(other)?].into_iter().unzip()
+            let first = read(one)?;
+            let second = if twins(&[one], &[other]) { first.clone() } else { read(other)? };
+            [first, second].into_iter().unzip()
         } else {
             let (shape, below) = (1 + usize::from(txs.len() > 4), self.level(txs.len() / 2));
             let read = |txs: &[Paid<'_>]| {
@@ -103,7 +115,9 @@ impl<const N: usize> Merger<N> {
                 Some((taken, Under::Node(shape, under, carried)))
             };
             let (left, right) = txs.split_at(txs.len() / 2);
-            [read(left)?, read(right)?].into_iter().unzip()
+            let first = read(left)?;
+            let second = if twins(left, right) { first.clone() } else { read(right)? };
+            [first, second].into_iter().unzip()
         };
         Some((level.prove(&self.config, &taken).ok()?.0, under))
     }
@@ -118,24 +132,23 @@ impl<const N: usize> Merger<N> {
         let (proof, under) = self.merged(txs)?;
         let (shapes, mut claims, mut carried) = (self.shapes()?, vec![Default::default(); 3], Vec::new());
         tree::pins(&shapes, &under, &mut claims)?;
-        flat(&under, &mut carried);
+        flat(txs, &under, &mut carried);
         Some(Merged { proof, carried, folds: tree::fold(&shapes, &claims, &mut sponge()) })
     }
 
-    /// What a merge of `txs` merges, as the walk takes it, from what is carried.
+    /// What a merge of `txs` merges, as the walk takes it, from what is carried: a twin is its twin's.
     fn under<'a>(txs: &[Paid<'_>], carried: &mut impl Iterator<Item = &'a Carried>) -> Option<Vec<Under>> {
-        if txs.len() == 2 {
-            let leaf = |&(tx, t_in): &Paid<'_>| {
-                Some(Under::Node(0, vec![Under::Leaf(stated(tx, t_in))], carried.next()?.clone()))
-            };
-            return txs.iter().map(leaf).collect();
-        }
-        let shape = 1 + usize::from(txs.len() > 4);
-        let half = |txs: &[Paid<'_>]| {
+        let (shape, (left, right)) =
+            (usize::from(txs.len() > 2) + usize::from(txs.len() > 4), txs.split_at(txs.len() / 2));
+        let mut half = |txs: &[Paid<'_>]| {
             let of = carried.next()?.clone();
-            Some(Under::Node(shape, Self::under(txs, carried)?, of))
+            let under =
+                if let &[(tx, t_in)] = txs { vec![Under::Leaf(stated(tx, t_in))] } else { Self::under(txs, carried)? };
+            Some(Under::Node(shape, under, of))
         };
-        txs.chunks(txs.len() / 2).map(half).collect()
+        let first = half(left)?;
+        let second = if twins(left, right) { first.clone() } else { half(right)? };
+        Some(vec![first, second])
     }
 
     /// Whether `merged` is a merge of these transactions' payments, their own proofs unread.
@@ -167,29 +180,20 @@ fn fits(paid: &[Paid<'_>]) -> bool {
 /// A merge on the wire: the top proof, what is carried, the folds.
 type Wire = (FlockProof, Vec<Carried>, Vec<Option<[FoldProof; 2]>>);
 
-/// The runs `paid` are merged in, each to one proof: the powers of two that make their count, the greatest
-/// first, so any even count is merged. `None` for an odd count or none: who merges leaves one payment its proof.
-fn runs<'a, 'b>(mut paid: &'a [Paid<'b>]) -> Option<Vec<&'a [Paid<'b>]>> {
-    let (count, powers) = (paid.len(), (1..usize::BITS).rev().map(|bit| 1 << bit));
-    if count < 2 || count % 2 == 1 || !fits(paid) {
-        return None;
-    }
-    let run = |run| {
-        let (of, rest) = paid.split_at(run);
-        paid = rest;
-        of
-    };
-    Some(powers.filter(|run| count & run > 0).map(run).collect())
+/// The leaves `paid` are merged as: themselves, and the last again up to a power of two. `None` for fewer than
+/// two, or one that is not of two notes.
+fn filled<'a>(paid: &[Paid<'a>]) -> Option<Vec<Paid<'a>>> {
+    let fill = std::iter::repeat_n(*paid.last()?, paid.len().next_power_of_two() - paid.len());
+    (paid.len() > 1 && fits(paid)).then(|| paid.iter().copied().chain(fill).collect())
 }
 
 /// The merge of the payments `paid`, whose proofs the transactions carry, as a block's wire bytes; `None` unless
-/// they are an even count, of two notes each, and each proof is its transaction's.
+/// they are two or more, of two notes each, and each proof is its transaction's.
 #[must_use]
 pub fn merged(paid: &[Paid<'_>]) -> Option<Vec<u8>> {
     let merged = || {
-        let merged = |run| MERGER.as_ref()?.merge(run).map(|merged| (merged.proof, merged.carried, merged.folds));
-        let wire: Vec<Wire> = runs(paid)?.into_iter().map(merged).collect::<Option<_>>()?;
-        postcard::to_allocvec(&wire).ok()
+        let merged = MERGER.as_ref()?.merge(&filled(paid)?)?;
+        postcard::to_allocvec::<Wire>(&(merged.proof, merged.carried, merged.folds)).ok()
     };
     catch_unwind(AssertUnwindSafe(merged)).ok().flatten()
 }
@@ -200,11 +204,9 @@ pub fn merged(paid: &[Paid<'_>]) -> Option<Vec<u8>> {
 #[must_use]
 pub fn checks(paid: &[Paid<'_>], merge: &[u8]) -> bool {
     let checked = || {
-        let (Some(merger), Some(runs)) = (MERGER.as_ref(), runs(paid)) else { return false };
-        let Ok((wire, [])) = postcard::take_from_bytes::<Vec<Wire>>(merge) else { return false };
-        let holds =
-            |(run, (proof, carried, folds)): (&[Paid<'_>], Wire)| merger.checks(run, &Merged { proof, carried, folds });
-        wire.len() == runs.len() && runs.into_iter().zip(wire).all(holds)
+        let (Some(merger), Some(paid)) = (MERGER.as_ref(), filled(paid)) else { return false };
+        let Ok(((proof, carried, folds), [])) = postcard::take_from_bytes::<Wire>(merge) else { return false };
+        merger.checks(&paid, &Merged { proof, carried, folds })
     };
     catch_unwind(AssertUnwindSafe(checked)).unwrap_or(false)
 }

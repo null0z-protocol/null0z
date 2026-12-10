@@ -2143,3 +2143,21 @@ serves the node and the wallet (`Block::rooted`), and a test holds it for the li
 
 Not seen live: the miner's own merge before mining. With blocks 5 s apart a payment is mined long before a
 merge of 18 s is ready, which is the rule working as meant: a merge never holds a payment back.
+
+### One tree for any count (2026-12-10, late)
+
+The runs are gone: a merge is one tree again, for any count from two up. The count is filled to a power of
+two with the last payment again, and a half that is the same payments as its twin is merged once, taken
+twice by the merge above, and carried once in the block. Checking a proof twice proves nothing false, and
+the checker fills the list the same way from the transactions, so nothing new is trusted.
+
+| Payments | Leaves | Merged in | In the block | Proofs replaced | Checked in |
+|---|---|---|---|---|---|
+| 3 | 4 | 41 s | 539 kB | 1,198 kB | 1.4 s |
+| 5 | 8 | 94 s | 578 kB | 1,998 kB | 1.8 s |
+| 8 | 8 | 131 s | 603 kB | 3,198 kB | 1.8 s |
+
+Eight is the first tree of three levels run on real payments. Six payments in runs were 1,057 kB; five in
+one tree are 578 kB. Worked from these (490 kB and about 14 kB a payment), not yet run: a full block of 49
+payments is about 1.2 MB in place of 19.6 MB, a sixteenth, and a year of full blocks about 0.13 TB in place
+of 2.1 TB.

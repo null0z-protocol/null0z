@@ -725,6 +725,27 @@ index 2d9825a..423b82d 100644
      /// Variables the proximity argument's first fold binds, the packing's trailing ones.
      #[must_use]
      pub fn first_folding(&self) -> usize {
+diff --git a/binary-pcs/src/whir/commitment.rs b/binary-pcs/src/whir/commitment.rs
+index d49b8ea..16a6738 100644
+--- a/binary-pcs/src/whir/commitment.rs
++++ b/binary-pcs/src/whir/commitment.rs
+@@ -49,11 +49,14 @@ pub struct CommitmentParams {
+ }
+ 
+ impl Default for CommitmentParams {
+-    /// 128 composed bits at rate 1/2, list decoding up to the Johnson bound.
++    /// 128 composed bits at rate 1/4, list decoding up to the Johnson bound.
++    ///
++    /// The rate is the coin's choice: a proof that checks another (a merge) pays for every row the other
++    /// shows, and at a quarter it is shown half as many as at a half, for a commitment twice as long.
+     fn default() -> Self {
+         Self {
+             security_bits: 128,
+-            log_inv_rate: 1,
++            log_inv_rate: 2,
+             first_folding: 6,
+             first_reduction: 4,
+             folding: 4,
 diff --git a/binary-pcs/src/whir/preset.rs b/binary-pcs/src/whir/preset.rs
 index c5ba782..f067b23 100644
 --- a/binary-pcs/src/whir/preset.rs
@@ -11996,7 +12017,7 @@ index 0000000..370da72
 +    rows.put(turns, made.2);
 +}
 diff --git a/flock/src/gadgets/tests.rs b/flock/src/gadgets/tests.rs
-index 559d41f..db11cd8 100644
+index 559d41f..0c0624e 100644
 --- a/flock/src/gadgets/tests.rs
 +++ b/flock/src/gadgets/tests.rs
 @@ -6,7 +6,7 @@ use core::fmt::Debug;
@@ -12100,7 +12121,7 @@ index 559d41f..db11cd8 100644
  }
  
  /// Every port of a gadget's circuit, inputs then outputs.
-@@ -943,3 +1011,3855 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
+@@ -943,3 +1011,3879 @@ fn the_keccak_generator_refuses_a_same_shape_circuit() {
          &KeccakF1600::default(),
      );
  }
@@ -15293,9 +15314,17 @@ index 559d41f..db11cd8 100644
 +        })
 +    };
 +
++    // The first codeword's rate and the grinding can be set from outside, to weigh the proof being checked
++    // against the circuit that checks it.
++    let set = |name: &str, default: usize| {
++        std::env::var(name).map_or(default, |value| value.parse().unwrap())
++    };
++    let default = CommitmentParams::default();
 +    let params = CommitmentParams {
 +        security_bits: security,
-+        ..CommitmentParams::default()
++        log_inv_rate: set("FLOCK_RATE", default.log_inv_rate),
++        query_grinding: set("FLOCK_GRIND", default.query_grinding),
++        ..default
 +    };
 +    let sponge = Sponge::new(KeccakF {});
 +    let commitment = BitCommitment::<Poly64, Poly320, Mmcs, Kept>::new(bits, &params, 1, |_| {
@@ -15330,8 +15359,16 @@ index 559d41f..db11cd8 100644
 +        value,
 +    }];
 +    let mut prover = fresh(None);
++    let inner = std::time::Instant::now();
 +    let (root, data) = commitment.commit(words, &mut prover).unwrap();
++    let committed = inner.elapsed();
 +    let proof = commitment.open(data, &claims, &[], &mut prover).unwrap();
++    if !whole {
++        std::eprintln!(
++            "INNER the proof checked: committed in {committed:?}, opened in {:?}",
++            inner.elapsed() - committed
++        );
++    }
 +
 +    // The real verifier accepts it, its transcript kept.
 +    let log = Arc::new(Mutex::new(Vec::new()));
@@ -15704,7 +15741,7 @@ index 559d41f..db11cd8 100644
 +        std::eprintln!("LINKS {total:?} links, shapes, runs; {fixed} with a constant not zero");
 +        let mut most: Vec<_> = joins.iter().collect();
 +        most.sort_unstable_by_key(|(_, of)| core::cmp::Reverse(of[0]));
-+        for (kinds, of) in most.iter().take(45) {
++        for (kinds, of) in most.iter().take(12) {
 +            std::eprintln!("LINKS {of:>8?} {kinds:?}");
 +        }
 +    }
@@ -15722,7 +15759,15 @@ index 559d41f..db11cd8 100644
 +    assert!(wires(other).broken(&block, small.z()).is_some());
 +    let size = |circuit: &Circuit| (circuit.k_log(), circuit.num_ands());
 +    let sizes = [size(&circuit), size(dealt.circuit())];
-+    let (config, public) = (FlockConfig::default(), PublicPorts::default());
++    // The merge's own proof is made as the proof it checks was: at the same rate and grinding.
++    let config = FlockConfig {
++        pcs: CommitmentParams {
++            security_bits: 128,
++            ..params
++        },
++        ..FlockConfig::default()
++    };
++    let public = PublicPorts::default();
 +    let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
 +    // The wiring is made once for a shape, not for each proof: outside the clock.
 +    let wiring = wires(start);
@@ -15797,8 +15842,8 @@ index 559d41f..db11cd8 100644
 +#[test]
 +fn a_real_opening_is_checked_by_the_joined_circuit() {
 +    let (shapes, sizes, _) = real_opening(20, 32, 8, true);
-+    assert_eq!(shapes, (vec![6, 4, 4], vec![40, 12]));
-+    assert_eq!(sizes, [(29, 230_686_720), (20, 544_450)]);
++    assert_eq!(shapes, (vec![6, 4, 4], vec![19, 9]));
++    assert_eq!(sizes, [(29, 211_025_920), (20, 455_323)]);
 +}
 +
 +/// The same at a spend's size: a claim on `2^28` bits at 128 bits. Run by hand: minutes and gigabytes.

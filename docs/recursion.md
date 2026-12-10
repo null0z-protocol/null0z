@@ -1446,3 +1446,34 @@ is the same 2^31 bits, the difference is the machine's), checked in 0.16 s.
 Not yet in the circuit for the reduction: its transcript (binding the claim's point, the bits' weights
 and the 320 rows, and drawing the batching point and the claims' weights), and the bits' weights worked
 out from the point's last six coordinates (63 products).
+
+### Cheaper: the proofs' code rate set to a quarter (2026-12-09, provisional)
+
+A merge pays for every row the proof it checks shows: a leaf's hashes, a path, a fold. The rows are as
+many as the code's rate makes them, so the rate of the proofs being merged sets the merge's size. Measured
+at a spend's size (2^28 bits opened, 128 bits, this PC), the merge circuit with the reduction's weight and
+sums inside; the ignored test reads `FLOCK_RATE`:
+
+| rate | rows shown a round | products in `GF(2^64)` | permutation pieces | an instance of 2,048 | the proof checked: committed, opened |
+|---|---|---|---|---|---|
+| 1/2 | 266, 80, 39, 26 | 471,860 | 68,016 | (2^20 bits, 333,647 products) | 39 ms, 159 ms |
+| 1/4 | 123, 60, 34, 24 | 337,528 | 41,512 | (2^19, 222,109) | 75 ms, 211 ms |
+| 1/8 | 80, 47, 30, 21 | 292,646 | 32,016 | (2^19, 182,071) | 131 ms, 379 ms |
+| 1/16 | 60, 39, 26, 20 | 270,296 | 27,224 | (2^19, 164,452) | 252 ms, 610 ms |
+
+The merge's own proof is a proof to be merged in its turn, so it is made at the same rate, and a lower
+rate makes its own commitment longer. Both together, proved and checked:
+
+| rate throughout | merge proved | checked |
+|---|---|---|
+| 1/2 | 3.2 s | 0.18 s |
+| 1/4 | 1.5 to 1.8 s | 0.09 to 0.11 s |
+| 1/8 | 2.5 s | 0.10 s |
+
+**Chosen, provisionally: a quarter** (`CommitmentParams::default`, `log_inv_rate: 2`). It halves the
+merger's work with the reduction inside, back to where the opening alone stood at a half, and costs the
+maker of a payment's proof about 90 ms more in the commitment and its opening. The circuit's bits are
+about 740 million at a quarter, so some 330 million of the 2^30 are free for the rest of the verifier.
+Past a quarter the reduction's weight, which does not shrink with the rate, is the floor (183,040 of
+the products). The links fall with the rows: 1,994,454 at a quarter, and their two folds take 0.9 s and
+1.0 s. One pinned shape in the suite changed with the default (the small real opening: rows 19 and 9).

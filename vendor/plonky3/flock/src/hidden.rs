@@ -1205,8 +1205,11 @@ mod tests {
             );
         };
         if let Some(log_block) = deal {
-            // Dealt over a block, which is what the prover takes; the wiring is a shape's, made once.
-            let dealt = whole.dealt(log_block);
+            // As many of the proof as asked, merged: dealt over a block, which is what the prover takes.
+            let proofs = std::env::var("FLOCK_PROOFS").map_or(1, |count| count.parse().unwrap());
+            let merge = crate::gadgets::merge::Merge(alloc::vec![whole.clone(); proofs]);
+            let great = merge.circuit();
+            let dealt = merge.dealt(log_block);
             // What is left to who checks the merge: the walk of the proven circuit that settles its linear check.
             let clock = std::time::Instant::now();
             assert!(settling.holds(batch, &public, &wiring));
@@ -1214,14 +1217,13 @@ mod tests {
                 "SETTLED the merged proof's linear check in {:?}",
                 clock.elapsed()
             );
-            let (small, ran) = whole.witness_dealt(&dealt, &given);
-            closes(&ran);
+            let (small, ran) = merge.witness_dealt(&dealt, &alloc::vec![*given; proofs]);
+            ran.iter().for_each(&closes);
             let block = Batch::new(dealt.circuit(), dealt.log_block()).unwrap();
             // What who checks the merge holds its free words to, from the proof's statement and its settling.
             let mut wrong = settling.clone();
             wrong.target += Challenge::ONE;
             let pinned = |settling: &lincheck::Settling| {
-                let mut links = joins.clone();
                 let told = verifier::Told {
                     bound: &bound[..bound.len() - 8],
                     headers: [
@@ -1232,8 +1234,7 @@ mod tests {
                     ],
                     settling,
                 };
-                links.extend(whole.pins(&made_whole, 0, &told));
-                dealt.wiring(links)
+                dealt.wiring(merge.links(&great, Some(&alloc::vec![told; proofs])))
             };
             let clock = std::time::Instant::now();
             let wires = pinned(&settling);
@@ -1251,7 +1252,7 @@ mod tests {
             crate::verify_wired(config, &block, &public, &wires, &merged, &mut challenger())
                 .unwrap();
             std::eprintln!(
-                "MERGED one proof of {} bytes: 2^{} instances of 2^{} bits, proved in {proved:?}, checked in {:?}, {} bytes",
+                "MERGED {proofs} of a proof of {} bytes: 2^{} instances of 2^{} bits, proved in {proved:?}, checked in {:?}, {} bytes",
                 postcard::to_allocvec(&proof).unwrap().len(),
                 dealt.log_block(),
                 dealt.circuit().k_log(),

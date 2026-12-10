@@ -50,7 +50,7 @@ pub struct Verifier {
 }
 
 /// The runs of each piece.
-struct Runs {
+pub(super) struct Runs {
     sumchecks: sumchecks::Runs,
     lead: lead::Runs,
     opening: joined::Runs,
@@ -83,18 +83,27 @@ impl Verifier {
     ///
     /// The opening is not of three claims, or as each piece's.
     fn take(&self) -> (Layout, Runs) {
+        let mut layout = Layout::default();
+        let runs = self.take_in(&mut layout);
+        (layout, runs)
+    }
+
+    /// The verifier's runs in a layout that may hold more.
+    ///
+    /// # Panics
+    ///
+    /// The opening is not of three claims, or as each piece's.
+    pub(super) fn take_in(&self, layout: &mut Layout) -> Runs {
         assert_eq!(
             self.opening.claims.len(),
             CLAIMS,
             "the linear check's claim, the cover's and the mask's"
         );
-        let mut layout = Layout::default();
-        let runs = Runs {
-            sumchecks: self.sumchecks.take(&mut layout),
-            lead: self.lead().take(&mut layout),
-            opening: self.opening.take_in(&mut layout),
-        };
-        (layout, runs)
+        Runs {
+            sumchecks: self.sumchecks.take(layout),
+            lead: self.lead().take(layout),
+            opening: self.opening.take_in(layout),
+        }
     }
 
     /// The circuit of the verifier.
@@ -119,7 +128,7 @@ impl Verifier {
     }
 
     /// [`Verifier::words`] in a layout.
-    fn words_at(&self, layout: &Layout, circuit: &Circuit, runs: &Runs) -> Words {
+    pub(super) fn words_at(&self, layout: &Layout, circuit: &Circuit, runs: &Runs) -> Words {
         Words {
             sumchecks: self.sumchecks.words_at(layout, circuit, &runs.sumchecks).0,
             lead: self.lead().words_at(layout, circuit, &runs.lead),
@@ -135,12 +144,23 @@ impl Verifier {
     #[must_use]
     pub fn links(&self, circuit: &Circuit, slot: usize) -> Vec<Link> {
         let (layout, runs) = self.take();
-        let free = self.words_at(&layout, circuit, &runs);
+        self.links_at(&layout, circuit, &runs, slot)
+    }
+
+    /// [`Verifier::links`] of a verifier whose runs in a layout are `runs`.
+    pub(super) fn links_at(
+        &self,
+        layout: &Layout,
+        circuit: &Circuit,
+        runs: &Runs,
+        slot: usize,
+    ) -> Vec<Link> {
+        let free = self.words_at(layout, circuit, runs);
         let mut links = self
             .sumchecks
-            .links_at(&layout, circuit, &runs.sumchecks, slot);
-        links.extend(self.lead().links_at(&layout, circuit, &runs.lead, slot));
-        links.extend(self.opening.links_at(&layout, circuit, &runs.opening, slot));
+            .links_at(layout, circuit, &runs.sumchecks, slot);
+        links.extend(self.lead().links_at(layout, circuit, &runs.lead, slot));
+        links.extend(self.opening.links_at(layout, circuit, &runs.opening, slot));
         let fixed = |links: &mut Vec<Link>, of: &Range<usize>, value: [u64; LIMBS]| {
             links.extend(
                 of.clone()
@@ -233,7 +253,11 @@ impl Verifier {
     /// The circuit is not [`Verifier::circuit`]'s, or what is told is not of the shape.
     #[must_use]
     pub fn pins(&self, circuit: &Circuit, slot: usize, told: &Told<'_>) -> Vec<Link> {
-        let free = self.words(circuit);
+        Self::pins_at(&self.words(circuit), slot, told)
+    }
+
+    /// [`Verifier::pins`] of a verifier whose words are `free`.
+    pub(super) fn pins_at(free: &Words, slot: usize, told: &Told<'_>) -> Vec<Link> {
         let (zero, linear) = (&free.sumchecks.zerocheck, &free.sumchecks.lincheck);
         let limbs = |element: &Challenge| element.coefficients().map(Poly64::to_bits);
         let settling = told.settling;
@@ -326,9 +350,15 @@ impl Verifier {
     /// Each kind's copies, and what the verifier comes to.
     fn filled(&self, runs: &Runs, given: &Given<'_>) -> (Rows, Ran) {
         let mut filled = Rows::default();
+        let ran = self.fill(runs, &mut filled, given);
+        (filled, ran)
+    }
+
+    /// The copies of each run, into `filled`; and what the verifier comes to.
+    pub(super) fn fill(&self, runs: &Runs, filled: &mut Rows, given: &Given<'_>) -> Ran {
         let sums = self
             .sumchecks
-            .fill(&runs.sumchecks, &mut filled, &given.sumchecks);
+            .fill(&runs.sumchecks, filled, &given.sumchecks);
         let (linear, mask) = (&sums.lincheck, &sums.mask);
         let reversed = |of: &[[u64; LIMBS]]| of.iter().rev().copied().collect::<Vec<_>>();
         let word: Vec<[u64; LIMBS]> = (0..WORD).map(|bit| [1 << bit, 0, 0, 0, 0]).collect();
@@ -362,7 +392,7 @@ impl Verifier {
             .collect();
         let led = self.lead().fill(
             &runs.lead,
-            &mut filled,
+            filled,
             &lead::Given {
                 bound: &bound,
                 headers: given.headers,
@@ -384,17 +414,14 @@ impl Verifier {
             .proof((led.state, sum), (&claims, &led.batching, led.lambda));
         let opening = self
             .opening
-            .fill(&runs.opening, &mut filled, &proof, &mut |at, indices| {
+            .fill(&runs.opening, filled, &proof, &mut |at, indices| {
                 given.read.shown(at, indices)
             });
-        (
-            filled,
-            Ran {
-                sumchecks: sums,
-                lead: led,
-                opening,
-            },
-        )
+        Ran {
+            sumchecks: sums,
+            lead: led,
+            opening,
+        }
     }
 }
 

@@ -24,6 +24,7 @@ pub mod lead;
 pub mod lincheck;
 pub mod lock;
 pub mod mask;
+pub mod merge;
 pub mod merkle;
 pub mod mldsa;
 pub mod modq;

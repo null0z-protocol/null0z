@@ -1813,3 +1813,29 @@ Measured in the same test at a payment's size: the settling's walk 0.9 ms (a sta
 links; a payment's links add their weighing), the merge's links and pins made into a wiring 1.7 s, the
 merge's proof checked 0.12 s. A settling with another target breaks the pins. The 1.7 s is nearly all the
 shape's 2.6 million links, the same for every merge: to be made once and kept, with the pins added.
+
+### Several proofs in one merge (2026-12-10)
+
+`gadgets/merge.rs`: `Merge` is the verifiers of several hidden proofs on one layout, each kind's copies the
+first proof's then the next's, with every verifier's links and pins. The verifier's own entry points now
+have a form that takes a place in a shared layout (`take_in`, `links_at`, `pins_at`, `fill`).
+
+Measured with `FLOCK_PROOFS` in the same ignored test: the payment-sized proof (399 kB) merged that many
+times, every link and pin checked on the dealt witness, the merge proved and its proof checked. 192 bits,
+a block of 2^9 instances, this PC.
+
+| Proofs merged | Circuit | Proved | Checked | Merge's proof | Wiring made |
+|---|---|---|---|---|---|
+| 1 | 2^30 bits | 4.4 s | 0.12 s | 473 kB | 2.2 s |
+| 2 | 2^31 bits | 9.2 s | 0.29 s | 496 kB | 4.3 s |
+| 4 | 2^32 bits | 24.2 s | 0.78 s | 515 kB | 8.9 s |
+
+So the proof stays near half a megabyte while what it stands for doubles: four payments, 1.6 MB of
+proofs, are 515 kB. The proving is a little worse than linear, 4.4, 4.6 and 6.1 s a proof, and so is the
+checking, whose cost is weighing the links. The wiring's making is linear and is a shape's: to be made
+once for each count merged.
+
+What follows for a block: on one machine a flat merge takes five to six seconds a payment, so 300 payments
+are about half an hour, six block times. A block of hundreds needs the merging shared between machines
+and a merge of merges, whose proof is not a hidden one (no mask, links over a block, one claim opened) and
+is of a 2^30-bit witness and more: its verifier is a variant of this one and is the next piece.

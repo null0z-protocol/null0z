@@ -18806,10 +18806,10 @@ index c7aaa80..c4987ee 100644
 +}
 diff --git a/flock/src/wiring/mod.rs b/flock/src/wiring/mod.rs
 new file mode 100644
-index 0000000..9a2a194
+index 0000000..b169ffd
 --- /dev/null
 +++ b/flock/src/wiring/mod.rs
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,295 @@
 +//! Wires between the instances of a batch: words whose XOR is a constant, the same in every block of instances.
 +//!
 +//! A block is `2^log_block` consecutive instances; a link names words of its instances and the constant they XOR to.
@@ -18828,6 +18828,7 @@ index 0000000..9a2a194
 +
 +use p3_field::PrimeCharacteristicRing;
 +use p3_keccak::Shake256Hash;
++use p3_maybe_rayon::prelude::*;
 +use p3_multilinear_util::poly::Poly;
 +use p3_symmetric::CryptographicHasher;
 +use p3_util::log2_ceil_usize;
@@ -19079,9 +19080,10 @@ index 0000000..9a2a194
 +                slots.as_slice()[slot] * weight
 +            }
 +        };
++        // A product or three a linked word: the links are many, so they are weighed by every core.
 +        self.links
-+            .iter()
-+            .zip(eq)
++            .par_iter()
++            .zip(eq.par_iter())
 +            .map(|(link, &e)| e * link.words.iter().map(|&w| at(w)).sum::<Challenge>())
 +            .sum()
 +    }

@@ -1296,7 +1296,7 @@ Measured, same real proof (2^28 bits committed, 128 bits), this PC:
 | instances | 2,048 of 2^20 bits, 495,872 products | 2,048 of 2^19 bits, 267,308 products |
 | in all | 2^31 bits, 1,015 million products | 2^30 bits, 547 million products |
 | proving | 2.9 s | 1.45 s |
-| checking | 0.8 s | 0.8 s |
+| checking | 0.8 s | 0.8 s; 0.13 s once the links are weighed on every core |
 
 Over 512 instances of 2^21 bits the same takes 1.75 s. The prover's stages before this change (3.0 s):
 commitment 0.24 s, zerocheck 0.28 s, linear check 1.7 s, opening 0.7 s; the linear check was then tightened
@@ -1304,8 +1304,10 @@ a little (set bits walked, the links' weights scaled where their table is made, 
 
 ### Open: the merge's own proof is costly to check, by its links
 
-Checking takes 0.8 s whatever the circuit's size, and most of that is the links: the verifier weighs the
-wiring at a point with a few products for each link, and there are 2.6 million. For a person's node that
+Checking took 0.8 to 0.9 s whatever the circuit's size, and by measurement 0.85 s of it was the links: the
+verifier weighs the wiring at a point with a few products for each link, and there are 2.6 million. (The
+opening's own check is 5 ms.) That weighing now runs on every core, and a node checks the proof in 0.13 s;
+the count of products is the same. For a person's node that
 is nothing. For a merge above this one, which must check this proof inside a circuit, it is some eight
 million field products, thirty times the opening's whole count of mul64. A merge tree needs the links in
 a form that is weighed in few steps: they repeat by row and by kind, so a rule for a row's links and a

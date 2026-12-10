@@ -1659,3 +1659,36 @@ permutations (20 of them the first round's hash of 64 values) and 248 elements h
 With the mask's sumcheck that is two of the three sumchecks. Left: the linear check's rounds, and the
 transcript between the pieces (the header's hash, the commitment bound before it, the evaluations bound
 after).
+
+### The linear check as a circuit (2026-12-10)
+
+`gadgets/lincheck.rs` runs `lincheck::reduce`, the part of the linear check that does not read the circuit:
+the batching challenge and the coordinates drawn, the three evaluations batched with the target, the
+rounds (the rounds gadget's own), the 64 slices bound and the skip coordinate read, and the claim left to
+open: the slices by the Lagrange basis at that coordinate. The basis is given out too, since it is the
+weights of a word's bits in the opening's first claim.
+
+What the rounds end at is not closed in the circuit. Closing it takes the proven circuit's gates and
+links (`Settling::holds`), which is a node's part by the plan; the merge gives out the settling's values.
+The target is told, as `reduce` takes it.
+
+`hidden`'s test `the_linear_checks_circuit_runs_a_proofs_own_rounds` makes a zerocheck and a linear check,
+has the verifier reduce them with its transcript recorded, and gives the circuit the state at the linear
+check's first draw. The batching challenge, the rounds' challenges, what they end at, the skip coordinate,
+the basis and the value equal the verifier's; the links hold; and with the value held, another slice
+breaks a link. The test has no public words and no links, so the draws for them are not exercised here
+(the same drawing code is, in the mask's and the zerocheck's tests).
+
+At a payment's shape (22 rounds): 300 products in the challenge field, so 3,900 in `GF(2^64)`, and about 65
+permutations. About 5 million bits.
+
+The three sumchecks are now circuits, each agreeing with the verifier alone: about 22 million bits
+together, 2% of the merge's circuit. Left of the verifier is the joining:
+
+- the three hashes where one piece's last bound values and the next piece's header meet (the commitment
+  and the zerocheck's header; the evaluations, the linear check's header and the point; the mask's value
+  and the opening's first bytes);
+- the links between pieces: the zerocheck's weights and what it leaves into the mask; its point and
+  evaluations into the linear check; the linear check's claim and the mask's two into the three claims;
+- the headers' own bytes. The linear check's header holds a digest of the links, which carry a payment's
+  public values, so it differs by payment and is a node's to give.

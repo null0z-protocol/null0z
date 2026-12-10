@@ -767,6 +767,148 @@ mod tests {
     }
 
     #[test]
+    fn the_linear_checks_circuit_runs_a_proofs_own_rounds() {
+        // Invariant: from the state the bound claims leave, the circuit draws the batching challenge, the
+        // rounds' challenges and the skip coordinate as the verifier does and comes to what its rounds end at
+        // and to the claim it leaves; its links hold on that witness and on no other slice.
+        use p3_symmetric::CryptographicHasher;
+
+        use crate::gadgets::lincheck::{Given, Lincheck};
+
+        let log_n = 11;
+        let mut rng = SmallRng::seed_from_u64(13);
+        let mut c = Builder::new(&[64, 64], &[64]);
+        let (x, y) = (c.input(0).to_vec(), c.input(1).to_vec());
+        for (bit, wire) in c.and_word(&x, &y).iter().copied().enumerate() {
+            c.output(0, bit, wire);
+        }
+        let circuit = c.finish();
+        let rows: Vec<Vec<u64>> = (0..1 << log_n)
+            .map(|_| alloc::vec![rng.next_u64(), rng.next_u64()])
+            .collect();
+        let batch = Batch::new(&circuit, log_n).unwrap();
+        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
+            words.copy_from_slice(row)
+        });
+        let (public, wiring) = (PublicPorts::default(), Wiring::default());
+        let fresh = |log| {
+            Kept::new(Seen {
+                inner: p3_challenger::HashChallenger::new(Vec::new(), Shake256Hash),
+                log,
+            })
+        };
+        let mut prover = fresh(None);
+        let (zero, claims) = zerocheck::prove(&batch, &witness, 0, &mut prover);
+        let (proof, _) = lincheck::prove(&batch, &witness, &claims, &public, &wiring, &mut prover);
+        let log = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let mut verifier = fresh(Some(log.clone()));
+        let claims = zerocheck::verify(&batch, &zero, 0, &mut verifier).unwrap();
+        let before = log.lock().unwrap().len();
+        let (claim, settling) = lincheck::reduce(
+            &batch,
+            &claims,
+            &public,
+            &wiring,
+            &proof,
+            &mut verifier,
+            |_, _, _| Challenge::ZERO,
+        )
+        .unwrap();
+        assert!(settling.holds(&batch, &public, &wiring));
+        // The transcript run again from its bytes: the state at the linear check's first draw.
+        let events = log.lock().unwrap().clone();
+        let (mut input, mut left, mut state) = (Vec::new(), 0, None);
+        for (at, &(observed, byte)) in events.iter().enumerate() {
+            if observed {
+                left = 0;
+                input.push(byte);
+                continue;
+            }
+            if left == 0 {
+                let hashed: [u8; 64] = Shake256Hash.hash_iter(input.iter().copied());
+                (input, left) = (hashed.to_vec(), 64);
+                if at >= before && state.is_none() {
+                    state = Some(hashed);
+                }
+            }
+            left -= 1;
+        }
+        let hashed = state.expect("a draw of the linear check");
+        let state: [u64; 8] = core::array::from_fn(|lane| {
+            u64::from_le_bytes(hashed[8 * lane..8 * lane + 8].try_into().unwrap())
+        });
+        let limbs = |element: Challenge| element.coefficients().map(Poly64::to_bits);
+        let each = |of: &[Challenge]| of.iter().map(|&x| limbs(x)).collect::<Vec<_>>();
+        let rounds: Vec<[[u64; 5]; 2]> = proof.rounds.iter().map(|pair| pair.map(limbs)).collect();
+        let evals = [claims.a, claims.b, claims.c].map(limbs);
+        fn given<'a>(
+            state: [u64; 8],
+            evals: [[u64; 5]; 3],
+            rounds: &'a [[[u64; 5]; 2]],
+            slices: &'a [[u64; 5]],
+        ) -> Given<'a> {
+            Given {
+                state,
+                evals,
+                target: [0; 5],
+                rounds,
+                slices,
+            }
+        }
+        let shape = Lincheck {
+            rounds: rounds.len(),
+            ports: 0,
+            wires: 0,
+            left: 8,
+        };
+        let made = shape.circuit();
+        let mut slices = each(&proof.slices);
+        let (filled, ran) = shape.witness(&made, &given(state, evals, &rounds, &slices));
+        assert_eq!(ran.alpha, limbs(settling.alpha));
+        assert_eq!(ran.challenges, each(&settling.point));
+        assert_eq!(ran.expected, limbs(settling.expected));
+        assert_eq!(
+            (ran.skip, ran.value),
+            (limbs(claim.point.skip), limbs(claim.value))
+        );
+        assert_eq!(
+            ran.basis,
+            each(&claim.clone().into_weighted().opening.low_weights)
+        );
+        // With the value held to the claim's, another slice breaks a link.
+        let words = shape.words(&made);
+        let mut links = shape.links(&made, 0);
+        links.extend(
+            words
+                .value
+                .clone()
+                .zip(ran.value)
+                .map(|(word, limb)| crate::wiring::Link::fixed((0, word), limb)),
+        );
+        let links = Wiring::new(0, links);
+        let alone = Batch::new(&made, 0).unwrap();
+        assert_eq!(links.broken(&alone, filled.z()), None);
+        slices[5][0] ^= 1;
+        assert!(
+            links
+                .broken(
+                    &alone,
+                    shape
+                        .witness(&made, &given(state, evals, &rounds, &slices))
+                        .0
+                        .z()
+                )
+                .is_some()
+        );
+        std::eprintln!(
+            "LINCHECK rounds {}, bits 2^{}, products {}",
+            shape.rounds,
+            made.k_log(),
+            made.num_ands()
+        );
+    }
+
+    #[test]
     fn a_masked_proof_verifies_and_a_changed_one_does_not() {
         let log_n = 11;
         let mut rng = SmallRng::seed_from_u64(7);

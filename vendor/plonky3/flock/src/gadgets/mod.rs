@@ -20,6 +20,7 @@ pub mod joined;
 pub mod keccak;
 pub mod keccak_rounds;
 mod layout;
+pub mod lincheck;
 pub mod lock;
 pub mod mask;
 pub mod merkle;

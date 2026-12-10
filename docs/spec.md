@@ -961,6 +961,26 @@ point). Provisional. What can be traced depends on where the fault was:
         - Not set: the rate (4% a year was the owner's example), the least bond, and whether the bond
           that earns for one relay has a top. Without a top, one relay with a large bond earns as much as
           many relays do while adding one relay's capacity.
+      - **The term, and what is lost (the owner's decision, 2026-12-10; not built).**
+        - *A bond is locked for a term, longer for a larger bond.* To earn more is to commit to running a
+          relay for longer.
+        - *The yield is locked with it.* What a relay earns is not paid out as it is earned: it is held
+          with the bond and comes free when the term ends.
+        - *A relay that stops loses everything.* Down for longer than a set time, a day say, within its
+          term, a relay gives up its whole bond and all the yield held with it.
+        - Provisional, not the owner's: what is given up goes to the pool, so it pays the relays that
+          stayed. It could be destroyed instead.
+        - Not set: the terms for each size of bond, the time down that is allowed.
+        - **Risks of losing everything for a day down, plainly.**
+          - *An attack that pays.* Who can keep a relay off the network for a day (flooding its line is
+            enough) makes it lose its bond. If what is lost goes to the pool, the other relays gain by
+            it. Destroying what is lost takes that gain away; nothing takes away the harm.
+          - *Who judges "down".* The chain sees no traffic: a relay is down when the checks say so, and
+            whoever does the checking can say so falsely. The checks must come from many, picked by lot.
+          - *Homes fall out.* A power cut or a line fault of a day is common at home and rare in a hall
+            of machines. The rule moves relays to a few large hosts, who can all be watched at once.
+          - A milder rule that keeps the owner's aim: a day down loses the term's yield; the bond is lost
+            only for staying down, or for a proved wrong such as signing two routing keys at once.
       - Also open: the checks in detail, and whether pay can follow traffic at all without someone
         trusted to measure it.
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a

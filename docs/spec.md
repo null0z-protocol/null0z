@@ -1073,7 +1073,13 @@ point). Provisional. What can be traced depends on where the fault was:
   (provisional: a block holds some 49 payments and comes every five minutes), whoever sends them. Peers that came
   to the node have half of that between them; peers the node chose can use all of it; the node's own payments are
   always checked. A transaction past the budget is let go unread and its sender kept: its wallet sends it again.
-  Blocks are not under this budget. Not built: preferring long-lived peers.
+  Blocks are not under this budget.
+- **Choosing among peers, built 2026-12-10.** Of a node's 32 places, 8 are kept for peers it chooses itself:
+  peers that come have 24, and at most 2 of those from one part of the network (the first half of an IPv4
+  address, the first quarter of an IPv6 one). A peer with no place is refused before the key exchange, so it
+  costs the node nothing; a peer that holds a place keeps it, so the long-lived are preferred. The place a node
+  joins next is drawn by lot from those it knows, one in a part of the network none of its peers is in if there
+  is one. This is against one party surrounding a node. Not built: remembering which places proved good.
 - The waiting transactions (`crates/mempool`), checked cheapest rule first. The stamp: a nonce that gives
   `hash(stamp, hash(stamp, transaction bytes), nonce)` 20 leading zero bits, over the proof too, so one stamp
   cannot carry many forged proofs. The fee floor: 10,000 units (0.0001 coin) for 2 outputs, twice that for 4,

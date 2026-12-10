@@ -15,7 +15,7 @@
 //! passes on each such place it had not heard of, and a node with fewer than `WANT` peers joins one it knows of.
 //! Nothing checks that a place named is a node until it is tried. What a node knows is kept in the file `peers` of
 //! its directory, one place a line, so it finds the network again without being told. Not
-//! here yet: choosing among peers, and a pruned node fetching a deep fork from an archive
+//! here yet: a pruned node fetching a deep fork from an archive
 //! node.
 
 use chain::Header;
@@ -40,6 +40,9 @@ use zeroize::Zeroizing;
 pub const PEERS: usize = 32;
 /// A node with fewer peers than this joins nodes it has heard of. Provisional.
 const WANT: usize = 8;
+/// The most peers that came to a node from one part of the network (`group`): who holds one part cannot fill a
+/// node's places from it. Provisional.
+const GROUP: usize = 2;
 /// The most nodes a node remembers hearing of. Provisional.
 const KNOWN: usize = 1_024;
 /// How often a node with fewer than `WANT` peers tries one more.
@@ -220,9 +223,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     if lock(&self.peers).len() >= WANT {
                         continue;
                     }
+                    let joined: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
                     let mut book = lock(&self.book);
                     let free = |at: &&SocketAddr| !book.linked.iter().any(|(_, place)| place == *at);
-                    let Some(next) = book.known.iter().find(free).copied() else { continue };
+                    let free: Vec<SocketAddr> = book.known.iter().filter(free).copied().collect();
+                    let lot = random::<8>().map_or(0, |lot| u64::from_le_bytes(*lot));
+                    let Some(next) = pick(&free, &joined, lot) else { continue };
                     book.linked.push((next, next));
                     drop(book);
                     peers.spawn(move || {
@@ -566,6 +572,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Opens the link, lists the peer and asks it for its chain.
     fn meet(&self, stream: &mut TcpStream, at: SocketAddr, connected: bool) -> io::Result<(Peer, Open)> {
+        // Before the key exchange, which costs: a peer that came has a place only among those kept for such.
+        let peers: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
+        if !room(at, connected, &peers, &lock(&self.book).dialed) {
+            return Err(ErrorKind::ConnectionRefused.into());
+        }
         stream.set_read_timeout(Some(WAIT))?;
         stream.set_write_timeout(Some(WAIT))?;
         let randomness = random::<64>()?;
@@ -720,6 +731,37 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 }
 
 /// A lock, whether or not a thread died holding it: what it guards is changed only by calls that leave it whole.
+/// The part of the network a place is in: the first half of an IPv4 address, the first quarter of an IPv6 one.
+/// One who has many addresses mostly has them in few such parts.
+fn group(at: &SocketAddr) -> u64 {
+    match at.ip() {
+        std::net::IpAddr::V4(ip) => u64::from(u16::from_be_bytes([ip.octets()[0], ip.octets()[1]])),
+        std::net::IpAddr::V6(ip) => {
+            1 << 40 | u64::from(u32::from_be_bytes(*ip.octets().first_chunk().unwrap_or(&[0; 4])))
+        }
+    }
+}
+
+/// Says whether a node with `peers`, of which it chose `dialed`, has a place for the peer at `at` (spec:
+/// "Network"). One it chose itself (`connected`) has any of the `PEERS` places. One that came has only those not
+/// kept for the node's own choices, `WANT` of them, and at most `GROUP` from one part of the network: so
+/// whoever opens many links cannot take every place, and those that hold theirs longest keep them. The same
+/// machine's own links are not counted by part: a node behind Tor is reached from there.
+fn room(at: SocketAddr, connected: bool, peers: &[SocketAddr], dialed: &[SocketAddr]) -> bool {
+    let came = || peers.iter().filter(|peer| !dialed.contains(peer));
+    let near = came().filter(|peer| group(peer) == group(&at)).count();
+    peers.len() < PEERS && (connected || came().count() < PEERS - WANT && (at.ip().is_loopback() || near < GROUP))
+}
+
+/// The place to join next of those `free`, by `lot`: one in a part of the network no peer is in, if there is
+/// one. Not the first known, which whoever named places first would choose.
+fn pick(free: &[SocketAddr], peers: &[SocketAddr], lot: u64) -> Option<SocketAddr> {
+    let far: Vec<SocketAddr> =
+        free.iter().filter(|at| peers.iter().all(|peer| group(peer) != group(at))).copied().collect();
+    let of = if far.is_empty() { free } else { &far[..] };
+    of.get(usize::try_from(lot % u64::try_from(of.len().max(1)).unwrap_or(1)).unwrap_or(0)).copied()
+}
+
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1115,6 +1157,28 @@ mod tests {
         until(|| a.height() == b.height());
         link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
         assert_eq!(held(&ledger), money::reward(1) + money::reward(2) - 7 - fee, "from where it had got to");
+    }
+
+    #[test]
+    fn peers_that_come_cannot_take_every_place_and_the_next_joined_is_far_from_the_rest() {
+        let at = |a: u8, b: u8, c: u8| SocketAddr::from(([a, b, c, 1], 1));
+        // Two from one part of the network have places; a third from it has none, one from elsewhere has.
+        let peers = [at(9, 9, 1), at(9, 9, 2)];
+        assert!(!room(at(9, 9, 3), false, &peers, &[]) && room(at(9, 8, 3), false, &peers, &[]));
+        assert!(room(at(9, 9, 3), true, &peers, &[]), "a peer the node chose is not counted so");
+        assert!(room(at(9, 9, 3), false, &peers, &peers[..1]), "nor is one it chose counted among those that came");
+        assert!(room(at(127, 0, 0), false, &[at(127, 0, 1), at(127, 0, 2)], &[]));
+        // Those that came fill all but the places kept for the node's own choices, which stay open to those.
+        let came: Vec<SocketAddr> = (0..PEERS - WANT).map(|i| at(10, u8::try_from(i).unwrap(), 0)).collect();
+        assert!(!room(at(11, 0, 0), false, &came, &[]) && room(at(11, 0, 0), true, &came, &[]));
+        assert!(room(at(11, 0, 0), false, &came[1..], &[]));
+        let all: Vec<SocketAddr> = (0..PEERS).map(|i| at(10, u8::try_from(i).unwrap(), 0)).collect();
+        assert!(!room(at(11, 0, 0), true, &all, &all));
+        // The next joined is drawn by lot from the places in a part no peer is in, or from all if there is none.
+        let free = [at(9, 9, 7), at(5, 5, 5), at(6, 6, 6)];
+        assert!((0..9).all(|lot| pick(&free, &peers, lot) != Some(free[0])));
+        assert_eq!((pick(&free, &peers, 0), pick(&free, &peers, 1)), (Some(free[1]), Some(free[2])));
+        assert_eq!((pick(&free[..1], &peers, 5), pick(&[], &peers, 5)), (Some(free[0]), None));
     }
 
     #[test]

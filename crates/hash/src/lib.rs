@@ -48,6 +48,8 @@ pub enum Tag {
     Stamp,
     /// The keys of a link between two nodes, from the ML-KEM shared secret.
     Link,
+    /// A node's name on a path, and the keys of a layer wrapped for it (`crates/route`).
+    Route,
     /// The transcript of a proof: what its challenges are drawn from.
     Proof,
     /// A proof as a block commits to it: what stands where the proof has been dropped.
@@ -156,6 +158,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Check => b"check",
         Tag::Stamp => b"stamp",
         Tag::Link  => b"link",
+        Tag::Route => b"route",
         Tag::Proof => b"proof",
         Tag::Light => b"light",
         Tag::NkCm  => b"nk_cm",

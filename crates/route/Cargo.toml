@@ -1,0 +1,15 @@
+[package]
+name = "route"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] } # AES-256-GCM for each layer; NCC-audited line (2020)
+hash = { version = "0.1.0", path = "../hash" }
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # formally verified ML-KEM
+zeroize = "=1.9.2" # wipes secrets when dropped

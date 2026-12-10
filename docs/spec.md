@@ -916,6 +916,21 @@ point). Provisional. What can be traced depends on where the fault was:
       as a fast stream; and a new network hides little until many use it.
     - Order: the cells, the node keys and the keyed hops are built first and in this general form, for
       payments; circuits, services and paid relays after the coin works end to end.
+    - **Why it matters to the coin (the owner, 2026-12-10).** A coin alone has no use of its own. A network
+      people route through gives it one, and three kinds of people a reason to be there: miners, who secure
+      the chain; relays, who carry traffic and are paid for it without mining; and users, who pay for
+      privacy that still holds against a quantum computer. Tor has the last and neither of the others: its
+      relays are volunteers.
+    - **Open, not designed: how a relay is paid.** A payment a relay can tie to a packet would name the
+      sender to it. Channels today are in the transparent pool. What is needed is a payment a relay can
+      check and cash without learning who paid or which circuit it was for.
+    - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a
+      layer each: a secret sealed to the node's ML-KEM-1024 key, and under it the next node's name and the
+      layer inside (AES-256-GCM, two keys a layer from the secret). A node opens its layer and hands on what
+      was inside, filled with fresh random bytes to the size it came at: 8 kB, 64 kB or 1 MB (provisional),
+      so a packet has one size along its path and no bytes in common from link to link. A node learns the
+      node before, the node after, and about where on the path it is. Not built: nodes holding and telling
+      such keys, the node and wallet using packets, circuits that answer.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global

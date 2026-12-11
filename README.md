@@ -126,5 +126,4 @@ is kept for reports.
 
 ## License
 
-MIT or Apache-2.0, at your choice, as declared in `Cargo.toml`. `vendor/plonky3` and the RandomX library keep
-their own licences.
+MIT: see [LICENSE](LICENSE). `vendor/plonky3` and the RandomX library keep their own licences.

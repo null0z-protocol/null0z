@@ -5,7 +5,7 @@ exclude = ["vendor"] # the binary prover's fork of Plonky3, a workspace of its o
 
 [workspace.package]
 edition = "2024"
-license = "MIT OR Apache-2.0"
+license = "MIT"
 publish = false
 
 # Optimized even in debug builds (overflow checks stay on): unoptimized SLH-DSA key generation takes seconds.

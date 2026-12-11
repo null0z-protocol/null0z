@@ -409,7 +409,8 @@ fn receive(store: &Path, hub: &str, node: &str, [channel, payment, amount, invoi
     }
     std::fs::write(payment, payment_out(word.total, &word.held, &word.signature))?;
     std::fs::remove_file(&kept)?;
-    println!("paid {}; the channel stands at {}", coins(held.amount), coins(word.total));
+    let (paid, stands) = (coins(held.amount), coins(word.total));
+    println!("paid {paid}; the channel stands at {stands}, this wallet's if closed before block {}", channel.height);
     Ok(())
 }
 

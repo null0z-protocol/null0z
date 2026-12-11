@@ -12,6 +12,9 @@ workspace = true
 # A test network: blocks every 5 seconds and rewards spendable after 2, so a payment can be tried in a minute.
 # Its blocks are not the real network's, whose nodes refuse them.
 test-network = []
+# The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
+# own, so its transactions are no other network's.
+public-test-network = []
 
 [dependencies]
 hash = { version = "0.1.0", path = "../hash" }

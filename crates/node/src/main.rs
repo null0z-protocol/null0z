@@ -60,10 +60,7 @@ fn main() -> io::Result<()> {
         if mergers.is_empty() { proof::merge::merged(paid) } else { proof::merge::merged_by(paid, &ask) }
     };
     let listener = TcpListener::bind(&at)?;
-    say(
-        "chain",
-        &format!("{} blocks in {dir}{}", node.height(), if cfg!(feature = "test-network") { NOTICE } else { "" }),
-    );
+    say("chain", &format!("{} blocks in {dir}{NOTICE}", node.height()));
     say(
         "net",
         &format!(
@@ -139,8 +136,12 @@ fn main() -> io::Result<()> {
 const AGAIN: Duration = Duration::from_secs(30);
 /// How often a mining node says how fast it mines.
 const RATE: Duration = Duration::from_secs(10);
-/// Said of the chain on the test network.
-const NOTICE: &str = "; this is the test network, its coins are worth nothing; times are UTC";
+/// Said of the chain on a test network.
+const NOTICE: &str = if cfg!(any(feature = "test-network", feature = "public-test-network")) {
+    "; this is the test network, its coins are worth nothing; times are UTC"
+} else {
+    ""
+};
 /// The colour each kind of line has on a terminal, as the number of its escape sequence.
 #[rustfmt::skip]
 const COLOURS: [(&str, u8); 4] = [

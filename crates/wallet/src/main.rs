@@ -77,6 +77,7 @@
 //! addresses 0 to 3 of each kind.
 
 mod hub;
+mod release;
 
 use channel::public::{Channel, Held};
 use hash::Digest;
@@ -135,6 +136,7 @@ fn main() -> io::Result<()> {
         }
         ["check", node, file, address @ ..] if address.len() <= 1 => check(node, file, address.first().copied())?,
         [command, rest @ ..] if command.starts_with("hub") => hub::command(command, rest)?,
+        [command, rest @ ..] if command.starts_with("release") => release::command(command, rest)?,
         ["channel-secret", secret, lock] => {
             let made = random()?;
             std::fs::write(secret, wallet::lock_text('s', &made))?;
@@ -221,7 +223,8 @@ fn usage<T>() -> io::Result<T> {
          wallet channel-back <node> <channel file> <payment file>\n       \
          wallet hub <directory> <address to listen on> <node> <fee> | hub-open <hub> <channel file>\n       \
          wallet hub-receive <store> <hub> <node> <channel file> <payment file> <amount> <invoice file>\n       \
-         wallet hub-pay <store> <hub> <node> <channel file> <payment file> <invoice file>"
+         wallet hub-pay <store> <hub> <node> <channel file> <payment file> <invoice file>
+                wallet release-key | release-sign <file>... | release-check <key file> <file>..."
     );
     Err(ErrorKind::InvalidInput.into())
 }

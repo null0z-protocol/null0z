@@ -6,8 +6,14 @@
 pub const COIN: u64 = 100_000_000;
 /// Blocks between halvings: about four years of 300-second blocks.
 pub const HALVING: u64 = 420_000;
-/// Blocks before a coinbase may be spent: about 16.7 hours. 2 on the test network.
-pub const MATURITY: u64 = if cfg!(feature = "test-network") { 2 } else { 200 };
+/// Blocks before a coinbase may be spent: about 16.7 hours. 2 on the test network, 20 on the public one.
+pub const MATURITY: u64 = if cfg!(feature = "test-network") {
+    2
+} else if cfg!(feature = "public-test-network") {
+    20
+} else {
+    200
+};
 
 /// The treasury's share of a subsidy, in parts of `PER`: 6.9%.
 const SHARE: u64 = 69;

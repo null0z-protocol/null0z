@@ -27,7 +27,7 @@ pub const MAX_PROOF: usize =
 /// shielded pool stays the main one. Provisional.
 pub const TRANSPARENT: usize = BLOCK / 10;
 /// The network: in every transaction ID, so a transaction from one chain is invalid on any other (a fork, testnet).
-pub const NETWORK: &[u8] = b"coin testnet 0";
+pub const NETWORK: &[u8] = if cfg!(feature = "public-test-network") { b"coin testnet 1" } else { b"coin testnet 0" };
 
 /// The only (inputs, outputs) shapes allowed, padded with dummies, so a shape says little. Provisional: benchmarks.
 pub const SHAPES: [(usize, usize); 3] = [(2, 2), (4, 4), (16, 16)];

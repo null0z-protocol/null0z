@@ -317,6 +317,35 @@ pub fn link_verify(ml_dsa: &[u8; T_KEY], name: &Digest, signature: &[u8; T_SIGNA
 
 /// The context of a node's signature over a link's name.
 const NODE_CONTEXT: &[u8] = b"coin-node";
+const RELEASE_CONTEXT: &[u8] = b"coin-release";
+
+/// Bytes of a release's signature: ML-DSA-87's, then SLH-DSA's.
+pub const RELEASE: usize = T_SIGNATURE + T_FALLBACK;
+
+/// Both of `keys`' signatures over `file`, the hash of a released file: who runs the file checks both, so a
+/// break of one scheme alone forges no release (spec: "Defences against breaks not yet known"). Slow: seconds.
+///
+/// # Panics
+/// Never: signing fails only on a context over 255 bytes.
+#[must_use]
+pub fn release_sign(keys: &Spend, file: &Digest, randomness: [u8; 32]) -> Vec<u8> {
+    let second = keys.slh_dsa.try_sign_with_context(file, RELEASE_CONTEXT, Some(&randomness));
+    let second = second.expect("the context is short").to_bytes();
+    [&sign_as(RELEASE_CONTEXT, keys, file, randomness)[..], &second[..]].concat()
+}
+
+/// Whether `signature` is both keys' over `file`.
+#[must_use]
+pub fn release_verify(ml_dsa: &[u8; T_KEY], slh_dsa: &[u8; 64], file: &Digest, signature: &[u8; RELEASE]) -> bool {
+    let (first, second) = signature.split_at(T_SIGNATURE);
+    let key = VerifyingKey::<Shake256s>::try_from(&slh_dsa[..]);
+    let second = slh_dsa::Signature::<Shake256s>::try_from(second);
+    first.try_into().is_ok_and(|first| verify_as(RELEASE_CONTEXT, ml_dsa, file, first))
+        && key
+            .ok()
+            .zip(second.ok())
+            .is_some_and(|(key, s)| key.try_verify_with_context(file, RELEASE_CONTEXT, &s).is_ok())
+}
 
 /// A node's identity: the ML-DSA-87 key pair it signs the names of its links with, so that a peer who knows
 /// its name knows it is the one at the other end. It holds no coins.
@@ -562,5 +591,24 @@ mod tests {
         assert!(verify(key, &id, &signature));
         assert!(!verify(key, &[4; 64], &signature), "another transaction");
         assert!(!t_verify(key, &id, &signature), "not good as a transparent spend");
+    }
+
+    #[test]
+    fn a_release_needs_both_signatures() {
+        let (keys, file) = (spend(&[7; 32]), [3; 64]);
+        let (ml_dsa, slh_dsa) = public(&keys);
+        let signature: Box<[u8; RELEASE]> = release_sign(&keys, &file, [1; 32]).try_into().unwrap();
+        assert!(release_verify(&ml_dsa, &slh_dsa, &file, &signature));
+        assert!(!release_verify(&ml_dsa, &slh_dsa, &[4; 64], &signature), "another file");
+        for at in [0, T_SIGNATURE] {
+            let mut bent = signature.clone();
+            bent[at] ^= 1;
+            assert!(!release_verify(&ml_dsa, &slh_dsa, &file, &bent), "one scheme's signature alone is not enough");
+        }
+        let other = public(&spend(&[8; 32]));
+        assert!(
+            !release_verify(&other.0, &slh_dsa, &file, &signature)
+                && !release_verify(&ml_dsa, &other.1, &file, &signature)
+        );
     }
 }

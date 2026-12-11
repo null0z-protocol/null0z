@@ -73,6 +73,8 @@ pub enum Tag {
     TOther,
     /// The treasury's coin of a block, as a transparent input names it: no transaction made it.
     Treasury,
+    /// A released file, as its signatures name it.
+    Release,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -239,6 +241,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::EnrollCm => b"enroll_cm",
         Tag::TOther => b"t_other",
         Tag::Treasury => b"treasury",
+        Tag::Release  => b"release",
     }
 }
 

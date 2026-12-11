@@ -6,8 +6,14 @@
 
 use hash::{Digest, Tag, hash};
 
-/// Seconds between blocks: 5 on the test network.
-pub const TARGET: u64 = if cfg!(feature = "test-network") { 5 } else { 300 };
+/// Seconds between blocks: 5 on the test network, 60 on the public one.
+pub const TARGET: u64 = if cfg!(feature = "test-network") {
+    5
+} else if cfg!(feature = "public-test-network") {
+    60
+} else {
+    300
+};
 /// Blocks the difficulty averages over. Provisional.
 pub const WINDOW: usize = 60;
 /// How far ahead of a node's clock a block's time may be: `WINDOW * TARGET / 20`, Zawy's advice for LWMA. Provisional.

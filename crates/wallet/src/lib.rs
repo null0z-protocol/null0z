@@ -33,10 +33,24 @@ use zeroize::Zeroizing;
 /// Bytes of an ML-KEM-1024 key.
 const KEM: usize = 1568;
 
-/// Blocks a saved note is its wallet's alone, about a year. From then on the backup wallet may spend it too.
-pub const SAVE: u64 = if cfg!(feature = "test-network") { 40 } else { 105_120 };
-/// A saved note is saved again once its lock is this near, about three months.
-pub const RENEW: u64 = if cfg!(feature = "test-network") { 10 } else { 26_280 };
+/// Blocks a saved note is its wallet's alone, about a year (a day on the public test network). From then on
+/// the backup wallet may spend it too.
+pub const SAVE: u64 = if cfg!(feature = "test-network") {
+    40
+} else if cfg!(feature = "public-test-network") {
+    1_440
+} else {
+    105_120
+};
+/// A saved note is saved again once its lock is this near, about three months (six hours on the public test
+/// network).
+pub const RENEW: u64 = if cfg!(feature = "test-network") {
+    10
+} else if cfg!(feature = "public-test-network") {
+    360
+} else {
+    26_280
+};
 /// Blocks a sent transaction's notes are left alone, waiting to be seen spent, before they may be spent again.
 /// Provisional.
 pub const PENDING: u64 = 24;

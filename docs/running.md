@@ -4,6 +4,25 @@ This is the test network: 5-second blocks, and a reward can be spent 2 blocks af
 worth nothing. The real rules (5-minute blocks, 200 blocks before a reward can be spent) are the build without
 `--features test-network`.
 
+The public test network is a third build, `--features public-test-network`: 60-second blocks, 20 blocks before
+a reward can be spent, and a network name of its own, so its nodes and the 5-second network's refuse each
+other. Build it into a directory of its own (`--target-dir target/public-test`).
+
+## Checking a download
+
+A released program comes with a file beside it, `<program>.sig`: the release key's two signatures over the
+program, one under ML-DSA-87 and one under SLH-DSA. With the release key in a file (its text is published
+with the source and on the site; compare the two):
+
+```
+wallet release-check release.key node wallet
+```
+
+It names each file the key signed under both schemes and stops at the first it did not: do not run that one.
+The first `wallet` cannot check itself; check it with one you built from the source. Whoever holds the release
+key's words signs with `wallet release-sign node wallet < release.words`, and `wallet release-key` prints the
+key's public text.
+
 ## One click
 
 Double-click `start.cmd`. The first time it builds the programs (which needs Rust, a C compiler and CMake; after

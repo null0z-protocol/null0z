@@ -333,10 +333,8 @@ impl Forks {
             return Ok(false);
         }
         let (total, key) = self.fits(&header, now)?;
-        let work = work(&key, &header.encode());
-        if !chain::meets(&work, header.difficulty) {
-            return Err(Refused::Work);
-        }
+        let work = chain::work_of(&header, &key, work).filter(|work| chain::meets(work, header.difficulty));
+        let work = work.ok_or(Refused::Work)?;
         let at = if let Some(at) = at {
             at
         } else {

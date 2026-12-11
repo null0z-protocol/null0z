@@ -77,6 +77,8 @@ pub enum Tag {
     Release,
     /// A relay's notice, as its lasting key signs it, and the address no key opens that a relay's bond names.
     Relay,
+    /// What a Monero coinbase commits to of a block it merge-mines, and the chain's ID among merge-mined chains.
+    Merged,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -245,6 +247,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Treasury => b"treasury",
         Tag::Release  => b"release",
         Tag::Relay    => b"relay",
+        Tag::Merged   => b"merged",
     }
 }
 

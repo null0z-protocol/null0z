@@ -22,6 +22,9 @@ use tx::{Proved, Tx};
 
 /// The most headers in one message.
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
+/// The most bytes of headers in one message, which merge-mined headers, each with a Monero coinbase, can reach
+/// before `BATCH` does.
+pub const HEADERS: usize = 32 << 20;
 /// The most blocks a node names to say where its chain is: enough for any height.
 const LOCATOR: usize = 64;
 /// The most keys one `Routes` names: a node's own and some of its peers'.
@@ -93,7 +96,8 @@ pub enum Message {
     /// Asks for the headers of the receiver's active chain after the first of these blocks that is on it, or from
     /// its first block if none is.
     GetHeaders(Vec<Digest>),
-    /// The answer: at most `BATCH` headers in order, fewer only when the chain ends with them.
+    /// The answer: at most `BATCH` headers in order and at most `HEADERS` bytes of them, fewer only when the
+    /// chain ends with them ([`full`]).
     Headers(Vec<Header>),
     /// The sender's active chain has a new last block.
     Tip(Header),
@@ -211,7 +215,7 @@ impl Message {
         };
         Some(match kind {
             0 if ids.1.is_empty() && ids.0.len() <= LOCATOR => Message::GetHeaders(ids.0.to_vec()),
-            1 => Message::Headers(headers(body).filter(|headers| headers.len() <= BATCH)?),
+            1 => Message::Headers(headers(body).filter(|headers| headers.len() <= BATCH && size(headers) <= HEADERS)?),
             2 => Message::Tip(headers(body).filter(|headers| headers.len() == 1)?.pop()?),
             3 => Message::GetBlock(body.try_into().ok()?),
             4 if body.len() <= tx::BLOCK + tx::PROOFS => Message::Block(Box::new(Block::decode(body)?)),
@@ -387,7 +391,7 @@ impl Peer {
     ) -> Result<Option<Message>, Stopped> {
         let wanted = |want: &VecDeque<Digest>, block: &Block| want.front() == Some(&block.header.id());
         match (message, &mut self.0) {
-            (Message::GetHeaders(locator), _) => Ok(Some(Message::Headers(forks.after(&locator, BATCH)))),
+            (Message::GetHeaders(locator), _) => Ok(Some(Message::Headers(fit(forks.after(&locator, BATCH))))),
             (Message::GetBlock(id), _) => {
                 Ok(Some(forks.block(&id).map_or(Message::Missing(id), |block| Message::Block(Box::new(block)))))
             }
@@ -524,12 +528,12 @@ impl Peer {
         }
         let mut worked = |end: &mut End, h: &Header| {
             let key = end.key();
-            end.push(h, now) && chain::meets(&work(&key, &h.encode()), h.difficulty)
+            end.push(h, now) && chain::worked(h, &key, &mut work)
         };
         if !headers.iter().all(|h| worked(end, h)) {
             return self.stop(Stopped::Bad);
         }
-        if headers.len() == BATCH {
+        if full(headers) {
             marks.push(end.id);
             return Ok(Some(Message::GetHeaders(vec![end.id])));
         }
@@ -579,6 +583,29 @@ impl Peer {
 #[must_use]
 pub fn tip(forks: &Forks) -> Option<Message> {
     forks.header(&forks.state().tip()).cloned().map(Message::Tip)
+}
+
+/// Whether a `Headers` answer is as long as one may be, so the chain may go on after it: `BATCH` headers, or so
+/// many bytes that one more might not have fitted.
+#[must_use]
+pub fn full(headers: &[Header]) -> bool {
+    headers.len() == BATCH || size(headers) + chain::HEADER + 4 + chain::AUX > HEADERS
+}
+
+/// The first of `headers` that fit in `HEADERS` bytes.
+fn fit(mut headers: Vec<Header>) -> Vec<Header> {
+    let mut total = 0;
+    let fitting = headers.iter().take_while(|h| {
+        total += h.encode().len();
+        total <= HEADERS
+    });
+    headers.truncate(fitting.count());
+    headers
+}
+
+/// Bytes of `headers` on the wire.
+fn size(headers: &[Header]) -> usize {
+    headers.iter().map(|h| h.encode().len()).sum()
 }
 
 #[cfg(test)]

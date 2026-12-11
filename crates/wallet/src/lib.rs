@@ -519,7 +519,7 @@ impl Ledger {
     /// header names; if not, this is not the chain from its first block and the view is of no use.
     pub fn add(&mut self, block: Block, now: u64, work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32]) -> bool {
         let (header, key, mut end) = (&block.header, self.end.key(), self.end.clone());
-        let worked = end.push(header, now) && chain::meets(&work(&key, &header.encode()), header.difficulty);
+        let worked = end.push(header, now) && chain::worked(header, &key, &work);
         if !worked || !block.rooted() {
             return false; // and the view is as it was
         }
@@ -675,7 +675,7 @@ impl<S: Read + Write> Node<S> {
                     return Err(ErrorKind::InvalidData.into());
                 }
             }
-            if headers.len() < peer::BATCH {
+            if !peer::full(&headers) {
                 return Ok(settled);
             }
         }

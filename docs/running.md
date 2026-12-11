@@ -216,6 +216,22 @@ A relay whose link to a node ends is forgotten by that node until the relay sign
 stops is soon no longer offered to wallets. A payment already wrapped for one that stopped is lost on the way
 and sent again by the wallet the next time it runs, two blocks or more later.
 
+## Merge mining with Monero
+
+A node started with `--p2pool <place>` answers the calls `P2Pool` makes of a chain it merge-mines, so Monero's
+miners can mine Null0z with the same work (spec: "Consensus", merge mining). On the machine that runs `monerod`
+and `P2Pool`:
+
+```
+node data 0.0.0.0:18445 --p2pool 127.0.0.1:18446
+p2pool --host 127.0.0.1 --wallet <Monero address> --merge-mine http://127.0.0.1:18446 <Null0z address>
+```
+
+The Null0z address is one `wallet address` writes; every block of this chain found by way of `P2Pool` pays it.
+The node prints `P2POOL` as it starts. Keep the place on `127.0.0.1` or behind a firewall: anyone who reaches it
+can ask for blocks to be made. A node can mine on its own threads (`--mine`) and through `P2Pool` at once; the
+chain takes whichever block comes first.
+
 ## Over Tor
 
 Tor hides where a node or a wallet is. Run Tor yourself (the Tor expert bundle or Tor Browser's `tor`); its

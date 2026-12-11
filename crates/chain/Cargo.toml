@@ -18,3 +18,5 @@ public-test-network = []
 
 [dependencies]
 hash = { version = "0.1.0", path = "../hash" }
+sha2 = { version = "=0.11.3", default-features = false } # SHA-256: where P2Pool places a merge-mined chain under its tag
+sha3 = { version = "=0.12.0", default-features = false } # Keccak-256, Monero's hash: a merge-mined Monero block's coinbase and transaction tree

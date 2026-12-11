@@ -4,7 +4,10 @@
 //! chains run. The window and the future time limit are provisional until the timestamp-attack
 //! simulations the spec asks for set them.
 
+pub mod monero;
+
 use hash::{Digest, Tag, hash};
+use monero::Block as Monero;
 
 /// Seconds between blocks: 5 on the test network, 60 on the public one.
 pub const TARGET: u64 = if cfg!(feature = "test-network") {
@@ -27,11 +30,14 @@ pub const EPOCH: u64 = 2_048;
 /// Blocks between the one whose ID becomes the key and the first mined under it: Monero's number.
 pub const LAG: u64 = 64;
 
-/// Bytes of a header on the wire.
+/// Bytes of a header on the wire with nothing in `aux`.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8 + 2;
 
-/// The most bytes of a header's merge-mining proof (provisional; no proof is accepted yet).
-pub const AUX: usize = 4096;
+/// The most bytes of a header's merge-mining proof. A `P2Pool` coinbase pays every miner of its window, some 40
+/// bytes each. Provisional.
+pub const AUX: usize = 1 << 20;
+/// The length of `aux` on the wire that says four bytes of length follow: a longer one does not fit in two.
+const LONG: u16 = u16::MAX;
 
 /// What a miner commits to. The block ID is its hash; the proof of work is RandomX over its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -52,9 +58,8 @@ pub struct Header {
     pub txs: Digest,
     /// Varied by the miner.
     pub nonce: u64,
-    /// Reserved for the proof that a parent chain's block commits to this one (merge mining, spec: "Consensus"):
-    /// its length is on the wire from the first block so that turning it on changes no format. Not in the ID,
-    /// which is what the parent commits to. It must be empty until a rule says what it holds.
+    /// Empty, or the Monero block that commits to this one and whose work is this block's ([`monero::Block`], merge
+    /// mining, spec: "Consensus"). Not in the ID, which is what the Monero block commits to.
     pub aux: Vec<u8>,
 }
 
@@ -68,13 +73,17 @@ impl Header {
         hash(Tag::Block, &[&version, &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce])
     }
 
-    /// The wire bytes: the fields in order, numbers little-endian, `aux` after its length in two bytes.
+    /// The wire bytes: the fields in order, numbers little-endian, `aux` after its length in two bytes, or, from
+    /// `LONG` bytes on, after `LONG` and its length in four.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let n = |x: u64| x.to_le_bytes();
         let (height, time, difficulty, nonce) = (n(self.height), n(self.time), n(self.difficulty), n(self.nonce));
         let version = self.version.to_le_bytes();
-        let aux = u16::try_from(self.aux.len()).unwrap_or(u16::MAX).to_le_bytes();
+        let aux = match u16::try_from(self.aux.len()) {
+            Ok(short) if short < LONG => short.to_le_bytes().to_vec(),
+            _ => [&LONG.to_le_bytes()[..], &u32::try_from(self.aux.len()).unwrap_or(u32::MAX).to_le_bytes()].concat(),
+        };
         [&version[..], &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce, &aux, &self.aux].concat()
     }
 
@@ -85,7 +94,14 @@ impl Header {
         let (b, rest) = bytes.split_first_chunk::<HEADER>()?;
         let n = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| b[at + i]));
         let digest = |at: usize| std::array::from_fn(|i| b[at + i]);
-        let (aux, rest) = rest.split_at_checked(usize::from(u16::from_le_bytes([b[226], b[227]])).min(AUX + 1))?;
+        let (len, rest) = match u16::from_le_bytes([b[226], b[227]]) {
+            LONG => {
+                let (len, rest) = rest.split_first_chunk::<4>()?;
+                (usize::try_from(u32::from_le_bytes(*len)).ok().filter(|len| *len >= usize::from(LONG))?, rest)
+            }
+            short => (usize::from(short), rest),
+        };
+        let (aux, rest) = rest.split_at_checked(len.min(AUX + 1))?;
         *bytes = rest;
         (aux.len() <= AUX).then(|| Header {
             version: u16::from_le_bytes([b[0], b[1]]),
@@ -160,7 +176,7 @@ impl End {
     /// for the caller to check.
     pub fn push(&mut self, h: &Header, now: u64) -> bool {
         let times: Vec<u64> = self.past.iter().map(|&(time, _)| time).collect();
-        let fits = h.aux.is_empty()
+        let fits = (h.aux.is_empty() || Monero::decode(&h.aux).is_some())
             && h.prev == self.id
             && h.height == self.height
             && h.difficulty == next_difficulty(&self.past)
@@ -176,6 +192,22 @@ impl End {
         }
         fits
     }
+}
+
+/// Whether `h` carries the work it claims: RandomX under `key`, this chain's, over its own bytes, or, merge-mined,
+/// under the Monero block's key over that block's hashing blob, if its coinbase commits to `h`. `work` is RandomX
+/// as a function of key and bytes.
+pub fn worked(h: &Header, key: &[u8; 32], work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> bool {
+    work_of(h, key, work).is_some_and(|hash| meets(&hash, h.difficulty))
+}
+
+/// The work hash of `h` as [`worked`] judges it, or `None` if its `aux` holds no Monero block that commits to it.
+pub fn work_of(h: &Header, key: &[u8; 32], work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> Option<[u8; 32]> {
+    if h.aux.is_empty() {
+        return Some(work(key, &h.encode()));
+    }
+    let blob = Monero::decode(&h.aux)?.blob(&monero::commitment(h))?;
+    Some(work(&blob.0, &blob.1))
 }
 
 /// The height of the block whose ID keys RandomX for the block at `height`, as Monero has it: the key changes every
@@ -332,7 +364,7 @@ mod tests {
     }
 
     #[test]
-    fn the_merge_mining_field_is_reserved_and_must_be_empty() {
+    fn the_merge_mining_field_travels_outside_the_id_and_holds_a_monero_block_or_nothing() {
         let header = |aux: Vec<u8>| Header {
             aux,
             version: 0,
@@ -345,19 +377,25 @@ mod tests {
             nonce: 0,
         };
         let (plain, held) = (header(vec![]), header(vec![7; AUX]));
-        // It travels with the header and is not in the ID, which a parent chain's block is to commit to.
-        for h in [&plain, &held] {
+        // It travels with the header and is not in the ID, which a parent chain's block is to commit to; its
+        // length takes two bytes below `LONG` and six from it.
+        for (h, extra) in
+            [(&plain, 0), (&held, AUX + 4), (&header(vec![1; 65_534]), 65_534), (&header(vec![1; 65_535]), 65_539)]
+        {
+            assert_eq!(h.encode().len(), HEADER + extra);
             let bytes = [h.encode(), vec![9]].concat();
             let mut rest = &bytes[..];
             assert!(Header::decode(&mut rest).as_ref() == Some(h) && rest == [9]);
         }
         assert_eq!(plain.id(), held.id());
         assert_eq!(plain.encode().len(), HEADER);
-        // Invariant: bytes cut short or a field over the limit are no header, and no header with the field
-        // filled joins a chain while no rule says what it holds.
+        // Invariant: bytes cut short are no header, and a field that holds no Monero block joins no chain.
+        assert!(Header::decode(&mut &held.encode()[..HEADER + AUX + 3]).is_none());
         let long = header(vec![7; AUX + 1]).encode();
-        assert!(Header::decode(&mut &long[..]).is_none());
-        assert!(Header::decode(&mut &held.encode()[..HEADER + AUX - 1]).is_none());
+        assert!(Header::decode(&mut &long[..]).is_none(), "over the limit");
+        let mut bent = header(vec![1; 3]).encode();
+        bent.splice(HEADER - 2..HEADER, [0xff, 0xff, 3, 0, 0, 0]);
+        assert!(Header::decode(&mut &bent[..]).is_none(), "a short length written long");
         let end = End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]);
         assert!(end.clone().push(&plain, TARGET) && !end.clone().push(&held, TARGET));
     }

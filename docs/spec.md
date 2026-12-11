@@ -892,6 +892,46 @@ point). Provisional. What can be traced depends on where the fault was:
   block at `h - 65` rounded down to a multiple of 2,048, and under block 0's for heights up to 2,112. An ID is 64
   bytes and a key at most 60, so the key is the ID's first 32 bytes. The first block has none before it: its key
   is 32 zero bytes. The key is a block of the chain the block is on, so a fork is checked under its own.
+- Merge mining with Monero (on since 2026-12-11, from the first block; `crates/chain/src/monero.rs`). A header's
+  `aux` is empty, and the block's work is RandomX over the header under the chain's key, or it holds a Monero
+  block that commits to the header, and the block's work is that Monero block's: RandomX under the key the Monero
+  block was mined with, over Monero's hashing blob (its header, the root of its transactions, their number),
+  judged against the header's difficulty by the same rule. Either kind may follow the other; the difficulty
+  adjusts over both alike. What `aux` holds: the RandomX key (32 bytes), the Monero header (major and minor
+  version and time as varints, the previous block's ID, the 4-byte nonce) after its length in 2 bytes, the number
+  of transactions (8 bytes), the coinbase after its length in 4 bytes, then two branches, each a count in one byte
+  and that many 32-byte hashes: from the coinbase's hash to the transaction root, and from this chain's
+  commitment to the root in the coinbase's merge-mining tag. Decoding is strict: what does not encode back to the
+  same bytes is no `aux`.
+  - The commitment is the first 32 bytes of `TupleHash(merged, "block", ID)`: the ID leaves `aux` out, so the
+    Monero block can commit to it.
+  - The coinbase is a version 2 transaction: one input that makes coins, at most 4,096 outputs to keys (with or
+    without a view tag), an extra field, and RingCT type none. Its hash is Monero's: Keccak-256 of the prefix's
+    hash, the hash of the one byte of RingCT type, and 32 zero bytes. Its extra field holds only fields Monero
+    knows (padding to the end, public keys, a nonce, the tag) and exactly one merge-mining tag, whose parameters
+    and root are laid out as `P2Pool` lays out several chains under one tag: three bits for the width of the
+    number of chains, the number less one, then a 32-bit nonce. This chain's place among `n` chains is the first
+    four bytes, little-endian, of `SHA-256(chain_id, nonce in 4 bytes, "m")` modulo `n`, and `chain_id` is the
+    first 32 bytes of `TupleHash(merged, "chain", network name)`. Both trees are Monero's `tree_hash` over
+    Keccak-256, which pairs the last leaves first when the count is not a power of two; a branch must have exactly
+    as many hashes as the tree has levels at that place.
+  - Not checked, on purpose: that the Monero block is valid on Monero, and which key it was mined under (the ID of
+    a Monero block, which this chain does not see). Neither loosens the binding: the work is RandomX over bytes
+    that commit to this block, so it was done after the commitment was known, and one Monero block commits to at
+    most one block of this chain (one tag, one place). Nor is one Monero block's work counted twice on one
+    chain, since each header has its own ID.
+  - The cost: a header under a key the node has no machine for makes it build one (0.31 s measured, light mode) before
+    it can judge the work; a peer whose header falls short is dropped. A rule bounding the keys a chain may use, so that
+    a stranger cannot make a node build machines one header after another, is still open.
+  - On the wire a header's `aux` length is 2 bytes below 65,535 and, from there, 65,535 followed by the length in
+    4 bytes, so headers from before keep their bytes; at most 1 MiB, since a `P2Pool` coinbase pays each miner of
+    its window, about 40 bytes each. A `Headers` message carries at most 32 MiB; one that might have been cut by
+    size is followed by another ask, as one of 2,000 headers is.
+  - The node: `node ... --p2pool <place>` answers the three calls `P2Pool` makes of a chain it merge-mines
+    (`merge_mining_get_chain_id`, `merge_mining_get_aux_block`, `merge_mining_submit_solution`, JSON over HTTP),
+    so a `P2Pool` node started with `--merge-mine http://<place> <address>` mines this chain with Monero, the
+    rewards to that address. A block handed out is handed out again for 30 seconds while the chain's last block
+    stays; 16 are kept; each is taken once (provisional numbers).
 - The active chain is the valid chain with the most work, the largest sum of `Header.difficulty`; of two with equal
   work, the one a node saw first. A node keeps a block off the active chain if it is within the size limit, has
   the height, difficulty and time its own chain requires, and shows the work for that difficulty; it checks the
@@ -1404,5 +1444,6 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-11 | A request for proofs names each place once, in order. A peer has five seconds to take what is sent to it and a lock of its own. A header ahead of a node's clock ends the measuring of its chain there and is no fault of its sender; blocks read back at a start are not held against the clock. A block is kept under its header's ID only if it is the header's. One peer has an eighth of the transactions waiting to be asked for, of those asked for, and of the places in a node's book. A wrapped packet is opened once. | An attack on the code by several readers, each claim proven by a test: one message of 16 kB drew a reply of gigabytes, a peer that read nothing held a node up for 27 s, and a block stamped at the future limit split nodes a second apart. Provisional numbers. |
 | 2026-12-11 | A shared transparent output is spent with both leaves only in a transaction whose `not_before` is below its height, and by the payer alone from the height on. | The ID covers no signature, so a spend both signed at or past the height could be rewritten as the payer's alone under the same ID. A chain rule. |
 | 2026-12-11 | A relay is paid the same small amount as every other working relay, at most 0.1 NLZ a day and at most a ten-thousandth of its bond a day; each day's pay comes free 30 days later and is lost with the bond if the relay is judged down; the pool pays up to twice the relays the payments need, `max(10, ceil(6 × payments a day × 400 kB / 15 GB))`, and splits a day's amount evenly beyond that; each block sets aside only a 288th of the day's pay (at most 0.5% of its subsidy; 1 NLZ a day for ten relays). Nothing is paid until the checks that judge a relay up are built. | The owner's wish: everyone paid the same, very little, on a schedule, capped by the bond, with more at stake for a larger bond. Replaces the yield on a bond and the rate that followed usage (2026-12-10). Numbers provisional. |
+| 2026-12-11 | Merge mining with Monero turned on, from the first block, in `P2Pool`'s layout of chains under one tag, with `P2Pool`'s three calls in the node (the owner's word: "That needs to be finished"; the layout, the limits and the activation provisional) | `P2Pool` is how most Monero CPU miners mine; a chain it can merge-mine needs no pool of its own. A height to turn it on would wait for no one: nodes from before refuse merged headers either way, so every node is updated at once |
 | 2026-12-11 | Relays are registered on the chain: a transaction may carry a registration naming one of its transparent outputs as the bond, a relay's name, the owner and a height; the bond is at least `money::BOND`, locked at least `money::TERM` blocks, and the owner's alone from the height. Relays sign notices of their place and routing key; nodes keep those the chain stands behind; a wallet draws its three relays from them, checking each bond against the chain it followed, and falls back to its node's peers with fewer than three. | The design of 2026-12-10 ("The cure for lying about keys"), built at the owner's wish. A consensus change: a node from before refuses a block that carries a registration. Numbers provisional. |
 | 2026-12-11 | A wallet keeps a note under a lock only if the lock is its own saving of that note. A payer signs for a hub's fee only up to a fiftieth of the payment. The one paid shows its secret only while the channel's output is unspent on the chain and the hold ends before the channel. A release's signature is over the file's name and bytes. | The same attack: a locked note a stranger paid counted as balance though its payer could take it back; a hub could name any fee; a secret could be shown for a channel already taken back. Provisional numbers. |

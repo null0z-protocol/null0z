@@ -18,6 +18,8 @@
 //! here yet: a pruned node fetching a deep fork from an archive
 //! node.
 
+pub mod p2pool;
+
 use chain::Header;
 use forks::{Forks, Refused};
 use keys::Address;
@@ -94,6 +96,11 @@ const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
 /// How often a relay signs a new notice. One more than three times as old is no longer passed on: its relay is
 /// down, or no longer has that key. Provisional.
 const NOTICE: u64 = if cfg!(test) { 2 } else { 600 };
+/// Seconds a block handed out to be merge-mined is given again while the chain stays: fees that came since wait
+/// at most this long to be in one.
+const JOB: u64 = 30;
+/// Blocks handed out to be merge-mined that are kept, so a solution for one handed out a little earlier is taken.
+const JOBS: usize = 16;
 
 /// A node: its chain and the peers it is talking to. `W` is RandomX and `P` verifies a transaction's proof, both
 /// as for [`Forks::add`].
@@ -155,7 +162,13 @@ pub struct Node<W, P> {
     /// The relays whose link here ended, with the time of the last notice held for each: one of those is taken
     /// again only from a later notice, so a relay that is down is not offered to wallets. Locked last.
     gone: Mutex<VecDeque<([u8; 32], u64)>>,
+    /// The blocks handed out to be merge-mined with Monero, newest last, each under what a Monero coinbase is to
+    /// commit to, with who it pays and when it was made, newest first. Locked alone.
+    jobs: Mutex<VecDeque<Job>>,
 }
+
+/// A block handed out to be merge-mined: what commits to it, the block, who it pays and when it was made.
+type Job = ([u8; 32], Block, String, u64);
 
 /// A peer, its key for packets, and its peers' such keys.
 type Way = (SocketAddr, [u8; route::KEY], Vec<[u8; route::KEY]>);
@@ -223,6 +236,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             notices,
             who,
             gone,
+            jobs: Mutex::default(),
         })
     }
 
@@ -785,6 +799,64 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// If the operating system gives no randomness or the disk fails.
     pub fn mine(&self, to: &Address, tries: u64, work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32]) -> io::Result<bool> {
+        let Some((mut block, key)) = self.template(to)? else { return Ok(false) };
+        for nonce in 0..tries {
+            block.header.nonce = nonce;
+            let work = work(&key, &block.header.encode());
+            if chain::meets(&work, block.header.difficulty) {
+                return self.found(&block, |_, _| work);
+            }
+        }
+        Ok(false)
+    }
+
+    /// A block for Monero miners to commit to (merge mining, spec: "Consensus"): the commitment and header of the
+    /// next block of the active chain, paying the address written `to`. The same is given again for `JOB` seconds
+    /// while the chain's last block stays, so a miner need not start over at every ask. `None` if the chain changed
+    /// while it was made.
+    ///
+    /// # Errors
+    /// If `to` is no address, or the operating system gives no randomness.
+    pub fn job(&self, to: &str) -> io::Result<Option<([u8; 32], Header)>> {
+        let tip = lock(&self.forks).state().tip();
+        let fresh = |(_, block, paid, made): &&Job| block.header.prev == tip && paid == to && now() < made + JOB;
+        if let Some((commitment, block, ..)) = lock(&self.jobs).iter().find(fresh) {
+            return Ok(Some((*commitment, block.header.clone())));
+        }
+        let address = wallet::parse(to).ok_or(ErrorKind::InvalidInput)?;
+        let Some((block, _)) = self.template(&address)? else { return Ok(None) };
+        let (commitment, header) = (chain::monero::commitment(&block.header), block.header.clone());
+        let mut jobs = lock(&self.jobs);
+        jobs.truncate(JOBS - 1);
+        jobs.push_front((commitment, block, to.to_string(), now()));
+        Ok(Some((commitment, header)))
+    }
+
+    /// Takes a Monero block that commits to job `commitment` as `P2Pool` hands it over ([`chain::monero::Block`]),
+    /// and the block of this chain whose work it is joins the chain if the work is enough. Returns whether it did;
+    /// a job is taken once.
+    ///
+    /// # Errors
+    /// If the disk fails.
+    pub fn solved(&self, commitment: &[u8; 32], blob: &[u8], seed: [u8; 32], aux: Vec<[u8; 32]>) -> io::Result<bool> {
+        let Some(monero) = chain::monero::Block::from_blob(blob, seed, aux) else { return Ok(false) };
+        let mut jobs = lock(&self.jobs);
+        let job = jobs.iter().position(|job| job.0 == *commitment).and_then(|at| jobs.remove(at));
+        drop(jobs);
+        let Some(mut job) = job else { return Ok(false) };
+        job.1.header.aux = monero.encode();
+        let joined = self.found(&job.1, &self.work)?;
+        if !joined {
+            // Not this one's work: the job stays for another.
+            job.1.header.aux.clear();
+            lock(&self.jobs).push_back(job);
+        }
+        Ok(joined)
+    }
+
+    /// The next block of the active chain with nonce 0, paying `to` its reward and fees, and the RandomX key it is
+    /// mined under; `None` if the chain changed while it was made.
+    fn template(&self, to: &Address) -> io::Result<Option<(Block, [u8; 32])>> {
         let forks = lock(&self.forks);
         let (state, height) = (forks.state(), forks.state().height());
         let pay = |fees| Ok::<_, io::Error>(coinbase::pay(height, &[(to.clone(), fees)], *random()?));
@@ -804,7 +876,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             (txs, merge) = (of.iter().chain(rest).filter_map(again).collect(), bytes.clone());
         }
         drop((pool, merged));
-        let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(false) };
+        let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(None) };
         let (version, prev, difficulty) = (state::VERSION, state.tip(), state.next_difficulty());
         drop(forks);
         let header =
@@ -812,28 +884,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let coinbase = pay(money::reward(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
         let mut block = Block { header, coinbase, txs, merge };
         block.header.txs = block.txs_root();
-        for nonce in 0..tries {
-            block.header.nonce = nonce;
-            let work = work(&end.key(), &block.header.encode());
-            if chain::meets(&work, difficulty) {
-                let mut forks = lock(&self.forks);
-                let added = forks.add(&block, |_, _| work, now(), |asked| self.proven(asked));
-                lock(&self.pool).settle(forks.state());
-                return match added {
-                    Ok(true) => {
-                        let tip = peer::tip(&forks);
-                        drop(forks);
-                        if let Some(tip) = tip {
-                            self.send(|_| true, &tip.encode());
-                        }
-                        Ok(true)
-                    }
-                    Err(Refused::Disk(kind)) => Err(kind.into()),
-                    _ => Ok(false), // the chain moved on while this block was mined
-                };
+        Ok(Some((block, end.key())))
+    }
+
+    /// Adds a block just mined, whose work `work` gives, and tells every peer. Returns whether it joined the chain.
+    fn found(&self, block: &Block, work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> io::Result<bool> {
+        let mut forks = lock(&self.forks);
+        let added = forks.add(block, work, now(), |asked| self.proven(asked));
+        lock(&self.pool).settle(forks.state());
+        match added {
+            Ok(true) => {
+                let tip = peer::tip(&forks);
+                drop(forks);
+                if let Some(tip) = tip {
+                    self.send(|_| true, &tip.encode());
+                }
+                Ok(true)
             }
+            Err(Refused::Disk(kind)) => Err(kind.into()),
+            _ => Ok(false), // the chain moved on while it was mined, or the work is not enough
         }
-        Ok(false)
     }
 
     /// Talks to one peer until the link ends, and returns why it ended.
@@ -1725,6 +1795,79 @@ mod tests {
         // What an end says on one link shows nothing on another.
         let said = Message::Am(Box::new(*one.key()), Box::new(one.sign(&[7; 64], [0; 32]))).encode();
         assert!(shown(&said, &seal).is_none());
+    }
+
+    #[test]
+    fn a_monero_block_that_commits_to_a_job_brings_its_block_into_the_chain() {
+        let (node, _) = node("merged", &mine(2));
+        let to = wallet::text(&MINER);
+        let (commitment, header) = node.job(&to).unwrap().unwrap();
+        assert_eq!((header.height, header.prev), (2, node.forks.lock().unwrap().state().tip()));
+        assert_eq!(node.job(&to).unwrap().unwrap().0, commitment, "the same job while the chain stays");
+        assert!(node.job("no address").is_err());
+        // A Monero block of one transaction, its coinbase, whose tag holds the commitment alone.
+        let monero = |root: [u8; 32]| {
+            let mut blob = [&[16, 0, 1][..], &[8; 32], &[0; 4]].concat();
+            blob.extend([2, 60, 1, 0xff, 5, 1, 1, 2]);
+            blob.extend([7; 32]);
+            blob.extend([35, 3, 33, 0]);
+            blob.extend(root);
+            blob.extend([0, 0]); // no RingCT, no other transactions
+            blob
+        };
+        assert!(!node.solved(&commitment, &monero([1; 32]), [6; 32], vec![]).unwrap(), "another commitment");
+        assert!(node.solved(&commitment, &monero(commitment), [6; 32], vec![]).unwrap());
+        let forks = node.forks.lock().unwrap();
+        let tip = forks.header(&forks.state().tip()).unwrap();
+        assert!(tip.height == 2 && !tip.aux.is_empty());
+        drop(forks);
+        assert!(!node.solved(&commitment, &monero(commitment), [6; 32], vec![]).unwrap(), "a job is taken once");
+    }
+
+    #[test]
+    fn p2pool_is_answered_as_its_merge_mining_calls_ask() {
+        use std::io::{Read, Write};
+        let (node, _) = node("p2pool", &mine(1));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let served = Arc::clone(&node);
+        thread::spawn(move || p2pool::serve(&*served, &listener));
+        let call = |body: String| {
+            let mut stream = TcpStream::connect(at).unwrap();
+            let head = format!("POST /json_rpc HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", body.len());
+            stream.write_all(format!("{head}{body}").as_bytes()).unwrap();
+            let mut reply = String::new();
+            stream.read_to_string(&mut reply).unwrap();
+            let json = reply.split_once("\r\n\r\n").unwrap().1;
+            serde_json::from_str::<serde_json::Value>(json).unwrap()
+        };
+        let id = call(r#"{"jsonrpc":"2.0","id":"0","method":"merge_mining_get_chain_id"}"#.into());
+        assert_eq!(id["result"]["chain_id"], hex(&chain::monero::chain_id()));
+        let to = wallet::text(&MINER);
+        let ask =
+            format!(r#"{{"id":1,"method":"merge_mining_get_aux_block","params":{{"address":"{to}","aux_hash":""}}}}"#);
+        let job = call(ask);
+        let hash = job["result"]["aux_hash"].as_str().unwrap().to_string();
+        assert_eq!(job["result"]["aux_height"], 1);
+        let again = format!(
+            r#"{{"id":2,"method":"merge_mining_get_aux_block","params":{{"address":"{to}","aux_hash":"{hash}"}}}}"#
+        );
+        assert_eq!(call(again)["result"], serde_json::json!({}), "nothing new");
+        let submit = |blob: &str| {
+            let params = format!(
+                r#"{{"aux_blob":"{hash}","aux_hash":"{hash}","blob":"{blob}","merkle_proof":[],"path":0,"seed_hash":"{}"}}"#,
+                hex(&[6; 32])
+            );
+            call(format!(r#"{{"id":3,"method":"merge_mining_submit_solution","params":{params}}}"#))
+        };
+        assert!(submit("zz")["error"].is_object());
+        let commitment: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).unwrap()).collect();
+        let mut blob =
+            [&[16, 0, 1][..], &[8; 32], &[0; 4], &[2, 60, 1, 0xff, 5, 1, 1, 2], &[7; 32], &[35, 3, 33, 0]].concat();
+        blob.extend(commitment);
+        blob.extend([0, 0]);
+        assert_eq!(submit(&hex(&blob))["result"]["status"], "accepted");
+        assert_eq!(node.height(), 2);
     }
 
     #[test]

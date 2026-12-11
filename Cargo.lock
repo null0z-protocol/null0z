@@ -200,6 +200,8 @@ name = "chain"
 version = "0.1.0"
 dependencies = [
  "hash",
+ "sha2",
+ "sha3",
 ]
 
 [[package]]
@@ -889,6 +891,7 @@ dependencies = [
  "proof",
  "randomx",
  "route",
+ "serde_json",
  "state",
  "tx",
  "wallet",

@@ -1,5 +1,5 @@
 //! The node program (spec: "Network", "Consensus"):
-//! `node <directory> <address to listen on> [--tor <proxy>] [--relay <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]...`.
+//! `node <directory> <address to listen on> [--tor <proxy>] [--relay <place>] [--p2pool <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With `--mine` it mines too, paying the address whose text is in the file (`wallet address`
@@ -31,7 +31,7 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(dir), Some(at)) = (args.next(), args.next()) else {
         eprintln!(
-            "usage: node <directory> <address to listen on> [--tor <proxy>] [--relay <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]..."
+            "usage: node <directory> <address to listen on> [--tor <proxy>] [--relay <place>] [--p2pool <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]..."
         );
         return Err(ErrorKind::InvalidInput.into());
     };
@@ -41,6 +41,9 @@ fn main() -> io::Result<()> {
     let relay = rest.first().is_some_and(|flag| flag == "--relay").then(|| rest.drain(..2).nth(1)).flatten();
     let relay: Option<std::net::SocketAddr> =
         relay.map(|place| place.parse().map_err(|_| ErrorKind::InvalidInput)).transpose()?;
+    // Where P2Pool asks for blocks to merge-mine with Monero.
+    let p2pool = rest.first().is_some_and(|flag| flag == "--p2pool").then(|| rest.drain(..2).nth(1)).flatten();
+    let p2pool = p2pool.map(TcpListener::bind).transpose()?;
     let mut flag = |flag: &str| rest.first().is_some_and(|first| first == flag).then(|| rest.remove(0)).is_some();
     let (archive, merging) = (flag("--archive"), flag("--merge"));
     // The machines that merge for this one, if any: each does one job at a time.
@@ -79,6 +82,9 @@ fn main() -> io::Result<()> {
     if let Some(place) = relay {
         about("RELAY", &format!("at {place}, once a bond for the name is on the chain"));
     }
+    if let Some(p2pool) = &p2pool {
+        about("P2POOL", &format!("merge mining with Monero: P2Pool's --merge-mine http://{}", p2pool.local_addr()?));
+    }
     for peer in peers {
         about("PEER", peer);
     }
@@ -93,19 +99,11 @@ fn main() -> io::Result<()> {
         scope.spawn(proof::merge::ready);
         for peer in peers {
             let node = &node;
-            // A peer named is one to stay with: when the link ends it is tried again.
-            scope.spawn(move || {
-                loop {
-                    // The place without the node's name, which is as long as the line.
-                    let place = peer.split('=').next().unwrap_or(peer);
-                    let end = node.connect(peer);
-                    // Linked already, by way of the places the node joins by itself: nothing to say.
-                    if end.kind() != ErrorKind::AlreadyExists {
-                        say("net", &format!("{place}: {end}"));
-                    }
-                    thread::sleep(AGAIN);
-                }
-            });
+            scope.spawn(move || stay(node, peer));
+        }
+        if let Some(p2pool) = &p2pool {
+            let node = &node;
+            scope.spawn(move || say("p2pool", &node::p2pool::serve(node, p2pool).to_string()));
         }
         if merging {
             let (node, mining) = (&node, miner.is_some());
@@ -155,6 +153,21 @@ const COLOURS: [(&str, u8); 4] = [
     ("miner", 35),
     ("block", 32),
 ];
+
+/// Keeps a link to `peer`, a peer named on the command line, which is one to stay with: when the link ends it is
+/// tried again.
+fn stay(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>, peer: &str) {
+    loop {
+        // The place without the node's name, which is as long as the line.
+        let place = peer.split('=').next().unwrap_or(peer);
+        let end = node.connect(peer);
+        // Linked already, by way of the places the node joins by itself: nothing to say.
+        if end.kind() != ErrorKind::AlreadyExists {
+            say("net", &format!("{place}: {end}"));
+        }
+        thread::sleep(AGAIN);
+    }
+}
 
 /// Merges for ever: what waits for the next block first, if the node mines; then, if it keeps every block, the
 /// old blocks.

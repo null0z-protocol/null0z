@@ -7,9 +7,12 @@
 //! and claims with `wallet channel-close` and `channel-claim` on the files it has. The hub does so itself: it
 //! follows the chain and sends what `Hub::due` says it owes.
 
-use super::{Followed, channel_in, coins, connect, follow, own, payment_in, payment_out, random, seed, units, usage};
-use channel::hub::{Act, GRACE, HOLD, Hub, Id, LEAST, Message, Payment, Refused, Side};
+use super::{
+    Followed, chain, channel_in, coins, connect, follow, own, payment_in, payment_out, random, seed, units, usage,
+};
+use channel::hub::{Act, GRACE, HOLD, Hub, Id, LEAST, Message, Payment, Proof, Refused, Side};
 use channel::public::{Channel, Held, lock};
+use hash::Digest;
 use keys::{Seed, Spend, TAddr};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -51,10 +54,12 @@ pub fn command(command: &str, rest: &[&str]) -> io::Result<()> {
     match (command, rest) {
         ("hub", [dir, at, node, fee]) => serve(dir, at, node, units(fee)?),
         ("hub-open", [at, channel]) => open(at, channel),
-        ("hub-receive", [at, node, channel, payment, amount, invoice]) => {
-            receive(at, node, channel, payment, amount, invoice)
+        ("hub-receive", [store, at, node, channel, payment, amount, invoice]) => {
+            receive(Path::new(store), at, node, &[channel, payment, amount, invoice])
         }
-        ("hub-pay", [at, node, channel, payment, invoice]) => pay(at, node, channel, payment, invoice),
+        ("hub-pay", [store, at, node, channel, payment, invoice]) => {
+            pay(Path::new(store), at, node, &[channel, payment, invoice])
+        }
         _ => usage(),
     }
 }
@@ -196,6 +201,7 @@ fn retire(dir: &Path, kind: &str, id: &Id) {
 /// The conversation with one who connected, until the link ends.
 fn talk(shared: &Shared, mut stream: TcpStream) -> io::Result<()> {
     let (seal, mut open) = link::accept(&mut stream, *random()?)?;
+    let named = *seal.name();
     let line: Line = Arc::new(Mutex::new((seal, stream.try_clone()?)));
     let mut listens = None;
     let ended = loop {
@@ -206,7 +212,11 @@ fn talk(shared: &Shared, mut stream: TcpStream) -> io::Result<()> {
         let reply = match message {
             Message::Terms => Message::Fee(held(&shared.hub).fee),
             Message::Open(channel) => opened(shared, *channel)?,
-            Message::Listen(to) => match paid_in(shared, to) {
+            Message::Prove(t_addr) => match own(&shared.seed, &t_addr) {
+                Ok(keys) => Message::Am(Box::new(Proof::new(&keys, &named, *random()?))),
+                Err(_) => Message::Refused(Refused::Unknown),
+            },
+            Message::Listen(to, proof) => match paid_in(shared, to, &proof, &named) {
                 Ok(()) => {
                     held(&shared.listening).insert(to, Arc::clone(&line));
                     listens = Some(to);
@@ -269,13 +279,14 @@ fn opened(shared: &Shared, channel: Channel) -> io::Result<Message> {
     Ok(Message::Done)
 }
 
-/// Whether the hub pays in the channel `to`: one it knows, or one whose file was put in its directory since.
-fn paid_in(shared: &Shared, to: Id) -> Result<(), Refused> {
+/// Whether the hub pays in the channel `to`, one it knows or one whose file was put in its directory since,
+/// and `proof` shows that the one it pays is at the other end of the link named `named`.
+fn paid_in(shared: &Shared, to: Id, proof: &Proof, named: &Digest) -> Result<(), Refused> {
     let mut hub = held(&shared.hub);
     if let Entry::Vacant(new) = hub.outs.entry(to) {
         new.insert(kept(&shared.dir.join(name("out", &to))).map_err(|_| Refused::Unknown)?);
     }
-    Ok(())
+    if proof.holds(&hub.outs[&to].channel.receiver, named) { Ok(()) } else { Err(Refused::Unknown) }
 }
 
 /// Passes a payer's hold on to the one listening on `to`, and keeps the payer's link for the secret.
@@ -340,20 +351,24 @@ fn open(hub: &str, channel: &str) -> io::Result<()> {
 }
 
 /// Waits at the hub at `hub` for a payment of `amount` in the channel in `channel`, whose last payment is in
-/// `payment` if there was one, and writes the invoice to give the payer in `invoice`.
-fn receive(hub: &str, node: &str, channel: &str, payment: &str, amount: &str, invoice: &str) -> io::Result<()> {
+/// `payment` if there was one, and writes the invoice to give the payer in `invoice`. The chain is followed
+/// from the wallet's view in `store`.
+fn receive(store: &Path, hub: &str, node: &str, [channel, payment, amount, invoice]: &[&str; 4]) -> io::Result<()> {
     let (seed, channel, amount, secret) = (seed()?, channel_in(channel)?, units(amount)?, random::<32>()?);
     let (to, (total, ..), keys) = ((channel.tx, channel.index), last(payment)?, own(&seed, &channel.receiver)?);
     let kept = format!("{payment}.secret");
     std::fs::write(&kept, wallet::lock_text('s', &secret))?;
     let mut line = Link::to(hub)?;
-    if !matches!(line.ask(&Message::Listen(to))?, Message::Done) {
+    line.hub(&channel.payer())?;
+    let proof = Box::new(Proof::new(&keys, line.seal.name(), *random()?));
+    if !matches!(line.ask(&Message::Listen(to, proof))?, Message::Done) {
         return Err(Error::other("the hub does not pay in this channel"));
     }
     std::fs::write(invoice, wallet::invoice_text(&lock(&secret), &to, amount))?;
     println!("give the payer the invoice; waiting for {}", coins(amount));
     let Message::Held(offer) = line.hear()? else { return Err(ErrorKind::InvalidData.into()) };
-    let height = follow(Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?.0.end.height;
+    let (ledger, ..) = chain(&seed, store, node)?;
+    let height = ledger.end.height;
     let held = offer.held.iter().copied().find(|held| held.lock == lock(&secret) && held.amount >= amount);
     let held = held.filter(|held| held.height >= height + LEAST && offer.total == total && offer.good(&channel));
     let Some(held) = held else {
@@ -362,11 +377,11 @@ fn receive(hub: &str, node: &str, channel: &str, payment: &str, amount: &str, in
     std::fs::write(payment, payment_out(offer.total, &offer.held, &offer.signature))?;
     let word = match line.ask(&Message::Secret(*secret)) {
         Ok(Message::Paid(_, word)) if !word.held.contains(&held) && word.total == total + held.amount => word,
-        _ => return taken(node, &channel, &offer, &held, *secret, &keys),
+        _ => return taken(node, ledger, &channel, (&offer, &held), *secret, &keys),
     };
     if !word.good(&channel) {
         println!("the hub's payment is not its word");
-        return taken(node, &channel, &offer, &held, *secret, &keys);
+        return taken(node, ledger, &channel, (&offer, &held), *secret, &keys);
     }
     std::fs::write(payment, payment_out(word.total, &word.held, &word.signature))?;
     std::fs::remove_file(&kept)?;
@@ -375,17 +390,26 @@ fn receive(hub: &str, node: &str, channel: &str, payment: &str, amount: &str, in
 }
 
 /// Takes on the chain what a hub shown the secret did not pay: closes the channel with the hub's word `offer`,
-/// and claims the hold `on` once the close is in a block. Both must be mined below the hold's height.
-fn taken(node: &str, channel: &Channel, offer: &Payment, on: &Held, secret: [u8; 32], keys: &Spend) -> io::Result<()> {
+/// and claims the hold `on` once the close is in a block. Both must be mined below the hold's height. `ledger`
+/// is the chain as far as it was followed, which the close can only come after.
+fn taken(
+    node: &str,
+    mut ledger: Ledger,
+    channel: &Channel,
+    (offer, on): (&Payment, &Held),
+    secret: [u8; 32],
+    keys: &Spend,
+) -> io::Result<()> {
     println!("the hub did not pay after the secret: closing the channel and claiming before block {}", on.height);
     let close = channel.closed(offer.total, &offer.held, *offer.signature, keys, *random()?);
-    let (close, mut ledger) = (close.ok_or(ErrorKind::InvalidInput)?, Ledger::new(Viewer::new(&[0; 32], 0)));
-    ledger.t_addrs = vec![channel.holding(on)];
+    let (close, watched) = (close.ok_or(ErrorKind::InvalidInput)?, u32::try_from(ledger.t_addrs.len()).ok());
+    ledger.t_addrs.push(channel.holding(on));
     let (mut closed, mut claimed) = (false, false);
     loop {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         connect(node)?.follow(&mut ledger, now, randomx::work())?;
-        let (there, height) = (ledger.public.first().map(|coin| (coin.tx, coin.index)), ledger.end.height);
+        let there = ledger.public.iter().find(|coin| Some(coin.address) == watched).map(|coin| (coin.tx, coin.index));
+        let height = ledger.end.height;
         if claimed && there.is_none() {
             println!("claimed at block {height}: {} is this wallet's in the open", coins(on.amount - on.fee()));
             return Ok(());
@@ -407,7 +431,8 @@ fn taken(node: &str, channel: &Channel, offer: &Payment, on: &Held, secret: [u8;
 
 /// Pays the invoice in `invoice` through the hub at `hub`, in the payer's channel to it in `channel`. `payment`
 /// is the file of the last payment in the channel, if there was one: it is written anew, with what is held.
-fn pay(hub: &str, node: &str, channel: &str, payment: &str, invoice: &str) -> io::Result<()> {
+/// The chain is followed from the wallet's view in `store`.
+fn pay(store: &Path, hub: &str, node: &str, [channel, payment, invoice]: &[&str; 3]) -> io::Result<()> {
     let (seed, channel) = (seed()?, channel_in(channel)?);
     let (key, to, amount) =
         wallet::invoice_parse(std::fs::read_to_string(invoice)?.trim()).ok_or(ErrorKind::InvalidInput)?;
@@ -415,8 +440,9 @@ fn pay(hub: &str, node: &str, channel: &str, payment: &str, invoice: &str) -> io
         (own(&seed, &channel.payer())?, (channel.tx, channel.index), std::fs::read(payment).ok());
     let (total, mut holds, _) = last(payment)?;
     let mut line = Link::to(hub)?;
+    line.hub(&channel.receiver)?;
     let Message::Fee(fee) = line.ask(&Message::Terms)? else { return Err(ErrorKind::InvalidData.into()) };
-    let height = follow(Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?.0.end.height;
+    let height = chain(&seed, store, node)?.0.end.height;
     let held =
         Held { amount: amount.checked_add(fee).ok_or(ErrorKind::InvalidInput)?, lock: key, height: height + HOLD };
     if held.height >= channel.height {
@@ -471,6 +497,15 @@ impl Link {
         stream.set_read_timeout(Some(ANSWER))?;
         let (seal, open) = link::connect(&mut stream, *random()?)?;
         Ok(Link { stream, seal, open })
+    }
+
+    /// Has the other end show that it holds `t_addr`, the hub's address in a channel: one in the middle of the
+    /// link cannot.
+    fn hub(&mut self, t_addr: &TAddr) -> io::Result<()> {
+        match self.ask(&Message::Prove(*t_addr))? {
+            Message::Am(proof) if proof.holds(t_addr, self.seal.name()) => Ok(()),
+            _ => Err(Error::other("the one that answers is not the hub of this channel")),
+        }
     }
 
     fn ask(&mut self, message: &Message) -> io::Result<Message> {

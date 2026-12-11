@@ -153,10 +153,14 @@ What it does not do:
   held coins by itself, staying until the claim is in a block (since 2026-12-11; it takes the wallet's
   words for that). A program that is stopped in between leaves the hold and the secret in files beside the
   payment, for `channel-close` and `channel-claim`.
-- The link does not prove who is at the other end. One who listens on another's channel gets its holds and
-  can do nothing with them but keep the payment from arriving.
-- The numbers (144, 48, 24 blocks) are provisional; the payer and the one paid each read the whole chain
-  for the height.
+- The ends of the link to a hub show who they are since 2026-12-11 (`hub::Proof`): the link has a name, the
+  hash of what opened it, and an end signs it with the keys of its address in the channel, under a context
+  no transaction is signed in. The one paid shows it holds the address its channel pays before the hub
+  sends it a hold; the hub shows the payer and the one paid that it holds its address in their channels
+  before either sends it anything. One in the middle has another name on each side and can pass no proof
+  on. Links between nodes are not named so yet.
+- The numbers (144, 48, 24 blocks) are provisional. The payer and the one paid follow the chain from
+  their wallet's store; the hub reads it from the first block each time it starts.
 
 The hub closes and claims by itself (2026-12-11; `Hub::due`, and `look` in the program, every ten
 seconds). It sends the chain a close with the hold, and then the claim, when a payer that was shown the

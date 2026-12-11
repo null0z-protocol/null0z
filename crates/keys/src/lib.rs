@@ -29,6 +29,8 @@ pub const T_SIGNATURE: usize = 4_627;
 pub const CONTEXT: &[u8] = b"coin-tx";
 /// ML-DSA context string of a transparent spend.
 const T_CONTEXT: &[u8] = b"coin-transparent";
+/// The context of a signature over a link's name: never a transaction's.
+const LINK_CONTEXT: &[u8] = b"coin-link";
 
 /// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. They
 /// never leave the wallet.
@@ -265,6 +267,19 @@ pub fn t_sign(keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATU
 #[must_use]
 pub fn t_verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
     verify_as(T_CONTEXT, ml_dsa, id, signature)
+}
+
+/// Signs a link's `name` with the keys of a transparent address, to show the other end who holds it.
+/// `randomness` must be fresh.
+#[must_use]
+pub fn link_sign(keys: &Spend, name: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+    sign_as(LINK_CONTEXT, keys, name, randomness)
+}
+
+/// Whether `signature` is `ml_dsa`'s over the link's `name`.
+#[must_use]
+pub fn link_verify(ml_dsa: &[u8; T_KEY], name: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(LINK_CONTEXT, ml_dsa, name, signature)
 }
 
 fn sign_as(context: &[u8], keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {

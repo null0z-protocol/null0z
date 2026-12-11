@@ -13,7 +13,7 @@
 
 use crate::public::{CHANNEL, Channel, Held, MOST, lock};
 use hash::Digest;
-use keys::{Spend, T_SIGNATURE, TAddr};
+use keys::{Spend, T_KEY, T_SIGNATURE, TAddr};
 use std::collections::HashMap;
 use tx::take;
 
@@ -43,6 +43,40 @@ pub struct Payment {
     pub signature: Box<[u8; T_SIGNATURE]>,
 }
 
+/// Proof of who is at one end of a link: the keys of a transparent address and their signature over the link's
+/// name (`link::Seal::name`). One in the middle has another name on each side and can pass none on.
+pub struct Proof {
+    /// The address's ML-DSA-87 key.
+    pub key: [u8; T_KEY],
+    /// What the address holds beside the key (`keys::t_other`).
+    pub other: TAddr,
+    /// The key's, over the link's name.
+    pub signature: Box<[u8; T_SIGNATURE]>,
+}
+
+impl Proof {
+    /// The proof that `keys` are at this end of the link named `name`. `randomness` must be fresh.
+    #[must_use]
+    pub fn new(keys: &Spend, name: &Digest, randomness: [u8; 32]) -> Proof {
+        let signature = Box::new(keys::link_sign(keys, name, randomness));
+        Proof { key: *keys.ml_dsa.verification_key.as_ref(), other: keys::t_other(keys), signature }
+    }
+
+    /// Whether this shows the holder of `t_addr` at the other end of the link named `name`.
+    #[must_use]
+    pub fn holds(&self, t_addr: &TAddr, name: &Digest) -> bool {
+        keys::t_addr(&self.key, &self.other) == *t_addr && keys::link_verify(&self.key, name, &self.signature)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        [&self.key[..], &self.other, &self.signature[..]].concat()
+    }
+
+    fn decode(b: &mut &[u8]) -> Option<Proof> {
+        Some(Proof { key: *take(b)?, other: *take(b)?, signature: Box::new(*take(b)?) })
+    }
+}
+
 /// What is said over the link to a hub.
 pub enum Message {
     /// A payer's channel to the hub, for the hub to find on the chain.
@@ -51,8 +85,9 @@ pub enum Message {
     Terms,
     /// The fee, in smallest units.
     Fee(u64),
-    /// The one paid, naming its channel from the hub: payments for it come over this link.
-    Listen(Id),
+    /// The one paid, naming its channel from the hub and showing it holds the address the channel pays:
+    /// payments for it come over this link.
+    Listen(Id, Box<Proof>),
     /// A payer's word in the channel `from` with one hold more, to be passed on in the channel `to`.
     Pay(Id, Id, Payment),
     /// The hub's word with the hold passed on, to the one paid.
@@ -66,6 +101,10 @@ pub enum Message {
     Done,
     /// Not taken, and why.
     Refused(Refused),
+    /// Asks the hub to show it holds this address: the one a channel pays, or the one that pays in it.
+    Prove(TAddr),
+    /// The hub's proof.
+    Am(Box<Proof>),
 }
 
 /// Why a hub takes nothing.
@@ -94,13 +133,15 @@ impl Message {
             Message::Open(channel) => [vec![0], channel.encode()].concat(),
             Message::Terms => vec![1],
             Message::Fee(fee) => [&[2][..], &fee.to_le_bytes()].concat(),
-            Message::Listen(to) => [vec![3], id(to)].concat(),
+            Message::Listen(to, proof) => [vec![3], id(to), proof.encode()].concat(),
             Message::Pay(from, to, payment) => [vec![4], id(from), id(to), payment.encode()].concat(),
             Message::Held(payment) => [vec![5], payment.encode()].concat(),
             Message::Secret(secret) => [&[6][..], secret].concat(),
             Message::Paid(of, payment) => [vec![7], id(of), payment.encode()].concat(),
             Message::Done => vec![8],
             Message::Refused(why) => vec![9, *why as u8],
+            Message::Prove(t_addr) => [&[10][..], t_addr].concat(),
+            Message::Am(proof) => [vec![11], proof.encode()].concat(),
         }
     }
 
@@ -114,7 +155,7 @@ impl Message {
             0 => Message::Open(Box::new(Channel::decode(std::mem::take(b).get(..CHANNEL)?)?)),
             1 => Message::Terms,
             2 => Message::Fee(u64::from_le_bytes(*take(b)?)),
-            3 => Message::Listen(id(b)?),
+            3 => Message::Listen(id(b)?, Box::new(Proof::decode(b)?)),
             4 => Message::Pay(id(b)?, id(b)?, Payment::decode(b)?),
             5 => Message::Held(Payment::decode(b)?),
             6 => Message::Secret(*take(b)?),
@@ -129,6 +170,8 @@ impl Message {
                 5 => Refused::Absent,
                 _ => return None,
             }),
+            10 => Message::Prove(*take(b)?),
+            11 => Message::Am(Box::new(Proof::decode(b)?)),
             _ => return None,
         };
         (b.is_empty() && message.encode() == bytes).then_some(message)
@@ -593,6 +636,20 @@ mod tests {
     }
 
     #[test]
+    fn a_proof_holds_for_its_address_on_its_link_only() {
+        let [alice, own, _] = hub().1;
+        let proof = Proof::new(&alice, &[9; 64], [1; 32]);
+        assert!(proof.holds(&keys::t_address(&alice), &[9; 64]));
+        assert!(!proof.holds(&keys::t_address(&alice), &[8; 64]), "passed on by one in the middle");
+        assert!(!proof.holds(&keys::t_address(&own), &[9; 64]), "another's address");
+        let forged = Proof { signature: Proof::new(&own, &[9; 64], [1; 32]).signature, ..proof };
+        assert!(!forged.holds(&keys::t_address(&alice), &[9; 64]), "another's signature");
+        // A payment's signature is no proof, nor a proof a payment: the two are signed apart.
+        let as_payment = keys::t_sign(&alice, &[9; 64], [1; 32]);
+        assert!(!keys::link_verify(alice.ml_dsa.verification_key.as_ref(), &[9; 64], &as_payment));
+    }
+
+    #[test]
     fn messages_round_trip_and_bent_ones_are_refused() {
         let (hub, [alice, ..], [from, to]) = hub();
         let two = word(&hub, &alice, from, 3, &[held(51_000, 9, 7), held(41_000, 8, 6)]);
@@ -602,7 +659,9 @@ mod tests {
             Message::Open(Box::new(channel)),
             Message::Terms,
             Message::Fee(7),
-            Message::Listen(to),
+            Message::Listen(to, Box::new(Proof::new(&alice, &[9; 64], [1; 32]))),
+            Message::Prove([8; 128]),
+            Message::Am(Box::new(Proof::new(&alice, &[9; 64], [1; 32]))),
             Message::Pay(from, to, two.clone()),
             Message::Held(two),
             Message::Secret([4; 32]),
@@ -619,7 +678,7 @@ mod tests {
             );
         }
         assert!(
-            Message::decode(&[]).is_none() && Message::decode(&[10]).is_none() && Message::decode(&[9, 6]).is_none()
+            Message::decode(&[]).is_none() && Message::decode(&[12]).is_none() && Message::decode(&[9, 6]).is_none()
         );
     }
 }

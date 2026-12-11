@@ -5,12 +5,14 @@
 //! then goes as its sealed length in four bytes and the message sealed under the next nonce, a counter, so one
 //! that is changed, dropped, repeated, moved or sent back to its sender does not open, and the link is over.
 //!
-//! Neither side proves who it is, so this stops someone listening, not someone in the middle. Not here yet:
-//! ML-DSA-87 identities a node can pin for peers it chooses, and padding, without which the lengths show.
+//! Neither side proves who it is here, so this alone stops someone listening, not someone in the middle. A link
+//! has a name, the hash of what was sent to open it, which differs on the two sides of one in the middle: an
+//! end that signs it shows the other who it is (`Seal::name`; a hub and those it pays do). Not here yet: nodes
+//! pinning the ML-DSA-87 identities of peers they choose, and padding, without which the lengths show.
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
-use hash::{Tag, hash};
+use hash::{Digest, Tag, hash};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024PublicKey};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -25,7 +27,7 @@ const KEM: usize = 1568;
 const SEAL: usize = 16;
 
 /// The sending half of a link.
-pub struct Seal(Half);
+pub struct Seal(Half, Digest);
 
 /// The receiving half of a link.
 pub struct Open(Half);
@@ -48,7 +50,7 @@ pub fn connect(stream: &mut (impl Read + Write), randomness: [u8; 64]) -> io::Re
     stream.read_exact(&mut sealed)?;
     let secret = Zeroizing::new(mlkem1024::decapsulate(pair.private_key(), &MlKem1024Ciphertext::from(sealed)));
     let (ours, theirs) = halves(&secret, pair.public_key().as_slice(), &sealed);
-    Ok((Seal(ours), Open(theirs)))
+    Ok((Seal(ours, hash(Tag::Name, &[pair.public_key().as_slice(), &sealed])), Open(theirs)))
 }
 
 /// Opens a link as the side that was connected to. `randomness` must be fresh and secret.
@@ -67,10 +69,17 @@ pub fn accept(stream: &mut (impl Read + Write), randomness: [u8; 32]) -> io::Res
     stream.write_all(sealed.as_slice())?;
     stream.flush()?;
     let (theirs, ours) = halves(&secret, &key, sealed.as_slice());
-    Ok((Seal(ours), Open(theirs)))
+    Ok((Seal(ours, hash(Tag::Name, &[&key, sealed.as_slice()])), Open(theirs)))
 }
 
 impl Seal {
+    /// The link's name: the same at both ends, and at no other link, one in the middle's two included. Nothing
+    /// in it is secret.
+    #[must_use]
+    pub fn name(&self) -> &Digest {
+        &self.1
+    }
+
     /// Sends `message`.
     ///
     /// # Errors
@@ -212,6 +221,7 @@ mod tests {
     #[test]
     fn messages_cross_both_ways_and_look_like_nothing_on_the_wire() {
         let ((mut seal, mut open), (mut their_seal, mut their_open)) = link();
+        assert_eq!(seal.name(), their_seal.name(), "one name at both ends");
         let wire = [sealed(&mut seal, b"first"), sealed(&mut seal, b""), sealed(&mut seal, b"first")].concat();
         assert!(!wire.windows(5).any(|bytes| bytes == b"first"));
         assert_ne!(wire[..4 + 5 + SEAL], wire[2 * 4 + 5 + 2 * SEAL..], "the same message twice is sealed differently");

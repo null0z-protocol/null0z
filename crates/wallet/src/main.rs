@@ -61,11 +61,11 @@
 //!   channels in the directory: those that pay it come by `hub-open`; one it pays in is the channel file its
 //!   own `channel-open` wrote, put there as `out-<first 16 hex of the transaction>-<index>.channel`.
 //! - `wallet hub-open <hub> <channel file>` tells the hub of the payer's channel to it. No words.
-//! - `wallet hub-receive <hub> <node> <channel file> <payment file> <amount> <invoice file>` waits at the hub
+//! - `wallet hub-receive <store> <hub> <node> <channel file> <payment file> <amount> <invoice file>` waits at the hub
 //!   for a payment and writes the invoice to give the payer. The payment file is the channel's last payment
 //!   and is written anew; it need not exist the first time. If the hub takes the secret and does not pay, it
 //!   closes the channel and claims what is held, staying until the claim is in a block.
-//! - `wallet hub-pay <hub> <node> <channel file> <payment file> <invoice file>` pays the invoice, with the
+//! - `wallet hub-pay <store> <hub> <node> <channel file> <payment file> <invoice file>` pays the invoice, with the
 //!   hub's fee, and takes a few seconds.
 //!
 //! `<node>` is one network address or several with commas between: each is asked for the chain, and the wallet
@@ -220,8 +220,8 @@ fn usage<T>() -> io::Result<T> {
          wallet channel-claim <node> <channel file> <payment file> <secret file>\n       \
          wallet channel-back <node> <channel file> <payment file>\n       \
          wallet hub <directory> <address to listen on> <node> <fee> | hub-open <hub> <channel file>\n       \
-         wallet hub-receive <hub> <node> <channel file> <payment file> <amount> <invoice file>\n       \
-         wallet hub-pay <hub> <node> <channel file> <payment file> <invoice file>"
+         wallet hub-receive <store> <hub> <node> <channel file> <payment file> <amount> <invoice file>\n       \
+         wallet hub-pay <store> <hub> <node> <channel file> <payment file> <invoice file>"
     );
     Err(ErrorKind::InvalidInput.into())
 }

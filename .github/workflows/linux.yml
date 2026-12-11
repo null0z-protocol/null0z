@@ -1,0 +1,56 @@
+# Builds the programs on Linux, runs the tests, and runs a node that mines with a wallet reading it.
+name: Linux
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  programs:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: The processor and the tools
+        run: |
+          grep -o -w 'avx2\|aes\|pclmulqdq' /proc/cpuinfo | sort -u
+          nproc && free -g | head -2
+          cmake --version | head -1 && g++ --version | head -1
+          cargo --version
+      - name: Build for the 5-second test network
+        run: cargo build --release --locked --features test-network -p node -p wallet -p start --target-dir target/test-network
+      - name: Build for the public test network
+        run: cargo build --release --locked --features public-test-network -p node -p wallet -p start --target-dir target/public-test
+      - name: A node mines and a wallet reads its chain
+        run: |
+          bin=target/test-network/release
+          $bin/wallet new > my.words
+          $bin/wallet address 0 < my.words > my.addr
+          $bin/node chain 127.0.0.1:18551 --mine my.addr > node.log 2>&1 &
+          sleep 90
+          $bin/wallet balance my.store 127.0.0.1:18551 < my.words | tee balance.txt
+          kill %1
+          tail -20 node.log
+          grep -q mined node.log
+      - name: Pack the public test network's programs
+        run: |
+          mkdir null0z-testnet-1
+          cp target/public-test/release/{node,merger,wallet,start} null0z-testnet-1/
+          ldd null0z-testnet-1/node
+          sha256sum null0z-testnet-1/*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: null0z-testnet-1-linux-x64
+          path: null0z-testnet-1
+
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: cargo fmt --check
+      - run: cargo test --locked

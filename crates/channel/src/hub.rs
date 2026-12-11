@@ -5,11 +5,15 @@
 //! height `MARGIN` blocks sooner; the secret comes back the same way and each payer then signs the plain total.
 //! A hold is never forgotten: its signature stays good while the channel is open, so a channel with a hold that
 //! was not answered passes nothing more until it is closed.
+//!
+//! What the hub owes the chain is [`Hub::due`]: to close and claim when a payer shown the secret does not pay
+//! before its hold runs short, or when the chain itself showed the secret, and to take back a hold of its own
+//! that was put on the chain and not claimed.
 
 use crate::public::{CHANNEL, Channel, Held, lock};
 use hash::Digest;
-use keys::{Spend, T_SIGNATURE};
-use std::collections::HashMap;
+use keys::{Spend, T_SIGNATURE, TAddr};
+use std::collections::{HashMap, HashSet};
 use tx::take;
 
 /// Blocks a payer's hold lasts from the height it is made at. Provisional.
@@ -153,6 +157,17 @@ impl Payment {
     }
 }
 
+/// A transaction the hub owes the chain.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Act {
+    /// Close this paying channel with its hold.
+    Close(Id),
+    /// Claim the hold of this paying channel, closed, with its secret.
+    Claim(Id),
+    /// Take back the hub's own hold in this channel, closed by the one paid and not claimed in time.
+    Back(Id),
+}
+
 /// One channel as the hub keeps it.
 pub struct Side {
     /// The channel.
@@ -190,6 +205,9 @@ pub struct Hub {
     pub outs: HashMap<Id, Side>,
     /// For each paying channel with a hold on its way, the channel it was passed on in.
     pub passing: HashMap<Id, Id>,
+    /// Paying channels whose secret came from the chain: their payers were not there to pay, so they are closed
+    /// without waiting.
+    pub urgent: HashSet<Id>,
 }
 
 impl Hub {
@@ -245,6 +263,49 @@ impl Hub {
         (paid.last, paid.waits) = (Some(plain.clone()), None);
         self.ins.get_mut(&from)?.secret = Some(secret);
         Some((plain, from))
+    }
+
+    /// Takes a secret the chain showed: the one paid closed its channel and claimed there, so the hub is owed in
+    /// the paying channel and that channel is to be closed at once. Returns the channel the hub paid in, now
+    /// closed and forgotten, if the secret was a waiting hold's.
+    pub fn learn(&mut self, secret: [u8; 32]) -> Option<Id> {
+        let waits = |side: &Side| {
+            side.waits.as_ref().and_then(|waits| waits.held).is_some_and(|held| held.lock == lock(&secret))
+        };
+        let (from, to) =
+            self.passing.iter().map(|(from, to)| (*from, *to)).find(|(_, to)| self.outs.get(to).is_some_and(waits))?;
+        self.ins.get_mut(&from)?.secret = Some(secret);
+        self.urgent.insert(from);
+        self.outs.remove(&to);
+        Some(to)
+    }
+
+    /// What the hub owes the chain at `height`. `there` says whether the chain holds an unspent output at an
+    /// address: a hold that a close put there.
+    #[must_use]
+    pub fn due(&self, height: u64, there: impl Fn(&TAddr) -> bool) -> Vec<Act> {
+        let holds = |side: &Side| side.waits.as_ref().and_then(|waits| waits.held);
+        let owed = self.ins.iter().filter_map(|(id, side)| {
+            let held = holds(side).filter(|_| side.secret.is_some())?;
+            let short = self.urgent.contains(id) || height.saturating_add(LEAST) >= held.height;
+            if there(&side.channel.holding(&held)) {
+                Some(Act::Claim(*id))
+            } else {
+                (short && height < held.height).then_some(Act::Close(*id))
+            }
+        });
+        let back = self.outs.iter().filter_map(|(id, side)| {
+            let held = holds(side).filter(|held| height >= held.height)?;
+            there(&side.channel.holding(&held)).then_some(Act::Back(*id))
+        });
+        owed.chain(back).collect()
+    }
+
+    /// Forgets the paying channel `from`, closed and its hold claimed.
+    pub fn retire(&mut self, from: Id) {
+        self.ins.remove(&from);
+        self.passing.remove(&from);
+        self.urgent.remove(&from);
     }
 
     /// Takes the payer's plain payment for the hold in the channel `from` whose secret it was shown. Until it
@@ -315,6 +376,42 @@ mod tests {
         // The next hold stands on the new totals.
         let next = hold(&hub, &alice, from, 51_000, 21_000, HEIGHT + HOLD, [9; 32]);
         assert_eq!(hub.pass((from, to), next, HEIGHT, &own, [2; 32]).unwrap().total, 50_000);
+    }
+
+    #[test]
+    fn the_hub_closes_and_claims_when_it_must_and_not_before() {
+        let (mut hub, [alice, own, _], [from, to]) = hub();
+        let ends = HEIGHT + HOLD;
+        let held = hold(&hub, &alice, from, 0, 51_000, ends, [7; 32]);
+        let on = hub.pass((from, to), held.clone(), HEIGHT, &own, [2; 32]).unwrap();
+        let (holding, passed) = (hub.ins[&from].channel.holding(&held.held.unwrap()), on.held.unwrap());
+        let passed_at = hub.outs[&to].channel.holding(&passed);
+        assert_eq!(hub.due(ends - 1, |_| false), [], "no secret, nothing to claim with");
+        // The one paid closed with the hold and did not claim: the hub's coins come back from the hold's height.
+        assert_eq!(hub.due(passed.height - 1, |at| *at == passed_at), []);
+        assert_eq!(hub.due(passed.height, |at| *at == passed_at), [Act::Back(to)]);
+        // Shown the secret over the link, the payer has until the hold runs short.
+        hub.settle(to, [7; 32], &own, [3; 32]).unwrap();
+        assert_eq!(hub.due(ends - LEAST - 1, |_| false), [], "time for the payer to pay");
+        assert_eq!(hub.due(ends - LEAST, |_| false), [Act::Close(from)]);
+        assert_eq!(hub.due(ends - LEAST, |at| *at == holding), [Act::Claim(from)], "once the close is mined");
+        assert_eq!(hub.due(ends, |_| false), [], "too late to close: the payer would take it back");
+        hub.retire(from);
+        assert!(hub.ins.is_empty() && hub.passing.is_empty());
+        assert_eq!(hub.due(ends - 1, |_| true), []);
+    }
+
+    #[test]
+    fn a_secret_the_chain_shows_closes_the_paying_channel_at_once() {
+        let (mut hub, [alice, own, _], [from, to]) = hub();
+        let held = hold(&hub, &alice, from, 0, 51_000, HEIGHT + HOLD, [7; 32]);
+        hub.pass((from, to), held, HEIGHT, &own, [2; 32]).unwrap();
+        assert!(hub.learn([8; 32]).is_none(), "another's secret");
+        assert_eq!(hub.due(HEIGHT, |_| false), []);
+        assert_eq!(hub.learn([7; 32]), Some(to));
+        assert!(hub.outs.is_empty(), "the channel the hub paid in is closed");
+        assert_eq!(hub.due(HEIGHT, |_| false), [Act::Close(from)], "long before the hold runs short");
+        assert!(hub.learn([7; 32]).is_none(), "once");
     }
 
     #[test]

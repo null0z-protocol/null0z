@@ -147,10 +147,22 @@ What it does not do:
   secret never comes leaves both channels passing nothing more until they are closed: one who asks for a
   payment and does not answer costs a payer and the hub a channel each. Lightning avoids this by revoking
   old states, which needs both ends watching the chain; one-way channels cannot.
-- Nothing closes and claims in time without a person: the hub prints the block before which it must.
+- The one paid still closes and claims by hand if the hub does not pay after the secret (`hub-receive`
+  says how and before which block): it runs without the wallet's words, so it cannot sign a close.
 - The link does not prove who is at the other end. One who listens on another's channel gets its holds and
   can do nothing with them but keep the payment from arriving.
-- The numbers (144, 48, 24 blocks) are provisional; each end reads the whole chain for the height.
+- The numbers (144, 48, 24 blocks) are provisional; the payer and the one paid each read the whole chain
+  for the height.
+
+The hub closes and claims by itself (2026-12-11; `Hub::due`, and `look` in the program, every ten
+seconds). It sends the chain a close with the hold, and then the claim, when a payer that was shown the
+secret has not paid `LEAST` blocks before its hold ends; the same at once when the chain showed the secret,
+which means the one paid closed and claimed there; and it takes its own hold back when that was put on the
+chain and not claimed by its height. Run on the test network: the payer failed after the secret, the hub
+was stopped and started again (it reads its holds and secrets from its directory), and at block 161 of a
+hold ending at 185 it sent the close, two looks later the claim, and had its 0.51 in the open. The other
+two cases are tested as rules, not run live. With the hub reading the height from the chain it follows, a
+payment takes 2.6 s.
 
 ## Both ways, and through a hub
 

@@ -248,22 +248,23 @@ fn bar(part: u64, whole: u64) -> String {
 /// The cells of a bar.
 const CELLS: usize = 16;
 
-/// The coin's name in letters, a line each: drawn from the top in the colours of `SHADES`.
-const LOGO: [&str; 6] = [
-    "  ███╗   ██╗ ██╗   ██╗ ██╗      ██╗       ██████╗  ███████╗",
-    "  ████╗  ██║ ██║   ██║ ██║      ██║      ██╔═████╗ ╚══███╔╝",
-    "  ██╔██╗ ██║ ██║   ██║ ██║      ██║      ██║██╔██║   ███╔╝",
-    "  ██║╚██╗██║ ██║   ██║ ██║      ██║      ████╔╝██║  ███╔╝",
-    "  ██║ ╚████║ ╚██████╔╝ ███████╗ ███████╗ ╚██████╔╝ ███████╗",
-    "  ╚═╝  ╚═══╝  ╚═════╝  ╚══════╝ ╚══════╝  ╚═════╝  ╚══════╝",
+/// The coin's name in letters, a line each: `null` and then `0z`, which is drawn in the colours of `SHADES`.
+#[rustfmt::skip]
+const LOGO: [(&str, &str); 6] = [
+    ("                ██ ██ ", "▄████▄"),
+    ("                ██ ██ ", "██  ██"),
+    ("  █████▄ ██  ██ ██ ██ ", "██ ▄██ ██████"),
+    ("  ██  ██ ██  ██ ██ ██ ", "██▀ ██    ▄█▀"),
+    ("  ██  ██ ██  ██ ██ ██ ", "██  ██  ▄█▀"),
+    ("  ██  ██ ▀█████ ██ ██ ", "▀████▀ ██████"),
 ];
 /// The colour of each line of the name, from cyan down to green (the terminal's 256 colours).
 const SHADES: [u8; 6] = [51, 50, 49, 48, 47, 46];
 /// Draws the coin's name, and `under` it what the program is.
 fn logo(under: &str) {
     println!();
-    for (line, shade) in LOGO.iter().zip(SHADES) {
-        println!("\x1b[1;38;5;{shade}m{line}\x1b[0m");
+    for ((null, rest), shade) in LOGO.iter().zip(SHADES) {
+        println!("\x1b[1;97m{null}\x1b[1;38;5;{shade}m{rest}\x1b[0m");
     }
     println!("  \x1b[90m{under}\x1b[0m\n");
 }

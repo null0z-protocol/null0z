@@ -36,14 +36,16 @@ The full design is in [docs/spec.md](docs/spec.md).
 
 ## Status
 
-Null0z is under development. There is no main network and no public test network, and no coin has value.
+Null0z is under development. There is no main network. A public test network runs; its coins have no value.
 
 What runs: the node, the miner, the wallet, shielded and transparent payments, channels and the hub, proof
 merging, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
 network). Payments have been sent between wallets through several nodes on one machine.
 
-What is missing before a public test network: a first node at a published address and a release signing
-key. The longer list of unbuilt parts is under
+The public test network's first node is an archive node at
+`5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`
+(address, then the node's name). [docs/running.md](docs/running.md) says how to join it. Signed programs are
+not yet given out: build from source. The longer list of unbuilt parts is under
 [Open work](https://null0z.org/docs#missing) on the website.
 
 The cryptographic design and the proof system have not been reviewed by anyone outside the project. Do not

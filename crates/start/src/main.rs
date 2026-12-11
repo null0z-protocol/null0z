@@ -201,25 +201,26 @@ fn proving(pay: impl FnOnce() -> io::Result<String>) -> io::Result<String> {
 /// The cells of the bar, full after ten seconds.
 const CELLS: usize = 20;
 
-/// The coin's name in letters, a line each: `null` and then `0z`, which is drawn in the colours of `SHADES`.
+/// The coin's name in letters, a line each: `null` and then `0z`, which is drawn in the coin's colour.
 #[rustfmt::skip]
-const LOGO: [(&str, &str); 6] = [
-    ("                ██ ██ ", "▄████▄"),
-    ("                ██ ██ ", "██  ██"),
-    ("  █████▄ ██  ██ ██ ██ ", "██ ▄██ ██████"),
-    ("  ██  ██ ██  ██ ██ ██ ", "██▀ ██    ▄█▀"),
-    ("  ██  ██ ██  ██ ██ ██ ", "██  ██  ▄█▀"),
-    ("  ██  ██ ▀█████ ██ ██ ", "▀████▀ ██████"),
+const LOGO: [(&str, &str); 5] = [
+    ("                     _  _ ", "  ___             "),
+    ("       _ __   _   _ | || |", " / _ \\  ____      "),
+    ("      | '_ \\ | | | || || |", "| | | ||_  /      "),
+    ("      | | | || |_| || || |", "| |_| | / /       "),
+    ("      |_| |_| \\__,_||_||_|", " \\___/ /___|      "),
 ];
-/// The colour of each line of the name, from cyan down to green (the terminal's 256 colours).
-const SHADES: [u8; 6] = [51, 50, 49, 48, 47, 46];
-/// Draws the coin's name, and `under` it what the program is.
+/// The frame's top and bottom lines.
+const FRAME: [&str; 2] =
+    ["+============================================+", "+-- private . post-quantum . proof of work --+"];
+/// Draws the coin's name in its frame, and `under` it what the program is.
 fn logo(under: &str) {
-    println!();
-    for ((null, rest), shade) in LOGO.iter().zip(SHADES) {
-        println!("\x1b[1;97m{null}\x1b[1;38;5;{shade}m{rest}\x1b[0m");
+    let (grey, white, green, off) = ("\x1b[90m", "\x1b[1;97m", "\x1b[1;38;5;48m", "\x1b[0m");
+    println!("\n {grey}{}{off}", FRAME[0]);
+    for (null, rest) in LOGO {
+        println!(" {grey}|{white}{null}{green}{rest}{grey}|{off}");
     }
-    println!("  \x1b[90m{under}\x1b[0m\n");
+    println!(" {grey}{}{off}\n   {white}{under}{off}\n", FRAME[1]);
 }
 
 /// The line typed in answer to a question that must not stay on the screen: not shown as it is typed where

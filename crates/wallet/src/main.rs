@@ -62,8 +62,9 @@
 //!   own `channel-open` wrote, put there as `out-<first 16 hex of the transaction>-<index>.channel`.
 //! - `wallet hub-open <hub> <channel file>` tells the hub of the payer's channel to it. No words.
 //! - `wallet hub-receive <hub> <node> <channel file> <payment file> <amount> <invoice file>` waits at the hub
-//!   for a payment and writes the invoice to give the payer. No words. The payment file is the channel's last
-//!   payment and is written anew; it need not exist the first time.
+//!   for a payment and writes the invoice to give the payer. The payment file is the channel's last payment
+//!   and is written anew; it need not exist the first time. If the hub takes the secret and does not pay, it
+//!   closes the channel and claims what is held, staying until the claim is in a block.
 //! - `wallet hub-pay <hub> <node> <channel file> <payment file> <invoice file>` pays the invoice, with the
 //!   hub's fee, and takes a few seconds.
 //!
@@ -555,7 +556,7 @@ fn channel_check(node: &str, channel: &Channel, payment: Option<&str>) -> io::Re
         let good = if channel.paid(total, held.as_ref(), &signed) { "good" } else { "NOT the payer's word" };
         println!("the payment of {} in all is {good}; close before block {ends} (now {height})", coins(total));
         if let Some(held) = held {
-            let less = coins(held.amount - tx::fee_floor(0).min(held.amount));
+            let less = coins(held.amount - held.fee().min(held.amount));
             println!("{less} more is held with it, this wallet's with the secret before block {}", held.height);
         }
     }

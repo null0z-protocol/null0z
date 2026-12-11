@@ -14,7 +14,7 @@
 use crate::public::{CHANNEL, Channel, Held, lock};
 use hash::Digest;
 use keys::{Spend, T_SIGNATURE, TAddr};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use tx::take;
 
 /// Blocks a payer's hold lasts from the height it is made at. Provisional.
@@ -24,6 +24,10 @@ pub const HOLD: u64 = 144;
 pub const MARGIN: u64 = 48;
 /// Fewest blocks a hold must still last when it is taken: the time to close and claim. Provisional.
 pub const LEAST: u64 = 24;
+/// Blocks a payer shown the secret has to pay before the hub closes its channel. A claim is good only below
+/// the hold's height, so the hub leaves itself the rest of the hold for it, not the last `LEAST` blocks.
+/// Provisional.
+pub const GRACE: u64 = 6;
 
 /// A channel by the output it is: the transaction and the index.
 pub type Id = (Digest, u32);
@@ -208,9 +212,10 @@ pub struct Hub {
     pub outs: HashMap<Id, Side>,
     /// For each paying channel with a hold on its way, the channel it was passed on in.
     pub passing: HashMap<Id, Id>,
-    /// Paying channels whose secret came from the chain: their payers were not there to pay, so they are closed
-    /// without waiting.
-    pub urgent: HashSet<Id>,
+    /// The height from which each paying channel that is owed is closed: `GRACE` blocks after the secret came
+    /// over the link, at once if the chain showed it. Not kept over a restart, after which a channel is closed
+    /// `LEAST` blocks before its hold ends.
+    pub urgent: HashMap<Id, u64>,
 }
 
 impl Hub {
@@ -292,6 +297,7 @@ impl Hub {
             Payment { total, held: None, signature: Box::new(paid.channel.pay(keys, total, None, randomness)?) };
         (paid.last, paid.waits) = (Some(plain.clone()), None);
         self.ins.get_mut(&from)?.secret = Some(secret);
+        self.urgent.insert(from, height.saturating_add(GRACE));
         Some((plain, from))
     }
 
@@ -305,7 +311,7 @@ impl Hub {
         let (from, to) =
             self.passing.iter().map(|(from, to)| (*from, *to)).find(|(_, to)| self.outs.get(to).is_some_and(waits))?;
         self.ins.get_mut(&from)?.secret = Some(secret);
-        self.urgent.insert(from);
+        self.urgent.insert(from, 0);
         self.outs.remove(&to);
         Some(to)
     }
@@ -317,7 +323,8 @@ impl Hub {
         let holds = |side: &Side| side.waits.as_ref().and_then(|waits| waits.held);
         let owed = self.ins.iter().filter_map(|(id, side)| {
             let held = holds(side).filter(|_| side.secret.is_some())?;
-            let short = self.urgent.contains(id) || height.saturating_add(LEAST) >= held.height;
+            let due = self.urgent.get(id).is_some_and(|from| height >= *from);
+            let short = due || height.saturating_add(LEAST) >= held.height;
             // A close and then its claim are two blocks, and the claim must be in one below the hold's height.
             if there(&side.channel.holding(&held)) {
                 (height < held.height).then_some(Act::Claim(*id))
@@ -352,6 +359,7 @@ impl Hub {
         }
         (paying.last, paying.waits, paying.secret) = (Some(payment), None, None);
         self.passing.remove(&from);
+        self.urgent.remove(&from);
         true
     }
 }
@@ -425,7 +433,10 @@ mod tests {
         assert!(hub.settle(to, [7; 32], passed.height, &own, [3; 32]).is_none(), "a secret too late pays nothing");
         // Shown the secret over the link, the payer has until the hold runs short.
         hub.settle(to, [7; 32], HEIGHT, &own, [3; 32]).unwrap();
-        assert_eq!(hub.due(ends - LEAST - 1, |_| false), [], "time for the payer to pay");
+        assert_eq!(hub.due(HEIGHT + GRACE - 1, |_| false), [], "time for the payer to pay");
+        assert_eq!(hub.due(HEIGHT + GRACE, |_| false), [Act::Close(from)], "and the rest of the hold to claim in");
+        hub.urgent.clear(); // as after a restart
+        assert_eq!(hub.due(ends - LEAST - 1, |_| false), []);
         assert_eq!(hub.due(ends - LEAST, |_| false), [Act::Close(from)]);
         assert_eq!(hub.due(ends - LEAST, |at| *at == holding), [Act::Claim(from)], "once the close is mined");
         assert_eq!(hub.due(ends - 1, |_| false), [], "too late to close: the claim would not be in time");

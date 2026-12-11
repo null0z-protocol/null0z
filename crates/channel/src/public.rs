@@ -28,6 +28,21 @@ pub struct Held {
     pub height: u64,
 }
 
+/// The part of held coins that a close with them, and their claim, each pay as fee beyond the floor. A claim
+/// is good only below its lock's height, and a pool takes the best paying first; one who wanted it late would
+/// fill the blocks' transparent room with transactions paying more for their size. A 128th of the hold makes
+/// one block of that cost more than the hold (tested), and is paid only when a channel is closed with coins
+/// held, never when a payment goes as it should. Provisional.
+pub const DEAR: u64 = 128;
+
+impl Held {
+    /// The fee of the close that puts these coins on the chain, and of their claim.
+    #[must_use]
+    pub fn fee(&self) -> u64 {
+        tx::fee_floor(0) + self.amount / DEAR
+    }
+}
+
 /// The lock that `secret` opens.
 #[must_use]
 pub fn lock(secret: &[u8; 32]) -> [u8; 32] {
@@ -83,7 +98,7 @@ impl Channel {
     }
 
     /// The transaction that spends the channel's output into `values`, unsigned.
-    fn spend(&self, not_before: u64, values: &[(u64, TAddr)]) -> Tx {
+    fn spend(&self, not_before: u64, values: &[(u64, TAddr)], fee: u64) -> Tx {
         let shared = Shared { height: self.height, receiver: self.receiver, second: None };
         let (key, other, signature) = (self.key, self.other, [0; T_SIGNATURE]);
         Tx {
@@ -103,7 +118,7 @@ impl Channel {
                 locked: None,
             }],
             t_outputs: values.iter().map(|&(value, t_addr)| TOutput { value, t_addr }).collect(),
-            fee: tx::fee_floor(0),
+            fee,
             proof: vec![],
         }
     }
@@ -117,11 +132,12 @@ impl Channel {
     /// The close that pays the receiver `total`, with coins held if any as its second output; `None` if the
     /// channel does not hold that much with the fee, or what is held could not pay the fee of taking it.
     fn close(&self, total: u64, held: Option<&Held>) -> Option<Tx> {
-        let amount = held.map_or(Some(0), |held| (held.amount > tx::fee_floor(0)).then_some(held.amount))?;
-        let rest = self.value.checked_sub(total)?.checked_sub(amount)?.checked_sub(tx::fee_floor(0))?;
+        let amount = held.map_or(Some(0), |held| (held.amount > held.fee()).then_some(held.amount))?;
+        let fee = held.map_or(tx::fee_floor(0), Held::fee);
+        let rest = self.value.checked_sub(total)?.checked_sub(amount)?.checked_sub(fee)?;
         let held = held.map(|held| (held.amount, self.holding(held)));
         let values: Vec<_> = [(total, self.receiver)].into_iter().chain(held).chain([(rest, self.payer())]).collect();
-        Some(self.spend(0, &values))
+        Some(self.spend(0, &values, fee))
     }
 
     /// A payment: the payer's signature that brings what the receiver has been paid to `total`, with `held` on
@@ -168,14 +184,14 @@ impl Channel {
     #[must_use]
     pub fn claim(&self, total: u64, held: &Held, secret: [u8; 32], keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
         let locked = Locked { height: held.height, other: self.payer(), secret: Ok(secret) };
-        self.taken(total, held, 0, self.receiver, locked, keys, randomness)
+        self.taken(total, held, (0, held.fee()), self.receiver, locked, keys, randomness)
     }
 
     /// The held coins of the close at `total` taken back by the payer's `keys`, from the lock's height on.
     #[must_use]
     pub fn back(&self, total: u64, held: &Held, keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
         let locked = Locked { height: held.height, other: self.receiver, secret: Err(held.lock) };
-        self.taken(total, held, held.height, self.payer(), locked, keys, randomness)
+        self.taken(total, held, (held.height, tx::fee_floor(0)), self.payer(), locked, keys, randomness)
     }
 
     /// The transaction that spends the held output of the close at `total` to `to`, signed by `keys`. A close's
@@ -185,7 +201,7 @@ impl Channel {
         &self,
         total: u64,
         held: &Held,
-        not_before: u64,
+        (not_before, fee): (u64, u64),
         to: TAddr,
         locked: Locked,
         keys: &Spend,
@@ -201,9 +217,8 @@ impl Channel {
             shared: None,
             locked: Some(locked),
         };
-        let value = held.amount.checked_sub(tx::fee_floor(0))?;
-        let mut tx =
-            Tx { t_inputs: vec![input], t_outputs: vec![TOutput { value, t_addr: to }], ..self.spend(not_before, &[]) };
+        let outputs = vec![TOutput { value: held.amount.checked_sub(fee)?, t_addr: to }];
+        let mut tx = Tx { t_inputs: vec![input], t_outputs: outputs, ..self.spend(not_before, &[], fee) };
         tx.t_inputs[0].signature = keys::t_sign(keys, &tx.id(), randomness);
         Some(tx)
     }
@@ -211,7 +226,8 @@ impl Channel {
     /// The payer taking everything back with `keys`, in a transaction the chain takes from `height` on.
     #[must_use]
     pub fn refund(&self, keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
-        let mut tx = self.spend(self.height, &[(self.value.checked_sub(tx::fee_floor(0))?, self.payer())]);
+        let fee = tx::fee_floor(0);
+        let mut tx = self.spend(self.height, &[(self.value.checked_sub(fee)?, self.payer())], fee);
         tx.t_inputs[0].signature = keys::t_sign(keys, &tx.id(), randomness);
         Some(tx)
     }
@@ -317,6 +333,13 @@ mod tests {
             !late.t_inputs[0].authorized(held_at, &late.id(), 0, 2_900),
             "from the lock's height it is the payer's"
         );
+        // Keeping a close or a claim out of one block costs more than what is held: its fee for its size, over a
+        // block's whole transparent room.
+        for tx in [&closed, &claim] {
+            let room = (tx::TRANSPARENT / tx.encode().len()) as u64;
+            assert!(tx.fee == to_carol.fee() && tx.fee * room >= to_carol.amount, "{room}");
+        }
+        assert!(back.fee == tx::fee_floor(0), "the payer's way back waits for no one");
         let dust = Held { amount: tx::fee_floor(0), ..to_carol };
         assert!(second.pay(&hub, 0, Some(&dust), [2; 32]).is_none(), "what could not pay to be taken is not held");
         let all = Held { amount: VALUE, ..to_carol };

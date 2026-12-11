@@ -147,8 +147,10 @@ What it does not do:
   passing anything more until it runs out: up to 144 blocks, 12 hours. One who asks for payments and does
   not answer can do this again and again at no cost. (Until 2026-12-11 it was for the channel's whole
   life: see "A hold ends at its height" below.)
-- The one paid still closes and claims by hand if the hub does not pay after the secret (`hub-receive`
-  says how and before which block): it runs without the wallet's words, so it cannot sign a close.
+- If the hub does not pay after the secret, `hub-receive` closes the channel with the hold and claims the
+  held coins by itself, staying until the claim is in a block (since 2026-12-11; it takes the wallet's
+  words for that). A program that is stopped in between leaves the hold and the secret in files beside the
+  payment, for `channel-close` and `channel-claim`.
 - The link does not prove who is at the other end. One who listens on another's channel gets its holds and
   can do nothing with them but keep the payment from arriving.
 - The numbers (144, 48, 24 blocks) are provisional; the payer and the one paid each read the whole chain
@@ -222,6 +224,21 @@ its own as stale and takes the coins back if a close ever puts one on the chain.
 the link once its own hold has run out, closes only while the claim can still be in a block below the
 height, and so needs the close and the claim mined within the last `LEAST` blocks.
 
-What this costs: the one paid who shows the secret on the chain must have the claim mined below the
-height, and a reorganization that moves it past the height gives the coins back to the payer after the
-secret is public. `LEAST` (24 blocks) is the margin against that; it is provisional.
+What this costs: a claim must be mined below the height, so one who can keep it out of the blocks until
+then, or a reorganization that moves it past the height, gives the coins back to the payer after the secret
+is public. Three things stand against that (2026-12-11, numbers provisional):
+
+- Time. The one paid claims at once and by itself when the hub does not pay. The hub gives a payer shown
+  the secret `GRACE` (6) blocks to pay and then closes, with the rest of the hold to claim in, where it
+  first waited for the last `LEAST` (24) blocks. Its own hold ends `MARGIN` (48) blocks before the payer's,
+  so a secret shown at the last moment still leaves it 48 blocks.
+- Fee. A close that carries a hold, and the claim, each pay the floor and a 128th of what is held
+  (`public::DEAR`). A block has 2 MB for transparent data and takes the best paying first; filling that
+  room with transactions that pay more for their size costs more than the hold for each block (tested), so
+  delaying a claim by 48 blocks costs 48 times what it could win. The fee is paid only when a hold goes to
+  the chain: a payment that goes as it should pays nothing more.
+- Depth. A reorganization deeper than the blocks left gives the payer the coins. That is the risk any hash
+  lock with a refund height carries; the margins above are what is left against it.
+
+One who mines most blocks can still leave a claim out at no cost but the fee forgone. Nothing in a channel
+answers that; it is the same majority that could reverse any payment.

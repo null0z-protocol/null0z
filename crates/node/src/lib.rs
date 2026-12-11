@@ -304,17 +304,35 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let Some(name): Option<Option<[u8; 32]>> = name.map_or(Some(None), |name| unhex(name).map(Some)) else {
             return ErrorKind::InvalidInput.into();
         };
+        // One link to a place: it is marked before it is tried, as the places this node joins by itself are, so
+        // neither is made beside the other.
+        let place = to.parse::<SocketAddr>().ok();
+        if let Some(place) = place {
+            let mut book = lock(&self.book);
+            if book.linked.iter().any(|(_, linked)| *linked == place) {
+                return ErrorKind::AlreadyExists.into();
+            }
+            book.linked.push((place, place));
+        }
+        let unmark = |at: Option<SocketAddr>| {
+            lock(&self.book).linked.retain(|(peer, _)| Some(*peer) != at && Some(*peer) != place);
+        };
         let (stream, at) = match self.dial(to) {
             Ok(joined) => joined,
-            Err(e) => return e,
+            Err(e) => {
+                unmark(None);
+                return e;
+            }
         };
         let mut pins = lock(&self.pins);
         pins.retain(|(pinned, _)| *pinned != at);
         pins.extend(name.map(|name| (at, name)));
         drop(pins);
-        lock(&self.book).linked.push((at, at));
+        if Some(at) != place {
+            lock(&self.book).linked.push((at, at));
+        }
         let end = self.talk(stream, at, true);
-        lock(&self.book).linked.retain(|(peer, _)| *peer != at);
+        unmark(Some(at));
         end
     }
 
@@ -758,9 +776,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     book.own.push(place);
                     return Err(ErrorKind::ConnectionRefused.into());
                 }
+                let peers: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
                 let mut book = lock(&self.book);
-                // Two nodes that joined each other at once keep one link: the one the smaller number made.
-                if id > self.id && book.linked.iter().any(|(_, linked)| *linked == place) {
+                // Two nodes that joined each other at once keep one link: the one the smaller number made. A link
+                // this node is only trying to make to that place is none: the place may take no connection.
+                let stands = |(peer, linked): &(SocketAddr, SocketAddr)| *linked == place && peers.contains(peer);
+                if id > self.id && book.linked.iter().any(stands) {
                     return Err(ErrorKind::ConnectionRefused.into());
                 }
                 book.linked.push((at, place));
@@ -1446,6 +1467,24 @@ mod tests {
         let kept = std::fs::read_to_string(&lock(&b.book).file).unwrap();
         assert!(kept.lines().any(|line| line.parse() == Ok(a_at)), "what a node knows is on disk");
         assert!(!lock(&a.book).known.contains(&a_at));
+    }
+
+    #[test]
+    fn a_place_is_linked_once_and_a_link_only_tried_refuses_no_peer() {
+        let ((a, a_at), (b, b_at)) = (node("once-a", &[]), node("once-b", &[]));
+        // The node with the larger number comes; the other is trying its place, which takes no connection
+        // from there, as a home computer's does not.
+        let (comes, takes, takes_at) = if a.id > b.id { (a, b, b_at) } else { (b, a, a_at) };
+        comes.port.store(1, Relaxed);
+        let tried = SocketAddr::new(takes_at.ip(), 1);
+        lock(&takes.book).linked.push((tried, tried));
+        let joining = comes.clone();
+        thread::spawn(move || joining.connect(&takes_at.to_string()));
+        until(|| lock(&takes.book).linked.len() == 2);
+        assert_eq!(lock(&takes.peers).len(), 1, "the peer that came stays");
+        // A second link to the same place is not made.
+        assert_eq!(comes.connect(&takes_at.to_string()).kind(), ErrorKind::AlreadyExists);
+        assert_eq!(lock(&comes.peers).len(), 1);
     }
 
     #[test]

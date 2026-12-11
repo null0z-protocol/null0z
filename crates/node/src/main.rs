@@ -89,7 +89,11 @@ fn main() -> io::Result<()> {
                 loop {
                     // The place without the node's name, which is as long as the line.
                     let place = peer.split('=').next().unwrap_or(peer);
-                    say("net", &format!("{place}: {}", node.connect(peer)));
+                    let end = node.connect(peer);
+                    // Linked already, by way of the places the node joins by itself: nothing to say.
+                    if end.kind() != ErrorKind::AlreadyExists {
+                        say("net", &format!("{place}: {end}"));
+                    }
                     thread::sleep(AGAIN);
                 }
             });

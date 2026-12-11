@@ -32,7 +32,7 @@ use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -165,7 +165,17 @@ pub struct Node<W, P> {
     /// The blocks handed out to be merge-mined with Monero, newest last, each under what a Monero coinbase is to
     /// commit to, with who it pays and when it was made, newest first. Locked alone.
     jobs: Mutex<VecDeque<Job>>,
+    /// When its last peer left, or it started: 0 while it has a peer.
+    lone: AtomicU64,
+    /// The newest protocol a peer has said it runs.
+    newest: AtomicU32,
+    /// The nodes that run another protocol, each told once, and those not yet told. Locked alone.
+    odd: Mutex<Odd>,
 }
+
+/// The names of the nodes found to run another protocol, and the places of those not yet told with the protocol
+/// each runs.
+type Odd = (Vec<[u8; 32]>, Vec<(SocketAddr, u32)>);
 
 /// A block handed out to be merge-mined: what commits to it, the block, who it pays and when it was made.
 type Job = ([u8; 32], Block, String, u64);
@@ -237,6 +247,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             who,
             gone,
             jobs: Mutex::default(),
+            lone: AtomicU64::new(now()),
+            newest: AtomicU32::new(peer::PROTOCOL),
+            odd: Mutex::default(),
         })
     }
 
@@ -281,6 +294,39 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// The number of blocks in the active chain.
     pub fn height(&self) -> u64 {
         lock(&self.forks).state().height()
+    }
+
+    /// Seconds since it last had a peer: 0 while it has one.
+    #[must_use]
+    pub fn alone(&self) -> u64 {
+        let lone = self.lone.load(Relaxed);
+        if lone == 0 || !lock(&self.peers).is_empty() { 0 } else { now().saturating_sub(lone) }
+    }
+
+    /// Whether a peer runs a newer protocol than this node: it is out of date and must be updated.
+    #[must_use]
+    pub fn outdated(&self) -> bool {
+        self.newest.load(Relaxed) > peer::PROTOCOL
+    }
+
+    /// The peers found since the last ask to run another protocol, each node once while this one runs.
+    pub fn other_protocols(&self) -> Vec<(SocketAddr, u32)> {
+        std::mem::take(&mut lock(&self.odd).1)
+    }
+
+    /// Notes the protocol the node named `name` at `at` runs. One older than `OLDEST` is one this node can no
+    /// longer speak to, and the link ends.
+    fn versioned(&self, at: SocketAddr, name: [u8; 32], protocol: u32) -> io::Result<()> {
+        if protocol != peer::PROTOCOL {
+            self.newest.fetch_max(protocol, Relaxed);
+            let mut odd = lock(&self.odd);
+            if !odd.0.contains(&name) {
+                odd.0.truncate(KNOWN);
+                odd.0.push(name);
+                odd.1.push((at, protocol));
+            }
+        }
+        if protocol < peer::OLDEST { Err(ErrorKind::Unsupported.into()) } else { Ok(()) }
     }
 
     /// What a person watching the node is shown: the next block's difficulty, the transactions waiting and the
@@ -918,7 +964,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 break e;
             }
         };
-        lock(&self.peers).retain(|(peer, ..)| *peer != at);
+        let mut peers = lock(&self.peers);
+        peers.retain(|(peer, ..)| *peer != at);
+        if peers.is_empty() {
+            self.lone.store(now(), Relaxed);
+        }
+        drop(peers);
         lock(&self.routes).retain(|(peer, ..)| *peer != at);
         lock(&self.packets).retain(|(peer, ..)| *peer != at);
         lock(&self.named).retain(|(peer, _)| *peer != at);
@@ -950,12 +1001,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (mut seal, mut open) = (seal, open);
         say(&self.identity, &mut seal, stream)?;
         let pinned = lock(&self.pins).iter().find(|(pinned, _)| *pinned == at).map(|(_, name)| *name);
-        if let Some(name) = pinned.filter(|_| connected)
-            && shown(&open.receive(stream)?, &seal) != Some(name)
-        {
-            return Err(ErrorKind::PermissionDenied.into());
-        }
         if let Some(name) = pinned.filter(|_| connected) {
+            let said = open.receive(stream)?;
+            if shown(&said, &seal) != Some(name) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if let Some(Message::Am(_, _, protocol)) = Message::decode(&said) {
+                self.versioned(at, name, protocol)?;
+            }
             lock(&self.who).push((at, name));
         }
         stream.set_read_timeout(Some(SILENT))?;
@@ -968,6 +1021,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         stream.set_write_timeout(Some(TAKEN))?;
         peers.push((at, Arc::new(Mutex::new((seal, stream.try_clone()?)))));
         drop(peers);
+        self.lone.store(0, Relaxed);
         self.send(|to| *to == at, &ask.encode());
         self.ways();
         let (port, book) = (self.port.load(Relaxed), lock(&self.book));
@@ -996,6 +1050,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// no stamp, a proof that does not check or a signature that is not its owner's.
     fn heard(&self, at: SocketAddr, peer: &mut Peer, open: &mut Open, stream: &mut TcpStream) -> io::Result<()> {
         let message = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
+        if let Message::Am(key, _, protocol) = &message {
+            self.versioned(at, keys::node_name(key), *protocol)?;
+        }
         match message {
             Message::Am(..) | Message::Relay(..) | Message::Relays(..) | Message::GetRelays => {
                 self.relayed(at, message);
@@ -1143,12 +1200,12 @@ pub fn met(stream: &mut TcpStream, identity: &keys::Identity, connected: bool) -
 /// Says who this end of a link is: its identity key and that key's signature over the link's name.
 fn say(identity: &keys::Identity, seal: &mut Seal, stream: &mut TcpStream) -> io::Result<()> {
     let signature = identity.sign(seal.name(), *random()?);
-    seal.send(stream, &Message::Am(Box::new(*identity.key()), Box::new(signature)).encode())
+    seal.send(stream, &Message::Am(Box::new(*identity.key()), Box::new(signature), peer::PROTOCOL).encode())
 }
 
 /// The name of the node that said `bytes` on the link, if they say who it is and the signature is its own.
 fn shown(bytes: &[u8], seal: &Seal) -> Option<[u8; 32]> {
-    let Message::Am(key, signature) = Message::decode(bytes)? else { return None };
+    let Message::Am(key, signature, _) = Message::decode(bytes)? else { return None };
     keys::node_verify(&key, seal.name(), &signature).then(|| keys::node_name(&key))
 }
 
@@ -1794,7 +1851,7 @@ mod tests {
         assert_eq!(name, hex(&keys::node_name(keys::Identity::new([2; 32]).key())));
         assert_eq!(came.join().unwrap(), hex(&keys::node_name(one.key())));
         // What an end says on one link shows nothing on another.
-        let said = Message::Am(Box::new(*one.key()), Box::new(one.sign(&[7; 64], [0; 32]))).encode();
+        let said = Message::Am(Box::new(*one.key()), Box::new(one.sign(&[7; 64], [0; 32])), 1).encode();
         assert!(shown(&said, &seal).is_none());
     }
 

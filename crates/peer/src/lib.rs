@@ -38,6 +38,14 @@ pub const NAMED: usize = 32;
 /// A node's address on the wire: 16 bytes, an IPv4 address written as IPv6 writes one, then the port.
 const NODE: usize = 18;
 
+/// The version of what nodes say to each other and of the rules they hold blocks to, said with `Am`. It goes up
+/// with every change an older node would not understand. A node keeps a link to a peer that runs `OLDEST` or
+/// later, speaking to each in the forms that peer knows, and a change takes effect at a height set ahead, so that
+/// updating one node splits nothing (spec: "Network", versions). Builds from before said none: protocol 0.
+pub const PROTOCOL: u32 = 1;
+/// The oldest protocol this node still speaks.
+pub const OLDEST: u32 = 1;
+
 /// Bytes of a node's identity key, an ML-DSA-87 key.
 pub const AM_KEY: usize = 2592;
 /// Bytes of its signature.
@@ -148,8 +156,8 @@ pub enum Message {
     Peers(Vec<SocketAddr>),
     /// Who the sender is: its identity key and that key's signature over the name of the link this comes by
     /// (`link::Seal::name`). The first thing a node says on a link; one that pinned the peer's name ends the
-    /// link if this is not that node's.
-    Am(Box<[u8; AM_KEY]>, Box<[u8; AM_SIGNATURE]>),
+    /// link if this is not that node's. Then the protocol it runs, absent (0) from builds before there was one.
+    Am(Box<[u8; AM_KEY]>, Box<[u8; AM_SIGNATURE]>, u32),
     /// A registered relay's notice, passed from node to node: a node that takes one new tells its peers.
     Relay(Box<Notice>),
     /// Asks for the notices of the relays registered now, which a wallet draws its paths from.
@@ -187,7 +195,7 @@ impl Message {
                 (21, id.iter().copied().chain(proofs.iter().flat_map(sized)).collect())
             }
             Message::GetRoutes => (16, vec![]),
-            Message::Am(key, signature) => (22, [&key[..], &signature[..]].concat()),
+            Message::Am(key, signature, protocol) => (22, [&key[..], &signature[..], &protocol.to_le_bytes()].concat()),
             Message::Relay(notice) => (23, notice.encode()),
             Message::GetRelays => (24, vec![]),
             Message::Relays(notices) => (25, notices.iter().flat_map(Notice::encode).collect()),
@@ -261,8 +269,10 @@ impl Message {
             }
             16 if body.is_empty() => Message::GetRoutes,
             22 => {
-                let (key, signature) = body.split_first_chunk()?;
-                Message::Am(Box::new(*key), Box::new(signature.try_into().ok()?))
+                let (key, rest) = body.split_first_chunk()?;
+                let (signature, rest) = rest.split_first_chunk()?;
+                let protocol = if rest.is_empty() { 0 } else { u32::from_le_bytes(rest.try_into().ok()?) };
+                Message::Am(Box::new(*key), Box::new(*signature), protocol)
             }
             23 => Message::Relay(Box::new(Notice::decode(body)?)),
             24 if body.is_empty() => Message::GetRelays,
@@ -613,6 +623,16 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_node_says_its_protocol_and_one_from_before_says_none() {
+        let am = Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE]), 7).encode();
+        assert!(matches!(Message::decode(&am), Some(Message::Am(_, _, 7))));
+        let before = &am[..am.len() - 4];
+        assert!(matches!(Message::decode(before), Some(Message::Am(_, _, 0))), "a build from before is protocol 0");
+        assert!(Message::decode(&am[..am.len() - 1]).is_none());
+        assert!(Message::decode(&[&am[..], &[0]].concat()).is_none());
+    }
+
+    #[test]
     fn a_proof_is_asked_for_once() {
         let asks = |places: &[u32]| Message::decode(&Message::GetProofs([7; 64], places.to_vec()).encode());
         assert!(asks(&[0, 3, 9]).is_some());
@@ -869,7 +889,7 @@ mod tests {
             Message::Missing(id),
             Message::Tx(Box::new(tx), 7),
             Message::At(18_444, 7),
-            Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE])),
+            Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE]), PROTOCOL),
             Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),
             Message::Relay(Box::new(notice.clone())),
             Message::Relays(vec![notice.clone(), notice]),

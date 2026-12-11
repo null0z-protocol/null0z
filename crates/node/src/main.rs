@@ -93,7 +93,7 @@ fn main() -> io::Result<()> {
         about("PAYS TO", &format!("the address in {file}"));
     }
     about("LOG", "times are UTC; speed is in hashes a second over 10 seconds, a minute and 15 minutes");
-    let (tried, found) = (AtomicU64::new(0), AtomicU64::new(0));
+    let (tried, found, named) = (AtomicU64::new(0), AtomicU64::new(0), !peers.is_empty());
     thread::scope(|scope| {
         // Not when the first merged block comes: that block would wait most of a minute to be checked.
         scope.spawn(proof::merge::ready);
@@ -115,23 +115,13 @@ fn main() -> io::Result<()> {
                 // The first asks the machine the node checks with, so mining on one thread takes no memory of its
                 // own: a check waits for one try at most.
                 scope.spawn(move || match thread {
-                    0 => mine(node, miner, tried, work),
-                    _ => mine(node, miner, tried, randomx::work()),
+                    0 => mine(node, miner, tried, work, named),
+                    _ => mine(node, miner, tried, randomx::work(), named),
                 });
             }
-            scope.spawn(|| report(&node, &tried, &found));
+            scope.spawn(|| report(&node, &tried, &found, named));
         } else {
-            // A node that does not mine says where the chain is and how many peers it has when either changes.
-            scope.spawn(|| {
-                let mut last = (0, 0);
-                loop {
-                    thread::sleep(RATE);
-                    let now = (node.height(), node.status().2);
-                    if std::mem::replace(&mut last, now) != now {
-                        say("chain", &format!("height {}, {} peers", now.0, now.1));
-                    }
-                }
-            });
+            scope.spawn(|| quiet(&node));
         }
         node.listen(&listener);
     });
@@ -313,8 +303,9 @@ fn report(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     tried: &AtomicU64,
     found: &AtomicU64,
+    named: bool,
 ) {
-    let (mut past, mut most, mut last) = (std::collections::VecDeque::new(), 0, node.height());
+    let (mut past, mut most, mut last, mut paused) = (std::collections::VecDeque::new(), 0, node.height(), false);
     // The tries of this ten seconds so far, and those since the chain's last block.
     let (mut fresh, mut since) = (0_u64, 0_u64);
     for second in (1..=6 * RATE.as_secs()).cycle() {
@@ -348,10 +339,11 @@ fn report(
         let odds = (1..=99_u32).take_while(|percent| f64::from(*percent) <= chance).count() as u64;
         status(format!(
             " \x1b[1;35m{now} H/s\x1b[0m | height {height} | difficulty {difficulty} | odds {} {}% | {peers} peers | \
-             {waiting} tx | {} found",
+             {waiting} tx | {} found{}",
             bar(odds),
             odds,
-            found.load(Relaxed)
+            found.load(Relaxed),
+            watch(node, named, &mut paused),
         ));
         if second == RATE.as_secs() {
             say(
@@ -367,14 +359,78 @@ fn report(
     }
 }
 
-/// Mines on this thread for as long as the program runs and counts the tries that found nothing in `tried`.
+/// What a node that does not mine says: where the chain is and how many peers it has when either changes, and
+/// what [`watch`] says.
+fn quiet(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>) {
+    let mut last = (0, 0);
+    loop {
+        thread::sleep(RATE);
+        let outdated = watch(node, false, &mut false);
+        let now = (node.height(), node.status().2);
+        if std::mem::replace(&mut last, now) != now {
+            say("chain", &format!("height {}, {} peers{outdated}", now.0, now.1));
+        }
+    }
+}
+
+/// Says once each peer that runs another protocol, and when mining pauses or goes on, and gives what the status
+/// line adds: that the node is out of date, or that mining waits for a peer.
+fn watch(
+    node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
+    named: bool,
+    paused: &mut bool,
+) -> String {
+    let ours = peer::PROTOCOL;
+    for (at, theirs) in node.other_protocols() {
+        let older = if theirs < ours { "that node" } else { "this node" };
+        say("net", &format!("peer {at} runs protocol {theirs}, this node runs {ours}: {older} must be updated"));
+    }
+    if waits(node, named) != std::mem::replace(paused, waits(node, named)) {
+        say(
+            "miner",
+            if *paused {
+                "paused: no peer for a while, and a chain mined alone is one the network would not take"
+            } else {
+                "going on: a peer is back"
+            },
+        );
+    }
+    let mut more = String::new();
+    if node.outdated() {
+        more += " | \x1b[1;31mout of date: update\x1b[0m";
+    }
+    if *paused {
+        more += " | paused: no peer";
+    }
+    more
+}
+
+/// Whether mining waits: the node was told of peers and has had none for `ALONE` seconds. The first node of a
+/// network, told of none, mines alone.
+fn waits(
+    node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
+    named: bool,
+) -> bool {
+    named && node.alone() >= ALONE
+}
+
+/// Seconds without a peer after which a node told of peers stops mining until one is back (provisional).
+const ALONE: u64 = if cfg!(feature = "test-network") { 30 } else { 600 };
+
+/// Mines on this thread for as long as the program runs and counts the tries that found nothing in `tried`. It
+/// waits while [`waits`] says so.
 fn mine(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     to: &Address,
     (tried, found): (&AtomicU64, &AtomicU64),
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
+    named: bool,
 ) {
     loop {
+        if waits(node, named) {
+            thread::sleep(Duration::from_secs(1));
+            continue;
+        }
         match node.mine(to, TRIES, &work) {
             // A block is found half way through its tries on average.
             Ok(true) => {

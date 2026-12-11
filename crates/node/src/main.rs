@@ -72,7 +72,7 @@ fn main() -> io::Result<()> {
     if file.is_some() {
         say("miner", &format!("threads: {threads}, RandomX in light mode, 256 MB for each after the first"));
     }
-    let tried = AtomicU64::new(0);
+    let (tried, found) = (AtomicU64::new(0), AtomicU64::new(0));
     thread::scope(|scope| {
         // Not when the first merged block comes: that block would wait most of a minute to be checked.
         scope.spawn(proof::merge::ready);
@@ -92,7 +92,7 @@ fn main() -> io::Result<()> {
         }
         if let Some(miner) = &miner {
             for thread in 0..threads {
-                let (node, work, tried) = (&node, &work, &tried);
+                let (node, work, tried) = (&node, &work, (&tried, &found));
                 // The first asks the machine the node checks with, so mining on one thread takes no memory of its
                 // own: a check waits for one try at most.
                 scope.spawn(move || match thread {
@@ -100,20 +100,7 @@ fn main() -> io::Result<()> {
                     _ => mine(node, miner, tried, randomx::work()),
                 });
             }
-            scope.spawn(|| {
-                loop {
-                    thread::sleep(RATE);
-                    let (speed, (difficulty, waiting, peers)) =
-                        (tried.swap(0, Relaxed) / RATE.as_secs(), node.status());
-                    let height = node.height();
-                    say(
-                        "miner",
-                        &format!(
-                            "{speed} H/s, height {height}, difficulty {difficulty}, {waiting} tx waiting, {peers} peers"
-                        ),
-                    );
-                }
-            });
+            scope.spawn(|| report(&node, &tried, &found));
         } else {
             // A node that does not mine says where the chain is and how many peers it has when either changes.
             scope.spawn(|| {
@@ -223,11 +210,50 @@ fn say(about: &str, text: &str) {
 /// Tries at one block before the next is made, so each is tried on the newest chain.
 const TRIES: u64 = 100;
 
+/// Says once a minute, and ten seconds after the start, how fast the node mines (over the last ten seconds, the
+/// minute and the quarter of an hour), where the chain is, how long this miner alone takes for a block at the
+/// minute's speed, and how many it has found.
+fn report(
+    node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
+    tried: &AtomicU64,
+    found: &AtomicU64,
+) {
+    let (mut past, mut ticks) = (std::collections::VecDeque::new(), 0);
+    loop {
+        thread::sleep(RATE);
+        past.push_front(tried.swap(0, Relaxed));
+        let first = past.len() == 1;
+        past.truncate(90);
+        ticks = (ticks + 1) % 6;
+        if !first && ticks != 0 {
+            continue;
+        }
+        let over = |ticks: usize| {
+            let ticks = ticks.min(past.len());
+            past.iter().take(ticks).sum::<u64>() / (RATE.as_secs() * ticks as u64)
+        };
+        let ((difficulty, waiting, peers), height) = (node.status(), node.height());
+        let alone =
+            difficulty.checked_div(over(6)).map_or_else(String::new, |s| format!(", a block in about {s} s alone"));
+        say(
+            "miner",
+            &format!(
+                "{} H/s (a minute {}, 15 minutes {}), height {height}, difficulty {difficulty}{alone}, {} found, \
+                 {waiting} tx waiting, {peers} peers",
+                over(1),
+                over(6),
+                over(90),
+                found.load(Relaxed),
+            ),
+        );
+    }
+}
+
 /// Mines on this thread for as long as the program runs and counts the tries that found nothing in `tried`.
 fn mine(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     to: &Address,
-    tried: &AtomicU64,
+    (tried, found): (&AtomicU64, &AtomicU64),
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
 ) {
     loop {
@@ -235,7 +261,11 @@ fn mine(
             // A block is found half way through its tries on average.
             Ok(true) => {
                 tried.fetch_add(TRIES / 2, Relaxed);
-                say("block", &format!("mined block {}, the reward to this wallet", node.height()));
+                let found = found.fetch_add(1, Relaxed) + 1;
+                say(
+                    "block",
+                    &format!("mined block {}, the reward to this wallet ({found} since the start)", node.height()),
+                );
             }
             Ok(false) => _ = tried.fetch_add(TRIES, Relaxed),
             Err(e) => return say("miner", &format!("stopped: {e}")),

@@ -348,7 +348,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// The relay rule it breaks.
     pub fn submit(&self, tx: Tx, nonce: u64) -> Result<(), mempool::Refused> {
-        self.stemmed(Message::Stem(Box::new(tx), nonce), None)
+        self.stemmed(Message::Stem(Box::new(tx), nonce), None, false)
     }
 
     /// Tells every peer this node's key for packets and those of its peers, some if they are many: said when
@@ -388,7 +388,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     }
                     Some(route::Peeled::Last(bytes)) => {
                         if let Some(stem @ Message::Stem(..)) = Message::decode(&bytes) {
-                            let _ = self.stemmed(stem, Some(at));
+                            // Who handed the packet on could not read it, so it is told like any other peer.
+                            let _ = self.stemmed(stem, Some(at), false);
                         }
                     }
                     None => {}
@@ -473,8 +474,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Takes a transaction on its first leg (`Message::Stem`), from the peer at `from` or from this node's own
     /// wallet: into the mempool, then on to this epoch's one peer, or to all if this epoch it tells all, has no
-    /// other peer, or holds too many handed on already.
-    fn stemmed(&self, message: Message, from: Option<SocketAddr>) -> Result<(), mempool::Refused> {
+    /// other peer, or holds too many handed on already. `holds` says whether `from` has the transaction, as a
+    /// peer that sent it has and one that handed on a packet has not: only a peer that holds it is left out.
+    fn stemmed(&self, message: Message, from: Option<SocketAddr>, holds: bool) -> Result<(), mempool::Refused> {
         let bytes = message.encode();
         let Message::Stem(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
@@ -485,6 +487,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let forks = lock(&self.forks);
         lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
         drop(forks);
+        let from = from.filter(|_| holds);
         let book = lock(&self.book);
         let mut next: Vec<SocketAddr> = book.dialed.iter().filter(|at| Some(**at) != from).copied().collect();
         drop(book);
@@ -718,7 +721,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 return Ok(());
             }
             Message::Stem(..) => {
-                return match self.stemmed(message, Some(at)) {
+                return match self.stemmed(message, Some(at), true) {
                     Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
                     _ => Ok(()),
                 };
@@ -1150,9 +1153,8 @@ mod tests {
         assert!(ways[1][0] == keys[1] && ways[1][1..].contains(&keys[2]), "the second node's peers are named");
         let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce).encode();
         seal.send(&mut stream, &Message::Packet(route::wrap(&keys, &stem, || [5; 32]).unwrap()).encode()).unwrap();
-        // The last reads it and takes it; the two that handed it on never held it.
+        // The last reads it and takes it; the two before it handed on what they could not read.
         until(|| lock(&c.pool).held(&tx.id()).is_some());
-        assert!(lock(&a.pool).held(&tx.id()).is_none() && lock(&b.pool).held(&tx.id()).is_none());
         // A packet wrapped for no one here is dropped, and the link stays.
         let stray = route::wrap(&[route::Keys::new([4; 64]).public()], &stem, || [5; 32]).unwrap();
         seal.send(&mut stream, &Message::Packet(stray).encode()).unwrap();
@@ -1172,6 +1174,24 @@ mod tests {
         );
         // A peer's packets are opened up to a count a minute, and no further.
         assert!((0..PACKETS).all(|_| a.counted(peer)) && !a.counted(peer));
+    }
+
+    #[test]
+    fn a_wrapped_transaction_comes_back_to_the_node_that_handed_it_on() {
+        let blocks = mine(2);
+        let ((a, a_at), (b, _)) = (node("back-a", &blocks), node("back-b", &blocks));
+        let tx = payment(&a);
+        let nonce = mempool::stamp(&tx);
+        joined(&b, a_at, &b, 2);
+        until(|| lock(&a.routes).len() == 1);
+        // A wallet at the first of two nodes wraps for both: the second reads the transaction, and its one
+        // peer is the node that handed the packet on, which mines and has not seen it.
+        let mut stream = TcpStream::connect(a_at).unwrap();
+        let (mut seal, _open) = link::connect(&mut stream, [7; 64]).unwrap();
+        let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce).encode();
+        let keys = [a.route.public(), b.route.public()];
+        seal.send(&mut stream, &Message::Packet(route::wrap(&keys, &stem, || [5; 32]).unwrap()).encode()).unwrap();
+        until(|| lock(&a.pool).held(&tx.id()).is_some());
     }
 
     #[test]

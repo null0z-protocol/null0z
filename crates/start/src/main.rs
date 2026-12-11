@@ -1,29 +1,33 @@
 //! The program a person starts with one click (spec: "Wallets", "Network"). It runs the `node` and `wallet`
-//! programs beside it: makes a wallet the first time, starts a node that mines to it on one thread and prints
-//! its log here, and takes a letter for each thing to do.
+//! programs beside it: makes a wallet the first time, starts a node that mines to it on one thread, its log in
+//! a window of its own, and takes a letter for each thing to do.
 //!
 //! `start [directory [port]]`: all it keeps is in the directory, `data` where it is started unless one is named,
 //! and the node listens on the port, 18444 unless one is named, so two networks' programs run side by side: `words` (the 24 words sealed under a passphrase the
 //! person chooses; a file from before that holds them as plain text until `l` seals it, and whoever reads such a file
 //! has the coins), `address`, `store`, `chain`, and `peers` if the person wrote one: the addresses of other computers'
-//! nodes to join, one a line. Closing the window stops the node.
+//! nodes to join, one a line. `q` stops the node.
 
 use std::env::current_exe;
 use std::fs;
-use std::io::{self, BufRead, Error, Write};
+use std::io::{self, BufRead, Error, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
 use std::thread::sleep;
 use std::time::Duration;
 
-/// Windows' `BELOW_NORMAL_PRIORITY_CLASS`.
+/// Windows' `BELOW_NORMAL_PRIORITY_CLASS` and `CREATE_NEW_CONSOLE`: the node in a window of its own.
 #[cfg(windows)]
-const BELOW_NORMAL: u32 = 0x4000;
+const APART: u32 = 0x4000 | 0x10;
 /// How long the node is given to start listening.
 const START: Duration = Duration::from_secs(2);
 
+/// Where the node's log is read.
+const LOG: &str = if cfg!(windows) { "the other window" } else { "the file node.log beside the wallet's files" };
 /// What may be typed.
-const HELP: &str = "Null0z. Type a letter and Enter: b balance, a my address, p pay, s sent, r received, l lock the words with a passphrase, q stop and close";
+const HELP: &str = "Null0z wallet. Type a letter and Enter:
+  b balance    a my address    p pay    s sent    r received
+  l lock the words with a passphrase    q stop the node and close";
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -48,9 +52,12 @@ fn main() -> io::Result<()> {
     // The file `peers` names other computers' nodes to join, one a line.
     let peers = fs::read_to_string(data.join("peers")).unwrap_or_default();
     let mut node = beside("node")?;
-    // Mining takes the processor time nothing else wants: the computer stays as quick as it was.
+    // Mining takes the processor time nothing else wants: the computer stays as quick as it was. The node's log
+    // has a window of its own, or a file where there are no windows, so nothing it says breaks into what is typed.
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(&mut node, BELOW_NORMAL);
+    std::os::windows::process::CommandExt::creation_flags(&mut node, APART);
+    #[cfg(not(windows))]
+    node.stdout(fs::File::create(data.join("node.log"))?);
     let mut node = node
         .args([&*data.join("chain").to_string_lossy(), listen, "--mine", &*address.to_string_lossy()])
         .args(peers.split_whitespace())
@@ -58,9 +65,10 @@ fn main() -> io::Result<()> {
     sleep(START);
     let (store, to) =
         (data.join("store").to_string_lossy().into_owned(), data.join("to").to_string_lossy().into_owned());
+    println!("The node and its miner run apart: their log is in {LOG}.");
     println!("{HELP}");
     loop {
-        let shown = match &*asked("")? {
+        let shown = match &*asked("> ")? {
             "b" => wallet(&["balance", &store, node_at], Some(given(&words, &mut passphrase)?)),
             "a" => fs::read_to_string(&address).map(|text| format!("{text}it is in the file {}", address.display())),
             "p" => {
@@ -107,7 +115,7 @@ fn sealed(text: &str) -> bool {
 /// A passphrase the person chooses. It shows as it is typed.
 fn chosen() -> io::Result<String> {
     loop {
-        let typed = asked("choose a passphrase to seal the words on this computer (it shows as you type): ")?;
+        let typed = secret("choose a passphrase to seal the words on this computer: ")?;
         if !typed.is_empty() {
             return Ok(typed);
         }
@@ -122,7 +130,7 @@ fn given(words: &Path, passphrase: &mut Option<String>) -> io::Result<String> {
         return Ok(text);
     }
     if passphrase.is_none() {
-        *passphrase = Some(asked("passphrase (it shows as you type): ")?);
+        *passphrase = Some(secret("passphrase: ")?);
     }
     Ok(format!("{}\n{text}", passphrase.as_deref().unwrap_or_default()))
 }
@@ -139,6 +147,17 @@ fn wallet(args: &[&str], input: Option<String>) -> io::Result<String> {
         return String::from_utf8(out.stdout).map_err(Error::other);
     }
     Err(Error::other(String::from_utf8_lossy(&out.stderr).into_owned()))
+}
+
+/// The line typed in answer to a question that must not stay on the screen: not shown as it is typed where
+/// the terminal knows how (the sequence for hidden text), and its line wiped after.
+fn secret(question: &str) -> io::Result<String> {
+    if !io::stdout().is_terminal() {
+        return asked(question);
+    }
+    let typed = asked(&format!("{question}\x1b[8m"));
+    println!("\x1b[28m\x1b[1A\x1b[2K{question}taken");
+    typed
 }
 
 /// The line typed in answer to a question; the answer that stops when there is no more input.

@@ -12,7 +12,7 @@ It names each file the key signed and stops at the first it did not: do not run 
 
 To run: double-click Null0z.cmd. The first time it makes a wallet and shows 24 words. Write them down:
 nothing else recovers the wallet. It then asks for a passphrase, which seals the words on this computer.
-The window shows the node's log; it mines on one thread at low priority and joins the nodes named in the
+A second window shows the node's log; it mines on one thread at low priority and joins the nodes named in the
 file peers. Type a letter and Enter: b balance, a my address, p pay, s sent, r received, q stop and close.
 A reward can be spent 20 blocks after it is mined; blocks come about once a minute.
 

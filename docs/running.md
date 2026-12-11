@@ -36,8 +36,12 @@ Double-click `start.cmd`. The first time it builds the programs (which needs Rus
 that it needs nothing). It makes a wallet if there is none and starts a node that mines to it on one thread.
 The node takes about 265 MB of memory for mining, and 1.3 GB more (2.2 GB at its most) for the checkers of merged
 blocks it makes ready as it starts; it takes only the processor time nothing else wants.
-The window shows the node's log: each block mined, and every ten seconds the hash rate, the height, the
-difficulty, the transactions waiting and the peers. Type a letter and Enter: `b` balance, `a` my address, `p`
+The node has a window of its own for its log (on Linux the file `node.log` in the directory): each block
+mined, and once a minute the hash rate over ten seconds, a minute and a quarter of an hour, the height, the
+difficulty, how long this miner alone takes for a block, the blocks it has found, the transactions waiting and
+the peers. The first window is the wallet's, and nothing the node says breaks into what is typed there; a
+passphrase is not shown as it is typed and its line is wiped. `q` stops the node; a wallet window closed any
+other way leaves the node running until its own window is closed. Type a letter and Enter: `b` balance, `a` my address, `p`
 pay, `s` sent, `r` received, `l` seal the words, `q` stop and close. Everything it keeps is in the directory
 `data`; `data\words` is the wallet's seed sealed under the passphrase you chose at the first start (a words file
 from an earlier version holds the 24 words in plain text until you type `l`). Write the 24 words down when they
@@ -87,7 +91,7 @@ node chain2 127.0.0.1:18445 127.0.0.1:18444
 `chain` is the directory the node keeps the chain in. The address is where it listens. Any further addresses are
 nodes to connect to. `--mine` pays rewards and fees to the address in the file. Mining uses one thread unless
 `--threads` gives more; a mining node takes about 265 MB (measured on one thread), and each thread after the first 256 MB more. The node prints a log with the time (UTC) on each line: each
-block it mines, and every ten seconds its hash rate and where the chain is. `--merge`, before `--mine`, also merges up to 8 waiting payments of two notes into one proof for the
+block it mines, and once a minute its hash rate (over ten seconds, a minute and a quarter of an hour), where the chain is, how long it takes for a block alone and how many it has found. `--merge`, before `--mine`, also merges up to 8 waiting payments of two notes into one proof for the
 next block (`docs/block.md`): it takes every core for about 16 seconds a payment and several gigabytes, so it
 is off unless asked for. `--archive`, first of all, keeps every block for good, so new nodes can check the chain from
 its first block; with `--merge` it also merges the payments of old blocks, one block at a time, and deletes

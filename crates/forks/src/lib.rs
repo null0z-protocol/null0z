@@ -236,12 +236,13 @@ impl Forks {
         Some(forged)
     }
 
-    /// The end of the chain at block `id`, for checking headers that follow it. Before there is any block, 64 zero
-    /// bytes name the chain with none.
+    /// The end of the chain at block `id`, for checking headers that follow it. 64 zero bytes name the chain with
+    /// no block, which every chain starts from: a node that holds blocks still measures another chain from its
+    /// first block, or two nodes that each mined before they met could never agree.
     #[must_use]
     pub fn end(&self, id: &Digest) -> Option<End> {
         let Some(last) = self.blocks.get(id) else {
-            return (self.blocks.is_empty() && *id == [0; 64]).then(|| End::new(*id, 0, 0, vec![], [[0; 64]; 2]));
+            return (*id == [0; 64]).then(|| End::new(*id, 0, 0, vec![], [[0; 64]; 2]));
         };
         let mut past = vec![];
         let mut at = id;
@@ -717,6 +718,21 @@ mod tests {
     }
 
     #[test]
+    fn a_heavier_chain_from_the_first_block_replaces_one_mined_apart() {
+        let dir = dir("apart");
+        let (mut forks, ours) = start(&dir, 2);
+        let mut theirs = State::default();
+        let apart = mine(&mut theirs, 3, 1);
+        assert!(forks.end(&[0; 64]).is_some(), "a chain is measured from no block whatever this node holds");
+        assert_eq!(add(&mut forks, &apart[0]), Ok(false));
+        assert_eq!(add(&mut forks, &apart[1]), Ok(false));
+        assert!(*forks.state() == ours, "no more work yet");
+        assert_eq!(add(&mut forks, &apart[2]), Ok(true));
+        assert!(*forks.state() == theirs);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_block_is_stored_only_if_it_fits_its_own_chain() {
         let dir = dir("fits");
         let (mut forks, mut ours) = (open(&dir), State::default());
@@ -731,7 +747,7 @@ mod tests {
         assert_eq!(add(&mut forks, &third), Err(Refused::Orphan));
         assert_eq!(add(&mut forks, &first), Ok(true));
         assert_eq!(add(&mut forks, &first), Ok(false), "known already");
-        assert_eq!(add(&mut forks, &second), Err(Refused::Orphan), "one first block only");
+        assert_eq!(add(&mut forks, &second), Ok(false), "another first block is a branch of its own");
         add(&mut forks, &third).unwrap();
         ours.apply(&third, &WORK, NOW, |_| true).unwrap();
 
@@ -751,7 +767,8 @@ mod tests {
             assert_eq!(add(&mut forks, &wrong), Err(Refused::Header));
         }
         let stored = fs::metadata(dir.join("0000000000.blocks")).unwrap().len();
-        assert_eq!(stored, 2 * (4 + 32 + 12) + (first.encode().len() + third.encode().len()) as u64, "none of those");
+        let kept = first.encode().len() + second.encode().len() + third.encode().len();
+        assert_eq!(stored, 3 * (4 + 32 + 12) + kept as u64, "none of those");
         assert_eq!(add(&mut forks, &next), Ok(true));
         fs::remove_dir_all(&dir).unwrap();
     }

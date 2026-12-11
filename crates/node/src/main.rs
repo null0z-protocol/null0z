@@ -131,7 +131,7 @@ const AGAIN: Duration = Duration::from_secs(30);
 const RATE: Duration = Duration::from_secs(10);
 /// Said of the chain on a test network.
 const NOTICE: &str = if cfg!(any(feature = "test-network", feature = "public-test-network")) {
-    ", test network: its coins are worth nothing"
+    ", testnet"
 } else {
     ""
 };

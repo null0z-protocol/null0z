@@ -105,9 +105,9 @@ one they were built on; the merges they make are the same.
 A first node at a known address is what others name to join the network. It does not mine: hosts forbid
 mining on rented servers, and a node that only checks and passes on blocks and payments needs little. 4 cores,
 8 GB of memory and 100 GB of fast disk are enough for a test network. These steps are written for Ubuntu 24.04
-and the public test network. The build and a mining node with a wallet reading it run on Ubuntu 24.04 at each
-push (`.github/workflows/linux.yml`, first passed 2026-12-11); the service file and a payment's proof had not
-been run on Linux when this was written. Building the programs fits in 16 GB; if the compiler is killed on a
+and the public test network, and are what the first node runs on (2026-12-11: 6 cores, 12 GB; the build took
+3 min 26 s with `-j 3`, and the node holds 2.1 GB as an archive node). The build and a mining node with a wallet reading it run on Ubuntu 24.04 at each
+push (`.github/workflows/linux.yml`, first passed 2026-12-11); a payment's proof had not been made on Linux when this was written. Building the programs fits in 16 GB; if the compiler is killed on a
 smaller server, build with `-j 2` or add swap. The tests need more: compiled and run in parallel they outgrew
 16 GB, and pass with 12 GB of swap, two compilers at a time and one test at a time (39 minutes).
 
@@ -165,6 +165,9 @@ address and the name, so that nothing standing in the server's place is taken fo
 ```
 node chain 0.0.0.0:18445 --mine my.addr 203.0.113.7:18445=<name>
 ```
+
+The public test network's first node is `5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`
+(an archive node; `release/peers` and the released folder name it).
 
 ## Over Tor
 

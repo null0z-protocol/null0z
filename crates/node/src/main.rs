@@ -63,7 +63,7 @@ fn main() -> io::Result<()> {
     if io::stdout().is_terminal() {
         // The window's name, and the coin's.
         print!("\x1b]0;Null0z node{}\x07", if file.is_some() { " and miner" } else { "" });
-        println!("\x1b[1;36m{LOGO}\x1b[0m   \x1b[90mprivate, post-quantum, proof of work\x1b[0m\n");
+        logo("private, post-quantum, proof of work");
     }
     about("ABOUT", &format!("Null0z node {}{NOTICE}", env!("CARGO_PKG_VERSION")));
     about("NETWORK", &String::from_utf8_lossy(tx::NETWORK));
@@ -248,14 +248,25 @@ fn bar(part: u64, whole: u64) -> String {
 /// The cells of a bar.
 const CELLS: usize = 16;
 
-/// The coin's name as the node starts.
-const LOGO: &str = r"
-  _   _ _   _ _     _     ___ _____
- | \ | | | | | |   | |   / _ \__  /
- |  \| | | | | |   | |  | | | |/ /
- | |\  | |_| | |___| |__| |_| / /_
- |_| \_|\___/|_____|_____\___/____|
-";
+/// The coin's name in letters, a line each: drawn from the top in the colours of `SHADES`.
+const LOGO: [&str; 6] = [
+    "  ███╗   ██╗ ██╗   ██╗ ██╗      ██╗       ██████╗  ███████╗",
+    "  ████╗  ██║ ██║   ██║ ██║      ██║      ██╔═████╗ ╚══███╔╝",
+    "  ██╔██╗ ██║ ██║   ██║ ██║      ██║      ██║██╔██║   ███╔╝",
+    "  ██║╚██╗██║ ██║   ██║ ██║      ██║      ████╔╝██║  ███╔╝",
+    "  ██║ ╚████║ ╚██████╔╝ ███████╗ ███████╗ ╚██████╔╝ ███████╗",
+    "  ╚═╝  ╚═══╝  ╚═════╝  ╚══════╝ ╚══════╝  ╚═════╝  ╚══════╝",
+];
+/// The colour of each line of the name, from cyan down to green (the terminal's 256 colours).
+const SHADES: [u8; 6] = [51, 50, 49, 48, 47, 46];
+/// Draws the coin's name, and `under` it what the program is.
+fn logo(under: &str) {
+    println!();
+    for (line, shade) in LOGO.iter().zip(SHADES) {
+        println!("\x1b[1;38;5;{shade}m{line}\x1b[0m");
+    }
+    println!("  \x1b[90m{under}\x1b[0m\n");
+}
 
 /// Tries at one block before the next is made, so each is tried on the newest chain.
 const TRIES: u64 = 100;
@@ -272,20 +283,24 @@ fn about(name: &str, text: &str) {
 
 /// Says where the chain is each time it has a new last block, and once a minute how fast the node mines: over
 /// the last ten seconds, the minute and the quarter of an hour (none before that long has passed), and the most
-/// it reached. On a terminal the last line is the status: the speed, the chain, and how much of the work a block
-/// takes on average has been done since the last one.
+/// it reached. On a terminal the last line is the status, written each second: the speed, the chain, and how much
+/// of the work a block takes on average has been done since the last one.
 fn report(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     tried: &AtomicU64,
     found: &AtomicU64,
 ) {
-    let (mut past, mut ticks, mut most, mut last) = (std::collections::VecDeque::new(), 0, 0, node.height());
-    let mut since = 0_u64;
-    loop {
-        thread::sleep(RATE);
-        past.push_front(tried.swap(0, Relaxed));
-        since += past[0];
-        past.truncate(90);
+    let (mut past, mut most, mut last) = (std::collections::VecDeque::new(), 0, node.height());
+    // The tries of this ten seconds so far, and those since the chain's last block.
+    let (mut fresh, mut since) = (0_u64, 0_u64);
+    for second in (1..=6 * RATE.as_secs()).cycle() {
+        thread::sleep(Duration::from_secs(1));
+        let tried = tried.swap(0, Relaxed);
+        (fresh, since) = (fresh + tried, since + tried);
+        if second.is_multiple_of(RATE.as_secs()) {
+            past.push_front(std::mem::take(&mut fresh));
+            past.truncate(90);
+        }
         let over = |ticks: usize| {
             (past.len() >= ticks).then(|| past.iter().take(ticks).sum::<u64>() / (RATE.as_secs() * ticks as u64))
         };
@@ -310,8 +325,7 @@ fn report(
             since.saturating_mul(100) / difficulty.max(1),
             found.load(Relaxed)
         ));
-        ticks = (ticks + 1) % 6;
-        if ticks == 1 {
+        if second == RATE.as_secs() {
             say(
                 "miner",
                 &format!(

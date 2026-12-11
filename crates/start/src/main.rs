@@ -73,15 +73,16 @@ fn main() -> io::Result<()> {
     sleep(START);
     let (store, to) =
         (data.join("store").to_string_lossy().into_owned(), data.join("to").to_string_lossy().into_owned());
-    let (bold, cyan, red, off) =
-        if io::stdout().is_terminal() { ("\x1b[1m", "\x1b[1;36m", "\x1b[31m", "\x1b[0m") } else { ("", "", "", "") };
+    let (cyan, red, off) =
+        if io::stdout().is_terminal() { ("\x1b[1;36m", "\x1b[31m", "\x1b[0m") } else { ("", "", "") };
     if io::stdout().is_terminal() {
         // The window's name.
         print!("\x1b]0;Null0z wallet\x07");
     }
-    println!(
-        "{cyan}{LOGO}{off}   {bold}wallet{off}\n\nThe node and its miner run apart: their log is in {LOG}.\n\n{HELP}"
-    );
+    if io::stdout().is_terminal() {
+        logo("wallet");
+    }
+    println!("The node and its miner run apart: their log is in {LOG}.\n\n{HELP}");
     loop {
         let typed = asked(&format!("\n{cyan}[wallet]:{off} "))?.to_lowercase();
         // A word or its first letter.
@@ -200,14 +201,25 @@ fn proving(pay: impl FnOnce() -> io::Result<String>) -> io::Result<String> {
 /// The cells of the bar, full after ten seconds.
 const CELLS: usize = 20;
 
-/// The coin's name as the wallet starts.
-const LOGO: &str = r"
-  _   _ _   _ _     _     ___ _____
- | \ | | | | | |   | |   / _ \__  /
- |  \| | | | | |   | |  | | | |/ /
- | |\  | |_| | |___| |__| |_| / /_
- |_| \_|\___/|_____|_____\___/____|
-";
+/// The coin's name in letters, a line each: drawn from the top in the colours of `SHADES`.
+const LOGO: [&str; 6] = [
+    "  ███╗   ██╗ ██╗   ██╗ ██╗      ██╗       ██████╗  ███████╗",
+    "  ████╗  ██║ ██║   ██║ ██║      ██║      ██╔═████╗ ╚══███╔╝",
+    "  ██╔██╗ ██║ ██║   ██║ ██║      ██║      ██║██╔██║   ███╔╝",
+    "  ██║╚██╗██║ ██║   ██║ ██║      ██║      ████╔╝██║  ███╔╝",
+    "  ██║ ╚████║ ╚██████╔╝ ███████╗ ███████╗ ╚██████╔╝ ███████╗",
+    "  ╚═╝  ╚═══╝  ╚═════╝  ╚══════╝ ╚══════╝  ╚═════╝  ╚══════╝",
+];
+/// The colour of each line of the name, from cyan down to green (the terminal's 256 colours).
+const SHADES: [u8; 6] = [51, 50, 49, 48, 47, 46];
+/// Draws the coin's name, and `under` it what the program is.
+fn logo(under: &str) {
+    println!();
+    for (line, shade) in LOGO.iter().zip(SHADES) {
+        println!("\x1b[1;38;5;{shade}m{line}\x1b[0m");
+    }
+    println!("  \x1b[90m{under}\x1b[0m\n");
+}
 
 /// The line typed in answer to a question that must not stay on the screen: not shown as it is typed where
 /// the terminal knows how (the sequence for hidden text), and its line wiped after.

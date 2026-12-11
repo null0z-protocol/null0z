@@ -53,4 +53,5 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo fmt --check
-      - run: cargo test --locked
+      # One test at a time: a proof takes gigabytes, and the machine has 16.
+      - run: cargo test --locked -- --test-threads=1

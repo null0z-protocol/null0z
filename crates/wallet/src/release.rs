@@ -49,7 +49,8 @@ fn named(file: &str) -> io::Result<[u8; 64]> {
     Ok(hash(Tag::Release, &[name.as_encoded_bytes(), &std::fs::read(file)?]))
 }
 
-fn hex(bytes: &[u8]) -> String {
+/// `bytes` in hex.
+pub fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"))
 }
 

@@ -24,7 +24,7 @@ use keys::Address;
 use link::{Open, Seal};
 use mempool::Mempool;
 use mempool::Refused::{Invalid, Stamp};
-use peer::{Message, Peer, Stopped};
+use peer::{Message, Notice, Peer, Stopped};
 use state::{Block, Reject};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
@@ -91,6 +91,9 @@ const PROOFS: u32 = 180;
 const PACKETS: u32 = 60;
 /// How often a node tells its peers it is still there.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
+/// How often a relay signs a new notice. One more than three times as old is no longer passed on: its relay is
+/// down, or no longer has that key. Provisional.
+const NOTICE: u64 = if cfg!(test) { 2 } else { 600 };
 
 /// A node: its chain and the peers it is talking to. `W` is RandomX and `P` verifies a transaction's proof, both
 /// as for [`Forks::add`].
@@ -143,6 +146,15 @@ pub struct Node<W, P> {
     identity: keys::Identity,
     /// The names of the nodes it expects at the places it was told to connect to with one. Locked alone.
     pins: Mutex<Vec<(SocketAddr, [u8; 32])>>,
+    /// Where it takes connections from anywhere, if it is a relay.
+    relay: Option<SocketAddr>,
+    /// The latest notice of each registered relay. Locked alone.
+    notices: Mutex<Vec<Notice>>,
+    /// Who each peer showed it is. Locked alone, or before `gone`.
+    who: Mutex<Vec<(SocketAddr, [u8; 32])>>,
+    /// The relays whose link here ended, with the time of the last notice held for each: one of those is taken
+    /// again only from a later notice, so a relay that is down is not offered to wallets. Locked last.
+    gone: Mutex<VecDeque<([u8; 32], u64)>>,
 }
 
 /// A peer, its key for packets, and its peers' such keys.
@@ -178,7 +190,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
         let (pool, peers, asked, merged, old, stem, routes, packets, proofs) = Default::default();
-        let (opened, named) = Default::default();
+        let (opened, named, notices, who, gone) = Default::default();
         let later = Mutex::default();
         let (lot, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
         let tor = None;
@@ -207,7 +219,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             opened,
             named,
             proofs,
+            relay: None,
+            notices,
+            who,
+            gone,
         })
+    }
+
+    /// The node as a relay that takes connections at `place`, its address on the internet (spec: "Network",
+    /// relays registered on the chain). Once the chain registers a bond for its name, it signs a notice of its
+    /// place and its key for packets every `NOTICE` seconds, and keeps a link to every other relay, so a packet
+    /// can be handed on to any of them.
+    #[must_use]
+    pub fn relaying(mut self, place: Option<SocketAddr>) -> Self {
+        self.relay = place;
+        self
     }
 
     /// The node making every link by the SOCKS5 proxy at `proxy`, Tor's (spec: "Network"). It then tells no
@@ -300,6 +326,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     self.send(|_| true, &Message::Quiet.encode());
                 }
             });
+            if let Some(place) = self.relay {
+                peers.spawn(move || {
+                    let (mut said, mut under) = (0, None);
+                    loop {
+                        // Said again when due, or at once when the bond it stands on is another.
+                        let bond = self.bond();
+                        if bond.is_some() && (now() >= said + NOTICE || bond != under) && self.announce(place, bond) {
+                            (said, under) = (now(), bond);
+                        }
+                        let notices = lock(&self.notices);
+                        let others: Vec<SocketAddr> = notices.iter().map(|n| n.place).filter(|p| *p != place).collect();
+                        drop(notices);
+                        // A place linked already, or being tried, is refused at once.
+                        for other in others {
+                            peers.spawn(move || self.connect(&other.to_string()));
+                        }
+                        thread::sleep(DIAL);
+                    }
+                });
+            }
             for stream in listener.incoming().flatten() {
                 peers.spawn(move || match stream.peer_addr() {
                     Ok(at) => self.talk(stream, at, false),
@@ -351,6 +397,99 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let end = self.talk(stream, at, true);
         unmark(Some(at));
         end
+    }
+
+    /// The bond the chain registers for this node's name, if any.
+    fn bond(&self) -> Option<([u8; 64], u32)> {
+        let name = keys::node_name(self.identity.key());
+        lock(&self.forks).state().relays().find(|(_, of)| *of == name).map(|(bond, _)| bond)
+    }
+
+    /// Signs a notice that this relay takes connections at `place`, under `bond`, and tells every peer. Says
+    /// whether it did.
+    fn announce(&self, place: SocketAddr, bond: Option<([u8; 64], u32)>) -> bool {
+        let (Some(bond), Ok(lot)) = (bond, random::<32>()) else { return false };
+        let (key, route, signature) =
+            (Box::new(*self.identity.key()), self.route.public(), Box::new([0; peer::AM_SIGNATURE]));
+        let mut notice = Notice { key, bond, place, route, time: now(), signature };
+        notice.signature = Box::new(self.identity.notice(&notice.signed(), *lot));
+        self.noticed(notice, None)
+    }
+
+    /// Whether `notice` is a registered relay's as the chain stands here, and said lately: its bond unspent and
+    /// in its term, the bond's name its key's, the signature its key's.
+    fn registered(&self, notice: &Notice, now: u64) -> bool {
+        let fresh = notice.time <= now + 600 && notice.time + 3 * NOTICE >= now;
+        let name = keys::node_name(&notice.key);
+        let bonded =
+            || lock(&self.forks).state().relay(&notice.bond.0, notice.bond.1).is_some_and(|(of, _)| of == name);
+        fresh && bonded() && keys::notice_verify(&notice.key, &notice.signed(), &notice.signature)
+    }
+
+    /// Takes a relay's notice, and if it is a registered relay's and a minute or more later than the one held,
+    /// or under another bond, keeps it in that one's place and tells every peer but the one at `from`. Says whether it did. What is
+    /// cheap to check is checked before the signature.
+    fn noticed(&self, notice: Notice, from: Option<SocketAddr>) -> bool {
+        let name = keys::node_name(&notice.key);
+        let gone = lock(&self.gone).iter().any(|(of, time)| *of == name && notice.time <= *time);
+        let held = lock(&self.notices).iter().find(|n| keys::node_name(&n.key) == name).map(|n| (n.time, n.bond));
+        let same =
+            held.is_some_and(|(time, bond)| notice.time < time + 60 && (notice.time <= time || bond == notice.bond));
+        if gone || same || !self.registered(&notice, now()) {
+            return false;
+        }
+        let mut notices = lock(&self.notices);
+        notices.retain(|n| keys::node_name(&n.key) != name);
+        notices.push(notice.clone());
+        drop(notices);
+        self.send(|to| Some(*to) != from, &Message::Relay(Box::new(notice)).encode());
+        true
+    }
+
+    /// Takes from the peer at `at` a message about relays, or who it is.
+    fn relayed(&self, at: SocketAddr, message: Message) {
+        match message {
+            Message::Am(..) => {
+                // Who the peer is: a relay's notice is held only while its link stands.
+                let seal = lock(&self.peers).iter().find(|(peer, _)| *peer == at).map(|(_, link)| link.clone());
+                let name = seal.and_then(|link| shown(&message.encode(), &lock(&link).0));
+                let mut who = lock(&self.who);
+                if let Some(name) = name.filter(|_| who.iter().all(|(peer, _)| *peer != at)) {
+                    who.push((at, name));
+                }
+            }
+            Message::Relay(notice) => _ = self.noticed(*notice, Some(at)),
+            Message::Relays(notices) => {
+                for notice in notices {
+                    self.noticed(notice, Some(at));
+                }
+            }
+            Message::GetRelays => self.send(|to| *to == at, &Message::Relays(self.relays()).encode()),
+            _ => {}
+        }
+    }
+
+    /// Forgets the notice of the relay at `at`, if the peer there is one: its link here ended.
+    fn left(&self, at: SocketAddr) {
+        let mut who = lock(&self.who);
+        let Some(name) = who.iter().find(|(peer, _)| *peer == at).map(|(_, name)| *name) else { return };
+        who.retain(|(peer, _)| *peer != at);
+        drop(who);
+        let mut notices = lock(&self.notices);
+        if let Some(notice) = notices.iter().find(|n| keys::node_name(&n.key) == name) {
+            let mut gone = lock(&self.gone);
+            gone.push_front((name, notice.time));
+            gone.truncate(4 * peer::RELAYS);
+        }
+        notices.retain(|n| keys::node_name(&n.key) != name);
+    }
+
+    /// The notices of the relays registered now, said lately, at most `peer::RELAYS`.
+    fn relays(&self) -> Vec<Notice> {
+        let (now, notices) = (now(), lock(&self.notices).clone());
+        let state = |n: &Notice| lock(&self.forks).state().relay(&n.bond.0, n.bond.1).map(|(name, _)| name);
+        let live = |n: &&Notice| n.time + 3 * NOTICE >= now && state(n) == Some(keys::node_name(&n.key));
+        notices.iter().filter(live).take(peer::RELAYS).cloned().collect()
     }
 
     /// Remembers the places of `named` it had not heard of and tells every peer but the one at `from` of them.
@@ -712,6 +851,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         lock(&self.routes).retain(|(peer, ..)| *peer != at);
         lock(&self.packets).retain(|(peer, ..)| *peer != at);
         lock(&self.named).retain(|(peer, _)| *peer != at);
+        self.left(at);
         self.ways();
         let mut book = lock(&self.book);
         book.linked.retain(|(peer, _)| *peer != at);
@@ -744,6 +884,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         {
             return Err(ErrorKind::PermissionDenied.into());
         }
+        if let Some(name) = pinned.filter(|_| connected) {
+            lock(&self.who).push((at, name));
+        }
         stream.set_read_timeout(Some(SILENT))?;
         let (peer, ask) = Peer::new(&lock(&self.forks));
         let mut peers = lock(&self.peers);
@@ -766,6 +909,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if !known.is_empty() {
             self.send(|to| *to == at, &Message::Peers(known).encode());
         }
+        // The relays the peer knows of: each end asks the other.
+        self.send(|to| *to == at, &Message::GetRelays.encode());
         if connected {
             lock(&self.book).dialed.push(at);
         }
@@ -781,6 +926,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn heard(&self, at: SocketAddr, peer: &mut Peer, open: &mut Open, stream: &mut TcpStream) -> io::Result<()> {
         let message = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
         match message {
+            Message::Am(..) | Message::Relay(..) | Message::Relays(..) | Message::GetRelays => {
+                self.relayed(at, message);
+                return Ok(());
+            }
             Message::Tx(..) => {
                 return match self.take(message, at) {
                     Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
@@ -1144,6 +1293,7 @@ mod tests {
             t_outputs: vec![],
             fee: tx::STEP,
             proof: vec![1],
+            relay: None,
         }
     }
 
@@ -1312,6 +1462,7 @@ mod tests {
                 t_outputs: vec![],
                 fee: tx::STEP,
                 proof: vec![with],
+                relay: None,
             }
         };
         assert_eq!(b.merge(|_| unreachable!("nothing waits")), 0);
@@ -1577,6 +1728,18 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_no_bond_stands_for_says_nothing_and_its_notice_is_not_kept() {
+        let (a, _) = node("unbonded", &mine(2));
+        let place: SocketAddr = "127.0.0.1:1".parse().unwrap();
+        assert!(a.bond().is_none() && !a.announce(place, None));
+        let (key, route) = (Box::new(*a.identity.key()), a.route.public());
+        let mut notice =
+            Notice { key, bond: ([3; 64], 0), place, route, time: now(), signature: Box::new([0; peer::AM_SIGNATURE]) };
+        notice.signature = Box::new(a.identity.notice(&notice.signed(), [1; 32]));
+        assert!(!a.noticed(notice, None) && a.relays().is_empty());
+    }
+
+    #[test]
     fn a_peer_that_talks_nonsense_is_dropped() {
         let (node, at) = node("nonsense", &[]);
         let mut stream = TcpStream::connect(at).unwrap();
@@ -1584,6 +1747,7 @@ mod tests {
         assert_eq!(open.receive(&mut stream).unwrap()[0], 22, "it says who it is");
         assert_eq!(open.receive(&mut stream).unwrap()[0], 0, "it asks for headers");
         assert_eq!(open.receive(&mut stream).unwrap()[0], 17, "and says its key for paths");
+        assert_eq!(open.receive(&mut stream).unwrap()[0], 24, "and asks for the relays it knows of");
         seal.send(&mut stream, &[9]).unwrap();
         assert!(open.receive(&mut stream).is_err());
         assert_eq!(node.height(), 0);

@@ -619,6 +619,7 @@ mod tests {
             t_outputs: vec![],
             fee: 0,
             proof: vec![proof],
+            relay: None,
         }
     }
 

@@ -124,6 +124,7 @@ impl Channel {
             t_outputs: vec![],
             fee: tx::fee_floor(2),
             proof: vec![],
+            relay: None,
         }
     }
 

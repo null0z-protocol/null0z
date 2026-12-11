@@ -1097,7 +1097,8 @@ point). Provisional. What can be traced depends on where the fault was:
       - *Sizes and times show.* A payment is the one packet of 1 MB on its links at that moment.
       - Not built: lasting node keys, padding and timers, circuits that answer.
     - **The cure for lying about keys: relays registered on the chain (2026-12-10, after the owner called
-      it a security issue, which it is; proposed, provisional, not built).** What a lying node gains is
+      it a security issue, which it is; built 2026-12-11, provisional; the registration and the notice are
+      below the list).** What a lying node gains is
       never coins: a payment is signed and proved, so it cannot be changed or taken. It gains what the
       routing exists to hide, which wallet address on the network sent which payment. The fault is that a
       wallet learns the keys from the node it must not trust with them. So the keys come from the chain,
@@ -1115,6 +1116,20 @@ point). Provisional. What can be traced depends on where the fault was:
       - This is also where a relay's pay would attach: to a key the chain knows.
       - Not settled: the size of the bond, how long it stays locked, whether relays are picked evenly or by
         bond. A new kind of transaction and a new part of the state: a consensus change.
+      - *As built (2026-12-11).* A transaction may end, after its proof, with a registration: the index of
+        one of its transparent outputs (the bond), the relay's name (the hash of its identity key), the
+        owner's transparent address and a height `until`; 170 bytes, in the ID when present. The bond's
+        address is `t_shared(owner, relay_receiver(name), until)`, whose receiving leaf no key opens, so the
+        owner alone spends it from `until` on. A block is refused if a bond is below `money::BOND` or
+        `until` is less than `money::TERM` blocks past the block. The state keeps the registrations by the
+        bond's outpoint until the bond is spent, and a relay counts while `until` is above the height. A
+        notice is the identity key, the bond's outpoint, the place, the routing key, a time and an
+        ML-DSA-87 signature under the context `null0z-relay` over the hash of the network's name and the
+        rest; nodes keep the latest of each name that the chain stands behind and is under 30 minutes old,
+        pass it on, give up to 64 to whoever asks, and forget a relay's notice when its link to them ends
+        until a newer one comes. Relays sign one every ten minutes, at once on a new bond, and link to every
+        other relay. Picked evenly. Bonds: 1,000 NLZ for 8,640 blocks (30 days) at least; 10 NLZ and 1,440
+        blocks on the public test network.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global
@@ -1379,4 +1394,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-11 | A node links to a place once, whether it was started with the place or heard of it; of two links made at once the one the smaller number made is kept only when both stand, and a link still being tried refuses no peer | Found on the public test network: a node behind a home router was hung up on for half a minute at a time, because the first node was trying the home's place, which takes no connection, and took that try for a link |
 | 2026-12-11 | A request for proofs names each place once, in order. A peer has five seconds to take what is sent to it and a lock of its own. A header ahead of a node's clock ends the measuring of its chain there and is no fault of its sender; blocks read back at a start are not held against the clock. A block is kept under its header's ID only if it is the header's. One peer has an eighth of the transactions waiting to be asked for, of those asked for, and of the places in a node's book. A wrapped packet is opened once. | An attack on the code by several readers, each claim proven by a test: one message of 16 kB drew a reply of gigabytes, a peer that read nothing held a node up for 27 s, and a block stamped at the future limit split nodes a second apart. Provisional numbers. |
 | 2026-12-11 | A shared transparent output is spent with both leaves only in a transaction whose `not_before` is below its height, and by the payer alone from the height on. | The ID covers no signature, so a spend both signed at or past the height could be rewritten as the payer's alone under the same ID. A chain rule. |
+| 2026-12-11 | Relays are registered on the chain: a transaction may carry a registration naming one of its transparent outputs as the bond, a relay's name, the owner and a height; the bond is at least `money::BOND`, locked at least `money::TERM` blocks, and the owner's alone from the height. Relays sign notices of their place and routing key; nodes keep those the chain stands behind; a wallet draws its three relays from them, checking each bond against the chain it followed, and falls back to its node's peers with fewer than three. | The design of 2026-12-10 ("The cure for lying about keys"), built at the owner's wish. A consensus change: a node from before refuses a block that carries a registration. Numbers provisional. |
 | 2026-12-11 | A wallet keeps a note under a lock only if the lock is its own saving of that note. A payer signs for a hub's fee only up to a fiftieth of the payment. The one paid shows its secret only while the channel's output is unspent on the chain and the hold ends before the channel. A release's signature is over the file's name and bytes. | The same attack: a locked note a stranger paid counted as balance though its payer could take it back; a hub could name any fee; a secret could be shown for a channel already taken back. Provisional numbers. |

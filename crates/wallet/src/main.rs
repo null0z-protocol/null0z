@@ -29,6 +29,10 @@
 //!   `wallet report <store> <node>` the same for every note held, one a line.
 //! - `wallet check <node> <file> [address file]` needs no words: it reads the chain for each disclosure in the
 //!   file and says whether the chain holds that payment, and whether it paid the address given.
+//! - `wallet relay-bond <store> <node> <relay name> <amount> [blocks]` registers the relay of that name (the
+//!   `NAME` its node prints) with a bond of that much, locked for at least `money::TERM` blocks, or `blocks`. The
+//!   bond comes back to the wallet's transparent address 0: `wallet relay-end <store> <node>` takes back every
+//!   bond whose term is out, and `wallet relays <store> <node>` lists the relays registered.
 //!
 //! - `wallet channel-open <store> <node> <file> <amount> <blocks> <channel file>` opens a channel in the
 //!   transparent pool to the transparent address in the file: it pays that much, in the open, to an address the
@@ -101,7 +105,7 @@ const WAIT: Duration = Duration::from_secs(60);
 /// if one of them drops it, and nothing says so. Provisional.
 const AGAIN: u64 = 2;
 /// The commands that follow a node's chain with the wallet's words.
-const FOLLOWING: [&str; 12] = [
+const FOLLOWING: [&str; 15] = [
     "balance",
     "received",
     "sent",
@@ -114,6 +118,9 @@ const FOLLOWING: [&str; 12] = [
     "disclose",
     "report",
     "channel-open",
+    "relay-bond",
+    "relay-end",
+    "relays",
 ];
 
 fn main() -> io::Result<()> {
@@ -196,7 +203,9 @@ fn main() -> io::Result<()> {
             let (seed, store) = (seed()?, Path::new(store));
             let mut followed = chain(&seed, store, node)?;
             again(&seed, store, &followed.0, &mut followed.1)?;
-            if !held(command, rest, &seed, &followed.0)? {
+            if (*command, rest) == ("relay-end", &[][..]) {
+                ended(&seed, &followed.0, &mut followed.1)?;
+            } else if !held(command, rest, &seed, &followed.0)? {
                 send(command, rest, &seed, store, followed)?;
             }
         }
@@ -223,8 +232,9 @@ fn usage<T>() -> io::Result<T> {
          wallet channel-back <node> <channel file> <payment file>\n       \
          wallet hub <directory> <address to listen on> <node> <fee> | hub-open <hub> <channel file>\n       \
          wallet hub-receive <store> <hub> <node> <channel file> <payment file> <amount> <invoice file>\n       \
-         wallet hub-pay <store> <hub> <node> <channel file> <payment file> <invoice file>
-                wallet release-key | release-sign <file>... | release-check <key file> <file>..."
+         wallet hub-pay <store> <hub> <node> <channel file> <payment file> <invoice file>\n       \
+         wallet relay-bond <store> <node> <relay name> <amount> [blocks] | relay-end | relays <store> <node>\n       \
+         wallet release-key | release-sign <file>... | release-check <key file> <file>..."
     );
     Err(ErrorKind::InvalidInput.into())
 }
@@ -299,6 +309,18 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
         ("report", []) => {
             print!("{}", *wallet::report(seed, ledger.notes.iter().map(|(coin, _)| coin), &(0..u64::MAX)));
         }
+        ("relays", []) => {
+            let mut any = false;
+            for bond in ledger.registered() {
+                let whose = if ledger.t_addrs.contains(&bond.owner) { ", this wallet's bond" } else { "" };
+                let name = release::hex(&bond.name);
+                println!("{name}: {} bonded to block {}{whose}", coins(bond.value), bond.until);
+                any = true;
+            }
+            if !any {
+                println!("no relay is registered at block {}", ledger.end.height);
+            }
+        }
         _ => return Ok(false),
     }
     Ok(true)
@@ -309,14 +331,15 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     let (ledger, mut node, saved) = followed;
     let (mut to, mut t_to, mut public, mut memo) = (vec![], vec![], &[][..], [0; note::MEMO]);
     let (own, height) = (keys::address(seed, 0).owner, ledger.end.height);
-    // The saved note a command names by its place, if no payment waiting to be mined spends it.
-    let locked = |place: &str| {
-        let place: u64 = number(place)?;
-        let found = ledger.free().find(|(coin, _)| coin.position == place && coin.note.lock.is_some());
-        found.map(|(coin, path)| (coin, *path)).ok_or_else(|| Error::other("no saved note at that place"))
-    };
-    let (mut backup, mut spent) = (None, None);
+    let locked = |place: &str| locked(&ledger, place);
+    let (mut backup, mut spent, mut relay) = (None, None, None);
     let (amount, owner) = match (command, rest) {
+        ("relay-bond", [name, amount, blocks @ ..]) if blocks.len() <= 1 => {
+            let (out, registers) = bonded(&ledger, name, amount, blocks.first().copied())?;
+            let (value, to) = (out.value, listed(&out.t_addr));
+            (relay, t_to) = (Some(registers), vec![out]);
+            (value, to)
+        }
         ("save", [file, amount]) => {
             backup = Some(address(file)?);
             (units(amount)?, own)
@@ -391,8 +414,13 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     let amount = left.transpose()?.unwrap_or(amount);
     let pay =
         Payment { coins: &coins, public, to: &to, t_to, fee, save: backup.as_ref().map(|backup| (backup, amount)) };
-    let (tx, witness) = wallet::spend(seed, pay, ledger.anchor(), height, *random()?)
+    let (mut tx, mut witness) = wallet::spend(seed, pay, ledger.anchor(), height, *random()?)
         .ok_or_else(|| Error::other("the coins do not make this payment"))?;
+    if let Some(relay) = relay {
+        // The ID covers the relay, so the spend is signed again over it. No transparent coin is in.
+        tx.relay = Some(relay);
+        witness.signature = keys::sign(&keys::spend(seed), &tx.id(), *random()?);
+    }
     // What a shielding moves is what is left of the public coins once the fee is paid.
     let amount = if public.is_empty() { amount } else { amount.saturating_sub(fee) };
     if let ("channel-open", [file, _, blocks, channel]) = (command, rest) {
@@ -401,19 +429,13 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     }
     println!("paying {} and a fee of {}; proving", wallet::coins(amount), wallet::coins(fee));
     let (spent, at) = (tx.nullifiers.clone(), height);
-    let paid = Paid { nullifier: spent[0], owner, amount, fee, at, mined: None, memo };
-    // Paid to several, it is listed once for each, the fee with the first.
-    let each = to.iter().zip(0..).map(|((address, amount, memo), i)| {
-        let fee = if i == 0 { fee } else { 0 };
-        Paid { owner: address.owner, amount: *amount, fee, memo: *memo, ..paid }
-    });
-    let paid: Vec<Paid> = if to.len() > 1 { each.collect() } else { vec![paid] };
+    let paid = listing(Paid { nullifier: spent[0], owner, amount, fee, at, mined: None, memo }, &to);
     let tx = wallet::prove(tx, t_in, &witness);
     // Kept before it is sent, so that a payment lost on its way can be sent again.
     keep(seed, store, &[unmined(seed, store), vec![tx.encode()]].concat())?;
     node.send(tx, *random()?)?;
+    sent(&node);
     remember(seed, store, saved, &ledger.t_addrs, spent.into_iter().map(|nullifier| (nullifier, at)), paid)?;
-    println!("sent; the balance shows it once it is mined");
     Ok(())
 }
 
@@ -631,6 +653,101 @@ fn address(file: &str) -> io::Result<keys::Address> {
     Ok(wallet::parse(std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
 }
 
+/// Says the transaction went, and by which relays if it went by relays.
+fn sent(node: &Node<TcpStream>) {
+    let by: Vec<String> = node.by.iter().map(|name| release::hex(&name[..8])).collect();
+    let by = if by.is_empty() { String::new() } else { format!(" by the relays {}", by.join(", ")) };
+    println!("sent{by}; the balance shows it once it is mined");
+}
+
+/// The saved note at `place`, if no payment waiting to be mined spends it.
+fn locked<'a>(ledger: &'a Ledger, place: &str) -> io::Result<(&'a wallet::Owned, [Digest; tree::DEPTH])> {
+    let place: u64 = number(place)?;
+    let found = ledger.free().find(|(coin, _)| coin.position == place && coin.note.lock.is_some());
+    found.map(|(coin, path)| (coin, *path)).ok_or_else(|| Error::other("no saved note at that place"))
+}
+
+/// The payment `paid` as the list of payments sent keeps it: paid to several of `to`, once for each, the fee
+/// with the first.
+fn listing(paid: Paid, to: &[(keys::Address, u64, [u8; note::MEMO])]) -> Vec<Paid> {
+    let each = to.iter().zip(0..).map(|((address, amount, memo), i)| {
+        let fee = if i == 0 { paid.fee } else { 0 };
+        Paid { owner: address.owner, amount: *amount, fee, memo: *memo, ..paid }
+    });
+    if to.len() > 1 { each.collect() } else { vec![paid] }
+}
+
+/// The bond and the registration that `relay-bond` makes for the relay named `name`: `amount` locked for
+/// `blocks`, or `money::TERM`, and some more for the blocks it may wait to be mined, since its term counts from
+/// the block it is in.
+fn bonded(ledger: &Ledger, name: &str, amount: &str, blocks: Option<&str>) -> io::Result<(TOutput, tx::Relay)> {
+    let name = unhex(name).ok_or_else(|| Error::other("a relay's name is 64 hex digits"))?;
+    let blocks = blocks.map_or(Ok(money::TERM), number)?;
+    if blocks < money::TERM {
+        return Err(Error::other(format!("a bond is locked for {} blocks at least", money::TERM)));
+    }
+    let (value, owner) = (units(amount)?, *ledger.t_addrs.first().ok_or(ErrorKind::Other)?);
+    if value < money::BOND {
+        return Err(Error::other(format!("a bond is {} at least", coins(money::BOND))));
+    }
+    let until = ledger.end.height.saturating_add(blocks).saturating_add(PENDING);
+    let t_addr = keys::t_shared(&owner, &keys::relay_receiver(&name), until);
+    println!("the bond comes back to this wallet's public address 0 from block {until}");
+    Ok((TOutput { value, t_addr }, tx::Relay { bond: 0, name, owner, until }))
+}
+
+/// Takes back every bond of the wallet's whose term is out: each in a transaction of its own, to the wallet's
+/// transparent address 0, from where `shield` moves it into a note.
+fn ended(seed: &Seed, ledger: &Ledger, node: &mut Node<TcpStream>) -> io::Result<()> {
+    let height = ledger.end.height;
+    let (keys, fee) = (keys::transparent(seed, 0), tx::fee_floor(0));
+    let (key, other, to) = (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(&keys), keys::t_address(&keys));
+    let ours = ledger.relays.iter().filter(|bond| bond.owner == to && bond.until <= height && bond.value > fee);
+    let mut any = false;
+    for bond in ours {
+        let shared =
+            tx::Shared { height: bond.until, receiver: keys::relay_receiver(&bond.name), second: None, fallback: None };
+        let input = tx::TInput {
+            tx: bond.at.0,
+            index: bond.at.1,
+            key,
+            other,
+            signature: [0; keys::T_SIGNATURE],
+            shared: Some(shared),
+            locked: None,
+            fallback: None,
+        };
+        let mut tx = tx::Tx {
+            version: tx::VERSION,
+            anchor: [0; 64],
+            not_before: height,
+            reveal: [0; 32],
+            nullifiers: vec![],
+            outputs: vec![],
+            t_inputs: vec![input],
+            t_outputs: vec![TOutput { value: bond.value - fee, t_addr: to }],
+            fee,
+            proof: vec![],
+            relay: None,
+        };
+        tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), *random()?);
+        node.send(tx, *random()?)?;
+        println!("taking back the bond of {}: {} to public address 0", coins(bond.value), coins(bond.value - fee));
+        any = true;
+    }
+    if !any {
+        println!("no bond of this wallet's has its term out at block {height}");
+    }
+    Ok(())
+}
+
+/// The 32 bytes written as 64 hex digits in `text`.
+fn unhex(text: &str) -> Option<[u8; 32]> {
+    let byte = |i: usize| u8::from_str_radix(text.get(2 * i..2 * i + 2)?, 16).ok();
+    let bytes: Option<Vec<u8>> = (text.len() == 64).then(|| (0..32).map(byte).collect())?;
+    bytes?.try_into().ok()
+}
+
 /// The start of an owner tag or a transparent address, enough to tell one from another.
 fn tag(owner: &Digest) -> String {
     format!("{:016x}", owner.first_chunk().map_or(0, |start| u64::from_be_bytes(*start)))
@@ -722,6 +839,9 @@ fn follow(
         ledger = ledger.again();
         settled = node.follow(&mut ledger, now, &work);
     }
+    // A payment goes by relays the chain registers, as this wallet followed it.
+    node.relays = ledger.registered().copied().collect();
+    node.proxy = TOR.get().cloned();
     Ok((ledger, node, settled?))
 }
 

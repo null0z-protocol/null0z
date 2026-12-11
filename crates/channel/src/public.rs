@@ -125,6 +125,7 @@ impl Channel {
             t_outputs: values.iter().map(|&(value, t_addr)| TOutput { value, t_addr }).collect(),
             fee,
             proof: vec![],
+            relay: None,
         }
     }
 

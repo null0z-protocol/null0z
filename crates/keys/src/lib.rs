@@ -31,6 +31,8 @@ pub const CONTEXT: &[u8] = b"null0z-tx";
 const T_CONTEXT: &[u8] = b"null0z-transparent";
 /// The context of a signature over a link's name: never a transaction's.
 const LINK_CONTEXT: &[u8] = b"null0z-link";
+/// The context of a relay's notice, signed with its lasting key.
+const RELAY_CONTEXT: &[u8] = b"null0z-relay";
 
 /// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. They
 /// never leave the wallet.
@@ -369,6 +371,26 @@ impl Identity {
     pub fn sign(&self, name: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
         signed(NODE_CONTEXT, &self.0, name, randomness)
     }
+
+    /// Signs the hash of a relay's notice. `randomness` must be fresh.
+    #[must_use]
+    pub fn notice(&self, notice: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+        signed(RELAY_CONTEXT, &self.0, notice, randomness)
+    }
+}
+
+/// Whether `signature` is the relay's with lasting `key` over the hash of its notice.
+#[must_use]
+pub fn notice_verify(key: &[u8; T_KEY], notice: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(RELAY_CONTEXT, key, notice, signature)
+}
+
+/// The address a relay's bond names beside its owner's: a hash of the relay's name that no key opens, so the
+/// owner alone takes the bond back once its term is out, and the bond stands for that relay and no other.
+#[must_use]
+pub fn relay_receiver(name: &[u8; 32]) -> TAddr {
+    let half = hash(Tag::Relay, &[name]);
+    halves(half, half)
 }
 
 /// A node's name: the first half of the hash of its identity key. What an operator gives out and a peer pins.

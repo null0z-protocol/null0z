@@ -9,7 +9,8 @@
 //! Wire format, little-endian: version u16 | anchor 64 | `not_before` u64 | reveal 32 | inputs u8 | nullifiers 64 each
 //! | outputs u8 | (cm 64 | cm2 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | transparent inputs u16 |
 //! (transaction ID 64 | index u32 | ML-DSA-87 key 2,592 | what the address holds beside it 128 | signature 4,627) each
-//! | transparent outputs u16 | (value u64 | `t_addr` 128) each | fee u64 | proof length u32 | proof.
+//! | transparent outputs u16 | (value u64 | `t_addr` 128) each | fee u64 | proof length u32 | proof | and, only in
+//! a transaction that registers a relay, (bond u16 | name 32 | owner 128 | until u64).
 
 use hash::{Digest, Tag, hash};
 use keys::{T_FALLBACK, T_KEY, T_SIGNATURE, TAddr};
@@ -235,6 +236,45 @@ pub struct Tx {
     pub fee: u64,
     /// The spend's proof, relayed with the transaction. Empty when nothing is shielded.
     pub proof: Vec<u8>,
+    /// A relay this transaction registers (spec: "Network", relays registered on the chain).
+    pub relay: Option<Relay>,
+}
+
+/// A relay registered on the chain: one of the transaction's transparent outputs is its bond, at
+/// `keys::t_shared(owner, keys::relay_receiver(name), until)`, which the owner alone takes back from `until` on.
+/// The relay names the bond in its signed notices, so nobody else's bond stands for it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Relay {
+    /// Which of the transaction's transparent outputs is the bond.
+    pub bond: u16,
+    /// The relay's name: the first half of the hash of its lasting key (`keys::node_name`).
+    pub name: [u8; 32],
+    /// The transparent address the bond comes back to.
+    pub owner: TAddr,
+    /// The height from which the owner may take the bond back, and the relay is registered no longer.
+    pub until: u64,
+}
+
+impl Relay {
+    /// Bytes on the wire.
+    pub const LEN: usize = 2 + 32 + 128 + 8;
+
+    /// Whether `out` is the bond this registration names: at the address it must be, holding at least `least`.
+    #[must_use]
+    pub fn bonds(&self, out: &TOutput, least: u64) -> bool {
+        out.value >= least && out.t_addr == keys::t_shared(&self.owner, &keys::relay_receiver(&self.name), self.until)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        [&self.bond.to_le_bytes()[..], &self.name, &self.owner, &self.until.to_le_bytes()].concat()
+    }
+
+    fn decode(mut b: &[u8]) -> Option<Relay> {
+        let b = &mut b;
+        let (bond, name, owner) = (u16::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
+        let relay = Relay { bond, name, owner, until: u64::from_le_bytes(*take(b)?) };
+        b.is_empty().then_some(relay)
+    }
 }
 
 /// Which of `txs` one merge can cover (`docs/block.md`): the shielded ones whose shape another of them has,
@@ -283,6 +323,9 @@ impl Tx {
             parts.extend([&value[..], &out.t_addr]);
         }
         parts.push(&fee);
+        // A transaction with no relay has the ID it had before relays were registered.
+        let relay = self.relay.as_ref().map(Relay::encode);
+        parts.extend(relay.as_deref());
         hash(Tag::Tx, &parts)
     }
 
@@ -295,7 +338,8 @@ impl Tx {
     /// Bytes of transparent inputs and outputs, which a block may hold only `TRANSPARENT` of.
     #[must_use]
     pub fn transparent(&self) -> usize {
-        self.t_inputs.iter().map(TInput::len).sum::<usize>() + self.t_outputs.len() * T_OUTPUT
+        let relay = if self.relay.is_some() { Relay::LEN } else { 0 };
+        self.t_inputs.iter().map(TInput::len).sum::<usize>() + self.t_outputs.len() * T_OUTPUT + relay
     }
 
     /// `t_out`: the total of the transparent outputs.
@@ -307,6 +351,11 @@ impl Tx {
     /// The wire bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
+        self.bytes(&self.proof)
+    }
+
+    /// The wire bytes with `proof` where the proof is.
+    fn bytes(&self, proof: &[u8]) -> Vec<u8> {
         let head = [&self.version.to_le_bytes()[..], &self.anchor, &self.not_before.to_le_bytes(), &self.reveal];
         let mut b = [&head.concat()[..], &count(self.nullifiers.len()).to_le_bytes()[..1]].concat();
         self.nullifiers.iter().for_each(|nf| b.extend(nf));
@@ -343,8 +392,9 @@ impl Tx {
             b.extend([&out.value.to_le_bytes()[..], &out.t_addr].concat());
         }
         b.extend(self.fee.to_le_bytes());
-        b.extend(u32::try_from(self.proof.len()).unwrap_or(u32::MAX).to_le_bytes());
-        b.extend(&self.proof);
+        b.extend(u32::try_from(proof.len()).unwrap_or(u32::MAX).to_le_bytes());
+        b.extend(proof);
+        b.extend(self.relay.as_ref().map_or_else(Vec::new, Relay::encode));
         b
     }
 
@@ -352,13 +402,10 @@ impl Tx {
     /// header's once its proofs are dropped, and a transaction read from these bytes is `pruned`.
     #[must_use]
     pub fn light(&self) -> Vec<u8> {
-        let mut b = self.encode();
-        if !self.proof.is_empty() && !self.pruned() {
-            b.truncate(b.len() - self.proof.len() - 4);
-            b.extend(64u32.to_le_bytes());
-            b.extend(hash(Tag::Light, &[&self.proof]));
+        if self.proof.is_empty() || self.pruned() {
+            return self.encode();
         }
-        b
+        self.bytes(&hash(Tag::Light, &[&self.proof]))
     }
 
     /// The bytes the proof takes beyond its hash: what counts against [`PROOFS`].
@@ -390,9 +437,11 @@ impl Tx {
         let t_outputs = (0..t_outputs).map(|_| t_output(&mut b)).collect::<Option<_>>()?;
         let fee = u64::from_le_bytes(*take(&mut b)?);
         let len = usize::try_from(u32::from_le_bytes(*take(&mut b)?)).ok()?;
-        let proof = b.get(..len)?.to_vec();
-        let tx = Tx { version, anchor, not_before, reveal, nullifiers, outputs, t_inputs, t_outputs, fee, proof };
-        (b.len() == len && tx.well_formed()).then_some(tx)
+        let (proof, rest) = (b.get(..len)?.to_vec(), &b[len..]);
+        let relay = if rest.is_empty() { None } else { Some(Relay::decode(rest)?) };
+        let tx =
+            Tx { version, anchor, not_before, reveal, nullifiers, outputs, t_inputs, t_outputs, fee, proof, relay };
+        tx.well_formed().then_some(tx)
     }
 
     fn well_formed(&self) -> bool {
@@ -410,6 +459,7 @@ impl Tx {
             && unique(&cms)
             && self.outputs.iter().all(|out| out.sealed.len() == SEALED)
             && spends.len() == self.t_inputs.len()
+            && self.relay.is_none_or(|relay| usize::from(relay.bond) < self.t_outputs.len())
             && self.transparent() <= TRANSPARENT
             && self.t_outputs.iter().try_fold(self.fee, |sum, out| sum.checked_add(out.value)).is_some()
     }
@@ -484,6 +534,7 @@ mod tests {
             t_outputs: vec![],
             fee: 1_000,
             proof: vec![9; 100],
+            relay: None,
         }
     }
 

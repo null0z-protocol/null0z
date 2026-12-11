@@ -15,6 +15,26 @@ pub const MATURITY: u64 = if cfg!(feature = "test-network") {
     200
 };
 
+/// The least bond that registers a relay: 1,000 coins, 10 on the public test network, 1 on the test network.
+/// Provisional.
+pub const BOND: u64 = COIN
+    * if cfg!(feature = "test-network") {
+        1
+    } else if cfg!(feature = "public-test-network") {
+        10
+    } else {
+        1_000
+    };
+/// The fewest blocks a relay's bond stays locked from the block that registers it: about a month, a day on the
+/// public test network, 20 blocks on the test network. Provisional.
+pub const TERM: u64 = if cfg!(feature = "test-network") {
+    20
+} else if cfg!(feature = "public-test-network") {
+    1_440
+} else {
+    8_640
+};
+
 /// The treasury's share of a subsidy, in parts of `PER`: 6.9%.
 const SHARE: u64 = 69;
 /// What `SHARE` is out of.

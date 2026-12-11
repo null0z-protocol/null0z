@@ -13,7 +13,7 @@
 
 use chain::{End, HEADER, Header};
 use forks::{Forks, Refused};
-use hash::Digest;
+use hash::{Digest, Tag, hash};
 use state::Block;
 use std::collections::VecDeque;
 use std::io::ErrorKind;
@@ -39,6 +39,54 @@ const NODE: usize = 18;
 pub const AM_KEY: usize = 2592;
 /// Bytes of its signature.
 pub const AM_SIGNATURE: usize = 4627;
+
+/// The most notices one `Relays` holds.
+pub const RELAYS: usize = 64;
+
+/// A registered relay's word of where it is and which key opens the layers wrapped for it, signed with its
+/// lasting key (spec: "Network", relays registered on the chain). Whoever reads it checks the signature, that the
+/// key's name is the one the chain registered with `bond`, and that the bond is unspent and its term not out: a
+/// node cannot make up a relay, and needs no one's word for which keys are relays'.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Notice {
+    /// The relay's lasting key: its name is the first half of this key's hash.
+    pub key: Box<[u8; AM_KEY]>,
+    /// The transparent output that is its bond: a transaction's ID and the output's index.
+    pub bond: (Digest, u32),
+    /// Where it takes connections.
+    pub place: SocketAddr,
+    /// The key that opens layers wrapped for it, new each time it starts (`crates/route`).
+    pub route: [u8; route::KEY],
+    /// When it said so, in seconds since 1970: of two notices of one relay the later stands.
+    pub time: u64,
+    /// The lasting key's signature over [`Notice::signed`].
+    pub signature: Box<[u8; AM_SIGNATURE]>,
+}
+
+impl Notice {
+    /// Bytes on the wire.
+    const LEN: usize = AM_KEY + 64 + 4 + NODE + route::KEY + 8 + AM_SIGNATURE;
+
+    /// What the lasting key signs: everything but the key and the signature, and the network.
+    #[must_use]
+    pub fn signed(&self) -> Digest {
+        let (index, time) = (self.bond.1.to_le_bytes(), self.time.to_le_bytes());
+        hash(Tag::Relay, &[tx::NETWORK, &self.bond.0, &index, &node(&self.place), &self.route, &time])
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let (index, time) = (self.bond.1.to_le_bytes(), self.time.to_le_bytes());
+        [&self.key[..], &self.bond.0, &index, &node(&self.place), &self.route, &time, &self.signature[..]].concat()
+    }
+
+    fn decode(mut b: &[u8]) -> Option<Notice> {
+        let b = &mut b;
+        let (key, tx, index) = (Box::new(*tx::take(b)?), *tx::take(b)?, u32::from_le_bytes(*tx::take(b)?));
+        let (place, route, time) = (named(tx::take(b)?)?, *tx::take(b)?, u64::from_le_bytes(*tx::take(b)?));
+        let notice = Notice { key, bond: (tx, index), place, route, time, signature: Box::new(*tx::take(b)?) };
+        b.is_empty().then_some(notice)
+    }
+}
 
 /// A message between two nodes.
 pub enum Message {
@@ -98,6 +146,12 @@ pub enum Message {
     /// (`link::Seal::name`). The first thing a node says on a link; one that pinned the peer's name ends the
     /// link if this is not that node's.
     Am(Box<[u8; AM_KEY]>, Box<[u8; AM_SIGNATURE]>),
+    /// A registered relay's notice, passed from node to node: a node that takes one new tells its peers.
+    Relay(Box<Notice>),
+    /// Asks for the notices of the relays registered now, which a wallet draws its paths from.
+    GetRelays,
+    /// The answer: at most `RELAYS` notices.
+    Relays(Vec<Notice>),
 }
 
 impl Message {
@@ -130,6 +184,9 @@ impl Message {
             }
             Message::GetRoutes => (16, vec![]),
             Message::Am(key, signature) => (22, [&key[..], &signature[..]].concat()),
+            Message::Relay(notice) => (23, notice.encode()),
+            Message::GetRelays => (24, vec![]),
+            Message::Relays(notices) => (25, notices.iter().flat_map(Notice::encode).collect()),
             Message::Routes(keys) => (17, keys.concat()),
             Message::Packet(packet) => (18, packet.clone()),
             Message::Paths(ways) => {
@@ -202,6 +259,11 @@ impl Message {
             22 => {
                 let (key, signature) = body.split_first_chunk()?;
                 Message::Am(Box::new(*key), Box::new(signature.try_into().ok()?))
+            }
+            23 => Message::Relay(Box::new(Notice::decode(body)?)),
+            24 if body.is_empty() => Message::GetRelays,
+            25 if body.len() % Notice::LEN == 0 && body.len() <= RELAYS * Notice::LEN => {
+                Message::Relays(body.chunks(Notice::LEN).map(Notice::decode).collect::<Option<_>>()?)
             }
             17 if keys.1.is_empty() && (1..=ROUTES).contains(&keys.0.len()) => Message::Routes(keys.0.to_vec()),
             18 if route::SIZES.contains(&body.len()) => Message::Packet(body.to_vec()),
@@ -385,7 +447,17 @@ impl Peer {
             }
             // A tip that is known, or will show when the headers are next asked for.
             // Or what is no part of the conversation about the chain.
-            (Message::Tip(_) | Message::Quiet | Message::At(..) | Message::Peers(_) | Message::Am(..), _) => Ok(None),
+            (
+                Message::Tip(_)
+                | Message::Quiet
+                | Message::At(..)
+                | Message::Peers(_)
+                | Message::Am(..)
+                | Message::Relay(_)
+                | Message::GetRelays
+                | Message::Relays(_),
+                _,
+            ) => Ok(None),
             (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
             (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
                 let mut at = *from;
@@ -633,6 +705,7 @@ mod tests {
             t_outputs: vec![],
             fee: 0,
             proof: vec![7; 100],
+            relay: None,
         };
         let mut next = mine(&mut chain.clone(), 1, 0).remove(0);
         (next.header.tree, next.txs) = (chain.tree_after(std::slice::from_ref(&paid)).unwrap(), vec![paid]);
@@ -750,6 +823,15 @@ mod tests {
             t_outputs: vec![],
             fee: 0,
             proof: vec![1],
+            relay: None,
+        };
+        let notice = Notice {
+            key: Box::new([3; AM_KEY]),
+            bond: ([5; 64], 1),
+            place: "10.1.2.3:18444".parse().unwrap(),
+            route: [6; route::KEY],
+            time: 9,
+            signature: Box::new([4; AM_SIGNATURE]),
         };
         let messages = [
             Message::GetHeaders(vec![id, [7; 64]]),
@@ -762,6 +844,8 @@ mod tests {
             Message::At(18_444, 7),
             Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE])),
             Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),
+            Message::Relay(Box::new(notice.clone())),
+            Message::Relays(vec![notice.clone(), notice]),
         ];
         for message in messages {
             let bytes = message.encode();
@@ -778,5 +862,6 @@ mod tests {
         let node: SocketAddr = "10.1.2.3:18444".parse().unwrap();
         assert!(Message::decode(&Message::Peers(vec![node; NAMED + 1]).encode()).is_none());
         assert!(Message::decode(&[9]).is_none(), "no node named");
+        assert!(matches!(Message::decode(&[24]), Some(Message::GetRelays)));
     }
 }

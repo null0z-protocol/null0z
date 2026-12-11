@@ -261,6 +261,7 @@ mod tests {
             t_outputs: vec![],
             fee: 5,
             proof: vec![],
+            relay: None,
         };
         let signature = keys::sign(&keys, &tx.id(), [5; 32]);
         let input = |i: usize| spend::Input {

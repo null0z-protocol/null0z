@@ -75,6 +75,8 @@ pub enum Tag {
     Treasury,
     /// A released file, as its signatures name it.
     Release,
+    /// A relay's notice, as its lasting key signs it, and the address no key opens that a relay's bond names.
+    Relay,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -242,6 +244,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::TOther => b"t_other",
         Tag::Treasury => b"treasury",
         Tag::Release  => b"release",
+        Tag::Relay    => b"relay",
     }
 }
 

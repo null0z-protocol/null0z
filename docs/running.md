@@ -175,6 +175,47 @@ node chain 0.0.0.0:18445 --mine my.addr 203.0.113.7:18445=<name>
 The public test network's first node is `5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`
 (an archive node; `release/peers` and the released folder name it).
 
+## A relay
+
+A wallet sends each payment wrapped for three relays, so that no node it talks to learns which address sent
+it (spec: "Network"). A relay is a node registered on the chain: a bond, locked in a transparent output, names
+the relay's identity key. The relay signs a notice of its place and its routing key every ten minutes, nodes
+pass notices on and keep only those the chain stands behind, and relays keep a link to each other. A wallet
+draws three relays at random from the notices whose bonds it saw on the chain itself, and joins the first.
+With fewer than three it sends by its node's peers, as before. Running many relays costs many bonds.
+
+A path needs three relays; each should be on another host and in another place, since a party that sees two
+ends of a path sees who paid. A bond is at least `money::BOND` and locked for at least `money::TERM` blocks:
+10 NLZ and 1,440 blocks (one day) on the public test network, 1 NLZ and 20 blocks on the 5-second one (both
+provisional). Relays are not yet paid (spec, "How a relay is paid").
+
+The machine: a node with a public IPv4 address and port 18445 open. The node holds about 1.6 GB and up to
+2.2 GB, so 4 GB of memory, 2 to 4 cores and 40 GB of disk; build with `-j 2` and 4 GB of swap if it has less
+than 8 GB. The steps are those of "A node on a Linux server", with the relay's place and the first node in the
+service's command line:
+
+```
+ExecStart=/home/null0z/null0z/target/public-test/release/node /home/null0z/chain 0.0.0.0:18445 --relay 203.0.113.7:18445 5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3
+```
+
+`203.0.113.7` is the server's own public address. The node prints `NAME` and `RELAY` as it starts
+(`journalctl -u null0z | grep -A1 NAME`). Then, from any wallet with the coins, register it:
+
+```
+wallet relay-bond my.store <node> <name> 10 43200 < my.words
+```
+
+That locks 10 NLZ for 43,200 blocks (30 days) to the relay of that name; the term counts from the block the
+bond is in. Once that block is mined the relay says so to the network by itself, within ten seconds.
+`wallet relays my.store <node>` lists every relay registered and which bonds are the wallet's own. When a
+bond's term is out the relay is no longer used, and `wallet relay-end my.store <node>` takes back every bond
+whose term is out, to the wallet's public address 0 (then `wallet shield`). To keep a relay registered, bond
+it again before its term ends; the relay moves to the new bond by itself.
+
+A relay whose link to a node ends is forgotten by that node until the relay signs a newer notice, so one that
+stops is soon no longer offered to wallets. A payment already wrapped for one that stopped is lost on the way
+and sent again by the wallet the next time it runs, two blocks or more later.
+
 ## Over Tor
 
 Tor hides where a node or a wallet is. Run Tor yourself (the Tor expert bundle or Tor Browser's `tor`); its

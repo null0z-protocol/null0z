@@ -177,6 +177,9 @@ pub enum Reject {
     Full,
     /// `Header.tree` is not the tree's root after this block.
     Tree,
+    /// A relay registered with a bond that is not at its address, is under `money::BOND`, or is locked for less
+    /// than `money::TERM`.
+    Relay,
 }
 
 /// What [`State::undo`] needs to take a block back off the tip: what the block replaced, spent and made.
@@ -190,7 +193,12 @@ pub struct Undo {
     spent: HashSet<Digest>,
     t_spent: Vec<((Digest, u32), (u64, TAddr))>,
     t_made: Vec<(Digest, u32)>,
+    r_spent: Vec<((Digest, u32), Registered)>,
+    r_made: Vec<(Digest, u32)>,
 }
+
+/// A registered relay as the state keeps it, under its bond: its name and the height its term ends.
+pub type Registered = ([u8; 32], u64);
 
 /// Everything a validating node keeps (spec: "Blocks").
 #[derive(Clone, PartialEq, Eq)]
@@ -204,6 +212,7 @@ pub struct State {
     history: VecDeque<(u64, u64)>,
     pool: u64,
     unspent: HashMap<(Digest, u32), (u64, TAddr)>,
+    relays: HashMap<(Digest, u32), Registered>,
 }
 
 impl Default for State {
@@ -218,6 +227,7 @@ impl Default for State {
             history: VecDeque::new(),
             pool: 0,
             unspent: HashMap::new(),
+            relays: HashMap::new(),
         }
     }
 }
@@ -252,6 +262,19 @@ impl State {
     #[must_use]
     pub fn unspent(&self, tx: &Digest, index: u32) -> Option<(u64, TAddr)> {
         self.unspent.get(&(*tx, index)).copied()
+    }
+
+    /// The relay whose bond is transparent output `index` of transaction `tx`, and the bond's value, while it is
+    /// registered: its bond unspent and its term not out.
+    #[must_use]
+    pub fn relay(&self, tx: &Digest, index: u32) -> Option<([u8; 32], u64)> {
+        let &(name, _) = self.relays.get(&(*tx, index)).filter(|(_, until)| *until > self.height)?;
+        Some((name, self.unspent(tx, index)?.0))
+    }
+
+    /// Every relay registered now, by its bond.
+    pub fn relays(&self) -> impl Iterator<Item = ((Digest, u32), [u8; 32])> + '_ {
+        self.relays.iter().filter(|(_, (_, until))| *until > self.height).map(|(bond, (name, _))| (*bond, *name))
     }
 
     /// Coins the transparent pool holds: the total of the unspent outputs.
@@ -294,6 +317,11 @@ impl State {
             check(input.authorized(&t_addr, &id, tx.not_before, self.height), Reject::Signature)?;
             t_in = t_in.checked_add(value).ok_or(Reject::Balance)?;
         }
+        if let Some(relay) = &tx.relay {
+            let bond = &tx.t_outputs[usize::from(relay.bond)]; // `Tx::decode` checked that it is there
+            let term = relay.until >= self.height.saturating_add(money::TERM);
+            check(relay.bonds(bond, money::BOND) && term, Reject::Relay)?;
+        }
         if tx.shielded() {
             check(self.anchors.contains(&tx.anchor), Reject::Anchor)?;
             check(proof_ok(Proved::Tx(tx, t_in)), Reject::Proof)?;
@@ -318,6 +346,10 @@ impl State {
             self.unspent.remove(outpoint);
         }
         self.unspent.extend(undo.t_spent);
+        for bond in &undo.r_made {
+            self.relays.remove(bond);
+        }
+        self.relays.extend(undo.r_spent);
     }
 
     /// Checks `block` against every rule and, only if all hold, applies it. `work` is the block's RandomX hash;
@@ -382,7 +414,9 @@ impl State {
         let rewards = block.coinbase.rewards.iter().map(|r| r.output.cm).collect();
         self.maturing.push_back((coinbase::matures_at(h.height), rewards));
         self.spent.extend(&spent);
+        let r_spent = t_spent.iter().filter_map(|at| Some((*at, self.relays.remove(at)?))).collect();
         let t_spent = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
+        let mut r_made = Vec::new();
         // The treasury's share, which no transaction makes (`coinbase::treasury`).
         let mut t_made: Vec<(Digest, u32)> = Vec::new();
         if let Some((at, coin)) = coinbase::treasury(h.height) {
@@ -392,6 +426,10 @@ impl State {
         for tx in &block.txs {
             let id = tx.id();
             t_made.extend((0u32..).zip(&tx.t_outputs).map(|(i, _)| (id, i)));
+            if let Some(relay) = &tx.relay {
+                r_made.push((id, u32::from(relay.bond)));
+                self.relays.insert((id, u32::from(relay.bond)), (relay.name, relay.until));
+            }
             self.unspent.extend((0u32..).zip(&tx.t_outputs).map(|(i, out)| ((id, i), (out.value, out.t_addr))));
         }
         self.anchors.push_back(tree.root());
@@ -408,6 +446,8 @@ impl State {
             spent,
             t_spent,
             t_made,
+            r_spent,
+            r_made,
         };
         self.height += 1;
         Ok(undo)
@@ -560,6 +600,7 @@ mod tests {
             t_outputs: vec![],
             fee,
             proof: vec![1],
+            relay: None,
         }
     }
 
@@ -729,6 +770,40 @@ mod tests {
         assert!(State::decode(&bytes[1..]).is_none() && State::decode(&[&bytes[..], &[0]].concat()).is_none());
         state.undo(Undo::decode(&undo.encode()).unwrap());
         assert!(state == before);
+    }
+
+    #[test]
+    fn a_relay_is_registered_by_its_bond_until_its_term_is_out() {
+        fn refused(state: &State, tx: Tx) -> Reject {
+            next(&mut state.clone(), vec![tx]).unwrap_err()
+        }
+        let mut state = State::default();
+        grow(&mut state, 50);
+        let (name, owner) = ([7; 32], keys::t_address(t_keys(0)));
+        let until = state.height() + money::TERM;
+        let bond = |until| keys::t_shared(&owner, &keys::relay_receiver(&name), until);
+        let register = |state: &State, value, until, t_addr| {
+            let relay = tx::Relay { bond: 0, name, owner, until };
+            Tx { relay: Some(relay), ..unshield(state, 1, vec![tx::TOutput { value, t_addr }], 1) }
+        };
+        assert_eq!(refused(&state, register(&state, money::BOND - 1, until, bond(until))), Reject::Relay, "small");
+        assert_eq!(refused(&state, register(&state, money::BOND, until - 1, bond(until - 1))), Reject::Relay, "short");
+        assert_eq!(refused(&state, register(&state, money::BOND, until, pays(0, 0).t_addr)), Reject::Relay, "free");
+        let tx = register(&state, money::BOND, until, bond(until));
+        let (id, before, b) = (tx.id(), state.clone(), block(&state, vec![tx]));
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        assert_eq!(state.relay(&id, 0), Some((name, money::BOND)));
+        assert_eq!(state.relays().collect::<Vec<_>>(), [((id, 0), name)]);
+        assert!(State::decode(&state.encode()) == Some(state.clone()));
+        let mut undone = state.clone();
+        undone.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(undone == before && undone.relay(&id, 0).is_none());
+        // A state saved before relays were registered reads back as one with none.
+        let old = before.encode();
+        assert!(State::decode(&old[..old.len() - 8]) == Some(before));
+        let left = until - state.height();
+        grow(&mut state, left);
+        assert_eq!(state.relay(&id, 0), None, "its term is out");
     }
 
     #[test]

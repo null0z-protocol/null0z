@@ -1,5 +1,5 @@
 //! The node program (spec: "Network", "Consensus"):
-//! `node <directory> <address to listen on> [--tor <proxy>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]...`.
+//! `node <directory> <address to listen on> [--tor <proxy>] [--relay <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With `--mine` it mines too, paying the address whose text is in the file (`wallet address`
@@ -10,7 +10,9 @@
 //! theirs (`docs/block.md`): every core for about 16 seconds a payment, and gigabytes of memory; and a node that keeps
 //! every block merges the old ones and deletes their proofs. With `--tor` every link it makes goes by the SOCKS5 proxy
 //! at that address, Tor's, and a peer may be named by an onion address. With `--mergers` the merging is done by the
-//! machines at those addresses, each running `merger`, a job each at a time. A shielded transaction is taken if its
+//! machines at those addresses, each running `merger`, a job each at a time. With `--relay` it is a relay at that
+//! place, its address on the internet: once a bond for its name is on the chain (`wallet relay-bond`), it says so
+//! to the network every ten minutes and links to every other relay, and wallets send payments by it. A shielded transaction is taken if its
 //! spend proof checks (`proof::checks`): the whole spend, its signature included.
 
 use keys::Address;
@@ -29,13 +31,16 @@ fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
     let (Some(dir), Some(at)) = (args.next(), args.next()) else {
         eprintln!(
-            "usage: node <directory> <address to listen on> [--tor <proxy>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]..."
+            "usage: node <directory> <address to listen on> [--tor <proxy>] [--relay <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]..."
         );
         return Err(ErrorKind::InvalidInput.into());
     };
     let mut rest: Vec<String> = args.collect();
     // Tor's proxy, if every link is to go by it.
     let tor = rest.first().is_some_and(|flag| flag == "--tor").then(|| rest.drain(..2).nth(1)).flatten();
+    let relay = rest.first().is_some_and(|flag| flag == "--relay").then(|| rest.drain(..2).nth(1)).flatten();
+    let relay: Option<std::net::SocketAddr> =
+        relay.map(|place| place.parse().map_err(|_| ErrorKind::InvalidInput)).transpose()?;
     let mut flag = |flag: &str| rest.first().is_some_and(|first| first == flag).then(|| rest.remove(0)).is_some();
     let (archive, merging) = (flag("--archive"), flag("--merge"));
     // The machines that merge for this one, if any: each does one job at a time.
@@ -53,7 +58,7 @@ fn main() -> io::Result<()> {
         None => None,
     };
     let work = randomx::work();
-    let node = Node::open(Path::new(&dir), archive, &work, proof::proves)?.through(tor.clone());
+    let node = Node::open(Path::new(&dir), archive, &work, proof::proves)?.through(tor.clone()).relaying(relay);
     let (free, freed, me) = (Mutex::new(mergers.clone()), Condvar::new(), node::identity(Path::new(&dir))?);
     let ask = |job: &[u8]| ask(&free, &freed, &me, job);
     let merge = |paid: &[tx::Paid<'_>]| {
@@ -71,6 +76,9 @@ fn main() -> io::Result<()> {
     about("LISTEN", &tor.map_or_else(|| at.clone(), |tor| format!("{at}, every link by the proxy at {tor}")));
     about("NAME", &node.name());
     about("", "a peer named as <address>=<name> must be this node");
+    if let Some(place) = relay {
+        about("RELAY", &format!("at {place}, once a bond for the name is on the chain"));
+    }
     for peer in peers {
         about("PEER", peer);
     }
@@ -239,9 +247,9 @@ fn status(text: String) {
 /// The status line as it was last written.
 static STATUS: Mutex<String> = Mutex::new(String::new());
 
-/// A bar of `CELLS` cells, as many of them full as `part` is of `whole`.
-fn bar(part: u64, whole: u64) -> String {
-    let full = usize::try_from(part.saturating_mul(CELLS as u64) / whole.max(1)).map_or(CELLS, |full| full.min(CELLS));
+/// A bar of `CELLS` cells, as many of them full as `percent` says.
+fn bar(percent: u64) -> String {
+    let full = usize::try_from(percent.saturating_mul(CELLS as u64) / 100).map_or(CELLS, |full| full.min(CELLS));
     format!("\x1b[32m{}\x1b[90m{}\x1b[0m", "\u{2588}".repeat(full), "\u{2591}".repeat(CELLS - full))
 }
 
@@ -285,8 +293,9 @@ fn about(name: &str, text: &str) {
 
 /// Says where the chain is each time it has a new last block, and once a minute how fast the node mines: over
 /// the last ten seconds, the minute and the quarter of an hour (none before that long has passed), and the most
-/// it reached. On a terminal the last line is the status, written each second: the speed, the chain, and how much
-/// of the work a block takes on average has been done since the last one.
+/// it reached. On a terminal the last line is the status, written each second: the speed, the chain, and the
+/// chance that the tries since the last block would have found one. Finding a block is luck, so a share of the
+/// average work would pass 100% on every slow block; the chance, `1 - e^(-tries / difficulty)`, never does.
 fn report(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     tried: &AtomicU64,
@@ -320,11 +329,15 @@ fn report(
                 &format!("height {height}, difficulty {difficulty}{alone}, {waiting} tx waiting, {peers} peers"),
             );
         }
+        // In whole percent, 99 at the most: the chance is never certain.
+        let blocks = u32::try_from(since.saturating_mul(1_000) / difficulty.max(1)).unwrap_or(u32::MAX);
+        let chance = 100.0 * (1.0 - (-f64::from(blocks) / 1_000.0).exp());
+        let odds = (1..=99_u32).take_while(|percent| f64::from(*percent) <= chance).count() as u64;
         status(format!(
-            " \x1b[1;35m{now} H/s\x1b[0m | height {height} | difficulty {difficulty} | work {} {}% | {peers} peers | \
+            " \x1b[1;35m{now} H/s\x1b[0m | height {height} | difficulty {difficulty} | odds {} {}% | {peers} peers | \
              {waiting} tx | {} found",
-            bar(since, difficulty),
-            since.saturating_mul(100) / difficulty.max(1),
+            bar(odds),
+            odds,
             found.load(Relaxed)
         ));
         if second == RATE.as_secs() {

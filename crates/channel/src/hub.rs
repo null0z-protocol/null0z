@@ -290,6 +290,8 @@ pub struct Hub {
     /// over the link, at once if the chain showed it. Not kept over a restart, after which a channel is closed
     /// `LEAST` blocks before the hold ends.
     pub urgent: HashMap<Id, u64>,
+    /// The height at which each paying channel near its end was last to be closed. Not kept over a restart.
+    pub closing: HashMap<Id, u64>,
 }
 
 impl Hub {
@@ -410,8 +412,18 @@ impl Hub {
                 let due = self.urgent.get(id).is_some_and(|from| height >= *from);
                 let short = |held: &&Held| due || height.saturating_add(LEAST) >= held.height;
                 let close = owed.filter(|held| height + 1 < held.height).any(|held| short(&held));
-                acts.extend(close.then_some(Act::Close(*id)));
+                // What the hub was paid is the payer's again from the channel's height: it is closed while there
+                // is time, and asked again every `GRACE` blocks, since a close with no hold does not show here.
+                let near = height < side.channel.height && height.saturating_add(LEAST) >= side.channel.height;
+                let ending = side.last.is_some() && near;
+                let asked = self.closing.get(id).is_some_and(|asked| height < asked.saturating_add(GRACE));
+                if ending && !close && !asked {
+                    self.closing.insert(*id, height);
+                }
+                acts.extend((close || ending && !asked).then_some(Act::Close(*id)));
             }
+            // From that height the channel is over, whoever closed it.
+            side.closed |= height >= side.channel.height;
         }
         for (id, side) in &mut self.outs {
             let on_chain: Vec<Held> = side
@@ -447,6 +459,7 @@ impl Hub {
         if paying {
             self.ins.remove(&id);
             self.urgent.remove(&id);
+            self.closing.remove(&id);
         } else {
             self.outs.remove(&id);
         }
@@ -593,6 +606,21 @@ mod tests {
         assert_eq!(hub.due(passed.height, |at| *at == passed_at), [Act::Back(to, passed)]);
         assert_eq!(hub.done(passed.height, |at| *at == passed_at), []);
         assert_eq!(hub.done(passed.height, |_| false), [(false, to)]);
+    }
+
+    #[test]
+    fn a_channel_that_paid_is_closed_before_its_payer_can_take_it_back() {
+        let (mut hub, [alice, ..], [from, _]) = hub();
+        let ends = hub.ins[&from].channel.height;
+        assert_eq!(hub.due(ends - LEAST, |_| false), [], "nothing was paid in it");
+        hub.ins.get_mut(&from).unwrap().last = Some(word(&hub, &alice, from, 70_000, &[]));
+        assert_eq!(hub.due(ends - LEAST - 1, |_| false), []);
+        assert_eq!(hub.due(ends - LEAST, |_| false), [Act::Close(from)]);
+        assert_eq!(hub.due(ends - LEAST + 1, |_| false), [], "asked a little while ago");
+        assert_eq!(hub.due(ends - LEAST + GRACE, |_| false), [Act::Close(from)], "again, should it not be mined");
+        assert_eq!(hub.done(ends - 1, |_| false), []);
+        assert_eq!(hub.due(ends, |_| false), [], "over: the payer may have taken the coins back");
+        assert_eq!(hub.done(ends, |_| false), [(true, from)]);
     }
 
     #[test]

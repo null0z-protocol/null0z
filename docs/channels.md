@@ -174,6 +174,17 @@ hold ending at 185 it sent the close, two looks later the claim, and had its 0.5
 two cases are tested as rules, not run live. With the hub reading the height from the chain it follows, a
 payment takes 2.6 s.
 
+A channel that paid the hub is closed before its height (2026-12-11). From that height the payer alone can
+spend the channel's coins, the hub's part with them, and until this day nothing made the hub close in
+time: a hub that had passed payments on for the whole life of a channel would have lost all it was paid
+in it. Now `Hub::due` asks for the close `LEAST` (24) blocks before the channel's height if anything was
+paid in it, and again every `GRACE` blocks until that height, since a close with no hold in it does not
+show among the addresses the hub watches. At the height the channel is over for the hub, whoever closed
+it. The one a hub pays is in the same place towards the hub and must close its own channel before that
+channel's height: `hub-receive` does not do this, so it is the person's to do with `channel-close`.
+Run on the test network: a channel of 200 blocks ending at 346 paid the hub 1.01; at block 324 the hub
+sent the close, had its 1.01 in the open by 330, and forgot the channel at 346.
+
 ## Both ways, and through a hub
 
 - Both ways: two channels, one in each direction. When one runs dry it is closed and opened again. A channel that

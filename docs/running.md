@@ -25,6 +25,11 @@ The first `wallet` cannot check itself; check it with one you built from the sou
 key's words signs with `wallet release-sign node wallet < release.words`, and `wallet release-key` prints the
 key's public text.
 
+`release.cmd` makes the public test network's release for Windows under `target\release-public`: the three
+programs, `Null0z.cmd` (one click, nothing to build: it runs `start data 18445`), the file `peers` naming the
+nodes to join first (`release\peers`, one a line, each as `<address>=<name>`) and a note, as a folder and a zip.
+Sign the three programs in the folder before the zip is given out.
+
 ## One click
 
 Double-click `start.cmd`. The first time it builds the programs (which needs Rust, a C compiler and CMake; after
@@ -94,6 +99,69 @@ anyone who reaches it. A machine that merges should be built for its own process
 `cargo build --release --config .cargo/native.toml --target-dir target/native -p node`: on a processor with
 512-bit instructions a merge job then takes 10 s, not 14 s. Programs built so run only on processors like the
 one they were built on; the merges they make are the same.
+
+## A node on a Linux server
+
+A first node at a known address is what others name to join the network. It does not mine: hosts forbid
+mining on rented servers, and a node that only checks and passes on blocks and payments needs little. 4 cores,
+8 GB of memory and 100 GB of fast disk are enough for a test network. These steps are written for Ubuntu 24.04
+and the public test network; they had not been run on Linux when this was written (2026-12-11), so the first
+run is the test.
+
+The processor must show three instructions to the server. This prints `aes`, `avx2` and `pclmulqdq`:
+
+```
+grep -o -w 'avx2\|aes\|pclmulqdq' /proc/cpuinfo | sort -u
+```
+
+If one is missing the programs stop with "illegal instruction". Remove the last two lines of
+`.cargo/config.toml` (the `x86_64` section) and build again: everything works, and proofs are checked and made
+several times slower.
+
+The compiler, CMake and Rust (the version is taken from `rust-toolchain.toml`), then the programs:
+
+```
+sudo apt update && sudo apt install -y build-essential cmake git curl
+curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
+. "$HOME/.cargo/env"
+git clone https://github.com/null0z-protocol/null0z.git && cd null0z
+cargo build --release --locked --features public-test-network -p node -p wallet --target-dir target/public-test
+```
+
+Run it under a user of its own, started again if it stops, as the file `/etc/systemd/system/null0z.service`:
+
+```
+[Unit]
+Description=Null0z node (public test network)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=null0z
+ExecStart=/home/null0z/null0z/target/public-test/release/node /home/null0z/chain 0.0.0.0:18445
+Restart=always
+RestartSec=10
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/home/null0z/chain
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target
+```
+
+```
+sudo systemctl enable --now null0z
+journalctl -u null0z -f
+```
+
+Open port 18445 for TCP in the host's firewall and the server's (`sudo ufw allow 18445/tcp`). The log's third
+line gives the node's name, 64 hex digits kept in the file `identity` of its directory. Others join with the
+address and the name, so that nothing standing in the server's place is taken for it:
+
+```
+node chain 0.0.0.0:18445 --mine my.addr 203.0.113.7:18445=<name>
+```
 
 ## Over Tor
 

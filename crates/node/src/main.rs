@@ -130,11 +130,8 @@ const AGAIN: Duration = Duration::from_secs(30);
 /// How often a mining node says how fast it mines.
 const RATE: Duration = Duration::from_secs(10);
 /// Said of the chain on a test network.
-const NOTICE: &str = if cfg!(any(feature = "test-network", feature = "public-test-network")) {
-    ", testnet"
-} else {
-    ""
-};
+const NOTICE: &str =
+    if cfg!(any(feature = "test-network", feature = "public-test-network")) { ", testnet" } else { "" };
 /// The colour each kind of line has on a terminal, as the number of its escape sequence.
 #[rustfmt::skip]
 const COLOURS: [(&str, u8); 4] = [

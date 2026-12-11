@@ -35,6 +35,11 @@ pub const NAMED: usize = 32;
 /// A node's address on the wire: 16 bytes, an IPv4 address written as IPv6 writes one, then the port.
 const NODE: usize = 18;
 
+/// Bytes of a node's identity key, an ML-DSA-87 key.
+pub const AM_KEY: usize = 2592;
+/// Bytes of its signature.
+pub const AM_SIGNATURE: usize = 4627;
+
 /// A message between two nodes.
 pub enum Message {
     /// Asks for the headers of the receiver's active chain after the first of these blocks that is on it, or from
@@ -89,6 +94,10 @@ pub enum Message {
     At(u16, u64),
     /// Nodes that take connections, for the receiver to join: at least one, at most `NAMED`.
     Peers(Vec<SocketAddr>),
+    /// Who the sender is: its identity key and that key's signature over the name of the link this comes by
+    /// (`link::Seal::name`). The first thing a node says on a link; one that pinned the peer's name ends the
+    /// link if this is not that node's.
+    Am(Box<[u8; AM_KEY]>, Box<[u8; AM_SIGNATURE]>),
 }
 
 impl Message {
@@ -120,6 +129,7 @@ impl Message {
                 (21, id.iter().copied().chain(proofs.iter().flat_map(sized)).collect())
             }
             Message::GetRoutes => (16, vec![]),
+            Message::Am(key, signature) => (22, [&key[..], &signature[..]].concat()),
             Message::Routes(keys) => (17, keys.concat()),
             Message::Packet(packet) => (18, packet.clone()),
             Message::Paths(ways) => {
@@ -185,6 +195,10 @@ impl Message {
                 (rest.is_empty() && (1..=PLACES).contains(&proofs.len())).then_some(Message::Proofs(*id, proofs))?
             }
             16 if body.is_empty() => Message::GetRoutes,
+            22 => {
+                let (key, signature) = body.split_first_chunk()?;
+                Message::Am(Box::new(*key), Box::new(signature.try_into().ok()?))
+            }
             17 if keys.1.is_empty() && (1..=ROUTES).contains(&keys.0.len()) => Message::Routes(keys.0.to_vec()),
             18 if route::SIZES.contains(&body.len()) => Message::Packet(body.to_vec()),
             19 => {
@@ -367,7 +381,7 @@ impl Peer {
             }
             // A tip that is known, or will show when the headers are next asked for.
             // Or what is no part of the conversation about the chain.
-            (Message::Tip(_) | Message::Quiet | Message::At(..) | Message::Peers(_), _) => Ok(None),
+            (Message::Tip(_) | Message::Quiet | Message::At(..) | Message::Peers(_) | Message::Am(..), _) => Ok(None),
             (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
             (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
                 let mut at = *from;
@@ -730,6 +744,7 @@ mod tests {
             Message::Missing(id),
             Message::Tx(Box::new(tx), 7),
             Message::At(18_444, 7),
+            Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE])),
             Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),
         ];
         for message in messages {

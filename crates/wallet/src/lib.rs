@@ -601,6 +601,14 @@ impl<S: Read + Write> Node<S> {
     /// If the stream fails, as it does when the node drops the sender of a transaction no honest wallet makes.
     pub fn send(&mut self, tx: Tx, randomness: [u8; 32]) -> io::Result<()> {
         let nonce = mempool::stamp(&tx);
+        self.stamped(tx, nonce, randomness)
+    }
+
+    /// As [`Node::send`], with the stamp found already: finding it takes seconds, in which a link says nothing.
+    ///
+    /// # Errors
+    /// As for [`Node::send`].
+    pub fn stamped(&mut self, tx: Tx, nonce: u64, randomness: [u8; 32]) -> io::Result<()> {
         let stem = Message::Stem(Box::new(tx), nonce).encode();
         // Wrapped for the node, one of its peers and one of that peer's peers, as far as the node names them
         // (`crates/route`): the node hands on what it cannot read, and the last reads a transaction it cannot

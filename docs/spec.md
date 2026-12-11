@@ -906,8 +906,11 @@ point). Provisional. What can be traced depends on where the fault was:
   checks is one and answers with a secret sealed to it (1,568 B). `hash(link, secret, key, sealed secret)` is
   two AES-256 keys, one for each direction. A message is its sealed length as a `u32`, then the message under
   AES-256-GCM with the count of earlier messages as the nonce (16 B added), at most a block and one byte. A
-  message changed, dropped, repeated, moved or sent back does not open, and the link is over. Not built:
-  pinned identities, and padding (the lengths show).
+  message changed, dropped, repeated, moved or sent back does not open, and the link is over. Pinned
+  identities (2026-12-11): a node holds an ML-DSA-87 key, its name is the first half of that key's hash, and
+  the first message on a link is the key and its signature over the link's name under the context
+  `coin-node`; a node told a peer's name with its place ends the link if what answers is not that node.
+  Not built: padding (the lengths show).
 - Where a payment came from, hidden in two layers that fail differently (2026-12-10).
   - **Dandelion++, built** (`Message::Stem`, `Node::stemmed`). A wallet's transaction goes to its node on a
     first leg; the node takes it into its mempool, tells no one it holds it, and hands it to one peer it
@@ -1345,6 +1348,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-09 | The binary prover hides by a free random word beside every circuit word inside the witness, the side set by the word's top index bit, and a mask region of 2,048 words (`zero-knowledge-binary.md`; provisional, chosen without the owner) | A pad outside the circuit left the lincheck and the opened cells showing the witness. Measured on small instances: nothing outside in any section, under three conditions (first fold of 4 or more, instances of 8 leaves or more, three random words a mask word). Not proven, not reviewed. Cost: 75 to 80 KiB and twice the proving time |
 | 2026-12-10 | The shadow commitment is in the coin's own crates: `owner2` in every address, `cm2` in every output, on the wire, in the ID, in the coinbase and in the proof's statement; a note whose `cm2` is not to the receiver's `owner2` is not received (provisional, chosen without the owner) | It cannot be added after genesis: a note made without `cm2` has no second chain. It voids every earlier address, transaction and test chain |
 | 2026-12-10 | Proofs have a limit of their own beside the block, 128 MB, and no longer count in the 20 MB (provisional, chosen without the owner, who called 32 and then 16 merging computers for 300 payments a block unacceptable) | Checking 300 proofs takes one computer 19 s; merging them takes one computer 50 minutes. The merge is taken off the block's time and left to archive nodes |
+| 2026-12-11 | A node says who it is first on every link (`Message::Am`); a peer is pinned by naming it as `<address>=<name>` (provisional) | The spec's pinned identities, for an operator's own nodes and the first nodes a release names: without them one in the middle of a link reads and changes everything |
 | 2026-12-11 | A link has a name, the hash of the key and the sealed secret that opened it; a hub and those it pays sign it with their channel keys under the context `coin-link` (provisional) | The link stopped one who listens, not one in the middle: anyone could wait at a hub on another's channel and take its holds, or stand in for the hub. A name signed by the address a channel names ends both |
 | 2026-12-11 | A channel carries up to eight holds at once: a payer's word is the total and the list of holds (provisional, wallet rules) | One payment not answered took the whole channel until its height; now it takes one place of eight |
 | 2026-12-11 | A close that carries a hold, and the claim of it, pay the fee floor and a 128th of what is held; the hub closes 6 blocks after a secret its payer does not answer; the one paid claims by itself (provisional, wallet rules, not the chain's) | A claim is good only below its height. Paying for its size more than a block's transparent room is worth makes each block of delay cost more than the hold; closing early leaves the whole hold to claim in |

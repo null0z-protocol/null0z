@@ -125,6 +125,10 @@ pub struct Node<W, P> {
     /// The proofs checked for relay in the minute that began at the first number: all, and those for peers that
     /// came to this node. Locked alone.
     proofs: Mutex<(u64, u32, u32)>,
+    /// Who it is to its peers, from the seed in the file `identity` of its directory, made the first time.
+    identity: keys::Identity,
+    /// The names of the nodes it expects at the places it was told to connect to with one. Locked alone.
+    pins: Mutex<Vec<(SocketAddr, [u8; 32])>>,
 }
 
 /// A peer, its key for packets, and its peers' such keys.
@@ -161,9 +165,17 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
         let (pool, peers, asked, merged, old, stem, routes, packets, proofs) = Default::default();
         let later = Mutex::default();
-        let (seed, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
+        let (lot, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
         let tor = None;
+        let seed = dir.join("identity");
+        if !seed.exists() {
+            std::fs::write(&seed, *random::<32>()?)?;
+        }
+        let seed = Zeroizing::new(<[u8; 32]>::try_from(std::fs::read(&seed)?).map_err(|_| ErrorKind::InvalidData)?);
+        let (identity, pins) = (keys::Identity::new(*seed), Mutex::default());
         Ok(Node {
+            identity,
+            pins,
             forks,
             pool,
             peers,
@@ -178,7 +190,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             old,
             tor,
             stem,
-            seed,
+            seed: lot,
             route,
             routes,
             packets,
@@ -205,6 +217,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         };
         let at = if self.tor.is_some() { stream.local_addr()? } else { stream.peer_addr()? };
         Ok((stream, at))
+    }
+
+    /// The node's name: what another node's operator puts after a `=` behind this node's address to be sure
+    /// its node talks to this one and no other.
+    #[must_use]
+    pub fn name(&self) -> String {
+        keys::node_name(self.identity.key()).iter().fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"))
     }
 
     /// The number of blocks in the active chain.
@@ -278,12 +297,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         });
     }
 
-    /// Connects to the node at `to` and talks to it until the link ends. Returns why it ended.
+    /// Connects to the node at `to` and talks to it until the link ends. Returns why it ended. After the place
+    /// may come `=` and the name of the node expected there, in hex: the link ends at once if the node that
+    /// answers does not show it is that one.
     pub fn connect(&self, to: &str) -> io::Error {
+        let (to, name) = to.split_once('=').map_or((to, None), |(to, name)| (to, Some(name)));
+        let unhex = |name: &str| {
+            let byte = |i: usize| u8::from_str_radix(name.get(2 * i..2 * i + 2)?, 16).ok();
+            (name.len() == 64).then(|| (0..32).map(byte).collect::<Option<Vec<u8>>>())?.and_then(|b| b.try_into().ok())
+        };
+        let Some(name): Option<Option<[u8; 32]>> = name.map_or(Some(None), |name| unhex(name).map(Some)) else {
+            return ErrorKind::InvalidInput.into();
+        };
         let (stream, at) = match self.dial(to) {
             Ok(joined) => joined,
             Err(e) => return e,
         };
+        let mut pins = lock(&self.pins);
+        pins.retain(|(pinned, _)| *pinned != at);
+        pins.extend(name.map(|name| (at, name)));
+        drop(pins);
         lock(&self.book).linked.push((at, at));
         let end = self.talk(stream, at, true);
         lock(&self.book).linked.retain(|(peer, _)| *peer != at);
@@ -635,6 +668,18 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         } else {
             link::accept(stream, std::array::from_fn(|i| randomness[i]))?
         };
+        // Each end says who it is before anything else; one whose name was given with its place must be that one.
+        let (mut seal, mut open) = (seal, open);
+        let signature = self.identity.sign(seal.name(), *random()?);
+        seal.send(stream, &Message::Am(Box::new(*self.identity.key()), Box::new(signature)).encode())?;
+        let pinned = lock(&self.pins).iter().find(|(pinned, _)| *pinned == at).map(|(_, name)| *name);
+        if let Some(name) = pinned.filter(|_| connected) {
+            let shown = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
+            let Message::Am(key, signature) = shown else { return Err(ErrorKind::PermissionDenied.into()) };
+            if keys::node_name(&key) != name || !keys::node_verify(&key, seal.name(), &signature) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+        }
         stream.set_read_timeout(Some(SILENT))?;
         let (peer, ask) = Peer::new(&lock(&self.forks));
         let mut peers = lock(&self.peers);
@@ -1193,7 +1238,9 @@ mod tests {
         };
         let (tx, witness) = wallet::spend(&[9; 32], pay, ledger.anchor(), ledger.end.height, [2; 32]).unwrap();
         let tx = wallet::prove(tx, 0, &witness);
-        link(a_at).send(tx, [8; 32]).unwrap();
+        // Stamped before the link is made: a stamp can take longer than a test's node waits for a silent peer.
+        let nonce = mempool::stamp(&tx);
+        link(a_at).stamped(tx, nonce, [8; 32]).unwrap();
         until(|| lock(&b.pool).template(tx::BLOCK, tx::PROOFS).len() == 1);
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
 
@@ -1343,10 +1390,29 @@ mod tests {
     }
 
     #[test]
+    fn a_node_named_with_its_place_must_be_that_node() {
+        let ((a, _), (b, b_at), (c, _)) = (node("pin-a", &[]), node("pin-b", &[]), node("pin-c", &[]));
+        assert_ne!(b.name(), c.name());
+        // Another node's name: the link ends before anything is said by it.
+        let wrong = a.connect(&format!("{b_at}={}", c.name()));
+        assert!(wrong.kind() == ErrorKind::PermissionDenied && lock(&a.peers).is_empty());
+        assert_eq!(a.connect(&format!("{b_at}=zz")).kind(), ErrorKind::InvalidInput, "not a name");
+        let (joining, to) = (a.clone(), format!("{b_at}={}", b.name()));
+        thread::spawn(move || joining.connect(&to));
+        until(|| lock(&a.peers).len() == 1 && lock(&b.peers).len() == 1);
+        // The name is the same when the node starts again: it comes from the seed in its directory.
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-pin-b", std::process::id()));
+        let (work, proof_ok): (Work, ProofOk) = (|_, _| [0; 32], |_| true);
+        let again: Test = Node::open(&dir, false, work, proof_ok).unwrap();
+        assert_eq!(again.name(), b.name());
+    }
+
+    #[test]
     fn a_peer_that_talks_nonsense_is_dropped() {
         let (node, at) = node("nonsense", &[]);
         let mut stream = TcpStream::connect(at).unwrap();
         let (mut seal, mut open) = link::connect(&mut stream, [7; 64]).unwrap();
+        assert_eq!(open.receive(&mut stream).unwrap()[0], 22, "it says who it is");
         assert_eq!(open.receive(&mut stream).unwrap()[0], 0, "it asks for headers");
         assert_eq!(open.receive(&mut stream).unwrap()[0], 17, "and says its key for paths");
         seal.send(&mut stream, &[9]).unwrap();

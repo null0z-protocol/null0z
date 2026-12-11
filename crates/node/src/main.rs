@@ -71,6 +71,7 @@ fn main() -> io::Result<()> {
             tor.map_or_else(String::new, |tor| format!(", every link by the proxy at {tor}"))
         ),
     );
+    say("net", &format!("this node is {0}: a peer named as <address>={0} must be this one", node.name()));
     if file.is_some() {
         say("miner", &format!("threads: {threads}, RandomX in light mode, 256 MB for each after the first"));
     }

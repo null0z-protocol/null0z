@@ -282,8 +282,51 @@ pub fn link_verify(ml_dsa: &[u8; T_KEY], name: &Digest, signature: &[u8; T_SIGNA
     verify_as(LINK_CONTEXT, ml_dsa, name, signature)
 }
 
+/// The context of a node's signature over a link's name.
+const NODE_CONTEXT: &[u8] = b"coin-node";
+
+/// A node's identity: the ML-DSA-87 key pair it signs the names of its links with, so that a peer who knows
+/// its name knows it is the one at the other end. It holds no coins.
+pub struct Identity(MLDSA87KeyPair);
+
+impl Identity {
+    /// The identity made from `seed`, which is the node's to keep secret.
+    #[must_use]
+    pub fn new(seed: [u8; 32]) -> Identity {
+        Identity(ml_dsa_87::generate_key_pair(seed))
+    }
+
+    /// The key a peer checks the node's signatures with.
+    #[must_use]
+    pub fn key(&self) -> &[u8; T_KEY] {
+        self.0.verification_key.as_ref()
+    }
+
+    /// Signs a link's `name`. `randomness` must be fresh.
+    #[must_use]
+    pub fn sign(&self, name: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+        signed(NODE_CONTEXT, &self.0, name, randomness)
+    }
+}
+
+/// A node's name: the first half of the hash of its identity key. What an operator gives out and a peer pins.
+#[must_use]
+pub fn node_name(key: &[u8; T_KEY]) -> [u8; 32] {
+    std::array::from_fn(|i| hash(Tag::Name, &[key])[i])
+}
+
+/// Whether `signature` is the node's with identity `key` over the link's `name`.
+#[must_use]
+pub fn node_verify(key: &[u8; T_KEY], name: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(NODE_CONTEXT, key, name, signature)
+}
+
 fn sign_as(context: &[u8], keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
-    let signature = ml_dsa_87::sign(&keys.ml_dsa.signing_key, id, context, randomness);
+    signed(context, &keys.ml_dsa, id, randomness)
+}
+
+fn signed(context: &[u8], pair: &MLDSA87KeyPair, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+    let signature = ml_dsa_87::sign(&pair.signing_key, id, context, randomness);
     *signature.expect("signing fails only on a context over 255 bytes").as_ref()
 }
 

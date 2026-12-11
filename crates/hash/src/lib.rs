@@ -53,6 +53,7 @@ pub enum Tag {
     /// The keys of a link between two nodes, from the ML-KEM shared secret.
     Link,
     /// A link's name, from what its two ends sent to open it: what an end signs to show the other who it is.
+    /// And a node's, from its identity key: what a peer pins.
     Name,
     /// A node's name on a path, and the keys of a layer wrapped for it (`crates/route`).
     Route,

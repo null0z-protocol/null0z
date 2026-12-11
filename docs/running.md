@@ -86,6 +86,10 @@ wallet --tor 127.0.0.1:9050 balance my.store abcdefgh.onion:18444 < my.words
   makes then goes by the proxy. A peer or node may be named by an onion address or an ordinary one; the name
   is handed to Tor, never looked up on your machine. If the proxy is not running the link fails: nothing is
   sent outside Tor.
+- A node has a name, 64 hex digits it prints when it starts and keeps for good (the file `identity` in its
+  directory holds the secret behind it: keep it private). To be sure your node talks to one node and no
+  other, name that peer with its name after its address: `192.168.1.20:18444=5c06...a93a`. The link ends at
+  once if what answers there is not that node.
 - A node behind Tor tells no peer where it listens and records no place for a peer.
 - To take connections, make an onion service in Tor's `torrc` and listen only on this machine:
 

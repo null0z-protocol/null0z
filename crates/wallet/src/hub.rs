@@ -82,7 +82,7 @@ fn serve(dir: &str, at: &str, node: &str, fee: u64) -> io::Result<()> {
     }
     println!("{} channels pay this hub and it pays in {}; the fee is {}", hub.ins.len(), hub.outs.len(), coins(fee));
     let mut chain = Ledger::new(Viewer::new(&[0; 32], 0));
-    chain.t_addrs = hub.ins.values().chain(hub.outs.values()).filter_map(holding).collect();
+    chain.t_addrs = hub.ins.values().chain(hub.outs.values()).flat_map(holdings).collect();
     let (listening, paying, node) = (Mutex::default(), Mutex::default(), node.to_string());
     let shared =
         Arc::new(Shared { seed, dir, node, hub: Mutex::new(hub), chain: Mutex::new(chain), listening, paying });
@@ -135,12 +135,17 @@ fn look(shared: &Shared, sent: &mut HashSet<(bool, Id)>) -> io::Result<()> {
             }
         }
     }
+    for (paying, id) in hub.expire(chain.end.height) {
+        let (kind, side) = if paying { ("in", &hub.ins[&id]) } else { ("out", &hub.outs[&id]) };
+        println!("a hold in {} ran out with no secret: the channel passes payments again", name(kind, &id));
+        keep(&shared.dir, kind, side, None)?;
+    }
     let acts = hub.due(chain.end.height, there);
     let owed: HashSet<(bool, Id)> = acts
         .iter()
         .filter_map(|act| match act {
             Act::Claim(from) => Some((true, *from)),
-            Act::Back(to) => Some((false, *to)),
+            Act::Back(to, _) => Some((false, *to)),
             Act::Close(_) => None,
         })
         .collect();
@@ -151,44 +156,49 @@ fn look(shared: &Shared, sent: &mut HashSet<(bool, Id)>) -> io::Result<()> {
         if *paying { hub.retire(*id) } else { drop(hub.outs.remove(id)) }
     }
     *sent = owed;
+    let own = |t_addr: TAddr| own(&shared.seed, &t_addr);
     for act in acts {
-        let (Act::Close(id) | Act::Claim(id) | Act::Back(id)) = act;
-        let side = if matches!(act, Act::Back(_)) { hub.outs.get(&id) } else { hub.ins.get(&id) };
-        let Some((side, waits)) = side.and_then(|side| Some((side, side.waits.as_ref()?))) else { continue };
-        let Some(on) = waits.held else { continue };
-        let channel = &side.channel;
-        let own = |t_addr| own(&shared.seed, t_addr);
-        let tx = match act {
-            Act::Close(_) => {
-                channel.closed(waits.total, Some(&on), *waits.signature, &own(&channel.receiver)?, *random()?)
+        let waiting =
+            |id| hub.ins.get(&id).and_then(|side| Some((side, side.waits.as_ref()?, side.waits.as_ref()?.held?)));
+        let (what, file, tx) = match act {
+            Act::Close(id) => {
+                let Some((Side { channel, .. }, waits, on)) = waiting(id) else { continue };
+                let keys = own(channel.receiver)?;
+                (
+                    "the close of",
+                    name("in", &id),
+                    channel.closed(waits.total, Some(&on), *waits.signature, &keys, *random()?),
+                )
             }
-            Act::Claim(_) => {
-                let Some(secret) = side.secret else { continue };
-                channel.claim(waits.total, &on, secret, &own(&channel.receiver)?, *random()?)
+            Act::Claim(id) => {
+                let Some((Side { channel, secret: Some(secret), .. }, waits, on)) = waiting(id) else { continue };
+                let tx = channel.claim(waits.total, &on, *secret, &own(channel.receiver)?, *random()?);
+                ("the claim of what is held in", name("in", &id), tx)
             }
-            Act::Back(_) => channel.back(waits.total, &on, &own(&channel.payer())?, *random()?),
+            Act::Back(id, on) => {
+                let Some(side) = hub.outs.get(&id) else { continue };
+                let Some(stale) = side.stale.iter().find(|stale| stale.held == Some(on)) else { continue };
+                let tx = side.channel.back(stale.total, &on, &own(side.channel.payer())?, *random()?);
+                ("the taking back of what was held in", name("out", &id), tx)
+            }
         };
-        let (what, kind) = match act {
-            Act::Close(_) => ("the close of", "in"),
-            Act::Claim(_) => ("the claim of what is held in", "in"),
-            Act::Back(_) => ("the taking back of what is held in", "out"),
-        };
-        println!("sending the chain {what} {} at block {}", name(kind, &id), chain.end.height);
+        println!("sending the chain {what} {file} at block {}", chain.end.height);
         // A node closes the link on one it has already: it is sent again at the next look if still owed.
         let _ = connect(&shared.node)?.send(tx.ok_or(ErrorKind::InvalidInput)?, *random()?);
     }
     Ok(())
 }
 
-/// The address a channel's waiting hold would be put at by a close.
-fn holding(side: &Side) -> Option<TAddr> {
-    Some(side.channel.holding(&side.waits.as_ref()?.held?))
+/// The addresses a close would put a channel's holds at: the one that waits and those that ran out.
+fn holdings(side: &Side) -> impl Iterator<Item = TAddr> {
+    let holds = side.waits.iter().chain(&side.stale).filter_map(|payment| payment.held);
+    holds.map(|held| side.channel.holding(&held))
 }
 
 /// Sets aside the files of a channel that is closed.
 fn retire(dir: &Path, kind: &str, id: &Id) {
     let file = dir.join(name(kind, id));
-    for ext in ["channel", "pay", "held", "secret", "to"] {
+    for ext in ["channel", "pay", "held", "secret", "to", "stale"] {
         let _ = std::fs::rename(
             file.with_extension(ext),
             dir.join(format!("closed-{}", name(kind, id))).with_extension(ext),
@@ -293,7 +303,7 @@ fn pass(shared: &Shared, from: Id, to: Id, payment: Payment, payer: &Line) -> io
         Ok(on) => on,
         Err(why) => return Ok(Err(why)),
     };
-    chain.t_addrs.extend([&hub.ins[&from], &hub.outs[&to]].into_iter().filter_map(holding));
+    chain.t_addrs.extend([&hub.ins[&from], &hub.outs[&to]].into_iter().flat_map(holdings));
     drop(chain);
     keep(&shared.dir, "in", &hub.ins[&from], Some(&name("out", &to)))?;
     keep(&shared.dir, "out", &hub.outs[&to], None)?;
@@ -310,11 +320,12 @@ fn pass(shared: &Shared, from: Id, to: Id, payment: Payment, payer: &Line) -> io
 
 /// Takes the secret from the one paid in `to`: gives it the plain payment and the payer the secret.
 fn settle(shared: &Shared, to: Id, secret: [u8; 32]) -> io::Result<Message> {
+    let height = held(&shared.chain).end.height;
     let mut hub = held(&shared.hub);
     let Some(keys) = hub.outs.get(&to).and_then(|side| own(&shared.seed, &side.channel.payer()).ok()) else {
         return Ok(Message::Refused(Refused::Unknown));
     };
-    let Some((plain, from)) = hub.settle(to, secret, &keys, *random()?) else {
+    let Some((plain, from)) = hub.settle(to, secret, height, &keys, *random()?) else {
         return Ok(Message::Refused(Refused::Payment));
     };
     keep(&shared.dir, "in", &hub.ins[&from], Some(&name("out", &to)))?;
@@ -473,11 +484,14 @@ fn kept(file: &Path) -> io::Result<Side> {
     let read = |kind: &str| std::fs::read_to_string(file.with_extension(kind)).ok();
     let plain = read("pay").and_then(|text| wallet::payment_parse(text.trim()));
     let hold = read("held").and_then(|text| wallet::held_parse(text.trim()));
+    let payment = |(total, held, signed)| Payment { total, held: Some(held), signature: Box::new(signed) };
+    let stale = read("stale").unwrap_or_default();
     Ok(Side {
         channel: channel_in(&file.to_string_lossy())?,
         last: plain.map(|(total, signed)| Payment { total, held: None, signature: Box::new(signed) }),
-        waits: hold.map(|(total, held, signed)| Payment { total, held: Some(held), signature: Box::new(signed) }),
+        waits: hold.map(payment),
         secret: read("secret").and_then(|text| wallet::lock_parse('s', text.trim())),
+        stale: stale.lines().filter_map(|line| wallet::held_parse(line.trim())).map(payment).collect(),
     })
 }
 
@@ -492,6 +506,17 @@ fn keep(dir: &Path, kind: &str, side: &Side, on: Option<&str>) -> io::Result<()>
     put("pay", side.last.as_ref().map(|last| wallet::payment_text(last.total, &last.signature)))?;
     let hold =
         side.waits.as_ref().and_then(|waits| Some(wallet::held_text(waits.total, &waits.held?, &waits.signature)));
+    let text = |hold: &Payment| Some(wallet::held_text(hold.total, &hold.held?, &hold.signature));
+    let stale: Vec<String> = side.stale.iter().filter_map(text).collect();
+    put(
+        "stale",
+        (!stale.is_empty()).then(|| {
+            stale.join(
+                "
+",
+            )
+        }),
+    )?;
     put("to", on.filter(|_| hold.is_some()).map(str::to_string))?;
     put("held", hold)?;
     put("secret", side.secret.map(|secret| wallet::lock_text('s', &secret)))

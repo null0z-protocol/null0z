@@ -143,10 +143,10 @@ block; a second of 0.5 stood on the first's totals; one with nobody waiting was 
 closed on the chain, the receiver with 1.5, the hub with 1.52 and its 3.4999 back.
 
 What it does not do:
-- A hold is never forgotten, because its signature stays good while the channel is open. So a hold whose
-  secret never comes leaves both channels passing nothing more until they are closed: one who asks for a
-  payment and does not answer costs a payer and the hub a channel each. Lightning avoids this by revoking
-  old states, which needs both ends watching the chain; one-way channels cannot.
+- A channel carries one hold at a time, so a hold whose secret never comes keeps its two channels from
+  passing anything more until it runs out: up to 144 blocks, 12 hours. One who asks for payments and does
+  not answer can do this again and again at no cost. (Until 2026-12-11 it was for the channel's whole
+  life: see "A hold ends at its height" below.)
 - The one paid still closes and claims by hand if the hub does not pay after the secret (`hub-receive`
   says how and before which block): it runs without the wallet's words, so it cannot sign a close.
 - The link does not prove who is at the other end. One who listens on another's channel gets its holds and
@@ -206,3 +206,22 @@ payment takes 2.6 s.
 4. Wallet rules: when to refresh, when to close, fees for a close when fee steps change, backups of channel state.
 5. Review by the external cryptographers with the rest of the circuit: the 2-of-2 rests on `nk` staying with the
    receiver and on the hash that hides it.
+
+## A hold ends at its height (2026-12-11)
+
+A payer's signature on a hold stays good while the channel is open: the one paid can close with it at any
+time. As the chain's rule first stood, held coins were the owner's with the secret at any height and the
+payer's too from the lock's height, so a secret that came late could still take a hold that both ends had
+long given up, and a hub could never safely forget one.
+
+The rule is now: held coins are the owner's with the secret only in a block below the lock's height, and
+the payer's from that height on. At no height can both spend them. A close with a hold that ran out puts
+the coins where only the payer can take them, so such a hold is worth nothing to the one it was for. The
+hub therefore forgets a hold at its height (`Hub::expire`) and the channel passes payments again; it keeps
+its own as stale and takes the coins back if a close ever puts one on the chain. It takes no secret over
+the link once its own hold has run out, closes only while the claim can still be in a block below the
+height, and so needs the close and the claim mined within the last `LEAST` blocks.
+
+What this costs: the one paid who shows the secret on the chain must have the claim mined below the
+height, and a reorganization that moves it past the height gives the coins back to the payer after the
+secret is public. `LEAST` (24 blocks) is the margin against that; it is provisional.

@@ -3,8 +3,9 @@
 //!
 //! The payer holds coins for the hub under a lock; the hub holds as many less its fee for the one paid, to a
 //! height `MARGIN` blocks sooner; the secret comes back the same way and each payer then signs the plain total.
-//! A hold is never forgotten: its signature stays good while the channel is open, so a channel with a hold that
-//! was not answered passes nothing more until it is closed.
+//! A hold ends at its height: the chain gives held coins to the one with the secret only below it, and to the
+//! payer from it on. So a hold that was not answered keeps its channel from passing anything more only until
+//! then, after which the hub forgets it ([`Hub::expire`]).
 //!
 //! What the hub owes the chain is [`Hub::due`]: to close and claim when a payer shown the secret does not pay
 //! before its hold runs short, or when the chain itself showed the secret, and to take back a hold of its own
@@ -164,8 +165,8 @@ pub enum Act {
     Close(Id),
     /// Claim the hold of this paying channel, closed, with its secret.
     Claim(Id),
-    /// Take back the hub's own hold in this channel, closed by the one paid and not claimed in time.
-    Back(Id),
+    /// Take back this hold of the hub's own in this channel, closed by the one paid and not claimed in time.
+    Back(Id, Held),
 }
 
 /// One channel as the hub keeps it.
@@ -178,13 +179,15 @@ pub struct Side {
     pub waits: Option<Payment>,
     /// The secret of `waits`, once shown: with it the hub can close and claim.
     pub secret: Option<[u8; 32]>,
+    /// Holds that ran out. A close may still put one on the chain, where it is the payer's.
+    pub stale: Vec<Payment>,
 }
 
 impl Side {
     /// A channel with nothing paid in it yet.
     #[must_use]
     pub fn new(channel: Channel) -> Side {
-        Side { channel, last: None, waits: None, secret: None }
+        Side { channel, last: None, waits: None, secret: None, stale: vec![] }
     }
 
     /// What the channel stands at.
@@ -250,13 +253,40 @@ impl Hub {
         Ok(on)
     }
 
+    /// Forgets the holds that ran out by `height`: the chain no longer gives them to anyone but their payers.
+    /// Those the hub made are kept as stale, for [`Hub::due`] to take back if a close puts one on the chain.
+    /// Returns the channels changed, each with whether it pays the hub.
+    pub fn expire(&mut self, height: u64) -> Vec<(bool, Id)> {
+        let over =
+            |side: &Side| side.waits.as_ref().and_then(|waits| waits.held).is_some_and(|held| held.height <= height);
+        let mut changed = vec![];
+        for (id, side) in self.ins.iter_mut().filter(|(_, side)| over(side)) {
+            (side.waits, side.secret) = (None, None);
+            self.passing.remove(id);
+            self.urgent.remove(id);
+            changed.push((true, *id));
+        }
+        for (id, side) in self.outs.iter_mut().filter(|(_, side)| over(side)) {
+            side.stale.extend(side.waits.take());
+            changed.push((false, *id));
+        }
+        changed
+    }
+
     /// Takes the secret of the hold in the channel `to` and gives the plain payment it earned, signed with
     /// `keys`, and the paying channel whose payer the secret is now owed to. `None` if it is not that hold's
-    /// secret.
-    pub fn settle(&mut self, to: Id, secret: [u8; 32], keys: &Spend, randomness: [u8; 32]) -> Option<(Payment, Id)> {
+    /// secret, or the hold has run out at `height`.
+    pub fn settle(
+        &mut self,
+        to: Id,
+        secret: [u8; 32],
+        height: u64,
+        keys: &Spend,
+        randomness: [u8; 32],
+    ) -> Option<(Payment, Id)> {
         let from = *self.passing.iter().find(|(_, passed)| **passed == to)?.0;
         let paid = self.outs.get_mut(&to)?;
-        let held = paid.waits.as_ref()?.held.filter(|held| lock(&secret) == held.lock)?;
+        let held = paid.waits.as_ref()?.held.filter(|held| lock(&secret) == held.lock && height < held.height)?;
         let total = paid.total().checked_add(held.amount)?;
         let plain =
             Payment { total, held: None, signature: Box::new(paid.channel.pay(keys, total, None, randomness)?) };
@@ -288,16 +318,19 @@ impl Hub {
         let owed = self.ins.iter().filter_map(|(id, side)| {
             let held = holds(side).filter(|_| side.secret.is_some())?;
             let short = self.urgent.contains(id) || height.saturating_add(LEAST) >= held.height;
+            // A close and then its claim are two blocks, and the claim must be in one below the hold's height.
             if there(&side.channel.holding(&held)) {
-                Some(Act::Claim(*id))
+                (height < held.height).then_some(Act::Claim(*id))
             } else {
-                (short && height < held.height).then_some(Act::Close(*id))
+                (short && height + 1 < held.height).then_some(Act::Close(*id))
             }
         });
-        let back = self.outs.iter().filter_map(|(id, side)| {
-            let held = holds(side).filter(|held| height >= held.height)?;
-            there(&side.channel.holding(&held)).then_some(Act::Back(*id))
-        });
+        let stale = self
+            .outs
+            .iter()
+            .flat_map(|(id, side)| side.stale.iter().filter_map(move |stale| Some((*id, side, stale.held?))));
+        let back =
+            stale.filter(|(_, side, held)| there(&side.channel.holding(held))).map(|(id, _, held)| Act::Back(id, held));
         owed.chain(back).collect()
     }
 
@@ -362,8 +395,8 @@ mod tests {
         let passed = on.held.unwrap();
         assert!(on.good(&hub.outs[&to].channel) && passed.amount == 50_000 && passed.height == HEIGHT + HOLD - MARGIN);
         assert_eq!(hub.pass((from, to), held, HEIGHT, &own, [2; 32]).err(), Some(Refused::Busy));
-        assert!(hub.settle(to, [8; 32], &own, [3; 32]).is_none(), "another secret settles nothing");
-        let (plain, owes) = hub.settle(to, [7; 32], &own, [3; 32]).unwrap();
+        assert!(hub.settle(to, [8; 32], HEIGHT, &own, [3; 32]).is_none(), "another secret settles nothing");
+        let (plain, owes) = hub.settle(to, [7; 32], HEIGHT, &own, [3; 32]).unwrap();
         assert!(owes == from && plain.total == 50_000 && plain.good(&hub.outs[&to].channel));
         assert!(hub.ins[&from].secret == Some([7; 32]) && hub.ins[&from].waits.is_some(), "kept until paid");
         let pay = |total| {
@@ -388,17 +421,35 @@ mod tests {
         let passed_at = hub.outs[&to].channel.holding(&passed);
         assert_eq!(hub.due(ends - 1, |_| false), [], "no secret, nothing to claim with");
         // The one paid closed with the hold and did not claim: the hub's coins come back from the hold's height.
-        assert_eq!(hub.due(passed.height - 1, |at| *at == passed_at), []);
-        assert_eq!(hub.due(passed.height, |at| *at == passed_at), [Act::Back(to)]);
+        assert_eq!(hub.due(passed.height, |at| *at == passed_at), [], "not while the secret could still come");
+        assert!(hub.settle(to, [7; 32], passed.height, &own, [3; 32]).is_none(), "a secret too late pays nothing");
         // Shown the secret over the link, the payer has until the hold runs short.
-        hub.settle(to, [7; 32], &own, [3; 32]).unwrap();
+        hub.settle(to, [7; 32], HEIGHT, &own, [3; 32]).unwrap();
         assert_eq!(hub.due(ends - LEAST - 1, |_| false), [], "time for the payer to pay");
         assert_eq!(hub.due(ends - LEAST, |_| false), [Act::Close(from)]);
         assert_eq!(hub.due(ends - LEAST, |at| *at == holding), [Act::Claim(from)], "once the close is mined");
-        assert_eq!(hub.due(ends, |_| false), [], "too late to close: the payer would take it back");
+        assert_eq!(hub.due(ends - 1, |_| false), [], "too late to close: the claim would not be in time");
+        assert_eq!(hub.due(ends, |at| *at == holding), [], "nor to claim");
         hub.retire(from);
         assert!(hub.ins.is_empty() && hub.passing.is_empty());
         assert_eq!(hub.due(ends - 1, |_| true), []);
+    }
+
+    #[test]
+    fn a_hold_that_ran_out_is_forgotten_and_the_channels_pass_again() {
+        let (mut hub, [alice, own, _], [from, to]) = hub();
+        let held = hold(&hub, &alice, from, 0, 51_000, HEIGHT + HOLD, [7; 32]);
+        let passed = hub.pass((from, to), held, HEIGHT, &own, [2; 32]).unwrap().held.unwrap();
+        let passed_at = hub.outs[&to].channel.holding(&passed);
+        assert!(hub.expire(passed.height - 1).is_empty(), "not a block early");
+        assert_eq!(hub.expire(passed.height), [(false, to)], "the hub's own first");
+        assert_eq!(hub.expire(HEIGHT + HOLD), [(true, from)]);
+        assert!(hub.ins[&from].waits.is_none() && hub.outs[&to].waits.is_none() && hub.passing.is_empty());
+        // The one paid may still close with the hold that ran out: what it puts on the chain is the hub's again.
+        assert_eq!(hub.due(HEIGHT + HOLD, |_| false), []);
+        assert_eq!(hub.due(HEIGHT + HOLD, |at| *at == passed_at), [Act::Back(to, passed)]);
+        let next = hold(&hub, &alice, from, 0, 21_000, HEIGHT + 2 * HOLD, [9; 32]);
+        assert!(hub.pass((from, to), next, HEIGHT + HOLD, &own, [2; 32]).is_ok(), "at the totals as they stood");
     }
 
     #[test]

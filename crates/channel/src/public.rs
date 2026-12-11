@@ -18,7 +18,7 @@ use tx::{Locked, Shared, TInput, TOutput, Tx, take};
 pub const CHANNEL: usize = 64 + 4 + 8 + T_KEY + 128 + 128 + 8;
 
 /// Coins of a channel held on their way through a hub.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Held {
     /// In smallest units, the fee of taking them included.
     pub amount: u64,
@@ -235,7 +235,8 @@ mod tests {
     /// Whether the chain would let `tx` spend the channel's output: over the wire, and at its own `not_before`.
     fn spends(channel: &Channel, tx: &Tx) -> bool {
         let tx = Tx::decode(&tx.encode()).expect("a transaction");
-        tx.t_inputs[0].authorized(&channel.address(), &tx.id(), tx.not_before) && tx.t_out() + tx.fee == channel.value
+        tx.t_inputs[0].authorized(&channel.address(), &tx.id(), tx.not_before, tx.not_before)
+            && tx.t_out() + tx.fee == channel.value
     }
 
     #[test]
@@ -256,7 +257,9 @@ mod tests {
     fn takes(closed: &Tx, tx: &Tx) -> bool {
         let (tx, held) = (Tx::decode(&tx.encode()).expect("a transaction"), &closed.t_outputs[1]);
         let spends = tx.t_inputs[0].tx == closed.id() && tx.t_inputs[0].index == 1;
-        spends && tx.t_inputs[0].authorized(&held.t_addr, &tx.id(), tx.not_before) && tx.t_out() + tx.fee == held.value
+        spends
+            && tx.t_inputs[0].authorized(&held.t_addr, &tx.id(), tx.not_before, tx.not_before)
+            && tx.t_out() + tx.fee == held.value
     }
 
     #[test]
@@ -307,6 +310,13 @@ mod tests {
         back.not_before -= 1;
         back.t_inputs[0].signature = keys::t_sign(&hub, &back.id(), [9; 32]);
         assert!(!takes(&closed, &back), "a block early");
+        let late = Tx::decode(&claim.encode()).unwrap();
+        let held_at = &closed.t_outputs[1].t_addr;
+        assert!(late.t_inputs[0].authorized(held_at, &late.id(), 0, 2_899), "the last block for the secret");
+        assert!(
+            !late.t_inputs[0].authorized(held_at, &late.id(), 0, 2_900),
+            "from the lock's height it is the payer's"
+        );
         let dust = Held { amount: tx::fee_floor(0), ..to_carol };
         assert!(second.pay(&hub, 0, Some(&dust), [2; 32]).is_none(), "what could not pay to be taken is not held");
         let all = Held { amount: VALUE, ..to_carol };

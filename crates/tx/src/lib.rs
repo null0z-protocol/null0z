@@ -82,8 +82,8 @@ pub struct Locked {
     pub height: u64,
     /// The other party's transparent address: the refund's when the owner claims, the owner's on a refund.
     pub other: TAddr,
-    /// The owner's claim: the secret, which the chain then shows to all. `Err` with the lock itself, its
-    /// SHA-256, when the refund takes the coins back.
+    /// The owner's claim, good in a block below `height`: the secret, which the chain then shows to all. `Err`
+    /// with the lock itself, its SHA-256, when the refund takes the coins back.
     pub secret: Result<[u8; 32], [u8; 32]>,
 }
 
@@ -103,16 +103,21 @@ pub struct Shared {
 pub type Second = ([u8; T_KEY], TAddr, [u8; T_SIGNATURE]);
 
 impl TInput {
-    /// Whether this input may spend an output paid to `t_addr`, in the transaction with this `id` and `not_before`.
-    /// The address is compared whole: the keys shown must be the address's under SHAKE256 and under SHA-512.
+    /// Whether this input may spend an output paid to `t_addr`, in the transaction with this `id` and `not_before`,
+    /// in a block at the height `block`. The address is compared whole: the keys shown must be the address's
+    /// under SHAKE256 and under SHA-512.
+    ///
+    /// A locked output is its owner's with the secret only below the lock's height and the refund's only from it
+    /// on, so that at no height can both spend it: a hold that ran out is worth nothing to the one it was for,
+    /// whenever the secret comes.
     #[must_use]
-    pub fn authorized(&self, t_addr: &TAddr, id: &Digest, not_before: u64) -> bool {
+    pub fn authorized(&self, t_addr: &TAddr, id: &Digest, not_before: u64, block: u64) -> bool {
         let own = keys::t_addr(&self.key, &self.other);
         let (paid_to, agreed) = match &self.shared {
             None => match &self.locked {
                 None => (own, true),
                 Some(Locked { height, other, secret: Ok(secret) }) => {
-                    (keys::t_locked(&own, other, *height, &note::locked_by(LockHash::Sha256, secret)), true)
+                    (keys::t_locked(&own, other, *height, &note::locked_by(LockHash::Sha256, secret)), block < *height)
                 }
                 Some(Locked { height, other, secret: Err(lock) }) => {
                     (keys::t_locked(other, &own, *height, lock), not_before >= *height)
@@ -466,18 +471,18 @@ mod tests {
         assert_eq!((back.id(), back.encode()), (tx.id(), tx.encode()));
         assert_eq!((back.t_out(), back.transparent(), back.shielded()), (90, 7_416 + 2 * 136, false));
         let t_addr = keys::t_address(&keys);
-        assert!(back.t_inputs[0].authorized(&t_addr, &tx.id(), 0));
-        assert!(!back.t_inputs[0].authorized(&[0; 128], &tx.id(), 0), "another address");
+        assert!(back.t_inputs[0].authorized(&t_addr, &tx.id(), 0, 0));
+        assert!(!back.t_inputs[0].authorized(&[0; 128], &tx.id(), 0, 0), "another address");
         // An address is its keys' under both hashes: one half right is not enough.
         for half in [0, 64] {
             let mut other = t_addr;
             other[half] ^= 1;
-            assert!(!back.t_inputs[0].authorized(&other, &tx.id(), 0));
+            assert!(!back.t_inputs[0].authorized(&other, &tx.id(), 0, 0));
             let mut shown = payment();
             shown.t_inputs[0].other[half] ^= 1;
-            assert!(!shown.t_inputs[0].authorized(&t_addr, &shown.id(), 0), "nor what the input shows of it");
+            assert!(!shown.t_inputs[0].authorized(&t_addr, &shown.id(), 0, 0), "nor what the input shows of it");
         }
-        assert!(!back.t_inputs[0].authorized(&t_addr, &[0; 64], 0), "another transaction");
+        assert!(!back.t_inputs[0].authorized(&t_addr, &[0; 64], 0, 0), "another transaction");
 
         let mut resigned = payment();
         resigned.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [6; 32]);
@@ -485,7 +490,7 @@ mod tests {
         let mut redirected = payment();
         redirected.t_outputs[0].t_addr = [0; 128];
         assert_ne!(redirected.id(), tx.id());
-        assert!(!redirected.t_inputs[0].authorized(&t_addr, &redirected.id(), 0), "the outputs are signed");
+        assert!(!redirected.t_inputs[0].authorized(&t_addr, &redirected.id(), 0, 0), "the outputs are signed");
     }
 
     #[test]
@@ -497,8 +502,26 @@ mod tests {
             let locked = back.t_inputs[0].locked.as_ref().unwrap();
             assert!(back.encode() == bytes && bytes.len() == payment().encode().len() + 168);
             assert!((locked.height, locked.other, locked.secret) == (9, [3; 128], secret) && back.id() == tx.id());
+            // Whose turn it is goes by the block's height alone: the claim below the lock's, the refund from it.
+            let keys = keys::transparent(&[1; 32], 0);
+            let mut signed = payment();
+            signed.t_inputs[0].key = *keys.ml_dsa.verification_key.as_ref();
+            signed.t_inputs[0].other = keys::t_other(&keys);
+            signed.t_inputs[0].locked = Some(Locked { height: 9, other: [3; 128], secret });
+            signed.not_before = if secret.is_ok() { 0 } else { 9 };
+            signed.t_inputs[0].signature = keys::t_sign(&keys, &signed.id(), [2; 32]);
+            let own = keys::t_address(&keys);
+            let at = match secret {
+                Ok(secret) => keys::t_locked(&own, &[3; 128], 9, &note::locked_by(LockHash::Sha256, &secret)),
+                Err(lock) => keys::t_locked(&[3; 128], &own, 9, &lock),
+            };
+            let spends = |block| signed.t_inputs[0].authorized(&at, &signed.id(), signed.not_before, block);
+            assert_eq!(
+                [spends(8), spends(9), spends(10)],
+                if secret.is_ok() { [true, false, false] } else { [true; 3] }
+            );
             // The keys alone no longer spend their own address: the lock is part of where the coins are.
-            assert!(!back.t_inputs[0].authorized(&keys::t_address(&keys::transparent(&[1; 32], 0)), &back.id(), 9));
+            assert!(!back.t_inputs[0].authorized(&keys::t_address(&keys::transparent(&[1; 32], 0)), &back.id(), 9, 9));
         }
     }
 

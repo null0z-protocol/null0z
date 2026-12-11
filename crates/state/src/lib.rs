@@ -291,7 +291,7 @@ impl State {
         let (id, mut t_in) = (tx.id(), 0u64);
         for input in &tx.t_inputs {
             let &(value, t_addr) = self.unspent.get(&(input.tx, input.index)).ok_or(Reject::Unspent)?;
-            check(input.authorized(&t_addr, &id, tx.not_before), Reject::Signature)?;
+            check(input.authorized(&t_addr, &id, tx.not_before, self.height), Reject::Signature)?;
             t_in = t_in.checked_add(value).ok_or(Reject::Balance)?;
         }
         if tx.shielded() {

@@ -63,7 +63,7 @@ fn follow(node: &str, to: &Path, known: &mut Vec<(u64, Digest)>) -> io::Result<(
             })?;
             let block = block.filter(|block| block.header == header && block.rooted()).ok_or(ErrorKind::InvalidData)?;
             let file = to.join(format!("{}.json", header.height));
-            std::fs::write(file.with_extension("new"), json(&block, &id))?;
+            std::fs::write(file.with_extension("new"), json(&block, &id, link.protocol))?;
             std::fs::rename(file.with_extension("new"), file)?;
             known.push((header.height, id));
             let past = known.len().saturating_sub(KEPT);
@@ -88,6 +88,8 @@ struct Link {
     stream: TcpStream,
     seal: Seal,
     open: Open,
+    /// The protocol the node says it runs in its first message (`Message::Am`); 0 until it has said.
+    protocol: u32,
 }
 
 impl Link {
@@ -98,7 +100,7 @@ impl Link {
         let mut randomness = [0; 64];
         getrandom::fill(&mut randomness).map_err(|_| ErrorKind::Other)?;
         let (seal, open) = link::connect(&mut stream, randomness)?;
-        Ok(Link { stream, seal, open })
+        Ok(Link { stream, seal, open, protocol: 0 })
     }
 
     /// Sends `message` and waits for the answer `wanted` picks. The node's question about this side's chain is
@@ -108,6 +110,7 @@ impl Link {
         loop {
             match Message::decode(&self.open.receive(&mut self.stream)?).ok_or(ErrorKind::InvalidData)? {
                 Message::GetHeaders(_) => self.seal.send(&mut self.stream, &Message::Headers(vec![]).encode())?,
+                Message::Am(_, _, protocol) => self.protocol = protocol,
                 answer => {
                     if let Some(wanted) = wanted(answer) {
                         return Ok(wanted);
@@ -121,13 +124,16 @@ impl Link {
 /// The block as JSON: what anyone may know of it. A shielded transaction shows how many notes it spends and
 /// makes, its fee and its transparent part, and no more is on the chain. Amounts are in the smallest unit; the
 /// nonce is text, since it need not fit the numbers of JSON's readers. `bytes` counts each proof as its hash.
-fn json(block: &Block, id: &Digest) -> String {
-    let Header { version, height, prev, time, difficulty, nonce, .. } = &block.header;
+/// `merged` says a Monero block carries the work; `protocol` is the one the node it came from runs.
+fn json(block: &Block, id: &Digest, protocol: u32) -> String {
+    let Header { version, height, prev, time, difficulty, nonce, aux, .. } = &block.header;
+    let merged = !aux.is_empty();
     let reward: u64 = block.coinbase.rewards.iter().map(|reward| reward.value).sum();
     let fees: u64 = block.txs.iter().map(|tx| tx.fee).sum();
     let mut out = format!(
         "{{\"height\":{height},\"id\":\"{}\",\"prev\":\"{}\",\"time\":{time},\"difficulty\":{difficulty},\
-         \"nonce\":\"{nonce}\",\"version\":{version},\"bytes\":{},\"reward\":{reward},\"fees\":{fees},\"txs\":[",
+         \"nonce\":\"{nonce}\",\"version\":{version},\"bytes\":{},\"reward\":{reward},\"fees\":{fees},\
+         \"merged\":{merged},\"protocol\":{protocol},\"txs\":[",
         hex(id),
         hex(prev),
         block.encode().len(),

@@ -394,7 +394,7 @@ impl Algebra<Gf2> for Poly320 {}
 
 impl AlgebraIdentity<Poly64> for Poly320 {
     fn algebra_id() -> Vec<u8> {
-        b"coin-binary-quintic-v0:y^5+y^2+1:64:320".to_vec()
+        b"null0z-binary-quintic-v0:y^5+y^2+1:64:320".to_vec()
     }
 }
 

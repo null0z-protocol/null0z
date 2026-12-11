@@ -2644,7 +2644,7 @@ fn a_hidden_proof_of_one_instance_the_size_of_a_signed_payment() {
     std::eprintln!("verified in {:?}", time.elapsed());
 }
 
-/// A signature made by the coin's own `crates/keys` (ML-DSA-87 over a transaction's id under `coin-tx`)
+/// A signature made by the coin's own `crates/keys` (ML-DSA-87 over a transaction's id under `null0z-tx`)
 /// passes the check's circuit; another id, another key or a changed signature does not.
 #[test]
 fn a_signature_of_the_coins_passes_the_check_and_no_other() {

@@ -26,11 +26,11 @@ pub const T_KEY: usize = 2_592;
 /// Bytes in an ML-DSA-87 signature.
 pub const T_SIGNATURE: usize = 4_627;
 /// ML-DSA context string of a shielded spend, so the signature is good for nothing else.
-pub const CONTEXT: &[u8] = b"coin-tx";
+pub const CONTEXT: &[u8] = b"null0z-tx";
 /// ML-DSA context string of a transparent spend.
-const T_CONTEXT: &[u8] = b"coin-transparent";
+const T_CONTEXT: &[u8] = b"null0z-transparent";
 /// The context of a signature over a link's name: never a transaction's.
-const LINK_CONTEXT: &[u8] = b"coin-link";
+const LINK_CONTEXT: &[u8] = b"null0z-link";
 
 /// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. They
 /// never leave the wallet.
@@ -316,8 +316,8 @@ pub fn link_verify(ml_dsa: &[u8; T_KEY], name: &Digest, signature: &[u8; T_SIGNA
 }
 
 /// The context of a node's signature over a link's name.
-const NODE_CONTEXT: &[u8] = b"coin-node";
-const RELEASE_CONTEXT: &[u8] = b"coin-release";
+const NODE_CONTEXT: &[u8] = b"null0z-node";
+const RELEASE_CONTEXT: &[u8] = b"null0z-release";
 
 /// Bytes of a release's signature: ML-DSA-87's, then SLH-DSA's.
 pub const RELEASE: usize = T_SIGNATURE + T_FALLBACK;

@@ -1,6 +1,6 @@
-# Running a node, mining and the wallet
+# Running a Null0z node, mining and the wallet
 
-This is the test network: 5-second blocks, and a reward can be spent 2 blocks after it is mined. Its coins are
+The coin is Null0z and its unit is NLZ. This is the test network: 5-second blocks, and a reward can be spent 2 blocks after it is mined. Its coins are
 worth nothing. The real rules (5-minute blocks, 200 blocks before a reward can be spent) are the build without
 `--features test-network`.
 

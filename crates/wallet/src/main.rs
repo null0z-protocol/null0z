@@ -242,7 +242,7 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
                 sum(&mut ledger.notes.iter().filter(|(coin, _)| !ledger.own(coin))),
             );
             let (notes, waiting) = (own().count(), ledger.notes.len() - ledger.free().count());
-            println!("{} in {notes} notes, {waiting} notes in payments not yet mined", coins(all));
+            println!("{} NLZ in {notes} notes, {waiting} notes in payments not yet mined", coins(all));
             println!("{} of it saved", coins(kept));
             for (coin, _) in saved().filter(|(coin, _)| wallet::stale(coin, ledger.end.height)) {
                 println!(
@@ -615,7 +615,7 @@ fn number<T: std::str::FromStr>(text: &str) -> io::Result<T> {
 
 /// An amount written in coins as an argument, in the smallest units.
 fn units(text: &str) -> io::Result<u64> {
-    wallet::amount(text).ok_or_else(|| Error::other("not an amount in coins"))
+    wallet::amount(text).ok_or_else(|| Error::other("not an amount in NLZ"))
 }
 
 /// One paid: the address whose text is in `file`, the amount in coins and the memo.

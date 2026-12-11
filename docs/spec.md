@@ -1,4 +1,4 @@
-# Spec: post-quantum private proof-of-work coin
+# Null0z (NLZ): specification of a post-quantum private proof-of-work coin
 
 The owner's design as given on 2026-12-06, with the decisions taken on `review.md` written in (logged at the end).
 Where the owner left a choice open, the rule "most secure option, even if slower" decided it.
@@ -128,7 +128,7 @@ Public fields: version (2 B), anchor (64 B), `not_before` (8 B, see Swaps), reve
 fee (8 B, public), transparent inputs and outputs (see Transparent pool), proof. The signature is a private witness
 and is never published. The transaction ID hashes every
 field but the proof, together with the network name, so a transaction is valid on one chain only. ML-DSA signs the
-ID with the fixed context string "coin-tx", so a spend key's signature can never be taken for anything else.
+ID with the fixed context string "null0z-tx", so a spend key's signature can never be taken for anything else.
 
 The anchor must be the tree root (`Header.tree`) at the end of one of the last 200 blocks of the active chain (about 16.7 hours): a
 consensus rule. Wallets pick the newest such height divisible by 10, so the anchor does not reveal when the wallet
@@ -421,7 +421,7 @@ coin. The model is Zcash's: two pools, coins move between them in the open.
   through a hub waits in (`channels.md`, "Through a hub"). An input that spends from one is 168 bytes longer.
 - A transparent input names the output it spends (transaction ID 64 B, index 4 B) and carries the ML-DSA-87 public
   key (2,592 B), what the address holds beside it (128 B) and a signature over the transaction ID (4,627 B),
-  context string "coin-transparent": 7,416 bytes. After a break of ML-DSA a consensus height switches transparent
+  context string "null0z-transparent": 7,416 bytes. After a break of ML-DSA a consensus height switches transparent
   spends to SLH-DSA, as for shielded ones.
 - The switch for transparent spends (built 2026-12-11, `tx::SWITCH`, no height set; provisional). In a block at
   the switch height or above, every key that signs for a transparent input, the receiver's in a shared spend
@@ -919,7 +919,7 @@ point). Provisional. What can be traced depends on where the fault was:
   message changed, dropped, repeated, moved or sent back does not open, and the link is over. Pinned
   identities (2026-12-11): a node holds an ML-DSA-87 key, its name is the first half of that key's hash, and
   the first message on a link is the key and its signature over the link's name under the context
-  `coin-node`; a node told a peer's name with its place ends the link if what answers is not that node.
+  `null0z-node`; a node told a peer's name with its place ends the link if what answers is not that node.
   Not built: padding (the lengths show).
 - Where a payment came from, hidden in two layers that fail differently (2026-12-10).
   - **Dandelion++, built** (`Message::Stem`, `Node::stemmed`). A wallet's transaction goes to its node on a
@@ -1373,3 +1373,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-10 | The coin is named Null0z, ticker NLZ (the owner) | The pages, the programs' names and the network's name still say "coin"; renaming the network's name changes every transaction ID, so it is done once, before any public network |
 | 2026-12-11 | The public test network is a build of its own: 60-second blocks, rewards spendable after 20, savings locked a day, network name `coin testnet 1` (provisional, chosen without the owner) | Five-second blocks suit one computer; between computers a block must cross the network in a small part of the time between blocks. The name still says "coin": the rename is one change and comes before a network with value |
 | 2026-12-11 | A released file carries both signatures of the release key over its hash, ML-DSA-87's and SLH-DSA's, and a check needs both (built: `wallet release-sign`, `release-check`) | A program put in a release's place is a danger whatever the coins are worth, so it is wanted before the first public download |
+| 2026-12-11 | The rename is done (the owner): the network names are `null0z testnet 0` and `null0z testnet 1`, the signing contexts `null0z-tx`, `null0z-transparent`, `null0z-link`, `null0z-node` and `null0z-release`, the challenge field's name in the proof's transcript `null0z-binary-quintic-v0`; the programs say Null0z and NLZ | Every transaction ID, signature and proof from before no longer checks, so it was done before a public network: test chains start again. The circuit signs over an 11-byte prefix where it was 9, with the same number of gates. Earlier rows keep the names of their day |

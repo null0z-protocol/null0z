@@ -420,7 +420,7 @@ balance) is not in these figures.
    tables; only tests make them.
 
    The signature assembled and proved (2026-12-09, `gadgets/signature.rs`). One composite circuit is the
-   whole of ML-DSA-87's check of a transaction's id under `coin-tx`: the 56 entries of the matrix from the
+   whole of ML-DSA-87's check of a transaction's id under `null0z-tx`: the 56 entries of the matrix from the
    key's seed, the key's hash, the message's, the challenge sampled from the hash the signature gives, the
    response and the key unpacked, 16 transforms, the 2,048 coefficients of `A z - c t`, 8 transforms back,
    the hints unpacked and used, and the hash of the result, which a link holds equal to the signature's. The

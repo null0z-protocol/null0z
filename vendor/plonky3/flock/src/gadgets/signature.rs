@@ -3,7 +3,7 @@
 //! hints, and the hash that must come back to the challenge. The signature the coin's spend proof checks
 //! (spec: "Transaction and spend circuit", step 4).
 //!
-//! The message is the coin's: a transaction's id under the context `coin-tx`, as `crates/keys` signs it. The
+//! The message is the coin's: a transaction's id under the context `null0z-tx`, as `crates/keys` signs it. The
 //! key and the id are left free: what they must equal is the caller's to wire. The signature is the prover's.
 
 use alloc::vec;
@@ -28,7 +28,7 @@ pub const KEY: usize = 2_592;
 pub const SIGNATURE: usize = 4_627;
 
 /// What the signed message opens with: no pre-hash, then the context's length and the context.
-const PREFIX: [u8; 9] = *b"\x00\x07coin-tx";
+const PREFIX: [u8; 11] = *b"\x00\x09null0z-tx";
 
 /// The parts of the four hashes: the key's, the message's, the challenge's sampling, the challenge's own.
 const HASHES: [&[usize]; 4] = [

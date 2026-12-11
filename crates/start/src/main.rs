@@ -23,7 +23,7 @@ const BELOW_NORMAL: u32 = 0x4000;
 const START: Duration = Duration::from_secs(2);
 
 /// What may be typed.
-const HELP: &str = "type a letter and Enter: b balance, a my address, p pay, s sent, r received, l lock the words with a passphrase, q stop and close";
+const HELP: &str = "Null0z. Type a letter and Enter: b balance, a my address, p pay, s sent, r received, l lock the words with a passphrase, q stop and close";
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -66,7 +66,7 @@ fn main() -> io::Result<()> {
             "p" => {
                 let their = asked("their address, or the file it is in: ")?;
                 let to = if Path::new(&their).is_file() { &their } else { fs::write(&to, &their).map(|()| &to)? };
-                let (amount, memo) = (asked("coins to pay: ")?, asked("a note to them, or nothing: ")?);
+                let (amount, memo) = (asked("NLZ to pay: ")?, asked("a note to them, or nothing: ")?);
                 println!("proving, about ten seconds");
                 wallet(&["pay", &store, node_at, to, &amount, &memo], Some(given(&words, &mut passphrase)?))
             }

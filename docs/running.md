@@ -105,8 +105,9 @@ one they were built on; the merges they make are the same.
 A first node at a known address is what others name to join the network. It does not mine: hosts forbid
 mining on rented servers, and a node that only checks and passes on blocks and payments needs little. 4 cores,
 8 GB of memory and 100 GB of fast disk are enough for a test network. These steps are written for Ubuntu 24.04
-and the public test network; they had not been run on Linux when this was written (2026-12-11), so the first
-run is the test.
+and the public test network. The build and a mining node with a wallet reading it run on Ubuntu 24.04 at each
+push (`.github/workflows/linux.yml`, first passed 2026-12-11); the service file and a payment's proof had not
+been run on Linux when this was written.
 
 The processor must show three instructions to the server. This prints `aes`, `avx2` and `pclmulqdq`:
 

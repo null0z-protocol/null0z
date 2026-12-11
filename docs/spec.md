@@ -989,7 +989,7 @@ point). Provisional. What can be traced depends on where the fault was:
       - *Free must still be bounded.* What costs nothing is used up by whoever sends most. A packet
         carries a stamp of work, as a transaction does for relay (about a second of the sender's
         processor, no coins), or a ticket from an allowance a period, shown in zero knowledge.
-      - **The share (the owner's decision, 2026-12-10; not built).** 3.1% of each block's subsidy for the
+      - **The share (the owner's decision, 2026-12-10; replaced 2026-12-11 by what the pay needs, below; not built).** 3.1% of each block's subsidy for the
         first four years, 0.775 coins a block, beside the treasury's 6.9%: a tenth set aside and nine
         tenths the miner's. From the first halving the treasury's share ends and the relays' is 5%, 0.625
         coins a block then: the miner has 95%. A larger share of a halved subsidy is fewer coins a block
@@ -998,39 +998,48 @@ point). Provisional. What can be traced depends on where the fault was:
         in the chain's state that every node adds to with each block, as public as the treasury's coins.
         Only the rules pay out of it. What a period does not pay stays for later periods, so coins saved
         while relays are few pay for them when they are many.
-      - **What a relay is paid: a yield on its bond (the owner's decision, 2026-12-10, in place of an even
-        split proposed the same day; not built).** As a deposit earns interest, or a stake its reward: a
-        relay is paid a set rate on its bond for each period, out of the pool, and a larger bond is paid
-        more. Pay does not follow traffic.
-        - *The yield is for running a relay, not for locking coins.* A period is paid only to a relay that
-          passed that period's checks: up, handing packets on, carrying test traffic at a least speed.
-        - *The pool bounds it.* The pool takes in 81,468 coins a year for the first four years (0.775 a
-          block, 105,120 blocks) and 65,700 a year for the four after. At 4% a year that pays for about
-          2.04 million coins of bonds, then 1.64 million. If more is bonded than the pool can pay at the
-          rate, every relay is paid less in the same proportion; what is not paid out is saved.
-        - Not set: the rate (4% a year was the owner's example), the least bond, and whether the bond
-          that earns for one relay has a top. Without a top, one relay with a large bond earns as much as
-          many relays do while adding one relay's capacity.
-      - **The rate follows usage (the owner's decision, 2026-12-10; the measure below is proposed, not
-        built).** The yield is not one fixed rate: it is higher when the network is used more and lower
-        when it is used less. What a quiet period does not pay stays in the pool for a busy one.
-        - *The difficulty: whoever is paid by a measure of usage gains by inflating it.* A relay can
-          send itself traffic; a miner can fill its own blocks with its own payments, whose fees come
-          back to it. A measure is safe only where faking a unit of usage costs more than it earns.
-        - *Proposed measure: stamps of work.* A packet already needs a stamp of about a second of its
-          sender's processor. Relays hand in the stamps they were given, counted on the chain; a stamp
-          counts once. Faked usage then costs the work of every stamp, so the pay for one stamp must stay
-          under what one costs to make, and the rate has a top.
-        - *Slow and bounded.* The rate moves between a floor and a top, by usage averaged over a long
-          time, a month say, so a burst bought cheaply does not move it. The floor keeps relays paid
-          while users are few, which is when relays are needed most and usage is least.
-        - Not set: the floor, the top, the time averaged over. Open: counting stamps on the chain without
-          the count showing who sent what to whom.
+      - **What a relay is paid: the same small amount, on a schedule, up to a cap set by its bond (the
+        owner's decision, 2026-12-11, in place of the yield on a bond and the rate that followed usage,
+        decided 2026-12-10; numbers provisional, not built).**
+        - *Every working relay is paid the same.* Each day (288 blocks), every registered relay that passed
+          that day's checks is paid one equal amount `p` out of the pool. A larger bond is not paid more.
+        - *Very small.* `p` is at most 0.1 NLZ a day (36.5 NLZ a year). If the pool cannot pay every relay
+          that much, each is paid the same smaller amount.
+        - *The bond caps it.* A relay is paid at most a ten-thousandth of its bond a day (3.65% a year):
+          the least bond, 1,000 NLZ, earns the whole 0.1; a smaller bond, where one is allowed, earns in
+          proportion; a larger one earns no more and only puts more at stake. So no coin bonded earns more
+          than 3.65% a year however the bonds are split, and splitting one bond into many relays gains
+          nothing but the cost of running them.
+        - *Paid as it goes, freed on a schedule.* Each day's pay is credited that day and comes free 30
+          days later, so a relay is paid every day once its first 30 days are past and always has the last
+          30 days of pay (3 NLZ at most) locked with its bond. A relay judged down loses its bond and the pay
+          still locked; what it was paid before is its own.
+        - *How many relays the pay is for: the number the payments need.* The chain counts the payments
+          of the last 30 days, so a day's need is
+          `need = max(10, ceil(2 × 3 × payments a day × 400 kB / 15 GB))`:
+          each payment is a packet of about 400 kB (a 2-in, 2-out transaction with its proof) that three
+          relays each take in and send on, and a relay is given 15 GB a day, half of the terabyte a
+          month of a small rented server. At the block limits, 98 payments a block and 28,224 a day, that is
+          about 34 GB of packets a day over all relays, so 5 relays carry it; the 10 is for privacy, not
+          capacity: with `n` relays drawn evenly, one party with a share `f` of them holds both ends of a
+          path about `f²` of the time, and ten relays run by ten parties is the least that means anything.
+          The pool pays at most `2 × need × 0.1` NLZ a day: up to twice the need, every relay gets the full
+          0.1; beyond that the day's amount is split evenly, so each gets less and running one more relay
+          pays less. Relays are never turned away; what is not paid stays in the pool.
+        - *The pool takes only what the pay needs (the owner, 2026-12-11: very minimal).* In place of a
+          fixed 3.1%, each block sets aside a 288th of the day's pay: `min(relays, 2 × need) × 0.1 / 288`
+          NLZ, and never more than 0.5% of its subsidy; the rest is the miner's. Ten relays take 1 NLZ a
+          day, 0.0035 NLZ a block, 0.014% of the subsidy; twenty or more take 2 NLZ a day while the
+          payments need ten. A fixed share would have set aside 36 NLZ a day at 0.5% and paid out 2.
+        - *What this does not settle, plainly.* Equal pay for being up is still pay for being listed,
+          unless the checks below decide who is up: until those are built no relay is paid at all. The
+          checks prove a relay is up and hands on, not how much it carries, so a relay that carries little
+          is paid as much as one that carries much.
       - **The term, and what is lost (the owner's decision, 2026-12-10; not built).**
-        - *A bond is locked for a term, longer for a larger bond.* To earn more is to commit to running a
-          relay for longer.
-        - *The yield is locked with it.* What a relay earns is not paid out as it is earned: it is held
-          with the bond and comes free when the term ends.
+        - *A bond is locked for a term:* at least `money::TERM`, 8,640 blocks (30 days), chosen by its
+          owner (built 2026-12-11).
+        - *Pay is locked for 30 days, not the term (2026-12-11).* Each day's pay comes free 30 days later,
+          as above.
         - *A relay that stops loses everything.* Down for longer than a set time, a day say, within its
           term, a relay gives up its whole bond and all the yield held with it.
         - What is given up goes to the treasury's address (the owner's decision,
@@ -1394,5 +1403,6 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-11 | A node links to a place once, whether it was started with the place or heard of it; of two links made at once the one the smaller number made is kept only when both stand, and a link still being tried refuses no peer | Found on the public test network: a node behind a home router was hung up on for half a minute at a time, because the first node was trying the home's place, which takes no connection, and took that try for a link |
 | 2026-12-11 | A request for proofs names each place once, in order. A peer has five seconds to take what is sent to it and a lock of its own. A header ahead of a node's clock ends the measuring of its chain there and is no fault of its sender; blocks read back at a start are not held against the clock. A block is kept under its header's ID only if it is the header's. One peer has an eighth of the transactions waiting to be asked for, of those asked for, and of the places in a node's book. A wrapped packet is opened once. | An attack on the code by several readers, each claim proven by a test: one message of 16 kB drew a reply of gigabytes, a peer that read nothing held a node up for 27 s, and a block stamped at the future limit split nodes a second apart. Provisional numbers. |
 | 2026-12-11 | A shared transparent output is spent with both leaves only in a transaction whose `not_before` is below its height, and by the payer alone from the height on. | The ID covers no signature, so a spend both signed at or past the height could be rewritten as the payer's alone under the same ID. A chain rule. |
+| 2026-12-11 | A relay is paid the same small amount as every other working relay, at most 0.1 NLZ a day and at most a ten-thousandth of its bond a day; each day's pay comes free 30 days later and is lost with the bond if the relay is judged down; the pool pays up to twice the relays the payments need, `max(10, ceil(6 × payments a day × 400 kB / 15 GB))`, and splits a day's amount evenly beyond that; each block sets aside only a 288th of the day's pay (at most 0.5% of its subsidy; 1 NLZ a day for ten relays). Nothing is paid until the checks that judge a relay up are built. | The owner's wish: everyone paid the same, very little, on a schedule, capped by the bond, with more at stake for a larger bond. Replaces the yield on a bond and the rate that followed usage (2026-12-10). Numbers provisional. |
 | 2026-12-11 | Relays are registered on the chain: a transaction may carry a registration naming one of its transparent outputs as the bond, a relay's name, the owner and a height; the bond is at least `money::BOND`, locked at least `money::TERM` blocks, and the owner's alone from the height. Relays sign notices of their place and routing key; nodes keep those the chain stands behind; a wallet draws its three relays from them, checking each bond against the chain it followed, and falls back to its node's peers with fewer than three. | The design of 2026-12-10 ("The cure for lying about keys"), built at the owner's wish. A consensus change: a node from before refuses a block that carries a registration. Numbers provisional. |
 | 2026-12-11 | A wallet keeps a note under a lock only if the lock is its own saving of that note. A payer signs for a hub's fee only up to a fiftieth of the payment. The one paid shows its secret only while the channel's output is unspent on the chain and the hold ends before the channel. A release's signature is over the file's name and bytes. | The same attack: a locked note a stranger paid counted as balance though its payer could take it back; a hub could name any fee; a secret could be shown for a channel already taken back. Provisional numbers. |

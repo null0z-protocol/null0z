@@ -68,7 +68,6 @@ fn main() -> io::Result<()> {
     about("ABOUT", &format!("Null0z node {}{NOTICE}", env!("CARGO_PKG_VERSION")));
     about("NETWORK", &String::from_utf8_lossy(tx::NETWORK));
     about("CHAIN", &format!("{} blocks", node.height()));
-    about("KEPT IN", &dir);
     about("LISTEN", &tor.map_or_else(|| at.clone(), |tor| format!("{at}, every link by the proxy at {tor}")));
     about("NAME", &node.name());
     about("", "a peer named as <address>=<name> must be this node");

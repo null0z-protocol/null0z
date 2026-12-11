@@ -107,7 +107,9 @@ mining on rented servers, and a node that only checks and passes on blocks and p
 8 GB of memory and 100 GB of fast disk are enough for a test network. These steps are written for Ubuntu 24.04
 and the public test network. The build and a mining node with a wallet reading it run on Ubuntu 24.04 at each
 push (`.github/workflows/linux.yml`, first passed 2026-12-11); the service file and a payment's proof had not
-been run on Linux when this was written.
+been run on Linux when this was written. Building the programs fits in 16 GB; if the compiler is killed on a
+smaller server, build with `-j 2` or add swap. The tests need more: compiled and run in parallel they outgrew
+16 GB, and pass with 12 GB of swap, two compilers at a time and one test at a time (39 minutes).
 
 The processor must show three instructions to the server. This prints `aes`, `avx2` and `pclmulqdq`:
 

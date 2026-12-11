@@ -891,7 +891,6 @@ dependencies = [
  "proof",
  "randomx",
  "route",
- "serde_json",
  "state",
  "tx",
  "wallet",

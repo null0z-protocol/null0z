@@ -172,6 +172,12 @@ impl End {
         std::array::from_fn(|i| id[i])
     }
 
+    /// The earliest time the next block may have.
+    #[must_use]
+    pub fn earliest(&self) -> u64 {
+        median(&self.past.iter().map(|&(time, _)| time).collect::<Vec<_>>()) + 1
+    }
+
     /// Adds `h` if it has the parent, height, difficulty and time this chain requires next. Its proof of work is
     /// for the caller to check.
     pub fn push(&mut self, h: &Header, now: u64) -> bool {
@@ -261,10 +267,14 @@ pub fn next_difficulty(blocks: &[(u64, u64)]) -> u64 {
 /// more than the future limit ahead of `now`.
 #[must_use]
 pub fn time_ok(time: u64, recent: &[u64], now: u64) -> bool {
+    time > median(recent) && time <= now.saturating_add(FUTURE_LIMIT)
+}
+
+/// The median of the last `MEDIAN_OF` of `recent`, the later of the two middle ones if they are even: 0 for none.
+fn median(recent: &[u64]) -> u64 {
     let mut last: Vec<u64> = recent.iter().rev().take(MEDIAN_OF).copied().collect();
     last.sort_unstable();
-    let median = last.get(last.len() / 2).copied().unwrap_or(0);
-    time > median && time <= now.saturating_add(FUTURE_LIMIT)
+    last.get(last.len() / 2).copied().unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -398,6 +408,14 @@ mod tests {
         assert!(Header::decode(&mut &bent[..]).is_none(), "a short length written long");
         let end = End::new([0; 64], 0, 0, vec![], [[0; 64]; 2]);
         assert!(end.clone().push(&plain, TARGET) && !end.clone().push(&held, TARGET));
+    }
+
+    #[test]
+    fn the_earliest_time_is_the_first_the_rules_take() {
+        let end = End::new([0; 64], 2, 2, vec![(100, 1), (105, 1)], [[0; 64]; 2]);
+        assert_eq!(end.earliest(), 106, "two blocks: the later of the two middle times, and one more");
+        let times = [100, 105];
+        assert!(time_ok(end.earliest(), &times, 0) && !time_ok(end.earliest() - 1, &times, 0));
     }
 
     #[test]

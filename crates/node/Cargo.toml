@@ -31,6 +31,5 @@ peer = { version = "0.1.0", path = "../peer" }
 proof = { version = "0.1.0", path = "../proof" }
 randomx = { version = "0.1.0", path = "../randomx" }
 route = { version = "0.1.0", path = "../route" }
-serde_json = { version = "=1.0.157", default-features = false, features = ["std"] } # P2Pool's merge-mining calls are JSON; already in the tree under Plonky3's tests
 tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes secrets when dropped

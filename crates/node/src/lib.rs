@@ -878,9 +878,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         drop((pool, merged));
         let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(None) };
         let (version, prev, difficulty) = (state::VERSION, state.tip(), state.next_difficulty());
+        // A block mined within the second of the one before may need a later time than the clock's.
+        let time = now().max(end.earliest());
         drop(forks);
-        let header =
-            Header { aux: vec![], version, height, prev, time: now(), difficulty, tree, txs: [0; 64], nonce: 0 };
+        let header = Header { aux: vec![], version, height, prev, time, difficulty, tree, txs: [0; 64], nonce: 0 };
         let coinbase = pay(money::reward(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
         let mut block = Block { header, coinbase, txs, merge };
         block.header.txs = block.txs_root();
@@ -1838,21 +1839,26 @@ mod tests {
             stream.write_all(format!("{head}{body}").as_bytes()).unwrap();
             let mut reply = String::new();
             stream.read_to_string(&mut reply).unwrap();
-            let json = reply.split_once("\r\n\r\n").unwrap().1;
-            serde_json::from_str::<serde_json::Value>(json).unwrap()
+            reply.split_once("\r\n\r\n").unwrap().1.to_string()
         };
         let id = call(r#"{"jsonrpc":"2.0","id":"0","method":"merge_mining_get_chain_id"}"#.into());
-        assert_eq!(id["result"]["chain_id"], hex(&chain::monero::chain_id()));
+        let chain = hex(&chain::monero::chain_id());
+        assert_eq!(
+            id,
+            format!(
+                r#"{{"jsonrpc":"2.0","id":"0","result":{{"chain_id":"{chain}","ticker":"NLZ","denomination":100000000}}}}"#
+            )
+        );
         let to = wallet::text(&MINER);
         let ask =
             format!(r#"{{"id":1,"method":"merge_mining_get_aux_block","params":{{"address":"{to}","aux_hash":""}}}}"#);
         let job = call(ask);
-        let hash = job["result"]["aux_hash"].as_str().unwrap().to_string();
-        assert_eq!(job["result"]["aux_height"], 1);
+        let hash = hex(&node.job(&to).unwrap().unwrap().0);
+        assert!(job.contains(&format!(r#""aux_hash":"{hash}""#)) && job.contains(r#""aux_height":1}"#), "{job}");
         let again = format!(
             r#"{{"id":2,"method":"merge_mining_get_aux_block","params":{{"address":"{to}","aux_hash":"{hash}"}}}}"#
         );
-        assert_eq!(call(again)["result"], serde_json::json!({}), "nothing new");
+        assert_eq!(call(again), r#"{"jsonrpc":"2.0","id":2,"result":{}}"#, "nothing new");
         let submit = |blob: &str| {
             let params = format!(
                 r#"{{"aux_blob":"{hash}","aux_hash":"{hash}","blob":"{blob}","merkle_proof":[],"path":0,"seed_hash":"{}"}}"#,
@@ -1860,13 +1866,13 @@ mod tests {
             );
             call(format!(r#"{{"id":3,"method":"merge_mining_submit_solution","params":{params}}}"#))
         };
-        assert!(submit("zz")["error"].is_object());
+        assert!(submit("zz").contains(r#""error":{"code":-1,"message":"no blob"}"#));
         let commitment: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).unwrap()).collect();
         let mut blob =
             [&[16, 0, 1][..], &[8; 32], &[0; 4], &[2, 60, 1, 0xff, 5, 1, 1, 2], &[7; 32], &[35, 3, 33, 0]].concat();
         blob.extend(commitment);
         blob.extend([0, 0]);
-        assert_eq!(submit(&hex(&blob))["result"]["status"], "accepted");
+        assert!(submit(&hex(&blob)).contains(r#""result":{"status":"accepted"}"#));
         assert_eq!(node.height(), 2);
     }
 

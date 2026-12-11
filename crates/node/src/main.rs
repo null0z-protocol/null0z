@@ -87,7 +87,9 @@ fn main() -> io::Result<()> {
             // A peer named is one to stay with: when the link ends it is tried again.
             scope.spawn(move || {
                 loop {
-                    say("net", &format!("{peer}: {}", node.connect(peer)));
+                    // The place without the node's name, which is as long as the line.
+                    let place = peer.split('=').next().unwrap_or(peer);
+                    say("net", &format!("{place}: {}", node.connect(peer)));
                     thread::sleep(AGAIN);
                 }
             });

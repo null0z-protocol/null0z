@@ -27,8 +27,7 @@ const START: Duration = Duration::from_secs(2);
 const LOG: &str = if cfg!(windows) { "the other window" } else { "the file node.log beside the wallet's files" };
 /// What may be typed.
 #[rustfmt::skip]
-const HELP: &str = "\
-  balance    what the wallet holds
+const HELP: &str = "  balance    what the wallet holds
   address    where others pay this wallet
   pay        send NLZ to an address
   sent       payments made

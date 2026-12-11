@@ -1,0 +1,71 @@
+# Fuzz targets for cargo-fuzz (libFuzzer): what a stranger's bytes reach. Run on Linux with a nightly toolchain:
+# `cargo +nightly fuzz run <target>`. A workspace of its own, so the coin's build never sees libFuzzer.
+[package]
+name = "fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[package.metadata]
+cargo-fuzz = true
+
+[workspace]
+
+[dependencies]
+# libFuzzer's driver: the one outside dependency, of the fuzz targets alone.
+libfuzzer-sys = "=0.4.10"
+chain = { path = "../crates/chain" }
+coinbase = { path = "../crates/coinbase" }
+link = { path = "../crates/link" }
+peer = { path = "../crates/peer" }
+proof = { path = "../crates/proof" }
+route = { path = "../crates/route" }
+state = { path = "../crates/state" }
+tx = { path = "../crates/tx" }
+wallet = { path = "../crates/wallet" }
+
+[profile.release]
+debug = 1
+overflow-checks = true
+
+[[bin]]
+name = "message"
+path = "fuzz_targets/message.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "block"
+path = "fuzz_targets/block.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "tx"
+path = "fuzz_targets/tx.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "proof"
+path = "fuzz_targets/proof.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "packet"
+path = "fuzz_targets/packet.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "link"
+path = "fuzz_targets/link.rs"
+test = false
+doc = false
+
+[[bin]]
+name = "text"
+path = "fuzz_targets/text.rs"
+test = false
+doc = false

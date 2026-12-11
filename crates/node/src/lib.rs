@@ -31,7 +31,7 @@ use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tx::{Paid, Proved, Tx};
@@ -58,6 +58,13 @@ const ASK: u64 = 60;
 /// Provisional.
 const MERGED: usize = 8;
 
+/// How long a peer may take to take in what is sent to it. Provisional.
+const TAKEN: Duration = Duration::from_secs(5);
+/// One peer's part of the transactions waiting to be asked for, and of those asked for and not yet come: an
+/// eighth. Provisional.
+const SHARE: usize = 8;
+/// What is written to a peer: the key it is sealed under and the stream.
+type Link = Arc<Mutex<(Seal, TcpStream)>>;
 /// The most transactions asked for and not yet come. Provisional.
 const ASKED: usize = 1_024;
 /// Seconds a node keeps one part in the first leg of transactions (Dandelion++): for each it either hands them
@@ -89,11 +96,12 @@ pub struct Node<W, P> {
     forks: Mutex<Forks>,
     /// Locked only after `forks`, or alone.
     pool: Mutex<Mempool>,
-    peers: Mutex<Vec<(SocketAddr, Seal, TcpStream)>>,
+    /// Each peer's link behind a lock of its own, so that writing to one that does not read holds up no other.
+    peers: Mutex<Vec<(SocketAddr, Link)>>,
     /// Locked alone.
     book: Mutex<Book>,
     /// Transactions asked of a peer and when, at most `ASKED`. Locked alone.
-    asked: Mutex<Vec<([u8; 64], u64)>>,
+    asked: Mutex<Vec<([u8; 64], u64, SocketAddr)>>,
     /// Transactions a peer holds that wait to be asked for, at most `ASKED`: heard of, or come and let go, while
     /// the minute's proofs were spent. Locked alone.
     later: Mutex<VecDeque<([u8; 64], SocketAddr)>>,
@@ -156,7 +164,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// As for [`Forks::open`].
     pub fn open(dir: &Path, archive: bool, work: W, proof_ok: P) -> io::Result<Self> {
-        let forks = Mutex::new(Forks::open(dir, archive, now(), &proof_ok)?);
+        let forks = Mutex::new(Forks::open(dir, archive, &proof_ok)?);
         // A line that names no place is passed over: the file is only a help to find peers sooner.
         let file = dir.join("peers");
         let known = std::fs::read_to_string(&file).unwrap_or_default();
@@ -441,7 +449,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// checked: so one that comes when the minute's proofs are spent is fetched the next minute, not lost.
     fn wait(&self, id: [u8; 64], from: SocketAddr) {
         let mut later = lock(&self.later);
-        if later.len() < ASKED && later.iter().all(|(waits, _)| *waits != id) {
+        // One peer has a part of the places: it cannot fill them with transactions that do not exist.
+        let its = later.iter().filter(|(_, peer)| *peer == from).count();
+        if later.len() < ASKED && its < ASKED / SHARE && later.iter().all(|(waits, _)| *waits != id) {
             later.push_back((id, from));
         }
     }
@@ -454,7 +464,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             let (now, proofs) = (now(), *lock(&self.proofs));
             let spent = if proofs.0 + 60 > now { proofs.1 } else { 0 };
             let mut asked = lock(&self.asked);
-            asked.retain(|(_, at)| at + ASK > now);
+            asked.retain(|(_, at, _)| at + ASK > now);
             let coming = asked.len();
             drop(asked);
             if coming >= ASKED || u32::try_from(coming).map_or(true, |coming| spent + coming >= PROOFS) {
@@ -465,8 +475,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 continue;
             }
             let mut asked = lock(&self.asked);
-            if asked.iter().all(|(asked, _)| *asked != id) {
-                asked.push((id, now));
+            // A peer that does not send what it said it holds is asked for no more until those run out.
+            if asked.iter().filter(|(.., peer)| *peer == from).count() >= PROOFS as usize / SHARE {
+                continue;
+            }
+            if asked.iter().all(|(asked, ..)| *asked != id) {
+                asked.push((id, now, from));
                 drop(asked);
                 self.send(|to| *to == from, &Message::GetTx(id).encode());
             }
@@ -532,7 +546,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn take(&self, message: Message, from: SocketAddr) -> Result<(), mempool::Refused> {
         let Message::Tx(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
-        lock(&self.asked).retain(|(asked, _)| *asked != id);
+        lock(&self.asked).retain(|(asked, ..)| *asked != id);
         if !self.budgeted(&id, Some(from)) {
             self.wait(id, from);
             return Ok(());
@@ -699,7 +713,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if peers.len() >= PEERS {
             return Err(ErrorKind::ConnectionRefused.into());
         }
-        peers.push((at, seal, stream.try_clone()?));
+        // What is sent to it from here on must be taken soon: a peer that reads nothing is dropped.
+        stream.set_write_timeout(Some(TAKEN))?;
+        peers.push((at, Arc::new(Mutex::new((seal, stream.try_clone()?)))));
         drop(peers);
         self.send(|to| *to == at, &ask.encode());
         self.ways();
@@ -825,7 +841,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Sends a message's bytes to the peers at the addresses `to` picks.
     fn send(&self, to: impl Fn(&SocketAddr) -> bool, bytes: &[u8]) {
-        for (_, seal, stream) in lock(&self.peers).iter_mut().filter(|(at, ..)| to(at)) {
+        let links: Vec<_> = lock(&self.peers).iter().filter(|(at, _)| to(at)).map(|(_, link)| link.clone()).collect();
+        for link in links {
+            let (seal, stream) = &mut *lock(&link);
             // A peer that cannot be written to is dropped: shutting the stream ends the thread reading from it.
             if seal.send(stream, bytes).is_err() {
                 let _ = stream.shutdown(Shutdown::Both);

@@ -636,9 +636,14 @@ fn tag(owner: &Digest) -> String {
     format!("{:016x}", owner.first_chunk().map_or(0, |start| u64::from_be_bytes(*start)))
 }
 
-/// A memo's text: what is before its first zero byte.
+/// A memo's text: what is before its first zero byte. Its payer chose the bytes, so what would move the cursor,
+/// start a line or turn the text around is shown as a mark: a memo cannot write lines of the wallet's own.
 fn written(memo: &[u8]) -> String {
-    String::from_utf8_lossy(memo.split(|byte| *byte == 0).next().unwrap_or(&[])).into_owned()
+    let text = String::from_utf8_lossy(memo.split(|byte| *byte == 0).next().unwrap_or(&[])).into_owned();
+    let odd = |c: char| {
+        c.is_control() || matches!(c, '\u{2028}' | '\u{2029}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    text.chars().map(|c| if odd(c) { '\u{fffd}' } else { c }).collect()
 }
 
 /// All of standard input.
@@ -744,6 +749,12 @@ fn random<const N: usize>() -> io::Result<Zeroizing<[u8; N]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_memo_writes_no_line_of_its_own() {
+        let memo = b"thanks\n100 NLZ at address 0\x1b[2Jend\0after";
+        assert_eq!(written(memo), "thanks\u{fffd}100 NLZ at address 0\u{fffd}[2Jend");
+    }
 
     #[test]
     fn payments_sent_are_kept_sealed_until_none_is_left() {

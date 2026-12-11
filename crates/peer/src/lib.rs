@@ -183,7 +183,11 @@ impl Message {
                 let (id, places) = body.split_first_chunk::<64>()?;
                 let (places, rest) = places.as_chunks::<4>();
                 let places: Vec<u32> = places.iter().map(|at| u32::from_le_bytes(*at)).collect();
-                (rest.is_empty() && (1..=PLACES).contains(&places.len())).then_some(Message::GetProofs(*id, places))?
+                // Each place once, in order: a place named again would have its proof sent again, a megabyte
+                // for four bytes.
+                let once = places.is_sorted_by(|a, b| a < b);
+                (rest.is_empty() && once && (1..=PLACES).contains(&places.len()))
+                    .then_some(Message::GetProofs(*id, places))?
             }
             21 if body.len() <= tx::PROOFS + 68 * PLACES => {
                 let ((id, mut rest), mut proofs) = (body.split_first_chunk::<64>()?, vec![]);
@@ -432,6 +436,11 @@ impl Peer {
         mut work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
     ) -> Result<Option<Message>, Stopped> {
         let Stage::Measuring(measured, marks) = &mut self.0 else { return self.stop(Stopped::Bad) };
+        // A header too far ahead of this node's clock breaks no rule of the chain: the chain is measured up to
+        // it, and the rest shows when the headers are next asked for. Its sender may be the one whose clock is
+        // right.
+        let early = headers.iter().position(|h| h.time > now.saturating_add(chain::FUTURE_LIMIT));
+        let headers = &headers[..early.unwrap_or(headers.len())];
         let first = headers.first().map_or([0; 64], |h| h.prev);
         if measured.is_none() && !headers.is_empty() {
             let Some(end) = forks.end(&first) else { return self.stop(Stopped::Bad) };
@@ -503,6 +512,13 @@ pub fn tip(forks: &Forks) -> Option<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_proof_is_asked_for_once() {
+        let asks = |places: &[u32]| Message::decode(&Message::GetProofs([7; 64], places.to_vec()).encode());
+        assert!(asks(&[0, 3, 9]).is_some());
+        assert!(asks(&[0, 0]).is_none() && asks(&[3, 0]).is_none(), "named twice, its proof would be sent twice");
+    }
     use state::State;
     use std::path::PathBuf;
     use std::sync::LazyLock;
@@ -517,7 +533,7 @@ mod tests {
     fn node<'a>(name: &str, blocks: impl IntoIterator<Item = &'a Block>) -> (Node, Message) {
         let dir = std::env::temp_dir().join(format!("coin-peer-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let mut forks = Forks::open(&dir, false, NOW, |_| true).unwrap();
+        let mut forks = Forks::open(&dir, false, |_| true).unwrap();
         for b in blocks {
             forks.add(b, |_, _| [0; 32], NOW, |_| true).unwrap();
         }

@@ -97,16 +97,13 @@ struct Known {
 
 impl Forks {
     /// Opens the node's directory, making it if it is not there: reads the snapshot, then takes in every block that
-    /// came after it. An archive node keeps every block file. `proof_ok` and `now` are as for [`State::apply`].
+    /// came after it. An archive node keeps every block file. `proof_ok` is as for [`State::apply`]. No
+    /// block read back is too new: each was held against the clock when it was first taken, and a clock set back
+    /// since must not cut the chain short.
     ///
     /// # Errors
     /// If the directory cannot be opened or read, or holds a snapshot or a block that does not parse.
-    pub fn open(
-        dir: &Path,
-        archive: bool,
-        now: u64,
-        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
-    ) -> io::Result<Forks> {
+    pub fn open(dir: &Path, archive: bool, proof_ok: impl Fn(Proved<'_>) -> bool + Sync) -> io::Result<Forks> {
         fs::create_dir_all(dir)?;
         let (from, state, undos, blocks) = match fs::read(dir.join("snapshot")) {
             Ok(bytes) => snapshot(&bytes).ok_or(ErrorKind::InvalidData)?,
@@ -135,7 +132,7 @@ impl Forks {
         let mut forks = Forks { dir, archive, state, store, proofs, merges, late, shed, blocks, active, undos, saved };
         for at in records {
             let (block, work) = forks.read(at, true)?;
-            if let Err(Refused::Disk(kind)) = forks.take(&block, |_, _| work, Some(at), now, &proof_ok) {
+            if let Err(Refused::Disk(kind)) = forks.take(&block, |_, _| work, Some(at), u64::MAX, &proof_ok) {
                 return Err(kind.into());
             }
         }
@@ -343,7 +340,9 @@ impl Forks {
         let at = if let Some(at) = at {
             at
         } else {
-            if block.encode().len() > tx::BLOCK + tx::PROOFS || unproven(block) {
+            // Its header's own, before it is kept under the header's ID: another body kept there would stand
+            // in the way of the true one.
+            if block.encode().len() > tx::BLOCK + tx::PROOFS || unproven(block) || !block.rooted() {
                 return Err(Refused::Header);
             }
             let disk = |e: io::Error| Refused::Disk(e.kind());
@@ -644,7 +643,7 @@ mod tests {
     }
 
     fn open(dir: &Path) -> Forks {
-        Forks::open(dir, false, NOW, |_| true).unwrap()
+        Forks::open(dir, false, |_| true).unwrap()
     }
 
     /// A node and a miner's view after `shared` blocks that every branch in the test builds on.
@@ -776,7 +775,7 @@ mod tests {
     #[test]
     fn a_node_drops_old_proofs_and_keeps_the_rest_of_each_block() {
         let dir = dir("proofs");
-        let mut forks = Forks::open(&dir, false, NOW, |_| true).unwrap();
+        let mut forks = Forks::open(&dir, false, |_| true).unwrap();
         let mut state = State::default();
         for b in mine(&mut state, 2, 0) {
             add(&mut forks, &b).unwrap();
@@ -835,7 +834,7 @@ mod tests {
     #[test]
     fn a_node_that_keeps_every_block_sheds_the_proofs_its_merges_stand_for() {
         let dir = dir("shed");
-        let (mut forks, mut state) = (Forks::open(&dir, true, NOW, |_| true).unwrap(), State::default());
+        let (mut forks, mut state) = (Forks::open(&dir, true, |_| true).unwrap(), State::default());
         for b in mine(&mut state, 2, 0) {
             add(&mut forks, &b).unwrap();
         }
@@ -855,7 +854,7 @@ mod tests {
         assert_eq!(files(), 1, "the file of its proofs is gone");
         drop(forks);
         // Invariant: the block is still held whole, by its merge, and the chain is checked again from it.
-        let forks = Forks::open(&dir, true, NOW, |_| true).unwrap();
+        let forks = Forks::open(&dir, true, |_| true).unwrap();
         let held = forks.block(&paid.header.id()).unwrap();
         assert!(held.merge == [7; 100] && held.txs.iter().all(Tx::pruned) && *forks.state() == state);
         fs::remove_dir_all(&dir).unwrap();
@@ -864,7 +863,7 @@ mod tests {
     #[test]
     fn a_mended_verifier_finds_the_forged_transactions() {
         let (dir, pruned) = (dir("forged"), dir("forged-pruned"));
-        let mut forks = Forks::open(&dir, true, NOW, |_| true).unwrap();
+        let mut forks = Forks::open(&dir, true, |_| true).unwrap();
         let mut state = State::default();
         let mut blocks = mine(&mut state, 2, 0);
         for proof in [1, 2, 3] {
@@ -894,7 +893,7 @@ mod tests {
     fn a_pruned_node_keeps_a_week_of_blocks_and_an_archive_node_follows_the_most_work_to_any_depth() {
         let (dir, archive) = (dir("pruned"), dir("archive"));
         let (mut forks, mut ours) = start(&dir, 3);
-        let mut all = Forks::open(&archive, true, NOW, |_| true).unwrap();
+        let mut all = Forks::open(&archive, true, |_| true).unwrap();
         let (deep, mut blocks) = (ours.clone(), mine(&mut State::default(), 3, 0));
         blocks.extend(mine(&mut ours, 2 * KEEP, 0));
         let mut shallow = ours.clone();
@@ -921,7 +920,7 @@ mod tests {
         }
         assert!(*all.state() == heavier, "from below the undo data, by applying the chain again from its first block");
         drop(all);
-        assert!(*Forks::open(&archive, true, NOW, |_| true).unwrap().state() == heavier);
+        assert!(*Forks::open(&archive, true, |_| true).unwrap().state() == heavier);
         fs::remove_dir_all(&dir).unwrap();
         fs::remove_dir_all(&archive).unwrap();
     }

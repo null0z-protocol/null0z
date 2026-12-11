@@ -16,7 +16,7 @@
 use keys::Address;
 use node::Node;
 use std::fs;
-use std::io::{self, ErrorKind, IsTerminal};
+use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -60,18 +60,24 @@ fn main() -> io::Result<()> {
         if mergers.is_empty() { proof::merge::merged(paid) } else { proof::merge::merged_by(paid, &ask) }
     };
     let listener = TcpListener::bind(&at)?;
-    say("chain", &format!("{} blocks in {dir}{NOTICE}", node.height()));
-    say(
-        "net",
-        &format!(
-            "listening on {at}{}",
-            tor.map_or_else(String::new, |tor| format!(", every link by the proxy at {tor}"))
-        ),
-    );
-    say("net", &format!("this node is {0}: a peer named as <address>={0} must be this one", node.name()));
-    if file.is_some() {
-        say("miner", &format!("threads: {threads}, RandomX in light mode, 256 MB for each after the first"));
+    if io::stdout().is_terminal() {
+        // The window's name, and the coin's.
+        print!("\x1b]0;Null0z node{}\x07", if file.is_some() { " and miner" } else { "" });
+        println!("\x1b[1;36m{LOGO}\x1b[0m   \x1b[90mprivate, post-quantum, proof of work\x1b[0m\n");
     }
+    about("ABOUT", &format!("Null0z node {}{NOTICE}", env!("CARGO_PKG_VERSION")));
+    about("CHAIN", &format!("{} blocks in {dir}", node.height()));
+    about("LISTEN", &tor.map_or_else(|| at.clone(), |tor| format!("{at}, every link by the proxy at {tor}")));
+    about("NAME", &node.name());
+    about("", "a peer named as <address>=<name> must be this node");
+    for peer in peers {
+        about("PEER", peer);
+    }
+    if let Some(file) = file {
+        about("MINER", &format!("{threads} thread(s), RandomX in light mode, 256 MB for each after the first"));
+        about("PAYS TO", &format!("the address in {file}"));
+    }
+    about("LOG", "times are UTC; speed is in hashes a second over 10 seconds, a minute and 15 minutes");
     let (tried, found) = (AtomicU64::new(0), AtomicU64::new(0));
     thread::scope(|scope| {
         // Not when the first merged block comes: that block would wait most of a minute to be checked.
@@ -125,7 +131,7 @@ const AGAIN: Duration = Duration::from_secs(30);
 const RATE: Duration = Duration::from_secs(10);
 /// Said of the chain on a test network.
 const NOTICE: &str = if cfg!(any(feature = "test-network", feature = "public-test-network")) {
-    "; this is the Null0z test network, its coins are worth nothing; times are UTC"
+    ", test network: its coins are worth nothing"
 } else {
     ""
 };
@@ -200,52 +206,118 @@ const MERGED: Duration = Duration::from_secs(600);
 /// The longest part taken from a merger: a proof of half a megabyte and what it carries, with room.
 const PART: usize = 1 << 25;
 
-/// Prints one line of the log: the time of day (UTC), what it is about and the text.
+/// Prints one line of the log: the time of day (UTC), what it is about and the text. On a terminal the line
+/// goes above the status line, which stays the last.
 fn say(about: &str, text: &str) {
     let day = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs() % 86_400);
-    let colour = COLOURS.iter().find(|(name, _)| *name == about).filter(|_| io::stdout().is_terminal());
-    let (on, off) = colour.map_or_else(Default::default, |(_, colour)| (format!("[{colour}m"), "[0m"));
-    println!("[{:02}:{:02}:{:02}] {on}{about:<5}{off}  {text}", day / 3_600, day / 60 % 60, day % 60);
+    let time = format!("[{:02}:{:02}:{:02}]", day / 3_600, day / 60 % 60, day % 60);
+    let status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    if !io::stdout().is_terminal() {
+        return println!("{time} {about:<5}  {text}");
+    }
+    let colour = COLOURS.iter().find(|(name, _)| *name == about).map_or(0, |(_, colour)| *colour);
+    // A block found is the line a miner waits for: all of it in its colour.
+    let lit = if about == "block" { format!("\x1b[1;{colour}m") } else { String::new() };
+    print!("\r\x1b[2K\x1b[90m{time}\x1b[0m \x1b[{colour}m{about:<5}\x1b[0m  {lit}{text}\x1b[0m\n{status}");
+    let _ = io::stdout().flush();
 }
+
+/// Puts `text` in place of the status line: the last line of a terminal, written over as it changes.
+fn status(text: String) {
+    let mut status = STATUS.lock().unwrap_or_else(PoisonError::into_inner);
+    if io::stdout().is_terminal() {
+        print!("\r\x1b[2K{text}");
+        let _ = io::stdout().flush();
+        *status = text;
+    }
+}
+
+/// The status line as it was last written.
+static STATUS: Mutex<String> = Mutex::new(String::new());
+
+/// A bar of `CELLS` cells, as many of them full as `part` is of `whole`.
+fn bar(part: u64, whole: u64) -> String {
+    let full = usize::try_from(part.saturating_mul(CELLS as u64) / whole.max(1)).map_or(CELLS, |full| full.min(CELLS));
+    format!("\x1b[32m{}\x1b[90m{}\x1b[0m", "\u{2588}".repeat(full), "\u{2591}".repeat(CELLS - full))
+}
+
+/// The cells of a bar.
+const CELLS: usize = 16;
+
+/// The coin's name as the node starts.
+const LOGO: &str = r"
+  _   _ _   _ _     _     ___ _____
+ | \ | | | | | |   | |   / _ \__  /
+ |  \| | | | | |   | |  | | | |/ /
+ | |\  | |_| | |___| |__| |_| / /_
+ |_| \_|\___/|_____|_____\___/____|
+";
+
 /// Tries at one block before the next is made, so each is tried on the newest chain.
 const TRIES: u64 = 100;
 
-/// Says once a minute, and ten seconds after the start, how fast the node mines (over the last ten seconds, the
-/// minute and the quarter of an hour), where the chain is, how long this miner alone takes for a block at the
-/// minute's speed, and how many it has found.
+/// One line of what the node is, as it starts: a name in a column and what goes with it.
+fn about(name: &str, text: &str) {
+    let star = if name.is_empty() { ' ' } else { '*' };
+    if io::stdout().is_terminal() {
+        println!(" \x1b[32m{star}\x1b[0m \x1b[1;37m{name:<9}\x1b[0m \x1b[36m{text}\x1b[0m");
+    } else {
+        println!(" {star} {name:<9} {text}");
+    }
+}
+
+/// Says where the chain is each time it has a new last block, and once a minute how fast the node mines: over
+/// the last ten seconds, the minute and the quarter of an hour (none before that long has passed), and the most
+/// it reached. On a terminal the last line is the status: the speed, the chain, and how much of the work a block
+/// takes on average has been done since the last one.
 fn report(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     tried: &AtomicU64,
     found: &AtomicU64,
 ) {
-    let (mut past, mut ticks) = (std::collections::VecDeque::new(), 0);
+    let (mut past, mut ticks, mut most, mut last) = (std::collections::VecDeque::new(), 0, 0, node.height());
+    let mut since = 0_u64;
     loop {
         thread::sleep(RATE);
         past.push_front(tried.swap(0, Relaxed));
-        let first = past.len() == 1;
+        since += past[0];
         past.truncate(90);
-        ticks = (ticks + 1) % 6;
-        if !first && ticks != 0 {
-            continue;
-        }
         let over = |ticks: usize| {
-            let ticks = ticks.min(past.len());
-            past.iter().take(ticks).sum::<u64>() / (RATE.as_secs() * ticks as u64)
+            (past.len() >= ticks).then(|| past.iter().take(ticks).sum::<u64>() / (RATE.as_secs() * ticks as u64))
         };
+        let (now, shown) =
+            (over(1).unwrap_or(0), |speed: Option<u64>| speed.map_or("n/a".to_owned(), |s| s.to_string()));
+        most = most.max(now);
         let ((difficulty, waiting, peers), height) = (node.status(), node.height());
-        let alone =
-            difficulty.checked_div(over(6)).map_or_else(String::new, |s| format!(", a block in about {s} s alone"));
-        say(
-            "miner",
-            &format!(
-                "{} H/s (a minute {}, 15 minutes {}), height {height}, difficulty {difficulty}{alone}, {} found, \
-                 {waiting} tx waiting, {peers} peers",
-                over(1),
-                over(6),
-                over(90),
-                found.load(Relaxed),
-            ),
-        );
+        if std::mem::replace(&mut last, height) != height {
+            since = 0;
+            let alone = difficulty
+                .checked_div(over(6).unwrap_or(now))
+                .map_or_else(String::new, |s| format!(" (about {s} s a block alone)"));
+            say(
+                "chain",
+                &format!("height {height}, difficulty {difficulty}{alone}, {waiting} tx waiting, {peers} peers"),
+            );
+        }
+        status(format!(
+            " \x1b[1;35m{now} H/s\x1b[0m | height {height} | difficulty {difficulty} | work {} {}% | {peers} peers | \
+             {waiting} tx | {} found",
+            bar(since, difficulty),
+            since.saturating_mul(100) / difficulty.max(1),
+            found.load(Relaxed)
+        ));
+        ticks = (ticks + 1) % 6;
+        if ticks == 1 {
+            say(
+                "miner",
+                &format!(
+                    "speed 10s/60s/15m {now} {} {} H/s, max {most} H/s, {} blocks found",
+                    shown(over(6)),
+                    shown(over(90)),
+                    found.load(Relaxed)
+                ),
+            );
+        }
     }
 }
 
@@ -264,7 +336,7 @@ fn mine(
                 let found = found.fetch_add(1, Relaxed) + 1;
                 say(
                     "block",
-                    &format!("mined block {}, the reward to this wallet ({found} since the start)", node.height()),
+                    &format!("found block {}, the reward to this wallet ({found} since the start)", node.height()),
                 );
             }
             Ok(false) => _ = tried.fetch_add(TRIES, Relaxed),

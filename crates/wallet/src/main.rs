@@ -242,17 +242,18 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
                 sum(&mut ledger.notes.iter().filter(|(coin, _)| !ledger.own(coin))),
             );
             let (notes, waiting) = (own().count(), ledger.notes.len() - ledger.free().count());
-            println!("{} NLZ in {notes} notes, {waiting} notes in payments not yet mined", coins(all));
-            println!("{} of it saved", coins(kept));
+            println!("Balance   {} NLZ in {notes} notes", coins(all));
+            println!("Pending   {waiting} notes in payments not yet mined");
+            println!("Saved     {} NLZ of the balance", coins(kept));
             for (coin, _) in saved().filter(|(coin, _)| wallet::stale(coin, ledger.end.height)) {
                 println!(
                     "  the saved note at place {} is due: renew it, or its backup wallet can take it",
                     coin.position
                 );
             }
-            println!("{} saved by other wallets with this one as the backup", coins(backed));
-            println!("{} public, to be shielded", coins(wallet::total(&ledger.public).unwrap_or(u64::MAX)));
-            println!("at block {}", ledger.end.height);
+            println!("Backed    {} NLZ saved by other wallets with this one as the backup", coins(backed));
+            println!("Public    {} NLZ, to be shielded", coins(wallet::total(&ledger.public).unwrap_or(u64::MAX)));
+            println!("Height    {}", ledger.end.height);
         }
         ("received", []) => {
             for (coin, _) in &ledger.notes {

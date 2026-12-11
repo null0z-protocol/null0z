@@ -13,6 +13,7 @@ use std::fs;
 use std::io::{self, BufRead, Error, IsTerminal, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::sleep;
 use std::time::Duration;
 
@@ -25,9 +26,17 @@ const START: Duration = Duration::from_secs(2);
 /// Where the node's log is read.
 const LOG: &str = if cfg!(windows) { "the other window" } else { "the file node.log beside the wallet's files" };
 /// What may be typed.
-const HELP: &str = "Null0z wallet. Type a letter and Enter:
-  b balance    a my address    p pay    s sent    r received
-  l lock the words with a passphrase    q stop the node and close";
+#[rustfmt::skip]
+const HELP: &str = "\
+  balance    what the wallet holds
+  address    where others pay this wallet
+  pay        send NLZ to an address
+  sent       payments made
+  received   payments received
+  lock       seal the words with a passphrase
+  help       this list
+  quit       stop the node and close
+A word or its first letter, then Enter.";
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -65,18 +74,30 @@ fn main() -> io::Result<()> {
     sleep(START);
     let (store, to) =
         (data.join("store").to_string_lossy().into_owned(), data.join("to").to_string_lossy().into_owned());
-    println!("The node and its miner run apart: their log is in {LOG}.");
-    println!("{HELP}");
+    let (bold, cyan, red, off) =
+        if io::stdout().is_terminal() { ("\x1b[1m", "\x1b[1;36m", "\x1b[31m", "\x1b[0m") } else { ("", "", "", "") };
+    if io::stdout().is_terminal() {
+        // The window's name.
+        print!("\x1b]0;Null0z wallet\x07");
+    }
+    println!(
+        "{cyan}{LOGO}{off}   {bold}wallet{off}\n\nThe node and its miner run apart: their log is in {LOG}.\n\n{HELP}"
+    );
     loop {
-        let shown = match &*asked("> ")? {
+        let typed = asked(&format!("\n{cyan}[wallet]:{off} "))?.to_lowercase();
+        // A word or its first letter.
+        let command = ["balance", "address", "pay", "sent", "received", "lock", "quit"]
+            .into_iter()
+            .find(|word| !typed.is_empty() && (typed == *word || typed == word[..1]));
+        let shown = match command.map_or("", |word| &word[..1]) {
             "b" => wallet(&["balance", &store, node_at], Some(given(&words, &mut passphrase)?)),
             "a" => fs::read_to_string(&address).map(|text| format!("{text}it is in the file {}", address.display())),
             "p" => {
                 let their = asked("their address, or the file it is in: ")?;
                 let to = if Path::new(&their).is_file() { &their } else { fs::write(&to, &their).map(|()| &to)? };
                 let (amount, memo) = (asked("NLZ to pay: ")?, asked("a note to them, or nothing: ")?);
-                println!("proving, about ten seconds");
-                wallet(&["pay", &store, node_at, to, &amount, &memo], Some(given(&words, &mut passphrase)?))
+                let words = given(&words, &mut passphrase)?;
+                proving(|| wallet(&["pay", &store, node_at, to, &amount, &memo], Some(words)))
             }
             "s" => wallet(&["sent", &store, node_at], Some(given(&words, &mut passphrase)?)),
             "r" => wallet(&["received", &store, node_at], Some(given(&words, &mut passphrase)?)),
@@ -97,7 +118,7 @@ fn main() -> io::Result<()> {
             // A wrong passphrase is asked for again.
             passphrase = None;
         }
-        println!("{}", shown.unwrap_or_else(|e| format!("that did not work: {e}")).trim_end());
+        println!("{}", shown.unwrap_or_else(|e| format!("{red}that did not work: {e}{off}")).trim_end());
     }
     node.kill()
 }
@@ -148,6 +169,46 @@ fn wallet(args: &[&str], input: Option<String>) -> io::Result<String> {
     }
     Err(Error::other(String::from_utf8_lossy(&out.stderr).into_owned()))
 }
+
+/// Runs `pay`, which proves for about ten seconds, with a bar on a terminal that fills over that time and is
+/// wiped when the payment is sent.
+fn proving(pay: impl FnOnce() -> io::Result<String>) -> io::Result<String> {
+    if !io::stdout().is_terminal() {
+        println!("proving, about ten seconds");
+        return pay();
+    }
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for tick in 0.. {
+                if done.load(Relaxed) {
+                    break;
+                }
+                let full = (tick / 2).min(CELLS);
+                let (full, rest) = ("\u{2588}".repeat(full), "\u{2591}".repeat(CELLS - full));
+                print!("\r\x1b[2Kproving \x1b[32m{full}\x1b[90m{rest}\x1b[0m {} s", tick / 4);
+                let _ = io::stdout().flush();
+                sleep(Duration::from_millis(250));
+            }
+            print!("\r\x1b[2K");
+        });
+        let paid = pay();
+        done.store(true, Relaxed);
+        paid
+    })
+}
+
+/// The cells of the bar, full after ten seconds.
+const CELLS: usize = 20;
+
+/// The coin's name as the wallet starts.
+const LOGO: &str = r"
+  _   _ _   _ _     _     ___ _____
+ | \ | | | | | |   | |   / _ \__  /
+ |  \| | | | | |   | |  | | | |/ /
+ | |\  | |_| | |___| |__| |_| / /_
+ |_| \_|\___/|_____|_____\___/____|
+";
 
 /// The line typed in answer to a question that must not stay on the screen: not shown as it is typed where
 /// the terminal knows how (the sequence for hidden text), and its line wiped after.

@@ -103,9 +103,11 @@ nothing yet passes work between them.
 
 A merge is a tree, so its pieces can be made on different machines and the miner only puts them together.
 
-- `merger <address>` is a program that does one job at a time for whoever reaches it: every core and
-  several gigabytes for about 18 s a job. The link is in the clear and anyone who reaches the address can
-  make it work, so it listens on a network of the miner's own.
+- `merger <address> <directory> [<node's name>]...` is a program that does one job at a time: every core
+  and several gigabytes for about 18 s a job. The link is the nodes' encrypted link, and each end shows who
+  it is on it (2026-12-11): the merger keeps an identity in its directory and prints its name, and with
+  nodes' names it works for those nodes alone. With none it works for whoever reaches it.
+- A merger named to the node as `<address>=<name>` must be that merger, or its part is not taken.
 - `node ... --merge --mergers <address>,<address>,...` cuts each merge into jobs: the payments in twos,
   then the merges in twos, a round at a time, each round's jobs handed out at once (`merge::merged_by`). A
   job carries two payments with their proofs, or the two parts under it; the answer is a part: a proof and
@@ -118,7 +120,8 @@ A merge is a tree, so its pieces can be made on different machines and the miner
 
 ## Not decided or not built
 
-- Many machines merging for one miner, and any market in which others make merges for a miner.
+- Many machines merging for one miner over real lines (the link is ready for it: run on one PC
+  2026-12-11, three jobs and a merge of two payments mined), and any market in which others make merges for a miner.
 - A node test with two real payments merged and mined: the merge is tested real in `crates/proof` and the
   node's part with a stand-in merge.
 - One tree for payments of every shape: each shape present costs its own top proof of about 490 kB.

@@ -16,7 +16,7 @@
 use keys::Address;
 use node::Node;
 use std::fs;
-use std::io::{self, ErrorKind, IsTerminal, Read, Write};
+use std::io::{self, ErrorKind, IsTerminal};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
@@ -41,11 +41,6 @@ fn main() -> io::Result<()> {
     // The machines that merge for this one, if any: each does one job at a time.
     let mergers = rest.first().is_some_and(|flag| flag == "--mergers").then(|| rest.drain(..2).nth(1)).flatten();
     let mergers: Vec<String> = mergers.iter().flat_map(|list| list.split(',')).map(String::from).collect();
-    let (free, freed) = (Mutex::new(mergers.clone()), Condvar::new());
-    let ask = |job: &[u8]| ask(&free, &freed, job);
-    let merge = |paid: &[tx::Paid<'_>]| {
-        if mergers.is_empty() { proof::merge::merged(paid) } else { proof::merge::merged_by(paid, &ask) }
-    };
     let (file, threads, peers) = match &rest[..] {
         [mine, file, flag, threads, peers @ ..] if mine == "--mine" && flag == "--threads" => {
             (Some(file), threads.parse().map_err(|_| ErrorKind::InvalidInput)?, peers)
@@ -59,6 +54,11 @@ fn main() -> io::Result<()> {
     };
     let work = randomx::work();
     let node = Node::open(Path::new(&dir), archive, &work, proof::proves)?.through(tor.clone());
+    let (free, freed, me) = (Mutex::new(mergers.clone()), Condvar::new(), node::identity(Path::new(&dir))?);
+    let ask = |job: &[u8]| ask(&free, &freed, &me, job);
+    let merge = |paid: &[tx::Paid<'_>]| {
+        if mergers.is_empty() { proof::merge::merged(paid) } else { proof::merge::merged_by(paid, &ask) }
+    };
     let listener = TcpListener::bind(&at)?;
     say(
         "chain",
@@ -174,7 +174,7 @@ fn merges<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool 
 }
 
 /// Takes a job to the first of the mergers `free` that has none, waiting for one, and brings its part back.
-fn ask(free: &Mutex<Vec<String>>, freed: &Condvar, job: &[u8]) -> Option<Vec<u8>> {
+fn ask(free: &Mutex<Vec<String>>, freed: &Condvar, me: &keys::Identity, job: &[u8]) -> Option<Vec<u8>> {
     let mut waiting = free.lock().unwrap_or_else(PoisonError::into_inner);
     let merger = loop {
         match waiting.pop() {
@@ -183,7 +183,7 @@ fn ask(free: &Mutex<Vec<String>>, freed: &Condvar, job: &[u8]) -> Option<Vec<u8>
         }
     };
     drop(waiting);
-    let part = asked(&merger, job);
+    let part = asked(&merger, me, job);
     if let Err(e) = &part {
         say("merge", &format!("{merger}: {e}"));
     }
@@ -192,24 +192,25 @@ fn ask(free: &Mutex<Vec<String>>, freed: &Condvar, job: &[u8]) -> Option<Vec<u8>
     part.ok()
 }
 
-/// Sends a merger its job and takes the part it answers with: four bytes of length before each.
-fn asked(merger: &str, job: &[u8]) -> io::Result<Vec<u8>> {
-    let mut link = TcpStream::connect(merger)?;
-    link.set_read_timeout(Some(MERGED))?;
-    let len = u32::try_from(job.len()).map_err(|_| ErrorKind::InvalidInput)?;
-    link.write_all(&[&len.to_le_bytes()[..], job].concat())?;
-    let mut len = [0; 4];
-    link.read_exact(&mut len)?;
-    let len = Some(u32::from_le_bytes(len)).filter(|len| (1..=PART).contains(len)).ok_or(ErrorKind::InvalidData)?;
-    let mut part = vec![0; len as usize];
-    link.read_exact(&mut part)?;
-    Ok(part)
+/// Sends a merger its job and takes the part it answers with, over an encrypted link on which each end has
+/// shown who it is. A merger named as `<address>=<name>` must be that one.
+fn asked(merger: &str, me: &keys::Identity, job: &[u8]) -> io::Result<Vec<u8>> {
+    let (at, name) = merger.split_once('=').map_or((merger, None), |(at, name)| (at, Some(name)));
+    let mut stream = TcpStream::connect(at)?;
+    stream.set_read_timeout(Some(MERGED))?;
+    let (mut seal, mut open, shown) = node::met(&mut stream, me, true)?;
+    if name.is_some_and(|name| name != shown) {
+        return Err(ErrorKind::PermissionDenied.into());
+    }
+    seal.send(&mut stream, job)?;
+    let part = open.receive(&mut stream)?;
+    if part.is_empty() || part.len() > PART { Err(ErrorKind::InvalidData.into()) } else { Ok(part) }
 }
 
 /// How long a merger has for a job: minutes on a slow machine.
 const MERGED: Duration = Duration::from_secs(600);
 /// The longest part taken from a merger: a proof of half a megabyte and what it carries, with room.
-const PART: u32 = 1 << 25;
+const PART: usize = 1 << 25;
 
 /// Prints one line of the log: the time of day (UTC), what it is about and the text.
 fn say(about: &str, text: &str) {

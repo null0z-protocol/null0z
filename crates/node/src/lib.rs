@@ -167,12 +167,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let later = Mutex::default();
         let (lot, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
         let tor = None;
-        let seed = dir.join("identity");
-        if !seed.exists() {
-            std::fs::write(&seed, *random::<32>()?)?;
-        }
-        let seed = Zeroizing::new(<[u8; 32]>::try_from(std::fs::read(&seed)?).map_err(|_| ErrorKind::InvalidData)?);
-        let (identity, pins) = (keys::Identity::new(*seed), Mutex::default());
+        let (identity, pins) = (identity(dir)?, Mutex::default());
         Ok(Node {
             identity,
             pins,
@@ -223,7 +218,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// its node talks to this one and no other.
     #[must_use]
     pub fn name(&self) -> String {
-        keys::node_name(self.identity.key()).iter().fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"))
+        hex(&keys::node_name(self.identity.key()))
     }
 
     /// The number of blocks in the active chain.
@@ -670,15 +665,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         };
         // Each end says who it is before anything else; one whose name was given with its place must be that one.
         let (mut seal, mut open) = (seal, open);
-        let signature = self.identity.sign(seal.name(), *random()?);
-        seal.send(stream, &Message::Am(Box::new(*self.identity.key()), Box::new(signature)).encode())?;
+        say(&self.identity, &mut seal, stream)?;
         let pinned = lock(&self.pins).iter().find(|(pinned, _)| *pinned == at).map(|(_, name)| *name);
-        if let Some(name) = pinned.filter(|_| connected) {
-            let shown = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
-            let Message::Am(key, signature) = shown else { return Err(ErrorKind::PermissionDenied.into()) };
-            if keys::node_name(&key) != name || !keys::node_verify(&key, seal.name(), &signature) {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
+        if let Some(name) = pinned.filter(|_| connected)
+            && shown(&open.receive(stream)?, &seal) != Some(name)
+        {
+            return Err(ErrorKind::PermissionDenied.into());
         }
         stream.set_read_timeout(Some(SILENT))?;
         let (peer, ask) = Peer::new(&lock(&self.forks));
@@ -816,6 +808,53 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
         }
     }
+}
+
+/// The identity whose seed is the file `identity` of `dir`, made the first time: a node's, or that of a machine
+/// that merges for one.
+///
+/// # Errors
+/// If the file cannot be written or read, or is not a seed.
+pub fn identity(dir: &Path) -> io::Result<keys::Identity> {
+    let seed = dir.join("identity");
+    if !seed.exists() {
+        std::fs::write(&seed, *random::<32>()?)?;
+    }
+    let seed = Zeroizing::new(<[u8; 32]>::try_from(std::fs::read(&seed)?).map_err(|_| ErrorKind::InvalidData)?);
+    Ok(keys::Identity::new(*seed))
+}
+
+/// Opens the encrypted link on `stream`, says who this end is and takes who the other end shows it is: its
+/// name in hex, as [`Node::name`] gives a node's. The link between a node and a machine that merges for it.
+///
+/// # Errors
+/// If the stream fails, or the other end does not show who it is.
+pub fn met(stream: &mut TcpStream, identity: &keys::Identity, connected: bool) -> io::Result<(Seal, Open, String)> {
+    let randomness = random::<64>()?;
+    let (mut seal, mut open) = if connected {
+        link::connect(stream, *randomness)?
+    } else {
+        link::accept(stream, std::array::from_fn(|i| randomness[i]))?
+    };
+    say(identity, &mut seal, stream)?;
+    let name = shown(&open.receive(stream)?, &seal).ok_or(ErrorKind::PermissionDenied)?;
+    Ok((seal, open, hex(&name)))
+}
+
+/// Says who this end of a link is: its identity key and that key's signature over the link's name.
+fn say(identity: &keys::Identity, seal: &mut Seal, stream: &mut TcpStream) -> io::Result<()> {
+    let signature = identity.sign(seal.name(), *random()?);
+    seal.send(stream, &Message::Am(Box::new(*identity.key()), Box::new(signature)).encode())
+}
+
+/// The name of the node that said `bytes` on the link, if they say who it is and the signature is its own.
+fn shown(bytes: &[u8], seal: &Seal) -> Option<[u8; 32]> {
+    let Message::Am(key, signature) = Message::decode(bytes)? else { return None };
+    keys::node_verify(&key, seal.name(), &signature).then(|| keys::node_name(&key))
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"))
 }
 
 /// The part of the network a place is in: the first half of an IPv4 address, the first quarter of an IPv6 one.
@@ -1405,6 +1444,20 @@ mod tests {
         let (work, proof_ok): (Work, ProofOk) = (|_, _| [0; 32], |_| true);
         let again: Test = Node::open(&dir, false, work, proof_ok).unwrap();
         assert_eq!(again.name(), b.name());
+    }
+
+    #[test]
+    fn two_ends_that_meet_learn_who_the_other_is() {
+        let (one, other) = (keys::Identity::new([1; 32]), keys::Identity::new([2; 32]));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let came = thread::spawn(move || met(&mut listener.accept().unwrap().0, &other, false).unwrap().2);
+        let (seal, _open, name) = met(&mut TcpStream::connect(at).unwrap(), &one, true).unwrap();
+        assert_eq!(name, hex(&keys::node_name(keys::Identity::new([2; 32]).key())));
+        assert_eq!(came.join().unwrap(), hex(&keys::node_name(one.key())));
+        // What an end says on one link shows nothing on another.
+        let said = Message::Am(Box::new(*one.key()), Box::new(one.sign(&[7; 64], [0; 32]))).encode();
+        assert!(shown(&said, &seal).is_none());
     }
 
     #[test]

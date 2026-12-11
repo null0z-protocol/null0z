@@ -505,9 +505,15 @@ impl Forks {
         let archive = self.archive;
         self.blocks.retain(|id, known| archive || known.header.height >= floor || on_chain(id, &known.header));
 
+        // Written beside the old snapshot and renamed over it, so a crash leaves one of the two whole; and piece
+        // by piece, so the state, which is most of it, is in memory once more and not twice.
+        let new = self.dir.join("snapshot.new");
+        let mut file = File::create(&new)?;
         let state = self.state.encode();
-        let mut b = [&from.to_le_bytes()[..], &(state.len() as u64).to_le_bytes(), &state].concat();
-        b.extend((self.undos.len() as u64).to_le_bytes());
+        file.write_all(&[&from.to_le_bytes()[..], &(state.len() as u64).to_le_bytes()].concat())?;
+        file.write_all(&state)?;
+        drop(state);
+        let mut b = (self.undos.len() as u64).to_le_bytes().to_vec();
         for undo in self.undos.iter().map(Undo::encode) {
             b.extend((undo.len() as u64).to_le_bytes());
             b.extend(undo);
@@ -515,9 +521,6 @@ impl Forks {
         for Known { header, total, at } in self.blocks.values() {
             b.extend([&header.encode()[..], &total.to_le_bytes(), &at.0.to_le_bytes(), &at.1.to_le_bytes()].concat());
         }
-        // Written beside the old snapshot and renamed over it, so a crash leaves one of the two whole.
-        let new = self.dir.join("snapshot.new");
-        let mut file = File::create(&new)?;
         file.write_all(&b)?;
         file.sync_all()?;
         fs::rename(new, self.dir.join("snapshot"))?;

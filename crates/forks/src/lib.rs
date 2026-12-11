@@ -24,6 +24,7 @@
 //! whose parent is not known is refused, and `crates/peer` asks for blocks parent first, and only for a chain
 //! whose headers have shown more work, so cheap blocks on an old part of the chain are never asked for.
 
+use chain::monero::{self, Seen};
 use chain::{End, Header};
 use hash::Digest;
 use state::{Block, Reject, State, Undo};
@@ -93,6 +94,8 @@ struct Known {
     total: u128,
     /// Where the block is in the block files, if its file has not been deleted.
     at: At,
+    /// What the merged blocks up to it have shown of Monero: not saved, worked out again from the headers.
+    seen: Seen,
 }
 
 impl Forks {
@@ -255,7 +258,7 @@ impl Forks {
             epoch.checked_sub(chain::EPOCH).map_or([0; 64], |before| self.ancestor(id, before)),
             self.ancestor(id, epoch),
         ];
-        Some(End::new(*id, last.header.height.wrapping_add(1), last.total, past, keys))
+        Some(End::new(*id, last.header.height.wrapping_add(1), last.total, past, keys).seen(last.seen))
     }
 
     /// The block at `height` on the chain that ends with block `id`: zeros if this node does not know it.
@@ -332,7 +335,7 @@ impl Forks {
         if self.blocks.contains_key(&id) {
             return Ok(false);
         }
-        let (total, key) = self.fits(&header, now)?;
+        let (total, key, seen) = self.fits(&header, now)?;
         let work = chain::work_of(&header, &key, work).filter(|work| chain::meets(work, header.difficulty));
         let work = work.ok_or(Refused::Work)?;
         let at = if let Some(at) = at {
@@ -351,7 +354,7 @@ impl Forks {
             let record = [&work[..], &file.to_le_bytes(), &start.to_le_bytes(), &block.light()].concat();
             self.store.append(&record).map_err(disk)?
         };
-        self.blocks.insert(id, Known { header, total, at });
+        self.blocks.insert(id, Known { header, total, at, seen });
         if total <= self.active.last().map_or(0, |id| self.blocks[id].total) {
             return Ok(false);
         }
@@ -367,13 +370,13 @@ impl Forks {
 
     /// The work of the chain up to a block with this header and the RandomX key it is mined under, if the header is
     /// what its parent's chain requires next.
-    fn fits(&self, h: &Header, now: u64) -> Result<(u128, [u8; 32]), Refused> {
+    fn fits(&self, h: &Header, now: u64) -> Result<(u128, [u8; 32], Seen), Refused> {
         let mut end = self.end(&h.prev).ok_or(Refused::Orphan)?;
         if !self.archive && end.height < self.floor() {
             return Err(Refused::Deep);
         }
         let key = end.key();
-        if end.push(h, now) { Ok((end.total, key)) } else { Err(Refused::Header) }
+        if end.push(h, now) { Ok((end.total, key, end.monero())) } else { Err(Refused::Header) }
     }
 
     /// Makes the chain ending in `tip` the active one, or puts the old one back and forgets the block that failed.
@@ -516,7 +519,7 @@ impl Forks {
             b.extend((undo.len() as u64).to_le_bytes());
             b.extend(undo);
         }
-        for Known { header, total, at } in self.blocks.values() {
+        for Known { header, total, at, .. } in self.blocks.values() {
             b.extend([&header.encode()[..], &total.to_le_bytes(), &at.0.to_le_bytes(), &at.1.to_le_bytes()].concat());
         }
         file.write_all(&b)?;
@@ -547,9 +550,26 @@ fn snapshot(mut b: &[u8]) -> Option<Snapshot> {
         let header = Header::decode(b)?;
         let total = u128::from_le_bytes(*take(b)?);
         let at = (u32::from_le_bytes(*take(b)?), number(b)?);
-        blocks.insert(header.id(), Known { header, total, at });
+        blocks.insert(header.id(), Known { header, total, at, seen: Seen::default() });
     }
+    seen(&mut blocks);
     Some((from, state, undos, blocks))
+}
+
+/// Works out again what each block's merged blocks have shown of Monero, parents first. A block whose parent is
+/// not known starts from nothing seen.
+fn seen(blocks: &mut HashMap<Digest, Known>) {
+    let mut ids: Vec<(u64, Digest)> = blocks.iter().map(|(id, known)| (known.header.height, *id)).collect();
+    ids.sort_unstable();
+    for (_, id) in ids {
+        let header = &blocks[&id].header;
+        let before = blocks.get(&header.prev).map_or_else(Seen::default, |parent| parent.seen);
+        let merged = monero::Block::decode(&header.aux).and_then(|block| before.next(&block, header.time));
+        let seen = merged.unwrap_or(before);
+        if let Some(known) = blocks.get_mut(&id) {
+            known.seen = seen;
+        }
+    }
 }
 
 /// A proof's length as it is written before it.

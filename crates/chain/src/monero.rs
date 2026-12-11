@@ -78,7 +78,7 @@ impl Block {
             return None;
         }
         let mut tx = &self.coinbase[..];
-        let (prefix, extra) = coinbase(&mut tx)?;
+        let (prefix, extra, _) = coinbase(&mut tx)?;
         let (params, root) = tag(extra).filter(|_| tx.is_empty())?;
         if rooted(*commitment, slot(params), &self.aux)? != root {
             return None;
@@ -100,7 +100,7 @@ impl Block {
         let (_prev_and_nonce, mut b) = b.split_at_checked(32 + 4)?;
         let head = blob[..blob.len() - b.len()].to_vec();
         let start = b;
-        let (prefix, _) = coinbase(&mut b)?;
+        let (prefix, ..) = coinbase(&mut b)?;
         let coinbase = start[..start.len() - b.len()].to_vec();
         let others = varint(&mut b)?;
         let (hashes, rest) = b.as_chunks::<32>();
@@ -111,6 +111,72 @@ impl Block {
         let leaves: Vec<[u8; 32]> = std::iter::once(mined).chain(hashes.iter().copied()).collect();
         Some(Block { seed, head, count: others + 1, coinbase, branch: branch(&leaves, 0), aux })
     }
+}
+
+/// What a chain's merged blocks have shown of Monero, to bound the RandomX keys the next may use: the Monero
+/// height and time of the last, and the key of each of the last two Monero key epochs seen, the later last, as
+/// (the epoch's first height, key). All zeros before the first merged block.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Seen {
+    /// The Monero height of the last merged block.
+    pub height: u64,
+    /// Its time on this chain.
+    pub time: u64,
+    /// The last two Monero key epochs seen and their keys, the later last.
+    pub keys: [(u64, [u8; 32]); 2],
+}
+
+/// Monero blocks a merged block may name below the last one's: a short reorganization of Monero (provisional).
+const BACK: u64 = 64;
+/// Monero blocks a merged block may name beyond the last one's, more than the time between them allows at one a
+/// minute, twice Monero's pace: a day of Monero's blocks (provisional).
+const AHEAD: u64 = 720;
+
+impl Seen {
+    /// What has been seen after a merged block at `time` whose Monero block is `block`, if its key is one
+    /// Monero's schedule allows: the key of the Monero epoch its height falls in, the same as before for an epoch
+    /// seen, a new one only for a later epoch, and a height no further on than the time since the last merged
+    /// block allows. So a chain takes a new key at most about once a Monero epoch (2,048 blocks, some 68 hours),
+    /// and a node builds a RandomX machine for no other.
+    #[must_use]
+    pub fn next(&self, block: &Block, time: u64) -> Option<Seen> {
+        let height = coinbase(&mut &block.coinbase[..])?.2;
+        let epoch = crate::key_height(height);
+        let key = (epoch, block.seed);
+        if *self == Seen::default() {
+            return Some(Seen { height, time, keys: [(0, [0; 32]), key] });
+        }
+        let ahead = self.height + time.saturating_sub(self.time) / 60 + AHEAD;
+        if height + BACK < self.height || height > ahead {
+            return None;
+        }
+        let keys = match self.keys {
+            [_, last] if epoch == last.0 => (last == key).then_some(self.keys)?,
+            [before, _] if epoch == before.0 && self.keys[0] != (0, [0; 32]) => (before == key).then_some(self.keys)?,
+            [_, last] if epoch > last.0 => [last, key],
+            _ => return None,
+        };
+        Some(Seen { height: height.max(self.height), time, keys })
+    }
+
+    /// The bytes [`Seen::decode`] reads.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let [(first, one), (second, two)] = self.keys;
+        let n = u64::to_le_bytes;
+        [&n(self.height)[..], &n(self.time), &n(first), &one, &n(second), &two].concat()
+    }
+
+    /// What [`Seen::encode`] wrote, from exactly `LEN` bytes.
+    #[must_use]
+    pub fn decode(b: &[u8; Seen::LEN]) -> Seen {
+        let n = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| b[at + i]));
+        let key = |at: usize| std::array::from_fn(|i| b[at + i]);
+        Seen { height: n(0), time: n(8), keys: [(n(16), key(24)), (n(56), key(64))] }
+    }
+
+    /// Bytes of a `Seen`.
+    pub const LEN: usize = 96;
 }
 
 /// The hashes beside leaf `index` on its way to the root of Monero's tree of `leaves` (`tree_hash`), leaf first.
@@ -179,9 +245,9 @@ fn varint(b: &mut &[u8]) -> Option<u64> {
     None
 }
 
-/// A version 2 coinbase's prefix and its extra field, taken from the front of `tx` with the `RingCT` type after
+/// A version 2 coinbase's prefix, its extra field and the Monero height it names, taken from the front of `tx` with the `RingCT` type after
 /// them, which must be none: one input that makes coins, outputs to keys, the extra field.
-fn coinbase<'a>(tx: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
+fn coinbase<'a>(tx: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8], u64)> {
     let start: &'a [u8] = tx;
     let mut b = start;
     let (version, _unlock) = (varint(&mut b)?, varint(&mut b)?);
@@ -191,7 +257,7 @@ fn coinbase<'a>(tx: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
     if version != 2 || inputs != 1 || *gen_tag != 0xff {
         return None;
     }
-    varint(&mut b)?; // the Monero height
+    let height = varint(&mut b)?;
     let outputs = varint(&mut b)?;
     if outputs > OUTPUTS {
         return None;
@@ -212,7 +278,7 @@ fn coinbase<'a>(tx: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
     let prefix = &start[..start.len() - rest.len()];
     let (none, rest) = rest.split_first()?;
     *tx = rest;
-    (*none == 0).then_some((prefix, extra))
+    (*none == 0).then_some((prefix, extra, height))
 }
 
 /// The merge-mining tag in a coinbase's extra field: its parameters and root. The fields before it must be ones
@@ -329,7 +395,7 @@ mod tests {
         put(&mut tx, extra.len() as u64);
         tx.extend(extra);
         tx.push(0);
-        let (prefix, _) = coinbase(&mut &tx[..]).unwrap();
+        let (prefix, ..) = coinbase(&mut &tx[..]).unwrap();
         let mined = keccak(&[keccak(prefix), keccak(&[0]), [0; 32]].concat());
         let leaves: Vec<[u8; 32]> =
             std::iter::once(mined).chain((0..others).map(|i| [i.to_le_bytes()[0]; 32])).collect();
@@ -419,6 +485,32 @@ mod tests {
         wrong.aux.reverse();
         assert!(wrong.blob(&commitment(&h)).is_none());
         assert_eq!(slot(0), (0, 1), "one chain: the tag's root is its commitment");
+    }
+
+    /// A Monero block at Monero height `height` mined under `seed`.
+    fn at(height: u64, seed: u8) -> Block {
+        let block = monero(0, [0; 32], 0);
+        let mut coinbase = vec![2, 60, 1, 0xff];
+        put(&mut coinbase, height);
+        coinbase.extend(&block.coinbase[8..]);
+        Block { seed: [seed; 32], coinbase, ..block }
+    }
+
+    #[test]
+    fn a_merged_block_takes_the_key_of_its_monero_epoch_and_a_new_one_only_as_time_allows() {
+        let first = Seen::default().next(&at(10_000, 1), 1_000).unwrap();
+        assert_eq!(first.keys[1], (crate::key_height(10_000), [1; 32]), "the first merged block sets the key");
+        assert!(first.next(&at(10_005, 1), 1_100).is_some(), "the same epoch, the same key");
+        assert!(first.next(&at(10_005, 2), 1_100).is_none(), "the same epoch, another key");
+        assert!(first.next(&at(10_000 - 65, 1), 1_100).is_none(), "too far below the last");
+        assert!(first.next(&at(10_000 + 721, 1), 1_059).is_none(), "further on than the time allows");
+        // The next epoch's first block is at 10,305 (2,048 * 5 + 64 + 1), and a day of time passes.
+        let next = first.next(&at(10_320, 2), 1_000 + 86_400).unwrap();
+        assert_eq!(next.keys, [first.keys[1], (crate::key_height(10_320), [2; 32])]);
+        assert!(next.next(&at(10_300, 1), 86_500).is_some(), "the epoch before, still in reach, its own key");
+        assert!(next.next(&at(10_300, 3), 86_500).is_none(), "the epoch before, another key");
+        assert!(next.next(&at(10_320, 1), 86_500).is_none(), "an epoch keeps its key");
+        assert_eq!(Seen::decode(&next.encode().try_into().unwrap()), next);
     }
 
     #[test]

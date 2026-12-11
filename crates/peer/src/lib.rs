@@ -41,8 +41,9 @@ const NODE: usize = 18;
 /// The version of what nodes say to each other and of the rules they hold blocks to, said with `Am`. It goes up
 /// with every change an older node would not understand. A node keeps a link to a peer that runs `OLDEST` or
 /// later, speaking to each in the forms that peer knows, and a change takes effect at a height set ahead, so that
-/// updating one node splits nothing (spec: "Network", versions). Builds from before said none: protocol 0.
-pub const PROTOCOL: u32 = 1;
+/// updating one node splits nothing (spec: "Network", versions). Builds from before said none: protocol 0. 2: a
+/// merged block's RandomX key must be one Monero's schedule allows, from `chain::KEYS_FROM`.
+pub const PROTOCOL: u32 = 2;
 /// The oldest protocol this node still speaks.
 pub const OLDEST: u32 = 1;
 
@@ -346,7 +347,7 @@ enum Stage {
     Idle,
     /// Headers asked for. Once the first have come: the block they start after, the chain checked so far, and the
     /// last ID of each full batch.
-    Measuring(Option<(Digest, End)>, Vec<Digest>),
+    Measuring(Option<Box<(Digest, End)>>, Vec<Digest>),
     /// The peer's chain has more work. `want` are the blocks still to fetch from the batch in hand; `marks` are
     /// the ends of the batches to ask for after it, the first of which starts after `from`.
     Fetching { from: Digest, marks: VecDeque<Digest>, want: VecDeque<Digest> },
@@ -530,9 +531,9 @@ impl Peer {
         let first = headers.first().map_or([0; 64], |h| h.prev);
         if measured.is_none() && !headers.is_empty() {
             let Some(end) = forks.end(&first) else { return self.stop(Stopped::Bad) };
-            *measured = Some((first, end));
+            *measured = Some(Box::new((first, end)));
         }
-        let Some((from, end)) = measured else { return Ok(self.idle()) };
+        let Some((from, end)) = measured.as_deref_mut() else { return Ok(self.idle()) };
         if !headers.is_empty() && first != end.id {
             return Ok(Some(self.again(forks))); // its chain changed between two batches
         }

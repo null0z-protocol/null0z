@@ -17,6 +17,10 @@ pub const TARGET: u64 = if cfg!(feature = "test-network") {
 } else {
     300
 };
+/// The height from which a merged block's RandomX key must be one Monero's schedule allows
+/// ([`monero::Seen::next`]): set ahead on the public test network, whose blocks before it were taken without the
+/// rule (protocol 2, 2026-12-11), and from the first block elsewhere.
+pub const KEYS_FROM: u64 = if cfg!(feature = "public-test-network") { 400 } else { 0 };
 /// Blocks the difficulty averages over. Provisional.
 pub const WINDOW: usize = 60;
 /// How far ahead of a node's clock a block's time may be: `WINDOW * TARGET / 20`, Zawy's advice for LWMA. Provisional.
@@ -128,6 +132,7 @@ pub struct End {
     pub total: u128,
     past: Vec<(u64, u64)>,
     keys: [Digest; 2],
+    seen: monero::Seen,
 }
 
 impl End {
@@ -136,16 +141,29 @@ impl End {
     /// multiple of `EPOCH`, the later one last: zeros for one that is not there.
     #[must_use]
     pub fn new(id: Digest, height: u64, total: u128, past: Vec<(u64, u64)>, keys: [Digest; 2]) -> End {
-        End { id, height, total, past, keys }
+        End { id, height, total, past, keys, seen: monero::Seen::default() }
     }
 
-    /// The end as bytes, for a wallet to save.
+    /// The same end, its merged blocks having shown `seen`.
+    #[must_use]
+    pub fn seen(self, seen: monero::Seen) -> End {
+        End { seen, ..self }
+    }
+
+    /// What its merged blocks have shown of Monero.
+    #[must_use]
+    pub fn monero(&self) -> monero::Seen {
+        self.seen
+    }
+
+    /// The end as bytes, for a wallet to save: what [`End::new`] takes, then what its merged blocks have shown
+    /// and a byte 1, which an end saved before has not, so that its length tells the two apart.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let n = |x: u64| x.to_le_bytes();
         let head = [&self.id[..], &n(self.height), &self.total.to_le_bytes(), &self.keys[0], &self.keys[1]].concat();
         let past = self.past.iter().flat_map(|&(time, difficulty)| [n(time), n(difficulty)].concat());
-        head.into_iter().chain(past).collect()
+        head.into_iter().chain(past).chain(self.seen.encode()).chain([1]).collect()
     }
 
     /// The end [`End::encode`] wrote, or `None` if the bytes are not one.
@@ -156,11 +174,18 @@ impl End {
         let (total, b) = b.split_first_chunk()?;
         let (first, b) = b.split_first_chunk()?;
         let (second, b) = b.split_first_chunk()?;
+        let (b, seen) = match b.split_last() {
+            Some((1, b)) if b.len() % 16 == monero::Seen::LEN % 16 => {
+                let (b, seen) = b.split_last_chunk()?;
+                (b, monero::Seen::decode(seen))
+            }
+            _ => (b, monero::Seen::default()),
+        };
         let (past, rest) = b.as_chunks::<16>();
         let n = |at: usize, pair: &[u8; 16]| u64::from_le_bytes(std::array::from_fn(|i| pair[at + i]));
         let past = past.iter().map(|pair| (n(0, pair), n(8, pair))).collect();
         let (height, total) = (u64::from_le_bytes(*height), u128::from_le_bytes(*total));
-        rest.is_empty().then(|| End::new(*id, height, total, past, [*first, *second]))
+        rest.is_empty().then(|| End::new(*id, height, total, past, [*first, *second]).seen(seen))
     }
 
     /// The RandomX key the next block is mined under: the first half of the ID of this chain's block at
@@ -178,11 +203,19 @@ impl End {
         median(&self.past.iter().map(|&(time, _)| time).collect::<Vec<_>>()) + 1
     }
 
-    /// Adds `h` if it has the parent, height, difficulty and time this chain requires next. Its proof of work is
-    /// for the caller to check.
+    /// Adds `h` if it has the parent, height, difficulty and time this chain requires next, and, merged, a
+    /// RandomX key Monero's schedule allows (from `KEYS_FROM`). Its proof of work is for the caller to check.
     pub fn push(&mut self, h: &Header, now: u64) -> bool {
         let times: Vec<u64> = self.past.iter().map(|&(time, _)| time).collect();
-        let fits = (h.aux.is_empty() || Monero::decode(&h.aux).is_some())
+        let seen = if h.aux.is_empty() {
+            Some(self.seen)
+        } else {
+            let next = Monero::decode(&h.aux).map(|monero| self.seen.next(&monero, h.time));
+            next.and_then(|next| {
+                if h.height.checked_sub(KEYS_FROM).is_some() { next } else { Some(next.unwrap_or(self.seen)) }
+            })
+        };
+        let fits = seen.is_some()
             && h.prev == self.id
             && h.height == self.height
             && h.difficulty == next_difficulty(&self.past)
@@ -195,6 +228,7 @@ impl End {
             }
             (self.id, self.height, self.total) =
                 (h.id(), h.height.wrapping_add(1), self.total + u128::from(h.difficulty));
+            self.seen = seen.unwrap_or_default();
         }
         fits
     }
@@ -416,6 +450,17 @@ mod tests {
         assert_eq!(end.earliest(), 106, "two blocks: the later of the two middle times, and one more");
         let times = [100, 105];
         assert!(time_ok(end.earliest(), &times, 0) && !time_ok(end.earliest() - 1, &times, 0));
+    }
+
+    #[test]
+    fn an_end_saved_with_what_its_merged_blocks_showed_reads_back_and_one_saved_before_too() {
+        let seen = monero::Seen { height: 7, time: 8, keys: [(1, [2; 32]), (3, [4; 32])] };
+        let end = End::new([5; 64], 9, 10, vec![(100, 1), (105, 2)], [[6; 64], [7; 64]]).seen(seen);
+        let back = End::decode(&end.encode()).unwrap();
+        assert_eq!((back.encode(), back.monero()), (end.encode(), seen));
+        let before = &end.encode()[..end.encode().len() - monero::Seen::LEN - 1];
+        let old = End::decode(before).unwrap();
+        assert_eq!((old.height, old.past.len(), old.monero()), (9, 2, monero::Seen::default()));
     }
 
     #[test]

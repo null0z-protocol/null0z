@@ -12,7 +12,7 @@
 //! | transparent outputs u16 | (value u64 | `t_addr` 128) each | fee u64 | proof length u32 | proof.
 
 use hash::{Digest, Tag, hash};
-use keys::{T_KEY, T_SIGNATURE, TAddr};
+use keys::{T_FALLBACK, T_KEY, T_SIGNATURE, TAddr};
 use libcrux_ml_kem::mlkem1024::MlKem1024Ciphertext;
 use note::{LockHash, Output, SEALED};
 use std::collections::HashSet;
@@ -56,6 +56,18 @@ const T_INPUT: usize = 64 + 4 + SIGNER + 1;
 /// Bytes of a key, what its address holds beside it and its signature.
 const SIGNER: usize = T_KEY + 128 + T_SIGNATURE;
 const T_OUTPUT: usize = 8 + 128;
+/// Bytes of a key's second leave.
+const FALLBACK: usize = 64 + 128 + T_FALLBACK;
+
+/// The height from which every key that signs for a transparent input must sign with its SLH-DSA key as well
+/// (spec: "Transparent pool"): none. A release that sets one is a fork, made if ML-DSA is broken.
+pub const SWITCH: Option<u64> = None;
+
+/// Whether a block at `height` is at the switch or above it.
+#[must_use]
+pub fn switched(height: u64) -> bool {
+    SWITCH.is_some_and(|switch| height >= switch)
+}
 
 /// A transparent input: the output it spends, and its owner's leave to spend it.
 pub struct TInput {
@@ -74,6 +86,34 @@ pub struct TInput {
     pub shared: Option<Shared>,
     /// The rest of the address, when the output is under a hash lock: never with `shared`.
     pub locked: Option<Locked>,
+    /// The second leave of `key`: in a block at `SWITCH` or above, and in no other.
+    pub fallback: Option<Box<Fallback>>,
+}
+
+/// A key's second leave to spend: the SLH-DSA key its address held unseen, the two commitments to its enroll
+/// secret that stand beside that key in the address, and the key's signature over the transaction's ID.
+pub struct Fallback {
+    /// The SLH-DSA-SHAKE-256s public key.
+    pub key: [u8; 64],
+    /// The enroll secret's commitment under SHAKE256, then under SHA-512.
+    pub enroll: [Digest; 2],
+    /// By `key`, over the spending transaction's ID.
+    pub signature: Box<[u8; T_FALLBACK]>,
+}
+
+impl Fallback {
+    /// Whether this is the leave of the key whose address holds `other` beside it, for the transaction `id`.
+    fn holds(&self, other: &TAddr, id: &Digest) -> bool {
+        keys::t_other_of(&self.key, &self.enroll) == *other && keys::t_fallback_verify(&self.key, id, &self.signature)
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        [&self.key[..], &self.enroll[0], &self.enroll[1], &self.signature[..]].concat()
+    }
+
+    fn decode(b: &mut &[u8]) -> Option<Box<Fallback>> {
+        Some(Box::new(Fallback { key: *take(b)?, enroll: [*take(b)?, *take(b)?], signature: Box::new(*take(b)?) }))
+    }
 }
 
 /// What spends an output at a hash-locked address (`keys::t_locked`) besides the spender's key and signature.
@@ -96,6 +136,8 @@ pub struct Shared {
     /// The receiver's leave: its ML-DSA-87 key, what its address holds beside it and its signature over the ID. Without
     /// it the payer is taking the coins back.
     pub second: Option<Box<Second>>,
+    /// The second leave of the receiver's key: with `second`, when the input's own key has one.
+    pub fallback: Option<Box<Fallback>>,
 }
 
 /// A receiver's ML-DSA-87 key, what its address holds beside it and its signature over the spending
@@ -110,8 +152,20 @@ impl TInput {
     /// A locked output is its owner's with the secret only below the lock's height and the refund's only from it
     /// on, so that at no height can both spend it: a hold that ran out is worth nothing to the one it was for,
     /// whenever the secret comes.
+    ///
+    /// In a block at `SWITCH` or above every key that signs must sign with its SLH-DSA key as well, and so show
+    /// what its address held beside the ML-DSA key; below, an input carries no such leave.
     #[must_use]
     pub fn authorized(&self, t_addr: &TAddr, id: &Digest, not_before: u64, block: u64) -> bool {
+        self.leave(t_addr, id, (not_before, block), switched(block))
+    }
+
+    fn leave(&self, t_addr: &TAddr, id: &Digest, (not_before, block): (u64, u64), switched: bool) -> bool {
+        type Signed<'a> = (&'a [u8; T_KEY], &'a TAddr, &'a [u8; T_SIGNATURE], &'a Option<Box<Fallback>>);
+        let signed = |(key, other, signature, fallback): Signed<'_>| {
+            let second = fallback.as_ref().map_or(!switched, |leave| switched && leave.holds(other, id));
+            second && keys::t_verify(key, id, signature)
+        };
         let own = keys::t_addr(&self.key, &self.other);
         let (paid_to, agreed) = match &self.shared {
             None => match &self.locked {
@@ -125,18 +179,24 @@ impl TInput {
             },
             Some(shared) => (
                 keys::t_shared(&own, &shared.receiver, shared.height),
-                shared.second.as_deref().map_or(not_before >= shared.height, |(key, other, signature)| {
-                    keys::t_addr(key, other) == shared.receiver && keys::t_verify(key, id, signature)
-                }),
+                match shared.second.as_deref() {
+                    None => not_before >= shared.height && shared.fallback.is_none(),
+                    Some((key, other, signature)) => {
+                        keys::t_addr(key, other) == shared.receiver && signed((key, other, signature, &shared.fallback))
+                    }
+                },
             ),
         };
-        paid_to == *t_addr && agreed && keys::t_verify(&self.key, id, &self.signature)
+        paid_to == *t_addr && agreed && signed((&self.key, &self.other, &self.signature, &self.fallback))
     }
 
     /// Its bytes on the wire.
     fn len(&self) -> usize {
-        let shared = |shared: &Shared| 8 + 128 + shared.second.as_ref().map_or(0, |_| SIGNER);
-        T_INPUT + self.shared.as_ref().map_or(0, shared) + self.locked.as_ref().map_or(0, |_| 8 + 128 + 32)
+        let shared = |shared: &Shared| {
+            8 + 128 + shared.second.as_ref().map_or(0, |_| SIGNER) + shared.fallback.as_ref().map_or(0, |_| FALLBACK)
+        };
+        let rest = self.locked.as_ref().map_or(0, |_| 8 + 128 + 32) + self.fallback.as_ref().map_or(0, |_| FALLBACK);
+        T_INPUT + self.shared.as_ref().map_or(0, shared) + rest
     }
 }
 
@@ -254,9 +314,11 @@ impl Tx {
             let index = input.index.to_le_bytes();
             b.extend([&input.tx[..], &index, &input.key, &input.other, &input.signature].concat());
             // 0 for an address of one key, 1 for a shared one taken back, 2 for one both sign for, 3 for a
-            // locked one claimed with its secret, 4 for a locked one taken back.
+            // locked one claimed with its secret, 4 for a locked one taken back; and 8 more when each key that
+            // signs has its second leave after the rest.
             let locked = input.locked.as_ref().map_or(0, |locked| 3 + u8::from(locked.secret.is_err()));
-            b.push(input.shared.as_ref().map_or(locked, |shared| 1 + u8::from(shared.second.is_some())));
+            let kind = input.shared.as_ref().map_or(locked, |shared| 1 + u8::from(shared.second.is_some()));
+            b.push(kind + 8 * u8::from(input.fallback.is_some()));
             if let Some(Locked { height, other, secret: Ok(hash) | Err(hash) }) = &input.locked {
                 b.extend([&height.to_le_bytes()[..], other, hash].concat());
             }
@@ -265,6 +327,10 @@ impl Tx {
                 if let Some((key, other, signature)) = shared.second.as_deref() {
                     b.extend([&key[..], other, signature].concat());
                 }
+            }
+            let second = input.shared.as_ref().and_then(|shared| shared.fallback.as_ref());
+            for leave in input.fallback.iter().chain(second) {
+                b.extend(leave.encode());
             }
         }
         b.extend(count(self.t_outputs.len()).to_le_bytes());
@@ -354,12 +420,14 @@ pub fn output(b: &mut &[u8]) -> Option<Output> {
 fn t_input(b: &mut &[u8]) -> Option<TInput> {
     let (tx, index) = (*take(b)?, u32::from_le_bytes(*take(b)?));
     let (key, other, signature) = (*take(b)?, *take(b)?, *take(b)?);
-    let (shared, locked) = match take::<1>(b)?[0] {
+    let kind = take::<1>(b)?[0];
+    let (shared, locked) = match kind & 7 {
+        _ if kind > 15 => return None,
         0 => (None, None),
         kind @ (1 | 2) => {
             let (height, receiver) = (u64::from_le_bytes(*take(b)?), *take(b)?);
             let second = if kind == 2 { Some(Box::new((*take(b)?, *take(b)?, *take(b)?))) } else { None };
-            (Some(Shared { height, receiver, second }), None)
+            (Some(Shared { height, receiver, second, fallback: None }), None)
         }
         kind @ (3 | 4) => {
             let (height, other, hash) = (u64::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
@@ -367,7 +435,12 @@ fn t_input(b: &mut &[u8]) -> Option<TInput> {
         }
         _ => return None,
     };
-    Some(TInput { tx, index, key, other, signature, shared, locked })
+    let fallback = if kind & 8 == 0 { None } else { Some(Fallback::decode(b)?) };
+    let shared = match shared {
+        Some(shared) if kind == 10 => Some(Shared { fallback: Some(Fallback::decode(b)?), ..shared }),
+        shared => shared,
+    };
+    Some(TInput { tx, index, key, other, signature, shared, locked, fallback })
 }
 
 fn t_output(b: &mut &[u8]) -> Option<TOutput> {
@@ -418,6 +491,7 @@ mod tests {
             signature: [0; T_SIGNATURE],
             shared: None,
             locked: None,
+            fallback: None,
         }
     }
 
@@ -491,6 +565,50 @@ mod tests {
         redirected.t_outputs[0].t_addr = [0; 128];
         assert_ne!(redirected.id(), tx.id());
         assert!(!redirected.t_inputs[0].authorized(&t_addr, &redirected.id(), 0, 0), "the outputs are signed");
+    }
+
+    #[test]
+    fn from_the_switch_each_key_signs_with_its_second_key_too() {
+        let (keys, mut tx) = (keys::transparent(&[1; 32], 0), payment());
+        let (t_addr, id) = (keys::t_address(&keys), tx.id());
+        let leave = |keys: &keys::Spend| {
+            let (key, enroll, signature) = keys::t_fallback(keys, &id, [3; 32]);
+            Some(Box::new(Fallback { key, enroll, signature }))
+        };
+        let ok = |tx: &Tx, switched| tx.t_inputs[0].leave(&t_addr, &id, (0, 0), switched);
+        assert!(ok(&tx, false) && !ok(&tx, true), "one signature until the switch, and not after");
+        tx.t_inputs[0].fallback = leave(&keys);
+        assert!(ok(&tx, true) && !ok(&tx, false));
+        assert_eq!(tx.id(), id, "a leave is no part of the ID");
+        let back = Tx::decode(&tx.encode()).unwrap();
+        assert!(back.encode() == tx.encode() && ok(&back, true));
+        assert_eq!(tx.encode().len(), payment().encode().len() + FALLBACK);
+        // Another key's leave, and this key's spoiled.
+        let other = keys::transparent(&[1; 32], 1);
+        tx.t_inputs[0].fallback = leave(&other);
+        assert!(!ok(&tx, true));
+        tx.t_inputs[0].fallback = leave(&keys);
+        tx.t_inputs[0].fallback.as_mut().unwrap().signature[100] ^= 1;
+        assert!(!ok(&tx, true));
+        // A shared output both sign for: each key's leave, or the spend is not good.
+        let theirs =
+            (*other.ml_dsa.verification_key.as_ref(), keys::t_other(&other), keys::t_sign(&other, &id, [4; 32]));
+        let (receiver, second) = (keys::t_address(&other), Some(Box::new(theirs)));
+        let shared_at = keys::t_shared(&t_addr, &receiver, 50);
+        tx.t_inputs[0].fallback = leave(&keys);
+        tx.t_inputs[0].shared = Some(Shared { height: 50, receiver, second, fallback: None });
+        let both = |tx: &Tx| tx.t_inputs[0].leave(&shared_at, &id, (0, 0), true);
+        assert!(!both(&tx), "the receiver's key has no leave");
+        tx.t_inputs[0].shared.as_mut().unwrap().fallback = leave(&other);
+        assert!(both(&tx));
+        let back = Tx::decode(&tx.encode()).unwrap();
+        assert!(back.encode() == tx.encode() && both(&back));
+        let mut bytes = tx.encode();
+        let signed = |part: &[u8]| part == tx.t_inputs[0].signature;
+        let kind = bytes.windows(T_SIGNATURE).position(signed).unwrap() + T_SIGNATURE;
+        assert_eq!(bytes[kind], 10, "both sign, each with its leave");
+        bytes[kind] = 26;
+        assert!(Tx::decode(&bytes).is_none(), "no such kind");
     }
 
     #[test]

@@ -590,6 +590,7 @@ mod tests {
             signature: [0; keys::T_SIGNATURE],
             shared: None,
             locked: None,
+            fallback: None,
         };
         let mut tx = Tx {
             nullifiers: vec![],

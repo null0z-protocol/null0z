@@ -423,6 +423,16 @@ coin. The model is Zcash's: two pools, coins move between them in the open.
   key (2,592 B), what the address holds beside it (128 B) and a signature over the transaction ID (4,627 B),
   context string "coin-transparent": 7,416 bytes. After a break of ML-DSA a consensus height switches transparent
   spends to SLH-DSA, as for shielded ones.
+- The switch for transparent spends (built 2026-12-11, `tx::SWITCH`, no height set; provisional). In a block at
+  the switch height or above, every key that signs for a transparent input, the receiver's in a shared spend
+  included, signs twice: with ML-DSA as before, and with the SLH-DSA key its address has held unseen. The
+  input then also carries that key (64 B), the enroll secret's two commitments (128 B), which with the key
+  open what the address holds beside the ML-DSA key, and the SLH-DSA-SHAKE-256s signature over the
+  transaction ID (29,792 B): 29,984 bytes more a key. Below the height an input with this second leave is
+  not valid, so no wallet shows its SLH-DSA key early. Both signatures are asked for, not the second in place
+  of the first: if the height is set out of caution and ML-DSA still stands, a spend needs a break of both.
+  Measured: 3.7 s to sign, 5 ms to check. A release that sets the height is a fork. Not built: channel
+  closes, claims and refunds signed this way, and the shielded pool's SLH-DSA proof version.
 - One transaction format. A transaction may have transparent inputs and outputs, shielded ones, or both:
   - Transparent only: no proof. Inputs = outputs + fee, checked by every node directly.
   - Shielding (transparent in, notes out) and unshielding (notes in, transparent out): the proof's balance takes
@@ -1348,6 +1358,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-09 | The binary prover hides by a free random word beside every circuit word inside the witness, the side set by the word's top index bit, and a mask region of 2,048 words (`zero-knowledge-binary.md`; provisional, chosen without the owner) | A pad outside the circuit left the lincheck and the opened cells showing the witness. Measured on small instances: nothing outside in any section, under three conditions (first fold of 4 or more, instances of 8 leaves or more, three random words a mask word). Not proven, not reviewed. Cost: 75 to 80 KiB and twice the proving time |
 | 2026-12-10 | The shadow commitment is in the coin's own crates: `owner2` in every address, `cm2` in every output, on the wire, in the ID, in the coinbase and in the proof's statement; a note whose `cm2` is not to the receiver's `owner2` is not received (provisional, chosen without the owner) | It cannot be added after genesis: a note made without `cm2` has no second chain. It voids every earlier address, transaction and test chain |
 | 2026-12-10 | Proofs have a limit of their own beside the block, 128 MB, and no longer count in the 20 MB (provisional, chosen without the owner, who called 32 and then 16 merging computers for 300 payments a block unacceptable) | Checking 300 proofs takes one computer 19 s; merging them takes one computer 50 minutes. The merge is taken off the block's time and left to archive nodes |
+| 2026-12-11 | From the switch height a transparent spend carries each key's SLH-DSA signature beside its ML-DSA one; no height is set (provisional) | The address has committed to the SLH-DSA key since genesis; the rule that reads it was not written. Both signatures, so that a switch made out of caution loses nothing |
 | 2026-12-11 | A hub closes a channel that paid it 24 blocks before the channel's height (provisional) | From that height the payer alone spends the channel's coins: a hub that only closed for a hold lost all it was paid in a channel that ran out |
 | 2026-12-11 | The link to a machine that merges is the nodes' encrypted link with both ends shown; a merger may name the nodes it works for (provisional) | In the clear, whoever stood on the line could read the jobs, answer for the merger or make it work: mergers were confined to a miner's own network |
 | 2026-12-11 | A node says who it is first on every link (`Message::Am`); a peer is pinned by naming it as `<address>=<name>` (provisional) | The spec's pinned identities, for an operator's own nodes and the first nodes a release names: without them one in the middle of a link reads and changes everything |

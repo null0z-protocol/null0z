@@ -775,11 +775,17 @@ fn funded(seed: &Seed, coins: &[Public], mut tx: Tx, randomness: [u8; 32]) -> Tx
         signature: [0; keys::T_SIGNATURE],
         shared: None,
         locked: None,
+        fallback: None,
     };
     tx.t_inputs = coins.iter().map(input).collect();
     let id = tx.id();
     for (input, coin) in tx.t_inputs.iter_mut().zip(coins) {
         input.signature = keys::t_sign(&keys[&coin.address], &id, randomness);
+        // From the switch on each key signs with its SLH-DSA key as well: seconds a coin.
+        if tx::switched(tx.not_before) {
+            let (key, enroll, signature) = keys::t_fallback(&keys[&coin.address], &id, randomness);
+            input.fallback = Some(Box::new(tx::Fallback { key, enroll, signature }));
+        }
     }
     tx
 }

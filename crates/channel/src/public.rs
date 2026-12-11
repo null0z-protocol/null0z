@@ -103,7 +103,7 @@ impl Channel {
 
     /// The transaction that spends the channel's output into `values`, unsigned.
     fn spend(&self, not_before: u64, values: &[(u64, TAddr)], fee: u64) -> Tx {
-        let shared = Shared { height: self.height, receiver: self.receiver, second: None };
+        let shared = Shared { height: self.height, receiver: self.receiver, second: None, fallback: None };
         let (key, other, signature) = (self.key, self.other, [0; T_SIGNATURE]);
         Tx {
             version: tx::VERSION,
@@ -120,6 +120,7 @@ impl Channel {
                 signature,
                 shared: Some(shared),
                 locked: None,
+                fallback: None,
             }],
             t_outputs: values.iter().map(|&(value, t_addr)| TOutput { value, t_addr }).collect(),
             fee,
@@ -227,7 +228,16 @@ impl Channel {
         randomness: [u8; 32],
     ) -> Option<Tx> {
         let (key, other) = (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(keys));
-        let input = TInput { tx, index, key, other, signature: [0; T_SIGNATURE], shared: None, locked: Some(locked) };
+        let input = TInput {
+            tx,
+            index,
+            key,
+            other,
+            signature: [0; T_SIGNATURE],
+            shared: None,
+            locked: Some(locked),
+            fallback: None,
+        };
         let outputs = vec![TOutput { value: held.amount.checked_sub(fee)?, t_addr: to }];
         let mut tx = Tx { t_inputs: vec![input], t_outputs: outputs, ..self.spend(not_before, &[], fee) };
         tx.t_inputs[0].signature = keys::t_sign(keys, &tx.id(), randomness);

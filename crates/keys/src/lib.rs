@@ -216,9 +216,42 @@ pub fn t_address(keys: &Spend) -> TAddr {
 /// what a transparent input shows in place of what its address holds beside the ML-DSA key.
 #[must_use]
 pub fn t_other(keys: &Spend) -> TAddr {
-    let slh_dsa = public(keys).1;
-    let first = hash(Tag::TOther, &[&t_key(&slh_dsa), &enroll_cm(keys)]);
-    halves(first, second(Second::TOther, &[&slh_dsa, &enroll2(keys)]))
+    t_other_of(&public(keys).1, &[enroll_cm(keys), enroll2(keys)])
+}
+
+/// [`t_other`] from what it is made of: the SLH-DSA key, and the enroll secret's commitment under each hash.
+/// What a transparent input shows once it must sign with that key ([`t_fallback`]).
+#[must_use]
+pub fn t_other_of(slh_dsa: &[u8; 64], enroll: &[Digest; 2]) -> TAddr {
+    let first = hash(Tag::TOther, &[&t_key(slh_dsa), &enroll[0]]);
+    halves(first, second(Second::TOther, &[slh_dsa, &enroll[1]]))
+}
+
+/// Bytes of an SLH-DSA-SHAKE-256s signature.
+pub const T_FALLBACK: usize = 29_792;
+
+/// The second leave of `keys` to spend a transparent output in the transaction `id`, asked for from the height
+/// that switches transparent spends to SLH-DSA: the SLH-DSA key, the enroll secret's two commitments, and that
+/// key's signature. Slow: seconds. `randomness` must be fresh.
+///
+/// # Panics
+/// Never: signing fails only on a context over 255 bytes.
+#[must_use]
+pub fn t_fallback(keys: &Spend, id: &Digest, randomness: [u8; 32]) -> ([u8; 64], [Digest; 2], Box<[u8; T_FALLBACK]>) {
+    let signature = keys.slh_dsa.try_sign_with_context(id, T_CONTEXT, Some(&randomness));
+    let signature = signature.expect("the context is short").to_bytes();
+    let signature = Box::new(std::array::from_fn(|i| signature[i]));
+    (public(keys).1, [enroll_cm(keys), enroll2(keys)], signature)
+}
+
+/// Whether `signature` is the SLH-DSA key's over the transaction `id`.
+#[must_use]
+pub fn t_fallback_verify(slh_dsa: &[u8; 64], id: &Digest, signature: &[u8; T_FALLBACK]) -> bool {
+    let key = VerifyingKey::<Shake256s>::try_from(&slh_dsa[..]);
+    let signature = slh_dsa::Signature::<Shake256s>::try_from(&signature[..]);
+    key.ok()
+        .zip(signature.ok())
+        .is_some_and(|(key, signature)| key.try_verify_with_context(id, T_CONTEXT, &signature).is_ok())
 }
 
 /// `hash(t_addr, hash of the ML-DSA key, other's first half)`, then `second(t_addr2, ML-DSA key, other's second

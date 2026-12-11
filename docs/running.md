@@ -133,9 +133,13 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet channel-claim <node> <channel file> <payment file> <secret file>` | After `channel-close` with such a payment: takes the held coins, showing the secret on the chain |
 | `wallet channel-shown <node> <lock file> <secret file>` | Needs no words: writes the lock's secret if the chain shows it |
 | `wallet channel-back <node> <channel file> <payment file>` | The payer's: takes held coins back from their block on, if they were not claimed |
+| `wallet hub <directory> <address to listen on> <node> <fee>` | Runs a hub that passes payments on for that fee, with the hub wallet's words; it stays running |
+| `wallet hub-open <hub> <channel file>` | Needs no words: tells the hub of your channel to it |
+| `wallet hub-receive <hub> <node> <channel file> <payment file> <amount> <invoice file>` | Needs no words: waits at the hub for a payment and writes the invoice to give the payer |
+| `wallet hub-pay <hub> <node> <channel file> <payment file> <invoice file>` | Pays the invoice through the hub, with its fee |
 | `wallet check <node> <file> [address file]` | Needs no words: says whether the chain holds each disclosed payment |
 
-Each takes the words on standard input except `check`, `channel-secret` and `channel-shown`, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.
+Each takes the words on standard input except `check`, `channel-secret`, `channel-shown`, `hub-open` and `hub-receive`, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.
 The fee is the fee of the transaction's shape and is printed before proving.
 
 A node named on the command line is tried again every 30 seconds while the link is down. Nodes tell each other

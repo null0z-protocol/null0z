@@ -56,6 +56,17 @@
 //! - `wallet channel-back <node> <channel file> <payment file>` is the payer's: the held coins of a channel closed
 //!   with them, from the lock's height on.
 //!
+//! The same over the encrypted link, with a hub that is a program:
+//! - `wallet hub <directory> <address to listen on> <node> <fee>` is the hub, with its words. It keeps its
+//!   channels in the directory: those that pay it come by `hub-open`; one it pays in is the channel file its
+//!   own `channel-open` wrote, put there as `out-<first 16 hex of the transaction>-<index>.channel`.
+//! - `wallet hub-open <hub> <channel file>` tells the hub of the payer's channel to it. No words.
+//! - `wallet hub-receive <hub> <node> <channel file> <payment file> <amount> <invoice file>` waits at the hub
+//!   for a payment and writes the invoice to give the payer. No words. The payment file is the channel's last
+//!   payment and is written anew; it need not exist the first time.
+//! - `wallet hub-pay <hub> <node> <channel file> <payment file> <invoice file>` pays the invoice, with the
+//!   hub's fee, and takes a few seconds.
+//!
 //! `<node>` is one network address or several with commas between: each is asked for the chain, and the wallet
 //! takes the one with the most work, as a node does. One honest node among them is enough to see the real chain.
 //!
@@ -63,6 +74,8 @@
 //! only the blocks since. It is made if it is not there, and made again from the first block if the node's chain
 //! is not the one it followed. The wallet checks each header's proof of work (which takes 256 MB) and watches
 //! addresses 0 to 3 of each kind.
+
+mod hub;
 
 use channel::public::{Channel, Held};
 use hash::Digest;
@@ -120,6 +133,7 @@ fn main() -> io::Result<()> {
             println!("{}", wallet::t_text(&keys::t_address(&keys::transparent(&*seed()?, number(index)?))));
         }
         ["check", node, file, address @ ..] if address.len() <= 1 => check(node, file, address.first().copied())?,
+        [command, rest @ ..] if command.starts_with("hub") => hub::command(command, rest)?,
         ["channel-secret", secret, lock] => {
             let made = random()?;
             std::fs::write(secret, wallet::lock_text('s', &made))?;
@@ -218,7 +232,10 @@ fn usage<T>() -> io::Result<T> {
          wallet channel-secret <secret file> <lock file> | channel-shown <node> <lock file> <secret file>\n       \
          wallet channel-hold <channel file> <total> <amount> <lock file> <height> <payment file>\n       \
          wallet channel-claim <node> <channel file> <payment file> <secret file>\n       \
-         wallet channel-back <node> <channel file> <payment file>"
+         wallet channel-back <node> <channel file> <payment file>\n       \
+         wallet hub <directory> <address to listen on> <node> <fee> | hub-open <hub> <channel file>\n       \
+         wallet hub-receive <hub> <node> <channel file> <payment file> <amount> <invoice file>\n       \
+         wallet hub-pay <hub> <node> <channel file> <payment file> <invoice file>"
     );
     Err(ErrorKind::InvalidInput.into())
 }

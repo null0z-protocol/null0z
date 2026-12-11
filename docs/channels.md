@@ -128,9 +128,29 @@ The wallet's commands for it (2026-12-11; `running.md`): `channel-secret`, `chan
 Run on the test network with three wallets and one mining node: two channels of 5 coins, 1.01 held for the
 hub to block 400 and 1 for the receiver to block 380. The receiver closed and claimed; two blocks later the
 hub's `channel-shown` had the secret from the chain, and the hub closed and claimed. The receiver ended with
-0.9999 and the hub 0.0099 ahead, each less the 0.0001 fee of its claim. Not built: the hub as a program (each
-step is a file handed on), more than one held payment in a channel at a time, and the claim of a hub that
-is itself refused being sent in time without a person.
+0.9999 and the hub 0.0099 ahead, each less the 0.0001 fee of its claim.
+
+The hub as a program (2026-12-11; `channel::hub` the messages and rules, `wallet hub` the program, `hub-open`,
+`hub-receive`, `hub-pay`). Over the encrypted link: the one to be paid waits at the hub and writes an invoice
+(the lock, its channel from the hub, the amount); the payer asks the hub's fee and sends a hold of the amount
+and the fee, `HOLD` (144) blocks long; the hub checks it against the total the channel stands at and sends
+its own hold, `MARGIN` (48) blocks shorter, refusing one that leaves the one paid fewer than `LEAST` (24)
+blocks; the secret comes back and each payer signs the plain total. Each end writes what it would need on
+the chain before it sends what helps the other: the hold before the secret, the secret before the plain
+payment; the files are the ones `channel-close` and `channel-claim` read. Run on the test network with a
+fee of 0.01: a payment of 1 took 4 s, nearly all of it the three ends each reading the chain from its first
+block; a second of 0.5 stood on the first's totals; one with nobody waiting was refused; then both channels
+closed on the chain, the receiver with 1.5, the hub with 1.52 and its 3.4999 back.
+
+What it does not do:
+- A hold is never forgotten, because its signature stays good while the channel is open. So a hold whose
+  secret never comes leaves both channels passing nothing more until they are closed: one who asks for a
+  payment and does not answer costs a payer and the hub a channel each. Lightning avoids this by revoking
+  old states, which needs both ends watching the chain; one-way channels cannot.
+- Nothing closes and claims in time without a person: the hub prints the block before which it must.
+- The link does not prove who is at the other end. One who listens on another's channel gets its holds and
+  can do nothing with them but keep the payment from arriving.
+- The numbers (144, 48, 24 blocks) are provisional; each end reads the whole chain for the height.
 
 ## Both ways, and through a hub
 

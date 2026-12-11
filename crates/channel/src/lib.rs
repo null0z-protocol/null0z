@@ -8,6 +8,7 @@
 //! This file is the channel in the shielded pool, checked here against `spend::holds` and not yet run against
 //! the proof. `public` is the channel in the transparent pool, the one the wallet uses.
 
+pub mod hub;
 pub mod public;
 
 use hash::Digest;

@@ -1049,6 +1049,21 @@ pub fn held_parse(text: &str) -> Option<(u64, Held, [u8; keys::T_SIGNATURE])> {
     Some((u64::from_le_bytes(total), held, *take(b)?))
 }
 
+/// What one to be paid through a hub gives the payer, as text: `i`, then the lock, the channel the hub pays it
+/// in (transaction and index), the amount and a checksum in hex.
+#[must_use]
+pub fn invoice_text(lock: &[u8; 32], (tx, index): &(Digest, u32), amount: u64) -> String {
+    coded('i', &[&lock[..], tx, &index.to_le_bytes(), &amount.to_le_bytes()].concat())
+}
+
+/// The lock, the channel and the amount in `text`, or `None` if it is not an invoice or its checksum fails.
+#[must_use]
+pub fn invoice_parse(text: &str) -> Option<([u8; 32], (Digest, u32), u64)> {
+    let bytes = decoded('i', 32 + 64 + 4 + 8, text)?;
+    let b = &mut &bytes[..];
+    Some((*take(b)?, (*take(b)?, u32::from_le_bytes(*take(b)?)), u64::from_le_bytes(*take(b)?)))
+}
+
 /// A hub payment's secret (`s`) or its lock (`k`) as text: 32 bytes and a checksum in hex.
 #[must_use]
 pub fn lock_text(kind: char, bytes: &[u8; 32]) -> String {
@@ -1603,6 +1618,8 @@ mod tests {
         let (secret, lock) = (lock_text('s', &[1; 32]), lock_text('k', &[1; 32]));
         assert!(lock_parse('s', &secret) == Some([1; 32]) && lock_parse('k', &lock) == Some([1; 32]));
         assert!(lock_parse('k', &secret).is_none(), "a secret is not taken for a lock");
+        let invoice = invoice_text(&[1; 32], &([2; 64], 3), 4);
+        assert!(invoice_parse(&invoice) == Some(([1; 32], ([2; 64], 3), 4)) && invoice_parse(&invoice[1..]).is_none());
     }
 
     #[test]

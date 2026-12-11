@@ -41,6 +41,7 @@ jobs:
           mkdir null0z-testnet-1
           cp target/public-test/release/{node,merger,wallet,start} null0z-testnet-1/
           ldd null0z-testnet-1/node
+          # Hashes to compare a download against, not signatures: `wallet release-sign` signs releases.
           sha256sum null0z-testnet-1/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

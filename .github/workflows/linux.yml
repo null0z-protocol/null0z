@@ -53,5 +53,16 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo fmt --check
-      # One test at a time: a proof takes gigabytes, and the machine has 16.
-      - run: cargo test --locked -- --test-threads=1
+      # Two compilers and one test at a time: the proof's crates and a proof each take gigabytes, and the
+      # machine has 16.
+      - name: Room to swap
+        run: |
+          sudo fallocate -l 12G /mnt/more && sudo chmod 600 /mnt/more && sudo mkswap /mnt/more && sudo swapon /mnt/more
+          free -g
+      - run: cargo test --locked --no-run -j 2
+      - run: cargo test --locked -j 2 -- --test-threads=1
+      - name: What ended it
+        if: failure()
+        run: |
+          free -m
+          sudo dmesg | grep -i -E 'out of memory|oom|killed process' | tail -20

@@ -42,8 +42,8 @@ What runs: the node, the miner, the wallet, shielded and transparent payments, c
 merging, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
 network). Payments have been sent between wallets through several nodes on one machine.
 
-What is missing before a public test network: a Linux build, a first node at a published address, and a
-release signing key. The longer list of unbuilt parts is under
+What is missing before a public test network: a first node at a published address and a release signing
+key. The longer list of unbuilt parts is under
 [Open work](https://null0z.org/docs#missing) on the website.
 
 The cryptographic design and the proof system have not been reviewed by anyone outside the project. Do not
@@ -57,7 +57,9 @@ Requirements:
 - a C++ compiler and CMake, which build RandomX
 - an x86-64 processor with AVX2, PCLMULQDQ and AES (2013 or later)
 
-The programs have been built and run on Windows (`x86_64-pc-windows-gnu`). A Linux build has not been tried.
+The programs are built and run on Windows (`x86_64-pc-windows-gnu`) and on Linux (Ubuntu 24.04, x86-64). Each
+push is built on Linux, where a node then mines and a wallet reads its chain
+(`.github/workflows/linux.yml`).
 
 ```
 git clone https://github.com/null0z-protocol/null0z

@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tx::Tx;
-use wallet::{Ledger, Viewer};
+use wallet::{Ledger, SETTLED, Viewer};
 use zeroize::Zeroizing;
 
 /// How long an end waits for the other's answer: a hub reads the chain before it gives one.
@@ -43,6 +43,8 @@ struct Shared {
     /// The chain as far as the hub has followed it, watching the addresses its holds would be put at. Locked
     /// before `hub` when both are.
     chain: Mutex<Ledger>,
+    /// That view at a height, to be kept on disk once the chain is `SETTLED` blocks past it. Locked after `chain`.
+    settling: Mutex<Option<(u64, Zeroizing<Vec<u8>>)>>,
     /// The link of each one listening for payments, by its channel from the hub.
     listening: Mutex<HashMap<Id, Line>>,
     /// The link of the payer of each hold passed on, by the hold's lock.
@@ -91,12 +93,22 @@ fn serve(dir: &str, at: &str, node: &str, fee: u64) -> io::Result<()> {
         }
     }
     println!("{} channels pay this hub and it pays in {}; the fee is {}", hub.ins.len(), hub.outs.len(), coins(fee));
-    let mut chain = Ledger::new(Viewer::new(&[0; 32], 0));
-    chain.t_addrs = hub.ins.values().chain(hub.outs.values()).flat_map(holdings).collect();
-    let (listening, paying, node) = (Mutex::default(), Mutex::default(), node.to_string());
-    let shared =
-        Arc::new(Shared { seed, dir, node, hub: Mutex::new(hub), chain: Mutex::new(chain), listening, paying });
-    look(&shared)?;
+    // The chain as the hub saw it a little before the end it last followed, if it kept that: it reads on from
+    // there. A hold not watched then was made after that end, so nothing was paid to it below.
+    let kept = std::fs::read(dir.join("chain")).ok().and_then(|sealed| wallet::stored(&seed, &sealed));
+    let kept = kept.and_then(|view| Ledger::decode(Viewer::new(&[0; 32], 0), &view));
+    let mut chain = kept.unwrap_or_else(|| Ledger::new(Viewer::new(&[0; 32], 0)));
+    for at in hub.ins.values().chain(hub.outs.values()).flat_map(holdings) {
+        if !chain.t_addrs.contains(&at) {
+            chain.t_addrs.push(at);
+        }
+    }
+    println!("the chain is known to block {}", chain.end.height);
+    let (listening, paying, settling, node) = (Mutex::default(), Mutex::default(), Mutex::default(), node.to_string());
+    let (hub, chain) = (Mutex::new(hub), Mutex::new(chain));
+    let shared = Arc::new(Shared { seed, dir, node, hub, chain, settling, listening, paying });
+    // A chain that left the one kept is read from its first block, at the second look.
+    look(&shared).or_else(|_| look(&shared))?;
     let watcher = Arc::clone(&shared);
     std::thread::spawn(move || {
         loop {
@@ -123,10 +135,22 @@ fn serve(dir: &str, at: &str, node: &str, fee: u64) -> io::Result<()> {
 fn look(shared: &Shared) -> io::Result<()> {
     let mut chain = held(&shared.chain);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    if let Err(error) = connect(&shared.node)?.follow(&mut chain, now, randomx::work()) {
-        // The node's chain left the one followed: read it again from the first block.
-        *chain = std::mem::replace(&mut *chain, Ledger::new(Viewer::new(&[0; 32], 0))).again();
-        return Err(error);
+    match connect(&shared.node)?.follow(&mut chain, now, randomx::work()) {
+        Ok(settled) => {
+            // On disk goes what a long reading gave as settled, or the view taken that many blocks ago.
+            let mut waiting = held(&shared.settling);
+            let due = waiting.take_if(|(at, _)| *at + SETTLED as u64 <= chain.end.height).map(|(_, view)| view);
+            if let Some(view) = settled.or(due) {
+                super::save(&shared.seed, &shared.dir.join("chain"), &view)?;
+                *waiting = None;
+            }
+            waiting.get_or_insert_with(|| (chain.end.height, chain.encode()));
+        }
+        Err(error) => {
+            // The node's chain left the one followed: read it again from the first block.
+            *chain = std::mem::replace(&mut *chain, Ledger::new(Viewer::new(&[0; 32], 0))).again();
+            return Err(error);
+        }
     }
     let (shown, height) = (std::mem::take(&mut chain.shown), chain.end.height);
     let place = |at: &TAddr| {

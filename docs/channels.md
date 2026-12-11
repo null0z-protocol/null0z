@@ -160,7 +160,9 @@ What it does not do:
   before either sends it anything. One in the middle has another name on each side and can pass no proof
   on. Links between nodes are not named so yet.
 - The numbers (144, 48, 24 blocks) are provisional. The payer and the one paid follow the chain from
-  their wallet's store; the hub reads it from the first block each time it starts.
+  their wallet's store. The hub keeps its view of the chain in the file `chain` of its directory, sealed
+  under its wallet's key and 20 to 40 blocks behind what it has followed, and reads on from it when it
+  starts (2026-12-11); it still reads the whole chain once for each channel a payer opens with it.
 
 The hub closes and claims by itself (2026-12-11; `Hub::due`, and `look` in the program, every ten
 seconds). It sends the chain a close with the hold, and then the claim, when a payer that was shown the

@@ -4,7 +4,7 @@ Null0z (NLZ) is a proof-of-work currency with shielded payments and post-quantum
 elliptic curves. This repository holds the node, the miner, the command-line wallet and the protocol
 specification, written in Rust.
 
-Website: [null0z.org](https://null0z.org). X: [@Null0z](https://x.com/Null0z)
+Website: [null0z.org](https://null0z.org). X: [@Null0z](https://x.com/Null0z). Discord: [discord.gg/T7kuRMAeT7](https://discord.gg/T7kuRMAeT7)
 
 ## Design
 

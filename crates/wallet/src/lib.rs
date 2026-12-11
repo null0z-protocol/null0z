@@ -1030,23 +1030,30 @@ pub fn payment_parse(text: &str) -> Option<(u64, [u8; keys::T_SIGNATURE])> {
     Some((u64::from_le_bytes(*take(b)?), *take(b)?))
 }
 
-/// A payment through a hub as text: `h`, then the total paid so far, what is held beside it (the amount, the lock
+/// A payment with coins held beside it as text: `h`, then the total paid so far, each hold (the amount, the lock
 /// and the height it ends at), the payer's signature and a checksum in hex.
 #[must_use]
-pub fn held_text(total: u64, held: &Held, signature: &[u8; keys::T_SIGNATURE]) -> String {
-    let (total, amount, height) = (total.to_le_bytes(), held.amount.to_le_bytes(), held.height.to_le_bytes());
-    coded('h', &[&total[..], &amount, &held.lock, &height, signature].concat())
+pub fn held_text(total: u64, held: &[Held], signature: &[u8; keys::T_SIGNATURE]) -> String {
+    let each = |held: &Held| [&held.amount.to_le_bytes()[..], &held.lock, &held.height.to_le_bytes()].concat();
+    let held: Vec<u8> = held.iter().flat_map(each).collect();
+    coded('h', &[&total.to_le_bytes()[..], &held, signature].concat())
 }
 
 /// The total, what is held and the signature in `text`, or `None` if it is not such a payment or its checksum
-/// fails.
+/// fails. How many holds there are is told by its length.
 #[must_use]
-pub fn held_parse(text: &str) -> Option<(u64, Held, [u8; keys::T_SIGNATURE])> {
-    let bytes = decoded('h', 8 + 8 + 32 + 8 + keys::T_SIGNATURE, text)?;
+pub fn held_parse(text: &str) -> Option<(u64, Vec<Held>, [u8; keys::T_SIGNATURE])> {
+    let fixed = 8 + keys::T_SIGNATURE;
+    let count = (text.len() / 2).checked_sub(fixed + 4)? / 48;
+    let bytes = decoded('h', fixed + 48 * count, text)?;
     let b = &mut &bytes[..];
-    let (total, amount, lock, height) = (*take(b)?, *take(b)?, *take(b)?, *take(b)?);
-    let held = Held { amount: u64::from_le_bytes(amount), lock, height: u64::from_le_bytes(height) };
-    Some((u64::from_le_bytes(total), held, *take(b)?))
+    let total = u64::from_le_bytes(*take(b)?);
+    let held = |b: &mut &[u8]| {
+        let (amount, lock, height) = (*take(b)?, *take(b)?, *take(b)?);
+        Some(Held { amount: u64::from_le_bytes(amount), lock, height: u64::from_le_bytes(height) })
+    };
+    let held = (0..count).map(|_| held(b)).collect::<Option<Vec<_>>>()?;
+    Some((total, held, *take(b)?))
 }
 
 /// What one to be paid through a hub gives the payer, as text: `i`, then the lock, the channel the hub pays it
@@ -1610,10 +1617,13 @@ mod tests {
 
     #[test]
     fn a_hub_payment_and_its_lock_are_text_that_refuses_a_slip() {
-        let held = Held { amount: 7, lock: [3; 32], height: 9 };
+        let held = [Held { amount: 7, lock: [3; 32], height: 9 }, Held { amount: 8, lock: [5; 32], height: 6 }];
+        for held in [&held[..1], &held[..], &[]] {
+            let (total, back, signature) = held_parse(&held_text(5, held, &[4; keys::T_SIGNATURE])).unwrap();
+            assert!(total == 5 && back == held && signature[0] == 4);
+        }
         let text = held_text(5, &held, &[4; keys::T_SIGNATURE]);
-        let (total, back, signature) = held_parse(&text).unwrap();
-        assert!((total, back.amount, back.lock, back.height) == (5, 7, [3; 32], 9) && signature[0] == 4);
+        assert!(held_parse(&text[..text.len() - 2]).is_none() && held_parse(&format!("{text}00")).is_none());
         assert!(held_parse(&text.replacen('3', "4", 1)).is_none() && payment_parse(&text).is_none());
         let (secret, lock) = (lock_text('s', &[1; 32]), lock_text('k', &[1; 32]));
         assert!(lock_parse('s', &secret) == Some([1; 32]) && lock_parse('k', &lock) == Some([1; 32]));

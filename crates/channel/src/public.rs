@@ -4,10 +4,11 @@
 //! payer alone from a height on. A payment is the payer's signature over the transaction that closes the channel
 //! at a new split. It names no anchor, so it never runs out; the receiver adds its own signature to close.
 //!
-//! A payment through a hub (`docs/channels.md`, "Through a hub") is a split with a third output, held under a
+//! A payment through a hub (`docs/channels.md`, "Through a hub") is a split with one more output, held under a
 //! hash lock: the receiver's with the secret, the payer's again from a height. The one paid at the end knows the
 //! secret; each channel on the way holds the coins under its hash, each with a later height than the next, so
-//! whoever pays on is paid back by the same secret and a hub can take nothing.
+//! whoever pays on is paid back by the same secret and a hub can take nothing. A split holds up to [`MOST`]
+//! such outputs, each a payment on its way, so one that is not answered leaves room for the others.
 
 use hash::Digest;
 use keys::{Spend, T_KEY, T_SIGNATURE, TAddr};
@@ -42,6 +43,9 @@ impl Held {
         tx::fee_floor(0) + self.amount / DEAR
     }
 }
+
+/// Most holds in one close. Provisional.
+pub const MOST: usize = 8;
 
 /// The lock that `secret` opens.
 #[must_use]
@@ -129,35 +133,43 @@ impl Channel {
         keys::t_locked(&self.receiver, &self.payer(), held.height, &held.lock)
     }
 
-    /// The close that pays the receiver `total`, with coins held if any as its second output; `None` if the
-    /// channel does not hold that much with the fee, or what is held could not pay the fee of taking it.
-    fn close(&self, total: u64, held: Option<&Held>) -> Option<Tx> {
-        let amount = held.map_or(Some(0), |held| (held.amount > held.fee()).then_some(held.amount))?;
-        let fee = held.map_or(tx::fee_floor(0), Held::fee);
+    /// The close that pays the receiver `total`, with the coins `held` as the outputs after it; `None` if the
+    /// channel does not hold that much with the fee, a hold could not pay the fee of taking it, there are more
+    /// than [`MOST`], or two share a lock and a height and so an address.
+    fn close(&self, total: u64, held: &[Held]) -> Option<Tx> {
+        let alike = |a: &Held, b: &Held| (a.lock, a.height) == (b.lock, b.height);
+        let apart = (1..held.len()).all(|i| !held[..i].iter().any(|before| alike(before, &held[i])));
+        if held.len() > MOST || !apart || held.iter().any(|held| held.amount <= held.fee()) {
+            return None;
+        }
+        let amount = held.iter().try_fold(0u64, |sum, held| sum.checked_add(held.amount))?;
+        let fee = tx::fee_floor(0) + amount / DEAR;
         let rest = self.value.checked_sub(total)?.checked_sub(amount)?.checked_sub(fee)?;
-        let held = held.map(|held| (held.amount, self.holding(held)));
+        let held = held.iter().map(|held| (held.amount, self.holding(held)));
         let values: Vec<_> = [(total, self.receiver)].into_iter().chain(held).chain([(rest, self.payer())]).collect();
         Some(self.spend(0, &values, fee))
     }
 
     /// A payment: the payer's signature that brings what the receiver has been paid to `total`, with `held` on
-    /// its way beside that if any. `randomness` must be fresh.
+    /// its way beside that. `randomness` must be fresh.
     #[must_use]
-    pub fn pay(
-        &self,
-        keys: &Spend,
-        total: u64,
-        held: Option<&Held>,
-        randomness: [u8; 32],
-    ) -> Option<[u8; T_SIGNATURE]> {
+    pub fn pay(&self, keys: &Spend, total: u64, held: &[Held], randomness: [u8; 32]) -> Option<[u8; T_SIGNATURE]> {
         Some(keys::t_sign(keys, &self.close(total, held)?.id(), randomness))
     }
 
     /// Whether `signature` is a payment to `total` with `held` beside it. The receiver keeps the one that gives
-    /// it most; what the lock's height must leave it time for is its own to judge.
+    /// it most; what a lock's height must leave it time for is its own to judge.
     #[must_use]
-    pub fn paid(&self, total: u64, held: Option<&Held>, signature: &[u8; T_SIGNATURE]) -> bool {
+    pub fn paid(&self, total: u64, held: &[Held], signature: &[u8; T_SIGNATURE]) -> bool {
         self.close(total, held).is_some_and(|tx| keys::t_verify(&self.key, &tx.id(), signature))
+    }
+
+    /// The output that the close at `total` with `held` beside it gives the hold `which`. A close's ID does not
+    /// cover its signatures, so either end knows it before the close is on the chain.
+    #[must_use]
+    pub fn place(&self, total: u64, held: &[Held], which: usize) -> Option<(Digest, u32)> {
+        let index = u32::try_from(which).ok().filter(|_| which < held.len())?.checked_add(1)?;
+        Some((self.close(total, held)?.id(), index))
     }
 
     /// The close at `total` with `held` beside it, signed by the payer's payment and by the receiver's `keys`:
@@ -166,7 +178,7 @@ impl Channel {
     pub fn closed(
         &self,
         total: u64,
-        held: Option<&Held>,
+        held: &[Held],
         signature: [u8; T_SIGNATURE],
         keys: &Spend,
         randomness: [u8; 32],
@@ -179,27 +191,34 @@ impl Channel {
         Some(tx)
     }
 
-    /// The held coins of the close at `total` taken by the receiver's `keys` with `secret`, which the chain then
-    /// shows: whoever held coins under the same lock for this receiver's payer reads it there.
+    /// The coins `held` that a close put `at` an output, taken by the receiver's `keys` with `secret`, which the
+    /// chain then shows: whoever held coins under the same lock for this receiver's payer reads it there.
     #[must_use]
-    pub fn claim(&self, total: u64, held: &Held, secret: [u8; 32], keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
+    pub fn claim(
+        &self,
+        at: (Digest, u32),
+        held: &Held,
+        secret: [u8; 32],
+        keys: &Spend,
+        randomness: [u8; 32],
+    ) -> Option<Tx> {
         let locked = Locked { height: held.height, other: self.payer(), secret: Ok(secret) };
-        self.taken(total, held, (0, held.fee()), self.receiver, locked, keys, randomness)
+        self.taken(at, held, (0, held.fee()), self.receiver, locked, keys, randomness)
     }
 
-    /// The held coins of the close at `total` taken back by the payer's `keys`, from the lock's height on.
+    /// The coins `held` that a close put `at` an output, taken back by the payer's `keys` from the lock's height
+    /// on.
     #[must_use]
-    pub fn back(&self, total: u64, held: &Held, keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
+    pub fn back(&self, at: (Digest, u32), held: &Held, keys: &Spend, randomness: [u8; 32]) -> Option<Tx> {
         let locked = Locked { height: held.height, other: self.receiver, secret: Err(held.lock) };
-        self.taken(total, held, (held.height, tx::fee_floor(0)), self.payer(), locked, keys, randomness)
+        self.taken(at, held, (held.height, tx::fee_floor(0)), self.payer(), locked, keys, randomness)
     }
 
-    /// The transaction that spends the held output of the close at `total` to `to`, signed by `keys`. A close's
-    /// ID does not cover its signatures, so either end knows it before the close is on the chain.
+    /// The transaction that spends the held output `at` to `to`, signed by `keys`.
     #[allow(clippy::too_many_arguments)]
     fn taken(
         &self,
-        total: u64,
+        (tx, index): (Digest, u32),
         held: &Held,
         (not_before, fee): (u64, u64),
         to: TAddr,
@@ -208,15 +227,7 @@ impl Channel {
         randomness: [u8; 32],
     ) -> Option<Tx> {
         let (key, other) = (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(keys));
-        let input = TInput {
-            tx: self.close(total, Some(held))?.id(),
-            index: 1,
-            key,
-            other,
-            signature: [0; T_SIGNATURE],
-            shared: None,
-            locked: Some(locked),
-        };
+        let input = TInput { tx, index, key, other, signature: [0; T_SIGNATURE], shared: None, locked: Some(locked) };
         let outputs = vec![TOutput { value: held.amount.checked_sub(fee)?, t_addr: to }];
         let mut tx = Tx { t_inputs: vec![input], t_outputs: outputs, ..self.spend(not_before, &[], fee) };
         tx.t_inputs[0].signature = keys::t_sign(keys, &tx.id(), randomness);
@@ -258,15 +269,15 @@ mod tests {
     #[test]
     fn a_payment_is_a_close_both_have_signed() {
         let (channel, payer, receiver) = open();
-        let payment = channel.pay(&payer, 700, None, [6; 32]).unwrap();
-        assert!(channel.paid(700, None, &payment) && !channel.paid(701, None, &payment), "for that total and no other");
+        let payment = channel.pay(&payer, 700, &[], [6; 32]).unwrap();
+        assert!(channel.paid(700, &[], &payment) && !channel.paid(701, &[], &payment), "for that total and no other");
         let bytes = channel.encode();
         assert!(bytes.len() == CHANNEL && Channel::decode(&bytes).unwrap().address() == channel.address());
         assert!(Channel::decode(&bytes[1..]).is_none());
-        let tx = channel.closed(700, None, payment, &receiver, [7; 32]).unwrap();
+        let tx = channel.closed(700, &[], payment, &receiver, [7; 32]).unwrap();
         assert!(spends(&channel, &tx) && tx.t_outputs[0].value == 700 && tx.t_outputs[0].t_addr == channel.receiver);
-        assert!(channel.pay(&payer, VALUE, None, [6; 32]).is_none(), "no more than the channel holds less the fee");
-        assert!(channel.pay(&payer, VALUE - tx::fee_floor(0), None, [6; 32]).is_some());
+        assert!(channel.pay(&payer, VALUE, &[], [6; 32]).is_none(), "no more than the channel holds less the fee");
+        assert!(channel.pay(&payer, VALUE - tx::fee_floor(0), &[], [6; 32]).is_some());
     }
 
     /// Whether the chain would let `tx` spend the held output of the close `closed`.
@@ -296,33 +307,54 @@ mod tests {
         // The hub's hold ends sooner than Alice's, so a secret shown at the last block still pays the hub.
         let from_alice = Held { amount: 400_000 + 10_000, lock: lock(&secret), height: 3_000 };
         let to_carol = Held { amount: 400_000, lock: lock(&secret), height: 2_900 };
-        let held = first.pay(&alice, 0, Some(&from_alice), [1; 32]).unwrap();
-        assert!(first.paid(0, Some(&from_alice), &held) && !first.paid(0, None, &held));
-        let passed = second.pay(&hub, 0, Some(&to_carol), [2; 32]).unwrap();
-        assert!(second.paid(0, Some(&to_carol), &passed));
+        let held = first.pay(&alice, 0, &[from_alice], [1; 32]).unwrap();
+        assert!(first.paid(0, &[from_alice], &held) && !first.paid(0, &[], &held));
+        let passed = second.pay(&hub, 0, &[to_carol], [2; 32]).unwrap();
+        assert!(second.paid(0, &[to_carol], &passed));
 
         // As it should go: Carol shows the hub the secret and the hub Alice, and each signs the plain total.
         assert!(lock(&secret) == to_carol.lock && lock(&secret) == from_alice.lock);
-        assert!(second.paid(400_000, None, &second.pay(&hub, 400_000, None, [3; 32]).unwrap()));
-        assert!(first.paid(410_000, None, &first.pay(&alice, 410_000, None, [4; 32]).unwrap()));
+        assert!(second.paid(400_000, &[], &second.pay(&hub, 400_000, &[], [3; 32]).unwrap()));
+        assert!(first.paid(410_000, &[], &first.pay(&alice, 410_000, &[], [4; 32]).unwrap()));
 
         // The hub refuses Carol: she closes with what is held and takes it on the chain, which shows the secret.
-        let closed = second.closed(0, Some(&to_carol), passed, &carol, [5; 32]).unwrap();
+        let closed = second.closed(0, &[to_carol], passed, &carol, [5; 32]).unwrap();
         assert!(spends(&second, &closed) && closed.t_outputs[1].value == 400_000);
-        let claim = second.claim(0, &to_carol, secret, &carol, [6; 32]).unwrap();
+        let claim = second.claim(second.place(0, &[to_carol], 0).unwrap(), &to_carol, secret, &carol, [6; 32]).unwrap();
         assert!(takes(&closed, &claim) && claim.t_outputs[0].t_addr == second.receiver);
         let shown = Tx::decode(&claim.encode()).unwrap().t_inputs[0].locked.as_ref().unwrap().secret.unwrap();
         // Alice refuses the hub: it closes and takes its coins with the secret it read there.
-        let owed = first.closed(0, Some(&from_alice), held, &hub, [7; 32]).unwrap();
-        assert!(takes(&owed, &first.claim(0, &from_alice, shown, &hub, [8; 32]).unwrap()));
+        let owed = first.closed(0, &[from_alice], held, &hub, [7; 32]).unwrap();
+        assert!(takes(
+            &owed,
+            &first.claim(first.place(0, &[from_alice], 0).unwrap(), &from_alice, shown, &hub, [8; 32]).unwrap()
+        ));
 
         // Invariants: no secret, no coins; the payer has them back from the lock's height and not before; and
         // neither end takes the other's way.
-        assert!(!takes(&closed, &second.claim(0, &to_carol, [8; 32], &carol, [6; 32]).unwrap()), "another secret");
-        assert!(!takes(&closed, &second.claim(0, &to_carol, secret, &hub, [6; 32]).unwrap()), "the payer's claim");
-        let mut back = second.back(0, &to_carol, &hub, [9; 32]).unwrap();
+        assert!(
+            !takes(
+                &closed,
+                &second.claim(second.place(0, &[to_carol], 0).unwrap(), &to_carol, [8; 32], &carol, [6; 32]).unwrap()
+            ),
+            "another secret"
+        );
+        assert!(
+            !takes(
+                &closed,
+                &second.claim(second.place(0, &[to_carol], 0).unwrap(), &to_carol, secret, &hub, [6; 32]).unwrap()
+            ),
+            "the payer's claim"
+        );
+        let mut back = second.back(second.place(0, &[to_carol], 0).unwrap(), &to_carol, &hub, [9; 32]).unwrap();
         assert!(takes(&closed, &back) && back.not_before == 2_900 && back.t_outputs[0].t_addr == second.payer());
-        assert!(!takes(&closed, &second.back(0, &to_carol, &carol, [9; 32]).unwrap()), "the receiver's refund");
+        assert!(
+            !takes(
+                &closed,
+                &second.back(second.place(0, &[to_carol], 0).unwrap(), &to_carol, &carol, [9; 32]).unwrap()
+            ),
+            "the receiver's refund"
+        );
         back.not_before -= 1;
         back.t_inputs[0].signature = keys::t_sign(&hub, &back.id(), [9; 32]);
         assert!(!takes(&closed, &back), "a block early");
@@ -340,24 +372,42 @@ mod tests {
             assert!(tx.fee == to_carol.fee() && tx.fee * room >= to_carol.amount, "{room}");
         }
         assert!(back.fee == tx::fee_floor(0), "the payer's way back waits for no one");
+        // Several held at once: each has its own output, taken with its own secret or back at its own height.
+        let other = Held { amount: 300_000, lock: lock(&[8; 32]), height: 2_950 };
+        let (both, word) = ([to_carol, other], second.pay(&hub, 5, &[to_carol, other], [2; 32]).unwrap());
+        assert!(second.paid(5, &both, &word) && !second.paid(5, &[other, to_carol], &word), "in their order");
+        let closed = second.closed(5, &both, word, &carol, [5; 32]).unwrap();
+        assert!(spends(&second, &closed) && closed.fee == tx::fee_floor(0) + 700_000 / DEAR);
+        assert!(closed.t_outputs.len() == 4 && second.place(5, &both, 2).is_none());
+        let (first, last) = (second.place(5, &both, 0).unwrap(), second.place(5, &both, 1).unwrap());
+        assert!(first == (closed.id(), 1) && last == (closed.id(), 2));
+        let taken = second.claim(last, &other, [8; 32], &carol, [6; 32]).unwrap();
+        assert!(taken.t_inputs[0].authorized(&closed.t_outputs[2].t_addr, &taken.id(), 0, 2_949));
+        assert!(!taken.t_inputs[0].authorized(&closed.t_outputs[1].t_addr, &taken.id(), 0, 0), "not the other's");
+        let returned = second.back(first, &to_carol, &hub, [9; 32]).unwrap();
+        assert!(returned.t_inputs[0].authorized(&closed.t_outputs[1].t_addr, &returned.id(), 2_900, 2_900));
+        assert!(second.pay(&hub, 0, &[to_carol, to_carol], [2; 32]).is_none(), "one address, one hold");
+        let small = Held { amount: 50_000, ..to_carol };
+        let many: Vec<Held> = (0..=MOST as u64).map(|i| Held { height: small.height + i, ..small }).collect();
+        assert!(second.pay(&hub, 0, &many[..MOST], [2; 32]).is_some() && second.pay(&hub, 0, &many, [2; 32]).is_none());
         let dust = Held { amount: tx::fee_floor(0), ..to_carol };
-        assert!(second.pay(&hub, 0, Some(&dust), [2; 32]).is_none(), "what could not pay to be taken is not held");
+        assert!(second.pay(&hub, 0, &[dust], [2; 32]).is_none(), "what could not pay to be taken is not held");
         let all = Held { amount: VALUE, ..to_carol };
-        assert!(second.pay(&hub, 0, Some(&all), [2; 32]).is_none(), "nor more than the channel has");
+        assert!(second.pay(&hub, 0, &[all], [2; 32]).is_none(), "nor more than the channel has");
     }
 
     #[test]
     fn neither_end_spends_alone_before_the_height() {
         let (channel, payer, receiver) = open();
-        let payment = channel.pay(&payer, 700, None, [6; 32]).unwrap();
-        let mut alone = channel.closed(700, None, payment, &receiver, [7; 32]).unwrap();
+        let payment = channel.pay(&payer, 700, &[], [6; 32]).unwrap();
+        let mut alone = channel.closed(700, &[], payment, &receiver, [7; 32]).unwrap();
         alone.t_inputs[0].shared.as_mut().unwrap().second = None;
         assert!(!spends(&channel, &alone), "the payer's signature without the receiver's");
-        let forged = channel.pay(&receiver, 900, None, [6; 32]).unwrap();
-        assert!(!channel.paid(900, None, &forged), "the receiver cannot sign for the payer");
-        assert!(!spends(&channel, &channel.closed(900, None, forged, &receiver, [7; 32]).unwrap()));
+        let forged = channel.pay(&receiver, 900, &[], [6; 32]).unwrap();
+        assert!(!channel.paid(900, &[], &forged), "the receiver cannot sign for the payer");
+        assert!(!spends(&channel, &channel.closed(900, &[], forged, &receiver, [7; 32]).unwrap()));
         assert!(
-            !spends(&channel, &channel.closed(700, None, payment, &payer, [7; 32]).unwrap()),
+            !spends(&channel, &channel.closed(700, &[], payment, &payer, [7; 32]).unwrap()),
             "nor the payer for both"
         );
         let mut refund = channel.refund(&payer, [8; 32]).unwrap();

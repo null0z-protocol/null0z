@@ -143,10 +143,12 @@ block; a second of 0.5 stood on the first's totals; one with nobody waiting was 
 closed on the chain, the receiver with 1.5, the hub with 1.52 and its 3.4999 back.
 
 What it does not do:
-- A channel carries one hold at a time, so a hold whose secret never comes keeps its two channels from
-  passing anything more until it runs out: up to 144 blocks, 12 hours. One who asks for payments and does
-  not answer can do this again and again at no cost. (Until 2026-12-11 it was for the channel's whole
-  life: see "A hold ends at its height" below.)
+- A channel carries eight holds at a time (`public::MOST`; see "Several holds in a channel" below), so a
+  hold whose secret never comes takes one place of eight, and the coins it holds, until it runs out: up to
+  144 blocks, 12 hours. One who asks for eight payments and answers none still stops a channel for that
+  long at no cost; a hub that asked a deposit of those it listens for would end that, and none does.
+- A hub does not notice a channel it pays in being closed with no hold in it, and would go on signing
+  payments in it that are worth nothing to the one paid, who is the one that closed it.
 - If the hub does not pay after the secret, `hub-receive` closes the channel with the hold and claims the
   held coins by itself, staying until the claim is in a block (since 2026-12-11; it takes the wallet's
   words for that). A program that is stopped in between leaves the hold and the secret in files beside the
@@ -242,3 +244,23 @@ is public. Three things stand against that (2026-12-11, numbers provisional):
 
 One who mines most blocks can still leave a claim out at no cost but the fee forgone. Nothing in a channel
 answers that; it is the same majority that could reverse any payment.
+
+## Several holds in a channel (2026-12-11)
+
+A payer's word in a channel is the total paid and the list of holds on their way, signed: the close it
+makes pays the receiver the total, puts each hold in an output of its own under its own lock and height,
+and gives the payer the rest. A word with one hold more is a payment begun; a word that leaves a hold out
+and adds its amount to the total is a payment finished. The receiver takes a new word in place of its last
+only if it loses nothing by it (`hub::Side::step`): every hold left out has either run out, or its secret
+was shown and its amount is in the total. So older words never need revoking, as before: the receiver is
+the only one who can close, and each word it took is worth at least the one before.
+
+A close with holds costs the floor and a 128th of all it holds. Each hold is claimed or taken back by the
+output the close gave it, which the claimer reads from the chain, so nobody has to remember which word a
+close was made from. The hub keeps, for each channel it pays in, the holds of its earlier words that ran
+out, and takes one back if a close ever puts it on the chain.
+
+Run on the test network: a payment the one paid never answered, a second through the same two channels at
+once beside it, and a third where the hub took the secret and failed. The one paid closed with both holds
+and claimed its own at block 64; the hub closed its payer's channel at 64, claimed at 65, and took the
+unanswered hold back at block 145, its height.

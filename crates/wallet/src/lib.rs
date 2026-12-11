@@ -166,6 +166,8 @@ pub struct Owned {
 pub struct Viewer {
     addresses: Vec<(MlKem1024KeyPair, Digest, Digest)>,
     nk: Zeroizing<Digest>,
+    /// What the secrets of the wallet's saved notes come from.
+    saving: Zeroizing<Digest>,
 }
 
 impl Viewer {
@@ -173,7 +175,15 @@ impl Viewer {
     #[must_use]
     pub fn new(seed: &Seed, count: u32) -> Viewer {
         let watched = |(index, to): (u32, Address)| (keys::view(seed, index), to.owner, to.owner2);
-        Viewer { addresses: (0..).zip(keys::addresses(seed, 0..count)).map(watched).collect(), nk: keys::nk(seed) }
+        let addresses = (0..).zip(keys::addresses(seed, 0..count)).map(watched).collect();
+        Viewer { addresses, nk: keys::nk(seed), saving: secrets(seed) }
+    }
+
+    /// Whether the note is the wallet's to spend: under no lock, or under one the wallet made when it saved the
+    /// note. Anyone can pay an address a note under a lock of their own choosing and take it back when they
+    /// like, so such a note is no part of a balance.
+    fn spendable(&self, note: &Note) -> bool {
+        note.lock.as_ref().is_none_or(|lock| lock.hash == note::locked_by(lock.with, &opens(&self.saving, &note.rho)))
     }
 
     /// The wallet's notes among `outputs`, given with their tree positions. Each output costs one ML-KEM
@@ -488,7 +498,8 @@ impl Ledger {
                 Some(Owned { position, address: address?.try_into().ok()?, owner, note, r, nullifier })
             });
             pointed = self.viewer.saved(&found).pop();
-            let found = found.into_iter().filter(|coin| coin.note.value > 0).chain(backed);
+            let mine = |coin: &Owned| coin.note.value > 0 && self.viewer.spendable(&coin.note);
+            let found = found.into_iter().filter(mine).chain(backed);
             self.notes.extend(found.map(|coin| (coin, self.tree.path())));
         }
         let spent: HashSet<&Digest> = block.txs.iter().flat_map(|tx| &tx.nullifiers).collect();
@@ -868,7 +879,17 @@ fn saving(
 /// own, so two spends show nothing that ties them.
 #[must_use]
 pub fn secret(seed: &Seed, rho: &Digest) -> Zeroizing<[u8; 32]> {
-    let digest = Zeroizing::new(hash(Tag::Key, &[b"backup", seed, rho]));
+    opens(&secrets(seed), rho)
+}
+
+/// What a wallet's saving secrets come from: kept by its [`Viewer`], which then knows a note the wallet saved
+/// from one a stranger locked, and can spend nothing with it.
+fn secrets(seed: &Seed) -> Zeroizing<Digest> {
+    Zeroizing::new(hash(Tag::Key, &[b"backup", seed]))
+}
+
+fn opens(saving: &Digest, rho: &Digest) -> Zeroizing<[u8; 32]> {
+    let digest = Zeroizing::new(hash(Tag::Key, &[b"backup", saving, rho]));
     Zeroizing::new(std::array::from_fn(|i| digest[i]))
 }
 
@@ -1434,6 +1455,19 @@ mod tests {
         assert!(!kept.add(next, NOW, WORK), "a block that is not its header's");
         assert!(kept.add(whole, NOW, WORK), "a block refused leaves the view as it was");
         assert_eq!((them.notes.len(), held(&them)), (1, 7));
+    }
+
+    #[test]
+    fn a_note_a_stranger_locked_is_no_part_of_the_balance() {
+        let (viewer, rho) = (Viewer::new(&SEED, 1), [5; 64]);
+        let locked = |hash| {
+            let lock = Lock { hash, height: 0, refund: [9; 64], with: LockHash::Sha256 };
+            Note { value: 70, rho, memo: [0; note::MEMO], lock: Some(lock) }
+        };
+        // The payer can take such a note back at any height: the wallet must not show it as received.
+        assert!(!viewer.spendable(&locked([7; 32])));
+        assert!(viewer.spendable(&locked(note::locked_by(LockHash::Sha256, &secret(&SEED, &rho)))));
+        assert!(viewer.spendable(&Note { lock: None, ..locked([7; 32]) }));
     }
 
     #[test]

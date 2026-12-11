@@ -63,6 +63,8 @@ const TAKEN: Duration = Duration::from_secs(5);
 /// One peer's part of the transactions waiting to be asked for, and of those asked for and not yet come: an
 /// eighth. Provisional.
 const SHARE: usize = 8;
+/// The packets remembered as opened. Provisional.
+const OPENED: usize = 4_096;
 /// What is written to a peer: the key it is sealed under and the stream.
 type Link = Arc<Mutex<(Seal, TcpStream)>>;
 /// The most transactions asked for and not yet come. Provisional.
@@ -130,6 +132,10 @@ pub struct Node<W, P> {
     routes: Mutex<Vec<Way>>,
     /// Each peer's packets in the minute that began at the time beside the count. Locked alone.
     packets: Mutex<Vec<(SocketAddr, u64, u32)>>,
+    /// The first bytes of the packets opened last: one opened is not opened again, whoever sends it. Locked alone.
+    opened: Mutex<VecDeque<[u8; 32]>>,
+    /// The places each peer has named that this node took into its book, counted. Locked alone.
+    named: Mutex<Vec<(SocketAddr, usize)>>,
     /// The proofs checked for relay in the minute that began at the first number: all, and those for peers that
     /// came to this node. Locked alone.
     proofs: Mutex<(u64, u32, u32)>,
@@ -172,6 +178,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let book = Mutex::new(Book { known, file, ..Book::default() });
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
         let (pool, peers, asked, merged, old, stem, routes, packets, proofs) = Default::default();
+        let (opened, named) = Default::default();
         let later = Mutex::default();
         let (lot, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
         let tor = None;
@@ -197,6 +204,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             route,
             routes,
             packets,
+            opened,
+            named,
             proofs,
         })
     }
@@ -346,14 +355,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Remembers the places of `named` it had not heard of and tells every peer but the one at `from` of them.
     fn learn(&self, named: &[SocketAddr], from: SocketAddr) {
+        // One peer fills a part of the book and no more: places cost nothing to make up.
+        let mut told = lock(&self.named);
+        let at_from = told.iter().position(|(peer, _)| *peer == from).unwrap_or(told.len());
+        if at_from == told.len() {
+            told.push((from, 0));
+        }
         let mut book = lock(&self.book);
         let mut fresh = vec![];
         for at in named {
-            if book.known.len() < KNOWN && !book.known.contains(at) && !book.own.contains(at) {
+            if told[at_from].1 < KNOWN / SHARE
+                && book.known.len() < KNOWN
+                && !book.known.contains(at)
+                && !book.own.contains(at)
+            {
+                told[at_from].1 += 1;
                 book.known.push(*at);
                 fresh.push(*at);
             }
         }
+        drop(told);
         if !fresh.is_empty() {
             // If the disk fails the node knows them until it stops, which is all it did before.
             let known: Vec<String> = book.known.iter().map(ToString::to_string).collect();
@@ -405,7 +426,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             // Its layer opened: on to the peer the layer names, or, as the path's last, a transaction on its
             // first leg. A packet that opens to nothing is dropped: who handed it on did not make it.
-            Message::Packet(packet) if self.counted(at) => {
+            Message::Packet(packet) if self.counted(at) && self.fresh(&packet) => {
                 match random().ok().and_then(|fresh| self.route.peel(&packet, &fresh)) {
                     Some(route::Peeled::Next(name, packet)) => {
                         let named = |(_, key, _): &&Way| route::name(key) == name;
@@ -485,6 +506,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 self.send(|to| *to == from, &Message::GetTx(id).encode());
             }
         }
+    }
+
+    /// Whether the packet has not been opened here before, as far back as `OPENED` packets: one caught on the
+    /// wire and sent again would be handed on again, and show its path to whoever watches where it goes.
+    fn fresh(&self, packet: &[u8]) -> bool {
+        let Some(first) = packet.first_chunk::<32>() else { return false };
+        let mut opened = lock(&self.opened);
+        if opened.contains(first) {
+            return false;
+        }
+        opened.push_back(*first);
+        if opened.len() > OPENED {
+            opened.pop_front();
+        }
+        true
     }
 
     /// Counts a packet from the peer at `at`, and says whether it is within `PACKETS` for this minute.
@@ -675,6 +711,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         lock(&self.peers).retain(|(peer, ..)| *peer != at);
         lock(&self.routes).retain(|(peer, ..)| *peer != at);
         lock(&self.packets).retain(|(peer, ..)| *peer != at);
+        lock(&self.named).retain(|(peer, _)| *peer != at);
         self.ways();
         let mut book = lock(&self.book);
         book.linked.retain(|(peer, _)| *peer != at);
@@ -1211,6 +1248,8 @@ mod tests {
             a.budgeted(&id, None) && c.budgeted(&tx.id(), Some(came)),
             "its own, and one held, are not counted out"
         );
+        // A packet is opened once.
+        assert!(a.fresh(&[1; 40]) && !a.fresh(&[1; 40]) && a.fresh(&[2; 40]));
         // A peer's packets are opened up to a count a minute, and no further.
         assert!((0..PACKETS).all(|_| a.counted(peer)) && !a.counted(peer));
     }

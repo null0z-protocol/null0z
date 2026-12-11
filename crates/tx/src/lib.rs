@@ -182,8 +182,12 @@ impl TInput {
                 keys::t_shared(&own, &shared.receiver, shared.height),
                 match shared.second.as_deref() {
                     None => not_before >= shared.height && shared.fallback.is_none(),
+                    // Only below the height: from it on the payer's leave alone is the one form, so that a
+                    // transaction's ID stands for one set of bytes and nobody can take the receiver's leave out.
                     Some((key, other, signature)) => {
-                        keys::t_addr(key, other) == shared.receiver && signed((key, other, signature, &shared.fallback))
+                        not_before < shared.height
+                            && keys::t_addr(key, other) == shared.receiver
+                            && signed((key, other, signature, &shared.fallback))
                     }
                 },
             ),

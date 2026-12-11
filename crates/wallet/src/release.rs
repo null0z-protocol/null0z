@@ -1,6 +1,6 @@
 //! Signing the files of a release and checking them (spec: "Defences against breaks not yet known", the release
 //! key): `wallet release-key`, `release-sign` and `release-check`. A file's signature is ML-DSA-87's and
-//! SLH-DSA's over its hash and lies beside it as `<file>.sig`; the release key's words are a wallet's of their
+//! SLH-DSA's over the hash of its name and its bytes and lies beside it as `<file>.sig`; the release key's words are a wallet's of their
 //! own, used for nothing else.
 
 use super::{random, seed, usage};
@@ -18,7 +18,7 @@ pub fn command(command: &str, rest: &[&str]) -> io::Result<()> {
         ("release-sign", files) if !files.is_empty() => {
             let keys = keys::spend(&*seed()?);
             for file in files {
-                let signature = keys::release_sign(&keys, &hash(Tag::Release, &[&std::fs::read(file)?]), *random()?);
+                let signature = keys::release_sign(&keys, &named(file)?, *random()?);
                 std::fs::write(format!("{file}.sig"), hex(&signature))?;
             }
         }
@@ -30,7 +30,7 @@ pub fn command(command: &str, rest: &[&str]) -> io::Result<()> {
             for file in files {
                 let signature = bytes(&std::fs::read_to_string(format!("{file}.sig"))?);
                 let signature = signature.and_then(|signature| <Box<[u8; RELEASE]>>::try_from(signature).ok());
-                let file_hash = hash(Tag::Release, &[&std::fs::read(file)?]);
+                let file_hash = named(file)?;
                 if !signature.is_some_and(|signature| keys::release_verify(ml_dsa, slh_dsa, &file_hash, &signature)) {
                     return Err(Error::other(format!("{file} is NOT signed by that key: do not run it")));
                 }
@@ -40,6 +40,13 @@ pub fn command(command: &str, rest: &[&str]) -> io::Result<()> {
         _ => return usage(),
     }
     Ok(())
+}
+
+/// What is signed for a file: its name without the directory, and its bytes. With the name in it, a signature
+/// made for one program does not pass for another put in its place.
+fn named(file: &str) -> io::Result<[u8; 64]> {
+    let name = std::path::Path::new(file).file_name().ok_or_else(|| Error::other("not a file"))?;
+    Ok(hash(Tag::Release, &[name.as_encoded_bytes(), &std::fs::read(file)?]))
 }
 
 fn hex(bytes: &[u8]) -> String {

@@ -427,5 +427,14 @@ mod tests {
         assert!(!spends(&channel, &refund), "and not a block before");
         let other = Channel { height: HEIGHT - 1, ..open().0 };
         assert!(!spends(&channel, &other.refund(&payer, [8; 32]).unwrap()), "whatever height the input claims");
+        // From the height on a spend has one form, the payer's alone: one both signed could be rewritten as
+        // that under the same ID.
+        let mut both = channel.closed(700, &[], payment, &receiver, [7; 32]).unwrap();
+        assert!(spends(&channel, &both));
+        both.not_before = HEIGHT;
+        both.t_inputs[0].signature = keys::t_sign(&payer, &both.id(), [8; 32]);
+        both.t_inputs[0].shared.as_mut().unwrap().second.as_mut().unwrap().2 =
+            keys::t_sign(&receiver, &both.id(), [8; 32]);
+        assert!(!spends(&channel, &both), "both leaves from the height on");
     }
 }

@@ -398,6 +398,15 @@ fn receive(store: &Path, hub: &str, node: &str, [channel, payment, amount, invoi
     let Some(held) = held else {
         return Err(Error::other("what the hub holds is not this payment: nothing was shown"));
     };
+    // The secret is worth the hold only while the channel's output is there to close, and the hold ends before
+    // the hub may take the channel back alone. The wallet's own view does not watch that output: one that
+    // does is read from the first block.
+    let mut watch = Ledger::new(Viewer::new(&[0; 32], 0));
+    watch.t_addrs = vec![channel.address()];
+    let (watch, ..) = follow(watch, false, node, randomx::work())?;
+    if !stands(&channel, &held, &watch) {
+        return Err(Error::other("the channel is spent or ends before the hold does: nothing was shown"));
+    }
     std::fs::write(payment, payment_out(offer.total, &offer.held, &offer.signature))?;
     let word = match line.ask(&Message::Secret(*secret)) {
         Ok(Message::Paid(_, word)) if !word.held.contains(&held) && word.total == total + held.amount => word,
@@ -412,6 +421,13 @@ fn receive(store: &Path, hub: &str, node: &str, [channel, payment, amount, invoi
     let (paid, stands) = (coins(held.amount), coins(word.total));
     println!("paid {paid}; the channel stands at {stands}, this wallet's if closed before block {}", channel.height);
     Ok(())
+}
+
+/// Whether the hold `held` in `channel` can still be taken on the chain `watch` followed with the channel's
+/// address watched: the channel's output is unspent there, and the hold ends before the channel does.
+fn stands(channel: &Channel, held: &Held, watch: &Ledger) -> bool {
+    let output = (channel.tx, channel.index, channel.value);
+    held.height < channel.height && watch.public.iter().any(|coin| (coin.tx, coin.index, coin.value) == output)
 }
 
 /// Takes on the chain what a hub shown the secret did not pay: closes the channel with the hub's word `offer`,
@@ -467,6 +483,10 @@ fn pay(store: &Path, hub: &str, node: &str, [channel, payment, invoice]: &[&str;
     let mut line = Link::to(hub)?;
     line.hub(&channel.receiver)?;
     let Message::Fee(fee) = line.ask(&Message::Terms)? else { return Err(ErrorKind::InvalidData.into()) };
+    // The fee is the hub's to name, at the moment of paying: one past the bound is not signed for.
+    if fee > dearest(amount) {
+        return Err(Error::other(format!("the hub asks a fee of {}: too much, not paid", coins(fee))));
+    }
     let height = chain(&seed, store, node)?.0.end.height;
     let held =
         Held { amount: amount.checked_add(fee).ok_or(ErrorKind::InvalidInput)?, lock: key, height: height + HOLD };
@@ -486,7 +506,10 @@ fn pay(store: &Path, hub: &str, node: &str, [channel, payment, invoice]: &[&str;
     match line.ask(&Message::Pay(from, to, offer))? {
         Message::Secret(secret) if lock(&secret) == key => {}
         refused @ Message::Refused(_) => {
-            // The hub took nothing: the channel stands as it did.
+            // The hub says it took nothing, and the channel stands as it did. But it has the signature: the
+            // word with the hold is kept apart, for `channel-back` if the hub closes with it after all.
+            std::fs::copy(payment, format!("{payment}.refused"))?;
+            println!("the word the hub refused is in {payment}.refused: keep it until block {}", held.height);
             match before {
                 Some(before) => std::fs::write(payment, before)?,
                 None => std::fs::remove_file(payment)?,
@@ -507,6 +530,12 @@ fn pay(store: &Path, hub: &str, node: &str, [channel, payment, invoice]: &[&str;
     let taken = matches!(line.ask(&Message::Paid(from, word))?, Message::Done);
     println!("paid {} and a fee of {}; the channel stands at {}", coins(amount), coins(fee), coins(total));
     if taken { Ok(()) } else { Err(Error::other("the hub did not take the payment that followed the secret")) }
+}
+
+/// The most a payer signs for as a hub's fee on `amount`: a fiftieth, or a transaction's own fee if that is
+/// more. Provisional.
+fn dearest(amount: u64) -> u64 {
+    (amount / 50).max(tx::fee_floor(0))
 }
 
 /// A client's link to a hub.
@@ -613,4 +642,28 @@ fn say(line: &Line, message: &Message) -> io::Result<()> {
 /// A lock, whether or not a thread died holding it.
 fn held<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_secret_is_shown_only_for_a_hold_the_chain_still_gives() {
+        let (key, other, receiver) = ([1; keys::T_KEY], [2; 128], [3; 128]);
+        let channel = Channel { tx: [4; 64], index: 1, value: 900, key, other, receiver, height: 500 };
+        let held = Held { amount: 70, lock: [5; 32], height: 400 };
+        let mut watch = Ledger::new(Viewer::new(&[0; 32], 0));
+        assert!(!stands(&channel, &held, &watch), "the hub has taken the channel back, or never made it");
+        watch.public.push(wallet::Public { tx: [4; 64], index: 1, address: 0, value: 900 });
+        assert!(stands(&channel, &held, &watch));
+        assert!(!stands(&channel, &Held { height: 500, ..held }, &watch), "the hub alone spends from that height");
+        assert!(!stands(&Channel { value: 901, ..channel }, &held, &watch), "not the coins the channel names");
+    }
+
+    #[test]
+    fn a_hubs_fee_is_bounded_before_the_payer_signs() {
+        assert_eq!(dearest(1_000_000_000), 20_000_000);
+        assert_eq!(dearest(100), tx::fee_floor(0));
+    }
 }

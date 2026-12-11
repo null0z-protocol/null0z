@@ -2,7 +2,8 @@
 //! programs beside it: makes a wallet the first time, starts a node that mines to it on one thread and prints
 //! its log here, and takes a letter for each thing to do.
 //!
-//! All it keeps is in the directory `data` where it is started: `words` (the 24 words sealed under a passphrase the
+//! `start [directory [port]]`: all it keeps is in the directory, `data` where it is started unless one is named,
+//! and the node listens on the port, 18444 unless one is named, so two networks' programs run side by side: `words` (the 24 words sealed under a passphrase the
 //! person chooses; a file from before that holds them as plain text until `l` seals it, and whoever reads such a file
 //! has the coins), `address`, `store`, `chain`, and `peers` if the person wrote one: the addresses of other computers'
 //! nodes to join, one a line. Closing the window stops the node.
@@ -18,10 +19,6 @@ use std::time::Duration;
 /// Windows' `BELOW_NORMAL_PRIORITY_CLASS`.
 #[cfg(windows)]
 const BELOW_NORMAL: u32 = 0x4000;
-/// Where the wallet finds the node.
-const NODE: &str = "127.0.0.1:18444";
-/// Where the node listens: on every network the computer is on, so other computers can join.
-const LISTEN: &str = "0.0.0.0:18444";
 /// How long the node is given to start listening.
 const START: Duration = Duration::from_secs(2);
 
@@ -29,7 +26,11 @@ const START: Duration = Duration::from_secs(2);
 const HELP: &str = "type a letter and Enter: b balance, a my address, p pay, s sent, r received, l lock the words with a passphrase, q stop and close";
 
 fn main() -> io::Result<()> {
-    let data = Path::new("data");
+    let mut args = std::env::args().skip(1);
+    let (data, port) = (args.next().unwrap_or_else(|| "data".to_owned()), args.next());
+    let (data, port) = (Path::new(&data), port.as_deref().unwrap_or("18444"));
+    // The node listens on every network the computer is on, so other computers can join.
+    let (node_at, listen) = (&*format!("127.0.0.1:{port}"), &*format!("0.0.0.0:{port}"));
     let (words, address) = (data.join("words"), data.join("address"));
     // The passphrase, once typed, for as long as the window is open.
     let mut passphrase = None;
@@ -51,7 +52,7 @@ fn main() -> io::Result<()> {
     #[cfg(windows)]
     std::os::windows::process::CommandExt::creation_flags(&mut node, BELOW_NORMAL);
     let mut node = node
-        .args([&*data.join("chain").to_string_lossy(), LISTEN, "--mine", &*address.to_string_lossy()])
+        .args([&*data.join("chain").to_string_lossy(), listen, "--mine", &*address.to_string_lossy()])
         .args(peers.split_whitespace())
         .spawn()?;
     sleep(START);
@@ -60,17 +61,17 @@ fn main() -> io::Result<()> {
     println!("{HELP}");
     loop {
         let shown = match &*asked("")? {
-            "b" => wallet(&["balance", &store, NODE], Some(given(&words, &mut passphrase)?)),
+            "b" => wallet(&["balance", &store, node_at], Some(given(&words, &mut passphrase)?)),
             "a" => fs::read_to_string(&address).map(|text| format!("{text}it is in the file {}", address.display())),
             "p" => {
                 let their = asked("their address, or the file it is in: ")?;
                 let to = if Path::new(&their).is_file() { &their } else { fs::write(&to, &their).map(|()| &to)? };
                 let (amount, memo) = (asked("coins to pay: ")?, asked("a note to them, or nothing: ")?);
                 println!("proving, about ten seconds");
-                wallet(&["pay", &store, NODE, to, &amount, &memo], Some(given(&words, &mut passphrase)?))
+                wallet(&["pay", &store, node_at, to, &amount, &memo], Some(given(&words, &mut passphrase)?))
             }
-            "s" => wallet(&["sent", &store, NODE], Some(given(&words, &mut passphrase)?)),
-            "r" => wallet(&["received", &store, NODE], Some(given(&words, &mut passphrase)?)),
+            "s" => wallet(&["sent", &store, node_at], Some(given(&words, &mut passphrase)?)),
+            "r" => wallet(&["received", &store, node_at], Some(given(&words, &mut passphrase)?)),
             "l" if sealed(&fs::read_to_string(&words)?) => Ok("the words are sealed already".to_owned()),
             "l" => {
                 let (plain, chosen) = (fs::read_to_string(&words)?, chosen()?);

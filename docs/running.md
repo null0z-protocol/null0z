@@ -6,7 +6,9 @@ worth nothing. The real rules (5-minute blocks, 200 blocks before a reward can b
 
 The public test network is a third build, `--features public-test-network`: 60-second blocks, 20 blocks before
 a reward can be spent, and a network name of its own, so its nodes and the 5-second network's refuse each
-other. Build it into a directory of its own (`--target-dir target/public-test`).
+other. Build it into a directory of its own (`--target-dir target/public-test`). `start-public.cmd` is its one
+click: it keeps everything in `data-public` and listens on port 18445, so it runs beside the other
+(`start <directory> <port>` is what it calls).
 
 ## Checking a download
 

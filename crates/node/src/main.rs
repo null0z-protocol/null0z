@@ -66,7 +66,9 @@ fn main() -> io::Result<()> {
         println!("\x1b[1;36m{LOGO}\x1b[0m   \x1b[90mprivate, post-quantum, proof of work\x1b[0m\n");
     }
     about("ABOUT", &format!("Null0z node {}{NOTICE}", env!("CARGO_PKG_VERSION")));
-    about("CHAIN", &format!("{} blocks in {dir}", node.height()));
+    about("NETWORK", &String::from_utf8_lossy(tx::NETWORK));
+    about("CHAIN", &format!("{} blocks", node.height()));
+    about("KEPT IN", &dir);
     about("LISTEN", &tor.map_or_else(|| at.clone(), |tor| format!("{at}, every link by the proxy at {tor}")));
     about("NAME", &node.name());
     about("", "a peer named as <address>=<name> must be this node");

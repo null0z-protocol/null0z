@@ -1,12 +1,12 @@
 # Proof system benchmarks (2026-12-06)
 
 Machine: AMD Ryzen 7 8700F (8 cores, 16 threads), 32 GB RAM, Windows 11, Rust 1.100.1 (GNU host), built with
-`-C target-cpu=native`. One run per setting: treat times as rough. The programs are in `bench/plonky3/`.
+`-C target-cpu=native`. One run per setting: treat times as rough. The programs are in `tools/bench/plonky3/`.
 
 ## Which systems can reach the target at all
 
 The target is 256-bit **proven** soundness (spec: "Cryptographic stack"). Plonky3's own soundness analysis
-(`p3-security`: unique-decoding and Johnson-bound regimes, no conjectures), run by `bench/plonky3/coin_soundness.rs`
+(`p3-security`: unique-decoding and Johnson-bound regimes, no conjectures), run by `tools/bench/plonky3/coin_soundness.rs`
 with placeholder circuit numbers (4,000 constraints of degree 3, 2^20 rows, 200 batched columns, 512-bit Merkle
 hash, 16 bits of query grinding), gives the fewest FRI queries that reach a proven level:
 
@@ -27,7 +27,7 @@ hash, 16 bits of query grinding), gives the fewest FRI queries that reach a prov
 
 ## Plonky3: proving Keccak-f[1600]
 
-`bench/plonky3/coin_keccak.rs`: Plonky3's Keccak AIR over Goldilocks; Merkle trees hashed by a Keccak sponge at
+`tools/bench/plonky3/coin_keccak.rs`: Plonky3's Keccak AIR over Goldilocks; Merkle trees hashed by a Keccak sponge at
 SHAKE256's rate (17 lanes). Plonky3 commit `0d803737`. 1,365 permutations is a stand-in for the hashing in one
 2-input, 2-output spend (40 tree levels, commitments, nullifier, owner tag and ML-DSA's SHAKE expansion per input);
 it leaves out ML-DSA's arithmetic, SHA-256 and everything else.
@@ -81,7 +81,7 @@ commitment scheme, built for smaller proofs), zero-knowledge mode, recursion.
 
 ## WHIR (added the same day)
 
-`bench/plonky3/coin_whir.rs`: Plonky3's WHIR commitment scheme at the coin's settings: Goldilocks with a degree-5
+`tools/bench/plonky3/coin_whir.rs`: Plonky3's WHIR commitment scheme at the coin's settings: Goldilocks with a degree-5
 extension, Keccak Merkle trees at SHAKE256's rate with 512-bit digests, 16 bits of grinding, 256-bit target. WHIR's
 configuration takes the field size into account and refuses a target the field cannot reach; `JohnsonBound` is its
 proven regime (no conjectures), `UniqueDecoding` the most conservative, `CapacityBound` conjectured. It commits one
@@ -120,7 +120,7 @@ WHIR (HVZK-WHIR), the real spend circuit.
 
 ## A whole proof over WHIR (2026-12-06)
 
-`bench/plonky3/coin_proof.rs`: Plonky3's multilinear STARK (`p3-multi-stark`, SuperSpartan-style: one sumcheck over
+`tools/bench/plonky3/coin_proof.rs`: Plonky3's multilinear STARK (`p3-multi-stark`, SuperSpartan-style: one sumcheck over
 the constraints, then one WHIR opening of the committed trace) proving the same Keccak AIR as the FRI runs above
 (2,633 columns, 24 rows a permutation), with the same settings as the WHIR runs: Goldilocks degree-5, Keccak Merkle
 trees at SHAKE256's rate with 512-bit digests, 16 bits of grinding, Johnson bound (proven), folding 4. Every proof
@@ -181,7 +181,7 @@ At rate 1/8 (0.94 MB) a 20 MB block holds 21, for ten times the proving time on 
 
 ## What zero knowledge costs (2026-12-06)
 
-`bench/plonky3/coin_zk.rs` runs Plonky3's hiding WHIR (`whir/src/pcs/zk`, HVZK-WHIR, eprint 2026/391) with the
+`tools/bench/plonky3/coin_zk.rs` runs Plonky3's hiding WHIR (`whir/src/pcs/zk`, HVZK-WHIR, eprint 2026/391) with the
 settings of `coin_whir.rs`, so the two differ only in hiding. One polynomial of 2^27 evaluations (the size of the
 whole-proof run above), one opening, level 260 so the report reads 256 bits, Johnson bound, 16 grinding bits, mask
 message 16 at rate 2^-8. Single runs, Ryzen 7 8700F.
@@ -291,7 +291,7 @@ work to forge to pass 2^256 with the algebraic term at 2^-257.8, d must be at le
 | Keccak capacity 544, 520-bit (65-byte) digests | 1 (two digests are 130 bytes, the rate is 132) | 2^257.6 |
 | Keccak capacity 576, 576-bit digests (whole 64-bit words) | 2 (144 bytes, the rate is 128) | 2^257.8, the algebraic term |
 
-Measured, the third row (`bench/plonky3/coin_wide.rs`, the same run as above: 1,365 permutations, rate 1/4,
+Measured, the third row (`tools/bench/plonky3/coin_wide.rs`, the same run as above: 1,365 permutations, rate 1/4,
 fold 4, level 260): proof 1,158,916 bytes against 1,074,959 (8% more), verify 81 ms against 74 ms, prove 222 s
 against 30 s. Two permutations per node explain a doubling of the tree hashing; the rest of the proving time is
 probably this checkout's fast Keccak path not covering the wider shape (not confirmed). The second row was not

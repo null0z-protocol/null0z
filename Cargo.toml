@@ -1,7 +1,7 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor"] # the binary prover's fork of Plonky3, a workspace of its own
+exclude = ["vendor", "tools"] # the binary prover's fork of Plonky3, a workspace of its own
 
 [workspace.package]
 edition = "2024"
@@ -26,3 +26,6 @@ missing_docs = "deny"
 
 [workspace.lints.clippy]
 pedantic = { level = "warn", priority = -1 }
+
+[workspace.metadata.vet]
+store = { path = "tools/supply-chain" } # the dependency audits (`cargo vet`)

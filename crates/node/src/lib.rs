@@ -1424,9 +1424,10 @@ mod tests {
             (node("a", &blocks[..5]), node("b", &[]), node("c", &[]), node("d", &blocks));
         joined(&b, a_at, &b, 5);
         joined(&c, b_at, &c, 5);
-        // The node with one block more connects to the first, which tells the second, which tells the third.
+        // The node with one block more connects to the first, which tells the second, which tells the third. The
+        // third may hear it first from the fourth, whose place it learns, so each is waited for.
         joined(&d, a_at, &c, 6);
-        assert_eq!((a.height(), b.height()), (6, 6));
+        until(|| a.height() == 6 && b.height() == 6);
     }
 
     #[test]

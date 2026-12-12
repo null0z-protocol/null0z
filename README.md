@@ -73,7 +73,7 @@ This gives `node`, `merger` and `wallet` in `target/test-network/release`. Repla
 `public-test-network` for the 60-second build, or leave the feature out for the standard parameters. The three
 builds use different consensus parameters and cannot share a chain.
 
-On Windows, `start.cmd` builds the test programs on first use, makes a wallet and starts a node that mines to
+On Windows, `tools\start.cmd` builds the test programs on first use, makes a wallet and starts a node that mines to
 it.
 
 ## Running
@@ -111,14 +111,10 @@ Each primitive is tested against official vectors. The proof tests take several 
 | `crates/node`, `wallet`, `channel`, `start`, `explorer` | The programs |
 | `vendor/plonky3` | The fork of Plonky3 that the proof is built on |
 | `docs` | The specification, measurements and how to run the programs |
-| `bench` | Measurement programs |
-| `fuzz` | Fuzzing targets for the parsers and the verifier (`cargo fuzz`) |
-| `release` | The public test network's release for Windows: the launcher, the first peers, a note, and `make.cmd`, which builds and packs it |
-| `supply-chain` | Dependency audits (`cargo vet`) |
-| `.cargo`, `.github` | Build settings; the Linux build and tests |
-| `start.cmd`, `start-public.cmd` | One click: build and run on the 5-second or the public test network |
+| `release` | The public test network's release for Windows: the launcher, the first peers, the release key, a note, and `make.cmd`, which builds and packs it |
+| `tools` | For developers: `start.cmd` and `start-public.cmd` (one click: build and run on the 5-second or the public test network), `bench` (measurement programs), `fuzz` (fuzzing targets, `cargo fuzz`), `supply-chain` (dependency audits, `cargo vet`) |
+| `.cargo`, `.github`, `.rustfmt.toml`, `.clippy.toml`, `.deny.toml` | Build settings, the Linux build and tests, code layout, lints, the dependency policy (`cargo deny`) |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | The workspace, its exact dependencies, the compiler version |
-| `rustfmt.toml`, `clippy.toml`, `deny.toml` | Code layout, lints, and the dependency policy (`cargo deny`) |
 
 ## Documentation
 

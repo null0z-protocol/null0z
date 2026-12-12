@@ -14,15 +14,15 @@ cargo-fuzz = true
 [dependencies]
 # libFuzzer's driver: the one outside dependency, of the fuzz targets alone.
 libfuzzer-sys = "=0.4.10"
-chain = { path = "../crates/chain" }
-coinbase = { path = "../crates/coinbase" }
-link = { path = "../crates/link" }
-peer = { path = "../crates/peer" }
-proof = { path = "../crates/proof" }
-route = { path = "../crates/route" }
-state = { path = "../crates/state" }
-tx = { path = "../crates/tx" }
-wallet = { path = "../crates/wallet" }
+chain = { path = "../../crates/chain" }
+coinbase = { path = "../../crates/coinbase" }
+link = { path = "../../crates/link" }
+peer = { path = "../../crates/peer" }
+proof = { path = "../../crates/proof" }
+route = { path = "../../crates/route" }
+state = { path = "../../crates/state" }
+tx = { path = "../../crates/tx" }
+wallet = { path = "../../crates/wallet" }
 
 [profile.release]
 debug = 1

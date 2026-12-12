@@ -4,7 +4,7 @@ The owner needs hundreds of payments in a block. A block of 20 MB holds hundreds
 about 100 KB, and no proof of this statement at 192 bits is that small. So the payments of a block share one
 proof: each wallet proves its payment, and a merger proves that it checked those proofs (`recursion.md`). A
 payment then costs its 4.9 KB and a block holds a few thousand. The merged proof is made in the binary prover
-(Flock over GF(2^320), `bench/plonky3`), and checking a proof inside it is only fast if that proof is the binary
+(Flock over GF(2^320), `tools/bench/plonky3`), and checking a proof inside it is only fast if that proof is the binary
 prover's too. That prover has no zero knowledge. This is the design that gives it some. It is the first of four
 pieces; the others are the payment circuit in this prover, the circuit that checks a proof, and the block rule.
 
@@ -41,7 +41,7 @@ are fixed. That is what makes this cheaper than it was in the prime field.
    `(0, s, 0)` and `K` of `(1, t, t)`, with `s`, `t` fresh random bits. Each holds as `a·b = c`. They move
    `Az(r)`, `Bz(r)` and `Cz(r)` by three sums that are uniform and independent when the weights `eq(r, ·)` of
    each `K` rows span GF(2^320) over GF(2).
-3. **Masked zerocheck** (built: `bench/plonky3/binary256/hidden.rs`). 2,048 of the free words, those of the
+3. **Masked zerocheck** (built: `tools/bench/plonky3/binary256/hidden.rs`). 2,048 of the free words, those of the
    first half of the first instances, are the mask's region. Every fourth word is mask: one 320-bit value for each value the
    zerocheck sends (64 for the first round, the prover's univariate skip, then two a round). The prover adds
    them to what it sends. The verifier's last check then leaves a remainder `u`, which must be the mask's values
@@ -70,7 +70,7 @@ zerocheck's rounds as in the masked sumcheck's lemma, and the hashes as hashes o
 
 ## What the small test shows (measured 2026-12-08)
 
-`bench/plonky3/binary256/zk_rank.rs` proves a small circuit many times with the challenges held fixed (feature
+`tools/bench/plonky3/binary256/zk_rank.rs` proves a small circuit many times with the challenges held fixed (feature
 `blind`: the transcript's hash answers from a counter), changing the random bits only, and keeps the span over
 GF(2) of what the proof shows. Then it proves 32 other statements and checks that what each shows lies in that
 span. Inside the span means the random bits can produce that view for any statement; outside means the proof

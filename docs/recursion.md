@@ -21,7 +21,7 @@ Goldilocks degree-5 support): a large project.
 
 ## 2. The smallest proof a narrow final circuit could give
 
-Recursion only pays if the last layer is narrow. `bench/plonky3/coin_narrow.rs` proves a deliberately trivial
+Recursion only pays if the last layer is narrow. `tools/bench/plonky3/coin_narrow.rs` proves a deliberately trivial
 circuit (columns obeying `next = local^2 + 1`) with the spec's settings: Goldilocks degree-5, Keccak Merkle trees at
 SHAKE256's rate with 512-bit digests, 16 bits of grinding. Single runs, Ryzen 7 8700F.
 
@@ -88,7 +88,7 @@ The question: what is the smallest rule change that lets one proof per block rep
 A 2-in 2-out transaction is about 4.9 KB without its proof, so a 20 MB block would hold about 4,000 payments
 (13 a second) instead of about 10.
 
-Measured (`bench/plonky3/coin_count.rs`, Ryzen 7 8700F, 16 threads):
+Measured (`tools/bench/plonky3/coin_count.rs`, Ryzen 7 8700F, 16 threads):
 
 | What | Result |
 |---|---|
@@ -134,7 +134,7 @@ The owner rejected a block proof below 256 bits. So the binary prover has to rea
 
 **The field.** GF(2^320), as the quintic extension `y^5 + y^2 + 1` of Plonky3's 64-bit binary field (the quintic is
 irreducible over GF(2), and stays so over GF(2^64) because 5 does not divide 64). It mirrors the prime-field setup
-(Goldilocks, degree 5). Written as `Poly320` (`bench/plonky3/binary256/poly320.rs`), tested for the field laws,
+(Goldilocks, degree 5). Written as `Poly320` (`tools/bench/plonky3/binary256/poly320.rs`), tested for the field laws,
 inverse, square root and Frobenius. Plain code, no vector kernels yet.
 
 **The commitment.** Plonky3's binary WHIR is generic over its challenge field, so `Poly320` drops in with three
@@ -254,7 +254,7 @@ plus 2 for every product of one instance (the verifier walks the circuit's gate 
 `lincheck/verifier.rs`). For Keccak that is 52,000 + 140,000 + 77,000. It does not depend on the number of
 instances or, much, on the security level (250,621 at level 128).
 
-**A field multiplication as a circuit.** `flock/src/gadgets/mul320.rs` (`bench/plonky3/binary256/mul320.rs`):
+**A field multiplication as a circuit.** `flock/src/gadgets/mul320.rs` (`tools/bench/plonky3/binary256/mul320.rs`):
 Karatsuba down to single bits, 17 coordinate products of 729 bit products, 12,393 products in all, every
 reduction free. Tested against `Poly320` and against tampering. Proved at 256 bits, 16 threads: 59,000 a second
 at 8,192, 87,000 at 65,536, 102,000 at 262,144. So one multiplication costs about a quarter of a Keccak
@@ -305,7 +305,7 @@ relays, and aggregation only decides how many fit in a block.
 ## Wires between instances (built 2026-12-06)
 
 The first of the two missing pieces is built and measured: `flock/src/wiring/` and `flock/src/wired.rs` in the
-Plonky3 checkout, copied to `bench/plonky3/binary256/`.
+Plonky3 checkout, copied to `tools/bench/plonky3/binary256/`.
 
 **What it proves.** A batch is cut into blocks of 2^k consecutive instances. A wiring is a list of links, each
 saying one 64-bit word of one instance of a block equals a word of another (or the same) instance of that block.

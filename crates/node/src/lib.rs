@@ -96,6 +96,16 @@ const PACKETS: u32 = 60;
 const BACK: u64 = 120;
 const BACKS: usize = 64;
 const WAYS_BACK: usize = 4_096;
+/// Points against an address for what no honest node sends: a transaction with a proof or signature that does
+/// not hold, or no stamp; a block or answer that breaks the chain's rules. At `BAN` its links are refused for
+/// `BANNED` seconds; below it, `FORGIVEN` points a minute fall away. Provisional.
+const FORGED: u64 = 100;
+const BROKEN: u64 = 50;
+const BAN: u64 = 100;
+const BANNED: u64 = 86_400;
+const FORGIVEN: u64 = 10;
+/// How long a peer that brought a new block or transaction is kept from being made room for. Provisional.
+const KEPT: u64 = 1_800;
 /// How often a node tells its peers it is still there.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
 /// How often a padded link may be covered: each second, with odds of one in `COVER`, about 50 bytes a second for
@@ -156,6 +166,10 @@ pub struct Node<W, P> {
     opened: Mutex<VecDeque<[u8; 32]>>,
     /// The ways back of the packets handed on that ask for an answer. Locked alone.
     backs: Mutex<Vec<WayBack>>,
+    /// When each peer last brought a block or transaction new to this node. Locked alone.
+    brought: Mutex<Vec<(SocketAddr, u64)>>,
+    /// The points against each address that broke the rules, and when they were last counted. Locked alone.
+    blamed: Mutex<Vec<(std::net::IpAddr, u64, u64)>>,
     /// The places each peer has named that this node took into its book, counted. Locked alone.
     named: Mutex<Vec<(SocketAddr, usize)>>,
     /// The proofs checked for relay in the minute that began at the first number: all, and those for peers that
@@ -257,6 +271,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             packets,
             opened,
             backs: Mutex::default(),
+            blamed: Mutex::default(),
+            brought: Mutex::default(),
             named,
             proofs,
             relay: None,
@@ -865,6 +881,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let forks = lock(&self.forks);
         lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
         drop(forks);
+        self.brought(from);
         self.send(|to| *to != from, &Message::Have(id).encode());
         Ok(())
     }
@@ -874,8 +891,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// every core for each payment, so a miner's own choice and on its own thread. Returns how many it merged:
     /// none if fewer than two wait, or the same ones are merged already.
     pub fn merge(&self, merge: impl Fn(&[Paid<'_>]) -> Option<Vec<u8>>) -> usize {
+        let hidden = self.stemming();
         let (forks, pool) = (lock(&self.forks), lock(&self.pool));
-        let shielded = |tx: &&Tx| !tx.nullifiers.is_empty();
+        let shielded = |tx: &&Tx| !tx.nullifiers.is_empty() && !hidden.contains(&tx.id());
         let brings = |tx: &Tx| Some((Tx::decode(&tx.encode())?, forks.state().admits(tx, |_| true).ok()?));
         let best: Vec<&Tx> = pool.template(tx::BLOCK, tx::PROOFS).into_iter().filter(shielded).take(MERGED).collect();
         let merges = tx::merges(&best);
@@ -979,6 +997,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// The next block of the active chain with nonce 0, paying `to` its reward and fees, and the RandomX key it is
     /// mined under; `None` if the chain changed while it was made.
     fn template(&self, to: &Address) -> io::Result<Option<(Block, [u8; 32])>> {
+        let hidden = self.stemming();
+        let told = |tx: &&Tx| !hidden.contains(&tx.id());
         let forks = lock(&self.forks);
         let (state, height) = (forks.state(), forks.state().height());
         let pay = |fees| Ok::<_, io::Error>(coinbase::pay(height, &[(to.clone(), fees)], *random()?));
@@ -986,15 +1006,15 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (pool, mut merged) = (lock(&self.pool), lock(&self.merged));
         let again = |tx: &Tx| Tx::decode(&tx.encode());
         let (mut txs, mut merge): (Vec<Tx>, _) =
-            (pool.template(room, tx::PROOFS).into_iter().filter_map(again).collect(), vec![]);
+            (pool.template(room, tx::PROOFS).into_iter().filter(told).filter_map(again).collect(), vec![]);
         // A merge that waits is carried if each of its payments still waits: those first, in the merge's order
         // and without their proofs, then what else fits.
         merged.take_if(|(of, _)| !of.iter().all(|tx| pool.proof(tx).is_some()));
         if let Some((of, bytes)) = merged.as_ref() {
             let taken = 64 + of.iter().map(|tx| 4 + tx.encode().len()).sum::<usize>();
             let (ids, proofs): (Vec<_>, _) = (of.iter().map(Tx::id).collect(), tx::PROOFS.saturating_sub(bytes.len()));
-            let rest =
-                pool.template(room.saturating_sub(taken), proofs).into_iter().filter(|tx| !ids.contains(&tx.id()));
+            let rest = pool.template(room.saturating_sub(taken), proofs).into_iter();
+            let rest = rest.filter(told).filter(|tx| !ids.contains(&tx.id()));
             (txs, merge) = (of.iter().chain(rest).filter_map(again).collect(), bytes.clone());
         }
         drop((pool, merged));
@@ -1008,6 +1028,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let mut block = Block { header, coinbase, txs, merge };
         block.header.txs = block.txs_root();
         Ok(Some((block, end.key())))
+    }
+
+    /// The transactions this node holds on their first leg, not yet told to all: a block of its own with one in it
+    /// would show that the node had it before the rest, which is to say where it came from. They are mined once
+    /// told (Dandelion++'s embargo).
+    fn stemming(&self) -> Vec<[u8; 64]> {
+        lock(&self.stem).iter().map(|(id, _)| *id).collect()
     }
 
     /// Adds a block just mined, whose work `work` gives, and tells every peer. Returns whether it joined the chain.
@@ -1049,6 +1076,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         lock(&self.routes).retain(|(peer, ..)| *peer != at);
         lock(&self.packets).retain(|(peer, ..)| *peer != at);
         lock(&self.named).retain(|(peer, _)| *peer != at);
+        lock(&self.brought).retain(|(peer, _)| *peer != at);
         self.left(at);
         self.ways();
         let mut book = lock(&self.book);
@@ -1058,11 +1086,68 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         end
     }
 
+    /// Notes that the peer at `at` brought something new.
+    fn brought(&self, at: SocketAddr) {
+        let mut brought = lock(&self.brought);
+        brought.retain(|(peer, _)| *peer != at);
+        brought.push((at, now()));
+    }
+
+    /// Makes room for a peer at `at` that came when the places for such are full, if one may be made: the link
+    /// ends of a peer that came, from the part of the network with most such, that has brought nothing new for
+    /// `KEPT`, the last to come of those. Never for one from that same part, so whoever opens many links from one
+    /// part of the network only takes places from itself; and one that brings blocks and payments stays.
+    fn make_room(&self, at: SocketAddr, peers: &[SocketAddr], dialed: &[SocketAddr]) -> bool {
+        let came: Vec<SocketAddr> = peers.iter().filter(|peer| !dialed.contains(peer)).copied().collect();
+        let count = |part: u64| came.iter().filter(|peer| group(peer) == part).count();
+        if !at.ip().is_loopback() && count(group(&at)) >= GROUP {
+            return false;
+        }
+        let Some(most) = came.iter().map(group).max_by_key(|part| count(*part)) else { return false };
+        if most == group(&at) {
+            return false;
+        }
+        let now = now();
+        let idle = |peer: &&SocketAddr| lock(&self.brought).iter().all(|(by, when)| by != *peer || when + KEPT <= now);
+        let Some(gone) = came.iter().rev().filter(|peer| group(peer) == most).find(idle) else { return false };
+        let link = lock(&self.peers).iter().find(|(peer, _)| peer == gone).map(|(_, link)| link.clone());
+        if let Some(link) = link {
+            let _ = lock(&link).1.shutdown(Shutdown::Both);
+        }
+        true
+    }
+
+    /// Counts `points` against the address of the peer at `at`, and gives the error its link ends with.
+    fn blame(&self, at: SocketAddr, points: u64) -> io::Error {
+        let (now, mut blamed) = (now(), lock(&self.blamed));
+        if !blamed.iter().any(|(ip, ..)| *ip == at.ip()) {
+            if blamed.len() >= KNOWN {
+                blamed.remove(0);
+            }
+            blamed.push((at.ip(), 0, now));
+        }
+        if let Some((_, had, since)) = blamed.iter_mut().find(|(ip, ..)| *ip == at.ip()) {
+            let left = if *had >= BAN { *had } else { had.saturating_sub(now.saturating_sub(*since) / 60 * FORGIVEN) };
+            (*had, *since) = (left + points, now);
+        }
+        ErrorKind::InvalidData.into()
+    }
+
+    /// Whether links with the address of `at` are refused for now.
+    fn banned(&self, at: SocketAddr) -> bool {
+        let now = now();
+        lock(&self.blamed).iter().any(|(ip, points, since)| *ip == at.ip() && *points >= BAN && since + BANNED > now)
+    }
+
     /// Opens the link, lists the peer and asks it for its chain.
     fn meet(&self, stream: &mut TcpStream, at: SocketAddr, connected: bool) -> io::Result<(Peer, Open)> {
+        if self.banned(at) {
+            return Err(ErrorKind::PermissionDenied.into());
+        }
         // Before the key exchange, which costs: a peer that came has a place only among those kept for such.
         let peers: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
-        if !room(at, connected, &peers, &lock(&self.book).dialed) {
+        let dialed = lock(&self.book).dialed.clone();
+        if !room(at, connected, &peers, &dialed) && (connected || !self.make_room(at, &peers, &dialed)) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
         stream.set_read_timeout(Some(WAIT))?;
@@ -1141,7 +1226,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             Message::Tx(..) => {
                 return match self.take(message, at) {
-                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
+                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(self.blame(at, FORGED)),
                     _ => Ok(()),
                 };
             }
@@ -1151,7 +1236,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             Message::Stem(..) => {
                 return match self.stemmed(message, Some(at), true) {
-                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(ErrorKind::InvalidData.into()),
+                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(self.blame(at, FORGED)),
                     _ => Ok(()),
                 };
             }
@@ -1219,10 +1304,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             Ok(Some(reply)) => self.send(|to| *to == at, &reply.encode()),
             // A fork too deep for this node is not the peer's fault, and it may still ask this node for blocks.
             Ok(None) | Err(Stopped::Deep) => {}
-            Err(Stopped::Bad) => return Err(ErrorKind::InvalidData.into()),
+            Err(Stopped::Bad) => return Err(self.blame(at, BROKEN)),
             Err(Stopped::Disk(kind)) => return Err(kind.into()),
         }
         if let Some(tip) = tip {
+            self.brought(at);
             self.send(|to| *to != at, &tip.encode());
         }
         Ok(())
@@ -1635,6 +1721,48 @@ mod tests {
     }
 
     #[test]
+    fn an_address_that_breaks_the_rules_is_banned_and_small_faults_fall_away() {
+        let (a, _) = node("blame", &[]);
+        let (bad, slow): (SocketAddr, SocketAddr) = ("10.0.0.1:1".parse().unwrap(), "10.0.0.2:1".parse().unwrap());
+        a.blame(bad, BROKEN);
+        assert!(!a.banned(bad));
+        a.blame("10.0.0.1:2".parse().unwrap(), BROKEN);
+        assert!(a.banned(bad), "two broken blocks, whatever the port");
+        // Points below the ban fall by `FORGIVEN` a minute; a ban stays its day.
+        a.blame(slow, BROKEN);
+        lock(&a.blamed).iter_mut().for_each(|blamed| blamed.2 -= 5 * 60);
+        a.blame(slow, BROKEN);
+        assert!(!a.banned(slow) && a.banned(bad));
+        a.blame(slow, FORGED);
+        assert!(a.banned(slow));
+    }
+
+    #[test]
+    fn a_full_node_makes_room_by_the_most_crowded_part_and_keeps_peers_that_bring_blocks() {
+        let (a, _) = node("room", &[]);
+        let at = |text: &str| -> SocketAddr { text.parse().unwrap() };
+        let (crowded, useful, lone) = (at("10.1.0.1:1"), at("10.1.0.2:1"), at("10.2.0.1:1"));
+        let peers = [lone, useful, crowded];
+        a.brought(useful);
+        assert!(a.make_room(at("10.9.0.1:1"), &peers, &[]), "an idle peer of the most crowded part goes");
+        a.brought(crowded);
+        assert!(!a.make_room(at("10.9.0.1:1"), &peers, &[]), "none there is idle");
+        assert!(!a.make_room(at("10.1.0.9:1"), &[lone, at("10.1.0.3:1")], &[]), "never for its own part");
+    }
+
+    #[test]
+    fn a_miner_does_not_mine_a_transaction_it_holds_on_its_first_leg() {
+        let (a, _) = node("stem-mine", &mine(2));
+        let tx = payment(&a);
+        let nonce = mempool::stamp(&tx);
+        a.submit(Tx::decode(&tx.encode()).unwrap(), nonce).unwrap();
+        let mined = |a: &Test| a.template(&MINER).unwrap().unwrap().0.txs.iter().any(|held| held.id() == tx.id());
+        assert!(mined(&a), "told to all, it is mined");
+        lock(&a.stem).push((tx.id(), u64::MAX));
+        assert!(!mined(&a), "on its first leg, a block of this node's would show where it came from");
+    }
+
+    #[test]
     fn a_wallet_reads_the_chain_through_three_nodes() {
         use wallet::{Ledger, Viewer};
         let blocks = mine(5);
@@ -1779,6 +1907,8 @@ mod tests {
             let nonce = mempool::stamp(&tx);
             b.submit(tx, nonce).unwrap();
         }
+        // Mined, and merged, once told to all: until then a block of this node's would show where they came from.
+        until(|| lock(&b.stem).is_empty());
         // Three wait: they are merged, and the block carries the merge and the three without proofs.
         let merge = |paid: &[Paid<'_>]| Some(vec![u8::try_from(paid.len()).unwrap(); 100]);
         assert_eq!((b.merge(merge), b.merge(merge)), (3, 0), "merged once");
@@ -1798,6 +1928,7 @@ mod tests {
             let nonce = mempool::stamp(&tx);
             b.submit(tx, nonce).unwrap();
         }
+        until(|| lock(&b.stem).is_empty());
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
         let tip = lock(&b.forks).state().tip();
         assert_eq!(b.merge_old(|paid| Some(vec![9; paid.len()])).unwrap(), Some(3));
@@ -1837,7 +1968,7 @@ mod tests {
         // Stamped before the link is made: a stamp can take longer than a test's node waits for a silent peer.
         let nonce = mempool::stamp(&tx);
         link(a_at).stamped(tx, nonce, [8; 32]).unwrap();
-        until(|| lock(&b.pool).template(tx::BLOCK, tx::PROOFS).len() == 1);
+        until(|| lock(&b.pool).template(tx::BLOCK, tx::PROOFS).len() == 1 && lock(&b.stem).is_empty());
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
 
         let (mut theirs, mut paid) = (link(b_at), Ledger::new(Viewer::new(&[6; 32], 1)));

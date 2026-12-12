@@ -1003,13 +1003,21 @@ point). Provisional. What can be traced depends on where the fault was:
   the first message on a link is the key and its signature over the link's name under the context
   `null0z-node`; a node told a peer's name with its place ends the link if what answers is not that node.
   Not built: padding (the lengths show).
+- Misbehaving peers (2026-12-12, numbers provisional). What no honest node sends counts against the sender's
+  address: a transaction with a proof or signature that does not hold, or no stamp, 100 points; a block or
+  answer that breaks the chain's rules, 50. Below 100 points fall away at 10 a minute; at 100 the address is
+  refused for a day. A node whose places for peers that came are full makes room instead of refusing: the last
+  to come of the part of the network with most such peers goes, if it has brought no new block or transaction
+  for 30 minutes and the newcomer is from another part.
 - Where a payment came from, hidden in two layers that fail differently (2026-12-10).
   - **Dandelion++, built** (`Message::Stem`, `Node::stemmed`). A wallet's transaction goes to its node on a
     first leg; the node takes it into its mempool, tells no one it holds it, and hands it to one peer it
     chose itself, the same peer for an epoch of 10 minutes. One epoch in five a node instead tells all its
     peers. A node that hears nothing of a transaction it handed on tells all itself after 30 to 60 s. So the
     node everyone first hears a payment from is some hops from the one it entered at. Every hop is one of the
-    coin's own ML-KEM links, so this layer does not rest on any elliptic curve. All numbers provisional.
+    coin's own ML-KEM links, so this layer does not rest on any elliptic curve. A node does not mine a
+    transaction it holds on its first leg until it is told to all (2026-12-12): a block of its own carrying one
+    no other node had would show where it entered. All numbers provisional.
   - **Tor, first piece built** (`--tor`, `link::proxied`): the node and the wallet make every link by a SOCKS5
     proxy, names handed to it unresolved, so onion peers work; such a node names no place of its own and
     keeps none for a peer.

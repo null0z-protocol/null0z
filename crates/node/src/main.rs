@@ -29,6 +29,9 @@ use tx::Proved;
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
+    if std::env::args().nth(1).as_deref() == Some("--version") {
+        return version();
+    }
     let (Some(dir), Some(at)) = (args.next(), args.next()) else {
         eprintln!(
             "usage: node <directory> <address to listen on> [--tor <proxy>] [--relay <place>] [--p2pool <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>]] [peer]..."
@@ -311,6 +314,7 @@ fn report(
     named: bool,
 ) {
     let (mut past, mut most, mut last, mut paused) = (std::collections::VecDeque::new(), 0, node.height(), false);
+    let mut stall = Stall::default();
     // The tries of this ten seconds so far, and those since the chain's last block.
     let (mut fresh, mut since) = (0_u64, 0_u64);
     for second in (1..=6 * RATE.as_secs()).cycle() {
@@ -328,7 +332,16 @@ fn report(
             (over(1).unwrap_or(0), |speed: Option<u64>| speed.map_or("n/a".to_owned(), |s| s.to_string()));
         most = most.max(now);
         let ((difficulty, waiting, peers), height) = (node.status(), node.height());
-        if std::mem::replace(&mut last, height) != height {
+        let moved = std::mem::replace(&mut last, height) != height;
+        stall.tick(moved, || {
+            let alone = difficulty.checked_div(over(6).unwrap_or(now));
+            why(
+                node,
+                paused,
+                &alone.map_or_else(String::new, |s| format!("; this node alone finds one in about {s} s")),
+            )
+        });
+        if moved {
             since = 0;
             let alone = difficulty
                 .checked_div(over(6).unwrap_or(now))
@@ -367,14 +380,75 @@ fn report(
 /// What a node that does not mine says: where the chain is and how many peers it has when either changes, and
 /// what [`watch`] says.
 fn quiet(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>) {
-    let mut last = (0, 0);
+    let (mut last, mut stall) = ((0, 0), Stall::default());
     loop {
         thread::sleep(RATE);
         let outdated = watch(node, false, &mut false);
         let now = (node.height(), node.status().2);
+        stall.tick(now.0 != last.0, || why(node, false, ""));
         if std::mem::replace(&mut last, now) != now {
             say("chain", &format!("height {}, {} peers{outdated}", now.0, now.1));
         }
+    }
+}
+
+/// Says what this build is: the network, the protocol, the commit the release script stamped, and that the
+/// verifier it checks payments with refuses a payment with no proof, checked as it runs.
+fn version() -> io::Result<()> {
+    let network = String::from_utf8_lossy(tx::NETWORK);
+    let commit = option_env!("NULL0Z_COMMIT").unwrap_or("none: not built by tools/release.sh");
+    let unproven = tx::Tx {
+        version: tx::VERSION,
+        anchor: [0; 64],
+        not_before: 0,
+        reveal: [0; 32],
+        nullifiers: vec![[1; 64], [2; 64]],
+        outputs: vec![],
+        t_inputs: vec![],
+        t_outputs: vec![],
+        fee: 0,
+        proof: vec![],
+        relay: None,
+    };
+    let refused = !proof::proves(Proved::Tx(&unproven, 0));
+    println!("node of {network}, protocol {}, commit {commit}", peer::PROTOCOL);
+    println!("proofs checked: {}", if refused { "yes, a payment with no proof is refused" } else { "NO" });
+    if refused { Ok(()) } else { Err(ErrorKind::Other.into()) }
+}
+
+/// How long the chain's last block has stood, in ticks of the report: past `STALLED` the node says why, and again
+/// each `STALLED` after.
+#[derive(Default)]
+struct Stall(u64);
+
+/// Seconds the last block may stand before the node says why: six blocks' time.
+const STALLED: u64 = chain::WAIT;
+
+impl Stall {
+    /// Counts a tick, `moved` if the chain has a new last block since the one before; says why it has not when due.
+    fn tick(&mut self, moved: bool, why: impl FnOnce() -> String) {
+        self.0 = if moved { 0 } else { self.0 + 1 };
+        if self.0 > 0 && (self.0 * RATE.as_secs()).is_multiple_of(STALLED) {
+            say("chain", &format!("no new block for {} minutes: {}", self.0 * RATE.as_secs() / 60, why()));
+        }
+    }
+}
+
+/// Why the chain's last block stands, as far as this node can tell; `mining` says what its own mining adds.
+fn why(
+    node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
+    paused: bool,
+    mining: &str,
+) -> String {
+    let peers = node.status().2;
+    if node.outdated() {
+        "a peer runs a newer protocol: this node may not take its blocks; update it".to_owned()
+    } else if peers == 0 {
+        "no peer, so no block can reach this node".to_owned()
+    } else if paused {
+        "mining waits for a peer".to_owned()
+    } else {
+        format!("{peers} peers and none has a newer block: the network has not found one at this difficulty{mining}")
     }
 }
 

@@ -95,10 +95,15 @@ node chain 127.0.0.1:18444 --merge --mergers 192.168.1.21:18500,192.168.1.22:185
 node chain2 127.0.0.1:18445 127.0.0.1:18444
 ```
 
+`node --version` says the network, the protocol and the commit the program was built from, and checks that it
+refuses a payment with no proof.
+
 `chain` is the directory the node keeps the chain in. The address is where it listens. Any further addresses are
 nodes to connect to. `--mine` pays rewards and fees to the address in the file. Mining uses one thread unless
 `--threads` gives more; a mining node takes about 265 MB (measured on one thread), and each thread after the first 256 MB more. The node prints a log with the time (UTC) on each line: each
-block it finds, where the chain is at each new block, and once a minute its speed over ten seconds, a minute and a quarter of an hour; on a terminal the last line is a status written over as it changes. `--merge`, before `--mine`, also merges up to 8 waiting payments of two notes into one proof for the
+block it finds, where the chain is at each new block, and once a minute its speed over ten seconds, a minute and a quarter of an hour; on a terminal the last line is a status written over as it changes. When no block has come for six blocks' time
+it says why, as far as it can tell: no peer, a peer on a newer protocol, mining paused, or peers that have
+no newer block either. `--merge`, before `--mine`, also merges up to 8 waiting payments of two notes into one proof for the
 next block (`docs/block.md`): it takes every core for about 16 seconds a payment and several gigabytes, so it
 is off unless asked for. `--archive`, first of all, keeps every block for good, so new nodes can check the chain from
 its first block; with `--merge` it also merges the payments of old blocks, one block at a time, and deletes

@@ -56,6 +56,11 @@ fn main() -> io::Result<()> {
         [mine, file, peers @ ..] if mine == "--mine" => (Some(file), 1, peers),
         peers => (None, 0, peers),
     };
+    // A flag out of its place would be taken for a peer's address and quietly do nothing.
+    if let Some(flag) = peers.iter().find(|peer| peer.starts_with("--")) {
+        eprintln!("{flag} is out of place: the flags come in the order the usage line gives them");
+        return Err(ErrorKind::InvalidInput.into());
+    }
     let miner = match file {
         Some(file) => Some(wallet::parse(fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?),
         None => None,

@@ -201,7 +201,7 @@ service's command line:
 ExecStart=/home/null0z/null0z/target/public-test/release/node /home/null0z/chain 0.0.0.0:18445 --relay 203.0.113.7:18445 5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3
 ```
 
-`203.0.113.7` is the server's own public address. The node prints `NAME` and `RELAY` as it starts
+`203.0.113.7` is the server's own public address. The flags come in the order of the node's usage line (`--relay` before `--archive`); one out of place is refused. The node prints `NAME` and `RELAY` as it starts
 (`journalctl -u null0z | grep -A1 NAME`). Then, from any wallet with the coins, register it:
 
 ```

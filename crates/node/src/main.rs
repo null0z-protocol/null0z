@@ -396,7 +396,7 @@ fn quiet(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Prove
 /// verifier it checks payments with refuses a payment with no proof, checked as it runs.
 fn version() -> io::Result<()> {
     let network = String::from_utf8_lossy(tx::NETWORK);
-    let commit = option_env!("NULL0Z_COMMIT").unwrap_or("none: not built by tools/release.sh");
+    let commit = option_env!("NULL0Z_COMMIT").unwrap_or("none: not built by release/make.cmd");
     let unproven = tx::Tx {
         version: tx::VERSION,
         anchor: [0; 64],

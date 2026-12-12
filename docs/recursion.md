@@ -104,7 +104,8 @@ only the hashing (the field arithmetic of the verifier is extra and unmeasured).
   need over a thousand such computers every five minutes. Not workable.
 - **With a binary-field prover:** under a second per transaction, so a full block is about ten desktop computers or
   one large GPU, and anyone can do it, not only miners. That figure is at 128 bits: `flock` commits with binary
-  WHIR (`binary-pcs/src/whir`), challenges in GF(2^192), Keccak-256 trees, list decoding up to the Johnson bound.
+  WHIR (`binary-pcs/src/whir`), challenges in GF(2^192), Keccak-256 trees, list decoding up to the Johnson bound
+  (upstream's settings then; the coin's proof has since used GF(2^320) and 512-bit Keccak trees, `docs/limits.md`).
   (An earlier version of this section said 103 bits and a 128-bit field. That is Plonky3's other binary
   commitment, `security/src/binary.rs`, which `flock` does not use.) Ethereum's leanVM, the same kind of prover,
   also targets 128 bits with a 192-bit field. For 256 bits see "A 256-bit binary prover" below.

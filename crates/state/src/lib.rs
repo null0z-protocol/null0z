@@ -283,10 +283,10 @@ impl State {
         self.unspent.values().map(|&(value, _)| value).sum()
     }
 
-    /// The difficulty the next block must carry.
+    /// The difficulty the next block must carry if its time is `time`.
     #[must_use]
-    pub fn next_difficulty(&self) -> u64 {
-        chain::next_difficulty(&self.history.iter().copied().collect::<Vec<_>>())
+    pub fn difficulty(&self, time: u64) -> u64 {
+        chain::difficulty(&self.history.iter().copied().collect::<Vec<_>>(), self.height, time)
     }
 
     /// The root `Header.tree` must carry for a block with `txs` at the next height: the tree with the rewards that
@@ -374,7 +374,7 @@ impl State {
         check(h.height == self.height, Reject::Height)?;
         check(h.prev == self.tip, Reject::Prev)?;
         check(chain::time_ok(h.time, &times, now), Reject::Time)?;
-        check(h.difficulty == self.next_difficulty(), Reject::Difficulty)?;
+        check(h.difficulty == self.difficulty(h.time), Reject::Difficulty)?;
         check(chain::meets(work, h.difficulty), Reject::Work)?;
         let whole = chain::HEADER + block.parts(false).iter().map(|part| 4 + part.len()).sum::<usize>();
         let proofs = block.txs.iter().map(Tx::beside).sum::<usize>() + block.merge.len().saturating_sub(64);
@@ -560,7 +560,7 @@ mod tests {
             height,
             prev: state.tip(),
             time: time(height),
-            difficulty: state.next_difficulty(),
+            difficulty: state.difficulty(time(height)),
             tree: state.tree_after(&txs).unwrap(),
             txs: [0; 64],
             nonce: 0,

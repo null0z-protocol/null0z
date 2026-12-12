@@ -42,8 +42,12 @@ const NODE: usize = 18;
 /// with every change an older node would not understand. A node keeps a link to a peer that runs `OLDEST` or
 /// later, speaking to each in the forms that peer knows, and a change takes effect at a height set ahead, so that
 /// updating one node splits nothing (spec: "Network", versions). Builds from before said none: protocol 0. 2: a
-/// merged block's RandomX key must be one Monero's schedule allows, from `chain::KEYS_FROM`.
-pub const PROTOCOL: u32 = 2;
+/// merged block's RandomX key must be one Monero's schedule allows, from `chain::KEYS_FROM`. 3: links padded
+/// (`link::Seal::pad`) and quiet ones covered, toward peers from `PADS` on. 4: difficulty by ASERT, falling
+/// within a long wait, and block times at most two targets ahead, from `chain::ASERT_FROM`.
+pub const PROTOCOL: u32 = 4;
+/// The first protocol whose nodes read padded messages.
+pub const PADS: u32 = 3;
 /// The oldest protocol this node still speaks.
 pub const OLDEST: u32 = 1;
 
@@ -675,7 +679,7 @@ mod tests {
                 height,
                 prev: state.tip(),
                 time: 1_000_000 + height * gap,
-                difficulty: state.next_difficulty(),
+                difficulty: state.difficulty(1_000_000 + height * gap),
                 tree: state.tree_after(&[]).unwrap(),
                 txs: [0; 64],
                 nonce,

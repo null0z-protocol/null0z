@@ -795,6 +795,9 @@ impl<S: Read + Write> Node<S> {
         loop {
             match Message::decode(&self.open.receive(&mut self.stream)?).ok_or(ErrorKind::InvalidData)? {
                 Message::GetHeaders(_) => self.seal.send(&mut self.stream, &Message::Headers(vec![]).encode())?,
+                // A node that reads padded messages gets them: what the wallet sends, a payment above all, shows
+                // only its size class.
+                Message::Am(_, _, protocol) if protocol >= peer::PADS => self.seal.pad(),
                 answer => {
                     if let Some(wanted) = wanted(answer) {
                         return Ok(wanted);
@@ -1505,7 +1508,7 @@ mod tests {
             height,
             prev: state.tip(),
             time: 1_000_000 + height * chain::TARGET,
-            difficulty: state.next_difficulty(),
+            difficulty: state.difficulty(1_000_000 + height * chain::TARGET),
             tree: state.tree_after(&txs).unwrap(),
             txs: [0; 64],
             nonce: 0,

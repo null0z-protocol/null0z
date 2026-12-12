@@ -38,9 +38,23 @@ user's own device. There is no delegated or third-party proving.
   address fixed in the rules (`coinbase::TREASURY`), as a transparent coin every node makes for the block
   without any transaction (`coinbase::treasury`); what the treasury receives is public, and what it then does
   with coins it shields is as private as anyone's. No coin exists before block 1.
-- Difficulty recalculated every block (weighted moving average), so a small new chain cannot stall. Timestamps
-  must be later than the median of the previous 11 blocks and no further ahead of a node's clock than a future
-  limit; the averaging window and the limit are set together by simulating timestamp attacks before testnet.
+- Difficulty recalculated every block, so a small new chain cannot stall. Timestamps must be later than the median
+  of the previous 11 blocks and no more than two targets ahead of a node's clock (since 2026-12-11; it was
+  `WINDOW * TARGET / 20`). From `chain::ASERT_FROM` (protocol 4: height 500 on the public test network, block 61
+  on a new chain, after LWMA-1 has had its 60 blocks to bring it from difficulty 1 to its miners' pace) the
+  difficulty is ASERT (as Bitcoin Cash's aserti3-2d, relative to the parent) with a half-life of twelve targets,
+  one hour at 300 s, and falls within a long wait: a block whose time is more than six targets after its
+  parent's needs half the difficulty for every half-life past that. The next block's step counts the parent's
+  gap only up to six targets, since the fall has counted the rest, so over a chain the two are ASERT from an
+  anchor and a time set ahead is undone by the next block's. Why (2026-12-11, `docs/difficulty.md`): merge
+  mining lets a miner far larger than the chain come and go at no cost. Under LWMA-1, after a miner ten times
+  the rest leaves, blocks take 15.5 hours to come back to 300 s, and after one a hundred or a thousand times
+  the rest they do not come back within three days: no rule that sets a block's difficulty before it is mined
+  can lower it while it is mined, and the first block alone takes 50 hours. Under this rule: 4 hours, 7, and
+  10.5, the steady spread of block times no wider. The fall within a wait is what a time set ahead could game;
+  two targets ahead gains at most a ninth of the difficulty, once. Simulated against a hopper that mines only
+  while the difficulty is low, the chain stalls under neither rule; the hopper takes 22% of blocks here and 15%
+  under LWMA-1.
 - Coinbase amounts are public, so miner issuance can be audited. Coins forged inside the shielded pool are caught
   by turnstiles (see Proof versions).
 - Tail emission (the owner's decision): the subsidy never falls below 0.3 coin per block. That floor takes over at
@@ -972,6 +986,12 @@ point). Provisional. What can be traced depends on where the fault was:
 - A node told of peers that has had none for 10 minutes (30 seconds on the 5-second network) stops mining and
   says why, and goes on when a peer is back: a chain mined alone is one the network would not take. A node told
   of none, the first node of a network, mines alone (provisional).
+- Padding (2026-12-11, protocol 3; `link`): between nodes that both read it, each message is sealed with its
+  length in front and zeros after, to 512 bytes times a power of two up to 1 MiB and whole MiB above, the top bit
+  of the sealed length marking it. A wallet pads toward a node that reads it. Every padded link also carries an
+  empty message at random, one second in ten (about 50 bytes a second), so a watcher sees cells whether or not
+  anything is said. The few messages a node sends before it has heard the other's protocol go unpadded; they
+  are the same for every node. Timing is left to Dandelion++'s waits (provisional).
 - Peer links always encrypted (ML-KEM-1024 + AES-256-GCM). Without identities this stops passive observers only;
   a node can pin ML-DSA-87 identities for peers it chooses (its own nodes, friends) to stop active ones.
 - The link (`crates/link`): the side that connects sends a fresh ML-KEM-1024 key (1,568 B), which the other side
@@ -1466,6 +1486,8 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-11 | A request for proofs names each place once, in order. A peer has five seconds to take what is sent to it and a lock of its own. A header ahead of a node's clock ends the measuring of its chain there and is no fault of its sender; blocks read back at a start are not held against the clock. A block is kept under its header's ID only if it is the header's. One peer has an eighth of the transactions waiting to be asked for, of those asked for, and of the places in a node's book. A wrapped packet is opened once. | An attack on the code by several readers, each claim proven by a test: one message of 16 kB drew a reply of gigabytes, a peer that read nothing held a node up for 27 s, and a block stamped at the future limit split nodes a second apart. Provisional numbers. |
 | 2026-12-11 | A shared transparent output is spent with both leaves only in a transaction whose `not_before` is below its height, and by the payer alone from the height on. | The ID covers no signature, so a spend both signed at or past the height could be rewritten as the payer's alone under the same ID. A chain rule. |
 | 2026-12-11 | A relay is paid the same small amount as every other working relay, at most 0.1 NLZ a day and at most a ten-thousandth of its bond a day; each day's pay comes free 30 days later and is lost with the bond if the relay is judged down; the pool pays up to twice the relays the payments need, `max(10, ceil(6 × payments a day × 400 kB / 15 GB))`, and splits a day's amount evenly beyond that; each block sets aside only a 288th of the day's pay (at most 0.5% of its subsidy; 1 NLZ a day for ten relays). Nothing is paid until the checks that judge a relay up are built. | The owner's wish: everyone paid the same, very little, on a schedule, capped by the bond, with more at stake for a larger bond. Replaces the yield on a bond and the rate that followed usage (2026-12-10). Numbers provisional. |
+| 2026-12-11 | Protocol 4: difficulty by ASERT, half-life 12 targets, relative to the parent, the parent's gap counted up to 6 targets; a block more than 6 targets after its parent needs half for every half-life past that; block times at most 2 targets ahead; from height 500 on the public test network and block 61 elsewhere (numbers provisional) | Asked by the owner after a review recalled CoiledCoin II, stalled by a large merge-miner leaving. Measured (`docs/difficulty.md`): recovery from a miner 10x the rest leaving in 4 h instead of 15.5 h; from 100x and 1000x in 7 and 10.5 h where LWMA-1 had not recovered in three days |
+| 2026-12-11 | Protocol 3: link padding to size classes and random cover messages between nodes that read them | The review's seventh item; the lengths on a link showed what was said |
 | 2026-12-11 | Protocol 2: a merged header's RandomX key must be its Monero epoch's, a new one only with a later epoch and as fast as time allows, from height 400 on the public test network (numbers provisional) | A review of the day ranked it second: without it a stranger could make a node build a RandomX machine, 0.31 s, for every header it sends. The first rule change made by a height set ahead, as the versions rule has it |
 | 2026-12-11 | A protocol number in each node's first message; links to nodes older than `OLDEST` end with a plain message on both ends; rule changes at a height set ahead; mining stops after 10 minutes without a peer when peers were named (the owner's word on the split of that day: "This feels like a bad design and needs a fix"; numbers provisional) | Updating one node split the public test network: an old node read the new messages as bad data and dropped the link every 10 seconds without saying why, and mined on alone |
 | 2026-12-11 | Merge mining with Monero turned on, from the first block, in `P2Pool`'s layout of chains under one tag, with `P2Pool`'s three calls in the node (the owner's word: "That needs to be finished"; the layout, the limits and the activation provisional) | `P2Pool` is how most Monero CPU miners mine; a chain it can merge-mine needs no pool of its own. A height to turn it on would wait for no one: nodes from before refuse merged headers either way, so every node is updated at once |

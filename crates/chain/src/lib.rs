@@ -21,10 +21,23 @@ pub const TARGET: u64 = if cfg!(feature = "test-network") {
 /// ([`monero::Seen::next`]): set ahead on the public test network, whose blocks before it were taken without the
 /// rule (protocol 2, 2026-12-11), and from the first block elsewhere.
 pub const KEYS_FROM: u64 = if cfg!(feature = "public-test-network") { 400 } else { 0 };
-/// Blocks the difficulty averages over. Provisional.
+/// The height from which [`difficulty`] follows ASERT and falls within a long wait (protocol 4, 2026-12-11): set
+/// ahead on the public test network; elsewhere once LWMA has had its window, which brings a new chain from `START`
+/// to its miners' pace faster than ASERT's steps can.
+pub const ASERT_FROM: u64 = if cfg!(feature = "public-test-network") { 500 } else { WINDOW as u64 + 1 };
+/// ASERT's half-life: a chain a half-life behind its schedule has its difficulty halved. Twelve targets, an hour at
+/// 300 s, measured against a miner ten to a thousand times the rest arriving and leaving (`docs/difficulty.md`).
+/// Provisional.
+pub const HALF_LIFE: u64 = 12 * TARGET;
+/// The wait past which the difficulty a block needs falls as its time goes on, one half for every `HALF_LIFE`: six
+/// targets, half an hour at 300 s, longer than all but one wait in four hundred while the hash rate holds.
+pub const WAIT: u64 = 6 * TARGET;
+/// Blocks LWMA averages over, before `ASERT_FROM`.
 pub const WINDOW: usize = 60;
-/// How far ahead of a node's clock a block's time may be: `WINDOW * TARGET / 20`, Zawy's advice for LWMA. Provisional.
-pub const FUTURE_LIMIT: u64 = WINDOW as u64 * TARGET / 20;
+/// How far ahead of a node's clock a block's time may be: two targets (2026-12-11; it was `WINDOW * TARGET / 20`).
+/// A block's own time lowers what it needs after a long wait, so a time set ahead gains at most this much of a
+/// half-life: a ninth easier, once. Provisional.
+pub const FUTURE_LIMIT: u64 = 2 * TARGET;
 /// Blocks whose median time the next block must pass.
 pub const MEDIAN_OF: usize = 11;
 /// Difficulty until there are blocks to average.
@@ -218,7 +231,7 @@ impl End {
         let fits = seen.is_some()
             && h.prev == self.id
             && h.height == self.height
-            && h.difficulty == next_difficulty(&self.past)
+            && h.difficulty == difficulty(&self.past, h.height, h.time)
             && time_ok(h.time, &times, now);
         if fits {
             self.past.drain(..self.past.len().saturating_sub(WINDOW));
@@ -271,8 +284,41 @@ pub fn meets(work: &[u8; 32], difficulty: u64) -> bool {
     carry == 0
 }
 
-/// The next block's difficulty from the last `WINDOW + 1` blocks (or all there are) as `(time, difficulty)`, oldest
-/// first.
+/// The difficulty a block at `height` whose time is `time` must carry after `blocks`, the last `WINDOW + 1` (or all
+/// there are) as `(time, difficulty)`, oldest first.
+///
+/// From `ASERT_FROM` (spec, "Consensus", difficulty): ASERT, relative to the parent, and the fall within a wait. The
+/// parent's difficulty times `2^((T - min(gap, WAIT)) / HALF_LIFE)`, `gap` its time less its own parent's, then
+/// halved for every `HALF_LIFE` this block's time is past `WAIT` after the parent. A gap counts only up to `WAIT`
+/// toward the next block because the fall within the block has already counted the rest; over a chain the two
+/// together are ASERT from its anchor, and a time set wrong is undone by the next block's. Before: LWMA.
+#[must_use]
+pub fn difficulty(blocks: &[(u64, u64)], height: u64, time: u64) -> u64 {
+    let ([.., (before, _), (last, d)], true) = (blocks, height >= ASERT_FROM) else { return next_difficulty(blocks) };
+    let gap = i128::from(*last) - i128::from(*before);
+    let base = pow2(*d, i128::from(TARGET) - gap.min(i128::from(WAIT)));
+    let waited = i128::from(time) - i128::from(*last) - i128::from(WAIT);
+    pow2(base, -waited.max(0)).max(START)
+}
+
+/// `d` times two to the power of `seconds / HALF_LIFE`, in integers: the fraction by the cubic of Bitcoin Cash's
+/// aserti3-2d, within 0.013% of the true power, so every node gets the same number.
+fn pow2(d: u64, seconds: i128) -> u64 {
+    let e = (seconds * 65_536).div_euclid(i128::from(HALF_LIFE));
+    let (shift, f) = (e.div_euclid(65_536).clamp(-128, 128), e.rem_euclid(65_536));
+    let factor = 65_536 + ((195_766_423_245_049 * f + 971_821_376 * f * f + 5_127 * f * f * f + (1 << 47)) >> 48);
+    let scaled = u128::from(d) * u128::try_from(factor).unwrap_or(65_536);
+    let by = u32::try_from(shift.unsigned_abs()).unwrap_or(128);
+    let shifted = match shift {
+        0.. if scaled.leading_zeros() < by => u128::MAX,
+        0.. => scaled << by,
+        _ => scaled.checked_shr(by).unwrap_or(0),
+    };
+    u64::try_from(shifted >> 16).unwrap_or(u64::MAX)
+}
+
+/// LWMA: the next block's difficulty from the last `WINDOW + 1` blocks (or all there are) as `(time, difficulty)`,
+/// oldest first.
 ///
 /// Each solve time is weighted by how recent it is. Times are made to move forward (a block that claims to be older
 /// than its parent counts as one second after it), no solve counts for more than six targets, and the weighted sum
@@ -405,6 +451,40 @@ mod tests {
         assert!(time_ok(median + 1, &recent, 10_000));
         assert!(time_ok(10_000 + FUTURE_LIMIT, &recent, 10_000));
         assert!(!time_ok(10_000 + FUTURE_LIMIT + 1, &recent, 10_000));
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)] // compared in floating point, every number far below 2^52
+    fn asert_holds_at_the_target_pace_falls_within_a_wait_and_undoes_a_time_set_wrong() {
+        let half = i64::try_from(HALF_LIFE).unwrap();
+        for x in [-40 * half, -half, -1, 0, 1, 7, half / 3, 5 * half] {
+            let want = 1e12 * 2f64.powf(x as f64 / HALF_LIFE as f64);
+            let got = pow2(1_000_000_000_000, i128::from(x)) as f64;
+            assert!((got - want).abs() <= want * 2e-4 + 1.0, "2^x within 0.02% at {x}: {got} against {want}");
+        }
+        assert_eq!(pow2(u64::MAX, i128::from(HALF_LIFE)), u64::MAX, "saturates");
+        let at = |gaps: &[u64]| {
+            let mut blocks = vec![(1_000_000 - TARGET, 1_000_000), (1_000_000, 1_000_000)];
+            for gap in gaps {
+                let time = blocks.last().unwrap().0 + gap;
+                blocks.push((time, difficulty(&blocks, ASERT_FROM, time)));
+            }
+            blocks
+        };
+        let steady = at(&[TARGET; 20]);
+        assert!(steady.iter().all(|&(_, d)| d.abs_diff(1_000_000) <= 1), "{steady:?}");
+        let (last, d) = *steady.last().unwrap();
+        assert_eq!(difficulty(&steady, ASERT_FROM, last + WAIT), d, "no fall within a wait shorter than WAIT");
+        let halved = difficulty(&steady, ASERT_FROM, last + WAIT + HALF_LIFE);
+        assert!(halved.abs_diff(d / 2) <= d / 5_000, "halved an hour past WAIT: {halved} against {d}");
+        // A block set a target ahead and the next on time: the chain is where it would be without the lie.
+        let lied = at(&[TARGET, 2 * TARGET, 0, TARGET]);
+        assert!(lied.last().unwrap().1.abs_diff(1_000_000) <= 1_000, "{lied:?}");
+        // A wait of a day, the fall within it and the step after count as ASERT over the whole day.
+        let day = at(&[86_400, TARGET]);
+        let whole = 1e6 * 2f64.powf(-((86_400 - TARGET) as f64) / HALF_LIFE as f64);
+        assert!((day[3].1 as f64 - whole).abs() <= whole * 1e-3 + 1.0, "{day:?} against {whole}");
+        assert_eq!(difficulty(&[], ASERT_FROM, 0), START);
     }
 
     #[test]

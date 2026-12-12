@@ -93,6 +93,11 @@ const PROOFS: u32 = 180;
 const PACKETS: u32 = 60;
 /// How often a node tells its peers it is still there.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
+/// How often a padded link may be covered: each second, with odds of one in `COVER`, about 50 bytes a second for
+/// each link (provisional).
+const TICK: Duration = Duration::from_secs(1);
+/// The odds against covering a link at each `TICK`.
+const COVER: u8 = 10;
 /// How often a relay signs a new notice. One more than three times as old is no longer passed on: its relay is
 /// down, or no longer has that key. Provisional.
 const NOTICE: u64 = if cfg!(test) { 2 } else { 600 };
@@ -314,9 +319,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         std::mem::take(&mut lock(&self.odd).1)
     }
 
-    /// Notes the protocol the node named `name` at `at` runs. One older than `OLDEST` is one this node can no
-    /// longer speak to, and the link ends.
-    fn versioned(&self, at: SocketAddr, name: [u8; 32], protocol: u32) -> io::Result<()> {
+    /// Notes the protocol the node named `name` at `at` runs, and says whether its link may be padded. One older
+    /// than `OLDEST` is one this node can no longer speak to, and the link ends.
+    fn versioned(&self, at: SocketAddr, name: [u8; 32], protocol: u32) -> io::Result<bool> {
         if protocol != peer::PROTOCOL {
             self.newest.fetch_max(protocol, Relaxed);
             let mut odd = lock(&self.odd);
@@ -326,13 +331,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 odd.1.push((at, protocol));
             }
         }
-        if protocol < peer::OLDEST { Err(ErrorKind::Unsupported.into()) } else { Ok(()) }
+        if protocol < peer::OLDEST { Err(ErrorKind::Unsupported.into()) } else { Ok(protocol >= peer::PADS) }
     }
 
     /// What a person watching the node is shown: the next block's difficulty, the transactions waiting and the
     /// peers.
     pub fn status(&self) -> (u64, usize, usize) {
-        let difficulty = lock(&self.forks).state().next_difficulty();
+        let difficulty = lock(&self.forks).state().difficulty(now());
         (difficulty, lock(&self.pool).template(usize::MAX, usize::MAX).len(), lock(&self.peers).len())
     }
 
@@ -386,6 +391,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     self.send(|_| true, &Message::Quiet.encode());
                 }
             });
+            peers.spawn(|| self.cover());
             if let Some(place) = self.relay {
                 peers.spawn(move || {
                     let (mut said, mut under) = (0, None);
@@ -923,9 +929,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         drop((pool, merged));
         let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(None) };
-        let (version, prev, difficulty) = (state::VERSION, state.tip(), state.next_difficulty());
         // A block mined within the second of the one before may need a later time than the clock's.
         let time = now().max(end.earliest());
+        let (version, prev, difficulty) = (state::VERSION, state.tip(), state.difficulty(time));
         drop(forks);
         let header = Header { aux: vec![], version, height, prev, time, difficulty, tree, txs: [0; 64], nonce: 0 };
         let coinbase = pay(money::reward(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
@@ -1006,8 +1012,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             if shown(&said, &seal) != Some(name) {
                 return Err(ErrorKind::PermissionDenied.into());
             }
-            if let Some(Message::Am(_, _, protocol)) = Message::decode(&said) {
-                self.versioned(at, name, protocol)?;
+            if let Some(Message::Am(_, _, protocol)) = Message::decode(&said)
+                && self.versioned(at, name, protocol)?
+            {
+                seal.pad();
             }
             lock(&self.who).push((at, name));
         }
@@ -1050,8 +1058,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// no stamp, a proof that does not check or a signature that is not its owner's.
     fn heard(&self, at: SocketAddr, peer: &mut Peer, open: &mut Open, stream: &mut TcpStream) -> io::Result<()> {
         let message = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
-        if let Message::Am(key, _, protocol) = &message {
-            self.versioned(at, keys::node_name(key), *protocol)?;
+        if let Message::Am(key, _, protocol) = &message
+            && self.versioned(at, keys::node_name(key), *protocol)?
+            && let Some((_, link)) = lock(&self.peers).iter().find(|(peer, _)| *peer == at)
+        {
+            lock(link).0.pad();
         }
         match message {
             Message::Am(..) | Message::Relay(..) | Message::Relays(..) | Message::GetRelays => {
@@ -1151,6 +1162,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// mempool is not checked again.
     fn proven(&self, asked: Proved<'_>) -> bool {
         matches!(asked, Proved::Tx(tx, _) if lock(&self.pool).holds(tx)) || (self.proof_ok)(asked)
+    }
+
+    /// Sends an empty message, padded like any other, on each padded link at random: in each `TICK`, with odds of
+    /// one in `COVER`, each link on its own. A watcher sees cells on every link whether or not anything is said.
+    fn cover(&self) {
+        let quiet = Message::Quiet.encode();
+        loop {
+            thread::sleep(TICK);
+            let links: Vec<Link> = lock(&self.peers).iter().map(|(_, link)| link.clone()).collect();
+            let mut odds = vec![0; links.len()];
+            if getrandom::fill(&mut odds).is_err() {
+                continue;
+            }
+            for (link, odds) in links.iter().zip(odds) {
+                let (seal, stream) = &mut *lock(link);
+                if seal.padded() && odds < u8::MAX / COVER && seal.send(stream, &quiet).is_err() {
+                    let _ = stream.shutdown(Shutdown::Both);
+                }
+            }
+        }
     }
 
     /// Sends a message's bytes to the peers at the addresses `to` picks.
@@ -1304,7 +1335,7 @@ mod tests {
                 height,
                 prev: state.tip(),
                 time: 1_000_000 + height * chain::TARGET,
-                difficulty: state.next_difficulty(),
+                difficulty: state.difficulty(1_000_000 + height * chain::TARGET),
                 tree: state.tree_after(&[]).unwrap(),
                 txs: [0; 64],
                 nonce: 0,

@@ -207,7 +207,7 @@ mod tests {
             height,
             prev: state.tip(),
             time: 1_000_000 + height * chain::TARGET,
-            difficulty: state.next_difficulty(),
+            difficulty: state.difficulty(1_000_000 + height * chain::TARGET),
             tree: state.tree_after(&txs).unwrap(),
             txs: [0; 64],
             nonce: 0,

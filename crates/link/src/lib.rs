@@ -7,8 +7,12 @@
 //!
 //! Neither side proves who it is here, so this alone stops someone listening, not someone in the middle. A link
 //! has a name, the hash of what was sent to open it, which differs on the two sides of one in the middle: an
-//! end that signs it shows the other who it is (`Seal::name`; a hub and those it pays do). Not here yet: nodes
-//! pinning the ML-DSA-87 identities of peers they choose, and padding, without which the lengths show.
+//! end that signs it shows the other who it is (`Seal::name`; a hub and those it pays do).
+//!
+//! Padding (2026-12-11, protocol 3): once a sender knows the other end reads it ([`Seal::pad`]), each message is
+//! sealed with its length in front and zeros after, to a size of 512 bytes times a power of two up to 1 MiB and a
+//! whole number of MiB above, so that the lengths a watcher sees say little more than small, a transaction or a
+//! block. A padded message's length has its top bit set, which no unpadded one can have; every end reads both.
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
@@ -25,9 +29,15 @@ pub const MOST: usize = tx::BLOCK + tx::PROOFS + 1;
 const KEM: usize = 1568;
 /// Bytes sealing adds to a message.
 const SEAL: usize = 16;
+/// The bit of a sealed length that says the message is padded.
+const PADDED: u32 = 1 << 31;
+/// The smallest padded message.
+const CELL: usize = 512;
+/// The size from which padding goes by whole MiB.
+const LARGE: usize = 1 << 20;
 
-/// The sending half of a link.
-pub struct Seal(Half, Digest);
+/// The sending half of a link, and whether it pads.
+pub struct Seal(Half, Digest, bool);
 
 /// The receiving half of a link.
 pub struct Open(Half);
@@ -50,7 +60,7 @@ pub fn connect(stream: &mut (impl Read + Write), randomness: [u8; 64]) -> io::Re
     stream.read_exact(&mut sealed)?;
     let secret = Zeroizing::new(mlkem1024::decapsulate(pair.private_key(), &MlKem1024Ciphertext::from(sealed)));
     let (ours, theirs) = halves(&secret, pair.public_key().as_slice(), &sealed);
-    Ok((Seal(ours, hash(Tag::Name, &[pair.public_key().as_slice(), &sealed])), Open(theirs)))
+    Ok((Seal(ours, hash(Tag::Name, &[pair.public_key().as_slice(), &sealed]), false), Open(theirs)))
 }
 
 /// Opens a link as the side that was connected to. `randomness` must be fresh and secret.
@@ -69,7 +79,7 @@ pub fn accept(stream: &mut (impl Read + Write), randomness: [u8; 32]) -> io::Res
     stream.write_all(sealed.as_slice())?;
     stream.flush()?;
     let (theirs, ours) = halves(&secret, &key, sealed.as_slice());
-    Ok((Seal(ours, hash(Tag::Name, &[&key, sealed.as_slice()])), Open(theirs)))
+    Ok((Seal(ours, hash(Tag::Name, &[&key, sealed.as_slice()]), false), Open(theirs)))
 }
 
 impl Seal {
@@ -78,6 +88,17 @@ impl Seal {
     #[must_use]
     pub fn name(&self) -> &Digest {
         &self.1
+    }
+
+    /// Pads every message from here on: for an end known to read padded messages.
+    pub fn pad(&mut self) {
+        self.2 = true;
+    }
+
+    /// Whether this end pads.
+    #[must_use]
+    pub fn padded(&self) -> bool {
+        self.2
     }
 
     /// Sends `message`.
@@ -89,9 +110,17 @@ impl Seal {
             return Err(ErrorKind::InvalidInput.into());
         }
         let nonce = self.0.nonce();
-        let sealed = self.0.cipher.encrypt(&nonce, message).map_err(|_| ErrorKind::InvalidInput)?;
+        let padded = self.2.then(|| {
+            let mut padded = Zeroizing::new(u32::try_from(message.len()).unwrap_or(0).to_le_bytes().to_vec());
+            padded.extend(message);
+            let len = size(padded.len());
+            padded.resize(len, 0);
+            padded
+        });
+        let plain = padded.as_deref().map_or(message, |padded| &padded[..]);
+        let sealed = self.0.cipher.encrypt(&nonce, plain).map_err(|_| ErrorKind::InvalidInput)?;
         let len = u32::try_from(sealed.len()).map_err(|_| ErrorKind::InvalidInput)?;
-        to.write_all(&len.to_le_bytes())?;
+        to.write_all(&(len | if self.2 { PADDED } else { 0 }).to_le_bytes())?;
         to.write_all(&sealed)?;
         to.flush()
     }
@@ -105,8 +134,9 @@ impl Open {
     pub fn receive(&mut self, from: &mut impl Read) -> io::Result<Vec<u8>> {
         let mut len = [0; 4];
         from.read_exact(&mut len)?;
-        let len = u64::from(u32::from_le_bytes(len));
-        if len > (MOST + SEAL) as u64 {
+        let (len, padded) = (u32::from_le_bytes(len) & !PADDED, u32::from_le_bytes(len) & PADDED != 0);
+        let len = u64::from(len);
+        if len > (if padded { size(MOST + 4) } else { MOST } + SEAL) as u64 {
             return Err(ErrorKind::InvalidData.into());
         }
         // Read as it comes, so a length alone makes this node set aside no memory.
@@ -115,8 +145,20 @@ impl Open {
             return Err(ErrorKind::UnexpectedEof.into());
         }
         let nonce = self.0.nonce();
-        self.0.cipher.decrypt(&nonce, &sealed[..]).map_err(|_| ErrorKind::InvalidData.into())
+        let plain = self.0.cipher.decrypt(&nonce, &sealed[..]).map_err(|_| ErrorKind::InvalidData)?;
+        if !padded {
+            return Ok(plain);
+        }
+        let plain = Zeroizing::new(plain);
+        let (inner, rest) = plain.split_first_chunk::<4>().ok_or(ErrorKind::InvalidData)?;
+        let inner = usize::try_from(u32::from_le_bytes(*inner)).map_err(|_| ErrorKind::InvalidData)?;
+        rest.get(..inner).map(<[u8]>::to_vec).ok_or_else(|| ErrorKind::InvalidData.into())
     }
+}
+
+/// The size a message of `len` bytes, its length in front, is padded to.
+fn size(len: usize) -> usize {
+    if len <= LARGE { len.max(CELL).next_power_of_two() } else { len.div_ceil(LARGE) * LARGE }
 }
 
 impl Half {
@@ -230,6 +272,27 @@ mod tests {
             assert_eq!(their_open.receive(from).unwrap(), message);
         }
         assert_eq!(opened(&mut open, &sealed(&mut their_seal, b"back")).unwrap(), b"back");
+    }
+
+    #[test]
+    fn a_padded_message_shows_only_its_size_class_and_reads_back_beside_unpadded_ones() {
+        let ((mut seal, _), (_, mut their_open)) = link();
+        let plain = sealed(&mut seal, b"before");
+        seal.pad();
+        let small = [sealed(&mut seal, b""), sealed(&mut seal, &[7; 500])];
+        let (middle, large) = (sealed(&mut seal, &vec![8; 70_000]), sealed(&mut seal, &vec![9; (1 << 20) + 1]));
+        let lens: Vec<usize> =
+            [&small[0], &small[1], &middle, &large].iter().map(|wire| wire.len() - 4 - SEAL).collect();
+        assert_eq!(lens, [512, 512, 131_072, 2 << 20]);
+        assert_eq!(small[0][3] & 0x80, 0x80, "the top bit of the length marks it");
+        let wire = [plain, small.concat(), middle, large].concat();
+        let from = &mut &wire[..];
+        assert_eq!(their_open.receive(from).unwrap(), b"before");
+        assert_eq!(their_open.receive(from).unwrap(), b"");
+        assert_eq!(their_open.receive(from).unwrap(), [7; 500]);
+        assert_eq!(their_open.receive(from).unwrap(), vec![8; 70_000]);
+        assert_eq!(their_open.receive(from).unwrap(), vec![9; (1 << 20) + 1]);
+        assert_eq!(size(MOST + 4) % (1 << 20), 0);
     }
 
     #[test]

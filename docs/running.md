@@ -25,7 +25,7 @@ The first `wallet` cannot check itself; check it with one you built from the sou
 key's words signs with `wallet release-sign node wallet < release.words`, and `wallet release-key` prints the
 key's public text.
 
-`release.cmd` makes the public test network's release for Windows under `target\release-public`: the three
+`release\make.cmd` makes the public test network's release for Windows under `target\release-public`: the three
 programs, `Null0z.cmd` (one click, nothing to build: it runs `start data 18445`), the file `peers` naming the
 nodes to join first (`release\peers`, one a line, each as `<address>=<name>`) and a note, as a folder and a zip.
 Sign the three programs in the folder before the zip is given out.

@@ -2,7 +2,7 @@
 rem Makes the public test network's release for Windows: the three programs, the launcher, the nodes to join
 rem first (release\peers) and a note, in one folder and one zip under target\release-public. Sign afterwards:
 rem   wallet release-sign node.exe wallet.exe start.exe < release.words   (in the folder, then zip again)
-cd /d "%~dp0"
+cd /d "%~dp0.."
 set OUT=target\release-public
 set DIR=%OUT%\null0z-testnet-1
 cargo build --release --locked --features public-test-network -p node -p wallet -p start --target-dir target\public-test || exit /b 1

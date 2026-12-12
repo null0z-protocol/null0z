@@ -108,10 +108,17 @@ Each primitive is tested against official vectors. The proof tests take several 
 | `crates/tx`, `spend`, `proof` | Transactions, the statement a payment proves, and its proof |
 | `crates/money`, `coinbase`, `chain`, `state`, `forks`, `store` | Issuance, mining rewards, headers and difficulty, block rules, chain selection, storage |
 | `crates/mempool`, `link`, `peer`, `route`, `randomx` | Waiting transactions, the encrypted link, messages between nodes, wrapped packets, proof of work |
-| `crates/node`, `wallet`, `channel`, `start` | The programs |
+| `crates/node`, `wallet`, `channel`, `start`, `explorer` | The programs |
 | `vendor/plonky3` | The fork of Plonky3 that the proof is built on |
+| `docs` | The specification, measurements and how to run the programs |
 | `bench` | Measurement programs |
-| `docs` | The specification and measurements |
+| `fuzz` | Fuzzing targets for the parsers and the verifier (`cargo fuzz`) |
+| `release` | The public test network's release for Windows: the launcher, the first peers, a note, and `make.cmd`, which builds and packs it |
+| `supply-chain` | Dependency audits (`cargo vet`) |
+| `.cargo`, `.github` | Build settings; the Linux build and tests |
+| `start.cmd`, `start-public.cmd` | One click: build and run on the 5-second or the public test network |
+| `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | The workspace, its exact dependencies, the compiler version |
+| `rustfmt.toml`, `clippy.toml`, `deny.toml` | Code layout, lints, and the dependency policy (`cargo deny`) |
 
 ## Documentation
 

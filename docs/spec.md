@@ -266,7 +266,7 @@ What is not, in order of what a break would cost:
    (c) transparent addresses need the same, `t_addr2` beside `t_addr`.
    **Built in the coin's crates 2026-12-10.** `hash::second` is SHA-512 of a 128-byte block holding the name
    (`cm2`, `inner2`, `owner2`, `nk2`, `enroll2`), then the parts end to end, each of a fixed length.
-   `keys::owner2` is in every address (an address as text is 3,401 characters, 128 more); `note::seal` makes
+   `keys::owner2` is in every address (an address as text is 3,414 characters, "Addresses as text"); `note::seal` makes
    `inner2` and `cm2`; every output carries `cm2` on the wire and in the transaction's ID; a coinbase output
    publishes `inner2` beside `inner` and `coinbase::valid` opens both commitments to the public value;
    `spend::holds` demands `cm2` of the same value and `rho`; the proof states `cm2` (8 more public words an
@@ -452,8 +452,14 @@ coin. The model is Zcash's: two pools, coins move between them in the open.
   - Shielding (transparent in, notes out) and unshielding (notes in, transparent out): the proof's balance takes
     the public totals `t_in` and `t_out`. The amounts crossing are public; which notes are involved is not.
 - Standard shapes apply to the shielded part only. A transparent payment is about 7.5 KB.
-- As text a transparent address is `t`, then the 128 bytes and a 4-byte checksum in hex (265 characters). The
-  checksum is `hash(check, network, t_addr)`, so a typo or an address from another network is refused. Provisional.
+- Addresses as text (2026-12-12, provisional): the network's prefix (`nlz`; `nlzt0` and `nlzt1` on the test
+  networks), the kind (`s` shielded, `t` transparent), then the address and an 8-byte checksum
+  `hash(check, network, kind, address)`, jumbled together (`hash::jumble`: four Feistel rounds under the tag
+  `jumble`, as Zcash's F4Jumble) and written in hex: 278 characters for a transparent address on a test network,
+  3,414 for a shielded one. The prefix shows the network at a glance; the checksum refuses a typo or another
+  network's address; the jumble makes every character depend on the whole address, so one that matches another
+  at both ends, as people compare, costs a search over whole addresses. The older form (the kind, the bytes and
+  a 4-byte checksum, no prefix or jumble) is still read on the test networks.
 - The transaction ID covers everything but the proof and the transparent signatures, so a signature made again
   does not change the ID that later inputs name.
 - A transparent input spends an output from an earlier block, never one made in its own block, so a block's

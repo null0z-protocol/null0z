@@ -1246,35 +1246,36 @@ pub fn pay(seed: &Seed, coins: &[Public], to: Vec<TOutput>, fee: u64, height: u6
     (total(coins)? == out).then(|| funded(seed, coins, tx, randomness))
 }
 
-/// An address as text: `s`, then the ML-KEM key, the two owner tags and a four-byte checksum in hex (3,401
-/// characters: it is passed as a file or a QR code, not typed). Provisional.
+/// An address as text: the network's prefix (`nlz`, `nlzt1` on the public test network), `s`, then the ML-KEM key,
+/// the two owner tags and an eight-byte checksum, jumbled (`hash::jumble`) and in hex (3,414 characters on a test
+/// network: it is passed as a file or a QR code, not typed). Provisional.
 #[must_use]
 pub fn text(address: &Address) -> String {
-    coded('s', &[&address.kem.as_slice()[..], &address.owner, &address.owner2].concat())
+    named('s', &[&address.kem.as_slice()[..], &address.owner, &address.owner2].concat())
 }
 
 /// The address in `text`, or `None` if it is not one, its checksum fails or its key is not an ML-KEM key.
 #[must_use]
 pub fn parse(text: &str) -> Option<Address> {
-    let bytes = decoded('s', KEM + 128, text)?;
+    let bytes = unnamed('s', KEM + 128, text)?;
     let b = &mut &bytes[..];
     let kem = MlKem1024PublicKey::from(*tx::take::<KEM>(b)?);
     let address = Address { kem, owner: *tx::take(b)?, owner2: *tx::take(b)? };
     mlkem1024::validate_public_key(&address.kem).then_some(address)
 }
 
-/// A transparent address as text: `t`, then the address and a four-byte checksum in hex (265 characters). The checksum
-/// covers the network, so a mistyped address, or one from another network, is refused before coins are sent.
-/// Provisional.
+/// A transparent address as text, as [`text`] writes a shielded one but with `t` (278 characters on a test network).
+/// The checksum covers the network and the kind, so a mistyped address, or one from another network, is refused
+/// before coins are sent. Provisional.
 #[must_use]
 pub fn t_text(t_addr: &TAddr) -> String {
-    coded('t', t_addr)
+    named('t', t_addr)
 }
 
 /// The transparent address in `text`, or `None` if it is not one or its checksum fails.
 #[must_use]
 pub fn t_parse(text: &str) -> Option<TAddr> {
-    decoded('t', 128, text)?.try_into().ok()
+    unnamed('t', 128, text)?.try_into().ok()
 }
 
 /// A channel in the transparent pool as text, for its payer to hand its receiver: `c`, then the channel and a
@@ -1357,6 +1358,45 @@ pub fn lock_parse(kind: char, text: &str) -> Option<[u8; 32]> {
     decoded(kind, 32, text)?.try_into().ok()
 }
 
+/// The start of an address's text on this network: `nlz`, then `t` and its number on a test network.
+fn prefix() -> String {
+    let test = tx::NETWORK.strip_prefix(b"null0z testnet ").map(String::from_utf8_lossy);
+    format!("nlz{}", test.map_or(String::new(), |number| format!("t{number}")))
+}
+
+/// An address as people compare it: the network's prefix and `kind`, then `bytes` and an eight-byte checksum over
+/// them, the network and the kind, all jumbled, in hex.
+fn named(kind: char, bytes: &[u8]) -> String {
+    let mut all = [bytes, &named_check(kind, bytes)].concat();
+    hash::jumble(&mut all, false);
+    let hex = all.iter().map(|byte| format!("{byte:02x}"));
+    std::iter::once(format!("{}{kind}", prefix())).chain(hex).collect()
+}
+
+/// The `len` bytes [`named`] wrote, if the prefix and checksum hold. The older form, `kind` and the bytes with a
+/// four-byte checksum, is still read on the test networks, so files written before keep working.
+fn unnamed(kind: char, len: usize, text: &str) -> Option<Vec<u8>> {
+    let Some(hex) = text.strip_prefix(&prefix()).and_then(|rest| rest.strip_prefix(kind)) else {
+        return decoded(kind, len, text);
+    };
+    let mut all = unhex(hex, len + 8)?;
+    hash::jumble(&mut all, true);
+    let check = all.split_off(len);
+    (check == named_check(kind, &all)).then_some(all)
+}
+
+fn named_check(kind: char, bytes: &[u8]) -> [u8; 8] {
+    let digest = hash(Tag::Check, &[tx::NETWORK, kind.to_string().as_bytes(), bytes]);
+    std::array::from_fn(|i| digest[i])
+}
+
+/// `count` bytes from `hex`, if it is that many in lower-case hex.
+fn unhex(hex: &str, count: usize) -> Option<Vec<u8>> {
+    let hex =
+        Some(hex).filter(|hex| hex.len() == 2 * count && hex.bytes().all(|b| b"0123456789abcdef".contains(&b)))?;
+    (0..count).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect()
+}
+
 /// `kind`, then `bytes` and their checksum in hex.
 fn coded(kind: char, bytes: &[u8]) -> String {
     let check = checksum(bytes);
@@ -1366,11 +1406,7 @@ fn coded(kind: char, bytes: &[u8]) -> String {
 
 /// The `len` bytes [`coded`] wrote after `kind`, if the checksum holds.
 fn decoded(kind: char, len: usize, text: &str) -> Option<Vec<u8>> {
-    let hex = text
-        .strip_prefix(kind)
-        .filter(|hex| hex.len() == 2 * (len + 4) && hex.bytes().all(|b| b"0123456789abcdef".contains(&b)))?;
-    let mut bytes: Vec<u8> =
-        (0..len + 4).map(|i| u8::from_str_radix(&hex[2 * i..2 * i + 2], 16).ok()).collect::<Option<_>>()?;
+    let mut bytes = unhex(text.strip_prefix(kind)?, len + 4)?;
     let check = bytes.split_off(len);
     (check == checksum(&bytes)).then_some(bytes)
 }
@@ -1887,20 +1923,33 @@ mod tests {
 
     #[test]
     fn a_transparent_address_survives_text_and_typos_do_not() {
+        // One hex digit changed at `at`.
+        let slip = |text: &str, at: usize| {
+            let digit = if &text[at..=at] == "0" { "1" } else { "0" };
+            format!("{}{digit}{}", &text[..at], &text[at + 1..])
+        };
         let t_addr = [0xab; 128];
         let text = t_text(&t_addr);
-        assert_eq!((text.len(), t_parse(&text)), (265, Some(t_addr)));
-        assert_eq!(t_parse(&text.replacen("ab", "ac", 1)), None, "one digit wrong");
+        assert_eq!((&text[..6], text.len(), t_parse(&text)), ("nlzt0t", 278, Some(t_addr)));
+        for at in [6, 140, 277] {
+            assert_eq!(t_parse(&slip(&text, at)), None, "one digit wrong");
+        }
         assert_eq!(t_parse(&text.to_uppercase()), None);
-        assert_eq!(t_parse(&text[1..]), None, "no prefix");
-        assert_eq!(t_parse(&format!("t{}", "é".repeat(132))), None, "not hex, and no panic on its byte boundaries");
+        assert_eq!(t_parse(&text[5..]), None, "no network");
+        assert_eq!(
+            t_parse(&format!("nlzt0t{}", "é".repeat(136))),
+            None,
+            "not hex, and no panic on its byte boundaries"
+        );
+        assert_eq!(t_parse(&coded('t', &t_addr)), Some(t_addr), "the older form is still read");
         let address = keys::address(&SEED, 3);
         let long = super::text(&address);
         let parsed = parse(&long).unwrap();
-        assert_eq!((long.len(), parsed.kem.as_slice(), parsed.owner), (3401, address.kem.as_slice(), address.owner));
+        assert_eq!((long.len(), parsed.kem.as_slice(), parsed.owner), (3414, address.kem.as_slice(), address.owner));
         assert_eq!(parsed.owner2, address.owner2);
-        assert!(parse(&long.replacen("ab", "ac", 1)).is_none(), "one digit wrong");
-        assert!(parse(&format!("t{}", &long[1..])).is_none(), "the other kind of address");
+        assert!(parse(&slip(&long, 3000)).is_none(), "one digit wrong");
+        assert!(parse(&long.replacen("nlzt0s", "nlzt0t", 1)).is_none(), "the other kind of address");
+        assert!(parse(&long.replacen("nlzt0", "nlzt1", 1)).is_none(), "another network");
     }
 
     #[test]

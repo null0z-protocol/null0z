@@ -180,11 +180,15 @@ fn json(block: &Block, id: &Digest, protocol: u32) -> String {
     out + "]}\n"
 }
 
-/// A transparent address as the wallet writes it: `t`, the address and a four-byte checksum over the network, in
-/// hex (`wallet::t_text`, which this reader does not link for one line).
+/// A transparent address as the wallet writes it (`wallet::t_text`, which this reader does not link for a few
+/// lines): the network's prefix and `t`, then the address and an eight-byte checksum over the network, the kind
+/// and the address, jumbled, in hex.
 fn t_text(t_addr: &[u8]) -> String {
-    let check = hash(Tag::Check, &[tx::NETWORK, t_addr]);
-    format!("t{}{}", hex(t_addr), hex(&check[..4]))
+    let check = hash(Tag::Check, &[tx::NETWORK, b"t", t_addr]);
+    let mut all = [t_addr, &check[..8]].concat();
+    hash::jumble(&mut all, false);
+    let test = tx::NETWORK.strip_prefix(b"null0z testnet ").map(String::from_utf8_lossy);
+    format!("nlz{}t{}", test.map_or(String::new(), |number| format!("t{number}")), hex(&all))
 }
 
 fn hex(bytes: &[u8]) -> String {

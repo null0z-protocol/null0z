@@ -48,6 +48,8 @@ pub enum Tag {
     TKey,
     /// Checksum of an address written as text.
     Check,
+    /// The masks of [`jumble`].
+    Jumble,
     /// The proof of work a transaction carries to be relayed.
     Stamp,
     /// The keys of a link between two nodes, from the ML-KEM shared secret.
@@ -108,6 +110,26 @@ pub enum Second {
 #[must_use]
 pub fn hash(tag: Tag, parts: &[&[u8]]) -> Digest {
     tuple_hash(name(tag), parts)
+}
+
+/// Jumbles `bytes` in place, or undoes it with `undo`: four Feistel rounds over the two halves (the left at most
+/// 64 bytes), each masking one half with hashes of the other. Every byte out depends on every byte in, so an address
+/// written as text cannot be matched at its two ends, as people compare, without matching all of it: a lookalike
+/// costs a search over whole addresses (Zcash's `F4Jumble`, under this hash).
+pub fn jumble(bytes: &mut [u8], undo: bool) {
+    let (left, right) = bytes.split_at_mut((bytes.len() / 2).min(64));
+    let rounds = if undo { [3, 2, 1, 0] } else { [0, 1, 2, 3] };
+    for round in rounds {
+        if round % 2 == 0 { mask(right, round, left) } else { mask(left, round, right) }
+    }
+}
+
+/// XORs into `into` the hashes of `from` for `round`, one 64-byte block each.
+fn mask(into: &mut [u8], round: u8, from: &[u8]) {
+    for (block, chunk) in (0_u64..).zip(into.chunks_mut(64)) {
+        let pad = hash(Tag::Jumble, &[&[round], &block.to_le_bytes(), from]);
+        chunk.iter_mut().zip(pad).for_each(|(byte, pad)| *byte ^= pad);
+    }
 }
 
 /// Hashes two digests under `tag` in one Keccak permutation: cSHAKE256 of `a || b`, no length encoding.
@@ -233,6 +255,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::TAddr => b"t_addr",
         Tag::TKey  => b"t_key",
         Tag::Check => b"check",
+        Tag::Jumble => b"jumble",
         Tag::Stamp => b"stamp",
         Tag::Link  => b"link",
         Tag::Name  => b"name",
@@ -311,6 +334,21 @@ mod tests {
             "45000be63f9b6bfd89f54717670f69a9bc763591a4f05c50d68891a744bcc6e7\
              d6d5b5e82c018da999ed35b0bb49c9678e526abd8e85c13ed254021db9e790ce"
         );
+    }
+
+    #[test]
+    fn jumbling_is_undone_and_one_byte_changes_both_ends() {
+        let plain: Vec<u8> = (0..=255).cycle().take(1_700).collect();
+        let mut jumbled = plain.clone();
+        jumble(&mut jumbled, false);
+        let mut back = jumbled.clone();
+        jumble(&mut back, true);
+        assert_eq!(back, plain);
+        let mut other = plain.clone();
+        other[900] ^= 1;
+        jumble(&mut other, false);
+        let (first, last) = (|b: &[u8]| b[..8].to_vec(), |b: &[u8]| b[b.len() - 8..].to_vec());
+        assert!(first(&other) != first(&jumbled) && last(&other) != last(&jumbled));
     }
 
     #[test]

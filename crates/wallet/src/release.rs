@@ -1,7 +1,9 @@
 //! Signing the files of a release and checking them (spec: "Defences against breaks not yet known", the release
 //! key): `wallet release-key`, `release-sign` and `release-check`. A file's signature is ML-DSA-87's and
 //! SLH-DSA's over the hash of its name and its bytes and lies beside it as `<file>.sig`; the release key's words are a wallet's of their
-//! own, used for nothing else.
+//! own, used for nothing else. Each network's public key is built into the program (`PINNED`), so a check takes
+//! no key from outside: a key file put beside a forged release cannot make it pass. A network's key is its own:
+//! a test release never checks under the main network's key, nor the other way round.
 
 use super::{random, seed, usage};
 use hash::{Tag, hash};
@@ -22,24 +24,41 @@ pub fn command(command: &str, rest: &[&str]) -> io::Result<()> {
                 std::fs::write(format!("{file}.sig"), hex(&signature))?;
             }
         }
-        ("release-check", [key, files @ ..]) if !files.is_empty() => {
-            let key = bytes(&std::fs::read_to_string(key)?).filter(|key| key.len() == T_KEY + 64);
-            let key = key.ok_or_else(|| Error::other("the key file does not hold a release key"))?;
-            let (ml_dsa, slh_dsa) = key.split_at(T_KEY);
-            let (ml_dsa, slh_dsa) = (ml_dsa.try_into().unwrap_or(&[0; T_KEY]), slh_dsa.try_into().unwrap_or(&[0; 64]));
+        ("release-check", files) if !files.is_empty() => {
+            let key =
+                PINNED.ok_or_else(|| Error::other("this build carries no release key: no release of it exists"))?;
+            let (ml_dsa, slh_dsa) = key_of(key).ok_or_else(|| Error::other("the built-in release key is malformed"))?;
             for file in files {
                 let signature = bytes(&std::fs::read_to_string(format!("{file}.sig"))?);
                 let signature = signature.and_then(|signature| <Box<[u8; RELEASE]>>::try_from(signature).ok());
                 let file_hash = named(file)?;
-                if !signature.is_some_and(|signature| keys::release_verify(ml_dsa, slh_dsa, &file_hash, &signature)) {
-                    return Err(Error::other(format!("{file} is NOT signed by that key: do not run it")));
+                if !signature.is_some_and(|signature| keys::release_verify(&ml_dsa, &slh_dsa, &file_hash, &signature)) {
+                    return Err(Error::other(format!("{file} is NOT signed by the release key: do not run it")));
                 }
-                println!("{file} is signed by that key under both schemes");
+                println!("{file} is signed by the release key under both schemes");
             }
         }
         _ => return usage(),
     }
     Ok(())
+}
+
+/// The release key of the network this program is built for, as `release-key` prints it. The main network has
+/// none until its key is made, offline, before launch; the 5-second test network has none, as it has no releases.
+#[cfg(feature = "public-test-network")]
+const PINNED: Option<&str> = Some(TESTNET_1);
+#[cfg(not(feature = "public-test-network"))]
+const PINNED: Option<&str> = None;
+
+/// The public test network's release key (2026-12-11), for that network alone.
+#[cfg_attr(not(feature = "public-test-network"), allow(dead_code))]
+const TESTNET_1: &str = include_str!("../../../release/testnet-1.key");
+
+/// The two public keys in a release key's text: ML-DSA-87's, then SLH-DSA's.
+fn key_of(text: &str) -> Option<([u8; T_KEY], [u8; 64])> {
+    let key = bytes(text).filter(|key| key.len() == T_KEY + 64)?;
+    let (ml_dsa, slh_dsa) = key.split_at(T_KEY);
+    Some((ml_dsa.try_into().ok()?, slh_dsa.try_into().ok()?))
 }
 
 /// What is signed for a file: its name without the directory, and its bytes. With the name in it, a signature
@@ -58,4 +77,19 @@ fn bytes(hex: &str) -> Option<Vec<u8>> {
     let hex = hex.trim().as_bytes();
     let pairs = hex.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok());
     pairs.collect::<Option<_>>().filter(|_| hex.len().is_multiple_of(2))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_public_test_networks_key_is_well_formed_and_checks_only_its_own_signatures() {
+        let (ml_dsa, slh_dsa) = key_of(TESTNET_1).unwrap();
+        let other = keys::spend(&[7; 32]);
+        let file = [5; 64];
+        let signature: Box<[u8; RELEASE]> = keys::release_sign(&other, &file, [1; 32]).try_into().unwrap();
+        assert!(!keys::release_verify(&ml_dsa, &slh_dsa, &file, &signature), "another key's signature");
+        assert!(key_of(&TESTNET_1[2..]).is_none(), "a cut key is no key");
+    }
 }

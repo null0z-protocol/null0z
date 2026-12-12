@@ -3,10 +3,11 @@ Null0z (NLZ), public test network 1
 This is a test network. Its coins are worth nothing and it may be started again from nothing at any time.
 
 Before running anything, check that the programs are the released ones. Each comes with a file beside it,
-<program>.sig, and the release key's text is published with the source (github.com/null0z-protocol/null0z)
-and on null0z.org; compare the two. With a wallet program you built from the source:
+<program>.sig. The test network's release key is built into the wallet program (its text is
+release/testnet-1.key in the source, github.com/null0z-protocol/null0z, and on null0z.org). With a wallet
+program you built from the source:
 
-    wallet release-check release.key node.exe wallet.exe start.exe
+    wallet release-check node.exe wallet.exe start.exe
 
 It names each file the key signed and stops at the first it did not: do not run that one.
 

@@ -234,7 +234,7 @@ fn usage<T>() -> io::Result<T> {
          wallet hub-receive <store> <hub> <node> <channel file> <payment file> <amount> <invoice file>\n       \
          wallet hub-pay <store> <hub> <node> <channel file> <payment file> <invoice file>\n       \
          wallet relay-bond <store> <node> <relay name> <amount> [blocks] | relay-end | relays <store> <node>\n       \
-         wallet release-key | release-sign <file>... | release-check <key file> <file>..."
+         wallet release-key | release-sign <file>... | release-check <file>..."
     );
     Err(ErrorKind::InvalidInput.into())
 }

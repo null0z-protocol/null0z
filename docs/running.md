@@ -13,17 +13,20 @@ click: it keeps everything in `data-public` and listens on port 18445, so it run
 ## Checking a download
 
 A released program comes with a file beside it, `<program>.sig`: the release key's two signatures over the
-program, one under ML-DSA-87 and one under SLH-DSA. With the release key in a file (its text is published
-with the source and on the site; compare the two):
+program, one under ML-DSA-87 and one under SLH-DSA. The release key of each network is built into the
+`wallet` program (`release/testnet-1.key` for the public test network; the main network's is made offline
+before launch), so the check takes no key from outside and a key file put beside a forged release cannot
+make it pass:
 
 ```
-wallet release-check release.key node wallet
+wallet release-check node wallet
 ```
 
 It names each file the key signed under both schemes and stops at the first it did not: do not run that one.
 The first `wallet` cannot check itself; check it with one you built from the source. Whoever holds the release
 key's words signs with `wallet release-sign node wallet < release.words`, and `wallet release-key` prints the
-key's public text.
+key's public text. A build with no release key for its network (the main network today, the 5-second test
+network always) refuses every check.
 
 `release\make.cmd` makes the public test network's release for Windows under `target\release-public`: the three
 programs, `Null0z.cmd` (one click, nothing to build: it runs `start data 18445`), the file `peers` naming the

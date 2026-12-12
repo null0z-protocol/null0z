@@ -51,6 +51,11 @@ jobs:
   tests:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    # No debug information: linking the proof's test programs with it took the machine's memory until the runner
+    # stopped answering, twice at 47 minutes, before a test ran. The tests need none of it.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - run: cargo fmt --check

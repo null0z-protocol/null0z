@@ -126,7 +126,8 @@ impl Link {
 /// nonce is text, since it need not fit the numbers of JSON's readers. `bytes` counts each proof as its hash.
 /// `merged` says a Monero block carries the work; `protocol` is the one the node it came from runs. `treasury` is
 /// the coin every node makes for the treasury at this height, which no transaction carries (`coinbase::treasury`),
-/// and `treasury_to` its address as text.
+/// and `treasury_to` its address as text. Each transparent output is its value and address; a relay's registration
+/// is the relay's name, which output is its bond, the address the bond returns to and the height it may.
 fn json(block: &Block, id: &Digest, protocol: u32) -> String {
     let Header { version, height, prev, time, difficulty, nonce, aux, .. } = &block.header;
     let merged = !aux.is_empty();
@@ -150,10 +151,23 @@ fn json(block: &Block, id: &Digest, protocol: u32) -> String {
             .iter()
             .map(|input| format!("{{\"tx\":\"{}\",\"index\":{}}}", hex(&input.tx), input.index))
             .collect();
-        let made: Vec<String> = tx.t_outputs.iter().map(|output| output.value.to_string()).collect();
+        let made: Vec<String> = tx
+            .t_outputs
+            .iter()
+            .map(|output| format!("{{\"value\":{},\"to\":\"{}\"}}", output.value, t_text(&output.t_addr)))
+            .collect();
+        let relay = tx.relay.map_or("null".to_string(), |relay| {
+            format!(
+                "{{\"name\":\"{}\",\"bond\":{},\"owner\":\"{}\",\"until\":{}}}",
+                hex(&relay.name),
+                relay.bond,
+                t_text(&relay.owner),
+                relay.until
+            )
+        });
         let _ = write!(
             out,
-            "{}{{\"id\":\"{}\",\"inputs\":{},\"outputs\":{},\"fee\":{},\"t_in\":[{}],\"t_out\":[{}]}}",
+            "{}{{\"id\":\"{}\",\"inputs\":{},\"outputs\":{},\"fee\":{},\"t_in\":[{}],\"t_out\":[{}],\"relay\":{relay}}}",
             if at == 0 { "" } else { "," },
             hex(&tx.id()),
             tx.nullifiers.len(),

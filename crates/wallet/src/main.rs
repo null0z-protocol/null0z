@@ -266,6 +266,8 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
                 );
             }
             println!("Backed    {} NLZ saved by other wallets with this one as the backup", coins(backed));
+            let held = ledger.held.iter().map(|coin| coin.value).sum::<u64>();
+            println!("Earned    {} NLZ as a relay, held at its bonds until their terms end", coins(held));
             println!(
                 "Public    {} NLZ in the open, at public addresses: shield makes it private",
                 coins(wallet::total(&ledger.public).unwrap_or(u64::MAX))
@@ -719,8 +721,8 @@ fn bond_key(seed: &Seed, owner: &TAddr) -> Option<u32> {
     std::iter::once(0).chain(wallet::BONDS).find(|index| keys::t_address(&keys::transparent(seed, *index)) == *owner)
 }
 
-/// The wallet's bonds whose term is out, as public coins that `relay-end` shields: they come back into a note at
-/// address 0 and never lie at a public address.
+/// The wallet's bonds whose term is out, and the relay pay held at them, as public coins that `relay-end` shields:
+/// they come back into a note at address 0 and never lie at a public address.
 fn due(seed: &Seed, ledger: &Ledger) -> Vec<wallet::Public> {
     let height = ledger.end.height;
     let due = ledger.relays.iter().filter(|bond| bond.until <= height);
@@ -729,7 +731,9 @@ fn due(seed: &Seed, ledger: &Ledger) -> Vec<wallet::Public> {
         let (tx, index, value) = (bond.at.0, bond.at.1, bond.value);
         Some(wallet::Public { tx, index, address, value, bond: Some((bond.until, bond.name)) })
     };
-    due.filter_map(coin).collect()
+    let free = |coin: &&wallet::Public| coin.bond.is_some_and(|(until, _)| until <= height);
+    let held = ledger.held.iter().filter(free).map(|coin| wallet::Public { bond: coin.bond, ..*coin });
+    due.filter_map(coin).chain(held).collect()
 }
 
 /// The 32 bytes written as 64 hex digits in `text`.

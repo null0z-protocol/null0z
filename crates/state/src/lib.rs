@@ -411,8 +411,10 @@ impl State {
             pool = pool.checked_add(t_in).and_then(|pool| pool.checked_sub(out)).ok_or(Reject::Pool)?;
         }
         // The relays registered as the block comes: what it sets aside for them, and whom a period's end pays.
+        let registered = self.relays.iter().filter(|(_, (_, until, _))| *until > h.height);
+        let bond = |at| self.unspent.get(at).map(|&(_, t_addr)| t_addr);
         let bonds: Vec<((Digest, u32), TAddr)> =
-            self.relays.iter().filter(|(_, (_, until, _))| *until > h.height).map(|(at, r)| (*at, r.2)).collect();
+            registered.filter_map(|(at, r)| Some((*at, coinbase::relay_to(h.height, r.2, bond(at)?)))).collect();
         let relays = bonds.len() as u64;
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;
         check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees, relays), Reject::Coinbase)?;
@@ -830,8 +832,8 @@ mod tests {
         let pay = hash::hash(hash::Tag::RelayPay, &[&end.to_le_bytes(), &id, &0u32.to_le_bytes()]);
         assert_eq!(
             state.unspent(&pay, 0),
-            Some(((end - registered) * money::relay_share(1, 1), owner)),
-            "to its owner"
+            Some(((end - registered) * money::relay_share(1, 1), bond(until))),
+            "held at its bond, its owner's when the term ends"
         );
         assert_eq!(state.relay_pool(), 0);
         let left = until - state.height();

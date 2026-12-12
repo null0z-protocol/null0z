@@ -1074,7 +1074,9 @@ point). Provisional. What can be traced depends on where the fault was:
       network) `coinbase::relay_pay` pays each relay registered as the block comes the same amount, `RELAY_PAY`
       (0.7 coins) or an equal part of the pool if it holds less, as a transparent coin at its bond's owner
       address that no transaction made, as the treasury's is. Every relay counts as up the whole period until the
-      checks below are built, and the pay is not yet held for four weeks. Using the network costs a user no coins: people do not pay to go online,
+      checks below are built. From `money::HELD_FROM` (block 720 on the public test network, the start elsewhere)
+      the pay is held at the bond's own address, its owner's only when the bond's term ends, and `relay-end`
+      takes it back with the bond. Using the network costs a user no coins: people do not pay to go online,
       and a network that charges stays small, which is the one thing an anonymity network cannot afford.
       Relays are paid out of the block reward, a share of each block set aside as the treasury's is, and
       paid once a period, a week say, to the relays registered on the chain. Nothing is paid as traffic
@@ -1114,8 +1116,9 @@ point). Provisional. What can be traced depends on where the fault was:
           bond, 1,000 NLZ, earns the whole 0.7; a larger one earns no more and only puts more at stake. So
           no coin bonded earns more than 3.65% a year however the bonds are split, and splitting one bond
           into many relays gains nothing but the cost of running them.
-        - *Freed after four weeks.* Each week's pay is credited at the week's end and comes free four weeks
-          later, so a relay always has its last four weeks of pay (2.8 NLZ at most) locked with its bond.
+        - *Held to the end of the term (the owner's decision, 2026-12-12, in place of four weeks).* Each
+          week's pay is credited at the week's end to the bond's own address and comes free with the bond when
+          its term ends, so a relay has all it earned in the term at stake.
         - *How many relays the pay is for (2026-12-11; replaced 2026-12-12: every relay is paid in full up to
           the 0.5% limit, below, and `need` is a figure reported, not a rule).* The chain counts the payments
           of the last four weeks, so a week's need is
@@ -1140,10 +1143,12 @@ point). Provisional. What can be traced depends on where the fault was:
           `p`. Between 50% and 90%: `p` in proportion. Under 50%: nothing that week, and the unpaid amount
           stays in the pool. A relay may be down about 16 hours a week at no cost, and about three and a
           half days before a week pays nothing.
-        - *The bond is lost only for two things,* and neither is a single bad week: a proved wrong, two
+        - *The bond is never taken; the pay earned is (the owner's decision, 2026-12-12).* What a relay can
+          lose is the pay held at its bond, for two things, neither a single bad week: a proved wrong, two
           routing-key notices for the same time signed by the relay's lasting key, which anyone can put in
           a block and needs no vote; or four weeks in a row under 50%, while its term runs. A relay that
-          means to stop lets its term end and takes its bond back.
+          means to stop lets its term end and takes its bond and pay back. The bond itself is the relay's
+          stake against many false relays and, since a relay always runs a hub, the hub's money.
         - *Terms.* One rule for every bond: at least 1,000 NLZ (10 on the public test network), locked at
           least 30 days (`money::TERM`). A longer term or a larger bond earns nothing more.
         - What is lost goes to the treasury's address (the owner's decision, 2026-12-10), so no relay gains
@@ -1519,6 +1524,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-12 | Protocol 6: each side of a link takes a new key, the hash of the last, every 65,536 messages or GiB, the first message under it marked in its length; toward peers from protocol 6 (provisional) | A key read from a node's memory then opens only what was sent since the last step |
 | 2026-12-12 | Addresses as text: network prefix, 8-byte checksum, jumbled (provisional) | Lookalike addresses cost a search over whole addresses; the network shows at a glance |
 | 2026-12-12 | Protocol 7: the relays' pool and pay built. Each block sets aside `min(relays × RELAY_PAY / WEEK, 0.5% of the subsidy)` from the miner's reward into a balance in the state; each period's end pays every relay registered as the block comes `RELAY_PAY` (0.7 coins) or an equal part of the pool, at its bond's owner address, as a coin no transaction made. The fee floor is 0.00001 coin (`tx::STEP` 1,000). Nodes speak no protocol older than 7, and the public test network starts again from its first block. | The owner's decisions of the day: relays paid in full up to the 0.5% limit (360 relays at 25 coins a block), and the fee at 0.00001 for miners and relays. A consensus change, hence the new chain. Every relay counts as up until the checks are built; the pay is not held four weeks yet; the numbers are provisional. |
+| 2026-12-12 | Relay pay is held at the bond's own address from `money::HELD_FROM` (block 720 on the public test network, from the start elsewhere) and comes free with the bond when its term ends; what a relay can lose is that pay, never the bond. | The owner's decision: bonds are not taken, the rewards earned are, and they are not paid out until the bond's term ends. A height and not a new chain, as the first payout (block 360) was already due under the rule before. |
 | 2026-12-11 | Protocol 2: a merged header's RandomX key must be its Monero epoch's, a new one only with a later epoch and as fast as time allows, from height 400 on the public test network (numbers provisional) | A review of the day ranked it second: without it a stranger could make a node build a RandomX machine, 0.31 s, for every header it sends. The first rule change made by a height set ahead, as the versions rule has it |
 | 2026-12-11 | A protocol number in each node's first message; links to nodes older than `OLDEST` end with a plain message on both ends; rule changes at a height set ahead; mining stops after 10 minutes without a peer when peers were named (the owner's word on the split of that day: "This feels like a bad design and needs a fix"; numbers provisional) | Updating one node split the public test network: an old node read the new messages as bad data and dropped the link every 10 seconds without saying why, and mined on alone |
 | 2026-12-11 | Merge mining with Monero turned on, from the first block, in `P2Pool`'s layout of chains under one tag, with `P2Pool`'s three calls in the node (the owner's word: "That needs to be finished"; the layout, the limits and the activation provisional) | `P2Pool` is how most Monero CPU miners mine; a chain it can merge-mine needs no pool of its own. A height to turn it on would wait for no one: nodes from before refuse merged headers either way, so every node is updated at once |

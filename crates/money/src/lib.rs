@@ -48,6 +48,11 @@ pub const WEEK: u64 = if cfg!(feature = "test-network") {
     2_016
 };
 
+/// The first height whose relay pay is held at the relay's bond, its owner's only when the bond's term ends, so
+/// that pay a relay earned is what it stands to lose (the owner's decision, 2026-12-12: bonds are not taken, the
+/// pay earned is). 720 on the public test network, whose first period paid the owners; from the start elsewhere.
+pub const HELD_FROM: u64 = if cfg!(feature = "public-test-network") { 720 } else { 0 };
+
 /// What block `height` sets aside for the relays while `relays` are registered: a period's pay for each, spread
 /// over the period, and never more than 0.5% of the subsidy (the owner's decision, 2026-12-12: every relay is paid
 /// in full up to that limit, 360 relays at 25 coins a block). It comes out of the miner's reward.

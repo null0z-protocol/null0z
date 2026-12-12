@@ -205,9 +205,10 @@ A path needs three relays; each should be on another host and in another place, 
 ends of a path sees who paid. A bond is at least `money::BOND` and locked for at least `money::TERM` blocks:
 10 NLZ and 1,440 blocks (one day) on the public test network, 1 NLZ and 20 blocks on the 5-second one (both
 provisional). A relay is paid at the end of each period, 2,016 blocks (360 on the public test network, 20 on
-the 5-second one): 0.7 NLZ, or an equal part of what the chain has set aside if that is less, as a public coin at
-the address its bond comes back to. `wallet balance` shows it among the public coins and `wallet shield` moves it
-into a note (spec, "How a relay is paid").
+the 5-second one): 0.7 NLZ, or an equal part of what the chain has set aside if that is less. The pay is held at
+the bond and is the owner's when the bond's term ends (from block 720 on the public test network; the first
+period's went to the address the bond comes back to): `wallet balance` shows it as "Earned", and `wallet
+relay-end` takes it back with the bond. A relay can lose that pay, never its bond (spec, "How a relay is paid").
 
 The machine: a node with a public IPv4 address and port 18445 open. The node holds about 1.6 GB and up to
 2.2 GB, so 4 GB of memory, 2 to 4 cores and 40 GB of disk; build with `-j 2` and 4 GB of swap if it has less

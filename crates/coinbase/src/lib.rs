@@ -133,7 +133,8 @@ pub fn mined(height: u64, relays: u64) -> u64 {
 
 /// The relays' pay at block `height` out of `pool`, the coins set aside for them (spec: "How a relay is paid"): at
 /// the end of each period (`money::WEEK`) each relay registered, by its bond and the bond's owner in `bonds`, is paid
-/// `money::RELAY_PAY`, or an equal part of the pool if it holds less, at its bond's owner address. Like the
+/// `money::RELAY_PAY`, or an equal part of the pool if it holds less, at the address `bonds` names for it
+/// ([`relay_to`]). Like the
 /// treasury's, each coin is made by no transaction: its id is a hash of the height and the bond. Every relay counts
 /// as up the whole period until the checks are built (provisional). Returns the coins and what the pool keeps.
 #[must_use]
@@ -149,6 +150,13 @@ pub fn relay_pay(height: u64, pool: u64, bonds: &[((Digest, u32), TAddr)]) -> (V
         ((id, 0), TOutput { value: each, t_addr: *owner })
     };
     (bonds.iter().map(coin).collect(), pool - each * relays)
+}
+
+/// Where block `height` pays a relay whose bond is at `bond` and comes back to `owner`: the bond's own address from
+/// `money::HELD_FROM`, so the pay is locked with the bond until its term ends, and the owner's before.
+#[must_use]
+pub fn relay_to(height: u64, owner: TAddr, bond: TAddr) -> TAddr {
+    if (money::HELD_FROM..).contains(&height) { bond } else { owner }
 }
 
 /// The treasury's coin of block `height`, if the block has one: the transaction id and index a transparent input

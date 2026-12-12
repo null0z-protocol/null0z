@@ -1080,81 +1080,73 @@ point). Provisional. What can be traced depends on where the fault was:
         in the chain's state that every node adds to with each block, as public as the treasury's coins.
         Only the rules pay out of it. What a period does not pay stays for later periods, so coins saved
         while relays are few pay for them when they are many.
-      - **What a relay is paid: the same small amount, on a schedule, up to a cap set by its bond (the
-        owner's decision, 2026-12-11, in place of the yield on a bond and the rate that followed usage,
-        decided 2026-12-10; numbers provisional, not built).**
-        - *Every working relay is paid the same.* Each day (288 blocks), every registered relay that passed
-          that day's checks is paid one equal amount `p` out of the pool. A larger bond is not paid more.
-        - *Very small.* `p` is at most 0.1 NLZ a day (36.5 NLZ a year). If the pool cannot pay every relay
+      - **What a relay is paid: the same small amount each week, up to a cap set by its bond (the owner's
+        decisions of 2026-12-11: equal pay, very small, capped by the bond, and not paid daily; numbers
+        provisional, not built).**
+        - *Paid by the week.* The period is a week, 2,016 blocks. At the end of each week every registered
+          relay is paid one equal amount `p` out of the pool, scaled by the share of its checks it passed
+          (below). A larger bond is not paid more. A week and not a day: a seventh of the payouts on the
+          chain, a seventh of the reports to count, and a bad day is averaged into a week instead of
+          costing a whole period.
+        - *Very small.* `p` is at most 0.7 NLZ a week (36.5 NLZ a year). If the pool cannot pay every relay
           that much, each is paid the same smaller amount.
-        - *The bond caps it.* A relay is paid at most a ten-thousandth of its bond a day (3.65% a year):
-          the least bond, 1,000 NLZ, earns the whole 0.1; a smaller bond, where one is allowed, earns in
-          proportion; a larger one earns no more and only puts more at stake. So no coin bonded earns more
-          than 3.65% a year however the bonds are split, and splitting one bond into many relays gains
-          nothing but the cost of running them.
-        - *Paid as it goes, freed on a schedule.* Each day's pay is credited that day and comes free 30
-          days later, so a relay is paid every day once its first 30 days are past and always has the last
-          30 days of pay (3 NLZ at most) locked with its bond. A relay judged down loses its bond and the pay
-          still locked; what it was paid before is its own.
+        - *The bond caps it.* A relay is paid at most 7/10,000 of its bond a week (3.65% a year): the least
+          bond, 1,000 NLZ, earns the whole 0.7; a larger one earns no more and only puts more at stake. So
+          no coin bonded earns more than 3.65% a year however the bonds are split, and splitting one bond
+          into many relays gains nothing but the cost of running them.
+        - *Freed after four weeks.* Each week's pay is credited at the week's end and comes free four weeks
+          later, so a relay always has its last four weeks of pay (2.8 NLZ at most) locked with its bond.
         - *How many relays the pay is for: the number the payments need.* The chain counts the payments
-          of the last 30 days, so a day's need is
+          of the last four weeks, so a week's need is
           `need = max(10, ceil(2 × 3 × payments a day × 400 kB / 15 GB))`:
           each payment is a packet of about 400 kB (a 2-in, 2-out transaction with its proof) that three
-          relays each take in and send on, and a relay is given 15 GB a day, half of the terabyte a
-          month of a small rented server. At the block limits, 98 payments a block and 28,224 a day, that is
-          about 34 GB of packets a day over all relays, so 5 relays carry it; the 10 is for privacy, not
-          capacity: with `n` relays drawn evenly, one party with a share `f` of them holds both ends of a
-          path about `f²` of the time, and ten relays run by ten parties is the least that means anything.
-          The pool pays at most `2 × need × 0.1` NLZ a day: up to twice the need, every relay gets the full
-          0.1; beyond that the day's amount is split evenly, so each gets less and running one more relay
-          pays less. Relays are never turned away; what is not paid stays in the pool.
-        - *The pool takes only what the pay needs (the owner, 2026-12-11: very minimal).* In place of a
-          fixed 3.1%, each block sets aside a 288th of the day's pay: `min(relays, 2 × need) × 0.1 / 288`
-          NLZ, and never more than 0.5% of its subsidy; the rest is the miner's. Ten relays take 1 NLZ a
-          day, 0.0035 NLZ a block, 0.014% of the subsidy; twenty or more take 2 NLZ a day while the
-          payments need ten. A fixed share would have set aside 36 NLZ a day at 0.5% and paid out 2.
-        - *What this does not settle, plainly.* Equal pay for being up is still pay for being listed,
-          unless the checks below decide who is up: until those are built no relay is paid at all. The
-          checks prove a relay is up and hands on, not how much it carries, so a relay that carries little
-          is paid as much as one that carries much.
-      - **The term, and what is lost (the owner's decision, 2026-12-10; not built).**
-        - *A bond is locked for a term:* at least `money::TERM`, 8,640 blocks (30 days), chosen by its
-          owner (built 2026-12-11).
-        - *Pay is locked for 30 days, not the term (2026-12-11).* Each day's pay comes free 30 days later,
-          as above.
-        - *A relay that stops loses everything.* Down for longer than a set time, a day say, within its
-          term, a relay gives up its whole bond and all the yield held with it.
-        - What is given up goes to the treasury's address (the owner's decision,
-          2026-12-10). Then no relay gains by another's fall. But whoever holds the
-          treasury's key does, and the same party must not be among those who judge a relay down. The
-          address outlives the treasury's four-year share.
-        - Not set: the terms for each size of bond, the time down that is allowed.
-        - **Risks of losing everything for a day down, plainly.**
-          - *An attack that pays.* Who can keep a relay off the network for a day (flooding its line is
-            enough) makes it lose its bond. What is lost goes to the treasury, so no relay gains by
-            it; the harm to the relay stays, and so does the gain to a rival of fewer relays to share
-            the pool with when it is short.
-          - *Who judges "down".* The chain sees no traffic: a relay is down when the checks say so, and
-            whoever does the checking can say so falsely. The checks must come from many, picked by lot.
-          - *Homes fall out.* A power cut or a line fault of a day is common at home and rare in a hall
-            of machines. The rule moves relays to a few large hosts, who can all be watched at once.
-          - A milder rule that keeps the owner's aim: a day down loses the term's yield; the bond is lost
-            only for staying down, or for a proved wrong such as signing two routing keys at once.
-      - **Who judges a relay down: the network, and no one party (the owner's decision, 2026-12-10; the
-        way below is proposed, not built).** Not the treasury, not a relay's rivals by their own word, not
-        a set of trusted measurers.
+          relays each take in and send on, and a relay is given 15 GB a day, half of the terabyte a month
+          of a small rented server. At the block limits, 98 payments a block and 28,224 a day, that is about
+          34 GB of packets a day over all relays, so 5 relays carry it; the 10 is for privacy, not capacity:
+          with `n` relays drawn evenly, one party with a share `f` of them holds both ends of a path about
+          `f²` of the time, and ten relays run by ten parties is the least that means anything. The pool
+          pays at most `2 × need × 0.7` NLZ a week: up to twice the need, every relay gets the full 0.7;
+          beyond that the week's amount is split evenly. Relays are never turned away; what is not paid
+          stays in the pool.
+        - *The pool takes only what the pay needs (the owner, 2026-12-11: very minimal).* Each block sets
+          aside a 2,016th of the week's pay, `min(relays, 2 × need) × 0.7 / 2016` NLZ, and never more than
+          0.5% of its subsidy; the rest is the miner's. Ten relays take 7 NLZ a week, 0.0035 NLZ a block,
+          0.014% of the subsidy.
+      - **Up, down and what is lost (2026-12-11, provisional; in place of losing everything for a day down).**
+        - *Pay follows the checks passed in the week.* 90% or more of a relay's checks passed: the full
+          `p`. Between 50% and 90%: `p` in proportion. Under 50%: nothing that week, and the unpaid amount
+          stays in the pool. A relay may be down about 16 hours a week at no cost, and about three and a
+          half days before a week pays nothing.
+        - *The bond is lost only for two things,* and neither is a single bad week: a proved wrong, two
+          routing-key notices for the same time signed by the relay's lasting key, which anyone can put in
+          a block and needs no vote; or four weeks in a row under 50%, while its term runs. A relay that
+          means to stop lets its term end and takes its bond back.
+        - *Terms.* One rule for every bond: at least 1,000 NLZ (10 on the public test network), locked at
+          least 30 days (`money::TERM`). A longer term or a larger bond earns nothing more.
+        - What is lost goes to the treasury's address (the owner's decision, 2026-12-10), so no relay gains
+          by another's fall; the treasury's key holder must not be among the checkers.
+      - **Who judges a relay down: the network, and no one party (the owner's decision, 2026-12-10;
+        proposed, not built).**
         - *Checkers are drawn by lot.* For each relay and each stretch of blocks, a few of the other
-          registered relays are picked by the hash of a block, which no one chooses. A relay cannot pick
-          who checks it, and a checker cannot pick whom it checks.
-        - *A check is a test packet* sent by a path, so the relay cannot tell it from other traffic or
-          who is asking.
+          registered relays are picked by the hash of a block, which no one chooses, at most one from any
+          one /16 of addresses. A relay cannot pick who checks it, and a checker cannot pick whom it checks.
+        - *A check is a test packet* sent by a path, of the size real payments are and as many as the
+          week's need, so the relay cannot tell it from other traffic or who is asking: a relay that passes
+          its checks hands on real packets too.
         - *Reports are signed and put in blocks,* so the count is on the chain for anyone to recount.
-        - *A relay is down only when most of its checkers say so, stretch after stretch, for the whole
-          time allowed.* One checker, or one bad hour, decides nothing.
-        - *A checker that does not report loses its own period's yield,* so checking is part of the work.
-        - What this rests on: most relays, counted as the lot counts them, being honest. Who holds most
-          of them can condemn the rest; the same party could already see most paths. And a relay cut
-          off from part of the network looks down to the checkers on the other side.
+        - *A checker that does not report loses its own week's pay,* so checking is part of the work.
+      - **What is left weak, and how far each reaches.**
+        - *Up, not how much.* The checks show a relay hands packets on at the rate the need asks, not the
+          most it could carry. A relay that carries just enough is paid as one that carries much; the pay
+          is too small (0.7 NLZ a week) to buy a farm of idle relays, and each costs a bond.
+        - *Flooding a relay's line.* It now costs the relay the pay of the weeks it is kept down, a few
+          tenths of a coin a week, and its bond only if the attacker keeps it down four weeks running.
+        - *A majority of checkers lying.* They can only withhold pay, which goes back to the pool and not
+          to them, and the bond only after four weeks running. The lot draws at most one checker from a
+          /16, so a party on one host's addresses cannot fill a relay's checkers. Who holds most relays
+          could already watch most paths; the rule adds little to that.
+        - *A relay cut off from part of the network* looks down to checkers on the other side; the 50%
+          line and the four weeks are what keep a split of an hour or a day from costing a bond.
       - Also open: the checks in detail, and whether pay can follow traffic at all without someone
         trusted to measure it.
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a
@@ -1479,6 +1471,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-10 | The coin is named Null0z, ticker NLZ (the owner) | The pages, the programs' names and the network's name still say "coin"; renaming the network's name changes every transaction ID, so it is done once, before any public network |
 | 2026-12-11 | The public test network is a build of its own: 60-second blocks, rewards spendable after 20, savings locked a day, network name `coin testnet 1` (provisional, chosen without the owner) | Five-second blocks suit one computer; between computers a block must cross the network in a small part of the time between blocks. The name still says "coin": the rename is one change and comes before a network with value |
 | 2026-12-11 | A released file carries both signatures of the release key over its hash, ML-DSA-87's and SLH-DSA's, and a check needs both (built: `wallet release-sign`, `release-check`) | A program put in a release's place is a danger whatever the coins are worth, so it is wanted before the first public download |
+| 2026-12-11 | Relays are paid by the week (2,016 blocks), at most 0.7 NLZ, scaled by the share of checks passed (full at 90%, none under 50%); the bond is lost only for a proved wrong or four weeks running under 50%; one term rule for every bond; checkers at most one to a /16. Provisional, not built | The owner: pay should not be daily; and the weak points of losing everything for a day down (flooding, lying checkers, homes) |
 | 2026-12-11 | Each network's release key is built into its `wallet`, and `release-check` takes no key from outside; the public test network's key is `release/testnet-1.key`, the main network's is made offline before launch. Provisional | The owner: an update anyone can sign is an update anyone can push; a key file beside a release could be swapped with it |
 | 2026-12-11 | The rename is done (the owner): the network names are `null0z testnet 0` and `null0z testnet 1`, the signing contexts `null0z-tx`, `null0z-transparent`, `null0z-link`, `null0z-node` and `null0z-release`, the challenge field's name in the proof's transcript `null0z-binary-quintic-v0`; the programs say Null0z and NLZ | Every transaction ID, signature and proof from before no longer checks, so it was done before a public network: test chains start again. The circuit signs over an 11-byte prefix where it was 9, with the same number of gates. Earlier rows keep the names of their day |
 | 2026-12-11 | A chain is measured from no block whatever a node holds: a second first block is a branch like any other, and the chain with the most work wins from the first block on (it was refused once a node held a first block) | Found on the public test network's first day: a node that mined before it reached the first node could never agree with it, each calling the other's chain invalid. There is no fixed first block. Blocks of a branch are still fetched only for a chain with more work, so first blocks at difficulty 1 cannot be stored in floods |

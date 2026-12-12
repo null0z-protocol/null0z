@@ -18,7 +18,7 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
   ML-DSA-87 signature over the transaction verifies. It is hash-based, proven to 192 bits: 400 kB, about 6 s
   to make and 0.36 s to verify for two notes in and two out.
 - **Transparent pool:** optional public addresses and coins, with shielding and unshielding between the pools.
-- **Proof of work:** RandomX in light mode, 300-second blocks, LWMA-1 difficulty.
+- **Proof of work:** RandomX in light mode, 300-second blocks, ASERT difficulty (half-life 12 blocks) after LWMA-1 for the first 60.
 - **Supply:** Bitcoin's issuance schedule at 300-second blocks, 20,835,912.5 NLZ, followed by a tail of
   0.3 NLZ a block. No coins exist before the first mined block. For blocks 1 to 419,999, 6.9% of the subsidy
   is paid to a treasury address.
@@ -75,7 +75,7 @@ This gives `node`, `merger` and `wallet` in `target/test-network/release`. Repla
 `public-test-network` for the 60-second build, or leave the feature out for the standard parameters. The three
 builds use different consensus parameters and cannot share a chain.
 
-On Windows, `tools\start.cmd` builds the test programs on first use, makes a wallet and starts a node that mines to
+On Windows, `tools\start.cmd` builds the test programs each time it runs (cargo redoes only what changed), makes a wallet and starts a node that mines to
 it.
 
 ## Running

@@ -42,7 +42,7 @@ impl<const N: usize> Gadget for Balance<N> {
             word.resize(WIDTH, Wire::ZERO);
             word
         };
-        let mut side = |c: &mut Builder, ports: core::ops::Range<usize>| {
+        let side = |c: &mut Builder, ports: core::ops::Range<usize>| {
             let words: Vec<Vec<Wire>> = ports.map(|port| wide(c, port)).collect();
             c.wrapping_sum(&words.iter().map(Vec::as_slice).collect::<Vec<_>>())
         };

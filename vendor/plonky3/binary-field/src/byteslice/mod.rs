@@ -11,6 +11,7 @@ mod lanes;
 #[cfg(any(test, feature = "test-utils"))]
 mod model;
 
+#[allow(unused_imports, reason = "used by the 512-bit kernels and the tests, not the portable build")]
 use p3_field::PrimeCharacteristicRing;
 
 pub use self::gfni::{

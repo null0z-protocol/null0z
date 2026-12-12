@@ -32,6 +32,7 @@ mod portable;
 use alloc::vec;
 use alloc::vec::Vec;
 
+#[allow(unused_imports, reason = "used by the 512-bit kernels and the tests, not the portable build")]
 use p3_field::PrimeCharacteristicRing;
 
 use crate::PackedGf2x64;

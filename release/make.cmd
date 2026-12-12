@@ -25,7 +25,7 @@ cargo build --release --locked --offline --features %FEATURES% -p node -p wallet
 if exist %DIR% rmdir /s /q %DIR%
 mkdir %DIR%
 for %%f in (node wallet start) do copy /y %TARGET%\release\%%f.exe %DIR% >nul || exit /b 1
-for %%f in (Null0z.cmd README.txt peers) do copy /y release\%%f %DIR% >nul || exit /b 1
+for %%f in (Null0z.cmd Wallet.cmd Miner.cmd Node.cmd README.txt peers) do copy /y release\%%f %DIR% >nul || exit /b 1
 set INFO=%DIR%\BUILDINFO.txt
 (
   echo commit %NULL0Z_COMMIT%

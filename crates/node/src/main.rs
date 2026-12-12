@@ -79,28 +79,28 @@ fn main() -> io::Result<()> {
     if io::stdout().is_terminal() {
         // The window's name, and the coin's.
         print!("\x1b]0;Null0z node{}\x07", if file.is_some() { " and miner" } else { "" });
-        logo("node and miner");
+        logo(if file.is_some() { "node and miner" } else { "node" });
     }
-    about("ABOUT", &format!("Null0z node {}{NOTICE}", env!("CARGO_PKG_VERSION")));
+    about("VERSION", &format!("{}, protocol {}", env!("CARGO_PKG_VERSION"), peer::PROTOCOL));
     about("NETWORK", &String::from_utf8_lossy(tx::NETWORK));
-    about("CHAIN", &format!("{} blocks", node.height()));
-    about("LISTEN", &tor.map_or_else(|| at.clone(), |tor| format!("{at}, every link by the proxy at {tor}")));
-    about("NAME", &node.name());
-    about("", "a peer named as <address>=<name> must be this node");
+    about("HEIGHT", &node.height().to_string());
+    about("LISTENING", &tor.as_ref().map_or_else(|| at.clone(), |tor| format!("{at}, by Tor at {tor}")));
+    about("NODE ID", &node.name());
     if let Some(place) = relay {
-        about("RELAY", &format!("at {place}, once a bond for the name is on the chain"));
+        about("RELAY", &place.to_string());
     }
     if let Some(p2pool) = &p2pool {
-        about("P2POOL", &format!("merge mining with Monero: P2Pool's --merge-mine http://{}", p2pool.local_addr()?));
+        about("P2POOL", &format!("http://{}", p2pool.local_addr()?));
     }
     for peer in peers {
-        about("PEER", peer);
+        about("PEER", peer.split('=').next().unwrap_or(peer));
     }
-    if let Some(file) = file {
-        about("MINER", &format!("{threads} thread(s), RandomX in light mode, 256 MB for each after the first"));
-        about("PAYS TO", &format!("the address in {file}"));
+    if let Some(miner) = &miner {
+        about("MINING", &format!("{threads} {}", if threads == 1 { "thread" } else { "threads" }));
+        let text = wallet::text(miner);
+        about("REWARDS TO", &format!("{}...{}", &text[..16], &text[text.len() - 8..]));
     }
-    about("LOG", "times are UTC; speed is in hashes a second over 10 seconds, a minute and 15 minutes");
+    about("TIMES", "UTC");
     let (tried, found, named) = (AtomicU64::new(0), AtomicU64::new(0), !peers.is_empty());
     thread::scope(|scope| {
         // Not when the first merged block comes: that block would wait most of a minute to be checked.
@@ -140,9 +140,6 @@ fn main() -> io::Result<()> {
 const AGAIN: Duration = Duration::from_secs(30);
 /// How often a mining node says how fast it mines.
 const RATE: Duration = Duration::from_secs(10);
-/// Said of the chain on a test network.
-const NOTICE: &str =
-    if cfg!(any(feature = "test-network", feature = "public-test-network")) { ", testnet" } else { "" };
 /// The colour each kind of line has on a terminal, as the number of its escape sequence.
 #[rustfmt::skip]
 const COLOURS: [(&str, u8); 4] = [
@@ -296,9 +293,9 @@ const TRIES: u64 = 100;
 fn about(name: &str, text: &str) {
     let star = if name.is_empty() { ' ' } else { '*' };
     if io::stdout().is_terminal() {
-        println!(" \x1b[32m{star}\x1b[0m \x1b[1;37m{name:<9}\x1b[0m \x1b[36m{text}\x1b[0m");
+        println!(" \x1b[32m{star}\x1b[0m \x1b[1;37m{name:<10}\x1b[0m \x1b[36m{text}\x1b[0m");
     } else {
-        println!(" {star} {name:<9} {text}");
+        println!(" {star} {name:<10} {text}");
     }
 }
 

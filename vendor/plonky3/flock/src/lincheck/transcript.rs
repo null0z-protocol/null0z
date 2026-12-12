@@ -358,9 +358,4 @@ impl<'a, C: CanObserve<Val> + CanSample<Val>> VerifierTranscript<'a, C> {
             .finalize()
             .expect("the lincheck reads an empty wire");
     }
-
-    /// Release the completeness check before rejecting.
-    pub(crate) fn abort(&mut self) {
-        self.state.abort();
-    }
 }

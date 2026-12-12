@@ -55,6 +55,13 @@ from an earlier version holds the 24 words in plain text until you type `l`). Wr
 are shown: the passphrase only opens this file, and the words alone recover the coins. The rest of this page is
 the same things by hand.
 
+One role alone: `tools\start.cmd wallet`, `miner` or `node` (in a released folder, `Wallet.cmd`, `Miner.cmd`
+and `Node.cmd` beside `Null0z.cmd`). `wallet` runs no node and mines nothing: it reads the chain from the first
+node in `data\peers`, through three relays from its second run on. `miner` runs the node mining in its own window,
+with no wallet menu, to this computer's wallet or, if it has none, to an address pasted the first time (on the
+wallet, `a`). `node` runs a node that does not mine, a relay if the file `data\relay` holds the place others
+reach it at (its bond is made with `wallet relay-bond`, "A relay" below).
+
 To join other computers, write their addresses in the file `data\peers`, one a line (`192.168.1.20:18444`), and
 start again. One is enough: nodes tell each other of the rest. A node remembers the nodes it has heard of
 (`data\chain\peers`), so it finds them again by itself. Your node takes connections on port 18444, and

@@ -8,5 +8,5 @@ if exist "%USERPROFILE%\.cargo\bin" set PATH=%USERPROFILE%\.cargo\bin;%PATH%
 for /d %%D in ("%LOCALAPPDATA%\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*") do set PATH=%%D\mingw64\bin;%PATH%
 for /d %%D in ("%LOCALAPPDATA%\cmake\cmake-*") do set PATH=%%D\bin;%PATH%
 cargo build --release --offline --features test-network -p node -p wallet -p start --target-dir target\test-network
-%BIN%\start.exe
+%BIN%\start.exe data 18444 %1
 pause

@@ -16,7 +16,7 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
 - **Shielded payments:** a payment publishes nullifiers, commitments, ciphertexts and one proof. The proof
   shows that the notes spent exist and belong to the spender, that the amounts balance, and that the spender's
   ML-DSA-87 signature over the transaction verifies. It is hash-based, proven to 192 bits: 400 kB, about 6 s
-  to make and 0.30 s to verify for two notes in and two out.
+  to make and 0.36 s to verify for two notes in and two out.
 - **Transparent pool:** optional public addresses and coins, with shielding and unshielding between the pools.
 - **Proof of work:** RandomX in light mode, 300-second blocks, LWMA-1 difficulty.
 - **Supply:** Bitcoin's issuance schedule at 300-second blocks, 20,835,912.5 NLZ, followed by a tail of
@@ -29,7 +29,7 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
 - **Wallet:** a 24-word backup, memos, savings that a second wallet can recover after a lock, and disclosure
   of single payments to a third party.
 - **Network:** links between nodes are encrypted with ML-KEM-1024 and AES-256-GCM. Payments are relayed with
-  Dandelion++ and can be sent through three nodes in a wrapped packet. A node can connect through a SOCKS5
+  Dandelion++ after passing through three relays registered on the chain, in a wrapped packet. A node can connect through a SOCKS5
   proxy such as Tor's.
 
 The full design is in [docs/spec.md](docs/spec.md).
@@ -42,8 +42,10 @@ What runs: the node, the miner, the wallet, shielded and transparent payments, c
 merging, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
 network). Payments have been sent between wallets through several nodes on one machine.
 
-The public test network's first node is an archive node at
-`5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`
+The public test network's first nodes are
+`5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`,
+`77.216.251.212:18445=1f054ba6578664a6ce990f6e838b4fa08568ead6eefc97f11ed18c2242070029` and
+`68.164.5.219:18445=9488cda017da1892e635a222aae5f7530e86e25dd82743f212171dcac37b4c79`
 (address, then the node's name). [docs/running.md](docs/running.md) says how to join it. Signed programs are
 not yet given out: build from source. The longer list of unbuilt parts is under
 [Open work](https://null0z.org/docs#missing) on the website.

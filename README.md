@@ -48,7 +48,7 @@ The public test network's first nodes, each also a relay, are
 `5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`,
 `77.216.251.212:18445=1f054ba6578664a6ce990f6e838b4fa08568ead6eefc97f11ed18c2242070029` and
 `68.164.5.219:18445=9488cda017da1892e635a222aae5f7530e86e25dd82743f212171dcac37b4c79`
-(address, then the node's name); the first two also run public hubs on port 18446.
+(address, then the node's name); each also runs a public hub on port 18446.
 [docs/running.md](docs/running.md) says how to join it. A server joins as node, relay and hub with one script,
 [null0z.org/setup-server.sh](https://null0z.org/setup-server.sh) (steps: [Run a server](https://null0z.org/docs#server)). Signed programs are
 not yet given out: build from source. The longer list of unbuilt parts is under

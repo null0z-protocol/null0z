@@ -11,6 +11,10 @@ program you built from the source:
 
 It names each file the key signed and stops at the first it did not: do not run that one.
 
+BUILDINFO.txt says what built the programs: the commit, the compilers and the SHA-256 of each. The same commit
+built with release\make.cmd, the same Rust and the same MinGW gives the same bytes, so a program can be checked
+against its source as well as against the key.
+
 To run: double-click Null0z.cmd. The first time it makes a wallet and shows 24 words. Write them down:
 nothing else recovers the wallet. It then asks for a passphrase, which seals the words on this computer.
 A second window shows the node's log; it mines on one thread at low priority and joins the nodes named in the

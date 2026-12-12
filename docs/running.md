@@ -47,7 +47,9 @@ blocks found. In the wallet's window a command is a word or its first letter, an
 is proven. The first window is the wallet's, and nothing the node says breaks into what is typed there; a
 passphrase is not shown as it is typed and its line is wiped. `q` stops the node; a wallet window closed any
 other way leaves the node running until its own window is closed. Type a letter and Enter: `b` balance, `a` my address, `p`
-pay, `s` sent, `r` received, `l` seal the words, `q` stop and close. Everything it keeps is in the directory
+pay privately, `t` my public (transparent) address, `u` unshield (pay a public address in the open), `h` hide
+(shield the public coins into private notes), `s` sent, `r` received, `l` seal the words, `q` stop and close. The
+balance shows private coins and public ones apart. Everything it keeps is in the directory
 `data`; `data\words` is the wallet's seed sealed under the passphrase you chose at the first start (a words file
 from an earlier version holds the 24 words in plain text until you type `l`). Write the 24 words down when they
 are shown: the passphrase only opens this file, and the words alone recover the coins. The rest of this page is

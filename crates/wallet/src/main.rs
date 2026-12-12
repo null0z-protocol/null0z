@@ -259,7 +259,7 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
                 sum(&mut ledger.notes.iter().filter(|(coin, _)| !ledger.own(coin))),
             );
             let (notes, waiting) = (own().count(), ledger.notes.len() - ledger.free().count());
-            println!("Balance   {} NLZ in {notes} notes", coins(all));
+            println!("Balance   {} NLZ private, in {notes} notes", coins(all));
             println!("Pending   {waiting} notes in payments not yet mined");
             println!("Saved     {} NLZ of the balance", coins(kept));
             for (coin, _) in saved().filter(|(coin, _)| wallet::stale(coin, ledger.end.height)) {
@@ -269,7 +269,10 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
                 );
             }
             println!("Backed    {} NLZ saved by other wallets with this one as the backup", coins(backed));
-            println!("Public    {} NLZ, to be shielded", coins(wallet::total(&ledger.public).unwrap_or(u64::MAX)));
+            println!(
+                "Public    {} NLZ in the open, at public addresses: shield makes it private",
+                coins(wallet::total(&ledger.public).unwrap_or(u64::MAX))
+            );
             println!("Height    {}", ledger.end.height);
         }
         ("received", []) => {

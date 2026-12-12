@@ -27,15 +27,17 @@ const START: Duration = Duration::from_secs(2);
 const LOG: &str = if cfg!(windows) { "the other window" } else { "the file node.log beside the wallet's files" };
 /// What may be typed.
 #[rustfmt::skip]
-const HELP: &str = "  balance    what the wallet holds
-  address    where others pay this wallet
-  pay        send NLZ to an address
-  sent       payments made
-  received   payments received
-  lock       seal the words with a passphrase
-  help       this list
-  quit       stop the node and close
-A word or its first letter, then Enter.";
+const HELP: &str = "  balance      what the wallet holds, private and public
+  address      where others pay this wallet privately
+  pay          send NLZ privately to an address
+  transparent  this wallet's public address, for payments in the open
+  unshield     send NLZ in the open to a public address
+  hide         shield: move the public coins into private notes
+  sent         payments made
+  received     payments received
+  lock         seal the words with a passphrase
+  quit         stop the node and close
+A word or its first letter, then Enter; anything else shows this list.";
 
 fn main() -> io::Result<()> {
     let mut args = std::env::args().skip(1);
@@ -86,9 +88,10 @@ fn main() -> io::Result<()> {
     loop {
         let typed = asked(&format!("\n{cyan}[wallet]:{off} "))?.to_lowercase();
         // A word or its first letter.
-        let command = ["balance", "address", "pay", "sent", "received", "lock", "quit"]
-            .into_iter()
-            .find(|word| !typed.is_empty() && (typed == *word || typed == word[..1]));
+        let command =
+            ["balance", "address", "pay", "transparent", "unshield", "hide", "sent", "received", "lock", "quit"]
+                .into_iter()
+                .find(|word| !typed.is_empty() && (typed == *word || typed == word[..1]));
         let shown = match command.map_or("", |word| &word[..1]) {
             "b" => wallet(&["balance", &store, node_at], Some(given(&words, &mut passphrase)?)),
             "a" => fs::read_to_string(&address).map(|text| format!("{text}it is in the file {}", address.display())),
@@ -98,6 +101,18 @@ fn main() -> io::Result<()> {
                 let (amount, memo) = (asked("NLZ to pay: ")?, asked("a note to them, or nothing: ")?);
                 let words = given(&words, &mut passphrase)?;
                 proving(|| wallet(&["pay", &store, node_at, to, &amount, &memo], Some(words)))
+            }
+            "t" => wallet(&["public-address", "0"], Some(given(&words, &mut passphrase)?)),
+            "u" => {
+                let their = asked("their public address, or the file it is in: ")?;
+                let to = if Path::new(&their).is_file() { &their } else { fs::write(&to, &their).map(|()| &to)? };
+                let amount = asked("NLZ to pay in the open: ")?;
+                let words = given(&words, &mut passphrase)?;
+                proving(|| wallet(&["unshield", &store, node_at, to, &amount], Some(words)))
+            }
+            "h" => {
+                let words = given(&words, &mut passphrase)?;
+                proving(|| wallet(&["shield", &store, node_at], Some(words)))
             }
             "s" => wallet(&["sent", &store, node_at], Some(given(&words, &mut passphrase)?)),
             "r" => wallet(&["received", &store, node_at], Some(given(&words, &mut passphrase)?)),

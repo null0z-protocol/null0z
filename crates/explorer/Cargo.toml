@@ -16,8 +16,12 @@ public-test-network = ["chain/public-test-network", "tx/public-test-network"]
 [dependencies]
 getrandom = "=0.4.3" # the operating system's randomness, for the link's key exchange
 chain = { version = "0.1.0", path = "../chain" }
+coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
 link = { version = "0.1.0", path = "../link" }
 peer = { version = "0.1.0", path = "../peer" }
 state = { version = "0.1.0", path = "../state" }
 tx = { version = "0.1.0", path = "../tx" }
+
+[dev-dependencies]
+wallet = { version = "0.1.0", path = "../wallet" } # its address text, which the reader writes the same way

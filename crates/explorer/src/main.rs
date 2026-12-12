@@ -12,7 +12,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use chain::Header;
-use hash::Digest;
+use hash::{Digest, Tag, hash};
 use link::{Open, Seal};
 use peer::Message;
 use state::Block;
@@ -124,19 +124,25 @@ impl Link {
 /// The block as JSON: what anyone may know of it. A shielded transaction shows how many notes it spends and
 /// makes, its fee and its transparent part, and no more is on the chain. Amounts are in the smallest unit; the
 /// nonce is text, since it need not fit the numbers of JSON's readers. `bytes` counts each proof as its hash.
-/// `merged` says a Monero block carries the work; `protocol` is the one the node it came from runs.
+/// `merged` says a Monero block carries the work; `protocol` is the one the node it came from runs. `treasury` is
+/// the coin every node makes for the treasury at this height, which no transaction carries (`coinbase::treasury`),
+/// and `treasury_to` its address as text.
 fn json(block: &Block, id: &Digest, protocol: u32) -> String {
     let Header { version, height, prev, time, difficulty, nonce, aux, .. } = &block.header;
     let merged = !aux.is_empty();
+    let (coin, share) =
+        coinbase::treasury(*height).map_or((String::new(), 0), |((id, _), coin)| (hex(&id), coin.value));
     let reward: u64 = block.coinbase.rewards.iter().map(|reward| reward.value).sum();
     let fees: u64 = block.txs.iter().map(|tx| tx.fee).sum();
     let mut out = format!(
         "{{\"height\":{height},\"id\":\"{}\",\"prev\":\"{}\",\"time\":{time},\"difficulty\":{difficulty},\
          \"nonce\":\"{nonce}\",\"version\":{version},\"bytes\":{},\"reward\":{reward},\"fees\":{fees},\
-         \"merged\":{merged},\"protocol\":{protocol},\"txs\":[",
+         \"merged\":{merged},\"protocol\":{protocol},\"treasury\":{share},\"treasury_coin\":\"{coin}\",\
+         \"treasury_to\":\"{}\",\"txs\":[",
         hex(id),
         hex(prev),
         block.encode().len(),
+        t_text(&coinbase::TREASURY),
     );
     for (at, tx) in block.txs.iter().enumerate() {
         let spent: Vec<String> = tx
@@ -158,6 +164,13 @@ fn json(block: &Block, id: &Digest, protocol: u32) -> String {
         );
     }
     out + "]}\n"
+}
+
+/// A transparent address as the wallet writes it: `t`, the address and a four-byte checksum over the network, in
+/// hex (`wallet::t_text`, which this reader does not link for one line).
+fn t_text(t_addr: &[u8]) -> String {
+    let check = hash(Tag::Check, &[tx::NETWORK, t_addr]);
+    format!("t{}{}", hex(t_addr), hex(&check[..4]))
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -193,6 +206,11 @@ fn kept(to: &Path) -> Vec<(u64, Digest)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_treasury_is_written_as_the_wallet_writes_it() {
+        assert_eq!(t_text(&coinbase::TREASURY), wallet::t_text(&coinbase::TREASURY));
+    }
 
     fn header(height: u64, prev: Digest) -> Header {
         Header { version: 1, height, prev, time: 0, difficulty: 1, tree: [0; 64], txs: [0; 64], nonce: 0, aux: vec![] }

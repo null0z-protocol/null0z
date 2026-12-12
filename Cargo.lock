@@ -437,12 +437,14 @@ name = "explorer"
 version = "0.1.0"
 dependencies = [
  "chain",
+ "coinbase",
  "getrandom",
  "hash",
  "link",
  "peer",
  "state",
  "tx",
+ "wallet",
 ]
 
 [[package]]

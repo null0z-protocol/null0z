@@ -45,10 +45,13 @@ const NODE: usize = 18;
 /// merged block's RandomX key must be one Monero's schedule allows, from `chain::KEYS_FROM`. 3: links padded
 /// (`link::Seal::pad`) and quiet ones covered, toward peers from `PADS` on. 4: difficulty by ASERT, falling
 /// within a long wait, and block times at most two targets ahead, from `chain::ASERT_FROM`. 5: packets that ask
-/// for an answer (`Ask`, `Back`), by which a wallet reads the chain through three relays.
-pub const PROTOCOL: u32 = 5;
+/// for an answer (`Ask`, `Back`), by which a wallet reads the chain through three relays. 6: a new key on each
+/// side of a link every 65,536 messages or GiB (`link::Seal::steps`), toward peers from `STEPS` on.
+pub const PROTOCOL: u32 = 6;
 /// The first protocol whose nodes read padded messages.
 pub const PADS: u32 = 3;
+/// The first protocol whose nodes read a link's new keys.
+pub const STEPS: u32 = 6;
 /// The oldest protocol this node still speaks.
 pub const OLDEST: u32 = 1;
 

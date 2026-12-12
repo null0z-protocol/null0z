@@ -13,6 +13,11 @@
 //! sealed with its length in front and zeros after, to a size of 512 bytes times a power of two up to 1 MiB and a
 //! whole number of MiB above, so that the lengths a watcher sees say little more than small, a transaction or a
 //! block. A padded message's length has its top bit set, which no unpadded one can have; every end reads both.
+//!
+//! A new key each way (2026-12-12, protocol 6): a sender that knows the other end reads it ([`Seal::steps`])
+//! takes the next key every `STEP` messages or `STEP_BYTES` bytes, the hash of the one before, and marks the
+//! first message under it by the length's second bit. The key before is forgotten, so what is read from a node's
+//! memory later opens only what was sent since the last step.
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
@@ -31,21 +36,28 @@ const KEM: usize = 1568;
 const SEAL: usize = 16;
 /// The bit of a sealed length that says the message is padded.
 const PADDED: u32 = 1 << 31;
+/// The bit of a sealed length that says the message is the first under the next key.
+const STEPPED: u32 = 1 << 30;
+/// Messages, and bytes, a key seals before a sender that steps takes the next. Provisional.
+const STEP: u64 = 1 << 16;
+const STEP_BYTES: u64 = 1 << 30;
 /// The smallest padded message.
 const CELL: usize = 512;
 /// The size from which padding goes by whole MiB.
 const LARGE: usize = 1 << 20;
 
-/// The sending half of a link, and whether it pads.
-pub struct Seal(Half, Digest, bool);
+/// The sending half of a link, its name, whether it pads and whether it steps to new keys.
+pub struct Seal(Half, Digest, bool, bool);
 
 /// The receiving half of a link.
 pub struct Open(Half);
 
-/// One direction's key and how many messages have used it.
+/// One direction's key, and how many messages and bytes it has sealed.
 struct Half {
+    key: Zeroizing<[u8; 32]>,
     cipher: Aes256Gcm,
     count: u64,
+    bytes: u64,
 }
 
 /// Opens a link as the side that connected. `randomness` must be fresh and secret.
@@ -60,7 +72,7 @@ pub fn connect(stream: &mut (impl Read + Write), randomness: [u8; 64]) -> io::Re
     stream.read_exact(&mut sealed)?;
     let secret = Zeroizing::new(mlkem1024::decapsulate(pair.private_key(), &MlKem1024Ciphertext::from(sealed)));
     let (ours, theirs) = halves(&secret, pair.public_key().as_slice(), &sealed);
-    Ok((Seal(ours, hash(Tag::Name, &[pair.public_key().as_slice(), &sealed]), false), Open(theirs)))
+    Ok((Seal(ours, hash(Tag::Name, &[pair.public_key().as_slice(), &sealed]), false, false), Open(theirs)))
 }
 
 /// Opens a link as the side that was connected to. `randomness` must be fresh and secret.
@@ -79,7 +91,7 @@ pub fn accept(stream: &mut (impl Read + Write), randomness: [u8; 32]) -> io::Res
     stream.write_all(sealed.as_slice())?;
     stream.flush()?;
     let (theirs, ours) = halves(&secret, &key, sealed.as_slice());
-    Ok((Seal(ours, hash(Tag::Name, &[&key, sealed.as_slice()]), false), Open(theirs)))
+    Ok((Seal(ours, hash(Tag::Name, &[&key, sealed.as_slice()]), false, false), Open(theirs)))
 }
 
 impl Seal {
@@ -93,6 +105,11 @@ impl Seal {
     /// Pads every message from here on: for an end known to read padded messages.
     pub fn pad(&mut self) {
         self.2 = true;
+    }
+
+    /// Takes a new key each `STEP` messages or `STEP_BYTES` bytes from here on: for an end known to read them.
+    pub fn steps(&mut self) {
+        self.3 = true;
     }
 
     /// Whether this end pads.
@@ -109,6 +126,10 @@ impl Seal {
         if message.len() > MOST {
             return Err(ErrorKind::InvalidInput.into());
         }
+        let stepped = self.3 && (self.0.count >= STEP || self.0.bytes >= STEP_BYTES);
+        if stepped {
+            self.0.step();
+        }
         let nonce = self.0.nonce();
         let padded = self.2.then(|| {
             let mut padded = Zeroizing::new(u32::try_from(message.len()).unwrap_or(0).to_le_bytes().to_vec());
@@ -119,8 +140,10 @@ impl Seal {
         });
         let plain = padded.as_deref().map_or(message, |padded| &padded[..]);
         let sealed = self.0.cipher.encrypt(&nonce, plain).map_err(|_| ErrorKind::InvalidInput)?;
+        self.0.bytes += sealed.len() as u64;
         let len = u32::try_from(sealed.len()).map_err(|_| ErrorKind::InvalidInput)?;
-        to.write_all(&(len | if self.2 { PADDED } else { 0 }).to_le_bytes())?;
+        let marks = if self.2 { PADDED } else { 0 } | if stepped { STEPPED } else { 0 };
+        to.write_all(&(len | marks).to_le_bytes())?;
         to.write_all(&sealed)?;
         to.flush()
     }
@@ -134,7 +157,8 @@ impl Open {
     pub fn receive(&mut self, from: &mut impl Read) -> io::Result<Vec<u8>> {
         let mut len = [0; 4];
         from.read_exact(&mut len)?;
-        let (len, padded) = (u32::from_le_bytes(len) & !PADDED, u32::from_le_bytes(len) & PADDED != 0);
+        let len = u32::from_le_bytes(len);
+        let (padded, stepped, len) = (len & PADDED != 0, len & STEPPED != 0, len & !(PADDED | STEPPED));
         let len = u64::from(len);
         if len > (if padded { size(MOST + 4) } else { MOST } + SEAL) as u64 {
             return Err(ErrorKind::InvalidData.into());
@@ -143,6 +167,9 @@ impl Open {
         let mut sealed = vec![];
         if from.take(len).read_to_end(&mut sealed)? as u64 != len {
             return Err(ErrorKind::UnexpectedEof.into());
+        }
+        if stepped {
+            self.0.step();
         }
         let nonce = self.0.nonce();
         let plain = self.0.cipher.decrypt(&nonce, &sealed[..]).map_err(|_| ErrorKind::InvalidData)?;
@@ -162,6 +189,17 @@ fn size(len: usize) -> usize {
 }
 
 impl Half {
+    fn new(key: &[u8]) -> Self {
+        let key: Zeroizing<[u8; 32]> = Zeroizing::new(key.try_into().expect("32 bytes is an AES-256 key"));
+        let cipher = Aes256Gcm::new_from_slice(&*key).expect("32 bytes is an AES-256 key");
+        Half { key, cipher, count: 0, bytes: 0 }
+    }
+
+    /// The next key, the hash of this one, which is forgotten; its count starts again.
+    fn step(&mut self) {
+        *self = Half::new(&Zeroizing::new(hash(Tag::Link, &[&*self.key, b"step"]))[..32]);
+    }
+
     /// The nonce for the next message: the count of those before it, never used twice under one key.
     fn nonce(&mut self) -> Nonce<Aes256Gcm> {
         let nonce = [&[0; 4][..], &self.count.to_le_bytes()].concat();
@@ -173,11 +211,7 @@ impl Half {
 /// The two directions' keys, the connecting side's sending key first.
 fn halves(secret: &[u8; 32], key: &[u8], sealed: &[u8]) -> (Half, Half) {
     let keys = Zeroizing::new(hash(Tag::Link, &[secret, key, sealed]));
-    let half = |key: &[u8]| {
-        let cipher = Aes256Gcm::new_from_slice(key).expect("32 bytes is an AES-256 key");
-        Half { cipher, count: 0 }
-    };
-    (half(&keys[..32]), half(&keys[32..]))
+    (Half::new(&keys[..32]), Half::new(&keys[32..]))
 }
 
 /// How long a proxy has to answer: Tor builds a circuit first, which takes seconds and sometimes a minute.
@@ -258,6 +292,32 @@ mod tests {
 
     fn opened(open: &mut Open, wire: &[u8]) -> Result<Vec<u8>, ErrorKind> {
         open.receive(&mut &wire[..]).map_err(|e| e.kind())
+    }
+
+    #[test]
+    fn a_sender_that_steps_takes_a_new_key_and_the_old_one_no_longer_opens() {
+        let ((mut seal, _), (_, mut their_open)) = link();
+        seal.steps();
+        let mut before = None;
+        for n in 0..=STEP {
+            let wire = sealed(&mut seal, b"m");
+            if n == STEP - 1 {
+                before = Some(their_open.0.key.clone());
+            }
+            assert_eq!(wire[3] & 0x40 != 0, n == STEP, "the first message under the next key is marked");
+            assert_eq!(opened(&mut their_open, &wire).unwrap(), b"m");
+        }
+        assert!(before.is_some_and(|before| *before != *their_open.0.key), "the key moved on");
+        // A message marked with no step taken, or a step not marked, does not open.
+        let (mut wire, next) = (sealed(&mut seal, b"m"), sealed(&mut seal, b"m"));
+        wire[3] |= 0x40;
+        assert!(opened(&mut their_open, &wire).is_err());
+        let ((mut seal, _), (_, mut their_open)) = link();
+        seal.steps();
+        seal.0.count = STEP;
+        let mut wire = sealed(&mut seal, b"m");
+        wire[3] &= !0x40;
+        assert!(opened(&mut their_open, &wire).is_err() && next.len() == wire.len());
     }
 
     #[test]

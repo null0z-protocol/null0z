@@ -1171,6 +1171,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 && self.versioned(at, name, protocol)?
             {
                 seal.pad();
+                if protocol >= peer::STEPS {
+                    seal.steps();
+                }
             }
             lock(&self.who).push((at, name));
         }
@@ -1217,7 +1220,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             && self.versioned(at, keys::node_name(key), *protocol)?
             && let Some((_, link)) = lock(&self.peers).iter().find(|(peer, _)| *peer == at)
         {
-            lock(link).0.pad();
+            let seal = &mut lock(link).0;
+            seal.pad();
+            if *protocol >= peer::STEPS {
+                seal.steps();
+            }
         }
         match message {
             Message::Am(..) | Message::Relay(..) | Message::Relays(..) | Message::GetRelays => {

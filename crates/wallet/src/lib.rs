@@ -855,7 +855,12 @@ impl<S: Read + Write> Node<S> {
             Message::GetHeaders(_) => self.seal.send(&mut self.stream, &Message::Headers(vec![]).encode())?,
             // A node that reads padded messages gets them: what the wallet sends, a payment above all, shows only
             // its size class.
-            Message::Am(_, _, protocol) if protocol >= peer::PADS => self.seal.pad(),
+            Message::Am(_, _, protocol) if protocol >= peer::PADS => {
+                self.seal.pad();
+                if protocol >= peer::STEPS {
+                    self.seal.steps();
+                }
+            }
             answer => return Ok(Some(answer)),
         }
         Ok(None)

@@ -181,7 +181,7 @@ And for the whole transaction:
 - Standard shapes only: 2 inputs and 2 outputs, 4 and 4, or 16 and 16 (provisional, set with benchmarks), padded
   with dummy inputs and zero-value outputs, so the shape says little.
 - Standard fee steps by transaction size, so a 16-output transaction pays for the scanning it costs every wallet.
-  The steps are a relay rule: 10,000 units for 2 outputs, 20,000 for 4, 80,000 for 16 (provisional). A proof is
+  The steps are a relay rule: 1,000 units for 2 outputs, 2,000 for 4, 8,000 for 16 (the owner's number, 2026-12-12). A proof is
   about 1 MB at every shape, so the steps follow the outputs, not the bytes. Wallets pay exactly the step, so the
   fee tells nothing about the wallet.
 
@@ -1067,8 +1067,14 @@ point). Provisional. What can be traced depends on where the fault was:
       the chain; relays, who carry traffic and are paid for it without mining; and users, who pay for
       privacy that still holds against a quantum computer. Tor has the last and neither of the others: its
       relays are volunteers.
-    - **How a relay is paid: by the network, by the period (the owner's direction, 2026-12-10; proposed,
-      provisional, not built).** Using the network costs a user no coins: people do not pay to go online,
+    - **How a relay is paid: by the network, by the period (the owner's direction, 2026-12-10; the pool and an
+      equal pay built 2026-12-12, protocol 7, provisional; the checks not built).** Built: each block sets aside
+      `money::relay_share` out of the miner's reward into the pool, a balance in the state
+      (`state::State::relay_pool`); at the end of each period (`money::WEEK`: 2,016 blocks, 360 on the public test
+      network) `coinbase::relay_pay` pays each relay registered as the block comes the same amount, `RELAY_PAY`
+      (0.7 coins) or an equal part of the pool if it holds less, as a transparent coin at its bond's owner
+      address that no transaction made, as the treasury's is. Every relay counts as up the whole period until the
+      checks below are built, and the pay is not yet held for four weeks. Using the network costs a user no coins: people do not pay to go online,
       and a network that charges stays small, which is the one thing an anonymity network cannot afford.
       Relays are paid out of the block reward, a share of each block set aside as the treasury's is, and
       paid once a period, a week say, to the relays registered on the chain. Nothing is paid as traffic
@@ -1110,7 +1116,8 @@ point). Provisional. What can be traced depends on where the fault was:
           into many relays gains nothing but the cost of running them.
         - *Freed after four weeks.* Each week's pay is credited at the week's end and comes free four weeks
           later, so a relay always has its last four weeks of pay (2.8 NLZ at most) locked with its bond.
-        - *How many relays the pay is for: the number the payments need.* The chain counts the payments
+        - *How many relays the pay is for (2026-12-11; replaced 2026-12-12: every relay is paid in full up to
+          the 0.5% limit, below, and `need` is a figure reported, not a rule).* The chain counts the payments
           of the last four weeks, so a week's need is
           `need = max(10, ceil(2 × 3 × payments a day × 400 kB / 15 GB))`:
           each payment is a packet of about 400 kB (a 2-in, 2-out transaction with its proof) that three
@@ -1122,10 +1129,12 @@ point). Provisional. What can be traced depends on where the fault was:
           pays at most `2 × need × 0.7` NLZ a week: up to twice the need, every relay gets the full 0.7;
           beyond that the week's amount is split evenly. Relays are never turned away; what is not paid
           stays in the pool.
-        - *The pool takes only what the pay needs (the owner, 2026-12-11: very minimal).* Each block sets
-          aside a 2,016th of the week's pay, `min(relays, 2 × need) × 0.7 / 2016` NLZ, and never more than
-          0.5% of its subsidy; the rest is the miner's. Ten relays take 7 NLZ a week, 0.0035 NLZ a block,
-          0.014% of the subsidy.
+        - *The pool takes what the relays' pay needs, up to 0.5% (the owner's decision, 2026-12-12, in place
+          of `2 × need`).* Each block sets aside `min(relays × 0.7 / 2016, 0.5% of its subsidy)` NLZ; the rest
+          is the miner's. Every working relay is paid the full 0.7 until that limit, which at 25 NLZ a block is
+          360 relays (252 NLZ a week); only beyond it is a week's amount split evenly. Ten relays take 7 NLZ a
+          week, 0.0035 NLZ a block, 0.014% of the subsidy; a hundred take 70 NLZ a week, 0.14%. Privacy grows
+          with the number of relays, and with fees at 0.00001 the pay is what makes a relay worth running.
       - **Up, down and what is lost (2026-12-11, provisional; in place of losing everything for a day down).**
         - *Pay follows the checks passed in the week.* 90% or more of a relay's checks passed: the full
           `p`. Between 50% and 90%: `p` in proportion. Under 50%: nothing that week, and the unpaid amount
@@ -1272,7 +1281,8 @@ point). Provisional. What can be traced depends on where the fault was:
   unanswered for 600 seconds is dropped. Both provisional. A peer that says nothing at all is dropped as before.
 - The waiting transactions (`crates/mempool`), checked cheapest rule first. The stamp: a nonce that gives
   `hash(stamp, hash(stamp, transaction bytes), nonce)` 20 leading zero bits, over the proof too, so one stamp
-  cannot carry many forged proofs. The fee floor: 10,000 units (0.0001 coin) for 2 outputs, twice that for 4,
+  cannot carry many forged proofs. The fee floor: 1,000 units (0.00001 coin; the owner's number, 2026-12-12, for
+  miners and relays alike) for 2 outputs, twice that for 4,
   eight times for 16, and the 2-output floor for a transaction with nothing shielded. Of two transactions that
   spend the same thing the first seen stays; there is no replacing by fee. A node holds ten blocks' worth, and
   when full drops the transactions paying least per byte for one paying more. A block template takes the best
@@ -1508,6 +1518,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-11 | Protocol 3: link padding to size classes and random cover messages between nodes that read them | The review's seventh item; the lengths on a link showed what was said |
 | 2026-12-12 | Protocol 6: each side of a link takes a new key, the hash of the last, every 65,536 messages or GiB, the first message under it marked in its length; toward peers from protocol 6 (provisional) | A key read from a node's memory then opens only what was sent since the last step |
 | 2026-12-12 | Addresses as text: network prefix, 8-byte checksum, jumbled (provisional) | Lookalike addresses cost a search over whole addresses; the network shows at a glance |
+| 2026-12-12 | Protocol 7: the relays' pool and pay built. Each block sets aside `min(relays × RELAY_PAY / WEEK, 0.5% of the subsidy)` from the miner's reward into a balance in the state; each period's end pays every relay registered as the block comes `RELAY_PAY` (0.7 coins) or an equal part of the pool, at its bond's owner address, as a coin no transaction made. The fee floor is 0.00001 coin (`tx::STEP` 1,000). Nodes speak no protocol older than 7, and the public test network starts again from its first block. | The owner's decisions of the day: relays paid in full up to the 0.5% limit (360 relays at 25 coins a block), and the fee at 0.00001 for miners and relays. A consensus change, hence the new chain. Every relay counts as up until the checks are built; the pay is not held four weeks yet; the numbers are provisional. |
 | 2026-12-11 | Protocol 2: a merged header's RandomX key must be its Monero epoch's, a new one only with a later epoch and as fast as time allows, from height 400 on the public test network (numbers provisional) | A review of the day ranked it second: without it a stranger could make a node build a RandomX machine, 0.31 s, for every header it sends. The first rule change made by a height set ahead, as the versions rule has it |
 | 2026-12-11 | A protocol number in each node's first message; links to nodes older than `OLDEST` end with a plain message on both ends; rule changes at a height set ahead; mining stops after 10 minutes without a peer when peers were named (the owner's word on the split of that day: "This feels like a bad design and needs a fix"; numbers provisional) | Updating one node split the public test network: an old node read the new messages as bad data and dropped the link every 10 seconds without saying why, and mined on alone |
 | 2026-12-11 | Merge mining with Monero turned on, from the first block, in `P2Pool`'s layout of chains under one tag, with `P2Pool`'s three calls in the node (the owner's word: "That needs to be finished"; the layout, the limits and the activation provisional) | `P2Pool` is how most Monero CPU miners mine; a chain it can merge-mine needs no pool of its own. A height to turn it on would wait for no one: nodes from before refuse merged headers either way, so every node is updated at once |

@@ -2,7 +2,7 @@
 //!
 //! The bytes are the node's own, not a peer's: decoding checks that they parse and that none are left over, not
 //! that the state is one a chain could reach. Every list is its length as a `u64`, then its items. The registered
-//! relays come last, and bytes saved before relays were registered read as none.
+//! relays and the relays' pool come last.
 
 use super::{Registered, State, Undo};
 use hash::Digest;
@@ -24,6 +24,7 @@ impl State {
         list(&mut b, &self.history, pair);
         list(&mut b, &self.unspent, coin);
         list(&mut b, &self.relays, relay);
+        b.extend(self.relay_pool.to_le_bytes());
         b
     }
 
@@ -41,7 +42,8 @@ impl State {
             maturing: listed(b, read_matured)?,
             history: listed(b, read_pair)?,
             unspent: listed(b, read_coin)?,
-            relays: if b.is_empty() { std::collections::HashMap::new() } else { listed(b, read_relay)? },
+            relays: listed(b, read_relay)?,
+            relay_pool: number(b)?,
         };
         b.is_empty().then_some(state)
     }
@@ -60,6 +62,7 @@ impl Undo {
         list(&mut b, &self.t_made, point);
         list(&mut b, self.r_spent.iter().map(|(at, of)| (at, of)), relay);
         list(&mut b, &self.r_made, point);
+        b.extend(self.relay_pool.to_le_bytes());
         b
     }
 
@@ -77,8 +80,9 @@ impl Undo {
             spent: listed(b, read_digest)?,
             t_spent: listed(b, read_coin)?,
             t_made: listed(b, read_point)?,
-            r_spent: if b.is_empty() { vec![] } else { listed(b, read_relay)? },
-            r_made: if b.is_empty() { vec![] } else { listed(b, read_point)? },
+            r_spent: listed(b, read_relay)?,
+            r_made: listed(b, read_point)?,
+            relay_pool: number(b)?,
         };
         b.is_empty().then_some(undo)
     }
@@ -121,13 +125,13 @@ fn coin(b: &mut Vec<u8>, (at, (value, t_addr)): (&(Digest, u32), &(u64, TAddr)))
     b.extend([&value.to_le_bytes()[..], t_addr].concat());
 }
 
-fn relay(b: &mut Vec<u8>, (at, (name, until)): (&(Digest, u32), &Registered)) {
+fn relay(b: &mut Vec<u8>, (at, (name, until, owner)): (&(Digest, u32), &Registered)) {
     point(b, at);
-    b.extend([&name[..], &until.to_le_bytes()].concat());
+    b.extend([&name[..], &until.to_le_bytes(), owner].concat());
 }
 
 fn read_relay(b: &mut &[u8]) -> Option<((Digest, u32), Registered)> {
-    Some((read_point(b)?, (*take(b)?, number(b)?)))
+    Some((read_point(b)?, (*take(b)?, number(b)?, *take(b)?)))
 }
 
 fn number(b: &mut &[u8]) -> Option<u64> {

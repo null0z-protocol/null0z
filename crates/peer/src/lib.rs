@@ -46,14 +46,17 @@ const NODE: usize = 18;
 /// (`link::Seal::pad`) and quiet ones covered, toward peers from `PADS` on. 4: difficulty by ASERT, falling
 /// within a long wait, and block times at most two targets ahead, from `chain::ASERT_FROM`. 5: packets that ask
 /// for an answer (`Ask`, `Back`), by which a wallet reads the chain through three relays. 6: a new key on each
-/// side of a link every 65,536 messages or GiB (`link::Seal::steps`), toward peers from `STEPS` on.
-pub const PROTOCOL: u32 = 6;
+/// side of a link every 65,536 messages or GiB (`link::Seal::steps`), toward peers from `STEPS` on. 7: the relays'
+/// pool, a share of each block set aside and paid to the registered relays at each period's end
+/// (`coinbase::relay_pay`), and the fee floor at 0.00001 coin; the public test network started again from its first
+/// block with it.
+pub const PROTOCOL: u32 = 7;
 /// The first protocol whose nodes read padded messages.
 pub const PADS: u32 = 3;
 /// The first protocol whose nodes read a link's new keys.
 pub const STEPS: u32 = 6;
-/// The oldest protocol this node still speaks.
-pub const OLDEST: u32 = 1;
+/// The oldest protocol this node still speaks: 7, as a node from before keeps a chain its rules no longer take.
+pub const OLDEST: u32 = 7;
 
 /// Bytes of a node's identity key, an ML-DSA-87 key.
 pub const AM_KEY: usize = 2592;

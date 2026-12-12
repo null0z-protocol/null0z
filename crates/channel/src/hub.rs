@@ -656,7 +656,7 @@ mod tests {
         assert_eq!(refused(&mut hub, soon), Some(Refused::Height), "no time for the one paid to claim");
         let late = hold(&hub, &alice, from, 0, 51_000, HEIGHT + 2_000, 7);
         assert_eq!(refused(&mut hub, late), Some(Refused::Height), "past the channel's own end");
-        let small = hold(&hub, &alice, from, 0, 11_000, HEIGHT + HOLD, 7);
+        let small = hold(&hub, &alice, from, 0, 1_500, HEIGHT + HOLD, 7);
         assert_eq!(refused(&mut hub, small), Some(Refused::Amount), "what is passed on must pay its own claim");
         assert!(hub.passing.is_empty() && hub.ins[&from].last.is_none() && hub.outs[&to].last.is_none());
         let good = good(&hub);

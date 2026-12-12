@@ -35,6 +35,27 @@ pub const TERM: u64 = if cfg!(feature = "test-network") {
     8_640
 };
 
+/// The most a registered relay is paid a pay period: 0.7 coins (spec: "How a relay is paid"; the owner's number,
+/// provisional).
+pub const RELAY_PAY: u64 = 7 * COIN / 10;
+/// Blocks in a relay's pay period: a week, 2,016; six hours on the public test network, 20 blocks on the test
+/// network, so a payout is seen soon. Provisional.
+pub const WEEK: u64 = if cfg!(feature = "test-network") {
+    20
+} else if cfg!(feature = "public-test-network") {
+    360
+} else {
+    2_016
+};
+
+/// What block `height` sets aside for the relays while `relays` are registered: a period's pay for each, spread
+/// over the period, and never more than 0.5% of the subsidy (the owner's decision, 2026-12-12: every relay is paid
+/// in full up to that limit, 360 relays at 25 coins a block). It comes out of the miner's reward.
+#[must_use]
+pub fn relay_share(height: u64, relays: u64) -> u64 {
+    (relays.saturating_mul(RELAY_PAY) / WEEK).min(subsidy(height) / 200)
+}
+
 /// The treasury's share of a subsidy, in parts of `PER`: 6.9%.
 const SHARE: u64 = 69;
 /// What `SHARE` is out of.

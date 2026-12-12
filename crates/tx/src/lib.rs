@@ -33,8 +33,9 @@ pub const NETWORK: &[u8] =
 
 /// The only (inputs, outputs) shapes allowed, padded with dummies, so a shape says little. Provisional: benchmarks.
 pub const SHAPES: [(usize, usize); 3] = [(2, 2), (4, 4), (16, 16)];
-/// The fee floor of the smallest shielded shape, in the smallest units (a relay rule, provisional).
-pub const STEP: u64 = 10_000;
+/// The fee floor of the smallest shielded shape, in the smallest units: 0.00001 coin (a relay rule; the owner's
+/// number, 2026-12-12).
+pub const STEP: u64 = 1_000;
 
 /// The least fee relayed for a transaction with `outputs` shielded outputs: a step for 2, 2 for 4, 8 for 16, since
 /// every wallet scans every output and a proof is about as large at any shape. A transaction with nothing shielded

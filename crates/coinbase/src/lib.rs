@@ -13,7 +13,7 @@
 //! ML-KEM ciphertext 1,568 | sealed note 704) each.
 
 use hash::{Digest, Tag, hash};
-use keys::Address;
+use keys::{Address, TAddr};
 use note::{Note, Output};
 use tx::TOutput;
 
@@ -105,12 +105,12 @@ pub fn pay(height: u64, to: &[(Address, u64)], randomness: [u8; 32]) -> Coinbase
     Coinbase { height, rewards }
 }
 
-/// Whether `coinbase` is valid in a block whose transactions pay `fees`: it pays exactly the miner's part of the
-/// subsidy (`money::reward`) plus the fees, both commitments of every output open to its public value and the height's
+/// Whether `coinbase` is valid in a block whose transactions pay `fees`, mined while `relays` relays are registered:
+/// it pays exactly the miner's part of the subsidy (`money::reward`, less `money::relay_share`) plus the fees, both commitments of every output open to its public value and the height's
 /// `rho`, every sealed note has the standard size, and there are at most `OUTPUTS` outputs.
 #[must_use]
-pub fn valid(coinbase: &Coinbase, fees: u64) -> bool {
-    let due = money::reward(coinbase.height).checked_add(fees);
+pub fn valid(coinbase: &Coinbase, fees: u64, relays: u64) -> bool {
+    let due = mined(coinbase.height, relays).checked_add(fees);
     let paid = coinbase.rewards.iter().try_fold(0u64, |sum, reward| sum.checked_add(reward.value));
     let opens = coinbase.rewards.iter().zip(0u32..).all(|(reward, index)| {
         let rho = rho(coinbase.height, index);
@@ -119,6 +119,36 @@ pub fn valid(coinbase: &Coinbase, fees: u64) -> bool {
             && reward.output.sealed.len() == note::SEALED
     });
     coinbase.rewards.len() <= OUTPUTS && due.is_some() && paid == due && opens
+}
+
+/// A transparent coin no transaction made, as an input names it and as it is.
+pub type Made = ((Digest, u32), TOutput);
+
+/// What the miner of block `height` is paid of its subsidy while `relays` relays are registered: the reward less
+/// what is set aside for the relays.
+#[must_use]
+pub fn mined(height: u64, relays: u64) -> u64 {
+    money::reward(height) - money::relay_share(height, relays)
+}
+
+/// The relays' pay at block `height` out of `pool`, the coins set aside for them (spec: "How a relay is paid"): at
+/// the end of each period (`money::WEEK`) each relay registered, by its bond and the bond's owner in `bonds`, is paid
+/// `money::RELAY_PAY`, or an equal part of the pool if it holds less, at its bond's owner address. Like the
+/// treasury's, each coin is made by no transaction: its id is a hash of the height and the bond. Every relay counts
+/// as up the whole period until the checks are built (provisional). Returns the coins and what the pool keeps.
+#[must_use]
+pub fn relay_pay(height: u64, pool: u64, bonds: &[((Digest, u32), TAddr)]) -> (Vec<Made>, u64) {
+    let relays = bonds.len() as u64;
+    let each =
+        if height > 0 && height.is_multiple_of(money::WEEK) { (pool / relays.max(1)).min(money::RELAY_PAY) } else { 0 };
+    if each == 0 {
+        return (vec![], pool);
+    }
+    let coin = |((tx, index), owner): &((Digest, u32), TAddr)| {
+        let id = hash(Tag::RelayPay, &[&height.to_le_bytes(), tx, &index.to_le_bytes()]);
+        ((id, 0), TOutput { value: each, t_addr: *owner })
+    };
+    (bonds.iter().map(coin).collect(), pool - each * relays)
 }
 
 /// The treasury's coin of block `height`, if the block has one: the transaction id and index a transparent input
@@ -158,16 +188,18 @@ mod tests {
     #[test]
     fn exact_pay_is_valid() {
         let fees = 3_000;
-        assert!(valid(&pay(HEIGHT, &[(miner(), subsidy(HEIGHT) + fees)], [1; 32]), fees));
+        assert!(valid(&pay(HEIGHT, &[(miner(), subsidy(HEIGHT) + fees)], [1; 32]), fees, 0));
         let half = subsidy(HEIGHT) / 2;
         let split = [(miner(), half), (keys::address(&MINER, 1), subsidy(HEIGHT) - half + fees)];
-        assert!(valid(&pay(HEIGHT, &split, [1; 32]), fees));
+        assert!(valid(&pay(HEIGHT, &split, [1; 32]), fees, 0));
+        let less = mined(HEIGHT, 10);
+        assert!(less < subsidy(HEIGHT) && valid(&pay(HEIGHT, &[(miner(), less + fees)], [1; 32]), fees, 10), "relays");
     }
 
     #[test]
     fn over_or_under_pay_is_not() {
-        assert!(!valid(&pay(HEIGHT, &[(miner(), subsidy(HEIGHT) + 1)], [1; 32]), 0));
-        assert!(!valid(&pay(HEIGHT, &[(miner(), subsidy(HEIGHT) - 1)], [1; 32]), 0));
+        assert!(!valid(&pay(HEIGHT, &[(miner(), subsidy(HEIGHT) + 1)], [1; 32]), 0, 0));
+        assert!(!valid(&pay(HEIGHT, &[(miner(), subsidy(HEIGHT) - 1)], [1; 32]), 0, 0));
     }
 
     #[test]
@@ -175,33 +207,33 @@ mod tests {
         let mut coinbase = pay(HEIGHT, &[(miner(), 1), (miner(), subsidy(HEIGHT) - 1)], [1; 32]);
         coinbase.rewards[0].value += 1;
         coinbase.rewards[1].value -= 1;
-        assert!(!valid(&coinbase, 0), "the total still matches, but the commitments do not open");
+        assert!(!valid(&coinbase, 0, 0), "the total still matches, but the commitments do not open");
         // A second commitment to another value than the first's: a coin of one worth under each hash.
         let mut coinbase = pay(HEIGHT, &[(miner(), subsidy(HEIGHT))], [1; 32]);
         let reward = &mut coinbase.rewards[0];
         reward.output.cm2 = note::commitment2(reward.value + 1, &rho(HEIGHT, 0), &reward.inner2);
-        assert!(!valid(&coinbase, 0));
+        assert!(!valid(&coinbase, 0, 0));
     }
 
     #[test]
     fn a_reward_from_another_height_is_caught() {
         let mut coinbase = pay(HEIGHT + 1, &[(miner(), subsidy(HEIGHT))], [1; 32]);
         coinbase.height = HEIGHT;
-        assert!(!valid(&coinbase, 0), "rho is fixed by height");
+        assert!(!valid(&coinbase, 0, 0), "rho is fixed by height");
     }
 
     #[test]
     fn genesis_pays_nothing() {
-        assert!(valid(&pay(0, &[], [1; 32]), 0));
-        assert!(!valid(&pay(0, &[(miner(), 1)], [1; 32]), 0));
+        assert!(valid(&pay(0, &[], [1; 32]), 0, 0));
+        assert!(!valid(&pay(0, &[(miner(), 1)], [1; 32]), 0, 0));
     }
 
     #[test]
     fn limits() {
         let many: Vec<(Address, u64)> =
             (0..=OUTPUTS as u64).map(|i| (miner(), if i == 0 { subsidy(HEIGHT) } else { 0 })).collect();
-        assert!(!valid(&pay(HEIGHT, &many, [1; 32]), 0), "17 outputs");
-        assert!(!valid(&pay(HEIGHT, &[(miner(), 0)], [1; 32]), u64::MAX), "fees that overflow");
+        assert!(!valid(&pay(HEIGHT, &many, [1; 32]), 0, 0), "17 outputs");
+        assert!(!valid(&pay(HEIGHT, &[(miner(), 0)], [1; 32]), u64::MAX, 0), "fees that overflow");
     }
 
     #[test]
@@ -219,7 +251,7 @@ mod tests {
         let coinbase = pay(HEIGHT, &[(miner(), 1), (miner(), subsidy(HEIGHT) - 1)], [1; 32]);
         let back = Coinbase::decode(&coinbase.encode()).unwrap();
         assert_eq!(back.encode(), coinbase.encode());
-        assert!(valid(&back, 0));
+        assert!(valid(&back, 0, 0));
         assert!(Coinbase::decode(&coinbase.encode()[1..]).is_none());
         assert!(Coinbase::decode(&[&coinbase.encode()[..], &[0]].concat()).is_none());
     }
@@ -230,9 +262,9 @@ mod tests {
         assert_eq!((index, coin.value, coin.t_addr), (0, share(HEIGHT), TREASURY));
         assert_eq!(TREASURY, keys::t_address(&keys::transparent(&[0x69; 32], 0)), "the placeholder's wallet");
         assert_ne!(id, treasury(HEIGHT + 1).unwrap().0.0, "a coin of its own each block");
-        assert!(!valid(&pay(HEIGHT, &[(miner(), money::subsidy(HEIGHT))], [1; 32]), 0), "the miner takes it all");
+        assert!(!valid(&pay(HEIGHT, &[(miner(), money::subsidy(HEIGHT))], [1; 32]), 0, 0), "the miner takes it all");
         assert!(treasury(0).is_none() && treasury(money::HALVING).is_none(), "nothing at genesis or after four years");
-        assert!(valid(&pay(money::HALVING, &[(miner(), money::subsidy(money::HALVING))], [1; 32]), 0));
+        assert!(valid(&pay(money::HALVING, &[(miner(), money::subsidy(money::HALVING))], [1; 32]), 0, 0));
     }
 
     #[test]

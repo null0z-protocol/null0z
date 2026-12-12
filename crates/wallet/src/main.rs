@@ -31,7 +31,7 @@
 //!   file and says whether the chain holds that payment, and whether it paid the address given.
 //! - `wallet relay-bond <store> <node> <relay name> <amount> [blocks]` registers the relay of that name (the
 //!   `NAME` its node prints) with a bond of that much, locked for at least `money::TERM` blocks, or `blocks`. Each
-//!   bond comes back to a transparent address of its own (`BONDS`), used for nothing else, so bonds name no
+//!   bond comes back to a transparent address of its own (`wallet::BONDS`), used for nothing else, so bonds name no
 //!   address the wallet uses and no two bonds name the same one: `wallet relay-end <store> <node>` takes back
 //!   every bond whose term is out straight into a note, and `wallet relays <store> <node>` lists the relays
 //!   registered.
@@ -102,9 +102,6 @@ type Followed = (Ledger, Node<TcpStream>, Option<Zeroizing<Vec<u8>>>);
 /// Addresses of each kind the program watches.
 const ADDRESSES: u32 = 4;
 
-/// The transparent addresses bonds come back to, one for each bond the wallet has out at once: none is an address
-/// the wallet shows or is paid at, and the words find them all again.
-const BONDS: std::ops::Range<u32> = 1000..1016;
 /// How long the node may take over one message.
 const WAIT: Duration = Duration::from_secs(60);
 /// Blocks a payment may go unmined before the wallet sends it again: wrapped for a path of nodes, it is lost
@@ -445,7 +442,7 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     keep(seed, store, &[unmined(seed, store), vec![tx.encode()]].concat())?;
     node.send(tx, *random()?)?;
     sent(&node);
-    remember(seed, store, saved, &ledger.t_addrs, spent.into_iter().map(|nullifier| (nullifier, at)), paid)?;
+    remember(seed, store, saved, &ledger, spent.into_iter().map(|nullifier| (nullifier, at)), paid)?;
     Ok(())
 }
 
@@ -455,14 +452,14 @@ fn remember(
     seed: &Seed,
     store: &Path,
     saved: Option<Zeroizing<Vec<u8>>>,
-    t_addrs: &[TAddr],
+    ledger: &Ledger,
     sent: impl Iterator<Item = (Digest, u64)>,
     paid: Vec<Paid>,
 ) -> io::Result<()> {
     let viewer = || Viewer::new(seed, ADDRESSES);
     let kept = saved.and_then(|saved| Ledger::decode(viewer(), &saved));
     let mut kept = kept.unwrap_or_else(|| Ledger::new(viewer()));
-    kept.t_addrs = t_addrs.to_vec();
+    (kept.t_addrs, kept.bond_addrs) = (ledger.t_addrs.clone(), ledger.bond_addrs.clone());
     kept.sent.extend(sent);
     kept.paid.extend(paid);
     save(seed, store, &kept.encode())
@@ -689,7 +686,7 @@ fn listing(paid: Paid, to: &[(keys::Address, u64, [u8; note::MEMO])]) -> Vec<Pai
 
 /// The bond and the registration that `relay-bond` makes for the relay named `name`: `amount` locked for
 /// `blocks`, or `money::TERM`, and some more for the blocks it may wait to be mined, since its term counts from
-/// the block it is in. It comes back to the first of `BONDS` that no bond out names.
+/// the block it is in. It comes back to the first of `wallet::BONDS` that no bond out names.
 fn bonded(
     seed: &Seed,
     ledger: &Ledger,
@@ -707,18 +704,19 @@ fn bonded(
         return Err(Error::other(format!("a bond is {} at least", coins(money::BOND))));
     }
     let taken = |owner: &TAddr| ledger.relays.iter().any(|bond| bond.owner == *owner);
-    let owner = BONDS.map(|index| keys::t_address(&keys::transparent(seed, index))).find(|owner| !taken(owner));
-    let owner = owner.ok_or_else(|| Error::other(format!("{} bonds are out: take one back first", BONDS.len())))?;
+    let owner = wallet::BONDS.map(|index| keys::t_address(&keys::transparent(seed, index))).find(|owner| !taken(owner));
+    let owner =
+        owner.ok_or_else(|| Error::other(format!("{} bonds are out: take one back first", wallet::BONDS.len())))?;
     let until = ledger.end.height.saturating_add(blocks).saturating_add(PENDING);
     let t_addr = keys::t_shared(&owner, &keys::relay_receiver(&name), until);
     println!("the bond comes back from block {until}, to an address of its own; relay-end puts it in a note");
     Ok((TOutput { value, t_addr }, tx::Relay { bond: 0, name, owner, until }))
 }
 
-/// The index of the wallet's transparent address `owner`, if a bond can come back to it: one of `BONDS`, or
+/// The index of the wallet's transparent address `owner`, if a bond can come back to it: one of `wallet::BONDS`, or
 /// address 0, where bonds came back before.
 fn bond_key(seed: &Seed, owner: &TAddr) -> Option<u32> {
-    std::iter::once(0).chain(BONDS).find(|index| keys::t_address(&keys::transparent(seed, *index)) == *owner)
+    std::iter::once(0).chain(wallet::BONDS).find(|index| keys::t_address(&keys::transparent(seed, *index)) == *owner)
 }
 
 /// The wallet's bonds whose term is out, as public coins that `relay-end` shields: they come back into a note at
@@ -792,10 +790,12 @@ fn chain(seed: &Seed, store: &Path, nodes: &str) -> io::Result<Followed> {
         let stored = kept.is_some();
         let mut ledger = kept.unwrap_or_else(|| Ledger::new(Viewer::new(seed, ADDRESSES)));
         if ledger.t_addrs.is_empty() && t_addrs.is_empty() {
-            t_addrs = (0..ADDRESSES).map(|index| keys::t_address(&keys::transparent(seed, index))).collect();
+            let indices = (0..ADDRESSES).chain(wallet::BONDS);
+            t_addrs = indices.map(|index| keys::t_address(&keys::transparent(seed, index))).collect();
         }
         if ledger.t_addrs.is_empty() {
-            ledger.t_addrs.clone_from(&t_addrs);
+            let (t, bonds) = t_addrs.split_at(ADDRESSES as usize);
+            (ledger.t_addrs, ledger.bond_addrs) = (t.to_vec(), bonds.to_vec());
         }
         match follow(Some((seed, store)), ledger, stored, at, &work) {
             Ok((ledger, node, settled)) if most.as_ref().is_none_or(|(most, _)| ledger.end.total > most.end.total) => {

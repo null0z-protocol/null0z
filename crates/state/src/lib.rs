@@ -187,6 +187,7 @@ pub struct Undo {
     tip: Digest,
     tree: Tree,
     pool: u64,
+    relay_pool: u64,
     anchor: Option<Digest>,
     past: Option<(u64, u64)>,
     matured: Option<(u64, Vec<Digest>)>,
@@ -197,8 +198,9 @@ pub struct Undo {
     r_made: Vec<(Digest, u32)>,
 }
 
-/// A registered relay as the state keeps it, under its bond: its name and the height its term ends.
-pub type Registered = ([u8; 32], u64);
+/// A registered relay as the state keeps it, under its bond: its name, the height its term ends and the address
+/// its bond comes back to, which its pay goes to.
+pub type Registered = ([u8; 32], u64, TAddr);
 
 /// Everything a validating node keeps (spec: "Blocks").
 #[derive(Clone, PartialEq, Eq)]
@@ -213,6 +215,7 @@ pub struct State {
     pool: u64,
     unspent: HashMap<(Digest, u32), (u64, TAddr)>,
     relays: HashMap<(Digest, u32), Registered>,
+    relay_pool: u64,
 }
 
 impl Default for State {
@@ -228,6 +231,7 @@ impl Default for State {
             pool: 0,
             unspent: HashMap::new(),
             relays: HashMap::new(),
+            relay_pool: 0,
         }
     }
 }
@@ -268,13 +272,19 @@ impl State {
     /// registered: its bond unspent and its term not out.
     #[must_use]
     pub fn relay(&self, tx: &Digest, index: u32) -> Option<([u8; 32], u64)> {
-        let &(name, _) = self.relays.get(&(*tx, index)).filter(|(_, until)| *until > self.height)?;
+        let &(name, ..) = self.relays.get(&(*tx, index)).filter(|(_, until, _)| *until > self.height)?;
         Some((name, self.unspent(tx, index)?.0))
     }
 
     /// Every relay registered now, by its bond.
     pub fn relays(&self) -> impl Iterator<Item = ((Digest, u32), [u8; 32])> + '_ {
-        self.relays.iter().filter(|(_, (_, until))| *until > self.height).map(|(bond, (name, _))| (*bond, *name))
+        self.relays.iter().filter(|(_, (_, until, _))| *until > self.height).map(|(bond, (name, ..))| (*bond, *name))
+    }
+
+    /// Coins set aside for the relays and not yet paid to them (spec: "How a relay is paid").
+    #[must_use]
+    pub fn relay_pool(&self) -> u64 {
+        self.relay_pool
     }
 
     /// Coins the transparent pool holds: the total of the unspent outputs.
@@ -334,7 +344,7 @@ impl State {
     /// Takes the tip block off again, given what applying it returned. Only the latest `Undo` fits.
     pub fn undo(&mut self, undo: Undo) {
         self.height -= 1;
-        (self.tip, self.tree, self.pool) = (undo.tip, undo.tree, undo.pool);
+        (self.tip, self.tree, self.pool, self.relay_pool) = (undo.tip, undo.tree, undo.pool, undo.relay_pool);
         self.maturing.pop_back();
         undo.matured.into_iter().for_each(|x| self.maturing.push_front(x));
         self.anchors.pop_back();
@@ -400,9 +410,13 @@ impl State {
             let out = tx.t_out() + tx.fee; // `Tx::decode` checked that it fits
             pool = pool.checked_add(t_in).and_then(|pool| pool.checked_sub(out)).ok_or(Reject::Pool)?;
         }
+        // The relays registered as the block comes: what it sets aside for them, and whom a period's end pays.
+        let bonds: Vec<((Digest, u32), TAddr)> =
+            self.relays.iter().filter(|(_, (_, until, _))| *until > h.height).map(|(at, r)| (*at, r.2)).collect();
+        let relays = bonds.len() as u64;
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;
-        check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees), Reject::Coinbase)?;
-        let paid = money::reward(h.height) + fees; // what `valid` just confirmed the coinbase pays
+        check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees, relays), Reject::Coinbase)?;
+        let paid = coinbase::mined(h.height, relays) + fees; // what `valid` just confirmed the coinbase pays
         let pool = pool.checked_add(paid).ok_or(Reject::Pool)?;
 
         let tree = self.grown(&block.txs).ok_or(Reject::Full)?;
@@ -423,12 +437,19 @@ impl State {
             t_made.push(at);
             self.unspent.insert(at, (coin.value, coin.t_addr));
         }
+        // The relays' pay, at a period's end, which no transaction makes either (`coinbase::relay_pay`).
+        let (pay, relay_pool) =
+            coinbase::relay_pay(h.height, self.relay_pool + money::relay_share(h.height, relays), &bonds);
+        for (at, coin) in pay {
+            t_made.push(at);
+            self.unspent.insert(at, (coin.value, coin.t_addr));
+        }
         for tx in &block.txs {
             let id = tx.id();
             t_made.extend((0u32..).zip(&tx.t_outputs).map(|(i, _)| (id, i)));
             if let Some(relay) = &tx.relay {
                 r_made.push((id, u32::from(relay.bond)));
-                self.relays.insert((id, u32::from(relay.bond)), (relay.name, relay.until));
+                self.relays.insert((id, u32::from(relay.bond)), (relay.name, relay.until, relay.owner));
             }
             self.unspent.extend((0u32..).zip(&tx.t_outputs).map(|(i, out)| ((id, i), (out.value, out.t_addr))));
         }
@@ -440,6 +461,7 @@ impl State {
             tip: std::mem::replace(&mut self.tip, h.id()),
             tree: std::mem::replace(&mut self.tree, tree),
             pool: std::mem::replace(&mut self.pool, pool),
+            relay_pool: std::mem::replace(&mut self.relay_pool, relay_pool),
             anchor,
             past,
             matured,
@@ -553,7 +575,8 @@ mod tests {
     fn block(state: &State, txs: Vec<Tx>) -> Block {
         let height = state.height();
         let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
-        let coinbase = coinbase::pay(height, &[(MINER_ADDRESS.clone(), subsidy(height) + fees)], [1; 32]);
+        let mined = coinbase::mined(height, state.relays().count() as u64);
+        let coinbase = coinbase::pay(height, &[(MINER_ADDRESS.clone(), mined + fees)], [1; 32]);
         let header = Header {
             aux: vec![],
             version: VERSION,
@@ -798,9 +821,19 @@ mod tests {
         let mut undone = state.clone();
         undone.undo(Undo::decode(&undo.encode()).unwrap());
         assert!(undone == before && undone.relay(&id, 0).is_none());
-        // A state saved before relays were registered reads back as one with none.
-        let old = before.encode();
-        assert!(State::decode(&old[..old.len() - 8]) == Some(before));
+        // Each block from the next sets aside a period's pay spread over the period; the period's end pays it out.
+        let (registered, end) = (before.height(), before.height().next_multiple_of(money::WEEK));
+        let left = end - state.height();
+        grow(&mut state, left);
+        assert_eq!(state.relay_pool(), (end - registered - 1) * money::relay_share(1, 1));
+        grow(&mut state, 1);
+        let pay = hash::hash(hash::Tag::RelayPay, &[&end.to_le_bytes(), &id, &0u32.to_le_bytes()]);
+        assert_eq!(
+            state.unspent(&pay, 0),
+            Some(((end - registered) * money::relay_share(1, 1), owner)),
+            "to its owner"
+        );
+        assert_eq!(state.relay_pool(), 0);
         let left = until - state.height();
         grow(&mut state, left);
         assert_eq!(state.relay(&id, 0), None, "its term is out");

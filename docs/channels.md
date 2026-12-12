@@ -121,7 +121,7 @@ Refused, Carol closes with the held split and takes the coins on the chain, wher
 hub to read and use against Alice's split. With no secret each payer has its coins back at its lock's
 height. Tested for both ways and for what must fail: another secret, the payer claiming, the receiver
 refunding, a refund a block early, an amount that could not pay its own fee. A held amount must be more than
-the fee of taking it (10,000 units now), so the smallest payments cannot go this way safely.
+the fee of taking it (1,000 units now), so the smallest payments cannot go this way safely.
 
 The wallet's commands for it (2026-12-11; `running.md`): `channel-secret`, `channel-hold`, `channel-claim`,
 `channel-shown` and `channel-back`, and `channel-check` and `channel-close` take a payment with coins held.

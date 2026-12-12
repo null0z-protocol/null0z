@@ -77,11 +77,11 @@ the spec's 256 and the owner's to confirm). That figure is:
 | Proof security 192 bits (see above) | Provisional, the owner's to confirm; 184.7 where the list factor is not charged |
 | Block limits: 20 MB without proofs, 40 MB of proofs | Provisional |
 | Merged proofs in place of a block's payments' proofs (`docs/block.md`) | Built and run between nodes; provisional |
-| Fee floor (10,000 units for 2 outputs, steps for 4 and 16) | Provisional |
+| Fee floor (1,000 units, 0.00001 coin, for 2 outputs, steps for 4 and 16) | Provisional |
 | Difficulty: ASERT, one-hour half-life, falling within a long wait | Built (protocol 4); numbers provisional |
 | Proof of work: RandomX in light mode, Monero's key schedule; merge mining with Monero | Built; a run with a real `P2Pool` not done |
 | Dandelion++ first leg, three-relay paths for payments and for reads | Built (protocols 3 to 5); numbers provisional |
-| Relays registered by bond | Built; relay pay designed, not built |
+| Relays registered by bond | Built; the relays' pool and an equal weekly pay built (protocol 7), the checks that take pay away not built |
 | Transparent spends signed under SLH-DSA too, from a height | Built; no height set |
 | Savings a backup wallet can recover (a year's lock) | Built; numbers provisional |
 | Payment channels and hubs in the transparent pool | Built and run on the test network; provisional |
@@ -92,7 +92,7 @@ the spec's 256 and the owner's to confirm). That figure is:
 From `docs/state.md`, "The whole plan: what is not built", the parts that bear on trust:
 
 - The nullifier set kept on disk: it is in memory, and full blocks outgrow a 4 GB node in one to two years.
-- Relay pay; paying a relay privately; circuits that stay up; send-time padding.
+- The checks behind relay pay; paying a relay privately; circuits that stay up; send-time padding.
 - The SLH-DSA proof version for the shielded pool, and a rehearsal of the whole switch.
 - A second key agreement (HQC) beside ML-KEM.
 - The main network's release key and the treasury's real address.

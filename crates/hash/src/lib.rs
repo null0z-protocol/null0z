@@ -79,6 +79,8 @@ pub enum Tag {
     Release,
     /// A relay's notice, as its lasting key signs it, and the address no key opens that a relay's bond names.
     Relay,
+    /// A relay's pay of a period, as a transparent input names it: no transaction made it.
+    RelayPay,
     /// What a Monero coinbase commits to of a block it merge-mines, and the chain's ID among merge-mined chains.
     Merged,
 }
@@ -271,6 +273,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Release  => b"release",
         Tag::Relay    => b"relay",
         Tag::Merged   => b"merged",
+        Tag::RelayPay => b"relay_pay",
     }
 }
 

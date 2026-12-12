@@ -1001,6 +1001,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let told = |tx: &&Tx| !hidden.contains(&tx.id());
         let forks = lock(&self.forks);
         let (state, height) = (forks.state(), forks.state().height());
+        let mined = coinbase::mined(height, state.relays().count() as u64);
         let pay = |fees| Ok::<_, io::Error>(coinbase::pay(height, &[(to.clone(), fees)], *random()?));
         let room = tx::BLOCK - chain::HEADER - 8 - pay(0)?.encode().len();
         let (pool, mut merged) = (lock(&self.pool), lock(&self.merged));
@@ -1024,7 +1025,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (version, prev, difficulty) = (state::VERSION, state.tip(), state.difficulty(time));
         drop(forks);
         let header = Header { aux: vec![], version, height, prev, time, difficulty, tree, txs: [0; 64], nonce: 0 };
-        let coinbase = pay(money::reward(height) + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
+        let coinbase = pay(mined + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
         let mut block = Block { header, coinbase, txs, merge };
         block.header.txs = block.txs_root();
         Ok(Some((block, end.key())))

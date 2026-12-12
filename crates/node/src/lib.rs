@@ -569,7 +569,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let mut book = lock(&self.book);
         let mut fresh = vec![];
         for at in named {
-            if told[at_from].1 < KNOWN / SHARE
+            if kept(*at, from)
+                && told[at_from].1 < KNOWN / SHARE
                 && book.known.len() < KNOWN
                 && !book.known.contains(at)
                 && !book.own.contains(at)
@@ -1292,6 +1293,43 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
+/// Whether a place a peer at `from` names is one to remember and join. A place inside a private network, or in no
+/// network at all, is kept only when a peer of the same kind names it: from a peer on the internet it would send
+/// this node knocking at addresses no one reaches from outside, which a hosting provider takes for a scan of its
+/// network and answers with an abuse report.
+fn kept(at: SocketAddr, from: SocketAddr) -> bool {
+    at.port() != 0 && (public(at.ip()) || !public(from.ip()))
+}
+
+/// Whether `ip` is an address of the internet: not private, shared, local to a link or a machine, reserved,
+/// for documentation, for many at once or none.
+fn public(ip: std::net::IpAddr) -> bool {
+    match ip.to_canonical() {
+        std::net::IpAddr::V4(v4) => {
+            let [a, b, ..] = v4.octets();
+            !(v4.is_private()
+                || v4.is_loopback()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+                || v4.is_multicast()
+                || a == 0
+                || a >= 240
+                || (a == 100 && (64..128).contains(&b)))
+        }
+        std::net::IpAddr::V6(v6) => {
+            let first = v6.segments()[0];
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                || first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfe80
+                || (first == 0x2001 && v6.segments()[1] == 0x0db8))
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1415,6 +1453,22 @@ mod tests {
             assert!(start.elapsed() < Duration::from_secs(30));
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_peer_on_the_internet_cannot_send_a_node_knocking_inside_private_networks() {
+        let place = |text: &str| text.parse::<SocketAddr>().unwrap();
+        let (outside, inside) = (place("5.180.151.214:18445"), place("192.168.1.20:18445"));
+        assert!(kept(place("203.0.114.9:18445"), outside), "a place on the internet");
+        for private in ["10.0.0.5:18445", "192.168.1.9:1", "172.16.4.4:18445", "100.64.0.1:18445", "169.254.1.1:9"] {
+            assert!(!kept(place(private), outside), "{private} from a peer on the internet");
+            assert!(kept(place(private), inside), "{private} from a peer on the same kind of network");
+        }
+        for odd in ["[fd00::1]:18445", "[fe80::1]:18445", "0.0.0.0:18445", "224.0.0.1:18445", "127.0.0.1:18445"] {
+            assert!(!kept(place(odd), outside), "{odd} from a peer on the internet");
+        }
+        assert!(kept(place("127.0.0.1:18551"), place("127.0.0.1:18552")), "nodes on one machine, as in tests");
+        assert!(!kept(place("203.0.114.9:0"), outside), "no port");
     }
 
     #[test]

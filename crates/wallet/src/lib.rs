@@ -474,7 +474,7 @@ impl Ledger {
         let public = public.iter().map(|b| {
             let b = &mut &b[..];
             let (tx, index, address) = (*take(b)?, u32::from_le_bytes(*take(b)?), u32::from_le_bytes(*take(b)?));
-            Some(Public { tx, index, address, value: u64::from_le_bytes(*take(b)?) })
+            Some(Public { tx, index, address, value: u64::from_le_bytes(*take(b)?), bond: None })
         });
         let (t_addrs, public) = (t_addrs.to_vec(), public.collect::<Option<_>>()?);
         let (bonds, cut) = if relays { chunked(b)? } else { &[] }.as_chunks::<BOND>();
@@ -575,7 +575,7 @@ impl Ledger {
         let ours = |t_addr: &TAddr| (0u32..).zip(&self.t_addrs).find(|(_, own)| *own == t_addr).map(|(index, _)| index);
         let share =
             coinbase::treasury(header.height).and_then(|(at, coin)| Some((at, coin.value, ours(&coin.t_addr)?)));
-        self.public.extend(share.map(|((tx, index), value, address)| Public { tx, index, address, value }));
+        self.public.extend(share.map(|((tx, index), value, address)| Public { tx, index, address, value, bond: None }));
         self.maturing.push_back(block.coinbase);
         self.tree.root() == block.header.tree
     }
@@ -926,7 +926,12 @@ fn funded(seed: &Seed, coins: &[Public], mut tx: Tx, randomness: [u8; 32]) -> Tx
         key: *keys[&coin.address].ml_dsa.verification_key.as_ref(),
         other: keys::t_other(&keys[&coin.address]),
         signature: [0; keys::T_SIGNATURE],
-        shared: None,
+        shared: coin.bond.map(|(height, name)| tx::Shared {
+            height,
+            receiver: keys::relay_receiver(&name),
+            second: None,
+            fallback: None,
+        }),
         locked: None,
         fallback: None,
     };
@@ -1111,6 +1116,9 @@ pub struct Public {
     pub address: u32,
     /// Amount in smallest units.
     pub value: u64,
+    /// For a relay's bond: the height its term ends and the relay's name, which the input that takes it back
+    /// shows (`tx::Shared`). Never kept in the store: a bond is found again on the chain.
+    pub bond: Option<(u64, [u8; 32])>,
 }
 
 /// The wallet's transparent outputs among those of `txs`. `t_addrs[i]` is transparent address `i`
@@ -1122,7 +1130,13 @@ pub fn transparent<'a>(t_addrs: &[TAddr], txs: impl IntoIterator<Item = &'a Tx>)
     for tx in txs {
         for (index, out) in (0u32..).zip(&tx.t_outputs) {
             let address = (0u32..).zip(t_addrs).find(|(_, t_addr)| **t_addr == out.t_addr);
-            found.extend(address.map(|(address, _)| Public { tx: tx.id(), index, address, value: out.value }));
+            found.extend(address.map(|(address, _)| Public {
+                tx: tx.id(),
+                index,
+                address,
+                value: out.value,
+                bond: None,
+            }));
         }
     }
     found
@@ -1684,7 +1698,7 @@ mod tests {
         tx.proof = vec![1];
         let id = tx.id();
         add(&mut ours, vec![tx]);
-        assert_eq!(ours.public, [Public { tx: id, index: 0, address: 0, value: 3 * money::COIN }]);
+        assert_eq!(ours.public, [Public { tx: id, index: 0, address: 0, value: 3 * money::COIN, bond: None }]);
         let kept = Ledger::decode(Viewer::new(&SEED, 1), &ours.encode()).unwrap();
         assert!(kept.public == ours.public && kept.t_addrs == ours.t_addrs && kept.encode() == ours.encode());
         assert_eq!(kept.again().t_addrs, ours.t_addrs);
@@ -1733,7 +1747,7 @@ mod tests {
     #[test]
     fn transparent_coins_are_shielded_and_notes_leave_in_the_open() {
         let t_addr = keys::t_address(&keys::transparent(&SEED, 3));
-        let public = [Public { tx: [5; 64], index: 1, address: 3, value: 50 }];
+        let public = [Public { tx: [5; 64], index: 1, address: 3, value: 50, bond: None }];
         let shield = Payment { coins: &[], public: &public, to: &[], t_to: vec![], fee: 4, save: None };
         let (tx, witness) = spend(&SEED, shield, [0; 64], 8, [2; 32]).unwrap();
         assert!(tx.t_inputs[0].authorized(&t_addr, &tx.id(), 0, 0) && tx.nullifiers.len() == 2);
@@ -1778,7 +1792,8 @@ mod tests {
     #[test]
     fn a_transparent_payment_is_signed_by_each_coins_address() {
         let t_addrs = [0, 1].map(|index| keys::t_address(&keys::transparent(&SEED, index)));
-        let coin = |address: u32, value| Public { tx: [address.to_le_bytes()[0]; 64], index: 0, address, value };
+        let coin =
+            |address: u32, value| Public { tx: [address.to_le_bytes()[0]; 64], index: 0, address, value, bond: None };
         let (coins, to) = ([coin(0, 40), coin(1, 60)], || vec![TOutput { value: 95, t_addr: [9; 128] }]);
         let tx = pay(&SEED, &coins, to(), 5, 7, [1; 32]).unwrap();
         let back = Tx::decode(&tx.encode()).unwrap();
@@ -1841,7 +1856,7 @@ mod tests {
             relay: None,
         };
         let found = transparent(&t_addrs, [&tx]);
-        let (first, second) = (Public { tx: tx.id(), index: 0, address: 1, value: 7 }, (2, 0, 9));
+        let (first, second) = (Public { tx: tx.id(), index: 0, address: 1, value: 7, bond: None }, (2, 0, 9));
         assert_eq!(found[0], first);
         assert_eq!((found[1].index, found[1].address, found[1].value), second);
         assert_eq!(found.len(), 2, "someone else's output is not ours");

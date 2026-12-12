@@ -655,7 +655,7 @@ mod tests {
         let held = Held { amount: 70, lock: [5; 32], height: 400 };
         let mut watch = Ledger::new(Viewer::new(&[0; 32], 0));
         assert!(!stands(&channel, &held, &watch), "the hub has taken the channel back, or never made it");
-        watch.public.push(wallet::Public { tx: [4; 64], index: 1, address: 0, value: 900 });
+        watch.public.push(wallet::Public { tx: [4; 64], index: 1, address: 0, value: 900, bond: None });
         assert!(stands(&channel, &held, &watch));
         assert!(!stands(&channel, &Held { height: 500, ..held }, &watch), "the hub alone spends from that height");
         assert!(!stands(&Channel { value: 901, ..channel }, &held, &watch), "not the coins the channel names");

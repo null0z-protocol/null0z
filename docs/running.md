@@ -210,9 +210,12 @@ wallet relay-bond my.store <node> <name> 10 43200 < my.words
 
 That locks 10 NLZ for 43,200 blocks (30 days) to the relay of that name; the term counts from the block the
 bond is in. Once that block is mined the relay says so to the network by itself, within ten seconds.
-`wallet relays my.store <node>` lists every relay registered and which bonds are the wallet's own. When a
-bond's term is out the relay is no longer used, and `wallet relay-end my.store <node>` takes back every bond
-whose term is out, to the wallet's public address 0 (then `wallet shield`). To keep a relay registered, bond
+`wallet relays my.store <node>` lists every relay registered and which bonds are the wallet's own. Each bond
+comes back to a public address of its own, one the wallet uses for nothing else, so bonds do not show which
+wallet made them or that two relays are one owner's. When a bond's term is out the relay is no longer used, and
+`wallet relay-end my.store <node>` takes back every bond whose term is out straight into a private note: the
+coins never lie at a public address. Bonds made before 2026-12-12 came back to address 0 and are taken back
+the same way. To keep a relay registered, bond
 it again before its term ends; the relay moves to the new bond by itself.
 
 A relay whose link to a node ends is forgotten by that node until the relay signs a newer notice, so one that

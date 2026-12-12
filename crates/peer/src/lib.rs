@@ -44,8 +44,9 @@ const NODE: usize = 18;
 /// updating one node splits nothing (spec: "Network", versions). Builds from before said none: protocol 0. 2: a
 /// merged block's RandomX key must be one Monero's schedule allows, from `chain::KEYS_FROM`. 3: links padded
 /// (`link::Seal::pad`) and quiet ones covered, toward peers from `PADS` on. 4: difficulty by ASERT, falling
-/// within a long wait, and block times at most two targets ahead, from `chain::ASERT_FROM`.
-pub const PROTOCOL: u32 = 4;
+/// within a long wait, and block times at most two targets ahead, from `chain::ASERT_FROM`. 5: packets that ask
+/// for an answer (`Ask`, `Back`), by which a wallet reads the chain through three relays.
+pub const PROTOCOL: u32 = 5;
 /// The first protocol whose nodes read padded messages.
 pub const PADS: u32 = 3;
 /// The oldest protocol this node still speaks.
@@ -169,6 +170,12 @@ pub enum Message {
     GetRelays,
     /// The answer: at most `RELAYS` notices.
     Relays(Vec<Notice>),
+    /// A packet wrapped for a path of nodes that asks for an answer, under a number the receiver sends the answer
+    /// back with. The path's last reads in it `Ask`s of its own ([`asked`]) and answers them from its chain.
+    Ask(u64, Vec<u8>),
+    /// A chunk of the answer to the `Ask` of that number, the chunk's own number, and the chunk: of
+    /// `route::CHUNK` bytes.
+    Back(u64, u32, Vec<u8>),
 }
 
 impl Message {
@@ -206,6 +213,8 @@ impl Message {
             Message::Relays(notices) => (25, notices.iter().flat_map(Notice::encode).collect()),
             Message::Routes(keys) => (17, keys.concat()),
             Message::Packet(packet) => (18, packet.clone()),
+            Message::Ask(id, packet) => (26, [&id.to_le_bytes()[..], packet].concat()),
+            Message::Back(id, n, chunk) => (27, [&id.to_le_bytes()[..], &n.to_le_bytes(), chunk].concat()),
             Message::Paths(ways) => {
                 let way =
                     |way: &Vec<[u8; route::KEY]>| [&[u8::try_from(way.len()).unwrap_or(0)][..], &way.concat()].concat();
@@ -286,6 +295,17 @@ impl Message {
             }
             17 if keys.1.is_empty() && (1..=ROUTES).contains(&keys.0.len()) => Message::Routes(keys.0.to_vec()),
             18 if route::SIZES.contains(&body.len()) => Message::Packet(body.to_vec()),
+            26 => {
+                let (id, packet) = body.split_first_chunk()?;
+                route::SIZES.contains(&packet.len()).then(|| Message::Ask(u64::from_le_bytes(*id), packet.to_vec()))?
+            }
+            27 => {
+                let (id, rest) = body.split_first_chunk()?;
+                let (n, chunk) = rest.split_first_chunk()?;
+                let n = u32::from_le_bytes(*n);
+                (chunk.len() == route::CHUNK && n < route::CHUNKS)
+                    .then(|| Message::Back(u64::from_le_bytes(*id), n, chunk.to_vec()))?
+            }
             19 => {
                 let (mut rest, mut ways) = (body, vec![]);
                 while let Some((&count, after)) = rest.split_first() {
@@ -406,12 +426,8 @@ impl Peer {
     ) -> Result<Option<Message>, Stopped> {
         let wanted = |want: &VecDeque<Digest>, block: &Block| want.front() == Some(&block.header.id());
         match (message, &mut self.0) {
-            (Message::GetHeaders(locator), _) => Ok(Some(Message::Headers(fit(forks.after(&locator, BATCH))))),
-            (Message::GetBlock(id), _) => {
-                Ok(Some(forks.block(&id).map_or(Message::Missing(id), |block| Message::Block(Box::new(block)))))
-            }
-            (Message::GetLight(id), _) => {
-                Ok(Some(forks.light(&id).map_or(Message::Missing(id), |block| Message::Light(Box::new(block)))))
+            (asked @ (Message::GetHeaders(_) | Message::GetBlock(_) | Message::GetLight(_)), _) => {
+                Ok(served(&asked, forks))
             }
             (Message::Light(mut block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
                 // A merge is in no mempool, and its transactions keep no proof to put back: it is asked for whole.
@@ -592,6 +608,54 @@ impl Peer {
         self.0 = Stage::Idle;
         Err(why)
     }
+}
+
+/// The most questions one `Ask` carries, and the most bytes of answers to them: a wallet asks for the rest again.
+pub const ASKS: usize = 256;
+/// The most bytes of answers to one `Ask` the path's last sends, all but the first.
+pub const ANSWERS: usize = 8 << 20;
+
+/// The questions in what an `Ask` carries: each its length in four bytes and the message. Only questions about the
+/// chain a wallet reads: `GetHeaders`, `GetLight` and `GetRelays`. `None` if anything else is there, or more
+/// than `ASKS`.
+#[must_use]
+pub fn asked(bytes: &[u8]) -> Option<Vec<Message>> {
+    let chain =
+        |message: &Message| matches!(message, Message::GetHeaders(_) | Message::GetLight(_) | Message::GetRelays);
+    parted(bytes).filter(|asks| asks.len() <= ASKS && asks.iter().all(chain))
+}
+
+/// Messages as one `Ask` carries them and its answer holds them: each its length in four bytes and the message.
+#[must_use]
+pub fn joined(messages: &[Message]) -> Vec<u8> {
+    let sized = |message: &Message| {
+        let bytes = message.encode();
+        [&u32::try_from(bytes.len()).unwrap_or(0).to_le_bytes()[..], &bytes].concat()
+    };
+    messages.iter().flat_map(sized).collect()
+}
+
+/// The messages `joined` put in `bytes`, or `None` if one is not a message.
+#[must_use]
+pub fn parted(mut bytes: &[u8]) -> Option<Vec<Message>> {
+    let mut messages = vec![];
+    while let Some((len, rest)) = bytes.split_first_chunk::<4>() {
+        let (message, rest) = rest.split_at_checked(usize::try_from(u32::from_le_bytes(*len)).ok()?)?;
+        messages.push(Message::decode(message)?);
+        bytes = rest;
+    }
+    bytes.is_empty().then_some(messages)
+}
+
+/// The answer to a question about the chain that needs no conversation: `GetHeaders`, `GetBlock` or `GetLight`.
+#[must_use]
+pub fn served(message: &Message, forks: &Forks) -> Option<Message> {
+    Some(match message {
+        Message::GetHeaders(locator) => Message::Headers(fit(forks.after(locator, BATCH))),
+        Message::GetBlock(id) => forks.block(id).map_or(Message::Missing(*id), |block| Message::Block(Box::new(block))),
+        Message::GetLight(id) => forks.light(id).map_or(Message::Missing(*id), |block| Message::Light(Box::new(block))),
+        _ => return None,
+    })
 }
 
 /// What to tell every peer when the active chain has a new last block.
@@ -898,6 +962,8 @@ mod tests {
             Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),
             Message::Relay(Box::new(notice.clone())),
             Message::Relays(vec![notice.clone(), notice]),
+            Message::Ask(9, vec![1; route::SIZES[0]]),
+            Message::Back(9, 3, vec![2; route::CHUNK]),
         ];
         for message in messages {
             let bytes = message.encode();
@@ -915,5 +981,11 @@ mod tests {
         assert!(Message::decode(&Message::Peers(vec![node; NAMED + 1]).encode()).is_none());
         assert!(Message::decode(&[9]).is_none(), "no node named");
         assert!(matches!(Message::decode(&[24]), Some(Message::GetRelays)));
+        assert!(Message::decode(&Message::Back(9, route::CHUNKS, vec![2; route::CHUNK]).encode()).is_none());
+        // What an `Ask` carries: questions about the chain only, and every byte used.
+        let asks = joined(&[Message::GetHeaders(vec![id]), Message::GetLight(id), Message::GetRelays]);
+        assert_eq!(asked(&asks).map(|asks| joined(&asks)), Some(asks.clone()));
+        assert!(asked(&asks[..asks.len() - 1]).is_none() && asked(&joined(&[Message::GetBlock(id)])).is_none());
+        assert!(asked(&joined(&(0..=ASKS).map(|_| Message::GetRelays).collect::<Vec<_>>())).is_none());
     }
 }

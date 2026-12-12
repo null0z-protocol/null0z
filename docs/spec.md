@@ -1300,6 +1300,15 @@ point). Provisional. What can be traced depends on where the fault was:
   under a key from the seed, saved as of 20 blocks before the chain's end so that a change of the last blocks
   leaves it good; if the node's chain left it deeper than that, the wallet reads from the first block again. The
   notes of a payment it sent are left alone for 24 blocks, then count as unspent again if no block spent them.
+  Through relays (protocol 5, 2026-12-12, provisional): the wallet keeps the relays' notices from its last run
+  beside its store, and when the node it is told of is not on the same machine it links to one of those relays
+  instead, takes its notices fresh (a relay's key for packets is new each time it starts) and draws two more. Each
+  question goes wrapped for the three (`peer::Message::Ask`, at most 256 questions, 64 blocks a packet); the
+  third answers from its own chain, in chunks of 64 KiB sealed under a key from its layer's secret, and each relay
+  before it covers each chunk once more under its own on the way back (`Back`), keeping the way back two minutes,
+  at most 64 for one peer. So the node that serves the blocks sees a relay, and the relay that sees the wallet sees
+  only chunks of one size. Timing at the two ends still matches a read to a wallet, as on any fast circuit. The
+  first run, and any run whose relays do not answer, reads from the node itself and says so.
   After sending a transaction the wallet waits for the node's answer to one more question, so that the link is
   not closed under it.
 - A silent peer (built 2026-12-08, provisional): a node drops a peer it hears nothing from for 20 minutes, and

@@ -169,7 +169,7 @@ fn main() -> io::Result<()> {
         ["channel-back", node, channel, payment] => channel_back(node, channel, payment)?,
         ["channel-shown", node, lock, file] => {
             let lock = lock_in('k', lock)?;
-            let (ledger, ..) = follow(Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
+            let (ledger, ..) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
             match ledger.shown.iter().find(|secret| channel::public::lock(secret) == lock) {
                 Some(secret) => {
                     std::fs::write(file, wallet::lock_text('s', secret))?;
@@ -541,7 +541,7 @@ fn check(node: &str, file: &str, address: Option<&str>) -> io::Result<()> {
     // No wallet's notes are looked for: the seed is of none.
     let mut ledger = Ledger::new(Viewer::new(&[0; 32], 0));
     ledger.sought = shown.iter().map(|shown| (shown.position, shown.cm())).collect();
-    let (ledger, ..) = follow(ledger, false, node, randomx::work())?;
+    let (ledger, ..) = follow(None, ledger, false, node, randomx::work())?;
     for shown in &shown {
         let held =
             if ledger.sought.contains(&(shown.position, shown.cm())) { "not on the chain" } else { "on the chain" };
@@ -561,7 +561,7 @@ fn channel_check(node: &str, channel: &Channel, payment: Option<&str>) -> io::Re
     // No wallet's notes are looked for, only the channel's output.
     let mut ledger = Ledger::new(Viewer::new(&[0; 32], 0));
     ledger.t_addrs = vec![channel.address()];
-    let (ledger, _, settled) = follow(ledger, false, node, randomx::work())?;
+    let (ledger, _, settled) = follow(None, ledger, false, node, randomx::work())?;
     let holds = |ledger: &Ledger| {
         ledger.public.iter().any(|coin| (coin.tx, coin.index, coin.value) == (channel.tx, channel.index, channel.value))
     };
@@ -797,7 +797,7 @@ fn chain(seed: &Seed, store: &Path, nodes: &str) -> io::Result<Followed> {
         if ledger.t_addrs.is_empty() {
             ledger.t_addrs.clone_from(&t_addrs);
         }
-        match follow(ledger, stored, at, &work) {
+        match follow(Some((seed, store)), ledger, stored, at, &work) {
             Ok((ledger, node, settled)) if most.as_ref().is_none_or(|(most, _)| ledger.end.total > most.end.total) => {
                 if let Some(settled) = settled {
                     save(seed, store, &settled)?;
@@ -817,25 +817,71 @@ fn chain(seed: &Seed, store: &Path, nodes: &str) -> io::Result<Followed> {
 }
 
 /// `ledger` brought up to the chain of the node at `at`, and what of it is settled enough to save. `stored` says
-/// the ledger came from the store: then a chain that left it is read again from the first block.
+/// the ledger came from the store: then a chain that left it is read again from the first block. The chain is
+/// read through three relays when the wallet knows of them from its last run, kept beside its `store`, and the
+/// node is not on this machine.
 fn follow(
+    store: Option<(&Seed, &Path)>,
     mut ledger: Ledger,
     stored: bool,
     at: &str,
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
 ) -> io::Result<Followed> {
-    let mut node = connect(at)?;
+    let mut node = match store.and_then(|(seed, store)| circuit(seed, store, &ledger, at)) {
+        Some(node) => node,
+        None => connect(at)?,
+    };
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let mut settled = node.follow(&mut ledger, now, &work);
+    if !node.path.is_empty() && settled.is_err() {
+        eprintln!("the relays did not answer: reading the chain from {at} itself");
+        node = connect(at)?;
+        settled = node.follow(&mut ledger, now, &work);
+    }
     if stored && settled.as_ref().is_err_and(|e| e.kind() == ErrorKind::InvalidData) {
         // The node's chain left the stored one below where it was saved: read it from the first block.
         ledger = ledger.again();
         settled = node.follow(&mut ledger, now, &work);
     }
-    // A payment goes by relays the chain registers, as this wallet followed it.
+    // A payment goes by relays the chain registers, as this wallet followed it, and the next run reads by them.
     node.relays = ledger.registered().copied().collect();
     node.proxy = TOR.get().cloned();
+    if let (Some((seed, store)), Ok(notices)) = (store, node.notices()) {
+        std::fs::write(beside(store), wallet::store(seed, &peer::Message::Relays(notices).encode(), *random()?))?;
+    }
     Ok((ledger, node, settled?))
+}
+
+/// The file beside the store that keeps the relays' notices from the last run, sealed like the store.
+fn beside(store: &Path) -> std::path::PathBuf {
+    let mut name = store.as_os_str().to_owned();
+    name.push(".relays");
+    name.into()
+}
+
+/// A link to one of the relays the last run knew of, the questions to go by it and two more drawn from what it
+/// says now: a relay's key for packets is new each time it starts. `None` if the node at `at` is on this machine,
+/// whose reads no one else sees, or there are not three relays to go by.
+fn circuit(seed: &Seed, store: &Path, ledger: &Ledger, at: &str) -> Option<Node<TcpStream>> {
+    if at.parse::<std::net::SocketAddr>().is_ok_and(|at| at.ip().is_loopback()) {
+        return None;
+    }
+    let Some(peer::Message::Relays(notices)) =
+        peer::Message::decode(&wallet::stored(seed, &std::fs::read(beside(store)).ok()?)?)
+    else {
+        return None;
+    };
+    let (relays, lot): (Vec<_>, _) = (ledger.registered().copied().collect(), random::<32>().ok()?);
+    let first = wallet::draw(wallet::backed(notices, &relays), 1, &lot).pop()?;
+    let mut node = connect(&first.place.to_string()).ok()?;
+    let name = keys::node_name(&first.key);
+    let (first, on): (Vec<_>, _) = wallet::backed(node.notices().ok()?, &relays)
+        .into_iter()
+        .partition(|notice| keys::node_name(&notice.key) == name);
+    let on = wallet::draw(on, 2, &lot);
+    (first.len() == 1 && on.len() == 2)
+        .then(|| node.path = first.iter().chain(&on).map(|notice| notice.route).collect())?;
+    Some(node)
 }
 
 /// The proxy the links to nodes go by, if `--tor` named one.

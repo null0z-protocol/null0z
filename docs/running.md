@@ -220,6 +220,11 @@ coins never lie at a public address. Bonds made before 2026-12-12 came back to a
 the same way. To keep a relay registered, bond
 it again before its term ends; the relay moves to the new bond by itself.
 
+Once relays are registered, a wallet told of a node on another machine reads the chain through three of them
+from its second run on (the relays it knows are kept beside the store, in `my.store.relays`): the node that
+serves the blocks sees a relay, not the wallet. A wallet whose node is on the same machine reads from it
+directly. If the relays do not answer, the wallet says so and reads from the node itself.
+
 A relay whose link to a node ends is forgotten by that node until the relay signs a newer notice, so one that
 stops is soon no longer offered to wallets. A payment already wrapped for one that stopped is lost on the way
 and sent again by the wallet the next time it runs, two blocks or more later.

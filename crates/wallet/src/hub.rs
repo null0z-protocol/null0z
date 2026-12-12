@@ -286,7 +286,7 @@ fn talk(shared: &Shared, mut stream: TcpStream) -> io::Result<()> {
 fn opened(shared: &Shared, channel: Channel) -> io::Result<Message> {
     let mut ledger = Ledger::new(Viewer::new(&[0; 32], 0));
     ledger.t_addrs = vec![channel.address()];
-    let (ledger, _, settled): Followed = follow(ledger, false, &shared.node, randomx::work())?;
+    let (ledger, _, settled): Followed = follow(None, ledger, false, &shared.node, randomx::work())?;
     let holds = |ledger: &Ledger| {
         ledger.public.iter().any(|coin| (coin.tx, coin.index, coin.value) == (channel.tx, channel.index, channel.value))
     };
@@ -403,7 +403,7 @@ fn receive(store: &Path, hub: &str, node: &str, [channel, payment, amount, invoi
     // does is read from the first block.
     let mut watch = Ledger::new(Viewer::new(&[0; 32], 0));
     watch.t_addrs = vec![channel.address()];
-    let (watch, ..) = follow(watch, false, node, randomx::work())?;
+    let (watch, ..) = follow(None, watch, false, node, randomx::work())?;
     if !stands(&channel, &held, &watch) {
         return Err(Error::other("the channel is spent or ends before the hold does: nothing was shown"));
     }

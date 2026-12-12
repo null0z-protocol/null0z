@@ -9,10 +9,16 @@
 //!
 //! What a node still learns: the node before it, the node after it, and how many layers it took off before the
 //! size ran out, so about where on the path it is. The one-way packet is the base: a payment's first leg and a
-//! message are each one of these. Circuits that answer are not here yet.
+//! message are each one of these.
+//!
+//! A packet may ask for an answer (spec: "Network", two-way circuits): each layer's secret also gives its node a
+//! key for the way back (`Back`). The path's last seals the answer in chunks of one size; each node on the way
+//! back covers each chunk once more under its own key, so no chunk has a byte in common with what it was a link
+//! before, and only the sender, who made every layer, takes the covers off and opens it. A wallet reads the chain
+//! this way: the node that serves the blocks sees a relay, and the relay that sees the wallet sees only chunks.
 
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead, KeyInit, Nonce};
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Nonce};
 use hash::{Digest, Tag, hash};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024KeyPair, MlKem1024PublicKey};
 use zeroize::Zeroizing;
@@ -26,6 +32,14 @@ const HEAD: usize = 64 + 4 + SEAL;
 /// The sizes a packet may have, so its size says little of what it carries: a message, a payment of any shape.
 /// Provisional.
 pub const SIZES: [usize; 3] = [1 << 13, 1 << 16, 1 << 20];
+/// Bytes of a chunk of an answer on its way back.
+pub const CHUNK: usize = SIZES[1];
+/// The most chunks one answer takes: more than the largest answer a wallet asks for.
+pub const CHUNKS: u32 = 640;
+
+/// A node's key for the answer to one packet, from the secret of its layer: kept by each node on the path while
+/// the answer may come, and by the sender for each. Wiped when dropped.
+pub struct Back(Zeroizing<[u8; 32]>);
 
 /// A node's key to open the layers wrapped for it. Made fresh when the node starts.
 pub struct Keys(MlKem1024KeyPair);
@@ -59,10 +73,11 @@ fn filled(mut bytes: Vec<u8>, size: usize, seed: &[u8; 32]) -> Vec<u8> {
 }
 
 /// Wraps `message` for the nodes with the keys `path`, the first to open first, as a packet of the smallest of
-/// `SIZES` that holds it. `random` gives fresh secret bytes, asked once a node and once more. `None` if the
-/// path is empty, a key is not an ML-KEM key, or the message is too long for the largest size.
-pub fn wrap(path: &[[u8; KEY]], message: &[u8], mut random: impl FnMut() -> [u8; 32]) -> Option<Vec<u8>> {
-    let (mut inside, mut next) = (message.to_vec(), [0; 64]);
+/// `SIZES` that holds it, with each node's key for an answer, in the path's order. `random` gives fresh secret
+/// bytes, asked once a node and once more. `None` if the path is empty, a key is not an ML-KEM key, or the message
+/// is too long for the largest size.
+pub fn wrap(path: &[[u8; KEY]], message: &[u8], mut random: impl FnMut() -> [u8; 32]) -> Option<(Vec<u8>, Vec<Back>)> {
+    let (mut inside, mut next, mut backs) = (message.to_vec(), [0; 64], vec![]);
     for key in path.iter().rev() {
         let public = MlKem1024PublicKey::from(*key);
         if !mlkem1024::validate_public_key(&public) {
@@ -71,12 +86,91 @@ pub fn wrap(path: &[[u8; KEY]], message: &[u8], mut random: impl FnMut() -> [u8;
         let (sealed, secret) = mlkem1024::encapsulate(&public, random());
         let (secret, len) = (Zeroizing::new(secret), u32::try_from(inside.len()).ok()?);
         let [head, body] = ciphers(&secret, sealed.as_slice());
+        backs.insert(0, Back::of(&secret, sealed.as_slice()));
         let head = head.encrypt(&Nonce::<Aes256Gcm>::default(), &[&next[..], &len.to_le_bytes()].concat()[..]).ok()?;
         let body = body.encrypt(&Nonce::<Aes256Gcm>::default(), &inside[..]).ok()?;
         (inside, next) = ([&sealed.as_slice()[..], &head, &body].concat(), name(key));
     }
     let size = SIZES.into_iter().find(|size| *size >= inside.len()).filter(|_| !path.is_empty())?;
-    Some(filled(inside, size, &random()))
+    Some((filled(inside, size, &random()), backs))
+}
+
+/// The answer `bytes` as the path's last sends it back under `back`: its length, then the bytes, sealed in chunks
+/// of `CHUNK` bytes. `None` if it takes more than `CHUNKS`.
+#[must_use]
+pub fn answer(back: &Back, bytes: &[u8]) -> Option<Vec<Vec<u8>>> {
+    let all = [&u64::try_from(bytes.len()).unwrap_or(u64::MAX).to_le_bytes()[..], bytes].concat();
+    let chunks: Vec<_> = (0u32..).zip(all.chunks(CHUNK - SEAL)).map(|(n, part)| back.seal(n, part)).collect();
+    (chunks.len() <= CHUNKS as usize).then_some(chunks)
+}
+
+/// How many chunks the answer to a packet wrapped with `backs` comes in, from its first chunk: `None` if that is not
+/// one.
+#[must_use]
+pub fn chunks(backs: &[Back], first: &[u8]) -> Option<usize> {
+    let opened = opened(backs, 0, first)?;
+    let len = usize::try_from(u64::from_le_bytes(*opened.first_chunk::<8>()?)).ok()?;
+    Some(len.checked_add(8)?.div_ceil(CHUNK - SEAL))
+}
+
+/// The answer to a packet wrapped with `backs`, from its chunks as they came, each with its number: `None` until
+/// all have come, or if one was changed on the way.
+#[must_use]
+pub fn read(backs: &[Back], chunks: &[(u32, Vec<u8>)]) -> Option<Vec<u8>> {
+    let mut all = vec![];
+    for (want, (n, chunk)) in (0u32..).zip(chunks) {
+        all.extend(opened(backs, *n, chunk).filter(|_| *n == want)?);
+    }
+    let (len, bytes) = all.split_first_chunk::<8>()?;
+    bytes.get(..usize::try_from(u64::from_le_bytes(*len)).ok()?).map(<[u8]>::to_vec)
+}
+
+/// Chunk `n` of an answer with each cover taken off and opened under the path's last key.
+fn opened(backs: &[Back], n: u32, chunk: &[u8]) -> Option<Vec<u8>> {
+    let (last, on) = backs.split_last()?;
+    let mut chunk = chunk.to_vec();
+    for back in on {
+        back.cover(n, &mut chunk);
+    }
+    last.open(n, &chunk)
+}
+
+impl Back {
+    /// The key from a layer's secret and what sealed it.
+    fn of(secret: &[u8; 32], sealed: &[u8]) -> Self {
+        let key = Zeroizing::new(hash(Tag::Route, &[secret, sealed, b"back"]));
+        Self(Zeroizing::new(std::array::from_fn(|i| key[i])))
+    }
+
+    /// The cipher for chunk `n`, and its nonce: each key covers or seals a chunk number once.
+    fn cipher(&self, n: u32) -> (Aes256Gcm, Nonce<Aes256Gcm>) {
+        let mut nonce = Nonce::<Aes256Gcm>::default();
+        nonce[..4].copy_from_slice(&n.to_le_bytes());
+        (Aes256Gcm::new_from_slice(&self.0[..]).expect("32 bytes is an AES-256 key"), nonce)
+    }
+
+    /// Covers chunk `n` of an answer on its way back, as each node on the path does, or takes the cover off: the
+    /// same either way. A cover is AES-256-GCM's stream with no tag, so it keeps the chunk's size: whoever changes
+    /// a byte is caught by the last node's seal.
+    pub fn cover(&self, n: u32, chunk: &mut [u8]) {
+        let (cipher, nonce) = self.cipher(n);
+        // Only a chunk over 64 GB is refused.
+        let _ = cipher.encrypt_inout_detached(&nonce, b"", chunk.into());
+    }
+
+    /// Chunk `n` sealed, the rest of `CHUNK` filled with zeros first.
+    fn seal(&self, n: u32, part: &[u8]) -> Vec<u8> {
+        let (cipher, nonce) = self.cipher(n);
+        let mut part = part.to_vec();
+        part.resize(CHUNK - SEAL, 0);
+        cipher.encrypt(&nonce, &part[..]).expect("a chunk is far below the GCM limit")
+    }
+
+    /// What chunk `n` sealed, or `None` if it was changed.
+    fn open(&self, n: u32, chunk: &[u8]) -> Option<Vec<u8>> {
+        let (cipher, nonce) = self.cipher(n);
+        cipher.decrypt(&nonce, chunk).ok()
+    }
 }
 
 impl Keys {
@@ -92,11 +186,11 @@ impl Keys {
         *self.0.public_key().as_slice()
     }
 
-    /// Opens this node's layer of `packet`. `randomness` must be fresh: it fills the packet handed on. `None` if
-    /// the packet is not of a size packets have or its layer was not wrapped for this node; the bytes come from
-    /// strangers.
+    /// Opens this node's layer of `packet`, with its key for an answer. `randomness` must be fresh: it fills the
+    /// packet handed on. `None` if the packet is not of a size packets have or its layer was not wrapped for this
+    /// node; the bytes come from strangers.
     #[must_use]
-    pub fn peel(&self, packet: &[u8], randomness: &[u8; 32]) -> Option<Peeled> {
+    pub fn peel(&self, packet: &[u8], randomness: &[u8; 32]) -> Option<(Peeled, Back)> {
         let (sealed, rest) = packet.split_first_chunk::<KEY>().filter(|_| SIZES.contains(&packet.len()))?;
         let (head, rest) = rest.split_first_chunk::<HEAD>()?;
         let secret = Zeroizing::new(mlkem1024::decapsulate(self.0.private_key(), &MlKem1024Ciphertext::from(*sealed)));
@@ -105,11 +199,12 @@ impl Keys {
         let (next, len) = head.split_first_chunk::<64>()?;
         let len = usize::try_from(u32::from_le_bytes(len.try_into().ok()?)).ok()?;
         let inside = body.decrypt(&Nonce::<Aes256Gcm>::default(), rest.get(..len.checked_add(SEAL)?)?).ok()?;
-        Some(if *next == [0; 64] {
+        let peeled = if *next == [0; 64] {
             Peeled::Last(inside)
         } else {
             Peeled::Next(*next, filled(inside, packet.len(), randomness))
-        })
+        };
+        Some((peeled, Back::of(&secret, sealed)))
     }
 }
 
@@ -126,7 +221,7 @@ mod tests {
             [count; 32]
         };
         let (message, mut packet) = (vec![7; 5_000], vec![]);
-        packet.clone_from(&wrap(&path, &message, random).unwrap());
+        packet.clone_from(&wrap(&path, &message, random).unwrap().0);
         assert_eq!(packet.len(), SIZES[1], "three layers and 5 kB do not fit the smallest size");
         // Invariant: the packet has one size on every link and shares no run of bytes with what it was before.
         for (at, node) in nodes.iter().enumerate() {
@@ -136,7 +231,7 @@ mod tests {
             changed[KEY + HEAD + 3] ^= 1;
             assert!(node.peel(&changed, &[9; 32]).is_none() && node.peel(&packet[1..], &[9; 32]).is_none());
             // Each node fills with bytes of its own: the same randomness twice would show as the same filling.
-            match node.peel(&packet, &[10 + u8::try_from(at).unwrap(); 32]).unwrap() {
+            match node.peel(&packet, &[10 + u8::try_from(at).unwrap(); 32]).unwrap().0 {
                 Peeled::Next(next, inside) => {
                     assert_eq!((next, inside.len()), (name(&path[at + 1]), packet.len()));
                     assert!(!packet.windows(32).any(|run| inside.windows(32).any(|other| run == other)));
@@ -146,12 +241,51 @@ mod tests {
             }
         }
         // The filling at the end is no part of a layer: a node that changes it changes nothing.
-        let mut packet = wrap(&path[2..], &[5; 10], || [4; 32]).unwrap();
+        let mut packet = wrap(&path[2..], &[5; 10], || [4; 32]).unwrap().0;
         assert_eq!(packet.len(), SIZES[0]);
         *packet.last_mut().unwrap() ^= 1;
-        assert_eq!(nodes[2].peel(&packet, &[9; 32]), Some(Peeled::Last(vec![5; 10])));
+        assert_eq!(nodes[2].peel(&packet, &[9; 32]).map(|(peeled, _)| peeled), Some(Peeled::Last(vec![5; 10])));
         // No path, a key that is not one, or more than the largest size holds: nothing is wrapped.
         assert!(wrap(&[], &message, || [4; 32]).is_none() && wrap(&[[0xff; KEY]], &message, || [4; 32]).is_none());
         assert!(wrap(&path, &vec![0; SIZES[2]], || [4; 32]).is_none());
+    }
+
+    #[test]
+    fn an_answer_comes_back_covered_on_every_link_and_only_the_sender_opens_it() {
+        let nodes = [1, 2, 3].map(|seed| Keys::new([seed; 64]));
+        let path = nodes.each_ref().map(Keys::public);
+        let (mut packet, backs) = wrap(&path, b"headers after block 7", || [3; 32]).unwrap();
+        let mut theirs = vec![];
+        for node in &nodes {
+            let (peeled, back) = node.peel(&packet, &[8; 32]).unwrap();
+            theirs.push(back);
+            match peeled {
+                Peeled::Next(_, inside) => packet = inside,
+                Peeled::Last(asked) => assert_eq!(asked, b"headers after block 7"),
+            }
+        }
+        // Three chunks: the last node seals, each before it covers, and each link sees other bytes.
+        let answer: Vec<u8> = (0..2 * CHUNK).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let mut chunks: Vec<(u32, Vec<u8>)> = (0u32..).zip(super::answer(&theirs[2], &answer).unwrap()).collect();
+        assert_eq!(chunks.len(), 3);
+        for back in theirs[..2].iter().rev() {
+            for (n, chunk) in &mut chunks {
+                let before = chunk.clone();
+                back.cover(*n, chunk);
+                assert_eq!(chunk.len(), CHUNK);
+                assert!(!before.windows(32).any(|run| chunk.windows(32).any(|other| run == other)));
+            }
+        }
+        assert_eq!(super::chunks(&backs, &chunks[0].1), Some(3));
+        assert_eq!(read(&backs, &chunks), Some(answer.clone()));
+        // Not all come, out of order, or one changed: nothing is read.
+        assert_eq!(read(&backs, &chunks[..2]), None);
+        let mut swapped = chunks.clone();
+        swapped.swap(0, 1);
+        assert_eq!(read(&backs, &swapped), None);
+        chunks[1].1[5] ^= 1;
+        assert_eq!(read(&backs, &chunks), None);
+        // An answer longer than `CHUNKS` chunks is not sent.
+        assert!(super::answer(&theirs[2], &vec![0; CHUNKS as usize * CHUNK]).is_none());
     }
 }

@@ -618,13 +618,23 @@ pub fn stored(seed: &Seed, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     cipher(seed).decrypt(&Nonce::<Aes256Gcm>::from(*nonce), sealed).ok().map(Zeroizing::new)
 }
 
+/// The most blocks asked for in one packet through relays.
+const LIGHTS: usize = 64;
+
 /// The wallet's link to the one node it asks for the chain: the encrypted link of `crates/link`, speaking the
 /// messages of `crates/peer` as a peer that has no chain to give. The node sees that every block is fetched and
-/// when a transaction is sent, not which notes are the wallet's.
+/// when a transaction is sent, not which notes are the wallet's. With a `path`, the node is the path's first relay
+/// and the questions go wrapped through it: the relay sees the wallet and not what it reads, and the path's last
+/// sees what is read and not by whom (spec: "The wallet program and a node").
 pub struct Node<S> {
     stream: S,
     seal: Seal,
     open: Open,
+    /// The keys for packets of the relays the questions go by, this link's own node first; none to ask the node.
+    pub path: Vec<[u8; route::KEY]>,
+    /// The secret each packet's randomness is drawn from, with the packets wrapped so far.
+    lot: Zeroizing<Digest>,
+    asked: u64,
     /// The relays registered on the chain as the wallet followed it: when there are three or more with notices,
     /// a payment goes by three of them, drawn here, and not by the node's peers.
     pub relays: Vec<Bond>,
@@ -641,7 +651,8 @@ impl<S: Read + Write> Node<S> {
     /// If the stream fails.
     pub fn connect(mut stream: S, randomness: [u8; 64]) -> io::Result<Self> {
         let (seal, open) = link::connect(&mut stream, randomness)?;
-        Ok(Node { stream, seal, open, relays: vec![], proxy: None, by: vec![] })
+        let lot = Zeroizing::new(hash(Tag::Route, &[&randomness, b"asks"]));
+        Ok(Node { stream, seal, open, path: vec![], lot, asked: 0, relays: vec![], proxy: None, by: vec![] })
     }
 
     /// Brings `ledger` up to the node's chain, block by block from the last it took, each checked by
@@ -659,24 +670,78 @@ impl<S: Read + Write> Node<S> {
     ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         let mut settled = None;
         loop {
-            let ask = Message::GetHeaders(vec![ledger.end.id]);
-            let headers =
-                self.ask(&ask, |answer| if let Message::Headers(headers) = answer { Some(headers) } else { None })?;
-            for (left, header) in (1..=headers.len()).rev().zip(&headers) {
-                if left == SETTLED {
-                    settled = Some(ledger.encode());
-                }
-                let block = self.ask(&Message::GetLight(header.id()), |answer| match answer {
-                    Message::Light(block) => Some(Some(block)),
-                    Message::Missing(_) => Some(None),
-                    _ => None,
-                })?;
-                if !block.is_some_and(|block| block.header == *header && ledger.add(*block, now, &work)) {
-                    return Err(ErrorKind::InvalidData.into());
+            let Some(Message::Headers(headers)) = self.fetch(&[Message::GetHeaders(vec![ledger.end.id])])?.pop() else {
+                return Err(ErrorKind::InvalidData.into());
+            };
+            let mut at = 0;
+            while at < headers.len() {
+                let asks: Vec<_> = headers[at..].iter().take(LIGHTS).map(|h| Message::GetLight(h.id())).collect();
+                for answer in self.fetch(&asks)? {
+                    if headers.len() - at == SETTLED {
+                        settled = Some(ledger.encode());
+                    }
+                    let Message::Light(block) = answer else { return Err(ErrorKind::InvalidData.into()) };
+                    if block.header != headers[at] || !ledger.add(*block, now, &work) {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    at += 1;
                 }
             }
             if !peer::full(&headers) {
                 return Ok(settled);
+            }
+        }
+    }
+
+    /// The notices of the relays registered now, as the node, or the path's last, has them.
+    ///
+    /// # Errors
+    /// If the stream fails or the answer is not one.
+    pub fn notices(&mut self) -> io::Result<Vec<Notice>> {
+        match self.fetch(&[Message::GetRelays])?.pop() {
+            Some(Message::Relays(notices)) => Ok(notices),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
+    }
+
+    /// The answers to `asks`, questions about the chain, in order: from the node one by one, or through the path
+    /// in one packet, whose last answers as many as fit and at least one.
+    fn fetch(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
+        if !self.path.is_empty() {
+            return self.through(asks);
+        }
+        let answer = |answer| match answer {
+            Message::Headers(_) | Message::Light(_) | Message::Missing(_) | Message::Relays(_) => Some(answer),
+            _ => None,
+        };
+        asks.iter().map(|ask| self.ask(ask, answer)).collect()
+    }
+
+    /// `asks` wrapped for the path, and the answers its last sends back, which only this end can open.
+    fn through(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
+        self.asked += 1;
+        let lot = hash(Tag::Route, &[&self.lot[..], &self.asked.to_le_bytes()]);
+        let mut count = 0_u8;
+        let fresh = || {
+            count += 1;
+            std::array::from_fn(|i| hash(Tag::Route, &[&lot, &[count]])[i])
+        };
+        let (packet, backs) = route::wrap(&self.path, &peer::joined(asks), fresh).ok_or(ErrorKind::InvalidData)?;
+        let id = u64::from_le_bytes(std::array::from_fn(|i| lot[i]));
+        self.seal.send(&mut self.stream, &Message::Ask(id, packet).encode())?;
+        let (mut chunks, mut all) = (vec![], None);
+        loop {
+            let Some(Message::Back(back, n, chunk)) = self.heard()? else { continue };
+            if back != id {
+                continue;
+            }
+            all = all.or_else(|| route::chunks(&backs, &chunk));
+            chunks.push((n, chunk));
+            if chunks.len() >= all.ok_or(ErrorKind::InvalidData)? {
+                let answers = route::read(&backs, &chunks).and_then(|bytes| peer::parted(&bytes));
+                return answers
+                    .filter(|answers| !answers.is_empty() && answers.len() <= asks.len())
+                    .ok_or(ErrorKind::InvalidData.into());
             }
         }
     }
@@ -709,7 +774,7 @@ impl<S: Read + Write> Node<S> {
                 count += 1;
                 hash::hash(hash::Tag::Route, &[&randomness, &[count]])[..32].try_into().unwrap_or([0; 32])
             };
-            let packet = route::wrap(&keys, &stem, fresh).ok_or(ErrorKind::InvalidData)?;
+            let (packet, _) = route::wrap(&keys, &stem, fresh).ok_or(ErrorKind::InvalidData)?;
             let link = hash::hash(hash::Tag::Route, &[&randomness, b"link"]);
             if self.handed(path[0].place, packet, link).is_ok() {
                 self.by = path.iter().map(|notice| keys::node_name(&notice.key)).collect();
@@ -740,14 +805,13 @@ impl<S: Read + Write> Node<S> {
             _ => vec![],
         };
         let packet = route::wrap(&path, &stem, random);
-        let message = packet.map_or(stem, |packet| Message::Packet(packet).encode());
+        let message = packet.map_or(stem, |(packet, _)| Message::Packet(packet).encode());
         self.seal.send(&mut self.stream, &message)?;
         self.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
     }
 
-    /// Three registered relays, drawn at random from the notices the node gives that the chain stands behind:
-    /// the bond is one the wallet saw registered for the key's name, and the key signed the notice. An error if
-    /// there are not three.
+    /// Three registered relays, drawn at random from the notices the node gives that the chain stands behind. An
+    /// error if there are not three.
     fn drawn(&mut self, randomness: &[u8; 32]) -> io::Result<Vec<Notice>> {
         if self.relays.len() < 3 {
             return Err(ErrorKind::NotFound.into());
@@ -756,22 +820,7 @@ impl<S: Read + Write> Node<S> {
             Message::Relays(notices) => Some(notices),
             _ => None,
         })?;
-        let backed = |notice: &Notice| {
-            let name = keys::node_name(&notice.key);
-            self.relays.iter().any(|bond| bond.at == notice.bond && bond.name == name)
-                && keys::notice_verify(&notice.key, &notice.signed(), &notice.signature)
-        };
-        let mut good: Vec<Notice> = notices.into_iter().filter(backed).collect();
-        good.sort_by_key(|notice| keys::node_name(&notice.key));
-        good.dedup_by_key(|notice| keys::node_name(&notice.key));
-        let mut path = vec![];
-        for draw in 0..3_u8 {
-            let lot = hash::hash(hash::Tag::Route, &[randomness, b"draw", &[draw]]);
-            let lot = usize::from(u16::from_le_bytes([lot[0], lot[1]]));
-            if !good.is_empty() {
-                path.push(good.swap_remove(lot % good.len()));
-            }
-        }
+        let path = draw(backed(notices, &self.relays), 3, randomness);
         if path.len() == 3 { Ok(path) } else { Err(ErrorKind::NotFound.into()) }
     }
 
@@ -788,24 +837,57 @@ impl<S: Read + Write> Node<S> {
         first.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
     }
 
-    /// Sends `message` and waits for the answer `wanted` picks. The node's own question about this side's chain
-    /// is answered with no headers; anything else it says meanwhile is passed over.
+    /// Sends `message` and waits for the answer `wanted` picks; anything else the node says meanwhile is passed
+    /// over.
     fn ask<T>(&mut self, message: &Message, wanted: impl Fn(Message) -> Option<T>) -> io::Result<T> {
         self.seal.send(&mut self.stream, &message.encode())?;
         loop {
-            match Message::decode(&self.open.receive(&mut self.stream)?).ok_or(ErrorKind::InvalidData)? {
-                Message::GetHeaders(_) => self.seal.send(&mut self.stream, &Message::Headers(vec![]).encode())?,
-                // A node that reads padded messages gets them: what the wallet sends, a payment above all, shows
-                // only its size class.
-                Message::Am(_, _, protocol) if protocol >= peer::PADS => self.seal.pad(),
-                answer => {
-                    if let Some(wanted) = wanted(answer) {
-                        return Ok(wanted);
-                    }
-                }
+            if let Some(wanted) = self.heard()?.and_then(&wanted) {
+                return Ok(wanted);
             }
         }
     }
+
+    /// The node's next message, or `None` for one this end answers itself: its question about this side's chain,
+    /// answered with no headers, and the protocol it runs.
+    fn heard(&mut self) -> io::Result<Option<Message>> {
+        match Message::decode(&self.open.receive(&mut self.stream)?).ok_or(ErrorKind::InvalidData)? {
+            Message::GetHeaders(_) => self.seal.send(&mut self.stream, &Message::Headers(vec![]).encode())?,
+            // A node that reads padded messages gets them: what the wallet sends, a payment above all, shows only
+            // its size class.
+            Message::Am(_, _, protocol) if protocol >= peer::PADS => self.seal.pad(),
+            answer => return Ok(Some(answer)),
+        }
+        Ok(None)
+    }
+}
+
+/// The notices among `notices` that the chain stands behind, one for each relay: the bond is one of `relays`,
+/// registered for the key's name, and the key signed the notice.
+#[must_use]
+pub fn backed(notices: Vec<Notice>, relays: &[Bond]) -> Vec<Notice> {
+    let backed = |notice: &Notice| {
+        let name = keys::node_name(&notice.key);
+        relays.iter().any(|bond| bond.at == notice.bond && bond.name == name)
+            && keys::notice_verify(&notice.key, &notice.signed(), &notice.signature)
+    };
+    let mut good: Vec<Notice> = notices.into_iter().filter(backed).collect();
+    good.sort_by_key(|notice| keys::node_name(&notice.key));
+    good.dedup_by_key(|notice| keys::node_name(&notice.key));
+    good
+}
+
+/// `count` of `notices` drawn at random by `randomness`, or as many as there are.
+#[must_use]
+pub fn draw(mut notices: Vec<Notice>, count: u8, randomness: &[u8; 32]) -> Vec<Notice> {
+    let mut path = vec![];
+    for draw in 0..count {
+        let lot = hash(Tag::Route, &[randomness, b"draw", &[draw]]);
+        if !notices.is_empty() {
+            path.push(notices.swap_remove(usize::from(u16::from_le_bytes([lot[0], lot[1]])) % notices.len()));
+        }
+    }
+    path
 }
 
 /// A shielded transaction, its proof still to make, and the witness that proof needs. The payment's notes, each

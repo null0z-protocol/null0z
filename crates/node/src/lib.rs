@@ -91,6 +91,11 @@ const PROOFS: u32 = 180;
 /// The most packets a node opens for one peer in a minute; the rest are dropped. Provisional: a packet costs
 /// its sender nothing a node on its way can see, so this is all that bounds the work a peer can ask for.
 const PACKETS: u32 = 60;
+/// How long a node keeps the way back of a packet that asks for an answer, and the most it keeps for one peer
+/// and in all: an answer comes within seconds, and a peer cannot fill the node with ways. Provisional.
+const BACK: u64 = 120;
+const BACKS: usize = 64;
+const WAYS_BACK: usize = 4_096;
 /// How often a node tells its peers it is still there.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
 /// How often a padded link may be covered: each second, with odds of one in `COVER`, about 50 bytes a second for
@@ -149,6 +154,8 @@ pub struct Node<W, P> {
     packets: Mutex<Vec<(SocketAddr, u64, u32)>>,
     /// The first bytes of the packets opened last: one opened is not opened again, whoever sends it. Locked alone.
     opened: Mutex<VecDeque<[u8; 32]>>,
+    /// The ways back of the packets handed on that ask for an answer. Locked alone.
+    backs: Mutex<Vec<WayBack>>,
     /// The places each peer has named that this node took into its book, counted. Locked alone.
     named: Mutex<Vec<(SocketAddr, usize)>>,
     /// The proofs checked for relay in the minute that began at the first number: all, and those for peers that
@@ -184,6 +191,10 @@ type Odd = (Vec<[u8; 32]>, Vec<(SocketAddr, u32)>);
 
 /// A block handed out to be merge-mined: what commits to it, the block, who it pays and when it was made.
 type Job = ([u8; 32], Block, String, u64);
+
+/// The way back of a packet handed on: the peer it came from and its number there, the peer it went to and its
+/// number there, this node's key for the answer, and when it was handed on.
+type WayBack = (SocketAddr, u64, SocketAddr, u64, route::Back, u64);
 
 /// A peer, its key for packets, and its peers' such keys.
 type Way = (SocketAddr, [u8; route::KEY], Vec<[u8; route::KEY]>);
@@ -245,6 +256,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             routes,
             packets,
             opened,
+            backs: Mutex::default(),
             named,
             proofs,
             relay: None,
@@ -633,10 +645,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             // Its layer opened: on to the peer the layer names, or, as the path's last, a transaction on its
             // first leg. A packet that opens to nothing is dropped: who handed it on did not make it.
             Message::Packet(packet) if self.counted(at) && self.fresh(&packet) => {
-                match random().ok().and_then(|fresh| self.route.peel(&packet, &fresh)) {
+                match random().ok().and_then(|fresh| self.route.peel(&packet, &fresh)).map(|(peeled, _)| peeled) {
                     Some(route::Peeled::Next(name, packet)) => {
-                        let named = |(_, key, _): &&Way| route::name(key) == name;
-                        let next = lock(&self.routes).iter().find(named).map(|way| way.0);
+                        let next = self.next(&name);
                         self.send(|to| Some(*to) == next, &Message::Packet(packet).encode());
                     }
                     Some(route::Peeled::Last(bytes)) => {
@@ -648,8 +659,66 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     None => {}
                 }
             }
+            // A packet that asks for an answer: handed on with the way back kept, or answered as the path's last.
+            Message::Ask(id, packet) if self.counted(at) && self.fresh(&packet) => {
+                match random().ok().and_then(|fresh| self.route.peel(&packet, &fresh)) {
+                    Some((route::Peeled::Next(name, packet), back)) => {
+                        let (Some(next), Ok(on)) = (self.next(&name), random::<8>()) else { return };
+                        let on = u64::from_le_bytes(*on);
+                        let (now, mut backs) = (now(), lock(&self.backs));
+                        backs.retain(|way| way.5 + BACK > now);
+                        if backs.len() >= WAYS_BACK || backs.iter().filter(|way| way.0 == at).count() >= BACKS {
+                            return;
+                        }
+                        backs.push((at, id, next, on, back, now));
+                        drop(backs);
+                        self.send(|to| *to == next, &Message::Ask(on, packet).encode());
+                    }
+                    Some((route::Peeled::Last(bytes), back)) => {
+                        let answers = peer::asked(&bytes).map(|asks| self.served(&asks));
+                        for (n, chunk) in
+                            (0u32..).zip(answers.and_then(|bytes| route::answer(&back, &bytes)).unwrap_or_default())
+                        {
+                            self.send(|to| *to == at, &Message::Back(id, n, chunk).encode());
+                        }
+                    }
+                    None => {}
+                }
+            }
+            // A chunk of an answer coming back: covered once more and handed to whom the packet came from.
+            Message::Back(id, n, mut chunk) => {
+                let backs = lock(&self.backs);
+                let Some(way) = backs.iter().find(|way| way.2 == at && way.3 == id) else { return };
+                way.4.cover(n, &mut chunk);
+                let (from, id) = (way.0, way.1);
+                drop(backs);
+                self.send(|to| *to == from, &Message::Back(id, n, chunk).encode());
+            }
             _ => {}
         }
+    }
+
+    /// The peer whose key for packets has the name `name`.
+    fn next(&self, name: &[u8; 64]) -> Option<SocketAddr> {
+        lock(&self.routes).iter().find(|(_, key, _)| route::name(key) == *name).map(|way| way.0)
+    }
+
+    /// The answers to the questions about the chain a wallet asked in a packet, joined as `peer::joined` has them:
+    /// all of them, or as many as fit in `peer::ANSWERS` bytes and at least one.
+    fn served(&self, asks: &[Message]) -> Vec<u8> {
+        let mut answers = vec![];
+        for ask in asks {
+            let answer = match ask {
+                Message::GetRelays => Some(Message::Relays(self.relays())),
+                ask => peer::served(ask, &lock(&self.forks)),
+            };
+            let Some(answer) = answer.map(|answer| peer::joined(&[answer])) else { break };
+            if answers.len() + answer.len() > peer::ANSWERS && !answers.is_empty() {
+                break;
+            }
+            answers.extend(answer);
+        }
+        answers
     }
 
     /// Says whether the proof of the transaction `id` from `from` may be checked, and counts it against `PROOFS`
@@ -1076,7 +1145,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     _ => Ok(()),
                 };
             }
-            Message::Routes(..) | Message::GetRoutes | Message::Packet(..) => {
+            Message::Routes(..) | Message::GetRoutes | Message::Packet(..) | Message::Ask(..) | Message::Back(..) => {
                 self.routed(at, message);
                 return Ok(());
             }
@@ -1566,6 +1635,31 @@ mod tests {
     }
 
     #[test]
+    fn a_wallet_reads_the_chain_through_three_nodes() {
+        use wallet::{Ledger, Viewer};
+        let blocks = mine(5);
+        let ((a, a_at), (b, b_at), (c, _)) =
+            (node("circuit-a", &blocks), node("circuit-b", &blocks), node("circuit-c", &[]));
+        joined(&b, a_at, &b, 5);
+        joined(&c, b_at, &c, 5);
+        until(|| lock(&a.routes).iter().any(|(.., on)| on.len() == 2) && lock(&b.routes).len() == 2);
+        // The path's last answers from its own chain: the wallet reads all five blocks, and the first two nodes
+        // keep a way back each while the answer may come.
+        let mut wallet = wallet::Node::connect(TcpStream::connect(a_at).unwrap(), [7; 64]).unwrap();
+        wallet.path = vec![a.route.public(), b.route.public(), c.route.public()];
+        let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
+        wallet.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        assert_eq!((ledger.end.height, c.height()), (5, 5));
+        assert!(!lock(&a.backs).is_empty() && !lock(&b.backs).is_empty() && lock(&c.backs).is_empty());
+        // A chunk under a number no way back has is dropped, and the link stays.
+        let mut stream = TcpStream::connect(a_at).unwrap();
+        let (mut seal, mut open) = link::connect(&mut stream, [8; 64]).unwrap();
+        seal.send(&mut stream, &Message::Back(1, 0, vec![0; route::CHUNK]).encode()).unwrap();
+        seal.send(&mut stream, &Message::GetRoutes.encode()).unwrap();
+        while !matches!(Message::decode(&open.receive(&mut stream).unwrap()), Some(Message::Paths(_))) {}
+    }
+
+    #[test]
     fn a_wrapped_transaction_passes_two_nodes_that_cannot_read_it() {
         let blocks = mine(2);
         let ((a, a_at), (b, b_at), (c, _)) =
@@ -1592,11 +1686,11 @@ mod tests {
         assert_eq!(ways[0], [keys[0]]);
         assert!(ways[1][0] == keys[1] && ways[1][1..].contains(&keys[2]), "the second node's peers are named");
         let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce).encode();
-        seal.send(&mut stream, &Message::Packet(route::wrap(&keys, &stem, || [5; 32]).unwrap()).encode()).unwrap();
+        seal.send(&mut stream, &Message::Packet(route::wrap(&keys, &stem, || [5; 32]).unwrap().0).encode()).unwrap();
         // The last reads it and takes it; the two before it handed on what they could not read.
         until(|| lock(&c.pool).held(&tx.id()).is_some());
         // A packet wrapped for no one here is dropped, and the link stays.
-        let stray = route::wrap(&[route::Keys::new([4; 64]).public()], &stem, || [5; 32]).unwrap();
+        let stray = route::wrap(&[route::Keys::new([4; 64]).public()], &stem, || [5; 32]).unwrap().0;
         seal.send(&mut stream, &Message::Packet(stray).encode()).unwrap();
         seal.send(&mut stream, &Message::GetRoutes.encode()).unwrap();
         while !matches!(Message::decode(&open.receive(&mut stream).unwrap()), Some(Message::Paths(_))) {}
@@ -1632,7 +1726,7 @@ mod tests {
         let (mut seal, _open) = link::connect(&mut stream, [7; 64]).unwrap();
         let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce).encode();
         let keys = [a.route.public(), b.route.public()];
-        seal.send(&mut stream, &Message::Packet(route::wrap(&keys, &stem, || [5; 32]).unwrap()).encode()).unwrap();
+        seal.send(&mut stream, &Message::Packet(route::wrap(&keys, &stem, || [5; 32]).unwrap().0).encode()).unwrap();
         until(|| lock(&a.pool).held(&tx.id()).is_some());
     }
 

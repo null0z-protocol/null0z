@@ -10,15 +10,17 @@ workspace = true
 
 [features]
 # The networks' constants, as in `node`: a reader of one network's node is built for that network.
-test-network = ["chain/test-network"]
-public-test-network = ["chain/public-test-network", "tx/public-test-network"]
+test-network = ["chain/test-network", "money/test-network"]
+public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network"]
 
 [dependencies]
 getrandom = "=0.4.3" # the operating system's randomness, for the link's key exchange
 chain = { version = "0.1.0", path = "../chain" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
+keys = { version = "0.1.0", path = "../keys" }
 link = { version = "0.1.0", path = "../link" }
+money = { version = "0.1.0", path = "../money" }
 peer = { version = "0.1.0", path = "../peer" }
 state = { version = "0.1.0", path = "../state" }
 tx = { version = "0.1.0", path = "../tx" }

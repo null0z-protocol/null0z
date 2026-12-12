@@ -25,12 +25,13 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
 - **Block size:** 20 MB without proofs and 40 MB of proofs, about 98 payments a block. Proofs of several
   payments can be merged into one.
 - **Payment channels:** one-way channels in the transparent pool, and a hub program that passes a payment
-  from one channel to another without being able to take it.
+  from one channel to another for a fee, without being able to take it.
 - **Wallet:** a 24-word backup, memos, savings that a second wallet can recover after a lock, and disclosure
   of single payments to a third party.
-- **Network:** links between nodes are encrypted with ML-KEM-1024 and AES-256-GCM. Payments are relayed with
-  Dandelion++ after passing through three relays registered on the chain, in a wrapped packet. A node can connect through a SOCKS5
-  proxy such as Tor's.
+- **Network:** links between nodes are encrypted with ML-KEM-1024 and AES-256-GCM. A wallet sends each payment
+  through three relays, registered on the chain by a bond, in a wrapped packet, and, when its node is on
+  another machine, reads the chain through them, so the node that serves it does not learn which wallet it is. Payments then spread by Dandelion++.
+  Nodes and wallets can connect through a SOCKS5 proxy such as Tor's.
 
 The full design is in [docs/spec.md](docs/spec.md).
 
@@ -40,13 +41,16 @@ Null0z is under development. There is no main network. A public test network run
 
 What runs: the node, the miner, the wallet, shielded and transparent payments, channels and the hub, proof
 merging, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
-network). Payments have been sent between wallets through several nodes on one machine.
+network). On the public test network, payments have been sent through three registered relays and through
+a public hub.
 
-The public test network's first nodes are
+The public test network's first nodes, each also a relay, are
 `5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`,
 `77.216.251.212:18445=1f054ba6578664a6ce990f6e838b4fa08568ead6eefc97f11ed18c2242070029` and
 `68.164.5.219:18445=9488cda017da1892e635a222aae5f7530e86e25dd82743f212171dcac37b4c79`
-(address, then the node's name). [docs/running.md](docs/running.md) says how to join it. Signed programs are
+(address, then the node's name); the first two also run public hubs on port 18446.
+[docs/running.md](docs/running.md) says how to join it. A server joins as node, relay and hub with one script,
+[null0z.org/setup-server.sh](https://null0z.org/setup-server.sh) (steps: [Run a server](https://null0z.org/docs#server)). Signed programs are
 not yet given out: build from source. The longer list of unbuilt parts is under
 [Open work](https://null0z.org/docs#missing) on the website.
 
@@ -63,7 +67,8 @@ Requirements:
 
 The programs are built and run on Windows (`x86_64-pc-windows-gnu`) and on Linux (Ubuntu 24.04, x86-64). Each
 push is built on Linux, where a node then mines and a wallet reads its chain
-(`.github/workflows/linux.yml`).
+(`.github/workflows/linux.yml`); the server setup script is run on a fresh Ubuntu machine on request
+(`.github/workflows/server.yml`).
 
 ```
 git clone https://github.com/null0z-protocol/null0z
@@ -113,7 +118,7 @@ Each primitive is tested against official vectors. The proof tests take several 
 | `crates/node`, `wallet`, `channel`, `start`, `explorer` | The programs |
 | `vendor/plonky3` | The fork of Plonky3 that the proof is built on |
 | `docs` | The specification, measurements and how to run the programs |
-| `release` | The public test network's release for Windows: the launcher, the first peers, the release key, a note, and `make.cmd`, which builds and packs it |
+| `release` | The public test network's release for Windows: `Null0z.cmd` (wallet, node and miner), `Node.cmd`, `Miner.cmd`, `Wallet.cmd`, the first peers, the release key, a note, and `make.cmd`, which builds and packs it |
 | `tools` | For developers: `start.cmd` and `start-public.cmd` (one click: build and run on the 5-second or the public test network), `bench` (measurement programs), `fuzz` (fuzzing targets, `cargo fuzz`), `supply-chain` (dependency audits, `cargo vet`) |
 | `.cargo`, `.github`, `.rustfmt.toml`, `.clippy.toml`, `.deny.toml` | Build settings, the Linux build and tests, code layout, lints, the dependency policy (`cargo deny`) |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | The workspace, its exact dependencies, the compiler version |
@@ -124,7 +129,9 @@ Each primitive is tested against official vectors. The proof tests take several 
 - [docs/running.md](docs/running.md): running a node, mining and the wallet
 - [docs/benchmarks.md](docs/benchmarks.md): measured sizes and times
 - [docs/block.md](docs/block.md): block limits and proof merging
-- [docs/channels.md](docs/channels.md): payment channels
+- [docs/channels.md](docs/channels.md): payment channels and hubs
+- [docs/difficulty.md](docs/difficulty.md): difficulty when a large miner comes and goes
+- [docs/limits.md](docs/limits.md): what a user has to trust, what is still classical, what is not finished
 - [docs/zero-knowledge-binary.md](docs/zero-knowledge-binary.md): how the proof hides the spender's secrets
 - [null0z.org/technology](https://null0z.org/technology): an overview of the protocol
 

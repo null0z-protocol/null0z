@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/*"]
+exclude = ["vendor", "tools"] # the binary prover's fork of Plonky3, a workspace of its own
+
+[workspace.package]
+edition = "2024"
+license = "MIT"
+publish = false
+
+# Optimized even in debug builds (overflow checks stay on): unoptimized SLH-DSA key generation takes seconds.
+[profile.dev]
+opt-level = 3
+
+# Overflow checks in every build: consensus arithmetic must panic, never wrap differently on different nodes.
+[profile.release]
+overflow-checks = true
+strip = true # smaller programs to hand out
+
+[profile.bench]
+overflow-checks = true
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_docs = "deny"
+
+[workspace.lints.clippy]
+pedantic = { level = "warn", priority = -1 }
+
+[workspace.metadata.vet]
+store = { path = "tools/supply-chain" } # the dependency audits (`cargo vet`)

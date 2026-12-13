@@ -1,0 +1,1034 @@
+//! What two nodes say to each other to agree on the chain, headers first (spec: "Network", "Consensus").
+//!
+//! A node asks a peer for the headers after its own chain and checks each one: parent, height, difficulty, time
+//! and proof of work. It keeps none of them, only the last ID of each full batch. If the chain they add up to has
+//! more work than its own, it asks for the same batches again, takes one only if it links to the ID kept for it,
+//! and fetches that batch's blocks in order. So a block is asked for only once its chain has shown more work, its
+//! parent is always there before it, and a peer cannot fill memory or disk with headers or blocks that cost it
+//! nothing to make.
+//!
+//! This is the conversation only: it takes a message and gives the reply. The link the messages travel over is
+//! `link`; who is joined, for how long, and which transactions are passed on are `node`'s. Not here yet: a pruned
+//! node fetching a chain that branches off below the blocks it has (`Stopped::Deep`).
+
+use chain::{End, HEADER, Header};
+use forks::{Forks, Refused};
+use hash::{Digest, Tag, hash};
+use state::Block;
+use state::Report;
+use std::collections::VecDeque;
+use std::io::ErrorKind;
+use std::net::{Ipv6Addr, SocketAddr};
+use tx::{Proved, Tx};
+
+/// The most headers in one message.
+pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
+/// The most bytes of headers in one message, which merge-mined headers, each with a Monero coinbase, can reach
+/// before `BATCH` does.
+pub const HEADERS: usize = 32 << 20;
+/// The most blocks a node names to say where its chain is: enough for any height.
+const LOCATOR: usize = 64;
+/// The most keys one `Routes` names: a node's own and some of its peers'.
+pub const ROUTES: usize = 9;
+/// The most ways one `Paths` names: the node's own key and a way for each peer.
+pub const WAYS: usize = 33;
+/// The most proofs asked for in one message: more than a block of the smallest payments holds.
+pub const PLACES: usize = 4_096;
+/// The most nodes named in one message.
+pub const NAMED: usize = 32;
+/// A node's address on the wire: 16 bytes, an IPv4 address written as IPv6 writes one, then the port.
+const NODE: usize = 18;
+
+/// The version of what nodes say to each other and of the rules they hold blocks to, said with `Am`. It goes up
+/// with every change an older node would not understand. A node keeps a link to a peer that runs `OLDEST` or
+/// later, speaking to each in the forms that peer knows, and a change takes effect at a height set ahead, so that
+/// updating one node splits nothing (spec: "Network", versions). Builds from before said none: protocol 0. 2: a
+/// merged block's RandomX key must be one Monero's schedule allows, from `chain::KEYS_FROM`. 3: links padded
+/// (`link::Seal::pad`) and quiet ones covered, toward peers from `PADS` on. 4: difficulty by ASERT, falling
+/// within a long wait, and block times at most two targets ahead. 5: packets that ask
+/// for an answer (`Ask`, `Back`), by which a wallet reads the chain through three relays. 6: a new key on each
+/// side of a link every 65,536 messages or GiB (`link::Seal::steps`), toward peers from `STEPS` on. 7: the relays'
+/// pool, a share of each block set aside and paid to the registered relays at each period's end
+/// (`coinbase::relay_pay`), and the fee floor at 0.00001 coin; the public test network started again from its first
+/// block with it. 8: a relay is its hub, with one stake: the channels its hub opens count with its bond, it is
+/// paid once by name, its pay is held at its bond to the term's end from `money::HELD_FROM`, and its notice names
+/// its hub. 9: coins at a k-of-n address (`keys::t_multi`), spent by `k` of its members' keys from
+/// `tx::MULTI_FROM`. 10: transparent addresses of 48 bytes, 24 under each hash (`keys::T_ADDR`), written in
+/// Bech32m: a new chain. 11: one bond a relay: its hub's channels split off it before its term, and coins that
+/// come to its address count with it (`coinbase::home`); a new chain. 12: a relay starts from a whole bond in one
+/// output and stays registered while it holds half of one (`coinbase::KEPT`), so a split's fee no longer drops
+/// it; a new chain. 13: relays check each other, report in blocks, and are paid by the checks they pass and the
+/// reports they make (`coinbase::checks`); a new chain. 14: pay by checks passed, a stretch unchecked counting as none;
+/// BLAKE2b-512 the second hash; transparent spends under ML-DSA-87 and SLH-DSA both, a channel's cooperative close
+/// under ML-DSA-87, each key's SLH-DSA signature once a transaction; 4 MB of transparent room; the proof at 2^-256
+/// with salted leaves; difficulty by ASERT from the first block; a new chain.
+pub const PROTOCOL: u32 = 14;
+/// The first protocol whose nodes read padded messages.
+pub const PADS: u32 = 3;
+/// The first protocol whose nodes read a link's new keys.
+pub const STEPS: u32 = 6;
+/// The oldest protocol this node still speaks: 14, whose chain started again.
+pub const OLDEST: u32 = 14;
+
+/// Bytes of a node's identity key, an ML-DSA-87 key.
+pub const AM_KEY: usize = 2592;
+/// Bytes of its signature.
+pub const AM_SIGNATURE: usize = 4627;
+
+/// The most notices one `Relays` holds.
+pub const RELAYS: usize = 64;
+
+/// A registered relay's word of where it is and which key opens the layers wrapped for it, signed with its
+/// lasting key (spec: "Network", relays registered on the chain). Whoever reads it checks the signature, that the
+/// key's name is the one the chain registered with `bond`, and that the bond is unspent and its term not out: a
+/// node cannot make up a relay, and needs no one's word for which keys are relays'.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Notice {
+    /// The relay's lasting key: its name is the first half of this key's hash.
+    pub key: Box<[u8; AM_KEY]>,
+    /// The transparent output that is its bond: a transaction's ID and the output's index.
+    pub bond: (Digest, u32),
+    /// Where it takes connections.
+    pub place: SocketAddr,
+    /// The port of its hub, at the same address: a relay always runs a hub (the owner's decision, 2026-12-12),
+    /// which opens channels to receivers and passes payments.
+    pub hub: u16,
+    /// The key that opens layers wrapped for it, new each time it starts (`crates/route`).
+    pub route: [u8; route::KEY],
+    /// When it said so, in seconds since 1970: of two notices of one relay the later stands.
+    pub time: u64,
+    /// The lasting key's signature over [`Notice::signed`].
+    pub signature: Box<[u8; AM_SIGNATURE]>,
+}
+
+impl Notice {
+    /// Bytes on the wire.
+    const LEN: usize = AM_KEY + 64 + 4 + NODE + 2 + route::KEY + 8 + AM_SIGNATURE;
+
+    /// Where its hub takes connections.
+    #[must_use]
+    pub fn hub(&self) -> SocketAddr {
+        SocketAddr::new(self.place.ip(), self.hub)
+    }
+
+    /// What the lasting key signs: everything but the key and the signature, and the network.
+    #[must_use]
+    pub fn signed(&self) -> Digest {
+        let (index, hub, time) = (self.bond.1.to_le_bytes(), self.hub.to_le_bytes(), self.time.to_le_bytes());
+        hash(Tag::Relay, &[tx::NETWORK, &self.bond.0, &index, &node(&self.place), &hub, &self.route, &time])
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let (index, hub, time) = (self.bond.1.to_le_bytes(), self.hub.to_le_bytes(), self.time.to_le_bytes());
+        let place = node(&self.place);
+        [&self.key[..], &self.bond.0, &index, &place, &hub, &self.route, &time, &self.signature[..]].concat()
+    }
+
+    fn decode(mut b: &[u8]) -> Option<Notice> {
+        let b = &mut b;
+        let (key, tx, index) = (Box::new(*tx::take(b)?), *tx::take(b)?, u32::from_le_bytes(*tx::take(b)?));
+        let (place, hub) = (named(tx::take(b)?)?, u16::from_le_bytes(*tx::take(b)?));
+        let (route, time, signature) = (*tx::take(b)?, u64::from_le_bytes(*tx::take(b)?), Box::new(*tx::take(b)?));
+        let notice = Notice { key, bond: (tx, index), place, hub, route, time, signature };
+        b.is_empty().then_some(notice)
+    }
+}
+
+/// A message between two nodes.
+pub enum Message {
+    /// Asks for the headers of the receiver's active chain after the first of these blocks that is on it, or from
+    /// its first block if none is.
+    GetHeaders(Vec<Digest>),
+    /// The answer: at most `BATCH` headers in order and at most `HEADERS` bytes of them, fewer only when the
+    /// chain ends with them ([`full`]).
+    Headers(Vec<Header>),
+    /// The sender's active chain has a new last block.
+    Tip(Header),
+    /// Asks for a block.
+    GetBlock(Digest),
+    /// The block asked for.
+    Block(Box<Block>),
+    /// The sender does not hold the block asked for: it never saw it, or has pruned it.
+    Missing(Digest),
+    /// Asks for a block without its proofs: by a wallet, which checks none, or by a node that may hold them
+    /// already, having relayed the block's transactions.
+    GetLight(Digest),
+    /// The block asked for, each proof as its hash.
+    Light(Box<Block>),
+    /// Asks for the proofs of these transactions of a block, by their places in it: what a node lacks after it
+    /// has put back the proofs it holds into the block that came without them. At least one, at most `PLACES`.
+    GetProofs(Digest, Vec<u32>),
+    /// The proofs asked for of that block, in the order asked.
+    Proofs(Digest, Vec<Vec<u8>>),
+    /// A transaction for the next block, and the nonce that stamps it for relay. The node takes it into its
+    /// mempool; it is no part of the conversation about the chain.
+    Tx(Box<Tx>, u64),
+    /// A transaction on the first leg of its way (Dandelion++, spec: "Network"): the receiver hands it to one
+    /// peer the same way, or tells every peer of it, and does not show meanwhile that it holds it. So the node a
+    /// transaction is first seen at by all is not the one it came from.
+    Stem(Box<Tx>, u64),
+    /// Asks a node for the keys a path through it can use: a wallet's question, answered with `Paths`.
+    GetRoutes,
+    /// The sender's own key, then some of its peers', at most `ROUTES` in all: said to each peer whenever they
+    /// change, so a node knows who its peers can hand a packet on to.
+    Routes(Vec<[u8; route::KEY]>),
+    /// The ways on from a node: its own key alone first, then for each of its peers that peer's `Routes`. A
+    /// path is the node, a peer, and one of that peer's peers: links that are up as it is said.
+    Paths(Vec<Vec<[u8; route::KEY]>>),
+    /// A message wrapped for a path of nodes, this one's layer outermost: of one of `route::SIZES`.
+    Packet(Vec<u8>),
+    /// The sender holds a waiting transaction with this ID. A node without it asks for it, so a transaction's
+    /// bytes come to a node once however many of its peers hold it.
+    Have(Digest),
+    /// Asks for the waiting transaction with this ID, which comes as `Tx` if it still waits.
+    GetTx(Digest),
+    /// Nothing to say: the sender is still there. A node drops a peer it hears nothing from.
+    Quiet,
+    /// The sender takes connections at this port, and the number is its own for as long as it runs: a node that
+    /// hears its own number has reached itself.
+    At(u16, u64),
+    /// Nodes that take connections, for the receiver to join: at least one, at most `NAMED`.
+    Peers(Vec<SocketAddr>),
+    /// Who the sender is: its identity key and that key's signature over the name of the link this comes by
+    /// (`link::Seal::name`). The first thing a node says on a link; one that pinned the peer's name ends the
+    /// link if this is not that node's. Then the protocol it runs, absent (0) from builds before there was one.
+    Am(Box<[u8; AM_KEY]>, Box<[u8; AM_SIGNATURE]>, u32),
+    /// A registered relay's notice, passed from node to node: a node that takes one new tells its peers.
+    Relay(Box<Notice>),
+    /// Asks for the notices of the relays registered now, which a wallet draws its paths from.
+    GetRelays,
+    /// The answer: at most `RELAYS` notices.
+    Relays(Vec<Notice>),
+    /// A packet wrapped for a path of nodes that asks for an answer, under a number the receiver sends the answer
+    /// back with. The path's last reads in it `Ask`s of its own ([`asked`]) and answers them from its chain.
+    Ask(u64, Vec<u8>),
+    /// A chunk of the answer to the `Ask` of that number, the chunk's own number, and the chunk: of
+    /// `route::CHUNK` bytes.
+    Back(u64, u32, Vec<u8>),
+    /// A relay's report on the relays it checked (`coinbase::checks`), passed from node to node for a miner to
+    /// put in a block.
+    Report(Box<Report>),
+}
+
+impl Message {
+    /// The wire bytes: the kind in one byte, then the IDs, headers or block with nothing between them.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let (kind, body) = match self {
+            Message::GetHeaders(ids) => (0, ids.concat()),
+            Message::Headers(headers) => (1, headers.iter().flat_map(Header::encode).collect()),
+            Message::Tip(header) => (2, header.encode()),
+            Message::GetBlock(id) => (3, id.to_vec()),
+            Message::Block(block) => (4, block.encode()),
+            Message::Missing(id) => (5, id.to_vec()),
+            Message::Tx(tx, nonce) => (6, [&nonce.to_le_bytes()[..], &tx.encode()].concat()),
+            Message::Quiet => (7, vec![]),
+            Message::At(port, id) => (8, [&port.to_le_bytes()[..], &id.to_le_bytes()].concat()),
+            Message::Peers(nodes) => (9, nodes.iter().flat_map(node).collect()),
+            Message::GetLight(id) => (10, id.to_vec()),
+            Message::Light(block) => (11, block.light()),
+            Message::Have(id) => (12, id.to_vec()),
+            Message::GetTx(id) => (13, id.to_vec()),
+            Message::Stem(tx, nonce) => (14, [&nonce.to_le_bytes()[..], &tx.encode()].concat()),
+            Message::GetProofs(id, places) => {
+                (20, id.iter().copied().chain(places.iter().flat_map(|at| at.to_le_bytes())).collect())
+            }
+            Message::Proofs(id, proofs) => {
+                let sized =
+                    |proof: &Vec<u8>| [&u32::try_from(proof.len()).unwrap_or(0).to_le_bytes()[..], proof].concat();
+                (21, id.iter().copied().chain(proofs.iter().flat_map(sized)).collect())
+            }
+            Message::GetRoutes => (16, vec![]),
+            Message::Am(key, signature, protocol) => (22, [&key[..], &signature[..], &protocol.to_le_bytes()].concat()),
+            Message::Relay(notice) => (23, notice.encode()),
+            Message::GetRelays => (24, vec![]),
+            Message::Relays(notices) => (25, notices.iter().flat_map(Notice::encode).collect()),
+            Message::Routes(keys) => (17, keys.concat()),
+            Message::Packet(packet) => (18, packet.clone()),
+            Message::Ask(id, packet) => (26, [&id.to_le_bytes()[..], packet].concat()),
+            Message::Back(id, n, chunk) => (27, [&id.to_le_bytes()[..], &n.to_le_bytes(), chunk].concat()),
+            Message::Report(report) => (28, report.encode()),
+            Message::Paths(ways) => {
+                let way =
+                    |way: &Vec<[u8; route::KEY]>| [&[u8::try_from(way.len()).unwrap_or(0)][..], &way.concat()].concat();
+                (19, ways.iter().flat_map(way).collect())
+            }
+        };
+        [&[kind][..], &body].concat()
+    }
+
+    /// A message from wire bytes, or `None` unless every byte is used and it is within the limits.
+    #[must_use]
+    pub fn decode(b: &[u8]) -> Option<Message> {
+        let (&kind, body) = b.split_first()?;
+        let (ids, nodes, keys) = (body.as_chunks::<64>(), body.as_chunks::<NODE>(), body.as_chunks::<{ route::KEY }>());
+        let headers = |mut b: &[u8]| -> Option<Vec<Header>> {
+            let most = b.len() / HEADER;
+            let headers =
+                (0..most).map_while(|_| (!b.is_empty()).then(|| Header::decode(&mut b))).collect::<Option<_>>();
+            headers.filter(|_| b.is_empty())
+        };
+        Some(match kind {
+            0 if ids.1.is_empty() && ids.0.len() <= LOCATOR => Message::GetHeaders(ids.0.to_vec()),
+            1 => Message::Headers(headers(body).filter(|headers| headers.len() <= BATCH && size(headers) <= HEADERS)?),
+            2 => Message::Tip(headers(body).filter(|headers| headers.len() == 1)?.pop()?),
+            3 => Message::GetBlock(body.try_into().ok()?),
+            4 if body.len() <= tx::BLOCK + tx::PROOFS => Message::Block(Box::new(Block::decode(body)?)),
+            5 => Message::Missing(body.try_into().ok()?),
+            6 => {
+                let (nonce, tx) = body.split_first_chunk()?;
+                Message::Tx(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
+            }
+            7 if body.is_empty() => Message::Quiet,
+            8 => {
+                let (port, id) = body.split_first_chunk()?;
+                Message::At(u16::from_le_bytes(*port), u64::from_le_bytes(id.try_into().ok()?))
+            }
+            9 if nodes.1.is_empty() && (1..=NAMED).contains(&nodes.0.len()) => {
+                Message::Peers(nodes.0.iter().map(named).collect::<Option<_>>()?)
+            }
+            10 => Message::GetLight(body.try_into().ok()?),
+            11 if body.len() <= tx::BLOCK => Message::Light(Box::new(Block::decode(body)?)),
+            12 => Message::Have(body.try_into().ok()?),
+            13 => Message::GetTx(body.try_into().ok()?),
+            14 => {
+                let (nonce, tx) = body.split_first_chunk()?;
+                Message::Stem(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
+            }
+            20 => {
+                let (id, places) = body.split_first_chunk::<64>()?;
+                let (places, rest) = places.as_chunks::<4>();
+                let places: Vec<u32> = places.iter().map(|at| u32::from_le_bytes(*at)).collect();
+                // Each place once, in order: a place named again would have its proof sent again, a megabyte
+                // for four bytes.
+                let once = places.is_sorted_by(|a, b| a < b);
+                (rest.is_empty() && once && (1..=PLACES).contains(&places.len()))
+                    .then_some(Message::GetProofs(*id, places))?
+            }
+            21 if body.len() <= tx::PROOFS + 68 * PLACES => {
+                let ((id, mut rest), mut proofs) = (body.split_first_chunk::<64>()?, vec![]);
+                while let Some((len, after)) = rest.split_first_chunk::<4>() {
+                    let (proof, after) = after.split_at_checked(usize::try_from(u32::from_le_bytes(*len)).ok()?)?;
+                    proofs.push(proof.to_vec());
+                    rest = after;
+                }
+                (rest.is_empty() && (1..=PLACES).contains(&proofs.len())).then_some(Message::Proofs(*id, proofs))?
+            }
+            16 if body.is_empty() => Message::GetRoutes,
+            22 => {
+                let (key, rest) = body.split_first_chunk()?;
+                let (signature, rest) = rest.split_first_chunk()?;
+                let protocol = if rest.is_empty() { 0 } else { u32::from_le_bytes(rest.try_into().ok()?) };
+                Message::Am(Box::new(*key), Box::new(*signature), protocol)
+            }
+            23 => Message::Relay(Box::new(Notice::decode(body)?)),
+            24 if body.is_empty() => Message::GetRelays,
+            25 if body.len() % Notice::LEN == 0 && body.len() <= RELAYS * Notice::LEN => {
+                Message::Relays(body.chunks(Notice::LEN).map(Notice::decode).collect::<Option<_>>()?)
+            }
+            17 if keys.1.is_empty() && (1..=ROUTES).contains(&keys.0.len()) => Message::Routes(keys.0.to_vec()),
+            18 if route::SIZES.contains(&body.len()) => Message::Packet(body.to_vec()),
+            26 => {
+                let (id, packet) = body.split_first_chunk()?;
+                route::SIZES.contains(&packet.len()).then(|| Message::Ask(u64::from_le_bytes(*id), packet.to_vec()))?
+            }
+            27 => {
+                let (id, rest) = body.split_first_chunk()?;
+                let (n, chunk) = rest.split_first_chunk()?;
+                let n = u32::from_le_bytes(*n);
+                (chunk.len() == route::CHUNK && n < route::CHUNKS)
+                    .then(|| Message::Back(u64::from_le_bytes(*id), n, chunk.to_vec()))?
+            }
+            28 => Message::Report(Box::new(Report::decode(body)?)),
+            19 => {
+                let (mut rest, mut ways) = (body, vec![]);
+                while let Some((&count, after)) = rest.split_first() {
+                    let (way, after) = after.split_at_checked(usize::from(count) * route::KEY)?;
+                    ways.push(way.as_chunks::<{ route::KEY }>().0.to_vec());
+                    rest = after;
+                }
+                let fits = |way: &Vec<[u8; route::KEY]>| (1..=ROUTES).contains(&way.len());
+                if ways.len() > WAYS || !ways.iter().all(fits) {
+                    return None;
+                }
+                Message::Paths(ways)
+            }
+            _ => return None,
+        })
+    }
+}
+
+/// A node's address as wire bytes.
+fn node(at: &SocketAddr) -> [u8; NODE] {
+    let ip = match at {
+        SocketAddr::V4(at) => at.ip().to_ipv6_mapped(),
+        SocketAddr::V6(at) => *at.ip(),
+    };
+    std::array::from_fn(|i| if i < 16 { ip.octets()[i] } else { at.port().to_le_bytes()[i - 16] })
+}
+
+/// A node's address from wire bytes, or `None` unless these are the bytes it is written as.
+fn named(b: &[u8; NODE]) -> Option<SocketAddr> {
+    let (ip, port) = b.split_first_chunk::<16>()?;
+    let ip = Ipv6Addr::from(*ip);
+    let at =
+        SocketAddr::new(ip.to_ipv4_mapped().map_or(ip.into(), Into::into), u16::from_le_bytes(port.try_into().ok()?));
+    (node(&at) == *b).then_some(at)
+}
+
+/// Why the conversation with a peer ended.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Stopped {
+    /// It sent what was not asked for, or a header or block that breaks a rule. Drop it.
+    Bad,
+    /// Its chain has more work and branches off below the blocks this pruned node has. Not the peer's fault.
+    Deep,
+    /// This node's disk failed.
+    Disk(ErrorKind),
+}
+
+/// The most times running a peer's chain may be asked for from the start because it changed while it was being
+/// read, with no block taken and no end reached between: a chain changes now and then, not without end, and
+/// each start has this node check headers anew. Provisional.
+const AGAIN: u8 = 3;
+/// Seconds a peer may leave a question about its chain unanswered while it says other things. Long enough for
+/// the largest block over a slow line. Provisional.
+const PATIENCE: u64 = 600;
+
+/// One side of the conversation with one peer: where it stands, the times its chain was asked for anew, when
+/// the question it has yet to answer was put, and the block that came without its proofs and waits for those
+/// this node lacks, with their places.
+pub struct Peer(Stage, u8, u64, Option<(Box<Block>, Vec<u32>)>);
+
+enum Stage {
+    /// Nothing asked.
+    Idle,
+    /// Headers asked for. Once the first have come: the block they start after, the chain checked so far, and the
+    /// last ID of each full batch.
+    Measuring(Option<Box<(Digest, End)>>, Vec<Digest>),
+    /// The peer's chain has more work. `want` are the blocks still to fetch from the batch in hand; `marks` are
+    /// the ends of the batches to ask for after it, the first of which starts after `from`.
+    Fetching { from: Digest, marks: VecDeque<Digest>, want: VecDeque<Digest> },
+}
+
+impl Peer {
+    /// A peer that has just connected, and the question to send it.
+    #[must_use]
+    pub fn new(forks: &Forks) -> (Peer, Message) {
+        (Peer(Stage::Measuring(None, vec![]), 0, 0, None), Message::GetHeaders(forks.locator()))
+    }
+
+    /// Takes a message from the peer and gives the one to send back, if any. `work`, `proof_ok` and `now` are as
+    /// for [`Forks::add`]. `held` gives the proof this node holds for a transaction that came without its own:
+    /// a new block is asked for without its proofs, and then only for the proofs that are not held.
+    ///
+    /// # Errors
+    /// Why nothing more should be taken from this peer.
+    pub fn receive(
+        &mut self,
+        message: Message,
+        forks: &mut Forks,
+        now: u64,
+        work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
+        held: impl Fn(&Tx) -> Option<Vec<u8>>,
+    ) -> Result<Option<Message>, Stopped> {
+        let answer = self.answer(message, forks, now, work, proof_ok, held)?;
+        let asks = matches!(
+            answer,
+            Some(Message::GetHeaders(_) | Message::GetBlock(_) | Message::GetLight(_) | Message::GetProofs(..))
+        );
+        if asks || self.2 == 0 || matches!(self.0, Stage::Idle) {
+            self.2 = now;
+        }
+        // It talks, and has left what it was asked unanswered too long, or changed its chain too often.
+        if self.1 > AGAIN || now > self.2.saturating_add(PATIENCE) {
+            return self.stop(Stopped::Bad);
+        }
+        Ok(answer)
+    }
+
+    /// Takes a message and gives the one to send back, as [`Peer::receive`] has it.
+    fn answer(
+        &mut self,
+        message: Message,
+        forks: &mut Forks,
+        now: u64,
+        work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
+        held: impl Fn(&Tx) -> Option<Vec<u8>>,
+    ) -> Result<Option<Message>, Stopped> {
+        let wanted = |want: &VecDeque<Digest>, block: &Block| want.front() == Some(&block.header.id());
+        match (message, &mut self.0) {
+            (asked @ (Message::GetHeaders(_) | Message::GetBlock(_) | Message::GetLight(_)), _) => {
+                Ok(served(&asked, forks))
+            }
+            (Message::Light(mut block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
+                // A merge is in no mempool, and its transactions keep no proof to put back: it is asked for whole.
+                if !block.merge.is_empty() {
+                    return Ok(Some(Message::GetBlock(block.header.id())));
+                }
+                let mut lacking = vec![];
+                for (at, tx) in (0u32..).zip(&mut block.txs).filter(|(_, tx)| tx.pruned()) {
+                    match held(tx) {
+                        Some(proof) => tx.proof = proof,
+                        None => lacking.push(at),
+                    }
+                }
+                if lacking.is_empty() {
+                    return self.add(&block, forks, now, work, proof_ok);
+                }
+                if lacking.len() > PLACES {
+                    return Ok(Some(Message::GetBlock(block.header.id())));
+                }
+                let ask = Message::GetProofs(block.header.id(), lacking.clone());
+                self.3 = Some((block, lacking));
+                Ok(Some(ask))
+            }
+            (Message::GetProofs(id, places), _) => {
+                let proof = |block: &Block, at: &u32| Some(block.txs.get(usize::try_from(*at).ok()?)?.proof.clone());
+                let proofs = forks.block(&id).and_then(|block| places.iter().map(|at| proof(&block, at)).collect());
+                Ok(Some(proofs.map_or(Message::Missing(id), |proofs| Message::Proofs(id, proofs))))
+            }
+            (Message::Proofs(id, proofs), Stage::Fetching { want, .. }) if want.front() == Some(&id) => {
+                // Each must be the proof whose hash the block came with: the block is its header's only so.
+                let Some((mut block, lacking)) = self.3.take().filter(|(block, _)| block.header.id() == id) else {
+                    return self.stop(Stopped::Bad);
+                };
+                let fits = |tx: &Tx, proof: &Vec<u8>| tx.proof == hash::hash(hash::Tag::Light, &[proof]);
+                let place = |at: &u32| usize::try_from(*at).unwrap_or(usize::MAX);
+                if proofs.len() != lacking.len()
+                    || !lacking.iter().zip(&proofs).all(|(at, proof)| fits(&block.txs[place(at)], proof))
+                {
+                    return self.stop(Stopped::Bad);
+                }
+                for (at, proof) in lacking.iter().zip(proofs) {
+                    block.txs[place(at)].proof = proof;
+                }
+                self.add(&block, forks, now, work, proof_ok)
+            }
+            (Message::Tip(header), Stage::Idle) if forks.header(&header.id()).is_none() => {
+                self.0 = Stage::Measuring(None, vec![]);
+                if forks.end(&header.prev).is_none() {
+                    return Ok(Some(Message::GetHeaders(forks.locator())));
+                }
+                self.measure(&[header], forks, now, work)
+            }
+            // A tip that is known, or will show when the headers are next asked for.
+            // Or what is no part of the conversation about the chain.
+            (
+                Message::Tip(_)
+                | Message::Quiet
+                | Message::At(..)
+                | Message::Peers(_)
+                | Message::Am(..)
+                | Message::Relay(_)
+                | Message::Report(_)
+                | Message::GetRelays
+                | Message::Relays(_),
+                _,
+            ) => Ok(None),
+            (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
+            (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
+                let mut at = *from;
+                let linked = headers.iter().all(|h| h.prev == std::mem::replace(&mut at, h.id()));
+                if !linked || marks.pop_front() != Some(at) {
+                    return Ok(Some(self.again(forks))); // its chain changed since it was measured
+                }
+                (*from, *want) = (at, headers.iter().map(Header::id).collect());
+                Ok(Some(self.next(forks)))
+            }
+            (Message::Block(block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
+                self.add(&block, forks, now, work, proof_ok)
+            }
+            (Message::Missing(id), Stage::Fetching { want, .. }) if want.front() == Some(&id) => {
+                Ok(self.idle()) // for another peer to serve
+            }
+            _ => self.stop(Stopped::Bad),
+        }
+    }
+
+    /// Takes in the block that was asked for and asks for the next.
+    fn add(
+        &mut self,
+        block: &Block,
+        forks: &mut Forks,
+        now: u64,
+        work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
+    ) -> Result<Option<Message>, Stopped> {
+        match forks.add(block, work, now, proof_ok) {
+            Ok(_) => {
+                self.1 = 0;
+                Ok(Some(self.next(forks)))
+            }
+            Err(Refused::Deep) => self.stop(Stopped::Deep),
+            Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
+            Err(_) => self.stop(Stopped::Bad),
+        }
+    }
+
+    /// Checks the next headers of the peer's chain. When the chain ends, starts fetching it if it has more work
+    /// than this node's.
+    fn measure(
+        &mut self,
+        headers: &[Header],
+        forks: &Forks,
+        now: u64,
+        mut work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
+    ) -> Result<Option<Message>, Stopped> {
+        let Stage::Measuring(measured, marks) = &mut self.0 else { return self.stop(Stopped::Bad) };
+        // A header too far ahead of this node's clock breaks no rule of the chain: the chain is measured up to
+        // it, and the rest shows when the headers are next asked for. Its sender may be the one whose clock is
+        // right.
+        let early = headers.iter().position(|h| h.time > now.saturating_add(chain::FUTURE_LIMIT));
+        let headers = &headers[..early.unwrap_or(headers.len())];
+        let first = headers.first().map_or([0; 64], |h| h.prev);
+        if measured.is_none() && !headers.is_empty() {
+            let Some(end) = forks.end(&first) else { return self.stop(Stopped::Bad) };
+            *measured = Some(Box::new((first, end)));
+        }
+        let Some((from, end)) = measured.as_deref_mut() else { return Ok(self.idle()) };
+        if !headers.is_empty() && first != end.id {
+            return Ok(Some(self.again(forks))); // its chain changed between two batches
+        }
+        let mut worked = |end: &mut End, h: &Header| {
+            let key = end.key();
+            end.push(h, now) && chain::worked(h, &key, &mut work)
+        };
+        if !headers.iter().all(|h| worked(end, h)) {
+            return self.stop(Stopped::Bad);
+        }
+        if full(headers) {
+            marks.push(end.id);
+            return Ok(Some(Message::GetHeaders(vec![end.id])));
+        }
+        if end.total <= forks.end(&forks.state().tip()).map_or(0, |ours| ours.total) {
+            return Ok(self.idle());
+        }
+        // The last batch is in hand, so with no full batch before it there is nothing to ask for again.
+        let want = if marks.is_empty() { headers.iter().map(Header::id).collect() } else { VecDeque::new() };
+        self.0 = Stage::Fetching { from: *from, marks: std::mem::take(marks).into(), want };
+        Ok(Some(self.next(forks)))
+    }
+
+    /// Asks for the next block this node does not have, then for the next batch of headers, then for what the
+    /// peer has beyond those. The last block before the peer is asked what more it has goes without its
+    /// proofs: it is most often the new one, whose transactions this node has relayed.
+    fn next(&mut self, forks: &Forks) -> Message {
+        let Stage::Fetching { from, marks, want } = &mut self.0 else { return self.again(forks) };
+        while want.front().is_some_and(|id| forks.header(id).is_some()) {
+            want.pop_front();
+        }
+        match want.front() {
+            Some(id) if want.len() == 1 && marks.is_empty() => Message::GetLight(*id),
+            Some(id) => Message::GetBlock(*id),
+            None if marks.is_empty() => self.again(forks),
+            None => Message::GetHeaders(vec![*from]),
+        }
+    }
+
+    /// Asks from the start, from where this node's chain is now.
+    fn again(&mut self, forks: &Forks) -> Message {
+        (self.0, self.1) = (Stage::Measuring(None, vec![]), self.1.saturating_add(1));
+        Message::GetHeaders(forks.locator())
+    }
+
+    fn idle(&mut self) -> Option<Message> {
+        (self.0, self.1) = (Stage::Idle, 0);
+        None
+    }
+
+    fn stop(&mut self, why: Stopped) -> Result<Option<Message>, Stopped> {
+        self.0 = Stage::Idle;
+        Err(why)
+    }
+}
+
+/// The most questions one `Ask` carries, and the most bytes of answers to them: a wallet asks for the rest again.
+pub const ASKS: usize = 256;
+/// The most bytes of answers to one `Ask` the path's last sends, all but the first.
+pub const ANSWERS: usize = 8 << 20;
+
+/// The questions in what an `Ask` carries: each its length in four bytes and the message. Only questions about the
+/// chain a wallet reads: `GetHeaders`, `GetLight` and `GetRelays`. `None` if anything else is there, or more
+/// than `ASKS`.
+#[must_use]
+pub fn asked(bytes: &[u8]) -> Option<Vec<Message>> {
+    let chain =
+        |message: &Message| matches!(message, Message::GetHeaders(_) | Message::GetLight(_) | Message::GetRelays);
+    parted(bytes).filter(|asks| asks.len() <= ASKS && asks.iter().all(chain))
+}
+
+/// Messages as one `Ask` carries them and its answer holds them: each its length in four bytes and the message.
+#[must_use]
+pub fn joined(messages: &[Message]) -> Vec<u8> {
+    let sized = |message: &Message| {
+        let bytes = message.encode();
+        [&u32::try_from(bytes.len()).unwrap_or(0).to_le_bytes()[..], &bytes].concat()
+    };
+    messages.iter().flat_map(sized).collect()
+}
+
+/// The messages `joined` put in `bytes`, or `None` if one is not a message.
+#[must_use]
+pub fn parted(mut bytes: &[u8]) -> Option<Vec<Message>> {
+    let mut messages = vec![];
+    while let Some((len, rest)) = bytes.split_first_chunk::<4>() {
+        let (message, rest) = rest.split_at_checked(usize::try_from(u32::from_le_bytes(*len)).ok()?)?;
+        messages.push(Message::decode(message)?);
+        bytes = rest;
+    }
+    bytes.is_empty().then_some(messages)
+}
+
+/// The answer to a question about the chain that needs no conversation: `GetHeaders`, `GetBlock` or `GetLight`.
+#[must_use]
+pub fn served(message: &Message, forks: &Forks) -> Option<Message> {
+    Some(match message {
+        Message::GetHeaders(locator) => Message::Headers(fit(forks.after(locator, BATCH))),
+        Message::GetBlock(id) => forks.block(id).map_or(Message::Missing(*id), |block| Message::Block(Box::new(block))),
+        Message::GetLight(id) => forks.light(id).map_or(Message::Missing(*id), |block| Message::Light(Box::new(block))),
+        _ => return None,
+    })
+}
+
+/// What to tell every peer when the active chain has a new last block.
+#[must_use]
+pub fn tip(forks: &Forks) -> Option<Message> {
+    forks.header(&forks.state().tip()).cloned().map(Message::Tip)
+}
+
+/// Whether a `Headers` answer is as long as one may be, so the chain may go on after it: `BATCH` headers, or so
+/// many bytes that one more might not have fitted.
+#[must_use]
+pub fn full(headers: &[Header]) -> bool {
+    headers.len() == BATCH || size(headers) + chain::HEADER + 4 + chain::AUX > HEADERS
+}
+
+/// The first of `headers` that fit in `HEADERS` bytes.
+fn fit(mut headers: Vec<Header>) -> Vec<Header> {
+    let mut total = 0;
+    let fitting = headers.iter().take_while(|h| {
+        total += h.encode().len();
+        total <= HEADERS
+    });
+    headers.truncate(fitting.count());
+    headers
+}
+
+/// Bytes of `headers` on the wire.
+fn size(headers: &[Header]) -> usize {
+    headers.iter().map(|h| h.encode().len()).sum()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_node_says_its_protocol_and_one_from_before_says_none() {
+        let am = Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE]), 7).encode();
+        assert!(matches!(Message::decode(&am), Some(Message::Am(_, _, 7))));
+        let before = &am[..am.len() - 4];
+        assert!(matches!(Message::decode(before), Some(Message::Am(_, _, 0))), "a build from before is protocol 0");
+        assert!(Message::decode(&am[..am.len() - 1]).is_none());
+        assert!(Message::decode(&[&am[..], &[0]].concat()).is_none());
+    }
+
+    #[test]
+    fn a_proof_is_asked_for_once() {
+        let asks = |places: &[u32]| Message::decode(&Message::GetProofs([7; 64], places.to_vec()).encode());
+        assert!(asks(&[0, 3, 9]).is_some());
+        assert!(asks(&[0, 0]).is_none() && asks(&[3, 0]).is_none(), "named twice, its proof would be sent twice");
+    }
+    use state::State;
+    use std::path::PathBuf;
+    use std::sync::LazyLock;
+
+    static MINER: LazyLock<keys::Address> = LazyLock::new(|| keys::address(&[9; 32], 0));
+    const NOW: u64 = 2_000_000;
+
+    /// A node, its side of the conversation with the other node, and the kinds of message it has sent.
+    struct Node(Forks, Peer, Vec<u8>, PathBuf);
+
+    /// A node holding `blocks`, and the question it opens with.
+    fn node<'a>(name: &str, blocks: impl IntoIterator<Item = &'a Block>) -> (Node, Message) {
+        let dir = std::env::temp_dir().join(format!("coin-peer-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut forks = Forks::open(&dir, false, |_| true).unwrap();
+        for b in blocks {
+            forks.add(b, |_, _| [0; 32], NOW, |_| true).unwrap();
+        }
+        let (peer, ask) = Peer::new(&forks);
+        (Node(forks, peer, vec![], dir), ask)
+    }
+
+    fn mine(state: &mut State, blocks: usize, nonce: u64) -> Vec<Block> {
+        mine_every(chain::TARGET, state, blocks, nonce)
+    }
+
+    /// Mines `blocks` on `state`, `gap` seconds apart, told apart from rival blocks by `nonce`.
+    fn mine_every(gap: u64, state: &mut State, blocks: usize, nonce: u64) -> Vec<Block> {
+        let mined = (0..blocks).map(|_| {
+            let height = state.height();
+            let header = Header {
+                aux: vec![],
+                version: state::VERSION,
+                height,
+                prev: state.tip(),
+                time: 1_000_000 + height * gap,
+                difficulty: state.difficulty(1_000_000 + height * gap),
+                tree: state.tree_after(&[]).unwrap(),
+                txs: [0; 64],
+                nonce,
+            };
+            let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height))], [1; 32]);
+            let mut b = Block { header, coinbase, reports: vec![], txs: vec![], merge: vec![] };
+            b.header.txs = b.txs_root();
+            state.apply(&b, &[0; 32], NOW, |_| true).unwrap();
+            b
+        });
+        mined.collect()
+    }
+
+    /// Carries messages between the two nodes, as wire bytes, until neither has more to say.
+    fn talk(a: &mut Node, b: &mut Node, first: Vec<(bool, Message)>) -> Result<(), Stopped> {
+        let mut waiting = VecDeque::from(first);
+        while let Some((to_b, message)) = waiting.pop_front() {
+            let (from, to) = if to_b { (&mut *a, &mut *b) } else { (&mut *b, &mut *a) };
+            let bytes = message.encode();
+            from.2.push(bytes[0]);
+            let message = Message::decode(&bytes).unwrap();
+            let reply = to.1.receive(message, &mut to.0, NOW, |_, _| [0; 32], |_| true, |_| None)?;
+            waiting.extend(reply.map(|reply| (!to_b, reply)));
+        }
+        Ok(())
+    }
+
+    fn close(nodes: Vec<Node>) {
+        for Node(forks, .., dir) in nodes {
+            drop(forks);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_new_node_fetches_the_chain_batch_by_batch_and_then_each_new_block() {
+        let mut chain = State::default();
+        let blocks = mine(&mut chain, 2 * BATCH + 3, 0);
+        let ((mut a, a_asks), (mut b, b_asks)) = (node("full", &blocks), node("new", &[]));
+        talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
+        assert!(*b.0.state() == chain);
+        assert!(!a.2.contains(&3) && !a.2.contains(&10), "the node with the chain asked for no block");
+        let asked = |kind: u8| b.2.iter().map(|sent| usize::from(*sent == kind)).sum::<usize>();
+        assert_eq!((asked(3), asked(10)), (blocks.len() - 2, 2), "each block asked for once, two without proofs");
+
+        let next = mine(&mut chain, 1, 0).remove(0);
+        a.0.add(&next, |_, _| [0; 32], NOW, |_| true).unwrap();
+        b.2.clear();
+        let news = tip(&a.0).unwrap();
+        talk(&mut a, &mut b, vec![(true, news)]).unwrap();
+        assert!(*b.0.state() == chain);
+        assert_eq!(b.2, [10, 0], "the block, then whether there is more");
+        close(vec![a, b]);
+    }
+
+    #[test]
+    fn a_new_block_comes_without_its_proofs_and_only_those_not_held_are_asked_for() {
+        let mut chain = State::default();
+        let blocks = mine(&mut chain, 2, 0);
+        let ((mut a, a_asks), (mut b, b_asks), (mut c, c_asks), (mut d, d_asks)) =
+            (node("has", &blocks), node("held", &blocks), node("lacks", &blocks), node("lied to", &blocks));
+        talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
+        talk(&mut a, &mut c, vec![(false, c_asks)]).unwrap();
+        talk(&mut a, &mut d, vec![(false, d_asks)]).unwrap();
+        (a.2, b.2, c.2) = (vec![], vec![], vec![]);
+        let note = note::Note { value: 1, rho: [1; 64], memo: [0; note::MEMO], lock: None };
+        let paid = Tx {
+            version: tx::VERSION,
+            anchor: chain.tree().root(),
+            not_before: 0,
+            reveal: [0; 32],
+            nullifiers: vec![[1; 64], [2; 64]],
+            outputs: vec![note::send(&note, &MINER, [3; 32]), note::send(&note, &MINER, [4; 32])],
+            t_inputs: vec![],
+            t_outputs: vec![],
+            fee: 0,
+            proof: vec![7; 100],
+            relay: None,
+        };
+        let mut next = mine(&mut chain.clone(), 1, 0).remove(0);
+        (next.header.tree, next.txs) = (chain.tree_after(std::slice::from_ref(&paid)).unwrap(), vec![paid]);
+        next.header.txs = next.txs_root();
+        chain.apply(&next, &[0; 32], NOW, |_| true).unwrap();
+        a.0.add(&next, |_, _| [0; 32], NOW, |_| true).unwrap();
+
+        let mut said = tip(&a.0).unwrap();
+        for held in [None, None, Some(vec![7; 100])] {
+            let (from, to) = if matches!(said, Message::GetLight(_)) { (&mut b, &mut a) } else { (&mut a, &mut b) };
+            from.2.push(said.encode()[0]);
+            let heard = Message::decode(&said.encode()).unwrap();
+            said = to.1.receive(heard, &mut to.0, NOW, |_, _| [0; 32], |_| true, |_| held.clone()).unwrap().unwrap();
+        }
+        assert!(*b.0.state() == chain && a.2 == [2, 11] && b.2 == [10], "the proof it held was put back");
+        let news = tip(&a.0).unwrap();
+        talk(&mut a, &mut c, vec![(true, news)]).unwrap();
+        assert!(*c.0.state() == chain);
+        assert_eq!(c.2, [10, 20, 0], "without proofs, then the proof it lacks, then whether there is more");
+
+        // Invariant: a proof that is not the one the block was mined with is refused, whoever sends it.
+        let mut hear = |said: Message| d.1.receive(said, &mut d.0, NOW, |_, _| [0; 32], |_| true, |_| None);
+        let ask = hear(tip(&a.0).unwrap()).unwrap().unwrap();
+        assert_eq!(ask.encode(), Message::GetLight(next.header.id()).encode());
+        let light = Message::Light(Box::new(a.0.light(&next.header.id()).unwrap()));
+        assert_eq!(hear(light).unwrap().unwrap().encode(), Message::GetProofs(next.header.id(), vec![0]).encode());
+        assert_eq!(hear(Message::Proofs(next.header.id(), vec![vec![8; 100]])).err(), Some(Stopped::Bad));
+        assert!(d.0.header(&next.header.id()).is_none());
+        close(vec![a, b, c, d]);
+    }
+
+    #[test]
+    fn the_chain_with_more_work_is_fetched_and_the_one_with_less_is_not() {
+        let mut ours = State::default();
+        let shared = mine(&mut ours, 2, 0);
+        let mut theirs = ours.clone();
+        let (short, long) = (mine(&mut ours, 3, 0), mine(&mut theirs, BATCH + 2, 1));
+        let (mut a, a_asks) = node("less", shared.iter().chain(&short));
+        let (mut b, b_asks) = node("more", shared.iter().chain(&long));
+        talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
+        assert!(*a.0.state() == theirs && *b.0.state() == theirs);
+        assert!(!b.2.contains(&3), "headers showed less work, so no block was asked for");
+        close(vec![a, b]);
+    }
+
+    #[test]
+    fn a_peer_is_stopped_for_headers_without_work_or_a_message_nobody_asked_for() {
+        let mut chain = State::default();
+        // A second apart, so the chain runs a half-life ahead of its schedule and the difficulty rises above 1.
+        let blocks = mine_every(1, &mut chain, 40, 0);
+        assert!(blocks[39].header.difficulty > 1);
+        let headers = || Message::Headers(blocks.iter().map(|b| b.header.clone()).collect());
+        let (mut a, _) = node("strict", &[]);
+        let Node(forks, peer, ..) = &mut a;
+
+        assert_eq!(
+            peer.receive(headers(), forks, NOW, |_, _| [0xff; 32], |_| true, |_| None).err(),
+            Some(Stopped::Bad)
+        );
+        assert_eq!(
+            peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(),
+            Some(Stopped::Bad),
+            "idle"
+        );
+
+        *peer = Peer::new(forks).0;
+        let ask = peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_| true, |_| None).unwrap().unwrap();
+        assert_eq!(ask.encode(), Message::GetBlock(blocks[0].header.id()).encode());
+        let wrong = Message::Block(Box::new(mine(&mut State::default(), 1, 7).remove(0)));
+        assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Bad));
+        assert_eq!(forks.state().height(), 0, "nothing was stored");
+        close(vec![a]);
+    }
+
+    #[test]
+    fn a_peer_whose_chain_keeps_changing_or_that_leaves_a_question_unanswered_is_stopped() {
+        let blocks = mine(&mut State::default(), BATCH + 1, 0);
+        let headers =
+            |of: std::ops::Range<usize>| Message::Headers(blocks[of].iter().map(|b| b.header.clone()).collect());
+        let (mut a, _) = node("patient", &[]);
+        let Node(forks, peer, ..) = &mut a;
+        let mut hears =
+            |peer: &mut Peer, message, now| peer.receive(message, forks, now, |_, _| [0; 32], |_| true, |_| None);
+
+        // A full batch, then one that does not follow it: the chain changed, and it is asked for from the start.
+        // That is borne a few times with no block taken between, not without end.
+        for round in 0..=AGAIN {
+            assert!(matches!(hears(peer, headers(0..BATCH), NOW), Ok(Some(Message::GetHeaders(_)))));
+            let anew = hears(peer, headers(0..1), NOW);
+            assert_eq!(anew.is_err(), round == AGAIN, "round {round}");
+        }
+
+        // A question may wait while the peer says other things, for a time.
+        *peer = Peer(Stage::Measuring(None, vec![]), 0, 0, None);
+        assert!(matches!(hears(peer, Message::Quiet, NOW), Ok(None)));
+        assert!(matches!(hears(peer, Message::Quiet, NOW + PATIENCE), Ok(None)));
+        assert_eq!(hears(peer, Message::Quiet, NOW + PATIENCE + 1).err(), Some(Stopped::Bad));
+        // With nothing asked, a peer may be quiet as long as it likes.
+        assert!(matches!(hears(peer, Message::Quiet, NOW + 9 * PATIENCE), Ok(None)));
+        close(vec![a]);
+    }
+
+    #[test]
+    fn a_message_decodes_only_from_exactly_its_bytes() {
+        let block = mine(&mut State::default(), 1, 0).remove(0);
+        let (header, id) = (block.header.clone(), block.header.id());
+        let to = [(keys::address(&[9; 32], 0), 1), (keys::address(&[9; 32], 1), 2)];
+        let tx = Tx {
+            version: tx::VERSION,
+            anchor: [1; 64],
+            not_before: 0,
+            reveal: [0; 32],
+            nullifiers: vec![[1; 64], [2; 64]],
+            outputs: coinbase::pay(0, &to, [1; 32]).rewards.into_iter().map(|reward| reward.output).collect(),
+            t_inputs: vec![],
+            t_outputs: vec![],
+            fee: 0,
+            proof: vec![1],
+            relay: None,
+        };
+        let notice = Notice {
+            key: Box::new([3; AM_KEY]),
+            bond: ([5; 64], 1),
+            place: "10.1.2.3:18444".parse().unwrap(),
+            hub: 18446,
+            route: [6; route::KEY],
+            time: 9,
+            signature: Box::new([4; AM_SIGNATURE]),
+        };
+        let messages = [
+            Message::GetHeaders(vec![id, [7; 64]]),
+            Message::Headers(vec![header.clone(), header.clone()]),
+            Message::Tip(header.clone()),
+            Message::GetBlock(id),
+            Message::Block(Box::new(block)),
+            Message::Missing(id),
+            Message::Tx(Box::new(tx), 7),
+            Message::At(18_444, 7),
+            Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE]), PROTOCOL),
+            Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),
+            Message::Relay(Box::new(notice.clone())),
+            Message::Relays(vec![notice.clone(), notice]),
+            Message::Ask(9, vec![1; route::SIZES[0]]),
+            Message::Back(9, 3, vec![2; route::CHUNK]),
+            Message::Report(Box::new(Report {
+                key: Box::new([3; AM_KEY]),
+                stretch: 4,
+                checked: vec![([1; 32], true), ([2; 32], false)],
+                signature: Box::new([4; AM_SIGNATURE]),
+            })),
+        ];
+        for message in messages {
+            let bytes = message.encode();
+            assert_eq!(Message::decode(&bytes).unwrap().encode(), bytes);
+            assert!(Message::decode(&[&bytes[..], &[0]].concat()).is_none(), "a byte too many");
+            assert!(Message::decode(&bytes[..bytes.len() - 1]).is_none(), "a byte too few");
+        }
+        assert!(matches!(Message::decode(&[7]), Some(Message::Quiet)) && Message::Quiet.encode() == [7]);
+        assert!(
+            Message::decode(&[]).is_none() && Message::decode(&[8]).is_none() && Message::decode(&[7, 0]).is_none()
+        );
+        assert!(Message::decode(&Message::Headers(vec![header; BATCH + 1]).encode()).is_none());
+        assert!(Message::decode(&Message::GetHeaders(vec![id; LOCATOR + 1]).encode()).is_none());
+        let node: SocketAddr = "10.1.2.3:18444".parse().unwrap();
+        assert!(Message::decode(&Message::Peers(vec![node; NAMED + 1]).encode()).is_none());
+        assert!(Message::decode(&[9]).is_none(), "no node named");
+        assert!(matches!(Message::decode(&[24]), Some(Message::GetRelays)));
+        assert!(Message::decode(&Message::Back(9, route::CHUNKS, vec![2; route::CHUNK]).encode()).is_none());
+        // What an `Ask` carries: questions about the chain only, and every byte used.
+        let asks = joined(&[Message::GetHeaders(vec![id]), Message::GetLight(id), Message::GetRelays]);
+        assert_eq!(asked(&asks).map(|asks| joined(&asks)), Some(asks.clone()));
+        assert!(asked(&asks[..asks.len() - 1]).is_none() && asked(&joined(&[Message::GetBlock(id)])).is_none());
+        assert!(asked(&joined(&(0..=ASKS).map(|_| Message::GetRelays).collect::<Vec<_>>())).is_none());
+    }
+}

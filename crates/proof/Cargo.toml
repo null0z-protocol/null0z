@@ -1,0 +1,24 @@
+[package]
+name = "proof"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hash = { version = "0.1.0", path = "../hash" }
+keys = { version = "0.1.0", path = "../keys" }
+note = { version = "0.1.0", path = "../note" }
+spend = { version = "0.1.0", path = "../spend" }
+tx = { version = "0.1.0", path = "../tx" }
+p3-flock = { version = "0.8.0", path = "../../vendor/plonky3/flock", features = ["parallel", "salt"] } # the binary-field prover, the coin's fork of Plonky3 (`vendor/plonky3`): the payment's circuit and its hidden proof; `parallel`: all cores; `salt`: 1,024 random bits a Merkle leaf (protocol 14)
+p3-keccak = { version = "0.8.0", path = "../../vendor/plonky3/keccak" } # the same fork: the SHAKE256 its transcript is drawn from
+postcard = { version = "=1.2.0", default-features = false, features = ["alloc"] } # the proof as wire bytes
+getrandom = "=0.4.3" # the operating system's randomness, for what hides a proof's witness
+zeroize = "=1.9.2" # wipes the randomness that hides a proof
+
+[dev-dependencies]
+tree = { version = "0.1.0", path = "../tree" }

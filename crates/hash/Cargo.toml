@@ -1,0 +1,14 @@
+[package]
+name = "hash"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cshake = "=0.2.1" # RustCrypto's cSHAKE256 (SP 800-185); TupleHash is built on it here, since no RustCrypto crate has it
+keccak = "=0.2.2" # RustCrypto's Keccak-f[1600], the one cshake runs on: for the state `pair` starts from, a constant of the spend circuit
+blake2 = { version = "=0.11.0", default-features = false } # RustCrypto's BLAKE2b-512: the second hash (protocol 14), of another family and another design team than Keccak, under the shadow commitments; already in the tree under argon2

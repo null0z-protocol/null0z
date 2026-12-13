@@ -1,0 +1,45 @@
+[package]
+name = "wallet"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+# A test network: blocks every 5 seconds and rewards spendable after 2, so a payment can be tried in a minute.
+# Its blocks are not the real network's, whose nodes refuse them.
+test-network = ["chain/test-network", "money/test-network"]
+# The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
+# own, so its transactions are no other network's.
+public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network"]
+
+[dependencies]
+getrandom = "=0.4.3" # the operating system's randomness, for a new seed
+chain = { version = "0.1.0", path = "../chain" }
+channel = { version = "0.1.0", path = "../channel" }
+argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] } # Argon2id (RFC 9106): the key a passphrase gives for the seed at rest
+aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] } # AES-256-GCM for the wallet's own file; NCC-audited line (2020)
+bip39 = { version = "=3.0.0", default-features = false, features = ["zeroize"] } # the standard 2,048-word list and checksum for the 24-word backup
+coinbase = { version = "0.1.0", path = "../coinbase" }
+hash = { version = "0.1.0", path = "../hash" }
+keys = { version = "0.1.0", path = "../keys" }
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # view key type
+link = { version = "0.1.0", path = "../link" }
+mempool = { version = "0.1.0", path = "../mempool" }
+money = { version = "0.1.0", path = "../money" }
+note = { version = "0.1.0", path = "../note" }
+peer = { version = "0.1.0", path = "../peer" }
+proof = { version = "0.1.0", path = "../proof" }
+randomx = { version = "0.1.0", path = "../randomx" }
+spend = { version = "0.1.0", path = "../spend" }
+state = { version = "0.1.0", path = "../state" }
+tree = { version = "0.1.0", path = "../tree" }
+sha2 = { version = "=0.11.3", default-features = false } # SHA-256 of another chain's swap script, for its address
+route = { version = "0.1.0", path = "../route" }
+tx = { version = "0.1.0", path = "../tx" }
+zeroize = "=1.9.2" # wipes the seed and secrets when dropped
+
+[dev-dependencies]

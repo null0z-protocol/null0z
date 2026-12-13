@@ -19,8 +19,8 @@ pub mod merge;
 /// classically, in the Johnson-bound regime; O(t^2 * 2^-256) for t quantum queries in the quantum random-oracle
 /// model (Chiesa, Manohar, Spooner 2019, Theorem 8.6).
 const BITS: usize = 256;
-/// The code's rate, as the log of its inverse: a sixteenth. A payment's proof is 400 kB and 6.2 s to make (456 kB and
-/// 5.0 s at an eighth), and it is the rate at which the whole verifier of one fits a merge's circuit
+/// The code's rate, as the log of its inverse: a sixteenth. A payment's proof is 565 to 569 kB and 5.4 s to make at 256
+/// bits, and it is the rate at which the whole verifier of one fits a merge's circuit
 /// (`docs/recursion.md`).
 const RATE: usize = 4;
 /// Variables the commitment folds first: at 5 a hidden payment's parts keep their size (`payment::HIDDEN`).

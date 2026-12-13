@@ -10,8 +10,8 @@
 //! - [2020/654] Proximity Gaps for Reed–Solomon Codes
 //! - [2024/1553] STARK-based Signatures from the RPO Permutation
 //! - [2025/2055] BCHKS25
-//! - \[DKT26\] Reed–Solomon Codes Beyond Johnson, Theorem 5.12 and
-//!   Appendix B.1–B.2 (<https://eprint.iacr.org/2026/2056>)
+//! - \[DKT26\] Reed–Solomon Codes Beyond Johnson, Theorem 4.4 and
+//!   Appendix B.2–B.3 (<https://eprint.iacr.org/2026/2056>)
 
 use libm::{log2, pow, sqrt};
 
@@ -20,7 +20,7 @@ use libm::{log2, pow, sqrt};
 pub const LDR_M_CAP: usize = 1000;
 
 /// `log₂(C)` for the Johnson-regime exceptional line count from DKT26
-/// Theorem 5.12 and Appendix B.1–B.2:
+/// Theorem 4.4 and Appendix B.2–B.3:
 ///
 /// `C = 8 · n · (m + 1/2)^3 / (3 · ρ⁻)`, where
 /// `n = 2^(log_degree + log_inv_rate)` and
@@ -35,7 +35,7 @@ pub const LDR_M_CAP: usize = 1000;
 /// The chosen agreement parameter
 /// `alpha = (1 + 1/(2m))·sqrt(k/n)` gives `eta0 >= sqrt(rho_minus)/(2m)`;
 /// therefore an explicit `m >= 3` can be larger than the theorem's minimum
-/// and still satisfies the DKT26 Appendix B.1 interpolant.
+/// and still satisfies the DKT26 Proposition B.1 interpolant (Appendix B.2).
 ///
 /// # Polynomial-curve extension derived here
 ///
@@ -72,15 +72,15 @@ pub const LDR_M_CAP: usize = 1000;
 /// The specialization has degree `< Ds <= m·A`, so multiplicity `m` at
 /// `A = ceil(alpha·n)` agreements forces the required identity.
 ///
-/// Apply Lemma 5.3, as stated in §7.2 Equation (88)'s order-zero case.
-/// This is characteristic-free, unlike that section's positive-order
-/// corollary. Since `H/ell < s²/3`, Appendix B.2's termwise estimate has
+/// Apply Lemma 4.3 (the ordinary MCA transfer, in every characteristic), its
+/// count Equation (35). The lemma holds for a received curve of any degree
+/// `ell`, so only the interpolant's dimension count above is derived here. Since `H/ell < s²/3`, Appendix B.3's termwise estimate has
 /// the same slack after dividing by `ell`, giving `E < ell·C`. This does
 /// not multiply an already-rounded finite line count.
 ///
-/// Theorem 5.12 requires positive degree, inverse rate, and `m >= 3`. The
+/// Theorem 4.4 requires positive degree, inverse rate, and `m >= 3`. The
 /// constant-code case instead uses the conservative `binom(n, 2)` count
-/// from Lemma 3.2, independent of `m`. This can be substantially tighter;
+/// from Lemma 3.3, Equation (6), independent of `m`. This can be substantially tighter;
 /// it is a separate bound for future callers admitting dimension one,
 /// not a continuation of the positive-degree formula. Inputs outside
 /// those supported cases return `+∞` so callers fail closed.
@@ -163,7 +163,7 @@ pub const fn list_size_conjectured() -> f64 {
 ///
 /// So the candidates are interleaved polynomials of degree at most k, at agreement alpha.
 ///
-/// DKT26 (eprint 2026/2056), Theorem 5.12, Equation (67), bounds that list by B_jet.
+/// DKT26 (eprint 2026/2056), Theorem 4.4, Equation (38), bounds that list by B_jet.
 ///
 /// Corollary 7.5 there keeps the bound at every interleaving width.
 ///
@@ -287,7 +287,7 @@ mod tests {
         exceptional_count: f64,
     }
 
-    /// Reconstruct Proposition B.1's scaled support and Equation (88), using
+    /// Reconstruct Proposition B.1's scaled support and Equation (35), using
     /// exact integer cutoffs rather than the implementation's closed constant.
     fn finite_curve_certificate(d: usize, r: usize, m: usize, ell: usize) -> CurveCertificate {
         let ceil_sqrt_ratio = |num: u128, den: u128| {
@@ -404,7 +404,7 @@ mod tests {
 
     #[test]
     fn list_size_covers_the_degree_k_list_bound() {
-        // Invariant: the list size is at least B_jet of DKT26, Equation (67), for degree <= k.
+        // Invariant: the list size is at least B_jet of DKT26, Equation (38), for degree <= k.
         //
         //     A     = ceil(alpha n)            agreements, alpha = (1 + 1/(2m)) sqrt(rho)
         //     eta_0 = A / n - sqrt(rho)

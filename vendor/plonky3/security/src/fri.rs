@@ -3,8 +3,8 @@
 //! Conjectured regime: random-words bound, [2025/2010] §1.5.
 //! Legacy regime: historical pre-random-words ethSTARK query estimate, [2021/582].
 //! Proven regime: round-by-round, [2024/1553] Theorems 2 & 3, with the
-//! DKT26 Johnson line-MCA commit bound ([2026/2056] Theorem 5.12 and
-//! Appendix B.1–B.2, extended to powers batching through the order-zero
+//! DKT26 Johnson line-MCA commit bound ([2026/2056] Theorem 4.4 and
+//! Appendix B.2–B.3, extended to powers batching through the order-zero
 //! case of §7.2, Equation (88)). Its characteristic-free transfer is Lemma
 //! 5.3, not the positive-order powers-batching corollary in that section.
 //!
@@ -210,7 +210,7 @@ pub fn commit_phase_error_udr(regime: &FriRegime, shape: &InstanceShape) -> Opti
 ///
 /// The bound is the larger of two error terms:
 ///
-/// - the curve count (a - 1) C / |F|, from DKT26, Theorem 5.12;
+/// - the curve count (a - 1) C / |F|, from DKT26, Theorem 4.4;
 /// - the term a (2m + 1)(n + 1) / (sqrt(rho) |F|), from eprint 2020/654, Lemma 8.2.
 ///
 /// Here C = 8 n (m + 1/2)^3 / (3 rho_minus) and n is the largest evaluation domain.

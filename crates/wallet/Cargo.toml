@@ -37,6 +37,7 @@ randomx = { version = "0.1.0", path = "../randomx" }
 spend = { version = "0.1.0", path = "../spend" }
 state = { version = "0.1.0", path = "../state" }
 tree = { version = "0.1.0", path = "../tree" }
+rpc = { version = "0.1.0", path = "../rpc" }
 sha2 = { version = "=0.11.3", default-features = false } # SHA-256 of another chain's swap script, for its address
 route = { version = "0.1.0", path = "../route" }
 tx = { version = "0.1.0", path = "../tx" }

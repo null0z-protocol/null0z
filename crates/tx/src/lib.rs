@@ -53,8 +53,8 @@ const KEM: usize = 1_568;
 /// its hash: what a node keeps of a block for good. Provisional (spec: "Blocks").
 pub const BLOCK: usize = 20_000_000;
 /// Most bytes a block's proofs and its merge may take beyond their hashes. They travel beside the block and a
-/// node drops them after a day or two, so they have a limit of their own: about 98 payments with their own
-/// proofs and no merge, twice what counting them in `BLOCK` held. The chain settles, and opens and closes
+/// node drops them after a day or two, so they have a limit of their own: about 70 payments with their own proofs and
+/// no merge at 256 bits. The chain settles, and opens and closes
 /// channels; fast payments are the channels', so a block need not carry hundreds (spec: decisions log,
 /// 2026-12-10). Provisional.
 pub const PROOFS: usize = 40_000_000;

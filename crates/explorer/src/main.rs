@@ -101,16 +101,6 @@ fn follow(node: &str, to: &Path, known: &mut Vec<End>, bonds: &mut Vec<Bond>) ->
             keep(to, known, bonds)?;
         }
         if !more {
-            let notices = link.ask(&Message::GetRelays, |answer| match answer {
-                Message::Relays(notices) => Some(notices),
-                _ => None,
-            })?;
-            let text = places(&notices);
-            let new = |name: &str| std::fs::read_to_string(to.join(name)).ok().as_deref() != Some(&text);
-            if new("places.json") && new("places.sent") {
-                std::fs::write(to.join("places.new"), text)?;
-                std::fs::rename(to.join("places.new"), to.join("places.json"))?;
-            }
             std::thread::sleep(PAUSE);
         }
     }
@@ -224,24 +214,6 @@ struct Relays {
     pool: u64,
     paid: Vec<(Made, [u8; 32])>,
     stakes: Vec<([u8; 32], u64, u64, u64)>,
-}
-
-/// The relays' notices as JSON: each relay's name, where its node and its hub take connections, its bond and
-/// when it said so. Written to `places.json` when they change; the feed renames the file `places.sent` once the
-/// explorer has it.
-fn places(notices: &[peer::Notice]) -> String {
-    let each = notices.iter().map(|notice| {
-        format!(
-            "{{\"name\":\"{}\",\"node\":\"{}\",\"hub\":\"{}\",\"bond\":\"{}\",\"index\":{},\"time\":{}}}",
-            hex(&keys::node_name(&notice.key)),
-            notice.place,
-            notice.hub(),
-            hex(&notice.bond.0),
-            notice.bond.1,
-            notice.time
-        )
-    });
-    format!("[{}]\n", each.collect::<Vec<_>>().join(","))
 }
 
 /// The block as JSON: what anyone may know of it. A shielded transaction shows how many notes it spends and

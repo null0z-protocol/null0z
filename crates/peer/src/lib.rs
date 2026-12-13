@@ -23,6 +23,9 @@ use tx::{Proved, Tx};
 
 /// The most headers in one message.
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
+/// The most RandomX machines one batch of headers may make this node build: a chain changes its key once an epoch,
+/// and merged blocks name the key of their Monero epoch, so a batch needs a few (audit #2).
+const REKEYS: usize = 8;
 /// The most bytes of headers in one message, which merge-mined headers, each with a Monero coinbase, can reach
 /// before `BATCH` does.
 pub const HEADERS: usize = 32 << 20;
@@ -208,6 +211,9 @@ pub enum Message {
     /// A relay's report on the relays it checked (`coinbase::checks`), passed from node to node for a miner to
     /// put in a block.
     Report(Box<Report>),
+    /// A cell of a circuit through relays (`crates/circuit`): of one size, whatever it carries.
+    #[cfg(feature = "circuits")]
+    Cell(Box<[u8; circuit::CELL]>),
 }
 
 impl Message {
@@ -248,6 +254,8 @@ impl Message {
             Message::Ask(id, packet) => (26, [&id.to_le_bytes()[..], packet].concat()),
             Message::Back(id, n, chunk) => (27, [&id.to_le_bytes()[..], &n.to_le_bytes(), chunk].concat()),
             Message::Report(report) => (28, report.encode()),
+            #[cfg(feature = "circuits")]
+            Message::Cell(cell) => (29, cell.to_vec()),
             Message::Paths(ways) => {
                 let way =
                     |way: &Vec<[u8; route::KEY]>| [&[u8::try_from(way.len()).unwrap_or(0)][..], &way.concat()].concat();
@@ -340,6 +348,8 @@ impl Message {
                     .then(|| Message::Back(u64::from_le_bytes(*id), n, chunk.to_vec()))?
             }
             28 => Message::Report(Box::new(Report::decode(body)?)),
+            #[cfg(feature = "circuits")]
+            29 => Message::Cell(Box::new(body.try_into().ok()?)),
             19 => {
                 let (mut rest, mut ways) = (body, vec![]);
                 while let Some((&count, after)) = rest.split_first() {
@@ -486,7 +496,10 @@ impl Peer {
                 Ok(Some(ask))
             }
             (Message::GetProofs(id, places), _) => {
-                let proof = |block: &Block, at: &u32| Some(block.txs.get(usize::try_from(*at).ok()?)?.proof.clone());
+                // A proof held only as its hash, one a merge made later stands for, is not held (audit #39).
+                let proof = |block: &Block, at: &u32| {
+                    Some(block.txs.get(usize::try_from(*at).ok()?).filter(|tx| !tx.pruned())?.proof.clone())
+                };
                 let proofs = forks.block(&id).and_then(|block| places.iter().map(|at| proof(&block, at)).collect());
                 Ok(Some(proofs.map_or(Message::Missing(id), |proofs| Message::Proofs(id, proofs))))
             }
@@ -528,6 +541,8 @@ impl Peer {
                 | Message::Relays(_),
                 _,
             ) => Ok(None),
+            #[cfg(feature = "circuits")]
+            (Message::Cell(_), _) => Ok(None),
             (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
             (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
                 let mut at = *from;
@@ -586,25 +601,45 @@ impl Peer {
         let first = headers.first().map_or([0; 64], |h| h.prev);
         if measured.is_none() && !headers.is_empty() {
             let Some(end) = forks.end(&first) else { return self.stop(Stopped::Bad) };
+            if forks.deep(&end) {
+                return self.stop(Stopped::Deep);
+            }
             *measured = Some(Box::new((first, end)));
         }
         let Some((from, end)) = measured.as_deref_mut() else { return Ok(self.idle()) };
         if !headers.is_empty() && first != end.id {
             return Ok(Some(self.again(forks))); // its chain changed between two batches
         }
-        let mut worked = |end: &mut End, h: &Header| {
-            let key = end.key();
-            end.push(h, now) && chain::worked(h, &key, &mut work)
+        // The rules first, which cost nothing; then the work, which costs a RandomX hash a header, and none for a
+        // last batch that leaves the chain lighter than this node's (audit #2).
+        let mut keys = Vec::with_capacity(headers.len());
+        for h in headers {
+            keys.push(end.key());
+            if !end.push(h, now) {
+                return self.stop(Stopped::Bad);
+            }
+        }
+        let heavier = end.total > forks.end(&forks.state().tip()).map_or(0, |ours| ours.total);
+        if !full(headers) && !heavier {
+            return Ok(self.idle());
+        }
+        // A key that is not one of the last two RandomX was keyed with builds a machine again, about a second:
+        // a batch that asks for that more than `REKEYS` times is refused before it costs more.
+        let (mut held, mut rekeyed) = ([None; 2], 0);
+        let mut keyed = |key: &[u8; 32], bytes: &[u8]| {
+            if held[1] != Some(*key) {
+                rekeyed += usize::from(held[0] != Some(*key));
+                held = [held[1], Some(*key)];
+            }
+            if rekeyed > REKEYS { [0; 32] } else { work(key, bytes) }
         };
-        if !headers.iter().all(|h| worked(end, h)) {
+        let worked = headers.iter().zip(&keys).all(|(h, key)| chain::worked(h, key, &mut keyed));
+        if !worked || rekeyed > REKEYS {
             return self.stop(Stopped::Bad);
         }
         if full(headers) {
             marks.push(end.id);
             return Ok(Some(Message::GetHeaders(vec![end.id])));
-        }
-        if end.total <= forks.end(&forks.state().tip()).map_or(0, |ours| ours.total) {
-            return Ok(self.idle());
         }
         // The last batch is in hand, so with no full batch before it there is nothing to ask for again.
         let want = if marks.is_empty() { headers.iter().map(Header::id).collect() } else { VecDeque::new() };
@@ -696,7 +731,7 @@ pub fn served(message: &Message, forks: &Forks) -> Option<Message> {
 /// What to tell every peer when the active chain has a new last block.
 #[must_use]
 pub fn tip(forks: &Forks) -> Option<Message> {
-    forks.header(&forks.state().tip()).cloned().map(Message::Tip)
+    forks.full(&forks.state().tip()).map(Message::Tip)
 }
 
 /// Whether a `Headers` answer is as long as one may be, so the chain may go on after it: `BATCH` headers, or so
@@ -903,6 +938,20 @@ mod tests {
     }
 
     #[test]
+    fn the_headers_of_a_lighter_chain_cost_no_work() {
+        let mut ours = State::default();
+        let shared = mine(&mut ours, 2, 0);
+        let mut theirs = ours.clone();
+        let (short, rival) = (mine(&mut ours, 3, 0), mine(&mut theirs, 1, 1));
+        let (mut a, _) = node("lighter", shared.iter().chain(&short));
+        let Node(forks, peer, ..) = &mut a;
+        let headers = Message::Headers(rival.iter().map(|b| b.header.clone()).collect());
+        let worked = |_: &[u8; 32], _: &[u8]| -> [u8; 32] { unreachable!("a lighter chain is not worked") };
+        assert!(peer.receive(headers, forks, NOW, worked, |_| true, |_| None).unwrap().is_none());
+        close(vec![a]);
+    }
+
+    #[test]
     fn a_peer_is_stopped_for_headers_without_work_or_a_message_nobody_asked_for() {
         let mut chain = State::default();
         // A second apart, so the chain runs a half-life ahead of its schedule and the difficulty rises above 1.
@@ -1007,6 +1056,8 @@ mod tests {
                 checked: vec![([1; 32], true), ([2; 32], false)],
                 signature: Box::new([4; AM_SIGNATURE]),
             })),
+            #[cfg(feature = "circuits")]
+            Message::Cell(Box::new([5; circuit::CELL])),
         ];
         for message in messages {
             let bytes = message.encode();

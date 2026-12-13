@@ -100,9 +100,8 @@ impl Mempool {
         let clash = tx.nullifiers.iter().any(|nf| self.nullifiers.contains(nf))
             || tx.t_inputs.iter().any(|input| self.t_spent.contains(&(input.tx, input.index)));
         check(!clash && !self.txs.contains_key(&tx.id()), Refused::Clash)?;
-        let t_in = state.admits(&tx, proof_ok).map_err(Refused::Invalid)?;
-
-        let new = Held { tx, nonce, size: wire.len(), t_in };
+        // Whether it would fit is decided before its proof is checked, which costs (audit #44).
+        let mut new = Held { tx, nonce, size: wire.len(), t_in: 0 };
         let mut cheapest: Vec<(&Digest, &Held)> = self.txs.iter().filter(|(_, held)| new.rate(held).is_gt()).collect();
         cheapest.sort_by(|(_, a), (_, b)| a.rate(b));
         let mut over = (self.bytes + new.size).saturating_sub(ROOM);
@@ -119,6 +118,7 @@ impl Mempool {
             out.push(*id);
         }
         check(over == 0 && t_over == 0, Refused::Full)?;
+        new.t_in = state.admits(&new.tx, proof_ok).map_err(Refused::Invalid)?;
         for id in &out {
             self.remove(id);
         }
@@ -153,12 +153,12 @@ impl Mempool {
     }
 
     /// Transactions for the next block, the best paying per byte first, in at most `room` bytes of block and
-    /// `proofs` bytes of proofs beside it (`tx::BLOCK`, `tx::PROOFS`).
+    /// `proofs` bytes of proofs beside it and `transparent` bytes of transparent parts (`tx::BLOCK`, `tx::PROOFS`,
+    /// `tx::TRANSPARENT`, less what a merge carried beside them takes).
     #[must_use]
-    pub fn template(&self, mut room: usize, mut proofs: usize) -> Vec<&Tx> {
+    pub fn template(&self, mut room: usize, mut proofs: usize, mut transparent: usize) -> Vec<&Tx> {
         let mut best: Vec<&Held> = self.txs.values().collect();
         best.sort_by(|a, b| b.rate(a));
-        let mut transparent = tx::TRANSPARENT;
         let fits = |held: &&Held| {
             let (beside, t) = (held.tx.beside(), held.tx.transparent());
             let size = 4 + held.size - beside;
@@ -290,13 +290,13 @@ mod tests {
         }
         let size = 4 + txs[0].encode().len();
         let fees = |txs: Vec<&Tx>| txs.iter().map(|tx| tx.fee / STEP).collect::<Vec<_>>();
-        assert_eq!(fees(pool.template(3 * size, usize::MAX)), [3, 2, 1]);
-        assert_eq!(fees(pool.template(2 * size, usize::MAX)), [3, 2]);
-        assert_eq!(fees(pool.template(size - 1, usize::MAX)), []);
+        assert_eq!(fees(pool.template(3 * size, usize::MAX, tx::TRANSPARENT)), [3, 2, 1]);
+        assert_eq!(fees(pool.template(2 * size, usize::MAX, tx::TRANSPARENT)), [3, 2]);
+        assert_eq!(fees(pool.template(size - 1, usize::MAX, tx::TRANSPARENT)), []);
 
-        apply(&mut state, pool.template(2 * size, usize::MAX).into_iter().map(copy).collect());
+        apply(&mut state, pool.template(2 * size, usize::MAX, tx::TRANSPARENT).into_iter().map(copy).collect());
         pool.settle(&state);
-        assert_eq!(fees(pool.template(usize::MAX, usize::MAX)), [1]);
+        assert_eq!(fees(pool.template(usize::MAX, usize::MAX, tx::TRANSPARENT)), [1]);
         assert_eq!(add(&mut pool, &state, &txs[1]), Err(Refused::Invalid(Reject::Spent)));
     }
 
@@ -314,7 +314,8 @@ mod tests {
             "no better than the worst"
         );
         assert_eq!(add(&mut pool, &state, &spend(&state, 50, 3 * STEP)), Ok(()));
-        let fees: Vec<u64> = pool.template(usize::MAX, usize::MAX).iter().map(|tx| tx.fee / STEP).collect();
+        let fees: Vec<u64> =
+            pool.template(usize::MAX, usize::MAX, tx::TRANSPARENT).iter().map(|tx| tx.fee / STEP).collect();
         assert!(!fees.contains(&2) && fees.len() == held, "the worst made way: {fees:?}");
         assert_eq!(add(&mut pool, &state, &spend(&state, 0, 9 * STEP)), Ok(()), "what it spent is free again");
     }
@@ -333,8 +334,8 @@ mod tests {
         assert_eq!(add(&mut pool, &state, &open(1, 2 * STEP)), Ok(()));
         assert_eq!(add(&mut pool, &state, &open(2, 2 * STEP)), Err(Refused::Full), "no better than the one held");
         assert_eq!(add(&mut pool, &state, &open(3, 3 * STEP)), Ok(()), "a better one takes its place");
-        assert_eq!(pool.template(usize::MAX, usize::MAX).len(), 1);
+        assert_eq!(pool.template(usize::MAX, usize::MAX, tx::TRANSPARENT).len(), 1);
         assert_eq!(add(&mut pool, &state, &spend(&state, 4, STEP)), Ok(()), "a shielded one at the floor still fits");
-        assert_eq!(pool.template(usize::MAX, usize::MAX).len(), 2);
+        assert_eq!(pool.template(usize::MAX, usize::MAX, tx::TRANSPARENT).len(), 2);
     }
 }

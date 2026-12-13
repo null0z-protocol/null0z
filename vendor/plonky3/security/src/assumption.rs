@@ -17,13 +17,13 @@
 //! - **\[BCGM26\]** Bordage, Chiesa, Guan, Manzur. *All Polynomial Generators
 //!   Preserve Distance with Mutual Correlated Agreement*. CCC 2026.
 //! - **\[DKT26\]** Dao, Kominers, Thaler. *Reed–Solomon Codes Beyond Johnson*.
-//!   Theorem 5.12 and Appendix B.1–B.2.
+//!   Theorem 4.4 and Appendix B.2–B.3.
 //!   <https://eprint.iacr.org/2026/2056>
 //!
 //! \[BCSS25\] improves the Johnson-bound proximity gap from `O(n²/η⁷)` to
 //! `O(n/η⁵)`, enabling 128-bit provable security with degree-5 extensions
 //! of small prime fields (e.g. KoalaBear).
-//! DKT26 Theorem 5.12 gives the line-MCA count used here as
+//! DKT26 Theorem 4.4 gives the line-MCA count used here as
 //! `8·n·(m + 1/2)^3/(3·rho_minus)` at the finite Johnson rate.
 
 use alloc::format;
@@ -44,8 +44,8 @@ pub enum SecurityAssumption {
     ///
     /// Reed-Solomon mutual correlated agreement is proven at this radius in \[Hab25\] and \[BCGM26\].
     ///
-    /// The line-MCA proximity-gap error uses \[DKT26\] Theorem 5.12 and
-    /// Appendix B.1–B.2: `a < 8·n·(m + 1/2)^3/(3·rho_minus)` exceptional
+    /// The line-MCA proximity-gap error uses \[DKT26\] Theorem 4.4 and
+    /// Appendix B.2–B.3: `a < 8·n·(m + 1/2)^3/(3·rho_minus)` exceptional
     /// challenges, with `rho_minus = (k - 1)/n`. This finite-rate bound is
     /// the Johnson-regime improvement applied by this crate.
     JohnsonBound,
@@ -132,11 +132,11 @@ impl SecurityAssumption {
     /// Proximity-gap error in bits for combining `num_functions` functions
     /// at the regime's distance.
     ///
-    /// The Johnson-bound branch uses the DKT26 Theorem 5.12 line-MCA bound
+    /// The Johnson-bound branch uses the DKT26 Theorem 4.4 line-MCA bound
     /// at the fixed safety choice `m = max(ceil(sqrt(rho)/(2*eta)), 3) = 10`
     /// (η = √ρ/20, see [`Self::log_eta`]). The shared line-count helper
-    /// implements `8·n·(m + 1/2)^3/(3·rho_minus)` from Theorem 5.12 and
-    /// Appendix B.1–B.2, with the finite `rho_minus = (k - 1)/n`.
+    /// implements `8·n·(m + 1/2)^3/(3·rho_minus)` from Theorem 4.4 and
+    /// Appendix B.2–B.3, with the finite `rho_minus = (k - 1)/n`.
     /// Use [`Self::prox_gaps_error_jb_at_m`] when the surrounding regime
     /// decodes at a different explicit `m` (e.g. FRI's `best_m`) — the
     /// fixed `m = 10` here is a WHIR-style default, not necessarily the `m`
@@ -197,7 +197,7 @@ impl SecurityAssumption {
                 field_size_bits as f64 - (error + num_functions_1_log)
             }
 
-            // DKT26 Theorem 5.12 and Appendix B.1–B.2, with
+            // DKT26 Theorem 4.4 and Appendix B.2–B.3, with
             // m = max(ceil(sqrt(rho)/(2*eta)), 3).
             Self::JohnsonBound => {
                 let log_sqrt_rho_over_2eta = -(log_inv_rate as f64) / 2. - 1. - log_eta;
@@ -222,7 +222,7 @@ impl SecurityAssumption {
 
     /// Johnson-bound line-MCA error at an explicit proximity parameter `m`,
     /// rather than the fixed `m = 10` safety choice [`Self::prox_gaps_error`]
-    /// uses. DKT26 Theorem 5.12 and Appendix B.1–B.2 give the exceptional
+    /// uses. DKT26 Theorem 4.4 and Appendix B.2–B.3 give the exceptional
     /// line count `C = 8·n·(m + 1/2)^3/(3·rho_minus)`. The helper excludes the
     /// curve-degree factor, so a batch of `num_functions` words contributes
     /// one factor of `num_functions - 1` here.
@@ -239,7 +239,7 @@ impl SecurityAssumption {
     /// Writing `rho_minus = (k - 1)/n`, this gives
     /// `eta0 = alpha - sqrt(rho_minus) >= sqrt(rho_minus)/(2m)`.
     /// Thus the theorem's minimum `max(3, ceil(sqrt(rho_minus)/(2*eta0)))`
-    /// is at most the supplied `m >= 3`; Appendix B.1's interpolant remains
+    /// is at most the supplied `m >= 3`; Proposition B.1's interpolant (Appendix B.2) remains
     /// valid, and the closed exceptional-count bound grows with `m`.
     /// Supplying a smaller `m` than the surrounding radius permits is unsound.
     ///
@@ -436,7 +436,7 @@ mod tests {
         let computed_list_size = assumption.list_size_bits(log_degree, log_inv_rate);
         assert!((real_list_size.log2() - computed_list_size).abs() < 0.01);
 
-        // Proximity gaps use DKT26 Theorem 5.12 and Appendix B.1–B.2.
+        // Proximity gaps use DKT26 Theorem 4.4 and Appendix B.2–B.3.
         // At eta = sqrt(rho)/20, m = 10, the line count is
         //   C = 8 * n * (m + 1/2)^3 / (3 * rho_minus),
         // where rho_minus = (2^log_degree - 1) / n.

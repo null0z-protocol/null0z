@@ -15,9 +15,12 @@ test-network = ["chain/test-network", "money/test-network"]
 # The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
 # own, so its transactions are no other network's.
 public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network"]
+# Circuits through relays (`docs/network.md`): a relay passes cells on. Off until a protocol number is set for it.
+circuits = ["dep:circuit", "peer/circuits"]
 
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }
+circuit = { version = "0.1.0", path = "../circuit", optional = true }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 keys = { version = "0.1.0", path = "../keys" }
 money = { version = "0.1.0", path = "../money" }
@@ -29,6 +32,7 @@ link = { version = "0.1.0", path = "../link" }
 mempool = { version = "0.1.0", path = "../mempool" }
 peer = { version = "0.1.0", path = "../peer" }
 proof = { version = "0.1.0", path = "../proof" }
+rpc = { version = "0.1.0", path = "../rpc" }
 randomx = { version = "0.1.0", path = "../randomx" }
 route = { version = "0.1.0", path = "../route" }
 tx = { version = "0.1.0", path = "../tx" }

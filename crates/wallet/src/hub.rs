@@ -617,7 +617,7 @@ fn fresh(ledger: &Ledger) -> Option<u32> {
 /// `file`. The store keeps the address watched, so what the channel pays is found.
 fn want(store: &Path, hub: &str, node: &str, amount: u64, file: &str) -> io::Result<()> {
     let seed = seed()?;
-    let (mut ledger, ..) = chain(&seed, store, node)?;
+    let (mut ledger, ..) = chain(&seed, store, node, &[])?;
     let index = fresh(&ledger);
     let index = index.ok_or_else(|| Error::other("the wallet's fresh public addresses are used up"))?;
     let receiver = keys::t_address(&keys::transparent(&seed, index));
@@ -631,7 +631,7 @@ fn want(store: &Path, hub: &str, node: &str, amount: u64, file: &str) -> io::Res
     println!("the channel's fee, {}, is paid first, to the hub's bond", coins(fee));
     let charge = format!("{file}.charge");
     std::fs::write(&charge, wallet::t_text(&home))?;
-    let paid = super::send("unshield", &[&charge, &coins(fee)], &seed, store, chain(&seed, store, node)?)?;
+    let paid = super::send("unshield", &[&charge, &coins(fee)], &seed, store, chain(&seed, store, node, &[])?)?;
     println!("waiting for it to be mined, for the hub to open the channel");
     for _ in 0..super::LOOKS {
         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -673,7 +673,7 @@ fn receive(store: &Path, hub: &str, node: &str, [channel, payment, amount, invoi
             break offer;
         }
     };
-    let (ledger, ..) = chain(&seed, store, node)?;
+    let (ledger, ..) = chain(&seed, store, node, &[])?;
     let height = ledger.end.height;
     let held = offer.held.iter().copied().find(|held| held.lock == lock(&secret) && held.amount >= amount);
     let held = held.filter(|held| held.height >= height + LEAST && offer.total == total && offer.good(&channel));
@@ -769,7 +769,7 @@ fn pay(store: &Path, hub: &str, node: &str, [channel, payment, invoice]: &[&str;
     if fee > dearest(amount) {
         return Err(Error::other(format!("the hub asks a fee of {}: too much, not paid", coins(fee))));
     }
-    let height = chain(&seed, store, node)?.0.end.height;
+    let height = chain(&seed, store, node, &[])?.0.end.height;
     let held =
         Held { amount: amount.checked_add(fee).ok_or(ErrorKind::InvalidInput)?, lock: key, height: height + HOLD };
     if held.height >= channel.height {

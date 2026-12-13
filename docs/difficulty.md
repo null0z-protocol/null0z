@@ -170,3 +170,134 @@ half-life   1x (1.0,1.3)  1x (0.8,1.1)  10x (1.0,1.3)  10x (0.8,1.1)
 No half-life up to six hours keeps the gain at 5% or under in every case. Three hours (36 targets) is chosen, provisionally (accepted 2026-12-13): past it the gain falls slowly, while recovery after a large
 miner leaves grows with the half-life. After a day with no block the chain is back to within 10% of its steady
 difficulty in the blocks the day lost and at most four half-lives' worth more (tested).
+
+## The step test on the public test network: predictions
+
+Fixed before the test (2026-12-13), to be compared with what it measures. The test: an hour at the baseline, three
+hours with the hash rate stepped up, three hours back at the baseline. Baseline: the laptop's 6 fast threads at
+2,460 H/s, the main PC's one fast thread at 588 and the Linux box's 4 threads. Up: the main PC at 16 threads (3,560)
+and the Linux box at 14. On this network `TARGET` is 60 s, `HALF_LIFE` 36 targets (36 minutes) and `WAIT` 6 minutes.
+
+The rule's mean pace has a closed form. Above the anchor a block's difficulty is the anchor's times
+2^(behind / `HALF_LIFE`). With the hash rate stepped by a factor R, the difficulty over the new steady one, y, moves
+as dy/dt = ln 2 (1 - y) / `HALF_LIFE`: the distance to the steady difficulty halves every half-life, with no
+overshoot. The mean gap is 60 s times y. It is within 10% of 60 s after `HALF_LIFE * log2(10 (1 - 1/R))` going up
+and `HALF_LIFE * log2(10 (R - 1))` coming down (less by the fall within a wait, which only shortens long gaps).
+
+The simulation: `chain::difficulty` in floating point, blocks as a Poisson process against the difficulty a block
+needs at each moment (falling past `WAIT`), eight hours on schedule before the step, 400 runs a row. "In band" is
+the first block after the step from which the next 20 average 54 to 66 s. A 20-block mean has a spread of 13 s (60 s
+over the square root of 20), so it enters the band by chance before the mean pace does. "Far side" is the 20-block
+mean furthest past 60 s on the other side once in band: noise, not overshoot. Times are after each step; median,
+then the 90th percentile in brackets.
+
+Without the Linux box the step is 1.975 (3,048 to 6,020 H/s). The Linux box at 4 and 14 threads raises it: to 2.23 at
+150 H/s a thread, 2.5 at 400 (a laptop thread's is 410) and 3.0 at 1,560. The rows bracket it:
+
+```
+step R   mean pace in 10%   in band          far side       longest gap           first block  blocks
+         (closed form)      (20-block mean)  (20-blk mean)  (median, 90%, 99%)    after step   in 3 h
+Up
+1.975    83 min             31 min (55)      +20 s (+30)    5.1, 6.8, 8.8 min     20 s         216
+2.06     85 min             33 min (58)      +19 s (+30)    5.1, 6.8, 8.9 min     19 s         218
+2.5      93 min             41 min (65)      +18 s (+30)    5.1, 6.8, 9.0 min     16 s         228
+3.0      99 min             46 min (68)      +19 s (+31)    5.1, 6.8, 8.3 min     14 s         237
+Down
+1.975    118 min            47 min (84)      -18 s (-27)    7.2, 10.0, 14.0 min   76 s         148
+2.06     121 min            52 min (87)      -18 s (-27)    7.4, 10.3, 13.6 min   98 s         145
+2.5      141 min            69 min (107)     -17 s (-25)    7.9, 11.4, 15.5 min   114 s        137
+3.0      156 min            81 min (118)     -15 s (-23)    8.9, 12.8, 18.7 min   116 s        128
+```
+
+Measured before the test: the Linux box (a Ryzen 7 1700X, 16 MB of L3 in two halves, no huge pages) makes 1,769 H/s
+on 4 fast threads, about 1,550 on 8 and 1,018 on 14: past 4 threads the RandomX scratchpads no longer fit its cache.
+So the box and the laptop stay flat through the test (4 threads, 6 threads) and the main PC alone makes the step,
+1 thread to 16 fast: 4,817 H/s (588 + 2,460 + 1,769) to 7,789 (3,560 + 2,460 + 1,769), a step of 1.617.
+
+**The test's prediction is the 1.617 row** (400 runs):
+
+```
+step R   mean pace in 10%   in band          far side       longest gap           first block  blocks
+         (closed form)      (20-block mean)  (20-blk mean)  (median, 90%, 99%)    after step   in 3 h
+Up       70 min             19 min (42)      +21 s (+33)    5.1, 7.0, 8.7 min     25 s         206
+Down     95 min             32 min (64)      -20 s (-28)    6.7, 8.9, 11.8 min    72 s         158
+```
+
+Mean gap by quarter hour, in seconds:
+
+```
+before:  60 61 61 61                                    (the last hour at the old rate)
+up:      40 45 47 51 54 55 57 58 58 59 59 58            (0 to 3 h after the step up)
+down:    88 85 80 71 71 67 65 64 63 62 63 62            (0 to 3 h after the step down)
+```
+
+At a step this small the 20-block mean starts within a few seconds of the band, so "in band" says little: the
+quarter-hour curve and the longest gap are the figures to compare. A block every 60 s gives about 15 blocks a
+quarter hour, so one quarter's mean is within about ±15 s of the curve in a single run; the curve is judged by its
+shape over the hours. Steps of 1.461 and 1.665 (the box at 14 or 8 threads) were simulated too and are not run.
+
+The mean gap by quarter hour after each step, at a step of 1.975 (400 runs; each figure is the mean gap of the
+blocks found in that quarter hour):
+
+```
+up:    35 39 46 49 51 54 56 57 58 58 59 57   (0 to 3 h)
+down:  106 99 88 80 76 73 69 67 64 65 64 61  (3 to 6 h)
+```
+
+So the test should show: blocks at about half a minute in the first quarter hour after the step up, rising to 57 to
+59 s by the third hour; about 100 s in the first half hour after the step down, falling to 61 to 65 s by the third
+hour; no gap past about 14 minutes (99%) after the drop; and no swing past 60 s larger than a 20-block mean's noise
+(about 20 s). A curve that crosses 60 s and comes back,
+by more than the noise, would be a fault of the rule or its code, not chance.
+
+## The step test on the public test network: measured (2026-12-13)
+
+Blocks 303 to 832, 09:00 to 18:00 UTC, 530 blocks, none merged. Up at 13:02:17 (the main PC to 16 fast threads),
+down at 16:00:04 (back to one, on a new build). Left out of the up step: 13:02 to 13:06 (a test chain mined on the
+same PC) and everything after 14:53:38 (a build, then the release's builds and restarts). The hash rate of a stretch
+is its blocks' difficulty over their gaps; one hour's figure is good to about ±13%.
+
+```
+stretch          blocks   hash rate     mean gap
+09:00-13:02      236      4,619 H/s     60.4 s
+13:06-14:53      117      6,229         54.8      (13:06-14:00: 6,865; 14:00-14:53: 5,568)
+15:31-16:00       38      7,283                   (16 threads on the new build, after the restarts)
+16:00-18:00       98      4,153         72.5      (16:00-17:00: 4,581; 17:00-18:00: 3,734)
+```
+
+- **The up step was not the 1.617 planned.** Against the morning's 4,619 H/s it was about 1.35, and it sank in its
+  second hour. The PC's 16 threads run below normal priority, and other work ran on it. At 15:31 to 16:00, with
+  nothing else running, the same threads gave 7,283 H/s, a step of about 1.58. So the up step's figures can't be
+  set against the 1.617 row. What can be compared is the difficulty against the rate actually mined.
+- **The difficulty followed the rate as the closed form says.** Take the steady difficulty as the stretch's rate
+  times 60 s, and close the distance to it by half every 36 minutes.
+  - Up, from 13:02, at +30, +45, +90 and +111 minutes: within 3%.
+  - +15 is 13% low, which is the test chain's minutes. +60 is 10% high, which is the rate's own swing.
+  - Down, at +15 and +30 minutes: within 2.2%. At +45 and +60: 9 to 10% high. At +90 and +111: 6% low.
+  - Those swings are about what an hour's rate is good to. No overshoot, and no swing that grew.
+- **Gaps.** First block after the step: 165 s up (the test chain), 82 s down (72 predicted).
+  - Longest gaps: 3.6 minutes up and 5.5 down, against predicted medians of 5.1 and 6.7 over three hours. These
+    stretches were shorter and the up step smaller.
+  - In band: 32 minutes from 13:02:17 and 28 from 13:06, and 24 minutes down, against 32 (64) predicted.
+- **Mean gap by quarter hour (blocks in brackets):**
+
+```
+up:      78(12) 37(24) 51(18) 45(19) 69(13) 66(14) 55(15)       predicted 40 45 47 51 54 55 57 (at 1.617)
+down:    94(9)  84(11) 54(17) 72(12) 80(11) 120(8) 60(14) 56(17) predicted 88 85 80 71 71 67 65 64
+```
+
+- **The down step's shape matches.** Slow at first (94, 84 s against 88, 85), back near 60 by the last half hour.
+  - One quarter of 8 blocks at 120 s is within one run's noise: 15 blocks a quarter give ±15 s.
+  - The difficulty kept falling to 18:00 because the rate did: 3,734 H/s in the last hour, below the morning's
+    4,619. The PC's one thread and the laptop's six may have dipped; it is not explained.
+- **What two hours can judge.** They show the rule's direction and pace: it moves the right way at about the
+  closed form's half-life, with no overshoot, and the longest wait stayed under six minutes.
+  - They cannot tell 95 minutes from, say, 80 or 110 for settling. A quarter's mean is ±15 s, and the step is
+    ±28 s at its start.
+  - The difficulty is the sharper measure. It sits within about 10% of the closed form at every point outside the
+    known disturbances, and an hour's rate is good to 13%.
+  - A sharper test needs either a larger step or steadier miners. A larger step would be the laptop's six threads
+    off and on: about 2,460 H/s of 4,600, a step near 2.1, whose gaps move from 60 to about 120 s and back,
+    well above the noise. Steadier miners means nothing else running on the stepping machine.
+  - Proposed: one hour off and one hour back on, the laptop's threads alone, with the PC left at one thread and
+    nothing else run.

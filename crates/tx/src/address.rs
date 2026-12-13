@@ -1,10 +1,13 @@
 //! Transparent addresses as text (spec: "Transparent addresses"): Bech32m (BIP 350), the network's prefix, a
 //! version, the 48 bytes, and a six-character checksum. 88 characters on the main network, 89 on a test network,
 //! in an alphabet with no `1`, `b`, `i` or `o`; any four mistyped characters are caught, and an address of another
-//! network is refused by its prefix.
+//! network is refused by its prefix. A unified address (ZIP 316's form) carries a transparent and a shielded
+//! receiver in one string.
 
-use crate::NETWORK;
-use keys::TAddr;
+use crate::{KEM, NETWORK};
+use hash::{Tag, hash};
+use keys::{Address, T_ADDR, TAddr};
+use libcrux_ml_kem::mlkem1024::{self, MlKem1024PublicKey};
 
 /// The checksum constant of Bech32m (BIP 350).
 pub const BECH32M: u32 = 0x2bc8_30a3;
@@ -26,9 +29,56 @@ pub fn t_text(t_addr: &TAddr) -> String {
 /// read as well, all of it or none.
 #[must_use]
 pub fn t_parse(text: &str) -> Option<TAddr> {
-    let (prefix, groups) = unbech32(text, BECH32M)?;
+    let (prefix, groups) = unbech32(text, BECH32M, 90)?;
     let (&version, groups) = groups.split_first()?;
     (prefix == self::prefix() && version == VERSION).then(|| eights(groups)?.try_into().ok()).flatten()
+}
+
+/// A transparent and a shielded receiver as one text, for a payer to use the shielded one if it can and an
+/// exchange the transparent one alone: the network's prefix and `u`, then the version, and the two receivers with an
+/// eight-byte checksum over them and the network, jumbled (`hash::jumble`), in Bech32m. About 2,800 characters: a
+/// file, a paste or a QR code, never typed. Bech32m's own checksum guarantees nothing past 90 characters, so a
+/// changed receiver is caught by the jumble, which spreads any change over the whole, and the checksum inside it.
+/// Provisional.
+#[must_use]
+pub fn u_text(t_addr: &TAddr, address: &Address) -> String {
+    let receivers = [&t_addr[..], address.kem.as_slice(), &address.owner, &address.owner2].concat();
+    let mut all = [&receivers[..], &u_check(&receivers)].concat();
+    hash::jumble(&mut all, false);
+    bech32(&format!("{}u", prefix()), &[&[VERSION][..], &fives(&all)].concat(), BECH32M)
+}
+
+/// The two receivers in `text`, if it is this network's unified address of this version, its checksums hold and
+/// its key is an ML-KEM key.
+#[must_use]
+pub fn u_parse(text: &str) -> Option<(TAddr, Address)> {
+    let (prefix, groups) = unbech32(text, BECH32M, U_TEXT)?;
+    let (&version, groups) = groups.split_first()?;
+    if prefix != format!("{}u", self::prefix()) || version != VERSION {
+        return None;
+    }
+    let mut all = eights(groups).filter(|all| all.len() == U_BYTES + 8)?;
+    hash::jumble(&mut all, true);
+    let check = all.split_off(U_BYTES);
+    if check != u_check(&all) {
+        return None;
+    }
+    let b = &mut &all[..];
+    let t_addr = *crate::take::<T_ADDR>(b)?;
+    let kem = MlKem1024PublicKey::from(*crate::take::<KEM>(b)?);
+    let address = Address { kem, owner: *crate::take(b)?, owner2: *crate::take(b)? };
+    mlkem1024::validate_public_key(&address.kem).then_some((t_addr, address))
+}
+
+/// The receivers' bytes in a unified address: the transparent address, the ML-KEM key and the two owner tags.
+const U_BYTES: usize = T_ADDR + KEM + 128;
+/// The most characters a unified address takes: its prefix, the separator, the version, the groups and Bech32m's
+/// checksum.
+const U_TEXT: usize = 6 + 1 + 1 + (8 * (U_BYTES + 8)).div_ceil(5) + 6;
+
+fn u_check(receivers: &[u8]) -> [u8; 8] {
+    let digest = hash(Tag::Check, &[NETWORK, b"u", receivers]);
+    std::array::from_fn(|i| digest[i])
 }
 
 /// `groups` of five bits under `prefix`, with the checksum `constant` gives (BIP 173, BIP 350).
@@ -71,10 +121,11 @@ fn eights(groups: &[u8]) -> Option<Vec<u8>> {
     (bits < 5 && acc & ((1 << bits) - 1) == 0).then_some(bytes)
 }
 
-/// The prefix and the groups of `text` before its checksum, if the checksum is `constant`'s.
-fn unbech32(text: &str, constant: u32) -> Option<(String, Vec<u8>)> {
+/// The prefix and the groups of `text` before its checksum, if it is at most `most` characters and the checksum is
+/// `constant`'s.
+fn unbech32(text: &str, constant: u32, most: usize) -> Option<(String, Vec<u8>)> {
     let lower = text.to_ascii_lowercase();
-    if text.len() > 90 || (text != lower && text != text.to_ascii_uppercase()) {
+    if text.len() > most || (text != lower && text != text.to_ascii_uppercase()) {
         return None;
     }
     let (prefix, data) = lower.rsplit_once('1')?;
@@ -114,11 +165,11 @@ mod tests {
     #[test]
     fn the_checksum_is_bip_350s() {
         for valid in ["A1LQFN3A", "a1lqfn3a", "abcdef1l7aum6echk45nj3s0wdvt2fg8x9yrzpqzd3ryx", "?1v759aa"] {
-            let (prefix, groups) = unbech32(valid, BECH32M).unwrap();
+            let (prefix, groups) = unbech32(valid, BECH32M, 90).unwrap();
             assert_eq!(bech32(&prefix, &groups, BECH32M), valid.to_ascii_lowercase());
         }
-        assert!(unbech32("qyrz8wqd2c9m", BECH32M).is_none(), "no separator");
-        assert!(unbech32("au1s5cgom", BECH32M).is_none(), "a character outside the set");
+        assert!(unbech32("qyrz8wqd2c9m", BECH32M, 90).is_none(), "no separator");
+        assert!(unbech32("au1s5cgom", BECH32M, 90).is_none(), "a character outside the set");
     }
 
     #[test]
@@ -143,5 +194,32 @@ mod tests {
         );
         assert_eq!(t_parse(&bech32(prefix(), &[&[1][..], &fives(&t_addr)].concat(), BECH32M)), None, "another version");
         assert_eq!(t_parse(&bech32(prefix(), &[&[VERSION][..], &fives(&t_addr)].concat(), BECH32)), None, "Bech32");
+    }
+
+    #[test]
+    fn a_unified_address_gives_both_receivers_and_refuses_any_change() {
+        let seed = [3; 32];
+        let (t_addr, address) = (keys::t_address(&keys::transparent(&seed, 0)), keys::address(&seed, 0));
+        let text = u_text(&t_addr, &address);
+        assert_eq!(text.len(), prefix().len() + 2813);
+        assert!(text.len() <= U_TEXT);
+        let (t, a) = u_parse(&text).unwrap();
+        assert_eq!(
+            (t, a.kem.as_slice(), a.owner, a.owner2),
+            (t_addr, address.kem.as_slice(), address.owner, address.owner2)
+        );
+        assert!(u_parse(&text.to_ascii_uppercase()).is_some());
+        assert_eq!(t_parse(&text), None, "not a transparent address");
+        for at in [prefix().len() + 3, text.len() / 2, text.len() - 7, text.len() - 1] {
+            let mut typo = text.clone().into_bytes();
+            typo[at] = if typo[at] == b'q' { b'p' } else { b'q' };
+            assert!(u_parse(std::str::from_utf8(&typo).unwrap()).is_none(), "a change at {at}");
+        }
+        let other = keys::address(&seed, 1);
+        let mut swapped = [&t_addr[..], other.kem.as_slice(), &other.owner, &other.owner2].concat();
+        swapped.extend(u_check(&[&t_addr[..], address.kem.as_slice(), &address.owner, &address.owner2].concat()));
+        hash::jumble(&mut swapped, false);
+        let forged = bech32(&format!("{}u", prefix()), &[&[VERSION][..], &fives(&swapped)].concat(), BECH32M);
+        assert!(u_parse(&forged).is_none(), "a shielded receiver swapped under the old checksum");
     }
 }

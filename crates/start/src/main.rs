@@ -1,208 +1,456 @@
-//! The program a person starts with one click (spec: "Wallets", "Network"). It runs the `node` and `wallet`
-//! programs beside it: makes a wallet the first time, starts a node that mines to it on one thread, its log in
-//! a window of its own, and takes a letter for each thing to do.
+//! The program a person starts (spec: "Wallets", "Network"; design/usability.md, "What the desktop app is"). It is
+//! a wallet first: the first run makes or restores one and seals its words under a passphrase, and every run after
+//! goes straight to the wallet's list. Run a node, off at first, is a choice in that list: a node, or a node that
+//! mines, started beside the wallet with its log in a window of its own.
 //!
-//! `start [directory [port [role]]]`, the role one of `wallet` (the menu alone, reading the chain from the first
-//! node in `peers`, through relays once it knows them), `miner` (a node that mines, in this window, no menu) and
-//! `node` (a node that does not mine, a relay if the file `relay` holds the place others reach it at); with none,
-//! all three. All it keeps is in the directory, `data` where it is started unless one is named,
-//! and the node listens on the port, 18444 unless one is named, so two networks' programs run side by side: `words` (the 24 words sealed under a passphrase the
-//! person chooses; a file from before that holds them as plain text until `l` seals it, and whoever reads such a file
-//! has the coins), `address`, `store`, `chain`, and `peers` if the person wrote one: the addresses of other computers'
-//! nodes to join, one a line, and `fast` if the person made one: then the node mines in RandomX's fast mode, with
-//! 2 GB more memory and several times the speed; `threads`, a number, for that many mining threads (one if there is
-//! none); `listed` to let the network pass this computer's address on. `q` stops the node.
+//! `start [folder [port [role]]]`. All it keeps is in the folder, `data` unless one is named, and a node listens
+//! on the port, 18444 unless one is named, so two networks' programs run side by side. The role, for the
+//! shortcuts from before, runs one thing alone: `wallet` (the list, reading the chain from the first node in
+//! `peers`), `miner` (a node that mines, in this window) or `node` (a node that does not mine, a relay if `relay`
+//! names its place). The folder holds `words` (the 24 words sealed under the passphrase; a file from before holds
+//! them plain until `lock` seals it), `address`, `store`, `chain`, `peers` if the person wrote one (other
+//! computers' nodes, one a line), and the settings Run a node writes: `run` (`off`, `node` or `miner`; a folder
+//! from before with words and no `run` ran a node that mined, and still does), `rewards` (where mining pays, if
+//! not `address`), `threads`, `fast`, `relay` and `listed`.
+
+mod first;
+mod run;
+mod words;
 
 use std::env::current_exe;
 use std::fs;
-use std::io::{self, BufRead, Error, IsTerminal, Write};
-use std::path::Path;
-use std::process::{Command, Stdio};
+use std::io::{self, Error, IsTerminal, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::sleep;
 use std::time::Duration;
+use words::{Choice, Leave, answers, asked, left, picked, said, secret, word};
 
-/// Windows' `BELOW_NORMAL_PRIORITY_CLASS`: mining takes only the time nothing else wants.
-#[cfg(windows)]
-const BELOW: u32 = 0x4000;
-/// Windows' `CREATE_NEW_CONSOLE`: the node in a window of its own.
-#[cfg(windows)]
-const APART: u32 = 0x10;
-/// How long the node is given to start listening.
-const START: Duration = Duration::from_secs(2);
-
-/// Where the node's log is read.
-const LOG: &str = if cfg!(windows) { "the other window" } else { "the file node.log beside the wallet's files" };
-/// What may be typed.
-#[rustfmt::skip]
-const HELP: &str = "  balance      what the wallet holds, private and public
-  address      where others pay this wallet privately
-  pay          send NLZ privately to an address
-  transparent  this wallet's public address, for payments in the open
-  unshield     send NLZ in the open to a public address
-  hide         shield: move the public coins into private notes
-  sent         payments made
-  received     payments received
-  lock         seal the words with a passphrase
-  quit         stop the node and close
-A word or its first letter, then Enter; anything else shows this list.";
-
-fn main() -> io::Result<()> {
-    let mut args = std::env::args().skip(1);
-    let (data, port, role) = (args.next().unwrap_or_else(|| "data".to_owned()), args.next(), args.next());
-    let (data, port, role) = (Path::new(&data), port.as_deref().unwrap_or("18444"), role.unwrap_or_default());
-    if !["", "wallet", "miner", "node"].contains(&&*role) {
-        return Err(Error::other("the role is wallet, miner or node, or none for all three"));
+fn main() -> ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|first| ["--help", "-h", "help", "/?"].contains(&first.as_str())) {
+        for line in ["usage.title", "usage.line", "usage.folder", "usage.port", "usage.role", "usage.keys"] {
+            println!("{}", word(line));
+        }
+        return ExitCode::SUCCESS;
     }
-    made_private(data)?;
-    // The file `peers` names other computers' nodes to join, one a line.
-    let peers = fs::read_to_string(data.join("peers")).unwrap_or_default();
-    // The node listens on every network the computer is on, so other computers can join.
-    let listen = &*format!("0.0.0.0:{port}");
-    let (words, address, chain) = (data.join("words"), data.join("address"), data.join("chain"));
-    let (chain, peers) = (&*chain.to_string_lossy(), peers.split_whitespace());
-    // A computer at home keeps its address to itself unless the file `listed` says it is to be found
-    // (2026-12-13, provisional): the network learns no place of it, and a relay is listed by its notice anyway.
-    let unlisted = (!data.join("listed").exists()).then_some("--unlisted");
-    if role == "node" {
-        let relay = fs::read_to_string(data.join("relay")).unwrap_or_default();
-        let relay = relay.split_whitespace().take(1).flat_map(|place| ["--relay", place]);
-        let unlisted = unlisted.filter(|_| relay.clone().next().is_none());
-        return beside("node")?.args([chain, listen]).args(unlisted).args(relay).args(peers).status().map(drop);
+    match started(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) if left(&error).is_some() => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("{}", said("error.failed", &[("why", &error.to_string())]));
+            ExitCode::FAILURE
+        }
     }
-    // The passphrase, once typed, for as long as the window is open.
-    let mut passphrase = None;
-    if role == "miner" && !address.exists() && missing(&words) {
-        println!("Mining pays to a wallet's address: on the wallet, type a, and paste the address here.");
-        fs::write(&address, asked("address: ")?)?;
-    }
-    if missing(&words) && role != "miner" {
-        let new = wallet(&["new"], None)?;
-        println!("A new wallet. Write these 24 words down and keep them: nothing else recovers the coins.\n{new}");
-        let chosen = chosen()?;
-        write_private(&words, &wallet(&["lock"], Some(format!("{chosen}\n{new}")))?)?;
-        wipe(new);
-        passphrase = Some(chosen);
-    }
-    if !address.exists() {
-        fs::write(&address, wallet(&["address", "0"], Some(given(&words, &mut passphrase)?))?)?;
-    }
-    // RandomX's fast mode, 2 GB more and several times the speed, if the file `fast` is in the directory.
-    let fast = data.join("fast").exists().then_some("--fast");
-    // Mining threads, from the file `threads` if the person made one (a number); one otherwise.
-    let threads = fs::read_to_string(data.join("threads")).ok().and_then(|n| n.trim().parse::<u16>().ok());
-    let threads = threads.filter(|&n| n > 1).map(|n| n.to_string());
-    let to = address.to_string_lossy();
-    let mine = ["--mine", &*to].into_iter().chain(threads.iter().flat_map(|n| ["--threads", n.as_str()])).chain(fast);
-    if role == "miner" {
-        let mut node = beside("node")?;
-        // Mining takes the processor time nothing else wants: the computer stays as quick as it was.
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut node, BELOW);
-        return node.args([chain, listen]).args(unlisted).args(mine.clone()).args(peers).status().map(drop);
-    }
-    // A wallet alone reads the chain from the first node named, through relays once it knows them; with its own
-    // node, from that. A node named with its name, `<address>=<name>`, must show it is that node (audit #56).
-    let node_at = if role == "wallet" {
-        let first = peers.clone().next().ok_or_else(|| Error::other("no node to read from: name one in peers"))?;
-        first.to_owned()
-    } else {
-        format!("127.0.0.1:{port}")
-    };
-    let node_at = &*node_at;
-    let mut node = None;
-    if role.is_empty() {
-        let mut command = beside("node")?;
-        // The node's log has a window of its own, or a file where there are no windows, so nothing it says breaks
-        // into what is typed.
-        #[cfg(windows)]
-        std::os::windows::process::CommandExt::creation_flags(&mut command, BELOW | APART);
-        #[cfg(not(windows))]
-        command.stdout(fs::File::create(data.join("node.log"))?);
-        node = Some(command.args([chain, listen]).args(unlisted).args(mine).args(peers).spawn()?);
-        sleep(START);
-    }
-    if node.is_some() {
-        println!("The node and its miner run apart: their log is in {LOG}.");
-    } else {
-        println!("Reading the chain from {node_at}.");
-    }
-    menu(data, &words, &address, node_at, passphrase)?;
-    node.map_or(Ok(()), |mut node| node.kill())
 }
 
-/// The wallet's menu, until `quit`: each word runs the wallet program on the store in `data` and the node at
-/// `node_at`.
-fn menu(data: &Path, words: &Path, address: &Path, node_at: &str, mut passphrase: Option<String>) -> io::Result<()> {
-    let (store, to) =
-        (data.join("store").to_string_lossy().into_owned(), data.join("to").to_string_lossy().into_owned());
-    let (cyan, red, off) =
-        if io::stdout().is_terminal() { ("\x1b[1;36m", "\x1b[31m", "\x1b[0m") } else { ("", "", "") };
-    if io::stdout().is_terminal() {
-        // The window's name.
-        print!("\x1b]0;Null0z wallet\x07");
+/// Runs what `args` ask for: the folder, the port and the role.
+fn started(args: &[String]) -> io::Result<()> {
+    let data = Path::new(args.first().map_or("data", String::as_str));
+    let port = args.get(1).map_or("18444", String::as_str);
+    let role = args.get(2).map_or("", String::as_str);
+    if !["", "wallet", "miner", "node"].contains(&role) {
+        return Err(Error::other(word("error.role")));
     }
-    if io::stdout().is_terminal() {
-        logo("wallet");
-    }
-    println!("\n{HELP}");
-    loop {
-        let typed = asked(&format!("\n{cyan}[wallet]:{off} "))?.to_lowercase();
-        // A word or its first letter.
-        let command =
-            ["balance", "address", "pay", "transparent", "unshield", "hide", "sent", "received", "lock", "quit"]
-                .into_iter()
-                .find(|word| !typed.is_empty() && (typed == *word || typed == word[..1]));
-        let shown = match command.map_or("", |word| &word[..1]) {
-            "b" => wallet(&["balance", &store, node_at], Some(given(words, &mut passphrase)?)),
-            "a" => fs::read_to_string(address).map(|text| format!("{text}it is in the file {}", address.display())),
-            "p" => {
-                let their = asked("their address, or the file it is in: ")?;
-                let to = if Path::new(&their).is_file() { &their } else { fs::write(&to, &their).map(|()| &to)? };
-                let (amount, memo) = (asked("NLZ to pay: ")?, asked("a note to them, or nothing: ")?);
-                let words = given(words, &mut passphrase)?;
-                proving(|| wallet(&["pay", &store, node_at, to, &amount, &memo], Some(words)))
+    made_private(data)?;
+    let mut home = Home { data: data.to_owned(), port: port.to_owned(), passphrase: None, node: None };
+    match role {
+        "node" => return home.node(false)?.status().map(drop),
+        "miner" => {
+            if !home.file("address").exists() && first::missing(&home.file("words")) {
+                println!("{}", word("miner.ask"));
+                fs::write(home.file("address"), asked(&format!("{}: ", word("miner.address")))?)?;
             }
-            "t" => wallet(&["public-address", "0"], Some(given(words, &mut passphrase)?)),
-            "u" => {
-                let their = asked("their public address, or the file it is in: ")?;
-                let to = if Path::new(&their).is_file() { &their } else { fs::write(&to, &their).map(|()| &to)? };
-                let amount = asked("NLZ to pay in the open: ")?;
-                let words = given(words, &mut passphrase)?;
-                proving(|| wallet(&["unshield", &store, node_at, to, &amount], Some(words)))
-            }
-            "h" => {
-                let words = given(words, &mut passphrase)?;
-                proving(|| wallet(&["shield", &store, node_at], Some(words)))
-            }
-            "s" => wallet(&["sent", &store, node_at], Some(given(words, &mut passphrase)?)),
-            "r" => wallet(&["received", &store, node_at], Some(given(words, &mut passphrase)?)),
-            "l" if sealed(&fs::read_to_string(words)?) => Ok("the words are sealed already".to_owned()),
-            "l" => {
-                let (plain, chosen) = (fs::read_to_string(words)?, chosen()?);
-                // The plain text may still lie in the disk's unused space: a disk that held it is best treated
-                // as having held the coins.
-                write_private(words, &wallet(&["lock"], Some(format!("{chosen}\n{plain}")))?)?;
-                wipe(plain);
-                wipe(chosen);
-                Ok("the words are sealed: the passphrase opens them".to_owned())
-            }
-            "q" => break,
-            _ => Ok(HELP.to_owned()),
-        };
-        // A command that fails says why and the menu comes back: a mistyped amount must not stop the node.
-        if shown.is_err() {
-            // A wrong passphrase is asked for again.
-            if let Some(old) = passphrase.take() {
-                wipe(old);
-            }
+            home.addressed()?;
+            let mut node = home.node(true)?;
+            // Mining takes the processor time nothing else wants: the computer stays as quick as it was.
+            #[cfg(windows)]
+            std::os::windows::process::CommandExt::creation_flags(&mut node, run::BELOW);
+            return node.status().map(drop);
         }
-        println!("{}", shown.unwrap_or_else(|e| format!("{red}that did not work: {e}{off}")).trim_end());
+        _ => {}
     }
-    if let Some(old) = passphrase {
+    if io::stdout().is_terminal() {
+        // The window's name, and the coin's.
+        print!("\x1b]0;{}\x07", word("title.wallet"));
+        logo(word("nav.group.wallet"));
+    }
+    if first::missing(&home.file("words")) {
+        first::run(&mut home)?;
+    }
+    home.addressed()?;
+    if role.is_empty() && run::running(&home) != run::Run::Off {
+        home.start()?;
+    }
+    let shown = menu(&mut home, role.is_empty());
+    if let Some(old) = home.passphrase.take() {
         wipe(old);
     }
-    Ok(())
+    home.stop()?;
+    shown
+}
+
+/// The folder everything is kept in, the port its node listens on, the passphrase once typed (for as long as the
+/// program runs) and the node this program started.
+pub struct Home {
+    data: PathBuf,
+    port: String,
+    passphrase: Option<String>,
+    node: Option<Child>,
+}
+
+impl Home {
+    /// The file of that name in the folder.
+    fn file(&self, name: &str) -> PathBuf {
+        self.data.join(name)
+    }
+
+    /// The nodes named in `peers`, one a line.
+    fn peers(&self) -> Vec<String> {
+        fs::read_to_string(self.file("peers")).unwrap_or_default().split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// The node the wallet reads the chain from: this program's, or else the first in `peers`. A node named with
+    /// its name, `<address>=<name>`, must show it is that node (audit #56).
+    fn node_at(&self) -> io::Result<String> {
+        if self.node.is_some() {
+            return Ok(format!("127.0.0.1:{}", self.port));
+        }
+        let peers = self.file("peers").display().to_string();
+        self.peers().into_iter().next().ok_or_else(|| Error::other(said("error.no_node", &[("peers", &peers)])))
+    }
+
+    /// Makes `address` the wallet's first address where the words are here. With no words it is an address
+    /// someone pasted to mine to, and stays. Sealed words and an `address` already there wait for the passphrase
+    /// (`given`): asking for it here would stop a miner started with no one at the keyboard.
+    fn addressed(&mut self) -> io::Result<()> {
+        if first::missing(&self.file("words")) {
+            return Ok(());
+        }
+        let waits = sealed(&fs::read_to_string(self.file("words"))?) && self.passphrase.is_none();
+        if waits && self.file("address").exists() {
+            return Ok(());
+        }
+        let given = self.given()?;
+        if !waits {
+            // `given` checks the address itself when it asks for the passphrase.
+            let address = wallet(&["address", "0"], Some(given.clone()));
+            let readdressed = address.and_then(|address| self.readdressed(&given, &address));
+            wipe(given);
+            readdressed?;
+        }
+        Ok(())
+    }
+
+    /// Writes the wallet's first address, `first`, to `address`, unless that holds another of the four the wallet
+    /// watches. One that is none of them was made before a change to how addresses are made and is no longer this
+    /// wallet's: it is said plainly, kept as `address.old`, and a node mining to it is started again.
+    fn readdressed(&mut self, given: &str, first: &str) -> io::Result<()> {
+        let held = fs::read_to_string(self.file("address")).unwrap_or_default();
+        if !held.trim().is_empty() && held.trim() != first.trim() {
+            for n in ["1", "2", "3"] {
+                if wallet(&["address", n], Some(given.to_owned()))?.trim() == held.trim() {
+                    return Ok(());
+                }
+            }
+        }
+        if renewed(&self.data, first)? {
+            println!(
+                "{}",
+                said("address.renewed", &[("old", &self.file("address").with_extension("old").display().to_string())])
+            );
+            if self.node.is_some() && run::running(self) == run::Run::Miner {
+                self.stop()?;
+                self.start()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// What a wallet command is given to read: the words file, after the passphrase if the file is sealed, which
+    /// is asked for the first time.
+    fn given(&mut self) -> io::Result<String> {
+        let text = fs::read_to_string(self.file("words"))?;
+        if !sealed(&text) {
+            return Ok(text);
+        }
+        if let Some(passphrase) = &self.passphrase {
+            return Ok(format!("{passphrase}\n{text}"));
+        }
+        // Checked once as it is typed, so a command that fails for another reason does not forget it.
+        let given = format!("{}\n{text}", secret(&format!("{}: ", word("first.pass.one")))?);
+        let Ok(address) = wallet(&["address", "0"], Some(given.clone())) else {
+            wipe(given);
+            return Err(Error::other(word("locked.wrong")));
+        };
+        self.passphrase = given.split_once('\n').map(|(passphrase, _)| passphrase.to_owned());
+        self.readdressed(&given, &address)?;
+        Ok(given)
+    }
+
+    /// The wallet program's answer to `command` on this wallet's store and node, with what follows it.
+    fn chain(&mut self, command: &str, rest: &[&str]) -> io::Result<String> {
+        let (store, node_at) = (self.file("store").display().to_string(), self.node_at()?);
+        let args: Vec<&str> = [command, &store, &node_at].into_iter().chain(rest.iter().copied()).collect();
+        let words = self.given()?;
+        wallet(&args, Some(words))
+    }
+
+    /// The node program, given everything but how it is started: this folder's chain, the port, the settings
+    /// Run a node keeps, and mining if `mine`. A node keeps its place to itself unless it relays or `listed` says
+    /// it may be passed on (2026-12-13, provisional).
+    fn node(&self, mine: bool) -> io::Result<Command> {
+        let mut node = beside("node")?;
+        node.arg(self.file("chain")).arg(format!("0.0.0.0:{}", self.port));
+        let relay = fs::read_to_string(self.file("relay")).unwrap_or_default();
+        match relay.split_whitespace().next() {
+            Some(place) => node.args(["--relay", place]),
+            None if !self.file("listed").exists() => node.arg("--unlisted"),
+            None => &mut node,
+        };
+        if mine {
+            let rewards = Some(self.file("rewards")).filter(|file| file.exists());
+            node.arg("--mine").arg(rewards.unwrap_or_else(|| self.file("address")));
+            node.args(
+                run::threads(self).filter(|&n| n > 1).map(|n| ["--threads".to_owned(), n.to_string()]).iter().flatten(),
+            );
+            node.args(self.file("fast").exists().then_some("--fast"));
+        }
+        node.args(self.peers());
+        Ok(node)
+    }
+
+    /// Starts the node Run a node asks for, its log in a window of its own where this program has one, or else in
+    /// a file, so nothing it says breaks into what is typed.
+    fn start(&mut self) -> io::Result<()> {
+        let mut node = self.node(run::running(self) == run::Run::Miner)?;
+        node.stdin(Stdio::null());
+        #[cfg(windows)]
+        std::os::windows::process::CommandExt::creation_flags(
+            &mut node,
+            run::BELOW | if windowed() { run::APART } else { 0 },
+        );
+        if !windowed() {
+            node.stdout(fs::OpenOptions::new().create(true).append(true).open(self.log())?);
+        }
+        self.node = Some(node.spawn()?);
+        sleep(run::START);
+        println!("{}", said("node.started", &[("where", &self.log_place())]));
+        Ok(())
+    }
+
+    /// Stops the node this program started, if it did.
+    fn stop(&mut self) -> io::Result<()> {
+        self.node.take().map_or(Ok(()), |mut node| node.kill().and_then(|()| node.wait()).map(drop))
+    }
+
+    /// The file of the node's log where there are no windows.
+    fn log(&self) -> PathBuf {
+        self.file("node").with_extension("log")
+    }
+
+    /// Where the node's log is read, in words.
+    fn log_place(&self) -> String {
+        if windowed() {
+            word("node.log.window").to_owned()
+        } else {
+            said("node.log.file", &[("file", &self.log().display().to_string())])
+        }
+    }
+}
+
+/// Whether the node's log has a window of its own: on Windows, when this program runs in one.
+fn windowed() -> bool {
+    cfg!(windows) && io::stdout().is_terminal()
+}
+
+/// The wallet's list, until `quit`: with `node`, Run a node is one of its choices.
+fn menu(home: &mut Home, node: bool) -> io::Result<()> {
+    match if home.node.is_some() { Ok(word("settings.reads.own").to_owned()) } else { home.node_at() } {
+        Ok(reads) => println!("{}: {reads}", word("settings.reads")),
+        Err(missing) => println!("{missing}"),
+    }
+    let mut show = true;
+    loop {
+        let plain = fs::read_to_string(home.file("words")).is_ok_and(|text| !sealed(&text));
+        let state = run::state(home);
+        let mut choices: Vec<Choice> = [
+            ("key.balance", word("menu.balance").to_owned()),
+            ("key.receive", word("menu.receive").to_owned()),
+            ("key.send", word("menu.send").to_owned()),
+            ("key.move", word("menu.move").to_owned()),
+            ("key.activity", word("menu.activity").to_owned()),
+        ]
+        .into();
+        if node {
+            choices.push(("key.node", said("menu.node", &[("state", state)])));
+        }
+        if plain {
+            choices.push(("key.lock", word("menu.lock").to_owned()));
+        }
+        let (key, topic) = match picked(word("nav.group.wallet"), &choices, show) {
+            Err(error) if left(&error) == Some(&Leave::Back) => {
+                show = true;
+                continue;
+            }
+            picked => picked?,
+        };
+        show = false;
+        let shown = match key {
+            "key.balance" => home.chain("balance", &[]),
+            "key.receive" => received(home),
+            "key.send" => send(home),
+            "key.move" => moved(home),
+            "key.activity" => activity(home),
+            "key.node" => run::menu(home).map(|()| String::new()),
+            "key.lock" => lock(home),
+            _ => Ok(help(&choices, &topic)),
+        };
+        match shown {
+            Ok(text) => println!("{}", text.trim_end()),
+            Err(error) if left(&error) == Some(&Leave::Back) => show = true,
+            Err(error) if left(&error).is_some() => return Ok(()),
+            // A mistyped amount must not stop the node.
+            Err(error) => {
+                let (red, off) = if io::stdout().is_terminal() { ("\x1b[31m", "\x1b[0m") } else { ("", "") };
+                println!("{red}{}{off}", said("error.failed", &[("why", error.to_string().trim_end())]));
+            }
+        }
+    }
+}
+
+/// The wallet's help: with no topic its list and the questions a newcomer asks, with a choice's word the
+/// questions about that one.
+fn help(choices: &[Choice], topic: &str) -> String {
+    let about: &[(&str, &str)] = match choices.iter().find(|(key, _)| !topic.is_empty() && word(key).starts_with(topic))
+    {
+        Some(("key.balance", _)) => &[("help.start.q2", "help.start.a2"), ("help.home.q2", "help.home.a2")],
+        Some(("key.send", _)) => &[
+            ("help.send.q2", "help.send.a2"),
+            ("help.send.q3", "help.send.a3"),
+            ("help.send.q4", "help.send.a4"),
+            ("help.send.q5", "help.send.a5"),
+        ],
+        Some(("key.move", _)) => &[
+            ("help.move.q1", "help.move.a1"),
+            ("help.move.q2", "help.move.a2"),
+            ("help.move.q3", "help.move.a3"),
+            ("help.move.q4", "help.move.a4"),
+        ],
+        Some(("key.activity", _)) => &[("help.activity.q1", "help.activity.a1")],
+        Some(("key.node", _)) => &[("help.run.q1", "help.run.a1"), ("help.run.q2", "help.run.a2")],
+        Some(("key.lock", _)) => &[("help.words.q4", "help.words.a4")],
+        Some((key, line)) => {
+            return format!("\n{}: {}\n  {line}", word("help.topic"), word(key));
+        }
+        None => {
+            words::list(word("nav.group.wallet"), choices);
+            &[
+                ("help.start.q1", "help.start.a1"),
+                ("help.start.q2", "help.start.a2"),
+                ("help.start.q3", "help.start.a3"),
+                ("help.start.q4", "help.start.a4"),
+                ("help.words.q3", "help.words.a3"),
+                ("help.words.q4", "help.words.a4"),
+                ("help.words.q5", "help.words.a5"),
+            ]
+        }
+    };
+    let title = choices.iter().find(|(key, _)| !topic.is_empty() && word(key).starts_with(topic));
+    answers(title.map_or(word("nav.group.wallet"), |(key, _)| word(key)), about);
+    String::new()
+}
+
+/// This wallet's addresses: the private one, which is also in the file `address`, and the public one.
+fn received(home: &mut Home) -> io::Result<String> {
+    let private = fs::read_to_string(home.file("address"))?;
+    let public = wallet(&["public-address", "0"], Some(home.given()?))?;
+    let file = home.file("address").display().to_string();
+    Ok(format!(
+        "\n{}\n{}\n{}\n\n{}\n{}\n{}",
+        word("receive.private.title"),
+        private.trim(),
+        said("receive.file", &[("file", &file)]),
+        word("receive.public.title"),
+        public.trim(),
+        word("receive.public.note"),
+    ))
+}
+
+/// A payment: to a private address with a memo, or to a public one in the open, which the address's text tells.
+fn send(home: &mut Home) -> io::Result<String> {
+    let their = asked(&format!("{}: ", word("send.to.ask")))?;
+    let to = if Path::new(&their).is_file() {
+        PathBuf::from(&their)
+    } else {
+        fs::write(home.file("to"), &their).map(|()| home.file("to"))?
+    };
+    let public = public(&fs::read_to_string(&to)?);
+    if public {
+        println!("{}", word("send.public.note"));
+    }
+    let amount = asked(&format!("{}: ", word("send.amount.ask")))?;
+    let to = to.display().to_string();
+    let sent = if public {
+        proving(|| home.chain("unshield", &[&to, &amount]))?
+    } else {
+        let memo = asked(&format!("{}: ", word("send.memo.ask")))?;
+        proving(|| home.chain("pay", &[&to, &amount, &memo]))?
+    };
+    Ok(format!("{}\n{}\n{}", sent.trim_end(), word("sent.title"), word("sent.next")))
+}
+
+/// Whether an address's text is a public (transparent) one: Bech32m under the network's prefix, which a private
+/// address's text never is (`tx::address`).
+fn public(text: &str) -> bool {
+    let text = text.trim().to_lowercase();
+    ["nlz1", "tnlz1", "rnlz1"].iter().any(|prefix| text.starts_with(prefix))
+}
+
+/// Moves NLZ between the balances: the public NLZ at one address into a private note, or an amount from the
+/// private balance to this wallet's public address.
+fn moved(home: &mut Home) -> io::Result<String> {
+    let choices = [("key.private", word("move.shield").to_owned()), ("key.public", word("move.unshield").to_owned())];
+    let (key, _) = picked(word("move.title"), &choices, true)?;
+    if key == "key.private" {
+        println!("{}\n{}", word("move.shield.seen"), word("move.shield.what"));
+        return proving(|| home.chain("shield", &[]));
+    }
+    println!("{}", word("move.unshield.seen"));
+    let amount = asked(&format!("{}: ", word("send.amount.ask")))?;
+    fs::write(home.file("to"), wallet(&["public-address", "0"], Some(home.given()?))?.trim())?;
+    let to = home.file("to").display().to_string();
+    proving(|| home.chain("unshield", &[&to, &amount]))
+}
+
+/// The payments sent and those received.
+fn activity(home: &mut Home) -> io::Result<String> {
+    let sent = home.chain("sent", &[])?;
+    let received = home.chain("received", &[])?;
+    Ok(format!(
+        "\n{}\n{}\n\n{}\n{}",
+        word("activity.kind.sent"),
+        sent.trim_end(),
+        word("activity.kind.received"),
+        received.trim_end()
+    ))
+}
+
+/// Seals a words file from before, which holds the words plain, under a passphrase the person chooses.
+fn lock(home: &mut Home) -> io::Result<String> {
+    let words = home.file("words");
+    let plain = fs::read_to_string(&words)?;
+    if sealed(&plain) {
+        return Ok(word("lock.already").to_owned());
+    }
+    let chosen = first::chosen()?;
+    // The plain text may still lie in the disk's unused space: a disk that held it is best treated as having held
+    // the coins.
+    write_private(&words, &wallet(&["lock"], Some(format!("{chosen}\n{plain}")))?)?;
+    wipe(plain);
+    home.passphrase = Some(chosen);
+    Ok(word("lock.done").to_owned())
 }
 
 /// Overwrites `text`'s bytes before they are freed (audit #25): the passphrase and the words are not left in
@@ -221,29 +469,6 @@ fn beside(name: &str) -> io::Result<Command> {
 /// Whether the words file's `text` is the sealed kind: one run of letters and digits, not words apart.
 fn sealed(text: &str) -> bool {
     !text.trim().contains(char::is_whitespace)
-}
-
-/// A passphrase the person chooses, typed twice the same and at least `LEAST` characters (audit #59): a typing
-/// error in the one passphrase that opens the words would lock the person out.
-fn chosen() -> io::Result<String> {
-    loop {
-        let typed = secret("choose a passphrase to seal the words on this computer: ")?;
-        if typed.chars().count() < LEAST {
-            println!("at least {LEAST} characters");
-        } else if secret("the same again: ")? == typed {
-            return Ok(typed);
-        } else {
-            println!("the two differ: once more");
-        }
-    }
-}
-
-/// The fewest characters a passphrase has. Provisional.
-const LEAST: usize = 8;
-
-/// Whether the words file is not there or is empty, as a crash during its first write left it before.
-fn missing(words: &Path) -> bool {
-    fs::metadata(words).map_or(true, |file| file.len() == 0)
 }
 
 /// Writes `text` to `file` by way of a second file and a rename, so a crash leaves the old file or the new whole
@@ -270,19 +495,6 @@ fn made_private(data: &Path) -> io::Result<()> {
     builder.create(data)
 }
 
-/// What a wallet command is given to read: the words file, after the passphrase if the file is sealed, which
-/// is asked for the first time.
-fn given(words: &Path, passphrase: &mut Option<String>) -> io::Result<String> {
-    let text = fs::read_to_string(words)?;
-    if !sealed(&text) {
-        return Ok(text);
-    }
-    if passphrase.is_none() {
-        *passphrase = Some(secret("passphrase: ")?);
-    }
-    Ok(format!("{}\n{text}", passphrase.as_deref().unwrap_or_default()))
-}
-
 /// What the wallet program prints for these arguments, given `input` to read if it needs the words.
 fn wallet(args: &[&str], input: Option<String>) -> io::Result<String> {
     let piped = if input.is_some() { Stdio::piped() } else { Stdio::null() };
@@ -299,11 +511,30 @@ fn wallet(args: &[&str], input: Option<String>) -> io::Result<String> {
     Err(Error::other(String::from_utf8_lossy(&out.stderr).into_owned()))
 }
 
-/// Runs `pay`, which proves for about ten seconds, with a bar on a terminal that fills over that time and is
-/// wiped when the payment is sent.
+/// Makes the file `address` in `data` hold `address`: written if it is not there; if it holds another, that one
+/// is kept as `address.old`. Whether it held another.
+fn renewed(data: &Path, address: &str) -> io::Result<bool> {
+    let (file, address) = (data.join("address"), address.trim());
+    let old = match fs::read_to_string(&file) {
+        Ok(old) => Some(old),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+        Err(e) => return Err(e),
+    };
+    if old.as_deref().map(str::trim) == Some(address) {
+        return Ok(false);
+    }
+    if old.is_some() {
+        fs::rename(&file, file.with_extension("old"))?;
+    }
+    fs::write(&file, address)?;
+    Ok(old.is_some())
+}
+
+/// Runs `pay`, which proves for 5 to 10 seconds, with a bar on a terminal that fills over that time and is wiped
+/// when the payment is sent.
 fn proving(pay: impl FnOnce() -> io::Result<String>) -> io::Result<String> {
     if !io::stdout().is_terminal() {
-        println!("proving, about ten seconds");
+        println!("{}, {}", word("send.step.two"), word("send.wait.private"));
         return pay();
     }
     let done = AtomicBool::new(false);
@@ -315,7 +546,8 @@ fn proving(pay: impl FnOnce() -> io::Result<String>) -> io::Result<String> {
                 }
                 let full = (tick / 2).min(CELLS);
                 let (full, rest) = ("\u{2588}".repeat(full), "\u{2591}".repeat(CELLS - full));
-                print!("\r\x1b[2Kproving \x1b[32m{full}\x1b[90m{rest}\x1b[0m {} s", tick / 4);
+                let (label, unit) = (word("send.step.two"), word("unit.seconds"));
+                print!("\r\x1b[2K{label} \x1b[32m{full}\x1b[90m{rest}\x1b[0m {} {unit}", tick / 4);
                 let _ = io::stdout().flush();
                 sleep(Duration::from_millis(250));
             }
@@ -339,35 +571,38 @@ const LOGO: [(&str, &str); 5] = [
     ("      | | | || |_| || || |", "| |_| | / /       "),
     ("      |_| |_| \\__,_||_||_|", " \\___/ /___|      "),
 ];
-/// The frame's top and bottom lines.
-const FRAME: [&str; 2] =
-    ["+============================================+", "+-- private . post-quantum . proof of work --+"];
-/// Draws the coin's name in its frame, and `under` it what the program is.
+
+/// Draws the coin's name in its frame, the motto in its bottom line, and `under` it what the program is.
 fn logo(under: &str) {
     let (grey, white, green, off) = ("\x1b[90m", "\x1b[1;97m", "\x1b[1;38;5;48m", "\x1b[0m");
-    println!("\n {grey}{}{off}", FRAME[0]);
+    let inside = LOGO[0].0.len() + LOGO[0].1.len();
+    let motto = word("frame.motto");
+    let dashes = "-".repeat(inside.saturating_sub(motto.chars().count() + 4));
+    println!("\n {grey}+{}+{off}", "=".repeat(inside));
     for (null, rest) in LOGO {
         println!(" {grey}|{white}{null}{green}{rest}{grey}|{off}");
     }
-    println!(" {grey}{}{off}\n   {white}{under}{off}\n", FRAME[1]);
+    println!(" {grey}+-- {motto} {dashes}+{off}\n   {white}{under}{off}\n");
 }
 
-/// The line typed in answer to a question that must not stay on the screen: not shown as it is typed where
-/// the terminal knows how (the sequence for hidden text), and its line wiped after.
-fn secret(question: &str) -> io::Result<String> {
-    if !io::stdout().is_terminal() {
-        return asked(question);
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An address made before a change to how addresses are made is replaced by the wallet's own, and kept.
+    #[test]
+    fn an_address_the_wallet_no_longer_makes_is_replaced() {
+        let data = std::env::temp_dir().join(format!("start-address-{}", std::process::id()));
+        fs::create_dir_all(&data).unwrap();
+        let file = data.join("address");
+        let read = || (fs::read_to_string(&file).ok(), fs::read_to_string(file.with_extension("old")).ok());
+        let held = |new: &str, old: Option<&str>| (Some(new.to_owned()), old.map(str::to_owned));
+        assert!(!renewed(&data, "s1\n").unwrap());
+        assert_eq!(read(), held("s1", None));
+        assert!(!renewed(&data, "s1").unwrap());
+        assert_eq!(read(), held("s1", None));
+        assert!(renewed(&data, "s2").unwrap());
+        assert_eq!(read(), held("s2", Some("s1")));
+        fs::remove_dir_all(&data).unwrap();
     }
-    let typed = asked(&format!("{question}\x1b[8m"));
-    println!("\x1b[28m\x1b[1A\x1b[2K{question}taken");
-    typed
-}
-
-/// The line typed in answer to a question; the answer that stops when there is no more input.
-fn asked(question: &str) -> io::Result<String> {
-    print!("{question}");
-    io::stdout().flush()?;
-    let mut line = String::new();
-    let read = io::stdin().lock().read_line(&mut line)?;
-    Ok(if read == 0 { "q".to_owned() } else { line.trim().to_owned() })
 }

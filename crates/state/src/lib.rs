@@ -502,8 +502,10 @@ impl State {
 
         let tree = self.grown(&block.txs).ok_or(Reject::Full)?;
         check(h.tree == tree.root(), Reject::Tree)?;
-        check(all_hold(&own, &proof_ok), Reject::Proof)?;
+        // The merge first: one check, where a false one attached to an honest block would cost every proof's
+        // (audit #14).
         check(!merged || proof_ok(Proved::Merge(&shielded, &block.merge)), Reject::Proof)?;
+        check(all_hold(&own, &proof_ok), Reject::Proof)?;
         let (mut checks, names): (_, Vec<_>) = (self.checks.clone(), bonds.iter().map(|bond| bond.1).collect());
         check(checks.take(h.height, &h.id(), &names, &block.reports), Reject::Report)?;
 

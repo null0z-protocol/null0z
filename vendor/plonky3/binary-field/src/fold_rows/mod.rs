@@ -32,7 +32,10 @@ mod portable;
 use alloc::vec;
 use alloc::vec::Vec;
 
-#[allow(unused_imports, reason = "used by the 512-bit kernels and the tests, not the portable build")]
+#[allow(
+    unused_imports,
+    reason = "used by the 512-bit kernels and the tests, not the portable build"
+)]
 use p3_field::PrimeCharacteristicRing;
 
 use crate::PackedGf2x64;
@@ -239,6 +242,11 @@ mod tests {
                 portable::fold_tables(stripes, groups, &eq),
                 want,
                 "tables {k_log} {n_log} {useful}"
+            );
+            assert_eq!(
+                portable::fold_by_positions(&stripes, groups, &eq),
+                want,
+                "by positions {k_log} {n_log} {useful}"
             );
             if gfni::fits(&stripes, gfni::NARROW_TILE) {
                 let got = gfni::partial_fold::<Model, { gfni::NARROW_TILE }>(stripes, groups, &eq);

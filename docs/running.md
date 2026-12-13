@@ -43,7 +43,11 @@ Windows scheduled task (`NULL0Z_ROOT`); each follows `main`, rebuilds, and sets 
 ## One click
 
 Double-click `tools\start.cmd`. The first time it builds the programs (which needs Rust, a C compiler and CMake; after
-that it needs nothing). It makes a wallet if there is none and starts a node that mines to it on one thread.
+that it needs nothing). A new folder starts as a wallet: it makes one, showing the 24 words and asking for three of
+them back (the 4th, 11th and 19th), or restores one from its words, then asks for a passphrase. `node` in its list
+runs a node, or a node that mines to the wallet on one thread, with the threads, fast mode, a relay's place and
+whether it is listed as choices. Every list takes `help`, `back` and `quit`. A folder from before, with words and
+no `run` file, starts a node that mines to it on one thread, as it always did.
 The node takes about 265 MB of memory for mining, and 1.3 GB more (2.2 GB at its most) for the checkers of merged
 blocks it makes ready as it starts; it takes only the processor time nothing else wants.
 The node has a window of its own for its log (on Linux the file `node.log` in the directory): the coin's name and what the node is as it starts, each block found, the chain's height and difficulty at each
@@ -260,6 +264,49 @@ A relay whose link to a node ends is forgotten by that node until the relay sign
 stops is soon no longer offered to wallets. A payment already wrapped for one that stopped is lost on the way
 and sent again by the wallet the next time it runs, two blocks or more later.
 
+A relay may be an exit to the open web with `--exits reduced` (the default policy: Tor's reduced exit policy less
+clear-text logins and the ports abuse comes by, `docs/network.md` section 8) or its own ports and ranges, `--exits
+80,443,8000-8100`; private addresses and the relay's own are never reached by port. `--notice 0.0.0.0:80` serves
+the page that tells whoever looks at the address that it is an exit. An exit's address is the one abuse reports go
+to: run one only on a server whose host allows it, never at home.
+
+A relay on a connection with a cap, a home one most of all, can limit what it sends for circuits, with amounts as
+Tor writes them, after `--exits` and `--notice` if it has them: `--bandwidth 2MB,4MB` (2 MB a second, bursts of 4 MB),
+`--accounting 500GB` (in a calendar month, UTC; past it the relay takes no new circuits until the month ends) and
+`--queues 128MB` (what its queues of cells hold; 256 MB unless given). The node's first lines say each limit it
+runs under.
+
+### Keeping a relay's machine (the least an operator does)
+
+A relay's machine taken over is a relay in someone else's hands. In October 2026 more than 300 of Tor's exit
+relays were taken over this way: one password, used for SSH, for `sudo` and for a backup, let an attacker in
+weeks before it acted, and all it changed was the relay's settings, to draw traffic it could intercept
+(`docs/network.md`, section 21). The rules below close that way in; the protocol's part (what an exit carries
+set on the chain by the bond's owner, revocation in one block) comes with protocol 15.
+
+- **The bond's wallet is never on the relay's machine.** `relay-bond`, `relay-end` and every other wallet command
+  run from another machine; the relay needs only its directory and its `identity`. No words, no store and no
+  backup of either are kept on it.
+- **SSH by key only.** In `/etc/ssh/sshd_config`: `PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
+  `PermitRootLogin prohibit-password` (or `no`). Check what `sshd` actually runs with, not the file:
+
+  ```
+  sshd -T | grep -E 'passwordauthentication|kbdinteractiveauthentication|permitrootlogin'
+  ```
+
+- **No secret on the machine opens anything else.** No password used on it is used anywhere else, `sudo` included;
+  no keys or backups of other machines are kept on it.
+- **The node's programs from a signed release** (`wallet release-check`, above) or built from the source. A
+  library that hooks `sshd`, as in the case above, passes the package manager's own checks; a machine in doubt is
+  rebuilt, not cleaned.
+- **Watched from outside.** `wallet relays my.store <node>` run from another machine shows what the chain holds for
+  the relay; a relay that is not where it should be, or a notice that changes when no one changed it, is a reason
+  to stop.
+- **If it was taken over:** take the machine off the network, rebuild it from nothing, and start the node with a
+  new directory, so with a new `identity`, then bond the new name. Until revocation is built (section 21, H3) the
+  old name stays registered to its bond's term, and whoever holds the old `identity` can run it: keep terms short
+  enough that this matters little.
+
 ## Merge mining with Monero
 
 A node started with `--p2pool <place>` answers the calls `P2Pool` makes of a chain it merge-mines, so Monero's
@@ -275,6 +322,29 @@ The Null0z address is one `wallet address` writes; every block of this chain fou
 The node prints `P2POOL` as it starts. Keep the place on `127.0.0.1` or behind a firewall: anyone who reaches it
 can ask for blocks to be made. A node can mine on its own threads (`--mine`) and through `P2Pool` at once; the
 chain takes whichever block comes first.
+
+## For an exchange
+
+A node started with `--rpc <place>` answers Bitcoin's JSON-RPC calls for the transparent pool, so an exchange's
+Bitcoin code can follow deposits and send withdrawals: `getblockcount`, `getbestblockhash`, `getblockhash`,
+`getblock` (verbosity 0, 1 or 2), `getblockchaininfo`, `gettxout`, `sendrawtransaction`, `validateaddress`,
+`estimatesmartfee`, `getmempoolinfo`, `getconnectioncount`, `getnetworkinfo`, `getmininginfo` and
+`getnetworkhashps`. The place must be on this computer
+(`127.0.0.1` or `::1`). Each start writes a fresh cookie to `.cookie` in the node's directory, `__cookie__:` and 64
+hex digits, used as the user and password of HTTP Basic authentication, as Bitcoin Core's cookie is:
+
+```
+node data 0.0.0.0:18445 --rpc 127.0.0.1:18447
+curl -u "$(cat data/.cookie)" --data '{"method":"getblockcount","params":[]}' http://127.0.0.1:18447/
+```
+
+Hashes are 128 hex digits (IDs are 64 bytes) and amounts are in NLZ. The node holds no keys: `wallet rpc <store>
+<node> <place>` answers the wallet's calls the same way (`getnewaddress`, `getreceivedbyaddress`, `getbalance`,
+`sendtoaddress`, `gettransaction`, `listtransactions`), with the words on standard input and its cookie beside the
+store. `exchanges.md` is the whole guide: deposits, confirmations, withdrawals and audits.
+`sendrawtransaction` takes a transaction in its wire form, in hex, stamps it and sends it on. `validateaddress` takes a unified address for its
+transparent receiver. `estimatesmartfee` gives the floor of a transaction with two outputs, not a rate a
+kilobyte. Provisional.
 
 ## Over Tor
 
@@ -324,8 +394,10 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet pay <store> <node> <address file> <amount> [memo]` | A private payment; proving takes about 6 seconds |
 | `wallet pay <store> <node> <list file>` | Pays up to 15 people in one payment, with one proof: the list has a line for each, `<address file> <amount> [memo]` |
 | `wallet public-address <index>` | A transparent address, for coins held in the open: 88 characters, `nlz1q…` (`tnlz1q…` on the public test network), the form an exchange asks for |
+| `wallet unified-address <index>` | Address `index`'s transparent and shielded receivers in one Bech32m text, about 2,800 characters (`nlzu1…`, `tnlzu1…` on the public test network): `pay` takes it and pays the shielded receiver; an exchange may read the transparent one alone (provisional) |
 | `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open |
-| `wallet shield <store> <node> [address index]` | Moves the public coins of one address, that one or the oldest coin's, into a private note; run it again for the next address once it is mined, so no transaction links two addresses |
+| `wallet fee <store> <node> pay <address file> <amount> [memo]` (or `unshield ...`) | Prints the fee that payment would pay, with its coins chosen as for the payment; proves, sends and keeps nothing. Too little to pay is said the same way |
+| `wallet shield <store> <node> [address index [amount]]` | Moves the public coins of one address, that one or the oldest coin's, into a private note; run it again for the next address once it is mined, so no transaction links two addresses. With an amount (not `all`, the default) it moves that much, from the fewest coins, and the rest comes back to the same address in the open |
 | `wallet channel-open <store> <node> <address file> <amount> <blocks> <channel file>` | Opens a payment channel to that transparent address, in the open, for that many blocks, and writes the channel file to hand the receiver |
 | `wallet channel-pay <channel file> <total> <payment file>` | Pays in the channel at once, with nothing sent to the chain: `total` is all the receiver has been paid so far. Hand the receiver the payment file |
 | `wallet channel-check <node> <channel file> [payment file]` | The receiver's: is the channel on the chain, unspent and 20 blocks deep, and is the payment good |

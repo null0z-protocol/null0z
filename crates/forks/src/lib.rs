@@ -65,6 +65,18 @@ fn unproven(block: &Block) -> bool {
     block.merge.len() == 64 || block.merge.is_empty() && block.txs.iter().any(Tx::pruned)
 }
 
+/// Whether a block held with a merge made after it was mined has a merge of the proofs it stands for. Anyone can
+/// attach a merge to an honest block, and one kept under the block's ID would be blamed on the peer that later
+/// brings the block it waits for, so it is checked before it is kept (audit #14, #40). A merge made later is of
+/// payments no transparent coin pays into.
+fn late_holds(block: &Block, proof_ok: &impl Fn(Proved<'_>) -> bool) -> bool {
+    if block.merge.is_empty() || block.header.txs == block.txs_root() {
+        return true;
+    }
+    let of: Vec<_> = block.txs.iter().filter(|tx| tx.shielded() && tx.pruned()).map(|tx| (tx, 0)).collect();
+    of.iter().all(|(tx, _)| tx.t_inputs.is_empty()) && proof_ok(Proved::Merge(&of, &block.merge))
+}
+
 /// The block tree and the state at the tip of its heaviest valid chain.
 pub struct Forks {
     dir: PathBuf,
@@ -76,10 +88,15 @@ pub struct Forks {
     /// Merges made after their blocks were mined (`docs/block.md`): a block's ID, then what its record of proofs
     /// holds once the merge stands for those it is of. Never deleted: this is what an old block is checked by.
     merges: Store,
+    /// Each known header's `aux`, the Monero block a merged block carries: up to `chain::AUX` bytes a header, kept
+    /// here and not in memory (audit #42).
+    auxes: Store,
     /// Where each block's merge is in `merges`.
     late: HashMap<Digest, At>,
     /// The active chain's blocks below this height need their record of proofs no more.
     shed: usize,
+    /// The lowest height the active chain was reorganized at since [`Forks::reorganized`] was last asked.
+    low: usize,
     blocks: HashMap<Digest, Known>,
     active: Vec<Digest>,
     /// What undoes the last blocks of the active chain, at most `KEEP` of them.
@@ -94,8 +111,10 @@ struct Known {
     total: u128,
     /// Where the block is in the block files, if its file has not been deleted.
     at: At,
-    /// What the merged blocks up to it have shown of Monero: not saved, worked out again from the headers.
+    /// What the merged blocks up to it have shown of Monero.
     seen: Seen,
+    /// Where its header's `aux` is in `auxes`, if it has one: `header` holds none.
+    aux: Option<At>,
 }
 
 impl Forks {
@@ -131,8 +150,16 @@ impl Forks {
         let (merges, kept) = Store::open(&dir.join("merges"), 0)?;
         let of = |at| Ok::<_, io::Error>((*merges.read(at)?.first_chunk().ok_or(ErrorKind::InvalidData)?, at));
         let late = kept.into_iter().map(of).collect::<io::Result<_>>()?;
-        let (dir, saved, shed) = (dir.to_path_buf(), state.height(), 0);
-        let mut forks = Forks { dir, archive, state, store, proofs, merges, late, shed, blocks, active, undos, saved };
+        fs::create_dir_all(dir.join("aux"))?;
+        let (mut auxes, _) = Store::open(&dir.join("aux"), 0)?;
+        let mut blocks = blocks;
+        // A snapshot from before `auxes` holds each header whole.
+        for known in blocks.values_mut().filter(|known| !known.header.aux.is_empty()) {
+            known.aux = Some(auxes.append(&std::mem::take(&mut known.header.aux))?);
+        }
+        let (dir, saved, shed, low) = (dir.to_path_buf(), state.height(), 0, usize::MAX);
+        let mut forks =
+            Forks { dir, archive, state, store, proofs, merges, auxes, late, shed, low, blocks, active, undos, saved };
         for at in records {
             let (block, work) = forks.read(at, true)?;
             if let Err(Refused::Disk(kind)) = forks.take(&block, |_, _| work, Some(at), u64::MAX, &proof_ok) {
@@ -148,10 +175,24 @@ impl Forks {
         &self.state
     }
 
+    /// The ID of the active chain's block at `height`, if it is that long.
+    #[must_use]
+    pub fn at(&self, height: usize) -> Option<Digest> {
+        self.active.get(height).copied()
+    }
+
     /// The header of a block this node knows.
     #[must_use]
     pub fn header(&self, id: &Digest) -> Option<&Header> {
         self.blocks.get(id).map(|known| &known.header)
+    }
+
+    /// A known header with its `aux`, read from the disk: as it is sent to a peer.
+    #[must_use]
+    pub fn full(&self, id: &Digest) -> Option<Header> {
+        let known = self.blocks.get(id)?;
+        let aux = known.aux.map(|at| self.auxes.read(at)).transpose().ok()?.unwrap_or_default();
+        Some(Header { aux, ..known.header.clone() })
     }
 
     /// A known block, if this node still holds it and its proofs.
@@ -163,7 +204,13 @@ impl Forks {
     /// A known block without its proofs, if its file has not been deleted.
     #[must_use]
     pub fn light(&self, id: &Digest) -> Option<Block> {
-        Some(self.read(self.blocks.get(id)?.at, false).ok()?.0)
+        let at = self.blocks.get(id)?.at;
+        // A merge made later shows as its hash, so who asks takes the block whole: the proofs it stands for are
+        // held as their hashes alone (audit #39).
+        if self.late.contains_key(id) {
+            return Block::decode(&self.read(at, true).ok()?.0.light());
+        }
+        Some(self.read(at, false).ok()?.0)
     }
 
     /// The first block of the active chain at height `from` or above that a merge can be made for: one held
@@ -179,6 +226,12 @@ impl Forks {
             let of: Vec<usize> = of.into_iter().zip(merges).filter_map(|(at, merges)| merges.then_some(at)).collect();
             (!of.is_empty()).then_some((height, block, of))
         })
+    }
+
+    /// The lowest height the active chain was reorganized at since this was last asked, if it was: a node that
+    /// walks the chain goes back there.
+    pub fn reorganized(&mut self) -> Option<usize> {
+        Some(std::mem::replace(&mut self.low, usize::MAX)).filter(|low| *low != usize::MAX)
     }
 
     /// Keeps `merge`, the merge of the transactions `of` of `block` as [`Forks::unmerged`] gave them, to stand in
@@ -307,7 +360,7 @@ impl Forks {
             (self.active.get(height) == Some(*id)).then_some(height + 1)
         };
         let from = locator.iter().find_map(|id| on_chain(&id)).unwrap_or(0);
-        self.active[from..].iter().take(most).map(|id| self.blocks[id].header.clone()).collect()
+        self.active[from..].iter().take(most).map_while(|id| self.full(id)).collect()
     }
 
     /// Takes in `block` and makes its chain the active one if it now has the most work. Returns whether the tip
@@ -351,7 +404,11 @@ impl Forks {
         } else {
             // Its header's own, before it is kept under the header's ID: another body kept there would stand
             // in the way of the true one.
-            if block.encode().len() > tx::BLOCK + tx::PROOFS || unproven(block) || !block.rooted() {
+            if block.encode().len() > tx::BLOCK + tx::PROOFS
+                || unproven(block)
+                || !block.rooted()
+                || !late_holds(block, proof_ok)
+            {
                 return Err(Refused::Header);
             }
             let disk = |e: io::Error| Refused::Disk(e.kind());
@@ -362,13 +419,22 @@ impl Forks {
             let record = [&work[..], &file.to_le_bytes(), &start.to_le_bytes(), &block.light()].concat();
             self.store.append(&record).map_err(disk)?
         };
-        self.blocks.insert(id, Known { header, total, at, seen });
+        let disk = |e: io::Error| Refused::Disk(e.kind());
+        let aux = (!header.aux.is_empty()).then(|| self.auxes.append(&header.aux)).transpose().map_err(disk)?;
+        self.blocks.insert(id, Known { header: Header { aux: vec![], ..header }, total, at, seen, aux });
         if total <= self.active.last().map_or(0, |id| self.blocks[id].total) {
             return Ok(false);
         }
         self.switch(id, now, proof_ok)?;
         self.undos.drain(..self.undos.len().saturating_sub(KEEP));
         Ok(true)
+    }
+
+    /// Whether a chain that goes on from `end` branches off below the blocks this node keeps: it takes it only
+    /// from the disk, and a peer's headers for it are not worth a RandomX hash (audit #2).
+    #[must_use]
+    pub fn deep(&self, end: &End) -> bool {
+        !self.archive && end.height < self.floor()
     }
 
     /// The lowest height a node still holds blocks and undo data for.
@@ -380,7 +446,7 @@ impl Forks {
     /// what its parent's chain requires next.
     fn fits(&self, h: &Header, now: u64) -> Result<(u128, [u8; 32], Seen), Refused> {
         let mut end = self.end(&h.prev).ok_or(Refused::Orphan)?;
-        if (!self.archive && end.height < self.floor()) || self.cut(&h.prev) {
+        if self.deep(&end) || self.cut(&h.prev) {
             return Err(Refused::Deep);
         }
         let key = end.key();
@@ -429,6 +495,10 @@ impl Forks {
             }
             at = known.header.prev;
         };
+        // Blocks that come in below where `shed` and a merging node have reached are looked at again (audit #43).
+        if fork < self.active.len() {
+            (self.shed, self.low) = (self.shed.min(fork), self.low.min(fork));
+        }
         let deep = self.active.len() - fork > self.undos.len();
         if deep && !self.archive {
             return Err(Refused::Deep);
@@ -549,7 +619,8 @@ impl Forks {
         let new = self.dir.join("snapshot.new");
         let mut file = File::create(&new)?;
         let state = self.state.encode();
-        file.write_all(&[&from.to_le_bytes()[..], &(state.len() as u64).to_le_bytes()].concat())?;
+        let start = [&NEW.to_le_bytes()[..], &from.to_le_bytes(), &(state.len() as u64).to_le_bytes()].concat();
+        file.write_all(&start)?;
         file.write_all(&state)?;
         drop(state);
         let mut b = (self.undos.len() as u64).to_le_bytes().to_vec();
@@ -557,8 +628,13 @@ impl Forks {
             b.extend((undo.len() as u64).to_le_bytes());
             b.extend(undo);
         }
-        for Known { header, total, at, .. } in self.blocks.values() {
-            b.extend([&header.encode()[..], &total.to_le_bytes(), &at.0.to_le_bytes(), &at.1.to_le_bytes()].concat());
+        for Known { header, total, at, seen, aux } in self.blocks.values() {
+            let (has, aux) = aux.map_or(([0], (0, 0)), |aux| ([1], aux));
+            let (files, places) = ([at.0, aux.0].map(u32::to_le_bytes), [at.1, aux.1].map(u64::to_le_bytes));
+            b.extend(
+                [&header.encode()[..], &total.to_le_bytes(), files.as_flattened(), places.as_flattened()].concat(),
+            );
+            b.extend([&has[..], &seen.encode()].concat());
         }
         file.write_all(&b)?;
         file.sync_all()?;
@@ -580,6 +656,31 @@ impl Forks {
     }
 }
 
+/// Moves the chain kept in `dir` into a folder of its own in it, `unread-<seconds>`, so a node that cannot read
+/// it starts again from nothing and fetches the chain anew instead of stopping: what a build whose snapshot or
+/// records changed shape needs. The node's other files, its identity and its peers, stay. Returns the folder.
+///
+/// # Errors
+/// If the folder cannot be made or a file cannot be moved.
+pub fn set_aside(dir: &Path) -> io::Result<PathBuf> {
+    let seconds = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    let aside = dir.join(format!("unread-{seconds}"));
+    fs::create_dir(&aside)?;
+    for entry in fs::read_dir(dir)? {
+        let name = entry?.file_name();
+        let text = name.to_string_lossy();
+        let chain =
+            ["snapshot", "snapshot.new", "proofs", "merges", "aux"].contains(&&*text) || text.ends_with(".blocks");
+        if chain {
+            fs::rename(dir.join(&name), aside.join(&name))?;
+        }
+    }
+    Ok(aside)
+}
+
+/// The first four bytes of a snapshot that keeps each header's `aux` apart: no block file is numbered so.
+const NEW: u32 = u32::MAX;
+
 /// Transactions of the chain, each as its height and ID: what [`Forks::forged`] finds.
 pub type Traced = Vec<(u64, Digest)>;
 
@@ -589,17 +690,33 @@ type Snapshot = (u32, State, VecDeque<Undo>, HashMap<Digest, Known>);
 /// Reads the snapshot `Forks::save` wrote.
 fn snapshot(mut b: &[u8]) -> Option<Snapshot> {
     let b = &mut b;
-    let from = u32::from_le_bytes(*take(b)?);
+    let mut from = u32::from_le_bytes(*take(b)?);
+    let new = from == NEW;
+    if new {
+        from = u32::from_le_bytes(*take(b)?);
+    }
     let state = State::decode(part(b)?)?;
     let undos = (0..number(b)?).map(|_| Undo::decode(part(b)?)).collect::<Option<_>>()?;
     let mut blocks = HashMap::new();
     while !b.is_empty() {
         let header = Header::decode(b)?;
         let total = u128::from_le_bytes(*take(b)?);
-        let at = (u32::from_le_bytes(*take(b)?), number(b)?);
-        blocks.insert(header.id(), Known { header, total, at, seen: Seen::default() });
+        let mut known = Known { header, total, at: (0, 0), seen: Seen::default(), aux: None };
+        if new {
+            // The block's file and its aux's, then where in each.
+            let (files, places) = ((*take(b)?, *take(b)?), (*take(b)?, *take(b)?));
+            let has: [u8; 1] = *take(b)?;
+            known.at = (u32::from_le_bytes(files.0), u64::from_le_bytes(places.0));
+            known.aux = (has == [1]).then(|| (u32::from_le_bytes(files.1), u64::from_le_bytes(places.1)));
+            known.seen = Seen::decode(take(b)?);
+        } else {
+            known.at = (u32::from_le_bytes(*take(b)?), number(b)?);
+        }
+        blocks.insert(known.header.id(), known);
     }
-    seen(&mut blocks);
+    if !new {
+        seen(&mut blocks);
+    }
     Some((from, state, undos, blocks))
 }
 
@@ -712,6 +829,21 @@ mod tests {
         Forks::open(dir, false, |_| true).unwrap()
     }
 
+    #[test]
+    fn a_chain_this_build_cannot_read_is_set_aside_and_the_node_starts_from_nothing() {
+        let dir = dir("unread");
+        drop(open(&dir));
+        for (name, bytes) in [("snapshot", &b"a shape from another build"[..]), ("identity", &[7; 32][..])] {
+            fs::write(dir.join(name), bytes).unwrap();
+        }
+        let refused = Forks::open(&dir, false, |_| true).err().map(|e| e.kind());
+        assert_eq!(refused, Some(ErrorKind::InvalidData));
+        let aside = set_aside(&dir).unwrap();
+        assert_eq!(open(&dir).state().height(), 0, "fetched anew");
+        assert!(aside.join("snapshot").exists() && aside.join("0000000000.blocks").exists(), "kept, not deleted");
+        assert_eq!(fs::read(dir.join("identity")).unwrap(), [7; 32], "the node's identity stays");
+    }
+
     /// A node and a miner's view after `shared` blocks that every branch in the test builds on.
     fn start(dir: &Path, shared: usize) -> (Forks, State) {
         let (mut forks, mut state) = (open(dir), State::default());
@@ -726,6 +858,26 @@ mod tests {
             fs::read_dir(dir).unwrap().map(|f| f.unwrap().file_name().into_string().unwrap()).collect();
         files.sort();
         files
+    }
+
+    #[test]
+    fn a_header_aux_is_kept_on_the_disk_and_through_a_snapshot() {
+        let dir = dir("aux");
+        let (mut forks, mut state) = (open(&dir), State::default());
+        let blocks = mine(&mut state, 3, 0);
+        for b in &blocks {
+            add(&mut forks, b).unwrap();
+        }
+        let id = blocks[1].header.id();
+        let at = forks.auxes.append(&vec![5; 70_000]).unwrap();
+        forks.blocks.get_mut(&id).unwrap().aux = Some(at);
+        forks.save().unwrap();
+        drop(forks);
+        let forks = open(&dir);
+        assert!(forks.header(&id).unwrap().aux.is_empty(), "not held in memory");
+        assert_eq!(forks.full(&id).unwrap().aux, vec![5; 70_000]);
+        assert_eq!(forks.after(&[], 3)[1].aux, vec![5; 70_000], "and sent whole");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -881,12 +1033,21 @@ mod tests {
         let late = forks.block(&second.header.id()).unwrap();
         assert_eq!((late.header.id(), &late.merge), (second.header.id(), &vec![2; 100]), "the same block");
         assert!(late.txs.iter().all(Tx::pruned));
-        // A node that never saw the proofs takes the block with its merge.
+        // Its light form shows the merge, so a node that asks for it takes the block whole (audit #39).
+        assert_eq!(forks.light(&second.header.id()).unwrap().merge.len(), 64);
+        // A node that never saw the proofs takes the block with its merge, and not with a false one: that is not
+        // kept under the block's ID, where it would stand in the way of the true one (audit #14, #40).
         let (other, mut theirs) = (dir.with_extension("late"), State::default());
         let mut fresh = open(&other);
-        for b in mine(&mut theirs, 2, 0).iter().chain([&first, &merged, &late]) {
+        for b in mine(&mut theirs, 2, 0).iter().chain([&first, &merged]) {
             add(&mut fresh, b).unwrap();
         }
+        let only = |asked: Proved<'_>| !matches!(asked, Proved::Merge(_, merge) if merge != [2; 100]);
+        let mut false_merge = Block::decode(&late.encode()).unwrap();
+        false_merge.merge = vec![3; 100];
+        assert!(matches!(fresh.add(&false_merge, |_, _| WORK, NOW, only), Err(Refused::Header)));
+        assert!(fresh.header(&late.header.id()).is_none());
+        fresh.add(&late, |_, _| WORK, NOW, only).unwrap();
         assert!(*fresh.state() == state);
         fs::remove_dir_all(&other).unwrap();
         let days = usize::try_from(2 * EVERY).unwrap();
@@ -901,7 +1062,9 @@ mod tests {
         // A rival chain with more work takes the old one off and is refused: the old one goes back without proofs.
         let mut blocks = mine(&mut rival, days, 1);
         blocks.push(block(&rival, 1, 1));
+        assert_eq!(forks.reorganized(), None);
         let refused: Vec<_> = blocks.iter().map(|b| add(&mut forks, b)).collect();
+        assert!(forks.reorganized().is_some() && forks.reorganized().is_none(), "a merging node is sent back once");
         assert_eq!(refused.last(), Some(&Err(Refused::Invalid(Reject::Coinbase))));
         assert!(*forks.state() == state);
         fs::remove_dir_all(&dir).unwrap();

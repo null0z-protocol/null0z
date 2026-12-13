@@ -16,5 +16,5 @@ public-test-network = []
 [dependencies]
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
-libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] }
+libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # the types of the encapsulations an output carries
 note = { version = "0.1.0", path = "../note" }

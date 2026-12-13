@@ -1,0 +1,196 @@
+activity.kind.received: Received
+activity.kind.sent: Sent
+address.renewed: This wallet's address has changed: addresses are made differently since the file address was written. Mining now pays the new one. NLZ mined to the old one is not this wallet's; the old address is kept in {old}.
+error.failed: That did not work: {why}
+error.no_node: There is no node to read the chain from. Turn on Run a node, or name a node in the file {peers}.
+error.role: The role is wallet, node or miner, or none.
+first.check.again: Not sure of your paper? Go back to see the 24 words again.
+first.check.lead: Type words 4, 11 and 19 from your paper.
+first.check.title: Check what you wrote
+first.check.word: Word {n}
+first.check.wrong: Word {n} does not match. Look at your paper and type it again.
+first.pass.differ: The two are not the same. Type both again.
+first.pass.folder: Your wallet's files
+first.pass.lead: It locks your 24 words on this computer. You will type it to open the wallet.
+first.pass.note: If you forget the passphrase, you can restore the wallet from your 24 words.
+first.pass.one: Passphrase
+first.pass.short: Use at least {least} characters.
+first.pass.title: Choose a passphrase
+first.pass.two: Type it again
+first.restore.count: That is {n} words. A wallet has 24. Type them all again.
+first.restore.lead: In the order you wrote them down.
+first.restore.no_wallet: These 24 words do not make a wallet. Check their order against your paper.
+first.restore.title: Type your 24 words
+first.rewards.private.text: Private: only you can see what you have mined.
+first.rewards.public.text: Public: anyone can see it, and where it goes.
+first.role.node.text: Keep a copy of the chain and help check payments.
+first.wallet.lead: A wallet is kept as 24 words. Whoever has the words has the NLZ.
+first.wallet.new.text: You will get 24 words to write down.
+first.wallet.new: Make a new wallet
+first.wallet.restore.text: You will type the 24 words of a wallet you already have.
+first.wallet.restore: Restore a wallet
+first.wallet.title: Set up your wallet
+first.words.enter: Press Enter once you have written them down.
+first.words.lead: Write them on paper, in order. They are shown only once.
+first.words.title: Write down these 24 words
+first.words.warning: Anyone with these words can spend your NLZ. If you lose them, nothing can bring it back.
+frame.motto: private . post-quantum . proof of work
+help.activity.a1: Waiting: sent to the network, not yet in a block. Mined: in a block, and final.
+help.activity.q1: What do Waiting and Mined mean?
+help.home.a2: A payment counts once it is in a block. A block comes about every 5 minutes.
+help.home.q2: Why is some NLZ waiting?
+help.mining.a1: Your computer tries to find the next block. Each block it finds pays you new NLZ.
+help.mining.a3: How much of the processor mining may use. More threads mine faster and slow other work.
+help.mining.a4: It mines about six times faster and uses 2 GB more memory in all.
+help.mining.a5: Mining gives way to other work. If the computer still feels slow, use fewer threads.
+help.mining.q1: What does mining do?
+help.mining.q3: What are threads?
+help.mining.q4: What is fast mode?
+help.mining.q5: Will mining slow my computer?
+help.move.a1: So that no one can see what you hold or where it goes next.
+help.move.a2: To pay someone who can only take a public payment.
+help.move.a3: The amount that leaves or arrives in your public balance. Nothing inside your private balance.
+help.move.a4: The same small fee as a payment.
+help.move.q1: Why move NLZ to private?
+help.move.q2: Why move NLZ to public?
+help.move.q3: What can others see?
+help.move.q4: What does it cost?
+help.node.a1: A program that keeps a copy of the chain and checks every block and payment. Turn it on with Run a node.
+help.node.a2: Other computers your node is linked to. A healthy node has a few.
+help.node.a4: Mining and the relay stop too. The wallet still works: it reads the chain from another node, through relays.
+help.node.q1: What is a node?
+help.node.q2: What are peers?
+help.node.q4: What happens when I stop the node?
+help.relay.a1: It passes on other people's private traffic. It cannot read it or see where it started.
+help.relay.a2: NLZ you lock to run a relay. It stays yours and comes back when the term ends.
+help.relay.a3: From the block reward, each week, for relays that stayed on and passed their checks.
+help.relay.q1: What does a relay do?
+help.relay.q2: What is the bond?
+help.relay.q3: How is a relay paid?
+help.run.a1: Your wallet then checks the chain itself and asks no one else. It also helps the network.
+help.run.a2: Disk space for the chain, and a computer that is often on. The first catch-up takes a while.
+help.run.q1: Why run a node?
+help.run.q2: What does it cost me?
+help.send.a2: Only you and the receiver can see the amount, who paid and who was paid.
+help.send.a3: Your computer proves the payment is valid without showing what is in it. That takes 5 to 10 seconds.
+help.send.a4: Only when the receiver asks for it. Everyone can see a public payment, for good.
+help.send.a5: No. Check who you are paying before you send.
+help.send.q2: What does private mean?
+help.send.q3: Why does it take a few seconds?
+help.send.q4: When should I pay publicly?
+help.send.q5: Can I take a payment back?
+help.start.a1: A coin you can hold and send in private. NLZ is its unit.
+help.start.a2: Private: only you can see it. Public: anyone can see it. You can move NLZ between them.
+help.start.a3: Your 24 words. They are the wallet. Keep them on paper, away from this computer.
+help.start.a4: No. The app starts as a wallet, which can hold, send and receive. Turn on Run a node to keep your own copy of the chain, to mine, or to be a relay.
+help.start.q1: What is Null0z?
+help.start.q2: What are the two balances?
+help.start.q3: What do I need to keep safe?
+help.start.q4: Do I need to run a node or mine?
+help.topic: Help with
+help.words.a3: Install the app on another one and choose Restore a wallet. Type the 24 words.
+help.words.a4: Restore the wallet from the 24 words and choose a new passphrase.
+help.words.a5: Nothing can bring them back. While the wallet still opens, move your NLZ to a new wallet with new words.
+help.words.q3: What if I lose this computer?
+help.words.q4: What if I forget the passphrase?
+help.words.q5: What if I lose the words?
+key.activity: activity
+key.back: back
+key.balance: balance
+key.fast: fast
+key.help: help
+key.listed: listed
+key.lock: lock
+key.miner: miner
+key.move: move
+key.new: new
+key.node: node
+key.off: off
+key.on: on
+key.private: private
+key.public: public
+key.quit: quit
+key.receive: receive
+key.relay: relay
+key.restore: restore
+key.send: send
+key.threads: threads
+listed.off: This computer's address is kept to itself. It joins other nodes, and no one is told where it is.
+listed.on: Other nodes may pass this computer's address on, so that others can join it.
+lock.already: The 24 words are locked already.
+lock.done: The 24 words are locked. The passphrase opens them.
+locked.wrong: That passphrase does not open the wallet.
+menu.activity: Payments sent and received.
+menu.back: Back to the list before.
+menu.balance: What the wallet holds, private and public.
+menu.fast: Fast mode, now {state}. About six times faster. Uses 2 GB more memory in all.
+menu.help: What each of these does. Type help and a word for more about that one.
+menu.keys: Type a word or its first letters, then Enter.
+menu.listed: Whether other nodes may pass this computer's address on, now {state}.
+menu.lock: Lock the 24 words on this computer with a passphrase.
+menu.move: Move NLZ between the private and the public balance.
+menu.node: Run a node: keep a copy of the chain, mine, relay. Now {state}.
+menu.off: Stop running a node. The wallet then reads the chain from another node.
+menu.on: Run a node on this computer, and choose whether it mines.
+menu.quit: Close, and stop the node if this program started it.
+menu.receive: This wallet's addresses, to be paid at.
+menu.relay: Pass on other people's private traffic and be paid for it. Now {state}.
+menu.send: Pay someone, privately or publicly.
+menu.threads: How many threads mine, now {threads}. More threads mine faster and slow other work.
+miner.address: Address
+miner.ask: Mining pays a wallet's address. On that wallet, type receive, and paste its full private address here.
+move.shield.seen: Others can see this amount leave your public balance. They cannot see where it goes after that.
+move.shield.what: The public NLZ at one address moves at a time, so that no payment links two of your addresses.
+move.shield: Public to private
+move.title: Move between balances
+move.unshield.seen: Others can see this amount arrive in your public balance, and where it goes after that.
+move.unshield: Private to public
+nav.group.wallet: Wallet
+nav.run: Run a node
+node.log.file: the file {file}
+node.log.window: the other window
+node.started: The node is running. Its log is in {where}.
+node.stopped: The node is stopped
+receive.file: It is also in the file {file}.
+receive.private.title: Full private address
+receive.public.note: Payments to this address arrive in your public balance. Anyone can see them.
+receive.public.title: Public address
+relay.ask.place: The address and port others reach this computer at, such as 203.0.113.5:18444. Enter alone turns the relay off.
+relay.bad: Type an address and a port, such as 203.0.113.5:18444.
+relay.bond.needed: It counts as a relay once a bond for it is on the chain (wallet relay-bond, in docs/running.md).
+relay.is_off.text: A relay passes on other people's private traffic. It cannot read it.
+relay.is_off: This computer is not a relay
+relay.is_on: This computer is a relay
+relay.on_line.text: A relay that is often off earns nothing.
+role.miner.text: Also mine. Each block found pays new NLZ to your wallet.
+run.ask.title: What should this computer do?
+run.is_off.text: The wallet works without one. It reads the chain from a node on the network, through relays.
+run.is_off: This computer does not run a node
+run.is_on: This computer runs a node
+run.node.text: This computer checks every block and payment itself, and helps others do the same.
+run.state.miner: a node and miner
+run.state.node: a node
+secret.taken: taken
+send.amount.ask: Amount in NLZ
+send.memo.ask: Memo, which only the receiver can read (Enter for none)
+send.public.note: Anyone can see a public payment.
+send.step.two: Proving the payment
+send.to.ask: To (an address, or the file it is in)
+send.wait.private: 5 to 10 seconds
+sent.next: Type activity to see when it is in a block.
+sent.title: Sent
+settings.reads.own: This computer's node
+settings.reads: The wallet reads the chain from
+settings.rewards: Mining rewards go to
+state.off: off
+state.on: on
+threads.ask: Mining threads, from 1 to {most}
+threads.bad: Type a number from 1 to {most}.
+title.wallet: Null0z wallet
+unit.seconds: s
+usage.folder:   folder  Where the wallet and the chain are kept: data if none is named.
+usage.keys: In the program, help explains, back goes back and quit closes.
+usage.line: Usage: start [folder [port [role]]]
+usage.port:   port    The port the node listens on: 18444 if none is named.
+usage.role:   role    wallet, node or miner runs that alone, as the old shortcuts do. With none, Run a node decides.
+usage.title: start: the Null0z wallet, and a node if you turn one on.

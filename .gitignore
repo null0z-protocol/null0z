@@ -2,3 +2,4 @@
 /design/standalone
 /data
 /data-public
+/vendor/*/target

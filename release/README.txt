@@ -18,15 +18,16 @@ against its source as well as against the key.
 
 To run, double-click one of:
 
-    Null0z.cmd   wallet, node and miner together
+    Null0z.cmd   a wallet first; a node, or a node that mines, if chosen in its list
     Wallet.cmd   the wallet alone; reads the chain from the nodes in peers, mines nothing
     Miner.cmd    mining alone, to this computer's wallet or to an address pasted the first time
     Node.cmd     a node that does not mine; a relay if the file data\relay holds its public place
 
-The first wallet run makes a wallet and shows 24 words. Write them down: nothing else recovers the wallet.
-It then asks for a passphrase, which seals the words on this computer. In the wallet, type a word or its first
-letter and Enter; anything else lists them. Mining uses one thread at low priority. A reward can be spent 20
-blocks after it is mined; blocks come about once a minute.
+The first run makes a wallet or restores one from its 24 words. A new wallet's words are shown once and three of
+them are typed back. Write them down: nothing else recovers the wallet.
+It then asks for a passphrase, which seals the words on this computer. In every list, type a word or its first
+letters and Enter; help, back and quit work in each. Mining is off until chosen under node; it then uses one thread
+at low priority. A reward can be spent 20 blocks after it is mined; blocks come about once a minute.
 
 Needs: Windows 10 or later, a 64-bit processor from 2013 or later (AVX2), 4 GB of memory free.
 Windows may ask once whether the node may take connections on port 18445.

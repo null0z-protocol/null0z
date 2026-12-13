@@ -1,0 +1,105 @@
+# Exchange integration
+
+How an exchange takes deposits of NLZ and pays withdrawals, through the transparent pool and the calls a Bitcoin
+node and wallet answer. Deposits and withdrawals are in the open, as on Zcash's transparent pool; holders shield
+their coins after withdrawing if they wish. Provisional: names and numbers may change before the main network.
+
+## Running it
+
+Two programs, on one machine:
+
+```
+node <chain folder> 0.0.0.0:18444 --unlisted --rpc 127.0.0.1:8332 <peer>...
+wallet rpc <store> 127.0.0.1:18444 127.0.0.1:8331
+```
+
+The node checks every block and transaction and serves the chain's calls. The wallet follows that node, holds the
+keys and serves the wallet's calls. Both answer on this machine only, with Bitcoin Core's cookie: each writes
+`__cookie__:` and 32 random bytes in hex to a fresh file at each start, the node to `.cookie` in its folder and the
+wallet to its store's name with `.cookie` after it, and takes it as HTTP Basic authentication. Calls are JSON-RPC
+over HTTP, parameters in a list, amounts in NLZ with eight decimal places.
+
+The wallet reads its 24 words, or a passphrase and the words sealed under it (`wallet lock`), on standard input,
+once at start. Keep with the store the two files the wallet writes beside it: `.issued`, the count of addresses
+given out, and `.withdrawals`, the payments it made, sealed under the words. With the words alone a new store finds
+every coin again; the count tells it which addresses to watch.
+
+## Calls
+
+The node (`--rpc`): `getblockcount`, `getbestblockhash`, `getblockhash`, `getblock` (verbosity 0, 1 or 2),
+`getblockchaininfo`, `gettxout`, `sendrawtransaction`, `validateaddress`, `estimatesmartfee`, `getmempoolinfo`,
+`getconnectioncount`, `getnetworkinfo`, `getmininginfo`, `getnetworkhashps`.
+
+The wallet (`wallet rpc`):
+
+| Call | Parameters | Result |
+|---|---|---|
+| `getnewaddress` | none | a new transparent address, watched from then on |
+| `getreceivedbyaddress` | address, minconf (1) | all ever received at the address, at least minconf deep |
+| `getbalance` | `"*"`, minconf (0) | the transparent coins at least minconf deep that no waiting payment spends |
+| `sendtoaddress` | address, amount | the transaction's ID |
+| `gettransaction` | ID | amount, fee, confirmations, blockheight, details |
+| `listtransactions` | `"*"`, count (10), skip (0) | receipts and payments, oldest first, the newest `count` after `skip` |
+
+IDs are 64 bytes, 128 hex digits. A block's hash is the node's `getblockhash` of an entry's `blockheight`. Errors
+carry Bitcoin's codes: -3 an amount, -5 an address or transaction, -6 too little, -4 the wallet's own failure,
+-32601 a call it does not know.
+
+## Deposits
+
+Give each customer an address from `getnewaddress`. Addresses are Bech32m: `nlz1` on the main network, `tnlz1` on
+the public test network. Credit a deposit when `listtransactions` lists it as `receive` at the depth the next
+section sets, or poll `getreceivedbyaddress` with that depth as minconf. A payment's change is not listed as a
+receipt.
+
+Customers send from a transparent address, or from a shielded balance with `wallet unshield`, which pays in the
+open. A shielded payment to an exchange is not seen by these calls.
+
+## Confirmations
+
+NLZ is merge-mined with Monero: its blocks take Monero miners' RandomX work, 300 seconds a block. A deposit is as
+safe as the work an attacker cannot match. The work that counts against an exchange is the largest RandomX
+hashrate that is not mining NLZ and could be turned on it: the largest Monero pool that does not merge-mine NLZ, or
+RandomX hashrate for hire.
+
+1. NLZ's rate: the node's `getnetworkhashps`.
+2. Monero's rate: `monerod`'s `get_info`, its `difficulty` over 120.
+3. The attacker's rate: the largest of those not merge-mining NLZ, from the pools' published rates.
+
+Depth for the attacker's rate as a share of NLZ's, from the calculation in Bitcoin's paper (section 11), with a
+block every five minutes:
+
+| Attacker's rate over NLZ's | Chance under 0.1% | Chance under one in a million |
+|---|---|---|
+| 0.10 | 5 blocks, 25 min | 10 blocks, 50 min |
+| 0.25 | 11 blocks, 55 min | 21 blocks, 1.8 h |
+| 0.50 | 34 blocks, 2.8 h | 69 blocks, 5.8 h |
+| 0.75 | 170 blocks, 14 h | 352 blocks, 29 h |
+| 1 or more | no depth is safe | no depth is safe |
+
+When the ratio reaches 1, stop crediting deposits. The rates change as pools join or leave: measure them before
+every change to the depth, and at least daily.
+
+## Withdrawals
+
+`sendtoaddress` pays from the wallet's transparent coins, largest first, at least one block deep and not spent by
+a payment still waiting, with the change to the wallet's address 0. It takes a transparent address or a unified
+one, which it pays at its transparent receiver; a shielded address it refuses (-5). The fee is the floor, 0.00001
+NLZ, up to 16 times that as blocks fill. Each paying address signs twice, under ML-DSA-87 and SLH-DSA: about four
+seconds for a payment from one address (measured on the test network).
+
+Coins a waiting payment spends, its change among them, leave `getbalance` until it is mined. To pay many at once,
+keep the hot wallet's balance in several coins, or wait a block between payments.
+
+## Audits
+
+The transparent pool is public: every deposit address, receipt and withdrawal is on the chain, and anyone with the
+list of an exchange's addresses can add up what it holds. A shielded note the exchange holds is opened to an
+auditor one at a time with `wallet disclose`, or a period's with `wallet report`; `wallet check` verifies them
+against the chain with no words.
+
+## Test network
+
+The public test network runs these calls today: build with `--features public-test-network` (running.md), join
+its nodes, and mine or ask for coins to try deposits and withdrawals. Its chain may be started again when the
+protocol changes.

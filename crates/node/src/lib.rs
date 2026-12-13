@@ -18,7 +18,12 @@
 //! here yet: a pruned node fetching a deep fork from an archive
 //! node.
 
+#[cfg(feature = "circuits")]
+mod circuits;
+#[cfg(feature = "circuits")]
+pub use circuits::{Limits, notice};
 pub mod p2pool;
+pub mod rpc;
 
 use chain::Header;
 use forks::{Forks, Refused};
@@ -50,6 +55,14 @@ const WANT: usize = 8;
 const GROUP: usize = 4;
 /// The most nodes a node remembers hearing of. Provisional.
 const KNOWN: usize = 1_024;
+/// The fewest seconds between two tellings of this node's ways (audit #48).
+const WAYS_EVERY: u64 = if cfg!(test) { 0 } else { 10 };
+/// How many packets a transaction refused from a packet counts as (audit #4).
+const SPOILED: u32 = 10;
+/// Seconds a transaction refused after its proof was checked is not checked again (audit #44).
+const REFUSED: u64 = 600;
+/// The most handshakes at once with peers that came (audit #6).
+const MEETING: usize = 64;
 /// How often a node with fewer than `WANT` peers tries one more.
 const DIAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long a peer may take over the key exchange, or to take what is sent to it.
@@ -148,7 +161,7 @@ pub struct Node<W, P> {
     /// Payments merged for a block to come, each as a block carries it, and their merge (`docs/block.md`).
     /// Locked last, or alone.
     merged: Mutex<Option<(Vec<Tx>, Vec<u8>)>>,
-    /// The height below which the old blocks have been looked at for merging.
+    /// The height below which the old blocks have been looked at for merging; lowered by a reorganization.
     old: AtomicUsize,
     /// The SOCKS5 proxy every link it makes goes by, Tor's, if it hides where it is.
     tor: Option<String>,
@@ -158,15 +171,30 @@ pub struct Node<W, P> {
     /// Transactions handed on to one peer and not yet heard of from another, and when each is told to all
     /// regardless. Locked alone.
     stem: Mutex<Vec<([u8; 64], u64)>>,
+    /// Transactions refused after their proof was checked, and when: sent again, each would cost a check again
+    /// (audit #44). Locked alone.
+    refused: Mutex<VecDeque<([u8; 64], u64)>>,
     /// What decides its part in each epoch and the peer it hands on to: random, and told to no one.
     seed: u64,
     /// Its key for the layers of packets wrapped for it, new each time it starts (`crates/route`).
     route: route::Keys,
+    /// The circuits through it (`crates/circuit`), under the same onion key as `route`. Locked before `notices`
+    /// and `who`, or alone.
+    #[cfg(feature = "circuits")]
+    circuits: Mutex<circuit::relay::Relay<SocketAddr>>,
+    /// Each link's queue of cells, where circuits ending here may open streams, and the streams open
+    /// (`circuits.rs`).
+    #[cfg(feature = "circuits")]
+    exits: circuits::Exits,
     /// Each peer's such key, once it has said it, and the keys of the peers it says it can hand on to. Locked
     /// alone.
     routes: Mutex<Vec<Way>>,
     /// Each peer's packets in the minute that began at the time beside the count. Locked alone.
-    packets: Mutex<Vec<(SocketAddr, u64, u32)>>,
+    packets: Mutex<Vec<(std::net::IpAddr, u64, u32)>>,
+    /// When this node last told its peers its ways (`Message::Routes`), and whether it has more to tell since:
+    /// at most once in `WAYS_EVERY`, however often a peer's key changes (audit #48).
+    ways_at: AtomicU64,
+    ways_wanted: AtomicBool,
     /// The first bytes of the packets opened last: one opened is not opened again, whoever sends it. Locked alone.
     opened: Mutex<VecDeque<[u8; 32]>>,
     /// The ways back of the packets handed on that ask for an answer. Locked alone.
@@ -175,8 +203,11 @@ pub struct Node<W, P> {
     brought: Mutex<Vec<(SocketAddr, u64)>>,
     /// The points against each address that broke the rules, and when they were last counted. Locked alone.
     blamed: Mutex<Vec<(std::net::IpAddr, u64, u64)>>,
-    /// The places each peer has named that this node took into its book, counted. Locked alone.
-    named: Mutex<Vec<(SocketAddr, usize)>>,
+    /// The places each address has named that this node took into its book, counted: by address, not by place,
+    /// and kept when its link ends, so one sender's share holds over many ports and links (audit #7). Locked alone.
+    named: Mutex<Vec<(std::net::IpAddr, usize)>>,
+    /// Handshakes in progress with peers that came: each holds a thread and a key exchange (audit #6).
+    meeting: AtomicUsize,
     /// The proofs checked for relay in the minute that began at the first number: all, and those for peers that
     /// came to this node. Locked alone.
     proofs: Mutex<(u64, u32, u32)>,
@@ -214,7 +245,7 @@ pub struct Node<W, P> {
 
 /// The names of the nodes found to run another protocol, and the places of those not yet told with the protocol
 /// each runs.
-type Odd = (Vec<[u8; 32]>, Vec<(SocketAddr, u32)>);
+type Odd = (Vec<[u8; 32]>, Vec<(String, u32)>);
 
 /// A block handed out to be merge-mined: what commits to it, the block, who it pays and when it was made.
 type Job = ([u8; 32], Block, String, u64);
@@ -259,7 +290,19 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// As for [`Forks::open`].
     pub fn open(dir: &Path, archive: bool, work: W, proof_ok: P) -> io::Result<Self> {
-        let forks = Mutex::new(Forks::open(dir, archive, &proof_ok)?);
+        // A chain this build cannot read is set aside and fetched anew, so an update never leaves a node stopped.
+        let forks = match Forks::open(dir, archive, &proof_ok) {
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+                let aside = forks::set_aside(dir)?;
+                eprintln!(
+                    "the chain could not be read ({e}); it is set aside in {} and fetched again",
+                    aside.display()
+                );
+                Forks::open(dir, archive, &proof_ok)?
+            }
+            forks => forks?,
+        };
+        let forks = Mutex::new(forks);
         // A line that names no place is passed over: the file is only a help to find peers sooner.
         let file = dir.join("peers");
         let known = std::fs::read_to_string(&file).unwrap_or_default();
@@ -269,9 +312,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (pool, peers, asked, merged, old, stem, routes, packets, proofs) = Default::default();
         let (opened, named, notices, who, gone) = Default::default();
         let later = Mutex::default();
-        let (lot, route) = (u64::from_le_bytes(*random()?), route::Keys::new(*random()?));
+        let (lot, onion) = (u64::from_le_bytes(*random()?), random::<64>()?);
+        let route = route::Keys::new(*onion);
         let tor = None;
         let (identity, pins) = (identity(dir)?, Mutex::default());
+        // One onion key for packets and circuits, the one its notice names; its name is its identity's.
+        #[cfg(feature = "circuits")]
+        let circuits =
+            Mutex::new(circuit::relay::Relay::new(circuit::Keys::new(*onion), keys::node_name(identity.key())));
         Ok(Node {
             identity,
             pins,
@@ -290,8 +338,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             tor,
             unlisted: AtomicBool::new(false),
             stem,
+            refused: Mutex::default(),
             seed: lot,
             route,
+            #[cfg(feature = "circuits")]
+            circuits,
+            #[cfg(feature = "circuits")]
+            exits: circuits::Exits::new(),
             routes,
             packets,
             opened,
@@ -312,6 +365,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             newest: AtomicU32::new(peer::PROTOCOL),
             best: AtomicU64::new(0),
             odd: Mutex::default(),
+            meeting: AtomicUsize::new(0),
+            ways_at: AtomicU64::new(0),
+            ways_wanted: AtomicBool::new(false),
         })
     }
 
@@ -393,23 +449,39 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// The peers found since the last ask to run another protocol, each node once while this one runs.
-    pub fn other_protocols(&self) -> Vec<(SocketAddr, u32)> {
+    pub fn other_protocols(&self) -> Vec<(String, u32)> {
         std::mem::take(&mut lock(&self.odd).1)
     }
 
-    /// Notes the protocol the node named `name` at `at` runs, and says whether its link may be padded. One older
-    /// than `OLDEST` is one this node can no longer speak to, and the link ends.
+    /// Notes the protocol the node named `name` at `at` runs, its signature over the link checked, and says whether
+    /// its link may be padded. One older than `OLDEST` is one this node can no longer speak to, and the link ends.
+    /// Only a pinned peer moves `newest`, which tells the person running the node to update: any node can say it
+    /// runs protocol `u32::MAX`. A peer is told of by its place only if this node dialled it, and otherwise by its
+    /// name's first bytes: a computer at home that dials a server leaves its address in no log of the server's.
     fn versioned(&self, at: SocketAddr, name: [u8; 32], protocol: u32) -> io::Result<bool> {
         if protocol != peer::PROTOCOL {
-            self.newest.fetch_max(protocol, Relaxed);
+            if lock(&self.pins).iter().any(|(pinned, _)| *pinned == at) {
+                self.newest.fetch_max(protocol, Relaxed);
+            }
+            let who = if lock(&self.book).dialed.contains(&at) || lock(&self.pins).iter().any(|(p, _)| *p == at) {
+                at.to_string()
+            } else {
+                format!("named {}", hex(&name[..4]))
+            };
             let mut odd = lock(&self.odd);
             if !odd.0.contains(&name) {
                 odd.0.truncate(KNOWN);
                 odd.0.push(name);
-                odd.1.push((at, protocol));
+                odd.1.push((who, protocol));
             }
         }
         if protocol < peer::OLDEST { Err(ErrorKind::Unsupported.into()) } else { Ok(protocol >= peer::PADS) }
+    }
+
+    /// How many circuits the relay has closed since it started because it, or a link, had no room for them.
+    #[cfg(feature = "circuits")]
+    pub fn evicted(&self) -> u64 {
+        lock(&self.circuits).evicted()
     }
 
     /// What a person watching a relay is shown of the checks (`coinbase::checks`): its last report, by stretch,
@@ -423,7 +495,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// peers.
     pub fn status(&self) -> (u64, usize, usize) {
         let difficulty = lock(&self.forks).state().difficulty(now());
-        (difficulty, lock(&self.pool).template(usize::MAX, usize::MAX).len(), lock(&self.peers).len())
+        (difficulty, lock(&self.pool).template(usize::MAX, usize::MAX, tx::TRANSPARENT).len(), lock(&self.peers).len())
     }
 
     /// Takes connections for as long as the listener lives, talking to each peer on a thread of its own, tells
@@ -456,6 +528,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     });
                 }
             });
+            #[cfg(feature = "circuits")]
+            peers.spawn(|| self.padded());
             peers.spawn(|| {
                 loop {
                     // A transaction handed on and not heard of since is told to all: the peer may have dropped it.
@@ -468,6 +542,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                         self.send(|_| true, &Message::Have(id).encode());
                     }
                     self.ask();
+                    if self.ways_wanted.load(Relaxed) {
+                        self.ways();
+                    }
+                    #[cfg(feature = "circuits")]
+                    self.circuited(circuit::relay::Relay::tick);
                     if self.relay.is_some() {
                         self.check();
                     }
@@ -480,6 +559,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 }
             });
             peers.spawn(|| self.cover());
+            #[cfg(feature = "circuits")]
+            if self.exits.any() {
+                peers.spawn(|| self.exit());
+            }
             if let Some((place, hub)) = self.relay {
                 peers.spawn(move || {
                     let (mut said, mut under) = (0, None);
@@ -589,10 +672,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn noticed(&self, notice: Notice, from: Option<SocketAddr>) -> bool {
         let name = keys::node_name(&notice.key);
         let gone = lock(&self.gone).iter().any(|(of, time)| *of == name && notice.time <= *time);
-        let held = lock(&self.notices).iter().find(|n| keys::node_name(&n.key) == name).map(|n| (n.time, n.bond));
+        let notices = lock(&self.notices);
+        let held = notices.iter().find(|n| keys::node_name(&n.key) == name).map(|n| (n.time, n.bond));
+        let taken = claimed(&notices, &notice);
+        drop(notices);
         let same =
             held.is_some_and(|(time, bond)| notice.time < time + 60 && (notice.time <= time || bond == notice.bond));
-        if gone || same || !self.registered(&notice, now()) {
+        if gone || same || taken || !self.registered(&notice, now()) {
             return false;
         }
         let mut notices = lock(&self.notices);
@@ -746,21 +832,31 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Remembers the places of `named` it had not heard of and tells every peer but the one at `from` of them.
     fn learn(&self, named: &[SocketAddr], from: SocketAddr) {
-        // One peer fills a part of the book and no more: places cost nothing to make up.
+        // One address fills a part of the book and no more: places cost nothing to make up. A part of the network
+        // holds a part too, and a full book makes room at random, so no sender freezes it with its own (audit #7).
         let mut told = lock(&self.named);
-        let at_from = told.iter().position(|(peer, _)| *peer == from).unwrap_or(told.len());
-        if at_from == told.len() {
-            told.push((from, 0));
+        if !told.iter().any(|(ip, _)| *ip == from.ip()) {
+            if told.len() >= KNOWN {
+                told.remove(0);
+            }
+            told.push((from.ip(), 0));
         }
+        let at_from = told.iter().position(|(ip, _)| *ip == from.ip()).unwrap_or(0);
         let mut book = lock(&self.book);
         let mut fresh = vec![];
         for at in named {
+            let crowded = book.known.iter().filter(|known| group(known) == group(at)).count() >= KNOWN / SHARE / 4;
             if kept(*at, from)
                 && told[at_from].1 < KNOWN / SHARE
-                && book.known.len() < KNOWN
+                && !crowded
                 && !book.known.contains(at)
                 && !book.own.contains(at)
             {
+                if book.known.len() >= KNOWN {
+                    let lot = random::<8>().map_or(0, |lot| u64::from_le_bytes(*lot));
+                    let gone = usize::try_from(lot % KNOWN as u64).unwrap_or(0);
+                    book.known.swap_remove(gone);
+                }
                 told[at_from].1 += 1;
                 book.known.push(*at);
                 fresh.push(*at);
@@ -795,6 +891,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Tells every peer this node's key for packets and those of its peers, some if they are many: said when
     /// they change, so each peer knows whom this node can hand a packet on to.
     fn ways(&self) {
+        let now = now();
+        if now < self.ways_at.load(Relaxed) + WAYS_EVERY {
+            self.ways_wanted.store(true, Relaxed);
+            return;
+        }
+        self.ways_at.store(now, Relaxed);
+        self.ways_wanted.store(false, Relaxed);
         let peers: Vec<_> = lock(&self.routes).iter().map(|(_, key, _)| *key).take(peer::ROUTES - 1).collect();
         self.send(|_| true, &Message::Routes([vec![self.route.public()], peers].concat()).encode());
     }
@@ -804,6 +907,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn routed(&self, at: SocketAddr, message: Message) {
         match message {
             Message::Routes(keys) => {
+                // A relay's key for packets is in its signed notice: only the peer that showed it is that relay
+                // may claim it, so no other takes the packets meant for it (audit #9).
+                let relay = lock(&self.notices).iter().find(|n| n.route == keys[0]).map(|n| keys::node_name(&n.key));
+                if relay.is_some_and(|relay| !lock(&self.who).iter().any(|(peer, who)| *peer == at && *who == relay)) {
+                    return;
+                }
                 let mut routes = lock(&self.routes);
                 let fresh = routes.iter().all(|(peer, key, _)| *peer != at || *key != keys[0]);
                 routes.retain(|(peer, ..)| *peer != at);
@@ -820,24 +929,38 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             // Its layer opened: on to the peer the layer names, or, as the path's last, a transaction on its
             // first leg. A packet that opens to nothing is dropped: who handed it on did not make it.
-            Message::Packet(packet) if self.counted(at) && self.fresh(&packet) => {
-                match random().ok().and_then(|fresh| self.route.peel(&packet, &fresh)).map(|(peeled, _)| peeled) {
+            Message::Packet(packet) if self.counted(at, 1) && !self.seen(&packet) => {
+                let peeled = random().ok().and_then(|fresh| self.route.peel(&packet, &fresh)).map(|(peeled, _)| peeled);
+                // Kept once it opens, so junk cannot push the packets opened out of the list (audit #46).
+                if peeled.is_some() {
+                    self.opened(&packet);
+                }
+                match peeled {
                     Some(route::Peeled::Next(name, packet)) => {
                         let next = self.next(&name);
                         self.send(|to| Some(*to) == next, &Message::Packet(packet).encode());
                     }
                     Some(route::Peeled::Last(bytes)) => {
                         if let Some(stem @ Message::Stem(..)) = Message::decode(&bytes) {
-                            // Who handed the packet on could not read it, so it is told like any other peer.
-                            let _ = self.stemmed(stem, Some(at), false);
+                            // Who handed the packet on could not read it, so it is told like any other peer, and
+                            // is not blamed. A refused one counts as `SPOILED` packets against its address, so
+                            // packets that force proof checks run out the minute soon (audit #4).
+                            if self.stemmed(stem, Some(at), false).is_err() {
+                                self.counted(at, SPOILED);
+                            }
                         }
                     }
                     None => {}
                 }
             }
             // A packet that asks for an answer: handed on with the way back kept, or answered as the path's last.
-            Message::Ask(id, packet) if self.counted(at) && self.fresh(&packet) => {
-                match random().ok().and_then(|fresh| self.route.peel(&packet, &fresh)) {
+            Message::Ask(id, packet) if self.counted(at, 1) && !self.seen(&packet) => {
+                let peeled = random().ok().and_then(|fresh| self.route.peel(&packet, &fresh));
+                // A replayed question would be answered again under the same key and nonce (audit #46).
+                if peeled.is_some() {
+                    self.opened(&packet);
+                }
+                match peeled {
                     Some((route::Peeled::Next(name, packet), back)) => {
                         let (Some(next), Ok(on)) = (self.next(&name), random::<8>()) else { return };
                         let on = u64::from_le_bytes(*on);
@@ -874,6 +997,31 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             _ => {}
         }
+    }
+
+    /// Takes a cell of a circuit from the peer at `at`, and sends what it makes this relay send.
+    #[cfg(feature = "circuits")]
+    fn celled(&self, at: SocketAddr, cell: &[u8; circuit::CELL]) {
+        let (Some(cell), Ok(fresh)) = (circuit::Cell::decode(cell), random::<32>()) else { return };
+        // Past the month's amount the relay takes no new circuit (`node --accounting`): it is told at once.
+        if cell.command == circuit::Command::Create && self.exits.meter.spent() {
+            let refused = circuit::Cell {
+                circuit: cell.circuit,
+                command: circuit::Command::Destroy,
+                body: Box::new([0; circuit::BODY]),
+            };
+            return self.circuited(|_| vec![(at, refused)]);
+        }
+        self.circuited(|relay| relay.take(at, &cell, |name| self.onward(name), *fresh));
+    }
+
+    /// The peer that is the registered relay named `name`: one whose notice this node holds, by the name it showed
+    /// on the link (audit finding #9: never a relay on a peer's word alone). The client hashes the same name into
+    /// its handshake, so only that relay can complete it.
+    #[cfg(feature = "circuits")]
+    fn onward(&self, name: &circuit::Name) -> Option<SocketAddr> {
+        lock(&self.notices).iter().any(|notice| keys::node_name(&notice.key) == *name).then_some(())?;
+        lock(&self.who).iter().find(|(_, who)| who == name).map(|(at, _)| *at)
     }
 
     /// The peer whose key for packets has the name `name`.
@@ -922,9 +1070,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Notes that the peer at `from` holds the waiting transaction `id`, to be asked for when a proof may be
     /// checked: so one that comes when the minute's proofs are spent is fetched the next minute, not lost.
     fn wait(&self, id: [u8; 64], from: SocketAddr) {
+        if self.refuses(&id) {
+            return;
+        }
+        // One peer has a part of the places, those it was asked for and has not answered among them: it cannot
+        // fill them with transactions that do not exist (audit #15).
+        let asked = lock(&self.asked).iter().filter(|(.., peer)| *peer == from).count();
         let mut later = lock(&self.later);
-        // One peer has a part of the places: it cannot fill them with transactions that do not exist.
-        let its = later.iter().filter(|(_, peer)| *peer == from).count();
+        let its = asked + later.iter().filter(|(_, peer)| *peer == from).count();
         if later.len() < ASKED && its < ASKED / SHARE && later.iter().all(|(waits, _)| *waits != id) {
             later.push_back((id, from));
         }
@@ -961,31 +1114,33 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
-    /// Whether the packet has not been opened here before, as far back as `OPENED` packets: one caught on the
-    /// wire and sent again would be handed on again, and show its path to whoever watches where it goes.
-    fn fresh(&self, packet: &[u8]) -> bool {
-        let Some(first) = packet.first_chunk::<32>() else { return false };
+    /// Whether the packet was opened here before, as far back as `OPENED` packets: one caught on the wire and
+    /// sent again would be handed on again, and show its path to whoever watches where it goes.
+    fn seen(&self, packet: &[u8]) -> bool {
+        packet.first_chunk::<32>().is_none_or(|first| lock(&self.opened).contains(first))
+    }
+
+    /// Notes a packet that opened here, as far back as `OPENED` packets.
+    fn opened(&self, packet: &[u8]) {
+        let Some(first) = packet.first_chunk::<32>() else { return };
         let mut opened = lock(&self.opened);
-        if opened.contains(first) {
-            return false;
-        }
         opened.push_back(*first);
         if opened.len() > OPENED {
             opened.pop_front();
         }
-        true
     }
 
-    /// Counts a packet from the peer at `at`, and says whether it is within `PACKETS` for this minute.
-    fn counted(&self, at: SocketAddr) -> bool {
+    /// Counts `cost` packets against the address of the peer at `at`, and says whether it is within `PACKETS` for
+    /// this minute: by address, and kept when a link ends, so a peer that links again starts no new count (#4).
+    fn counted(&self, at: SocketAddr, cost: u32) -> bool {
         let (now, mut packets) = (now(), lock(&self.packets));
-        packets.retain(|(peer, since, _)| *peer != at || since + 60 > now);
-        if let Some((.., count)) = packets.iter_mut().find(|(peer, ..)| *peer == at) {
-            *count += 1;
+        packets.retain(|(_, since, _)| since + 60 > now);
+        if let Some((.., count)) = packets.iter_mut().find(|(ip, ..)| *ip == at.ip()) {
+            *count = count.saturating_add(cost);
             return *count <= PACKETS;
         }
-        packets.push((at, now, 1));
-        true
+        packets.push((at.ip(), now, cost));
+        cost <= PACKETS
     }
 
     /// This epoch's number from the node's secret: its part in the first leg, and the peer it hands on to.
@@ -1001,13 +1156,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let bytes = message.encode();
         let Message::Stem(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
-        if !self.budgeted(&id, from) {
+        if self.refuses(&id) || !self.budgeted(&id, from) {
             // Its sender tells all of it when it hears nothing, and it is asked for then.
             return Ok(());
         }
-        let forks = lock(&self.forks);
-        lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
-        drop(forks);
+        self.admit(*tx, nonce)?;
         let from = from.filter(|_| holds);
         let book = lock(&self.book);
         let mut next: Vec<SocketAddr> = book.dialed.iter().filter(|at| Some(**at) != from).copied().collect();
@@ -1036,16 +1189,42 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let Message::Tx(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
         lock(&self.asked).retain(|(asked, ..)| *asked != id);
+        if self.refuses(&id) {
+            return Ok(());
+        }
         if !self.budgeted(&id, Some(from)) {
             self.wait(id, from);
             return Ok(());
         }
-        let forks = lock(&self.forks);
-        lock(&self.pool).add(*tx, nonce, forks.state(), &self.proof_ok)?;
-        drop(forks);
+        self.admit(*tx, nonce)?;
         self.brought(from);
         self.send(|to| *to != from, &Message::Have(id).encode());
         Ok(())
+    }
+
+    /// Takes a transaction into the mempool, and remembers one refused after its proof was checked for `REFUSED`
+    /// seconds: a peer that sends it again, or a third that sends it on, costs no second check (audit #44).
+    fn admit(&self, tx: Tx, nonce: u64) -> Result<(), mempool::Refused> {
+        let id = tx.id();
+        let forks = lock(&self.forks);
+        let added = lock(&self.pool).add(tx, nonce, forks.state(), &self.proof_ok);
+        drop(forks);
+        if let Err(Invalid(_)) = added {
+            let mut refused = lock(&self.refused);
+            if refused.len() >= KNOWN {
+                refused.pop_front();
+            }
+            refused.push_back((id, now()));
+        }
+        added
+    }
+
+    /// Whether the transaction `id` was refused after its proof was checked, within `REFUSED` seconds.
+    fn refuses(&self, id: &[u8; 64]) -> bool {
+        let now = now();
+        let mut refused = lock(&self.refused);
+        refused.retain(|(_, when)| when + REFUSED > now);
+        refused.iter().any(|(gone, _)| gone == id)
     }
 
     /// Merges the waiting payments that pay most, at most [`MERGED`] of them and each shape twice or more, for
@@ -1057,7 +1236,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (forks, pool) = (lock(&self.forks), lock(&self.pool));
         let shielded = |tx: &&Tx| !tx.nullifiers.is_empty() && !hidden.contains(&tx.id());
         let brings = |tx: &Tx| Some((Tx::decode(&tx.encode())?, forks.state().still_admits(tx).ok()?));
-        let best: Vec<&Tx> = pool.template(tx::BLOCK, tx::PROOFS).into_iter().filter(shielded).take(MERGED).collect();
+        let best: Vec<&Tx> =
+            pool.template(tx::BLOCK, tx::PROOFS, tx::TRANSPARENT).into_iter().filter(shielded).take(MERGED).collect();
         let merges = tx::merges(&best);
         let waiting: Vec<(Tx, u64)> =
             best.into_iter().zip(merges).filter(|(_, merges)| *merges).filter_map(|(tx, _)| brings(tx)).collect();
@@ -1081,7 +1261,15 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// If the disk fails.
     pub fn merge_old(&self, merge: impl Fn(&[Paid<'_>]) -> Option<Vec<u8>>) -> io::Result<Option<usize>> {
-        let Some((height, block, of)) = lock(&self.forks).unmerged(self.old.load(Relaxed)) else { return Ok(None) };
+        let mut forks = lock(&self.forks);
+        // A reorganization below where this reached brings blocks to merge there (audit #43).
+        let from = forks.reorganized().map_or(self.old.load(Relaxed), |low| low.min(self.old.load(Relaxed)));
+        let Some((height, block, of)) = forks.unmerged(from) else {
+            // Nothing is left up to the tip: the next look starts there, not at `from` again (audit #53).
+            self.old.store(usize::try_from(forks.state().height()).unwrap_or(usize::MAX), Relaxed);
+            return Ok(None);
+        };
+        drop(forks);
         let paid: Vec<Paid<'_>> = of.iter().map(|&at| (&block.txs[at], 0)).collect();
         let bytes = merge(&paid);
         self.old.store(height + 1, Relaxed);
@@ -1175,15 +1363,19 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let room = tx::BLOCK - chain::HEADER - 12 - reported - pay(0)?.encode().len();
         let (pool, mut merged) = (lock(&self.pool), lock(&self.merged));
         let again = |tx: &Tx| Tx::decode(&tx.encode());
-        let (mut txs, mut merge): (Vec<Tx>, _) =
-            (pool.template(room, tx::PROOFS).into_iter().filter(told).filter_map(again).collect(), vec![]);
+        let (mut txs, mut merge): (Vec<Tx>, _) = (
+            pool.template(room, tx::PROOFS, tx::TRANSPARENT).into_iter().filter(told).filter_map(again).collect(),
+            vec![],
+        );
         // A merge that waits is carried if each of its payments still waits: those first, in the merge's order
         // and without their proofs, then what else fits.
         merged.take_if(|(of, _)| !of.iter().all(|tx| pool.proof(tx).is_some()));
         if let Some((of, bytes)) = merged.as_ref() {
             let taken = 64 + of.iter().map(|tx| 4 + tx.encode().len()).sum::<usize>();
             let (ids, proofs): (Vec<_>, _) = (of.iter().map(Tx::id).collect(), tx::PROOFS.saturating_sub(bytes.len()));
-            let rest = pool.template(room.saturating_sub(taken), proofs).into_iter();
+            // The merged payments' transparent parts count against the block's room for them (audit #37).
+            let transparent = tx::TRANSPARENT.saturating_sub(of.iter().map(Tx::transparent).sum());
+            let rest = pool.template(room.saturating_sub(taken), proofs, transparent).into_iter();
             let rest = rest.filter(told).filter(|tx| !ids.contains(&tx.id()));
             (txs, merge) = (of.iter().chain(rest).filter_map(again).collect(), bytes.clone());
         }
@@ -1244,8 +1436,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         drop(peers);
         lock(&self.routes).retain(|(peer, ..)| *peer != at);
-        lock(&self.packets).retain(|(peer, ..)| *peer != at);
-        lock(&self.named).retain(|(peer, _)| *peer != at);
+        #[cfg(feature = "circuits")]
+        self.unlinked(at);
         lock(&self.brought).retain(|(peer, _)| *peer != at);
         self.left(at);
         self.ways();
@@ -1320,37 +1512,23 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if !room(at, connected, &peers, &dialed) && (connected || !self.make_room(at, &peers, &dialed)) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
-        stream.set_read_timeout(Some(WAIT))?;
-        stream.set_write_timeout(Some(WAIT))?;
-        let randomness = random::<64>()?;
-        let (seal, open) = if connected {
-            link::connect(stream, *randomness)?
-        } else {
-            link::accept(stream, std::array::from_fn(|i| randomness[i]))?
-        };
-        // Each end says who it is before anything else; one whose name was given with its place must be that one.
-        let (mut seal, mut open) = (seal, open);
-        say(&self.identity, &mut seal, stream)?;
-        let pinned = lock(&self.pins).iter().find(|(pinned, _)| *pinned == at).map(|(_, name)| *name);
-        if let Some(name) = pinned.filter(|_| connected) {
-            let said = open.receive(stream)?;
-            if shown(&said, &seal) != Some(name) {
-                return Err(ErrorKind::PermissionDenied.into());
-            }
-            if let Some(Message::Am(_, _, protocol)) = Message::decode(&said)
-                && self.versioned(at, name, protocol)?
-            {
-                seal.pad();
-                if protocol >= peer::STEPS {
-                    seal.steps();
-                }
-            }
-            lock(&self.who).push((at, name));
+        // Handshakes with peers that came are few at once, each within `WAIT` as a whole (audit #6).
+        if !connected && self.meeting.fetch_add(1, Relaxed) >= MEETING {
+            self.meeting.fetch_sub(1, Relaxed);
+            return Err(ErrorKind::ConnectionRefused.into());
         }
+        let shaken = self.shake(stream, at, connected);
+        if !connected {
+            self.meeting.fetch_sub(1, Relaxed);
+        }
+        let (seal, open) = shaken?;
         stream.set_read_timeout(Some(SILENT))?;
         let (peer, ask) = Peer::new(&lock(&self.forks));
         let mut peers = lock(&self.peers);
-        if peers.len() >= PEERS {
+        // Many handshakes from one part of the network pass the check before them at once: it is made again
+        // here, where they are counted one by one (audit #5).
+        let listed: Vec<SocketAddr> = peers.iter().map(|(at, ..)| *at).collect();
+        if peers.len() >= PEERS || !connected && !room(at, false, &listed, &dialed) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
         // What is sent to it from here on must be taken soon: a peer that reads nothing is dropped.
@@ -1381,6 +1559,41 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok((peer, open))
     }
 
+    /// The key exchange and who each end is, all within `WAIT` from its start, however slowly the peer sends.
+    fn shake(&self, stream: &mut TcpStream, at: SocketAddr, connected: bool) -> io::Result<(Seal, Open)> {
+        // Every message is padded to 512 bytes or more, so Nagle's algorithm saves few packets: it holds the second
+        // of two messages for the first's acknowledgement, a round trip more for each circuit handshake, block or
+        // reply that takes several (docs/network.md, section 16).
+        stream.set_nodelay(true)?;
+        stream.set_write_timeout(Some(WAIT))?;
+        let mut until = Until(&*stream, std::time::Instant::now() + WAIT);
+        let randomness = random::<64>()?;
+        let (mut seal, mut open) = if connected {
+            link::connect(&mut until, *randomness)?
+        } else {
+            link::accept(&mut until, std::array::from_fn(|i| randomness[i]))?
+        };
+        // Each end says who it is before anything else; one whose name was given with its place must be that one.
+        say(&self.identity, &mut seal, &mut until)?;
+        let pinned = lock(&self.pins).iter().find(|(pinned, _)| *pinned == at).map(|(_, name)| *name);
+        if let Some(name) = pinned.filter(|_| connected) {
+            let said = open.receive(&mut until)?;
+            if shown(&said, &seal) != Some(name) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            if let Some(Message::Am(_, _, protocol)) = Message::decode(&said)
+                && self.versioned(at, name, protocol)?
+            {
+                seal.pad();
+                if protocol >= peer::STEPS {
+                    seal.steps();
+                }
+            }
+            lock(&self.who).push((at, name));
+        }
+        Ok((seal, open))
+    }
+
     /// A peer at `at` says it takes connections at `place` and is the node numbered `id` for its run: kept, unless
     /// it is this node, or a node linked already, whose second link is refused.
     fn at(&self, at: SocketAddr, place: SocketAddr, id: u64) -> io::Result<()> {
@@ -1404,6 +1617,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if id > self.id && book.linked.iter().any(stands) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
+        // One entry for each peer's own place: a peer that says `At` again and again does not grow the list (#16).
+        book.linked.retain(|(peer, linked, _)| *peer != at || *linked == at);
         book.linked.push((at, place, Some(id)));
         drop(book);
         self.learn(&[place], at);
@@ -1414,15 +1629,24 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// A transaction goes to the mempool instead, and its sender is dropped only for what no honest node sends:
     /// no stamp, a proof that does not check or a signature that is not its owner's.
     fn heard(&self, at: SocketAddr, peer: &mut Peer, open: &mut Open, stream: &mut TcpStream) -> io::Result<()> {
-        let message = Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)?;
-        if let Message::Tip(header) = &message {
+        let bytes = open.receive(stream)?;
+        let message = Message::decode(&bytes).ok_or(ErrorKind::InvalidData)?;
+        // A height a peer claims is shown as how far behind this node is: only a pinned peer's, since any peer can
+        // claim one (audit #17).
+        if let Message::Tip(header) = &message
+            && lock(&self.pins).iter().any(|(pinned, _)| *pinned == at)
+        {
             self.best.fetch_max(header.height, Relaxed);
         }
-        if let Message::Am(key, _, protocol) = &message
+        // Its protocol is believed once the signature over the link's name is its key's (audit #17).
+        let link = matches!(message, Message::Am(..))
+            .then(|| lock(&self.peers).iter().find(|(peer, _)| *peer == at).map(|(_, link)| Arc::clone(link)))
+            .flatten();
+        if let (Message::Am(key, _, protocol), Some(link)) = (&message, link)
+            && shown(&bytes, &lock(&link).0) == Some(keys::node_name(key))
             && self.versioned(at, keys::node_name(key), *protocol)?
-            && let Some((_, link)) = lock(&self.peers).iter().find(|(peer, _)| *peer == at)
         {
-            let seal = &mut lock(link).0;
+            let seal = &mut lock(&link).0;
             seal.pad();
             if *protocol >= peer::STEPS {
                 seal.steps();
@@ -1470,16 +1694,18 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 return Ok(());
             }
             Message::GetTx(id) => {
-                let held = lock(&self.pool).held(&id);
-                if let Some((tx, nonce)) = held {
-                    self.send(|to| *to == at, &Message::Tx(Box::new(tx), nonce).encode());
-                }
+                self.handed(id, at);
                 return Ok(());
             }
             Message::At(..) if self.tor.is_some() => return Ok(()),
             Message::At(port, id) => return self.at(at, SocketAddr::new(at.ip(), port), id),
             Message::Peers(named) => {
                 self.learn(&named, at);
+                return Ok(());
+            }
+            #[cfg(feature = "circuits")]
+            Message::Cell(cell) => {
+                self.celled(at, &cell);
                 return Ok(());
             }
             _ => {}
@@ -1505,6 +1731,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             self.send(|to| *to != at, &tip.encode());
         }
         Ok(())
+    }
+
+    /// Sends the peer at `at` the transaction `id` it asked for, if held and past its first leg: who answers for one
+    /// still on it would show who handed it on (audit #8).
+    fn handed(&self, id: [u8; 64], at: SocketAddr) {
+        let stemming = lock(&self.stem).iter().any(|(stemmed, _)| *stemmed == id);
+        let held = lock(&self.pool).held(&id).filter(|_| !stemming);
+        if let Some((tx, nonce)) = held {
+            self.send(|to| *to == at, &Message::Tx(Box::new(tx), nonce).encode());
+        }
     }
 
     /// Whether a block's transaction has a proof that holds: one checked when the transaction was taken into the
@@ -1563,7 +1799,16 @@ pub fn name(dir: &Path) -> io::Result<String> {
 pub fn identity(dir: &Path) -> io::Result<keys::Identity> {
     let seed = dir.join("identity");
     if !seed.exists() {
-        std::fs::write(&seed, *random::<32>()?)?;
+        // Readable by its owner alone, and whole or not there: a crash leaves no short seed (audit #58, #60).
+        let new = dir.join("identity.new");
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&new)?;
+        std::io::Write::write_all(&mut file, &*random::<32>()?)?;
+        file.sync_all()?;
+        std::fs::rename(&new, &seed)?;
     }
     let seed = Zeroizing::new(<[u8; 32]>::try_from(std::fs::read(&seed)?).map_err(|_| ErrorKind::InvalidData)?);
     Ok(keys::Identity::new(*seed))
@@ -1587,7 +1832,7 @@ pub fn met(stream: &mut TcpStream, identity: &keys::Identity, connected: bool) -
 }
 
 /// Says who this end of a link is: its identity key and that key's signature over the link's name.
-fn say(identity: &keys::Identity, seal: &mut Seal, stream: &mut TcpStream) -> io::Result<()> {
+fn say(identity: &keys::Identity, seal: &mut Seal, stream: &mut impl io::Write) -> io::Result<()> {
     let signature = identity.sign(seal.name(), *random()?);
     seal.send(stream, &Message::Am(Box::new(*identity.key()), Box::new(signature), peer::PROTOCOL).encode())
 }
@@ -1631,6 +1876,31 @@ fn pick(free: &[SocketAddr], peers: &[SocketAddr], lot: u64) -> Option<SocketAdd
         free.iter().filter(|at| peers.iter().all(|peer| group(peer) != group(at))).copied().collect();
     let of = if far.is_empty() { free } else { &far[..] };
     of.get(usize::try_from(lot % u64::try_from(of.len().max(1)).unwrap_or(1)).unwrap_or(0)).copied()
+}
+
+/// A stream read against one deadline: its read timeout is set to the time left before each read, so a peer that
+/// sends a byte at a time keeps no handshake past it.
+struct Until<'a>(&'a TcpStream, std::time::Instant);
+
+impl io::Read for Until<'_> {
+    fn read(&mut self, bytes: &mut [u8]) -> io::Result<usize> {
+        let left = self.1.saturating_duration_since(std::time::Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.0.set_read_timeout(Some(left))?;
+        io::Read::read(&mut self.0, bytes)
+    }
+}
+
+impl io::Write for Until<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        io::Write::write(&mut self.0, bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        io::Write::flush(&mut self.0)
+    }
 }
 
 /// A lock, whether or not a thread died holding it: what it guards is changed only by calls that leave it whole.
@@ -1687,6 +1957,15 @@ fn public(ip: std::net::IpAddr) -> bool {
     }
 }
 
+/// Whether another relay's notice already names `notice`'s key for packets. Only its holder can open what is sealed
+/// to it, and packets are handed on by that key: a relay naming another's would pass its checks on the other's
+/// answers, or, once its notice came first, take the other's packets and drop them. The first to name a key keeps
+/// it; a relay's key is new each time it starts, so a copy comes after the notice it copies.
+fn claimed(notices: &[Notice], notice: &Notice) -> bool {
+    let name = keys::node_name(&notice.key);
+    notices.iter().any(|n| n.route == notice.route && keys::node_name(&n.key) != name)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1707,10 +1986,20 @@ mod tests {
 
     /// The same, checking the proofs of the transactions it is sent with `proof_ok`.
     fn checking(name: &str, blocks: &[Block], proof_ok: ProofOk) -> (Arc<Test>, SocketAddr) {
+        made(name, blocks, proof_ok, |node| node)
+    }
+
+    /// The same, as `make` makes it from the node opened.
+    fn made(
+        name: &str,
+        blocks: &[Block],
+        proof_ok: ProofOk,
+        make: impl FnOnce(Test) -> Test,
+    ) -> (Arc<Test>, SocketAddr) {
         let dir = std::env::temp_dir().join(format!("coin-node-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let work: Work = |_, _| [0; 32];
-        let node = Arc::new(Node::open(&dir, false, work, proof_ok).unwrap());
+        let node = Arc::new(make(Node::open(&dir, false, work, proof_ok).unwrap()));
         for b in blocks {
             lock(&node.forks).add(b, |_, _| [0; 32], now(), |_| true).unwrap();
         }
@@ -1813,6 +2102,25 @@ mod tests {
     }
 
     #[test]
+    fn a_peer_that_joined_is_told_of_by_name_and_cannot_say_the_node_is_out_of_date() {
+        let (a, at) = node("named", &mine(1));
+        let mut stream = TcpStream::connect(at).unwrap();
+        let (mut seal, _open) = link::connect(&mut stream, [7; 64]).unwrap();
+        let me = keys::Identity::new([5; 32]);
+        let signature = me.sign(seal.name(), [1; 32]);
+        let am = |signature| Message::Am(Box::new(*me.key()), Box::new(signature), u32::MAX).encode();
+        // A false signature is not believed.
+        seal.send(&mut stream, &am([0; keys::T_SIGNATURE])).unwrap();
+        thread::sleep(Duration::from_millis(300));
+        assert_eq!(lock(&a.odd).1, []);
+        seal.send(&mut stream, &am(signature)).unwrap();
+        until(|| !lock(&a.odd).1.is_empty());
+        let told = a.other_protocols();
+        assert_eq!(told, [(format!("named {}", hex(&keys::node_name(me.key())[..4])), u32::MAX)], "not its place");
+        assert!(!a.outdated(), "only a pinned peer says the node is out of date");
+    }
+
+    #[test]
     fn a_peer_on_the_internet_cannot_send_a_node_knocking_inside_private_networks() {
         let place = |text: &str| text.parse::<SocketAddr>().unwrap();
         let (outside, inside) = (place("5.180.151.214:18445"), place("192.168.1.20:18445"));
@@ -1885,10 +2193,17 @@ mod tests {
         let (listener, listening) = (TcpListener::bind("127.0.0.1:0").unwrap(), a.clone());
         let a_at = listener.local_addr().unwrap();
         thread::spawn(move || listening.listen(&listener));
-        // Two peers that only listen: one the node joins, one that joins the node. Each notes what it hears.
-        let hears = |mut stream: TcpStream, mut open: Open| {
+        // Two peers that only listen: one the node joins, one that joins the node. Each notes what it hears, and
+        // says nothing but `Quiet`, as a node does, so it is not dropped as silent however slow the test runs.
+        let hears = |mut stream: TcpStream, mut seal: Seal, mut open: Open| {
             let heard = Arc::new(Mutex::new(vec![]));
             let notes = heard.clone();
+            let mut out = stream.try_clone().unwrap();
+            thread::spawn(move || {
+                while seal.send(&mut out, &Message::Quiet.encode()).is_ok() {
+                    thread::sleep(QUIET);
+                }
+            });
             thread::spawn(move || {
                 while let Ok(bytes) = open.receive(&mut stream) {
                     lock(&notes).push(bytes);
@@ -1900,12 +2215,29 @@ mod tests {
         let (joining, to) = (a.clone(), chosen.local_addr().unwrap().to_string());
         thread::spawn(move || joining.connect(&to));
         let mut stream = chosen.accept().unwrap().0;
-        let (_seal, open) = link::accept(&mut stream, [3; 32]).unwrap();
-        let chosen = hears(stream, open);
+        let (seal, open) = link::accept(&mut stream, [3; 32]).unwrap();
+        let chosen = hears(stream, seal, open);
         let mut stream = TcpStream::connect(a_at).unwrap();
-        let (_sealed, open) = link::connect(&mut stream, [7; 64]).unwrap();
-        let joined = hears(stream, open);
-        until(|| lock(&a.peers).len() == 2 && lock(&a.book).dialed.len() == 1);
+        let (seal, open) = link::connect(&mut stream, [7; 64]).unwrap();
+        let joined = hears(stream, seal, open);
+        // As `until`, but a wait that runs out says which it was and what the node and its peers had then.
+        let state = || {
+            let count = |by: &Mutex<Vec<Vec<u8>>>| lock(by).iter().filter_map(|bytes| Message::decode(bytes)).count();
+            let (peers, dialed, stemmed) = (lock(&a.peers).len(), lock(&a.book).dialed.len(), lock(&a.stem).len());
+            format!(
+                "peers {peers}, dialed {dialed}, stemmed {stemmed}, heard {} and {}",
+                count(&chosen),
+                count(&joined)
+            )
+        };
+        let wait = |what: &str, done: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !done() {
+                assert!(start.elapsed() < Duration::from_secs(30), "waiting for {what}: {}", state());
+                thread::sleep(Duration::from_millis(10));
+            }
+        };
+        wait("both peers", &|| lock(&a.peers).len() == 2 && lock(&a.book).dialed.len() == 1);
         let tx = payment(&a);
         let (id, nonce) = (tx.id(), mempool::stamp(&tx));
         let got = |by: &Mutex<Vec<Vec<u8>>>, kind: fn(&Message) -> bool| {
@@ -1915,10 +2247,10 @@ mod tests {
         let have: fn(&Message) -> bool = |message| matches!(message, Message::Have(_));
         a.submit(tx, nonce).unwrap();
         // The peer the node chose is handed it; the peer that joined is told nothing.
-        until(|| got(&chosen, stem));
+        wait("the stem", &|| got(&chosen, stem));
         assert!(!got(&joined, have) && !got(&joined, stem) && !got(&chosen, have));
         // The chosen peer tells no one, so the node tells all itself.
-        until(|| got(&joined, have) && got(&chosen, have));
+        wait("the fluff", &|| got(&joined, have) && got(&chosen, have));
         assert!(lock(&a.stem).is_empty() && lock(&a.pool).held(&id).is_some());
     }
 
@@ -2036,10 +2368,308 @@ mod tests {
             a.budgeted(&id, None) && c.budgeted(&tx.id(), Some(came)),
             "its own, and one held, are not counted out"
         );
-        // A packet is opened once.
-        assert!(a.fresh(&[1; 40]) && !a.fresh(&[1; 40]) && a.fresh(&[2; 40]));
-        // A peer's packets are opened up to a count a minute, and no further.
-        assert!((0..PACKETS).all(|_| a.counted(peer)) && !a.counted(peer));
+        // A packet is opened once; one that never opened is no mark.
+        a.opened(&[1; 40]);
+        assert!(a.seen(&[1; 40]) && !a.seen(&[2; 40]) && a.seen(&[3; 8]));
+        // A peer's packets are opened up to a count a minute, and no further, whatever its port.
+        assert!((0..PACKETS).all(|_| a.counted(peer, 1)) && !a.counted(peer, 1));
+        assert!(!a.counted(SocketAddr::new(peer.ip(), peer.port() + 1), 1), "a new link starts no new count");
+        // A refused transaction from a packet costs `SPOILED`.
+        let other: SocketAddr = "10.0.0.9:1".parse().unwrap();
+        assert!((0..PACKETS / SPOILED).all(|_| a.counted(other, SPOILED)) && !a.counted(other, 1));
+    }
+
+    /// A notice for `node` as a relay, held by `by` as if the chain stood behind it: its keys and nothing else true.
+    #[cfg(feature = "circuits")]
+    fn noticed(by: &Test, node: &Test, place: SocketAddr) {
+        let key = Box::new(*node.identity.key());
+        let (route, signature) = (node.route.public(), Box::new([0; peer::AM_SIGNATURE]));
+        let notice = Notice { key, bond: ([0; 64], 0), place, hub: 0, route, time: now(), signature };
+        lock(&by.notices).push(notice);
+    }
+
+    /// A client's end of a circuit, over its link to the first node.
+    #[cfg(feature = "circuits")]
+    struct Client {
+        circuit: circuit::Circuit,
+        number: u32,
+        seal: Seal,
+        open: Open,
+        stream: TcpStream,
+    }
+
+    #[cfg(feature = "circuits")]
+    impl Client {
+        /// A client of the node at `at`, its circuits numbered from `number`.
+        fn of(at: SocketAddr, number: u32) -> Self {
+            let mut stream = TcpStream::connect(at).unwrap();
+            let (seal, open) = link::connect(&mut stream, [7; 64]).unwrap();
+            Client { circuit: circuit::Circuit::default(), number, seal, open, stream }
+        }
+
+        fn send(&mut self, command: circuit::Command, body: Box<[u8; circuit::BODY]>) {
+            let cell = circuit::Cell { circuit: self.number, command, body };
+            self.seal.send(&mut self.stream, &Message::Cell(Box::new(cell.encode())).encode()).unwrap();
+        }
+
+        fn cells(&mut self, count: usize) -> Vec<circuit::Cell> {
+            let mut got = vec![];
+            while got.len() < count {
+                if let Some(Message::Cell(cell)) = Message::decode(&self.open.receive(&mut self.stream).unwrap()) {
+                    got.push(circuit::Cell::decode(&cell[..]).unwrap());
+                }
+            }
+            got
+        }
+
+        /// Builds a new circuit through `path`: the first by Create, each after by Extend inside the circuit.
+        fn build(&mut self, path: &[&Test]) {
+            use circuit::Command;
+            use circuit::message::{Gather, Kind};
+            (self.circuit, self.number) = (circuit::Circuit::default(), self.number + 1);
+            let name = |node: &Test| keys::node_name(node.identity.key());
+            let (pending, half) = circuit::create(&name(path[0]), &path[0].route.public(), || [11; 32]).unwrap();
+            for part in circuit::parts(&half[..]) {
+                self.send(Command::Create, part);
+            }
+            let reply: Vec<u8> =
+                self.cells(2).iter().flat_map(|cell| cell.body.to_vec()).take(circuit::REPLY).collect();
+            self.circuit.push(pending.finish(&reply.try_into().unwrap()).unwrap());
+            for (at, next) in path[1..].iter().enumerate() {
+                let (pending, bodies) = self.circuit.extend(&name(next), &next.route.public(), || [12; 32]).unwrap();
+                for body in bodies {
+                    self.send(Command::Relay, body);
+                }
+                let mut gather = Gather::default();
+                let mut extended = None;
+                for cell in self.cells(2) {
+                    let mut body = cell.body;
+                    assert_eq!(self.circuit.open(&mut body), Some(at), "the answer comes from the hop extended from");
+                    extended = gather.take(&body).unwrap();
+                }
+                let extended = extended.unwrap();
+                assert_eq!(extended.kind, Kind::Extended);
+                self.circuit.push(pending.finish(&extended.data.try_into().unwrap()).unwrap());
+            }
+        }
+
+        /// Sends the circuit's last hop a message of `kind`.
+        fn last(&mut self, kind: circuit::message::Kind) {
+            let message = circuit::message::Message { kind, stream: 1, data: b"x".to_vec() };
+            let mut body = message.bodies().unwrap().remove(0);
+            self.circuit.seal(self.circuit.len() - 1, &mut body);
+            self.send(circuit::Command::Relay, body);
+        }
+    }
+
+    /// Three nodes linked one after another, each knowing the next as a relay, and where the first listens.
+    #[cfg(feature = "circuits")]
+    fn three(name: &str) -> ([Arc<Test>; 3], SocketAddr) {
+        three_to(name, vec![])
+    }
+
+    /// The same, the third opening streams to `exits`.
+    #[cfg(feature = "circuits")]
+    fn three_to(name: &str, exits: Vec<SocketAddr>) -> ([Arc<Test>; 3], SocketAddr) {
+        let blocks = mine(2);
+        let ((a, a_at), (b, b_at), (c, c_at)) = (
+            node(&format!("{name}-a"), &blocks),
+            node(&format!("{name}-b"), &blocks),
+            made(&format!("{name}-c"), &blocks, |_| true, |node| node.exits(exits)),
+        );
+        joined(&b, a_at, &b, 2);
+        joined(&c, b_at, &c, 2);
+        // Each relay knows the next by its notice, and the next by the name it showed on the link.
+        noticed(&a, &b, b_at);
+        noticed(&b, &c, c_at);
+        until(|| lock(&a.who).len() == 1 && lock(&b.who).len() == 2);
+        ([a, b, c], a_at)
+    }
+
+    #[test]
+    #[cfg(feature = "circuits")]
+    fn a_client_builds_a_circuit_through_three_nodes_and_each_passes_on_what_it_cannot_read() {
+        let (nodes, at) = three("cells");
+        let mut client = Client::of(at, 9);
+        client.build(&[&nodes[0], &nodes[1], &nodes[2]]);
+        assert!(nodes.iter().all(|node| lock(&node.circuits).len() == 1));
+        // What a client may not say to the third ends the circuit at every node.
+        client.last(circuit::message::Kind::Connected);
+        assert_eq!(client.cells(1)[0].command, circuit::Command::Destroy);
+        until(|| nodes.iter().all(|node| lock(&node.circuits).is_empty()));
+    }
+
+    #[test]
+    #[cfg(feature = "circuits")]
+    fn a_stream_through_three_nodes_reaches_a_listed_place_and_no_other() {
+        use circuit::client::{Client, Event};
+        // A place that sends back what it is sent.
+        let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let place = echo.local_addr().unwrap();
+        thread::spawn(move || {
+            for mut stream in echo.incoming().flatten() {
+                thread::spawn(move || std::io::copy(&mut stream.try_clone().unwrap(), &mut stream));
+            }
+        });
+        let (nodes, at) = three_to("stream", vec![place]);
+        let mut link = TcpStream::connect(at).unwrap();
+        let (mut seal, mut open) = link::connect(&mut link, [7; 64]).unwrap();
+        let mut post = |cells: Vec<circuit::Cell>, link: &mut TcpStream| {
+            for cell in cells {
+                seal.send(link, &Message::Cell(Box::new(cell.encode())).encode()).unwrap();
+            }
+        };
+        let mut next = |link: &mut TcpStream| loop {
+            if let Some(Message::Cell(cell)) = Message::decode(&open.receive(link).unwrap()) {
+                return circuit::Cell::decode(&cell[..]).unwrap();
+            }
+        };
+        let name = |node: &Test| keys::node_name(node.identity.key());
+        let (mut client, cells) = Client::create(1, &name(&nodes[0]), &nodes[0].route.public(), || [11; 32]).unwrap();
+        post(cells, &mut link);
+        // Takes cells until an event comes, answering as the client must.
+        let mut event = |client: &mut Client,
+                         link: &mut TcpStream,
+                         post: &mut dyn FnMut(Vec<circuit::Cell>, &mut TcpStream)| loop {
+            let (out, events) = client.take(&next(link));
+            post(out, link);
+            if let Some(event) = events.into_iter().next() {
+                return event;
+            }
+        };
+        assert_eq!(event(&mut client, &mut link, &mut post), Event::Built);
+        for node in &nodes[1..] {
+            let cells = client.extend(&name(node), &node.route.public(), || [12; 32]).unwrap();
+            post(cells, &mut link);
+            assert_eq!(event(&mut client, &mut link, &mut post), Event::Built);
+        }
+        // A place the third does not list: the stream ends at once.
+        let (refused, cells) = client.begin(b"127.0.0.1:9").unwrap();
+        post(cells, &mut link);
+        assert_eq!(event(&mut client, &mut link, &mut post), Event::End(refused));
+        let (stream, cells) = client.begin(place.to_string().as_bytes()).unwrap();
+        post(cells, &mut link);
+        assert_eq!(event(&mut client, &mut link, &mut post), Event::Connected(stream));
+        // More than both windows' worth each way: it goes only as the Sendmes come.
+        let data: Vec<u8> = (0..1_000_000u32).map(|i| u8::try_from(i % 251).unwrap()).collect();
+        let (mut sent, mut back) = (0, vec![]);
+        while back.len() < data.len() {
+            if sent < data.len() && client.room(stream) > 0 {
+                let (cells, count) = client.send(stream, &data[sent..], || [6; 32]);
+                post(cells, &mut link);
+                sent += count;
+                continue;
+            }
+            if let Event::Data(_, bytes) = event(&mut client, &mut link, &mut post) {
+                back.extend(bytes);
+                let sendmes = client.handed(stream, 1);
+                post(sendmes, &mut link);
+            }
+        }
+        assert!(back == data, "what came back is what was sent");
+        let cells = client.end(stream);
+        post(cells, &mut link);
+        until(|| lock(&nodes[2].exits.writers).is_empty());
+    }
+
+    /// Measures circuits through three nodes in one process (`docs/network.md`, "Speed"): the time to build one, a
+    /// cell's round trip, and the cells a second one client's circuit carries. `cargo test --release --features
+    /// circuits -p node circuits_measured -- --ignored --nocapture`.
+    #[test]
+    #[cfg(feature = "circuits")]
+    #[ignore = "a measurement, not a check"]
+    fn circuits_measured() {
+        let (nodes, at) = three("speed");
+        let path: [&Test; 3] = [&nodes[0], &nodes[1], &nodes[2]];
+        let mut client = Client::of(at, 100);
+        let mut builds = vec![];
+        let mut trips = vec![];
+        for _ in 0..50 {
+            let start = Instant::now();
+            client.build(&path);
+            builds.push(start.elapsed().as_secs_f64() * 1e3);
+            // A body the third cannot take: the Destroy that comes back is one round trip through all three.
+            let start = Instant::now();
+            client.last(circuit::message::Kind::Connected);
+            assert_eq!(client.cells(1)[0].command, circuit::Command::Destroy);
+            trips.push(start.elapsed().as_secs_f64() * 1e3);
+        }
+        let median = |times: &mut Vec<f64>| {
+            times.sort_by(f64::total_cmp);
+            times[times.len() / 2]
+        };
+        println!(
+            "build three hops: median {:.2} ms; round trip of a cell: median {:.3} ms",
+            median(&mut builds),
+            median(&mut trips)
+        );
+        // Cells through a whole circuit as fast as one client sends them: each counted at the third.
+        client.build(&path);
+        let (before, count) = (lock(&nodes[2].circuits).taken(), 50_000u32);
+        let drop = circuit::message::Message { kind: circuit::message::Kind::Drop, stream: 0, data: vec![] };
+        let start = Instant::now();
+        for _ in 0..count {
+            let mut body = drop.bodies().unwrap().remove(0);
+            client.circuit.seal(2, &mut body);
+            client.send(circuit::Command::Relay, body);
+        }
+        until(|| lock(&nodes[2].circuits).taken() >= before + u64::from(count));
+        let seconds = start.elapsed().as_secs_f64();
+        println!(
+            "{count} cells through three nodes in {seconds:.2} s: {:.0} cells/s, {:.1} MB/s of bodies",
+            f64::from(count) / seconds,
+            f64::from(count) * f64::from(u32::try_from(circuit::BODY).unwrap()) / seconds / 1e6
+        );
+        // One link alone: Pad cells, which the first node counts and drops, so no layer is taken off.
+        let before = lock(&nodes[0].circuits).taken();
+        let start = Instant::now();
+        for _ in 0..count {
+            client.send(circuit::Command::Pad, Box::new([0; circuit::BODY]));
+        }
+        until(|| lock(&nodes[0].circuits).taken() >= before + u64::from(count));
+        let seconds = start.elapsed().as_secs_f64();
+        println!("{count} cells over one link in {seconds:.2} s: {:.0} cells/s", f64::from(count) / seconds);
+    }
+
+    /// Measures many circuits through the same three nodes (`docs/network.md`, "Speed"): the time to build 100 and then
+    /// 900 more, 1,000 in all, as many as one link may hold, and the cells a second when one client's cells go round all of them. `cargo test --release
+    /// --features circuits -p node many_circuits_measured -- --ignored --nocapture`.
+    #[test]
+    #[cfg(feature = "circuits")]
+    #[ignore = "a measurement, not a check"]
+    fn many_circuits_measured() {
+        let (nodes, at) = three("many");
+        let path: [&Test; 3] = [&nodes[0], &nodes[1], &nodes[2]];
+        let mut client = Client::of(at, 100);
+        let mut built = vec![];
+        for count in [100, 900] {
+            let start = Instant::now();
+            for _ in 0..count {
+                client.build(&path);
+                built.push((client.number, std::mem::take(&mut client.circuit)));
+            }
+            let seconds = start.elapsed().as_secs_f64();
+            assert!(nodes.iter().all(|node| lock(&node.circuits).len() == built.len()));
+            let (before, cells) = (lock(&nodes[2].circuits).taken(), 50_000u32);
+            let drop = circuit::message::Message { kind: circuit::message::Kind::Drop, stream: 0, data: vec![] };
+            let start = Instant::now();
+            for at in 0..usize::try_from(cells).unwrap() {
+                let (number, circuit) = &mut built[at % count];
+                let mut body = drop.bodies().unwrap().remove(0);
+                circuit.seal(2, &mut body);
+                client.number = *number;
+                client.send(circuit::Command::Relay, body);
+            }
+            until(|| lock(&nodes[2].circuits).taken() >= before + u64::from(cells));
+            let sent = start.elapsed().as_secs_f64();
+            println!(
+                "{count} circuits more, {} held: built in {seconds:.2} s ({:.2} ms each); {cells} cells round them \
+                 in {sent:.2} s: {:.0} cells/s",
+                built.len(),
+                seconds * 1e3 / f64::from(u32::try_from(count).unwrap()),
+                f64::from(cells) / sent
+            );
+        }
     }
 
     #[test]
@@ -2070,7 +2700,7 @@ mod tests {
         let nonce = mempool::stamp(&tx);
         assert_eq!(a.submit(Tx::decode(&tx.encode()).unwrap(), nonce.wrapping_add(1)), Err(Stamp));
         assert_eq!(a.submit(tx, nonce), Ok(()));
-        let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK, tx::PROOFS).len();
+        let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK, tx::PROOFS, tx::TRANSPARENT).len();
         until(|| waiting(&b) == 1);
         // Handed it on its first leg, or told of it and asking once: as the node's part this epoch has it.
         assert!(lock(&a.asked).is_empty() && lock(&b.asked).len() <= 1);
@@ -2122,7 +2752,7 @@ mod tests {
             let pruned: Vec<bool> = block.txs.iter().map(Tx::pruned).collect();
             assert_eq!((pruned, &block.merge), (vec![true; 3], &vec![3; 100]), "a peer takes it whole");
         }
-        assert_eq!(lock(&b.pool).template(tx::BLOCK, tx::PROOFS).len(), 0, "and they wait no more");
+        assert_eq!(lock(&b.pool).template(tx::BLOCK, tx::PROOFS, tx::TRANSPARENT).len(), 0, "and they wait no more");
         // Two more are mined with their proofs, and merged once the block is old: the same block, held by its
         // merge from then on.
         for with in 4..=5 {
@@ -2171,7 +2801,7 @@ mod tests {
         // Stamped before the link is made: a stamp can take longer than a test's node waits for a silent peer.
         let nonce = mempool::stamp(&tx);
         link(a_at).stamped(tx, nonce, [8; 32]).unwrap();
-        until(|| lock(&b.pool).template(tx::BLOCK, tx::PROOFS).len() == 1 && lock(&b.stem).is_empty());
+        until(|| lock(&b.pool).template(tx::BLOCK, tx::PROOFS, tx::TRANSPARENT).len() == 1 && lock(&b.stem).is_empty());
         assert!(b.mine(&MINER, 1, &b.work).unwrap());
 
         let (mut theirs, mut paid) = (link(b_at), Ledger::new(Viewer::new(&[6; 32], 1)));
@@ -2240,7 +2870,7 @@ mod tests {
         let bytes: usize = stamped.iter().map(|(tx, _)| tx.encode().len()).sum();
         eprintln!("FULL {count} payments, {bytes} bytes, stamped in {:?}", time.elapsed());
 
-        let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK, tx::PROOFS).len();
+        let waiting = |node: &Test| lock(&node.pool).template(tx::BLOCK, tx::PROOFS, tx::TRANSPARENT).len();
         let wait = |what: &str, done: &dyn Fn() -> bool| {
             let time = Instant::now();
             while !done() {
@@ -2409,7 +3039,7 @@ mod tests {
         assert!(!node.solved(&commitment, &monero([1; 32]), [6; 32], vec![]).unwrap(), "another commitment");
         assert!(node.solved(&commitment, &monero(commitment), [6; 32], vec![]).unwrap());
         let forks = node.forks.lock().unwrap();
-        let tip = forks.header(&forks.state().tip()).unwrap();
+        let tip = forks.full(&forks.state().tip()).unwrap();
         assert!(tip.height == 2 && !tip.aux.is_empty());
         drop(forks);
         assert!(!node.solved(&commitment, &monero(commitment), [6; 32], vec![]).unwrap(), "a job is taken once");
@@ -2492,6 +3122,24 @@ mod tests {
         until(|| lock(&node.peers).is_empty());
         thread::sleep(Duration::from_millis(300));
         assert_eq!(lock(&node.notices).len(), 1);
+    }
+
+    #[test]
+    fn a_notice_naming_another_relays_key_for_packets_is_refused() {
+        let (a, b) = (node("first", &[]).0, node("copier", &[]).0);
+        let notice = |node: &Test, route| Notice {
+            key: Box::new(*node.identity.key()),
+            bond: ([0; 64], 0),
+            place: "127.0.0.1:1".parse().unwrap(),
+            hub: 0,
+            route,
+            time: now(),
+            signature: Box::new([0; peer::AM_SIGNATURE]),
+        };
+        let held = [notice(&a, a.route.public())];
+        assert!(claimed(&held, &notice(&b, a.route.public())), "the other's key");
+        assert!(!claimed(&held, &notice(&a, a.route.public())), "its own again");
+        assert!(!claimed(&held, &notice(&b, b.route.public())), "a key of its own");
     }
 
     #[test]

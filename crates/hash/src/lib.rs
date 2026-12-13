@@ -90,6 +90,10 @@ pub enum Tag {
     Lot,
     /// A relay's report on the relays it checked, as its lasting key signs it.
     Report,
+    /// The keys of a circuit's hop, from its handshake (`crates/circuit`).
+    Circuit,
+    /// The rounds of a cell's layer and the key that follows each cell (`crates/circuit`).
+    Cell,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -343,6 +347,8 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::RelayPay => b"relay_pay",
         Tag::Lot      => b"lot",
         Tag::Report   => b"report",
+        Tag::Circuit  => b"circuit",
+        Tag::Cell     => b"cell",
     }
 }
 

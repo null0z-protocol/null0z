@@ -7,8 +7,9 @@
 //! - `wallet lock` prints the words sealed under a passphrase, to keep on a disk in their place: it reads the
 //!   passphrase on the first line and the words after it. Every command that reads the words takes a
 //!   passphrase line and that sealed text instead.
-//! - `wallet address <index>` prints that address as text, and `wallet public-address <index>` that transparent
-//!   address.
+//! - `wallet address <index>` prints that address as text, `wallet public-address <index>` that transparent
+//!   address, and `wallet unified-address <index>` both in one (`tx::address::u_text`), which `pay` reads as its
+//!   shielded receiver.
 //! - `wallet balance <store> <node>` follows the chain of the node at that network address and prints what the
 //!   wallet holds.
 //! - `wallet received <store> <node>` lists the notes it holds, each with its place in the tree.
@@ -17,8 +18,9 @@
 //!   of the transaction's shape. Proving takes seconds. `wallet pay <store> <node> <list file>` pays several in one
 //!   transaction, with one proof: the list has a line for each: the file, the amount and the memo, as after `<node>`.
 //! - `wallet unshield <store> <node> <file> <amount>` pays the transparent address in the file, in the open.
-//! - `wallet shield <store> <node> [address index]` moves the transparent coins of one address, that one or the
-//!   oldest coin's, into a note; each address is shielded apart, so no transaction links two.
+//! - `wallet shield <store> <node> [address index [amount]]` moves the transparent coins of one address, that one
+//!   or the oldest coin's, into a note; each address is shielded apart, so no transaction links two. With an amount,
+//!   not `all`, it moves that much and the rest comes back to the address in the open.
 //! - `wallet save <store> <node> <file> <amount>` saves that much: the note is the wallet's to take back at any
 //!   time, and from the block its lock names the wallet whose address is in the file may take it too. That is
 //!   how a holder who loses the 24 words gets the coins back, from a second wallet kept somewhere else.
@@ -100,6 +102,7 @@
 mod hub;
 mod multi;
 mod release;
+mod rpc;
 mod swap;
 
 use channel::public::{Channel, Held};
@@ -157,6 +160,7 @@ fn main() -> io::Result<()> {
         let _ = TOR.set(args.drain(..2).nth(1).unwrap_or_default());
     }
     match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
+        ["help" | "--help" | "-h"] => println!("{HELP}\n\nusage: {COMMANDS}\n\n{HELP_END}"),
         ["new"] => println!("{}", *wallet::words(&*random()?)),
         ["lock"] => {
             let given = given()?;
@@ -165,8 +169,11 @@ fn main() -> io::Result<()> {
             println!("{}", wallet::lock(&seed, passphrase.trim(), *random()?));
         }
         ["address", index] => println!("{}", wallet::text(&keys::address(&*seed()?, number(index)?))),
-        ["public-address", index] => {
-            println!("{}", wallet::t_text(&keys::t_address(&keys::transparent(&*seed()?, number(index)?))));
+        ["public-address", index] => println!("{}", wallet::t_text(&keys::t_address(&transparent(index)?))),
+        ["unified-address", index] => {
+            let (seed, index) = (seed()?, number(index)?);
+            let t_addr = keys::t_address(&keys::transparent(&seed, index));
+            println!("{}", wallet::u_text(&t_addr, &keys::address(&seed, index)));
         }
         ["check", node, file, address @ ..] if address.len() <= 1 => check(node, file, address.first().copied())?,
         [command, rest @ ..] if command.starts_with("hub") => hub::command(command, rest)?,
@@ -190,17 +197,7 @@ fn main() -> io::Result<()> {
         }
         ["channel-claim", node, channel, payment, secret] => channel_claim(node, channel, payment, secret)?,
         ["channel-back", node, channel, payment] => channel_back(node, channel, payment)?,
-        ["channel-shown", node, lock, file] => {
-            let lock = lock_in('k', lock)?;
-            let (ledger, ..) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
-            match ledger.shown.iter().find(|secret| channel::public::lock(secret) == lock) {
-                Some(secret) => {
-                    std::fs::write(file, wallet::lock_text('s', secret))?;
-                    println!("the chain shows the secret: it is in the file");
-                }
-                None => println!("the chain does not show the secret at block {}", ledger.end.height),
-            }
-        }
+        ["channel-shown", node, lock, file] => channel_shown(node, lock, file)?,
         ["channel-pay", channel, total, file] => {
             let (seed, channel) = (seed()?, channel_in(channel)?);
             let signed = channel.pay(&own(&seed, &channel.payer())?, units(total)?, &[], *random()?);
@@ -233,9 +230,16 @@ fn main() -> io::Result<()> {
             println!("sent; a node takes it from block {} on, if the channel was not closed", channel.height);
             shielded(&seed, store.first(), node, id, channel.value)?;
         }
+        ["rpc", store, node, place] => rpc::serve(&*seed()?, Path::new(store), node, place)?,
+        ["fee", store, node, command @ ("pay" | "unshield"), rest @ ..] => {
+            // The fee the payment would pay, its coins chosen as for the payment itself; nothing proven or sent.
+            let _ = DRY.set(());
+            let (seed, store) = (seed()?, Path::new(store));
+            send(command, rest, &seed, store, chain(&seed, store, node, &[])?)?;
+        }
         [command, store, node, rest @ ..] if FOLLOWING.contains(command) => {
             let (seed, store) = (seed()?, Path::new(store));
-            let mut followed = chain(&seed, store, node)?;
+            let mut followed = chain(&seed, store, node, &[])?;
             again(&seed, store, &followed.0, &mut followed.1)?;
             if *command == "relays" {
                 relays(&seed, &followed.0, &mut followed.1)?;
@@ -248,14 +252,18 @@ fn main() -> io::Result<()> {
     Ok(())
 }
 
-/// Says how the program is called.
-fn usage<T>() -> io::Result<T> {
-    eprintln!(
-        "usage: wallet new | address <index> | public-address <index> | check <node> <file> [address file]\n       \
-         wallet balance | received | sent <store> <node> | shield <store> <node> [address index]\n       \
+/// What `wallet help` says first.
+const HELP: &str = "wallet: the Null0z wallet's commands, one a run. Commands that need the 24 words read them from \
+                    standard input, never as an argument. Amounts are in NLZ, as 2.5 is.";
+/// What `wallet help` says last.
+const HELP_END: &str = "start runs these for a person, from a list. docs/running.md says what each does.";
+/// Each command and what it takes.
+const COMMANDS: &str = "wallet new | address <index> | public-address <index> | unified-address <index>\n       \
+         wallet check <node> <file> [address file]\n       \
+         wallet balance | received | sent <store> <node> | shield <store> <node> [address index [amount]]\n       \
          wallet report <store> <node> <from place> <to place>\n       \
          wallet pay <store> <node> <file> <amount> [memo] | unshield <store> <node> <file> <amount>\n       \
-         wallet pay <store> <node> <list file>\n       \
+         wallet pay <store> <node> <list file> | fee <store> <node> pay | unshield <file> <amount> [memo]\n       \
          wallet save <store> <node> <backup address file> <amount> | renew <store> <node> <backup address file> <place>\n       \
          wallet take | disclose <store> <node> <place>\n       \
          wallet channel-open <store> <node> <address file> <amount> <blocks> <channel file>\n       \
@@ -277,8 +285,12 @@ fn usage<T>() -> io::Result<T> {
          wallet swap-claim <store> <node> <place> <secret file> | swap-refund <store> <node> <place>\n       \
          wallet swap-htlc <bitcoin | bitcoin-test | litecoin | litecoin-test | evm> <lock file> <claim key> <refund key> <locktime>\n       \
          wallet relay-bond <store> <node> <relay name> <amount> [blocks] | relay-end | relays <store> <node>\n       \
-         wallet release-key | release-sign <number> <file>... | release-check <file>..."
-    );
+         wallet rpc <store> <node> <place on this computer>\n       \
+         wallet release-key | release-sign <number> <file>... | release-check <file>...";
+
+/// Says how the program is called.
+fn usage<T>() -> io::Result<T> {
+    eprintln!("usage: {COMMANDS}\nwallet help says more.");
     Err(ErrorKind::InvalidInput.into())
 }
 
@@ -413,6 +425,31 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
 
 /// Runs a command that makes a transaction: proves it, sends it to the node and writes it in the store's list.
 /// Returns its ID.
+/// The channel's secret, if a claim on the chain has shown it.
+fn channel_shown(node: &str, lock: &str, file: &str) -> io::Result<()> {
+    let lock = lock_in('k', lock)?;
+    let (ledger, ..) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
+    match ledger.shown.iter().find(|secret| channel::public::lock(secret) == lock) {
+        Some(secret) => {
+            std::fs::write(file, wallet::lock_text('s', secret))?;
+            println!("the chain shows the secret: it is in the file");
+        }
+        None => println!("the chain does not show the secret at block {}", ledger.end.height),
+    }
+    Ok(())
+}
+
+/// A list's payees, one proof for all of them: a line for each, written as the command's own words are.
+fn payees(list: &str) -> io::Result<Vec<(keys::Address, u64, [u8; note::MEMO])>> {
+    let mut to = vec![];
+    for line in std::fs::read_to_string(list)?.lines().filter(|line| !line.trim().is_empty()) {
+        let mut words = line.trim().splitn(3, char::is_whitespace);
+        let (Some(file), Some(amount)) = (words.next(), words.next()) else { return usage() };
+        to.push(payee(file, amount, words.next().unwrap_or_default().trim())?);
+    }
+    Ok(to)
+}
+
 fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Followed) -> io::Result<Digest> {
     let (ledger, mut node, saved) = followed;
     let (mut to, mut t_to, mut public, mut memo) = (vec![], vec![], &[][..], [0; note::MEMO]);
@@ -420,7 +457,7 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
     let locked = |place: &str| locked(&ledger, place);
     let (mut backup, mut spent, mut relay, mut swap) = (None, None, None, None);
     let ends = if command == "relay-end" { due(seed, &ledger) } else { vec![] };
-    let one = if command == "shield" { one_address(&ledger.public, rest.first())? } else { vec![] };
+    let (one, change) = if command == "shield" { shielding(&ledger, rest)? } else { (vec![], None) };
     let (amount, owner) = match (command, rest) {
         ("relay-bond", [name, amount, blocks @ ..]) if blocks.len() <= 1 => {
             let (out, registers) = bonded(seed, &ledger, name, amount, blocks.first().copied())?;
@@ -444,12 +481,7 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
             (0, own)
         }
         ("pay", [list]) => {
-            // One proof for all of them: a line for each, written as the command's own words are.
-            for line in std::fs::read_to_string(list)?.lines().filter(|line| !line.trim().is_empty()) {
-                let mut words = line.trim().splitn(3, char::is_whitespace);
-                let (Some(file), Some(amount)) = (words.next(), words.next()) else { return usage() };
-                to.push(payee(file, amount, words.next().unwrap_or_default().trim())?);
-            }
+            to = payees(list)?;
             let total = to.iter().try_fold(0u64, |sum, (_, amount, _)| sum.checked_add(*amount));
             let Some((first, ..)) = to.first() else { return usage() };
             (total.ok_or(ErrorKind::InvalidInput)?, first.owner)
@@ -470,14 +502,16 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
             t_to.push(TOutput { value: units(amount)?, t_addr });
             (t_to[0].value, listed(&t_addr))
         }
-        ("shield" | "relay-end", rest) if rest.len() <= usize::from(command == "shield") => {
+        ("shield" | "relay-end", rest) if rest.len() <= 2 * usize::from(command == "shield") => {
             // A second shielding would spend the same public coins, and the node would refuse it. A saving waiting
             // to be mined looks the same in the list, so it holds a shielding back too.
             if ledger.paid.iter().any(|paid| paid.owner == own && paid.mined.is_none() && paid.at + PENDING > height) {
                 return Err(Error::other("a shielding or a saving is still waiting to be mined"));
             }
             public = if command == "shield" { &one } else { &ends };
-            (wallet::total(public).ok_or(ErrorKind::InvalidData)?, own)
+            t_to.extend(change);
+            let back = t_to.iter().map(|out| out.value).sum();
+            (wallet::total(public).and_then(|total| total.checked_sub(back)).ok_or(ErrorKind::InvalidData)?, own)
         }
         _ => return usage(),
     };
@@ -491,6 +525,10 @@ fn send(command: &str, rest: &[&str], seed: &Seed, store: &Path, followed: Follo
         None if public.is_empty() => wallet::choose(ledger.free(), pays, amount, scale).ok_or_else(too_little)?,
         None => (vec![], wallet::fee_at(0, 0, scale).ok_or_else(too_little)?),
     };
+    if DRY.get().is_some() {
+        println!("{}", wallet::coins(fee));
+        return Ok([0; 64]);
+    }
     // A saved note is taken or saved again whole, less the fee.
     let left = spent.map(|(coin, _)| coin.note.value.checked_sub(fee).ok_or_else(|| Error::other("too little")));
     let amount = left.transpose()?.unwrap_or(amount);
@@ -720,6 +758,30 @@ fn own(seed: &Seed, t_addr: &TAddr) -> io::Result<keys::Spend> {
 
 /// The public coins of one transparent address, `index` or else the oldest coin's: a shielding that moved every
 /// address's coins at once showed them all to be one wallet's (audit #21).
+/// The public coins `shield` moves, all of one address (`rest`'s first, or the oldest coin's), and the change that
+/// goes back to that address in the open: with an amount after it, not `all`, the fewest coins, largest first, that
+/// make the amount and the fee, which depends on the shielded outputs alone.
+fn shielding(ledger: &Ledger, rest: &[&str]) -> io::Result<(Vec<wallet::Public>, Option<TOutput>)> {
+    let mut one = one_address(&ledger.public, rest.first())?;
+    let Some(amount) = rest.get(1).filter(|amount| **amount != "all") else { return Ok((one, None)) };
+    let fee = wallet::fee_at(0, 0, ledger.scale()).ok_or(ErrorKind::InvalidData)?;
+    let want = units(amount)?.checked_add(fee).ok_or(ErrorKind::InvalidInput)?;
+    one.sort_by_key(|coin| std::cmp::Reverse(coin.value));
+    let (mut taken, mut sum) = (vec![], 0u64);
+    for coin in one {
+        if sum >= want {
+            break;
+        }
+        sum = sum.checked_add(coin.value).ok_or(ErrorKind::InvalidData)?;
+        taken.push(coin);
+    }
+    let rest = sum.checked_sub(want).ok_or_else(|| Error::other("too little"))?;
+    let t_addr = taken.first().and_then(|coin| ledger.t_addrs.get(usize::try_from(coin.address).ok()?));
+    let change =
+        Some(rest).filter(|rest| *rest > 0).zip(t_addr).map(|(value, t_addr)| TOutput { value, t_addr: *t_addr });
+    Ok((taken, change))
+}
+
 fn one_address(public: &[wallet::Public], index: Option<&&str>) -> io::Result<Vec<wallet::Public>> {
     let address = match index {
         Some(index) => number(index)?,
@@ -767,7 +829,7 @@ fn shielded(seed: &Seed, store: Option<&&str>, node: &str, id: Digest, value: u6
     };
     println!("sent; waiting for it to be mined, to shield it");
     for _ in 0..LOOKS {
-        let followed = chain(seed, store, node)?;
+        let followed = chain(seed, store, node, &[])?;
         if let Some(coin) = followed.0.public.iter().find(|coin| coin.tx == id) {
             let address = coin.address.to_string();
             return send("shield", &[&address], seed, store, followed).map(drop);
@@ -878,6 +940,11 @@ fn written(memo: &[u8]) -> String {
     text.chars().map(|c| if odd(c) { '\u{fffd}' } else { c }).collect()
 }
 
+/// The transparent keys of address `index` of the wallet whose words are on standard input.
+fn transparent(index: &str) -> io::Result<keys::Spend> {
+    Ok(keys::transparent(&*seed()?, number(index)?))
+}
+
 /// All of standard input.
 fn given() -> io::Result<Zeroizing<String>> {
     let mut text = Zeroizing::new(String::new());
@@ -906,7 +973,8 @@ fn save(seed: &Seed, store: &Path, view: &[u8]) -> io::Result<()> {
 /// The chain with the most work among those of the nodes at `nodes` as this wallet sees it, from the view in
 /// `store` on; the link to the node that gave it; and the view now in the store, which is brought up to a little
 /// before that chain's end. A node that does not answer, or whose chain breaks a rule, is passed over.
-fn chain(seed: &Seed, store: &Path, nodes: &str) -> io::Result<Followed> {
+/// The transparent addresses watched are at least the first of `t_addrs`, all of them if the program gave more out.
+fn chain(seed: &Seed, store: &Path, nodes: &str, t_addrs_out: &[TAddr]) -> io::Result<Followed> {
     let mut saved = std::fs::read(store).ok().and_then(|sealed| wallet::stored(seed, &sealed));
     let (work, mut most, mut t_addrs) = (randomx::work(), None::<(Ledger, Node<TcpStream>)>, vec![]);
     for at in nodes.split(',') {
@@ -920,6 +988,9 @@ fn chain(seed: &Seed, store: &Path, nodes: &str) -> io::Result<Followed> {
         if ledger.t_addrs.is_empty() {
             let (t, bonds) = t_addrs.split_at(ADDRESSES as usize);
             (ledger.t_addrs, ledger.bond_addrs) = (t.to_vec(), bonds.to_vec());
+        }
+        if let Some(more) = t_addrs_out.get(ledger.t_addrs.len()..) {
+            ledger.t_addrs.extend_from_slice(more);
         }
         match follow(Some((seed, store)), ledger, stored, at, &work) {
             Ok((ledger, node, settled)) if most.as_ref().is_none_or(|(most, _)| ledger.end.total > most.end.total) => {
@@ -1007,6 +1078,9 @@ fn circuit(seed: &Seed, store: &Path, ledger: &Ledger, at: &str) -> Option<Node<
         .then(|| node.path = first.iter().chain(&on).map(|notice| notice.route).collect())?;
     Some(node)
 }
+
+/// Set by `wallet fee`: a paying command stops once it knows its fee.
+static DRY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// The proxy the links to nodes go by, if `--tor` named one.
 static TOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();

@@ -25,12 +25,13 @@ pub const BOND: u64 = COIN
     } else {
         1_000
     };
-/// The fewest blocks a relay's bond stays locked from the block that registers it: about a month, a day on the
-/// public test network, 20 blocks on the test network. Provisional.
+/// The fewest blocks a relay's bond stays locked from the block that registers it: about a month, 26 periods
+/// on the public test network, about four hours, so a bond's whole life is seen in a day of testing (the owner,
+/// 2026-12-13), 20 blocks on the test network. Provisional.
 pub const TERM: u64 = if cfg!(feature = "test-network") {
     20
 } else if cfg!(feature = "public-test-network") {
-    1_440
+    26 * WEEK
 } else {
     8_640
 };
@@ -38,25 +39,33 @@ pub const TERM: u64 = if cfg!(feature = "test-network") {
 /// The most a registered relay is paid a pay period: 0.7 coins (spec: "How a relay is paid"; the owner's number,
 /// provisional).
 pub const RELAY_PAY: u64 = 7 * COIN / 10;
-/// Blocks in a relay's pay period: a week, 2,016; six hours on the public test network, 20 blocks on the test
-/// network, so a payout is seen soon. Provisional.
+/// Blocks in a relay's pay period: a week, 2,016; nine minutes on the public test network, so its four-hour term
+/// holds 26 as the main network's half year will; 20 blocks on the test network, so a payout is seen soon.
+/// Provisional.
 pub const WEEK: u64 = if cfg!(feature = "test-network") {
     20
 } else if cfg!(feature = "public-test-network") {
-    360
+    9
 } else {
     2_016
 };
 
 /// Blocks in a stretch, in which each registered relay is checked once by another the lot draws (spec: "Who
-/// judges a relay down"): 24 a period, seven hours; a quarter of an hour on the public test network; four a period
-/// on the test network. Provisional.
-pub const STRETCH: u64 = if cfg!(feature = "test-network") { 5 } else { WEEK / 24 };
+/// judges a relay down"): 24 a period, seven hours; three blocks on the public test network, three a period, since
+/// a check needs a block or more to be sent, answered and reported; four a period on the test network.
+/// Provisional.
+pub const STRETCH: u64 = if cfg!(feature = "test-network") {
+    5
+} else if cfg!(feature = "public-test-network") {
+    3
+} else {
+    WEEK / 24
+};
 
 /// The first height whose relay pay is held at the relay's bond, its owner's only when the bond's term ends, so
 /// that pay a relay earned is what it stands to lose (the owner's decision, 2026-12-12: bonds are not taken, the
-/// pay earned is). 720 on the public test network, whose first period paid the owners; from the start elsewhere.
-pub const HELD_FROM: u64 = if cfg!(feature = "public-test-network") { 720 } else { 0 };
+/// pay earned is). From the start: the public test network's chain began again on 2026-12-13.
+pub const HELD_FROM: u64 = 0;
 
 /// What block `height` sets aside for the relays while `relays` are registered: a period's pay for each, spread
 /// over the period, and never more than 0.5% of the subsidy (the owner's decision, 2026-12-12: every relay is paid

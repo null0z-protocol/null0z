@@ -230,6 +230,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "circuit"
+version = "0.1.0"
+dependencies = [
+ "aes",
+ "ctr",
+ "hash",
+ "libcrux-ml-kem",
+ "zeroize",
+]
+
+[[package]]
 name = "clang-sys"
 version = "1.9.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -883,6 +894,7 @@ name = "node"
 version = "0.1.0"
 dependencies = [
  "chain",
+ "circuit",
  "coinbase",
  "forks",
  "getrandom",
@@ -894,6 +906,7 @@ dependencies = [
  "proof",
  "randomx",
  "route",
+ "rpc",
  "state",
  "tx",
  "wallet",
@@ -1281,6 +1294,7 @@ name = "peer"
 version = "0.1.0"
 dependencies = [
  "chain",
+ "circuit",
  "coinbase",
  "forks",
  "hash",
@@ -1511,6 +1525,27 @@ dependencies = [
  "aes-gcm",
  "hash",
  "libcrux-ml-kem",
+ "zeroize",
+]
+
+[[package]]
+name = "router"
+version = "0.1.0"
+dependencies = [
+ "circuit",
+ "getrandom",
+ "keys",
+ "link",
+ "peer",
+ "tx",
+ "zeroize",
+]
+
+[[package]]
+name = "rpc"
+version = "0.1.0"
+dependencies = [
+ "money",
  "zeroize",
 ]
 
@@ -1879,6 +1914,7 @@ dependencies = [
  "proof",
  "randomx",
  "route",
+ "rpc",
  "sha2",
  "spend",
  "state",

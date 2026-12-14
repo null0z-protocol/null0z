@@ -16,7 +16,7 @@ workspace = true
 [features]
 # The public test network: a notice is signed under the network's name, so the client is built for the network
 # whose relays it reads.
-public-test-network = ["tx/public-test-network"]
+public-test-network = ["tx/public-test-network", "peer/public-test-network"]
 
 [dependencies]
 circuit = { version = "0.1.0", path = "../circuit" }

@@ -14,7 +14,12 @@ workspace = true
 test-network = ["chain/test-network", "money/test-network"]
 # The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
 # own, so its transactions are no other network's.
-public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network"]
+public-test-network = [
+    "chain/public-test-network",
+    "money/public-test-network",
+    "tx/public-test-network",
+    "peer/public-test-network",
+]
 
 [dependencies]
 getrandom = "=0.4.3" # the operating system's randomness, for a new seed

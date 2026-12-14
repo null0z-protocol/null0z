@@ -342,11 +342,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             let queue = match queues.entry(to) {
                 Entry::Occupied(queue) => queue.into_mut(),
                 Entry::Vacant(free) => {
-                    let peers = lock(&self.peers);
-                    let Some((_, link)) = peers.iter().find(|(at, _)| *at == to) else { continue };
+                    let Some(link) = self.link(to) else { continue };
                     let lines = Arc::<(Mutex<Lines>, Condvar)>::default();
                     let number = self.exits.made.fetch_add(1, Relaxed);
-                    let (link, ledger, taken) = (link.clone(), Arc::clone(&self.exits.ledger), Arc::clone(&lines));
+                    let (ledger, taken) = (Arc::clone(&self.exits.ledger), Arc::clone(&lines));
                     let meter = Arc::clone(&self.exits.meter);
                     thread::spawn(move || write(&link, (number, to), &taken, &ledger, &meter));
                     free.insert(Queue { lines, number })

@@ -44,16 +44,32 @@ pub fn left(error: &Error) -> Option<&Leave> {
 pub fn asked(question: &str) -> io::Result<String> {
     print!("{question}");
     io::stdout().flush()?;
-    let mut line = String::new();
-    if io::stdin().lock().read_line(&mut line)? == 0 {
+    // Room for any line typed, so the buffer is not moved and copied as it grows: it may hold the passphrase.
+    let mut line = String::with_capacity(4096);
+    let read = io::stdin().lock().read_line(&mut line);
+    let answer = line.trim().to_owned();
+    wipe(line);
+    if read? == 0 {
         return Err(Error::other(Leave::Quit));
     }
-    let line = line.trim().to_owned();
-    match line.to_lowercase() {
-        typed if typed == word("key.back") => Err(Error::other(Leave::Back)),
-        typed if typed == word("key.quit") => Err(Error::other(Leave::Quit)),
-        _ => Ok(line),
+    let lower = answer.to_lowercase();
+    let leave = [("key.back", Leave::Back), ("key.quit", Leave::Quit)].into_iter().find(|(key, _)| lower == word(key));
+    wipe(lower);
+    match leave {
+        Some((_, leave)) => {
+            wipe(answer);
+            Err(Error::other(leave))
+        }
+        None => Ok(answer),
     }
+}
+
+/// Overwrites `text`'s bytes before they are freed (audit #25, #104): the passphrase and the words are not left
+/// in freed memory. Copies made on the way (the terminal's, the pipe's) are beyond reach.
+pub fn wipe(text: String) {
+    let mut bytes = text.into_bytes();
+    bytes.fill(0);
+    std::hint::black_box(&bytes);
 }
 
 /// The answer to a question that must not stay on the screen: not shown as it is typed where the terminal knows

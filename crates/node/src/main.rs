@@ -1,7 +1,7 @@
 //! The node program (spec: "Network", "Consensus"). `node --name <directory>` prints the node's name, what peers
 //! pin and a relay is registered by, from the identity in the directory (made the first time), for scripts to
 //! read; the start-up lines are for people and may change. Otherwise
-//! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--relay <place> [--hub <port>] [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
+//! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--relay <place> [--hub <port>] [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With `--mine` it mines too, paying the address whose text is in the file (`wallet address`
@@ -57,8 +57,8 @@ const REDUCED: &[(u16, u16)] = &[
 type Exits = (Vec<SocketAddr>, Vec<(u16, u16)>, Option<SocketAddr>);
 
 /// What `--bandwidth`, `--accounting` and `--queues` ask, in bytes: the rate a second and its burst, the amount a
-/// month, the amount all queues hold.
-type Limits = (Option<(u64, u64)>, Option<u64>, Option<u64>);
+/// month, the amount all queues hold; then the most clients at once, `--clients`.
+type Limits = (Option<(u64, u64)>, Option<u64>, Option<u64>, Option<usize>);
 
 /// The relay's limits, after its exits in `rest`. Amounts are as Tor writes them: `512KB`, `2MB`, `1TB`.
 fn limits(rest: &mut Vec<String>) -> io::Result<Limits> {
@@ -77,7 +77,13 @@ fn limits(rest: &mut Vec<String>) -> io::Result<Limits> {
     };
     let month = valued(rest, "--accounting").map(|text| bytes(&text).ok_or_else(|| wrong("--accounting")));
     let queued = valued(rest, "--queues").map(|text| bytes(&text).ok_or_else(|| wrong("--queues")));
-    Ok((rate, month.transpose()?, queued.transpose()?))
+    let clients = valued(rest, "--clients").map(|text| {
+        text.parse().map_err(|_| {
+            eprintln!("--clients takes the most clients at once, a number");
+            io::Error::from(ErrorKind::InvalidInput)
+        })
+    });
+    Ok((rate, month.transpose()?, queued.transpose()?, clients.transpose()?))
 }
 
 /// An amount of bytes as Tor writes one: a number, then `B` or none, `KB`, `MB`, `GB` or `TB`, each 1,024 times the
@@ -207,7 +213,7 @@ fn called() -> io::Result<Option<(String, String, Vec<String>)>> {
         _ => {
             let (Some(dir), Some(at)) = (args.next(), args.next()) else {
                 eprintln!(
-                    "usage: node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--relay <place> [--hub <port>] [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]..."
+                    "usage: node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--relay <place> [--hub <port>] [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]..."
                 );
                 eprintln!("node --help says what each does.");
                 return Err(ErrorKind::InvalidInput.into());
@@ -231,7 +237,7 @@ Settings, in this order:
   --unlisted                tell no peer where this node listens: for a computer at home
   --relay <place>           be a relay at that public address, once a bond for its name is on the chain;
                             then --hub <port>, --exits <places>, --notice <place>, --bandwidth <rate>[,<burst>],
-                            --accounting <amount>, --queues <amount>
+                            --accounting <amount>, --queues <amount>, --clients <number>
   --p2pool <place>          answer P2Pool's merge-mining calls there
   --rpc <place>             the exchange interface
   --archive                 keep every block
@@ -273,7 +279,8 @@ fn main() -> io::Result<()> {
     let node = Node::open(Path::new(&dir), archive, &work, proof::proves)?
         .through(tor.clone())
         .unlisted(unlisted)
-        .relaying(relay);
+        .relaying(relay)
+        .serving(limits.3.unwrap_or(node::CLIENTS));
     #[cfg(feature = "circuits")]
     let node = node
         .exits(exits.0.clone())
@@ -517,7 +524,7 @@ const TRIES: u64 = 100;
 fn linked(
     relay: Option<Relay>,
     exits: &Exits,
-    (rate, month, queued): Limits,
+    (rate, month, queued, clients): Limits,
     [p2pool, rpc]: [Option<&TcpListener>; 2],
     peers: &[String],
 ) -> io::Result<()> {
@@ -543,6 +550,9 @@ fn linked(
     }
     if let Some(queued) = queued {
         about("QUEUES", &format!("{} of cells at most", shown(queued)));
+    }
+    if let Some(clients) = clients {
+        about("CLIENTS", &format!("{clients} at most, apart from the peers"));
     }
     if let Some(p2pool) = p2pool {
         about("P2POOL", &format!("http://{}", p2pool.local_addr()?));
@@ -854,8 +864,11 @@ mod tests {
         assert_eq!(bytes("1 TB"), Some(1 << 40));
         assert_eq!(bytes("100"), Some(100));
         assert_eq!((bytes("2.5MB"), bytes("MB"), bytes("3PB"), bytes("99999999999TB")), (None, None, None, None));
-        let mut rest: Vec<String> = ["--bandwidth", "1MB,4MB", "--accounting", "500GB"].map(String::from).into();
-        assert_eq!(limits(&mut rest).unwrap(), (Some((1 << 20, 4 << 20)), Some(500 << 30), None));
+        let mut rest: Vec<String> =
+            ["--bandwidth", "1MB,4MB", "--accounting", "500GB", "--clients", "64"].map(String::from).into();
+        assert_eq!(limits(&mut rest).unwrap(), (Some((1 << 20, 4 << 20)), Some(500 << 30), None, Some(64)));
+        let mut rest: Vec<String> = ["--clients", "many"].map(String::from).into();
+        assert!(limits(&mut rest).is_err(), "--clients takes a number");
         let mut rest: Vec<String> = ["--bandwidth", "4MB,1MB"].map(String::from).into();
         assert!(limits(&mut rest).is_err(), "a burst below the rate");
         assert_eq!([shown(1536 << 10), shown(4 << 30), shown(100), shown(0)], ["1536KB", "4GB", "100B", "0B"]);

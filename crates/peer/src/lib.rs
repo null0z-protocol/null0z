@@ -11,6 +11,8 @@
 //! `link`; who is joined, for how long, and which transactions are passed on are `node`'s. Not here yet: a pruned
 //! node fetching a chain that branches off below the blocks it has (`Stopped::Deep`).
 
+pub mod launch;
+
 use chain::{End, HEADER, Header};
 use forks::{Forks, Refused};
 use hash::{Digest, Tag, hash};
@@ -102,6 +104,26 @@ pub struct Notice {
     pub time: u64,
     /// The lasting key's signature over [`Notice::signed`].
     pub signature: Box<[u8; AM_SIGNATURE]>,
+}
+
+/// Whether two relays may share a path: not one relay, not bonded in one transaction (two bonds paid together are
+/// one owner's, the one family a client can see without the chain), not two launch guards of one operator
+/// (`launch::kin`), not in one part of the network but on this machine's own addresses.
+#[must_use]
+pub fn apart(a: &Notice, b: &Notice) -> bool {
+    let (one, two) = (keys::node_name(&a.key), keys::node_name(&b.key));
+    one != two
+        && a.bond.0 != b.bond.0
+        && !launch::kin(&one, &two)
+        && (a.place.ip().is_loopback() || group(&a.place) != group(&b.place))
+}
+
+/// The part of the network a place is in: the first half of an IPv4 address, the first quarter of an IPv6 one.
+fn group(at: &SocketAddr) -> Vec<u8> {
+    match at.ip() {
+        std::net::IpAddr::V4(ip) => ip.octets()[..2].to_vec(),
+        std::net::IpAddr::V6(ip) => ip.octets()[..4].to_vec(),
+    }
 }
 
 impl Notice {
@@ -214,6 +236,10 @@ pub enum Message {
     /// A cell of a circuit through relays (`crates/circuit`): of one size, whatever it carries.
     #[cfg(feature = "circuits")]
     Cell(Box<[u8; circuit::CELL]>),
+    /// The sender is a client of the network, not a node: the first thing it says on a link. A relay gives it a place
+    /// apart from its peers' and tells it nothing of the chain; it may ask for the relays and send cells, and is
+    /// dropped for anything else.
+    Client,
 }
 
 impl Message {
@@ -254,6 +280,7 @@ impl Message {
             Message::Ask(id, packet) => (26, [&id.to_le_bytes()[..], packet].concat()),
             Message::Back(id, n, chunk) => (27, [&id.to_le_bytes()[..], &n.to_le_bytes(), chunk].concat()),
             Message::Report(report) => (28, report.encode()),
+            Message::Client => (30, vec![]),
             #[cfg(feature = "circuits")]
             Message::Cell(cell) => (29, cell.to_vec()),
             Message::Paths(ways) => {
@@ -288,6 +315,7 @@ impl Message {
                 Message::Tx(Box::new(Tx::decode(tx)?), u64::from_le_bytes(*nonce))
             }
             7 if body.is_empty() => Message::Quiet,
+            30 if body.is_empty() => Message::Client,
             8 => {
                 let (port, id) = body.split_first_chunk()?;
                 Message::At(u16::from_le_bytes(*port), u64::from_le_bytes(id.try_into().ok()?))
@@ -538,7 +566,8 @@ impl Peer {
                 | Message::Relay(_)
                 | Message::Report(_)
                 | Message::GetRelays
-                | Message::Relays(_),
+                | Message::Relays(_)
+                | Message::Client,
                 _,
             ) => Ok(None),
             #[cfg(feature = "circuits")]
@@ -818,7 +847,11 @@ mod tests {
                 txs: [0; 64],
                 nonce,
             };
-            let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height))], [1; 32]);
+            let coinbase = coinbase::pay(
+                height,
+                &[(MINER.clone(), (money::reward(height) - money::relay_share(height, 0)))],
+                [1; 32],
+            );
             let mut b = Block { header, coinbase, reports: vec![], txs: vec![], merge: vec![] };
             b.header.txs = b.txs_root();
             state.apply(&b, &[0; 32], NOW, |_| true).unwrap();
@@ -1066,6 +1099,8 @@ mod tests {
             assert!(Message::decode(&bytes[..bytes.len() - 1]).is_none(), "a byte too few");
         }
         assert!(matches!(Message::decode(&[7]), Some(Message::Quiet)) && Message::Quiet.encode() == [7]);
+        assert!(matches!(Message::decode(&[30]), Some(Message::Client)) && Message::Client.encode() == [30]);
+        assert!(Message::decode(&[30, 0]).is_none());
         assert!(
             Message::decode(&[]).is_none() && Message::decode(&[8]).is_none() && Message::decode(&[7, 0]).is_none()
         );
@@ -1081,5 +1116,24 @@ mod tests {
         assert_eq!(asked(&asks).map(|asks| joined(&asks)), Some(asks.clone()));
         assert!(asked(&asks[..asks.len() - 1]).is_none() && asked(&joined(&[Message::GetBlock(id)])).is_none());
         assert!(asked(&joined(&(0..=ASKS).map(|_| Message::GetRelays).collect::<Vec<_>>())).is_none());
+    }
+
+    #[test]
+    fn relays_of_one_bond_or_one_part_of_the_network_are_not_apart() {
+        let relay = |key: u8, bond: u8, place: &str| Notice {
+            key: Box::new([key; AM_KEY]),
+            bond: ([bond; 64], 0),
+            place: place.parse().unwrap(),
+            hub: 0,
+            route: [0; route::KEY],
+            time: 0,
+            signature: Box::new([0; AM_SIGNATURE]),
+        };
+        let one = relay(1, 1, "5.180.151.214:18445");
+        assert!(apart(&one, &relay(2, 2, "77.216.251.212:18445")));
+        assert!(!apart(&one, &one), "one relay");
+        assert!(!apart(&one, &relay(2, 1, "77.216.251.212:18445")), "bonded together");
+        assert!(!apart(&one, &relay(2, 2, "5.180.9.9:18445")), "one /16");
+        assert!(apart(&relay(1, 1, "127.0.0.1:1"), &relay(2, 2, "127.0.0.1:2")), "this machine's own addresses");
     }
 }

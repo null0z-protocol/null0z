@@ -19,6 +19,10 @@ keys and serves the wallet's calls. Both answer on this machine only, with Bitco
 wallet to its store's name with `.cookie` after it, and takes it as HTTP Basic authentication. Calls are JSON-RPC
 over HTTP, parameters in a list, amounts in NLZ with eight decimal places.
 
+The wallet's cookie spends. On Unix the file is its owner's alone. On Windows it takes its folder's permissions, so
+the wallet answers only for a store in a folder under the user's own (`C:\Users\<you>`), which other accounts cannot
+read.
+
 The wallet reads its 24 words, or a passphrase and the words sealed under it (`wallet lock`), on standard input,
 once at start. Keep with the store the two files the wallet writes beside it: `.issued`, the count of addresses
 given out, and `.withdrawals`, the payments it made, sealed under the words. With the words alone a new store finds

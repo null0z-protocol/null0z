@@ -8,8 +8,8 @@
 //! follows the chain and sends what `Hub::due` says it owes.
 
 use super::{
-    Followed, bond_key, chain, channel_in, coins, connect, follow, own, payment_in, payment_out, random, seed, units,
-    usage,
+    ADDRESSES, FRESH, Followed, bond_key, chain, channel_in, coins, connect, follow, own, payment_in, payment_out,
+    random, seed, units, usage,
 };
 use channel::hub::{Act, GRACE, HOLD, Hub, Id, LEAST, Message, Payment, Proof, Refused, Side};
 use channel::public::{Channel, Held, lock};
@@ -20,6 +20,7 @@ use std::collections::hash_map::Entry;
 use std::io::{self, Error, ErrorKind};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tx::{TInput, TOutput, Tx};
@@ -28,6 +29,12 @@ use zeroize::Zeroizing;
 
 /// How long an end waits for the other's answer: a hub reads the chain before it gives one.
 const ANSWER: Duration = Duration::from_secs(600);
+
+/// How long a hub waits on a silent link: an end waiting for an answer gives up after `ANSWER` (audit #88).
+const IDLE: Duration = Duration::from_mins(11);
+
+/// The most links a hub holds at once, each a thread (audit #88). Provisional.
+const LINKS: usize = 64;
 
 /// How often the hub looks at the chain for what it owes it.
 const LOOK: Duration = Duration::from_secs(10);
@@ -55,6 +62,25 @@ struct Shared {
     paying: Mutex<HashMap<[u8; 32], Line>>,
     /// The hub's own coins put into channels it opened and not yet seen spent. Locked after `hub`.
     spent: Mutex<Vec<Id>>,
+    /// The hub's transparent addresses and their indices, made once: deriving them costs SLH-DSA key generations.
+    mine: HashMap<TAddr, u32>,
+    /// RandomX, one machine for the hub's every reading of the chain.
+    work: Box<Work>,
+    /// Held while a payer's channel is read from the chain's first block, one at a time.
+    opening: Mutex<()>,
+    /// The links open now.
+    links: AtomicUsize,
+}
+
+/// RandomX's work hash of a key and a header's bytes.
+type Work = dyn Fn(&[u8; 32], &[u8]) -> [u8; 32] + Send + Sync;
+
+impl Shared {
+    /// The keys of `t_addr`, one of the hub's addresses.
+    fn own(&self, t_addr: &TAddr) -> io::Result<Spend> {
+        let index = self.mine.get(t_addr).ok_or_else(|| Error::other("the channel is not this wallet's"))?;
+        Ok(keys::transparent(&self.seed, *index))
+    }
 }
 
 /// Runs the command `command`, one of this file's, on the arguments after it.
@@ -117,7 +143,11 @@ fn serve(dir: &str, at: &str, node: &str, fee: u64) -> io::Result<()> {
     let (listening, paying, settling, node) = (Mutex::default(), Mutex::default(), Mutex::default(), node.to_string());
     let (hub, chain) = (Mutex::new(hub), Mutex::new(chain));
     let spent = Mutex::default();
-    let shared = Arc::new(Shared { seed, dir, node, hub, chain, settling, listening, paying, spent });
+    let indices = (0..ADDRESSES + FRESH).chain(wallet::BONDS);
+    let mine = indices.map(|index| (keys::t_address(&keys::transparent(&seed, index)), index)).collect();
+    let (work, opening, links) = (Box::new(randomx::work()), Mutex::new(()), AtomicUsize::new(0));
+    let shared = Shared { seed, dir, node, hub, chain, settling, listening, paying, spent, mine, work, opening, links };
+    let shared = Arc::new(shared);
     // A chain that left the one kept is read from its first block, at the second look.
     look(&shared).or_else(|_| look(&shared))?;
     let watcher = Arc::clone(&shared);
@@ -130,10 +160,16 @@ fn serve(dir: &str, at: &str, node: &str, fee: u64) -> io::Result<()> {
         }
     });
     for stream in TcpListener::bind(at)?.incoming().filter_map(Result::ok) {
+        if shared.links.fetch_add(1, Ordering::SeqCst) >= LINKS {
+            shared.links.fetch_sub(1, Ordering::SeqCst);
+            continue;
+        }
         let shared = Arc::clone(&shared);
         std::thread::spawn(move || {
+            let ended = talk(&shared, stream);
+            shared.links.fetch_sub(1, Ordering::SeqCst);
             // A link that is closed is the ordinary end of a conversation.
-            if let Some(error) = talk(&shared, stream).err().filter(|error| error.kind() != ErrorKind::UnexpectedEof) {
+            if let Some(error) = ended.err().filter(|error| error.kind() != ErrorKind::UnexpectedEof) {
                 println!("a link ended: {error}");
             }
         });
@@ -146,7 +182,7 @@ fn serve(dir: &str, at: &str, node: &str, fee: u64) -> io::Result<()> {
 fn look(shared: &Shared) -> io::Result<()> {
     let mut chain = held(&shared.chain);
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    match connect(&shared.node)?.follow(&mut chain, now, randomx::work()) {
+    match connect(&shared.node)?.follow(&mut chain, now, &*shared.work) {
         Ok(settled) => {
             // On disk goes what a long reading gave as settled, or the view taken that many blocks ago.
             let mut waiting = held(&shared.settling);
@@ -189,7 +225,7 @@ fn look(shared: &Shared) -> io::Result<()> {
         hub.retire(paying, id);
     }
     save(&shared.dir, &hub)?;
-    let own = |t_addr: TAddr| own(&shared.seed, &t_addr);
+    let own = |t_addr: TAddr| shared.own(&t_addr);
     for act in acts {
         let (what, file, tx) = match act {
             Act::Close(id) => {
@@ -216,13 +252,13 @@ fn look(shared: &Shared) -> io::Result<()> {
         };
         println!("sending the chain {what} {file} at block {height}");
         // A node closes the link on one it has already: it is sent again at the next look if still owed.
-        let _ = connect(&shared.node)?.send(tx.ok_or(ErrorKind::InvalidInput)?, *random()?);
+        let _ = own_tx(&shared.node, tx.ok_or(ErrorKind::InvalidInput)?, *random()?);
     }
     for (channel, home) in unclosed(&chain, hub.outs.values().map(|side| &side.channel)) {
         let tx = channel.refund(&own(channel.payer())?, home, *random()?).ok_or(ErrorKind::InvalidInput)?;
         let out = name("out", &(channel.tx, channel.index));
         println!("taking {out} back into the bond at block {height}: its receiver did not close it");
-        let _ = connect(&shared.node)?.send(tx, *random()?);
+        let _ = own_tx(&shared.node, tx, *random()?);
     }
     let receivers: Vec<TAddr> = hub.ins.values().map(|side| side.channel.receiver).collect();
     drop(hub);
@@ -247,10 +283,10 @@ fn sweep(shared: &Shared, chain: &Ledger, receivers: &[TAddr]) -> io::Result<()>
     let Some((home, until, each)) = swept(&shared.seed, chain, &spent, receivers) else { return Ok(()) };
     let fee = tx::fee_floor(2);
     for (at, from, value) in each {
-        let keys = own(&shared.seed, &chain.t_addrs[at as usize])?;
+        let keys = shared.own(&chain.t_addrs[at as usize])?;
         let tx = signed(&keys, &from, None, vec![TOutput { value, t_addr: home }], fee, None, chain.end.height)?;
         println!("{} came back to the hub: into the bond, to block {until}", coins(value));
-        let _ = connect(&shared.node)?.send(tx, *random()?);
+        let _ = own_tx(&shared.node, tx, *random()?);
         spent.extend(from);
     }
     Ok(())
@@ -302,6 +338,8 @@ fn retire(dir: &Path, kind: &str, id: &Id) {
 
 /// The conversation with one who connected, until the link ends.
 fn talk(shared: &Shared, mut stream: TcpStream) -> io::Result<()> {
+    stream.set_read_timeout(Some(IDLE))?;
+    stream.set_write_timeout(Some(IDLE))?;
     let (seal, mut open) = link::accept(&mut stream, *random()?)?;
     let named = *seal.name();
     let line: Line = Arc::new(Mutex::new((seal, stream.try_clone()?)));
@@ -318,10 +356,9 @@ fn talk(shared: &Shared, mut stream: TcpStream) -> io::Result<()> {
             Message::Charged(receiver, value, paid) => wanted(shared, receiver, value, &paid)?,
             // Only for the hub's side of a channel it holds: the operator's other addresses stay unlinked to the
             // hub (audit #23).
-            Message::Prove(t_addr) => match own(&shared.seed, &t_addr) {
-                Ok(keys) if in_channel(&held(&shared.hub), &t_addr) => {
-                    Message::Am(Box::new(Proof::new(&keys, &named, *random()?)))
-                }
+            // The channel is looked for first: an unknown address costs no key (audit #88).
+            Message::Prove(t_addr) => match in_channel(&held(&shared.hub), &t_addr).then(|| shared.own(&t_addr)) {
+                Some(Ok(keys)) => Message::Am(Box::new(Proof::new(&keys, &named, *random()?))),
                 _ => Message::Refused(Refused::Unknown),
             },
             Message::Listen(to, proof) => match paid_in(shared, to, &proof, &named) {
@@ -367,15 +404,22 @@ fn talk(shared: &Shared, mut stream: TcpStream) -> io::Result<()> {
 }
 
 /// Takes a payer's channel if it pays this hub and the chain holds it, settled.
+/// The receiver is looked at first; the chain is read by one payer at a time, with the hub's one machine (audit
+/// #88).
 fn opened(shared: &Shared, channel: Channel) -> io::Result<Message> {
+    if !shared.mine.contains_key(&channel.receiver) {
+        return Ok(Message::Refused(Refused::Unknown));
+    }
     let mut ledger = Ledger::new(Viewer::new(&[0; 32], 0));
     ledger.t_addrs = vec![channel.address()];
-    let (ledger, _, settled): Followed = follow(None, ledger, false, &shared.node, randomx::work())?;
+    let reading = held(&shared.opening);
+    let (ledger, _, settled): Followed = follow(None, ledger, false, &shared.node, &*shared.work)?;
+    drop(reading);
     let holds = |ledger: &Ledger| {
         ledger.public.iter().any(|coin| (coin.tx, coin.index, coin.value) == (channel.tx, channel.index, channel.value))
     };
     let settled = settled.and_then(|settled| Ledger::decode(Viewer::new(&[0; 32], 0), &settled));
-    if own(&shared.seed, &channel.receiver).is_err() || !holds(&ledger) || !settled.as_ref().is_some_and(holds) {
+    if !holds(&ledger) || !settled.as_ref().is_some_and(holds) {
         return Ok(Message::Refused(Refused::Unknown));
     }
     // What the payer pays comes to the hub at the receiver's address, and from there into the bond.
@@ -438,7 +482,7 @@ fn wanted(shared: &Shared, receiver: TAddr, value: u64, paid: &Digest) -> io::Re
     let relay = tx::Relay { bond: 0, name: named, owner, until, receiver: Some(receiver) };
     let tx = signed(&keys, &picked, Some((until, named)), t_outputs, fee, Some(relay), chain.end.height)?;
     let id = tx.id();
-    connect(&shared.node)?.send(tx, *random()?)?;
+    own_tx(&shared.node, tx, *random()?)?;
     let mut used = std::fs::OpenOptions::new().create(true).append(true).open(shared.dir.join("charged"))?;
     std::io::Write::write_all(&mut used, paid)?;
     spent.extend(picked);
@@ -552,7 +596,7 @@ fn pass(shared: &Shared, from: Id, to: Id, payment: Payment, payer: &Line) -> io
     // Watched from now on: a close that puts either hold on the chain comes in a later block.
     let mut chain = held(&shared.chain);
     let mut hub = held(&shared.hub);
-    let Some(keys) = hub.outs.get(&to).and_then(|side| own(&shared.seed, &side.channel.payer()).ok()) else {
+    let Some(keys) = hub.outs.get(&to).and_then(|side| shared.own(&side.channel.payer()).ok()) else {
         return Ok(Err(Refused::Unknown));
     };
     let on = match hub.pass((from, to), payment, chain.end.height, &keys, *random()?) {
@@ -583,7 +627,7 @@ fn pass(shared: &Shared, from: Id, to: Id, payment: Payment, payer: &Line) -> io
 fn settle(shared: &Shared, to: Id, secret: [u8; 32]) -> io::Result<Message> {
     let height = held(&shared.chain).end.height;
     let mut hub = held(&shared.hub);
-    let Some(keys) = hub.outs.get(&to).and_then(|side| own(&shared.seed, &side.channel.payer()).ok()) else {
+    let Some(keys) = hub.outs.get(&to).and_then(|side| shared.own(&side.channel.payer()).ok()) else {
         return Ok(Message::Refused(Refused::Unknown));
     };
     let Some((word, from)) = hub.settle(to, secret, height, &keys, *random()?) else {
@@ -924,6 +968,14 @@ fn say(line: &Line, message: &Message) -> io::Result<()> {
 /// A lock, whether or not a thread died holding it.
 fn held<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Sends one of the hub's own transactions to its node as it is: a hub is a relay whose address the chain names
+/// already, so a path of relays hides nothing (audit #86).
+fn own_tx(node: &str, tx: Tx, randomness: [u8; 32]) -> io::Result<()> {
+    let mut node = connect(node)?;
+    node.direct = true;
+    node.send(tx, randomness)
 }
 
 #[cfg(test)]

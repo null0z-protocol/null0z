@@ -2,6 +2,8 @@
 //! that needs the 24 words reads them from standard input, not as an argument, so they are not in the list of
 //! running programs. Amounts are in coins, as `2.5` is. `wallet --tor <proxy> <command>...` makes every link to a
 //! node by the SOCKS5 proxy at that address, Tor's, so the node does not learn where the wallet is.
+//! A payment goes by three relays the chain registers, drawn by the wallet; with fewer it is not sent, unless
+//! `wallet --direct <command>...` asks for it to go to the node as it is (audit #86).
 //!
 //! - `wallet new` prints 24 new words.
 //! - `wallet lock` prints the words sealed under a passphrase, to keep on a disk in their place: it reads the
@@ -17,6 +19,7 @@
 //! - `wallet pay <store> <node> <file> <amount> [memo]` pays the address whose text is in the file, with the fee
 //!   of the transaction's shape. Proving takes seconds. `wallet pay <store> <node> <list file>` pays several in one
 //!   transaction, with one proof: the list has a line for each: the file, the amount and the memo, as after `<node>`.
+//!   A memo of `-` is read from standard input, the line after the words, so it is not in the list of programs.
 //! - `wallet unshield <store> <node> <file> <amount>` pays the transparent address in the file, in the open.
 //! - `wallet shield <store> <node> [address index [amount]]` moves the transparent coins of one address, that one
 //!   or the oldest coin's, into a note; each address is shielded apart, so no transaction links two. With an amount,
@@ -154,11 +157,7 @@ const FOLLOWING: [&str; 18] = [
 ];
 
 fn main() -> io::Result<()> {
-    let mut args: Vec<String> = std::env::args().skip(1).collect();
-    // `--tor <proxy>` before the command: every link to a node goes by that SOCKS5 proxy, Tor's.
-    if args.first().is_some_and(|flag| flag == "--tor") && args.len() > 1 {
-        let _ = TOR.set(args.drain(..2).nth(1).unwrap_or_default());
-    }
+    let args = flags(std::env::args().skip(1).collect());
     match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         ["help" | "--help" | "-h"] => println!("{HELP}\n\nusage: {COMMANDS}\n\n{HELP_END}"),
         ["new"] => println!("{}", *wallet::words(&*random()?)),
@@ -381,8 +380,10 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
                     .lock
                     .as_ref()
                     .map_or_default(|lock| format!(", {whose} to take from block {}", lock.height));
+                // Change is marked, so a list of what came in can leave it out, as `report` does.
+                let change = if ledger.change(coin) { ", change" } else { "" };
                 println!(
-                    "place {}: {} at address {}{saved}; memo: {}",
+                    "place {}: {} at address {}{saved}{change}; memo: {}",
                     coin.position,
                     coins(coin.note.value),
                     coin.address,
@@ -802,6 +803,7 @@ fn units(text: &str) -> io::Result<u64> {
 
 /// One paid: the address whose text is in `file`, the amount in coins and the memo.
 fn payee(file: &str, amount: &str, text: &str) -> io::Result<(keys::Address, u64, [u8; note::MEMO])> {
+    let text = if text == "-" { MEMO.get().map_or("", String::as_str) } else { text };
     let mut memo = [0; note::MEMO];
     memo.get_mut(..text.len()).ok_or(ErrorKind::InvalidInput)?.copy_from_slice(text.as_bytes());
     Ok((address(file)?, units(amount)?, memo))
@@ -952,10 +954,33 @@ fn given() -> io::Result<Zeroizing<String>> {
     Ok(text)
 }
 
+/// The command's words, with the flags before it taken: `--tor <proxy>`, every link to a node by that SOCKS5
+/// proxy, Tor's; `--direct`, a transaction to the node as it is when three relays cannot be drawn. And whether
+/// `pay`'s memo is `-`, to be read after the words.
+fn flags(mut args: Vec<String>) -> Vec<String> {
+    if args.first().is_some_and(|flag| flag == "--tor") && args.len() > 1 {
+        let _ = TOR.set(args.drain(..2).nth(1).unwrap_or_default());
+    }
+    if args.first().is_some_and(|flag| flag == "--direct") {
+        let _ = DIRECT.set(args.remove(0));
+    }
+    if args.first().is_some_and(|command| command == "pay") && args.get(5).is_some_and(|memo| memo == "-") {
+        let _ = ASKED.set(());
+    }
+    args
+}
+
 /// The seed on standard input: its 24 words, or a passphrase on the first line and after it the seed sealed
 /// under it (`wallet lock`).
 fn seed() -> io::Result<Zeroizing<Seed>> {
-    let given = given()?;
+    let mut given = given()?;
+    // `pay <file> <amount> -`: the memo is the last line, after the words, so it is not in the list of running
+    // programs either.
+    if ASKED.get().is_some() {
+        let (rest, memo) = given.trim_end().rsplit_once('\n').ok_or(ErrorKind::InvalidInput)?;
+        let _ = MEMO.set(memo.trim_end_matches('\r').to_string());
+        given = Zeroizing::new(rest.to_string());
+    }
     let seed = match given.split_once('\n').filter(|(_, sealed)| !sealed.trim().is_empty()) {
         Some((passphrase, sealed)) => wallet::unlock(sealed.trim(), passphrase.trim()),
         None => wallet::seed(&given),
@@ -1040,6 +1065,7 @@ fn follow(
     }
     // A payment goes by relays the chain registers, as this wallet followed it, and the next run reads by them.
     node.relays = ledger.registered().copied().collect();
+    node.time = ledger.end.earliest();
     node.proxy = TOR.get().cloned();
     if let (Some((seed, store)), Ok(notices)) = (store, node.notices()) {
         std::fs::write(beside(store), wallet::store(seed, &peer::Message::Relays(notices).encode(), *random()?))?;
@@ -1067,15 +1093,16 @@ fn circuit(seed: &Seed, store: &Path, ledger: &Ledger, at: &str) -> Option<Node<
         return None;
     };
     let (relays, lot): (Vec<_>, _) = (ledger.registered().copied().collect(), random::<32>().ok()?);
-    let first = wallet::draw(wallet::backed(notices, &relays), 1, &lot).pop()?;
+    // The first relay sees this computer's address: a launch guard while the launch rule holds by the chain's time.
+    let first = wallet::launched(wallet::backed(notices, &relays), &lot, ledger.end.earliest()).into_iter().next()?;
     let mut node = connect(&first.place.to_string()).ok()?;
     let name = keys::node_name(&first.key);
-    let (first, on): (Vec<_>, _) = wallet::backed(node.notices().ok()?, &relays)
+    let (own, on): (Vec<_>, Vec<_>) = wallet::backed(node.notices().ok()?, &relays)
         .into_iter()
         .partition(|notice| keys::node_name(&notice.key) == name);
-    let on = wallet::draw(on, 2, &lot);
-    (first.len() == 1 && on.len() == 2)
-        .then(|| node.path = first.iter().chain(&on).map(|notice| notice.route).collect())?;
+    let on = wallet::draw(on.into_iter().filter(|notice| peer::apart(notice, &first)).collect(), 2, &lot);
+    (own.len() == 1 && on.len() == 2)
+        .then(|| node.path = own.iter().chain(&on).map(|notice| notice.route).collect())?;
     Some(node)
 }
 
@@ -1084,6 +1111,12 @@ static DRY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 
 /// The proxy the links to nodes go by, if `--tor` named one.
 static TOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Set when `pay`'s memo is `-`, to be read after the words.
+static ASKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+/// `pay`'s memo read from standard input.
+static MEMO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Set by `--direct` (audit #86).
+static DIRECT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// The link to the node at `at`.
 fn connect(at: &str) -> io::Result<Node<TcpStream>> {
@@ -1098,7 +1131,8 @@ fn connect(at: &str) -> io::Result<Node<TcpStream>> {
     };
     stream.set_read_timeout(Some(WAIT))?;
     stream.set_write_timeout(Some(WAIT))?;
-    let node = Node::connect(stream, *random()?)?;
+    let mut node = Node::connect(stream, *random()?)?;
+    node.direct = DIRECT.get().is_some();
     match name {
         Some(name) => node.pinned(&name),
         None => Ok(node),

@@ -1198,7 +1198,9 @@ point). Provisional. What can be traced depends on where the fault was:
       relays are volunteers.
     - **How a relay is paid: by the network, by the period (the owner's direction, 2026-12-10; the pool and an
       equal pay built 2026-12-12, protocol 7, provisional; the checks built in protocol 13).** Built: each block sets aside
-      `money::relay_share` out of the miner's reward into the pool, a balance in the state
+      `money::relay_share` out of the miner's reward into the pool, 3.1% of the subsidy while the treasury takes its
+      6.9% and 5% after, whether or not a relay is registered (the owner's rule, 2026-12-13; from block 360 on the
+      public test network, whose chain set aside a relay's pay per registered relay before), a balance in the state
       (`state::State::relay_pool`); at the end of each period (`money::WEEK`: 2,016 blocks, 360 on the public test
       network) `coinbase::relay_pay` pays each relay registered as the block comes what it earned by the checks
       below of `RELAY_PAY` (0.7 coins), or of an equal part of the pool if it holds less, as a transparent coin

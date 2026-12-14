@@ -771,7 +771,110 @@ Until registration opens (the owner, 2026-12-13), one `.nlz` name resolves: the 
 registered, and NLZ Router and the nodes refuse any other `.nlz` name. Exits are not limited by this: they reach the
 open web (section 8).
 
-- *The record.* A shielded transaction may carry one record:
+- *Reserved names* (decided 2026-12-14 by the third rule below, provisional; `design/names.md`).
+  - *Letters.* A name is `a-z`, `0-9` and `-`, lower case, with no hyphen first or last, and no punycode. A client
+    computes no index for anything else, so a name in another script is one no client finds, as a wrong length is.
+  - *Labels.* The list draws on the second-level labels of the registrable domains of one dated Tranco list
+    (`google.com` and `google.co.uk` both give `google`):
+    - the top 1,000 labels are reserved whole, words included (`apple`, `amazon`, `target`);
+    - labels ranked 1,001 to 20,000 are reserved unless they are core English words: the 10,902 lower-case words of
+      SCOWL's sizes 10 and 20 (release 2020.12.07, English and American lists), pinned by hash as the Tranco file is;
+    - nothing below rank 20,000.
+  - *A hand list* of the protocol's and special names: `null0z`, `nlz`, `tor`, `onion`, `i2p`, `localhost`, `local`,
+    `test`, `example`, `invalid`, `internal`, `home`, `lan`, `corp`, `mail`, `www`, `wpad`, `admin`, `root`,
+    `login`, `app`. The hand list wins over the word exemption.
+  - *Near misses.* A name one edit from any of the top 1,000 labels of 5 or more letters is reserved too: one
+    character added, dropped, changed, or two next to each other swapped. One edit of a 3- or 4-letter label catches
+    mostly unrelated short names, and short names already cost 16 to 64 times the base.
+  - *How the chain checks it.* The chain sees `w`, never the name, so a near miss cannot be computed at the reveal.
+    Every reserved name, near misses included, is listed ahead of time. The protocol's constants hold the SHA-256 of
+    each one's `w`, sorted, under the list's date and the SHA-256 of the list it came from. A reveal whose `w` is
+    listed is refused. The list is never fetched while running, and only a release changes it.
+  - *Not for sale.* A reserved name is not for sale at any price.
+  - *Claims.* No one claims a reserved name through DNSSEC: that would put RSA and ECDSA verifiers and a pinned DNS
+    root into every node. A grant, if any, is a release-signed list under ML-DSA-87 and SLH-DSA that closes at a
+    height.
+  - *What it does not stop:* an unlisted brand, a longer look-alike (`google-login`, `mygoogle`), or a name that
+    means something in one country only. A `.nlz` name is the same trust as a bookmark.
+  - *Measured (2026-12-14).* The data is Tranco list `8PNXV` of 2026-12-13 (30 days from 2026-11-14; CrUX,
+    Farsight, Majestic, Radar and Umbrella; registrable domains). The file is 1,000,000 lines, SHA-256
+    `df87f69bbdf9de219fce116524326f63cd47c1ed5fca94f278006dd151170480`. Its top 100,000 give 87,745 distinct
+    labels of 3 or more characters. The samples stand in for names people want:
+    - the 2,048 BIP39 English words (3 or more letters);
+    - every three- and four-letter name;
+    - the 86,900 real site names ranked 100,001 to 200,000 that the top 100,000 do not already hold.
+
+    | Sample | Exact top 100,000 | And one edit of top 1,000 | And one edit of top 10,000 |
+    |---|---|---|---|
+    | Common English words, 2,048 | 729 (35.6%) | 804 (39.3%) | 1,083 (52.9%) |
+    | Three letters, 17,576 | 3,350 (19.1%) | 5,751 (32.7%) | 14,380 (81.8%) |
+    | Four letters, 456,976 | 5,111 (1.1%) | 17,495 (3.8%) | 97,610 (21.4%) |
+    | Real site names ranked 100,001 to 200,000, 86,900 | 0 | 1,373 (1.6%) | 6,029 (6.9%) |
+
+    | List | Names | Hashes a node holds | Argon2 to make it, once, at 0.5 s a name |
+    |---|---|---|---|
+    | Exact top 100,000 | 87,745 | 2.8 MB | 12 core-hours |
+    | And one edit of top 1,000 | 636,039 | 20 MB | 88 core-hours |
+    | And one edit of top 10,000 | 5,533,818 | 177 MB | 769 core-hours |
+
+    - *The exact list alone reserves a third of common English words:* `bank`, `shop`, `mail`, `news`, `chat`,
+      `love`, `home`, `game`, `music` and `photo` are all domains' labels in the top 100,000, while `coffee` and
+      `pizza` are free. That works against the registry's purpose: the names people would most want are taken
+      from the start.
+    - *One edit of the top 1,000 adds little for words* (3.7 points) and costs a node 17 MB more.
+    - *One edit of the top 10,000 blocks four in five three-letter names* and needs 177 MB in every node.
+
+    That first rule, the exact top 100,000, is replaced by the one above: the aim is brands, not words. Measured the
+    same way, with the words from SCOWL (US spelling, no variants, lower case only; ESDB revision 92f7c7b).
+    - Size 35: 38,659 words, SHA-256 `8e60b7dd17984288ffb77d126737aca40754b9557a8ed16a53fefd3115b25c0f`.
+    - Size 50: 61,701 words, SHA-256 `35804b81b34e27b2a62a0e8fe71d4e6827f780fc405b123349904742931eca43`.
+
+    Of the 16,696 labels ranked 1,001 to 20,000, size 35 exempts 876 as words and size 50 exempts 1,050.
+
+    | Sample | Size 35, exact | Size 35, and near misses | Size 50, exact | Size 50, and near misses |
+    |---|---|---|---|---|
+    | Common English words, 2,048 | 37 (1.8%) | 177 (8.6%) | 36 (1.8%) | 176 (8.6%) |
+    | Three letters, 17,576 | 933 (5.3%) | 4,035 (23.0%) | 910 (5.2%) | 4,025 (22.9%) |
+    | Four letters, 456,976 | 1,058 (0.2%) | 13,879 (3.0%) | 1,036 (0.2%) | 13,861 (3.0%) |
+    | Real site names ranked 100,001 to 200,000, 86,900 | 0 | 1,373 (1.6%) | 0 | 1,373 (1.6%) |
+
+    - *A node holds 566,608 names* (size 35) or 566,454 (size 50): 18.1 MB of hashes, made once in 79 core-hours.
+    - *Most of what is left blocked of the words comes from near misses* of short top-1,000 labels, not from the
+      exact list.
+    - *Brands pass as words.* The first labels exempted, by rank, under size 35: `safety` (1,001), `translate`,
+      `consultant`, `core`, `wise`, `snowflake`, `fortune`, `battle`, `kernel`, `blackberry`, `one`, `site`,
+      `prom`, `rambler`, `notion`, `singular`, `calculator`, `index`, `economist`, `action`, `clerk`, `cam`,
+      `typing`, `rat`, `investing`, `ladies`, `elastic`, `escort`, `education`, `winner`, `pusher`, `dynamics`,
+      `split`, `sec`, `fox`, `blog`, `excite`, `sun`, `afraid`, `railway`, `home`, `hover`, `sky`, `vice`, `segment`,
+      `bookmark`, `football`, `acrobat`, `trip`, `medal` (2,022).
+    - Among them are companies' names: Snowflake, BlackBerry, Rambler, Notion, The Economist, Elastic, Fox, Excite,
+      Sky, Vice and Acrobat. Size 50 also exempts `admin`, `login` and `app`, which the hand list therefore holds.
+
+    *The third rule, decided:* only core words are exempted, and near misses come from labels of 5 or more letters.
+    - *The word list:* SCOWL 2020.12.07, files `english-words` and `american-words` at sizes 10 and 20. The release
+      tarball's SHA-256 is `5587667caa20c4891390c2d42dbb4d5c4c3f41bee77af1457ece3ba23fb859cc`, and the joined list's
+      is `7aa41508df71131910e42d7a0afa53cf7be7ac213d76ca3754c5293bc307e5dc`. Its generator at aspell.net no longer
+      gives size 20.
+    - It exempts 518 of the 16,696 labels ranked 1,001 to 20,000.
+
+    | Sample | Exact | And near misses |
+    |---|---|---|
+    | Common English words, 2,048 | 76 (3.7%) | 121 (5.9%) |
+    | Three letters, 17,576 | 950 (5.4%) | 950 (5.4%) |
+    | Four letters, 456,976 | 1,105 (0.2%) | 1,539 (0.3%) |
+    | Real site names ranked 100,001 to 200,000, 86,900 | 0 | 399 (0.5%) |
+
+    - *A node holds 526,933 names:* 16.9 MB of hashes, made once in 73 core-hours of Argon2.
+    - *Reserved again:* Snowflake, BlackBerry, Rambler, Elastic, The Economist and Acrobat. `fox` is reserved too, a
+      brand outside the core words.
+    - *Free as words:* `notion`, `excite`, `fortune`, `kernel`, `vice`, `sky` and `one`; `home` is a core word but
+      stays reserved by the hand list. The first exempted by rank are `safety`, `translate`, `consultant`, `core`,
+      `wise`, `fortune`, `battle`, `kernel`, `one`, `site`, `notion`, `singular`, `calculator`, `index`, `action`,
+      `cam`, `typing`, `rat`, `ladies`, `education`, `winner`, `dynamics`, `split`, `excite`, `sun`, `afraid`,
+      `railway`, `home`, `sky`, `vice`, `segment`, `football`, `trip`, `variety`, `island`, `justice`, `house`,
+      `science`, `unity`, `about`, `business`, `script`, `found`, `signal`, `nest`, `umbrella`, `mirror`, `energy`,
+      `register` and `customer`.
+
   - *index:* `TupleHash256("name-index"; w, length)`, with `w = Argon2id(name, a fixed salt, 64 MiB)`, about half
     a second to compute (review finding R4). The chain checks only the hash of `w`, never Argon2;
   - *expiry:* the expiry height;
@@ -1301,6 +1404,26 @@ Tor. The computing in it is about 0.15 ms a hop (section 4). A cell's round trip
    - It is also replaced when it is down, or fails the client's path-bias count, but no more than once a week for
      those reasons together. A third failure in that week leaves the client with no circuits rather than a fourth
      guard, and the client says so.
+   - *Launch guards* (built 2026-12-14, `peer::launch`). Until 2027-12-14 00:00 UTC a client's guards, and the
+     wallet's first relay, come from a list compiled into the signed release, so its ML-DSA-87 and SLH-DSA signatures
+     stand behind it.
+     - A guard is drawn from the list by operator, evenly, and then one of that operator's relays, so one operator
+       with many relays does not hold most clients' first hops.
+     - A kept guard not on the list is dropped.
+     - If none on the list counts, is apart from the exit and answers, the client stops: it fails closed rather than
+       draw another relay. The wallet then sends nothing through relays.
+     - `EntryNodes` still names guards by hand, with its warning.
+     - The public test network's list is the project's four relays: servers 1 to 3 and node 5. With server 3 the
+       exit, a client keeps three guards apart from it, and its first hop is the project's own.
+     - One operator's relays are kin (`peer::launch::kin`) and never two hops of one path; `peer::apart` adds that to
+       one relay, one bond and one /16, for the router and the wallet alike, and every hop is drawn apart from those
+       before it (audit #105). So that a path can be made of the project's relays, the test network lists each as an
+       operator of its own.
+     - The wallet's circuit draws its first relay by the same rule (#106), and the wallet reads the rule's end by the
+       chain's time, `chain::End::earliest`, not the machine's clock, which can be set ahead (#107). The router has no
+       chain and keeps the clock.
+     - Other builds have an empty list and no launch rule.
+     - The guard's position weight of 1.5 in relays' pay never enters this draw.
 4. **The cell's size and the handshake's weight.**
    - Cells stay 1,014 bytes in a 1,024-byte link message: twice Tor's, since an ML-KEM-1024 handshake would take
      seven of Tor's cells. A web page costs fewer cells, and a short message wastes at most one cell.
@@ -1385,9 +1508,13 @@ The run found three faults, each fixed:
 - A node built the payment mergers as it started: about 2 GB held from the first minute, too much beside a
   miner or on a small server. A node now builds them as it starts only with `--merge`; others build them when the
   first merged block comes (the run used a flag, `--lean`, for this before the main branch made it the rule).
-- A guard takes at most four links that came from one part of the network (`GROUP`): a fifth client at the
-  address of a relay already linked was refused. That is the node's rule against one network taking a node's
-  places, and it holds for clients as for peers; clients behind one address share four links to a guard.
+- A guard took at most four links that came from one part of the network (`GROUP`): a fifth client at the
+  address of a relay already linked was refused, and a guard held about 24 clients in all, since a client's link
+  took one of the node's places for peers (`PEERS` less the `WANT` it keeps for its own). Since then a client says
+  `Message::Client` first and a relay keeps it apart: at most `CLIENTS` (1,024, `--clients`) such links, not
+  counted by part of the network, told nothing of the chain, and dropped for anything but asking for the relays,
+  cells and keepalives. A link that comes when the places for peers are full has its handshake only while there
+  is room for a client, and goes at once if its first word is not `Client`.
 
 **Not measured yet.** Where the time of one circuit goes (the link's AES-GCM, the layer, the lock, the threads),
 and many clients on many links over hours.
@@ -1652,10 +1779,10 @@ with a warning when the client starts and in each line it logs of its state, and
 
 | Tor | Here | Verdict |
 |---|---|---|
-| `SocksPort` | SOCKS5, `CONNECT` only; the argument before the guard, else the file, else 127.0.0.1:9050 | Built |
+| `SocksPort` | SOCKS5, `CONNECT` only; the argument before the guard, else the file, else 127.0.0.1:9055, so Tor's 9050 stays free and a browser set for one is not quietly using the other (provisional). A port another program holds is named in the error. SOCKS4 gets SOCKS4's refusal and an HTTP request a page saying the port is SOCKS5, each with a warning in the log | Built |
 | `SocksPolicy` | `accept` or `reject` an address, a network with `/bits`, or `*`; the first that matches decides, and with none a connection is let in, as in Tor. A proxy listening on an address other machines reach needs a policy, or the client does not start (Tor only warns) | Built |
 | `SocksTimeout` | A local connection has this long (120 s) to ask, and then its stream to open (SOCKS code 6, or HTTP 504) | Built |
-| `SafeSocks`, `TestSocks` | SOCKS4 is refused and names go to the exit unresolved, which is what `SafeSocks` asks for | Built, always on |
+| `SafeSocks`, `TestSocks`, `WarnUnsafeSocks` | Tor's three, with Tor's defaults (0, 0, 1). A stream asked by address alone means the program looked the name up itself, outside the network: warned of at most once every five minutes, refused under `SafeSocks` (SOCKS code 2), and each request logged as safe or unsafe under `TestSocks`. A name is always resolved by the exit | Built |
 | `HTTPTunnelPort` | HTTP `CONNECT` only; any other method is answered 405 | Built |
 | `TransPort`, `NATDPort`, `TransProxyType` | None | Build later, for Linux and the BSDs |
 | `DNSPort`, `AutomapHostsOnResolve`, `VirtualAddrNetwork*`, `MapAddress` | None: exits open listed places, and a name is resolved by the exit | Not applicable until exits to the internet at large (section 8) |
@@ -1839,8 +1966,43 @@ not keep either. Losing the file only costs new guards.
 - No choice of exit country in the first versions: Tor took its country picker out of Tor VPN after it confused
   users in censored countries, who needed bridges instead.
 - What it will not claim: an ordinary browser pointed at it leaks through DNS, WebRTC and its fingerprint, which
-  is why Tor Browser exists. Until exits to the internet at large exist (section 8) the client reaches the
-  network's own services and the chain, and says so; a browser of its own is not planned.
+  is why Tor Browser exists. A browser of its own is not planned.
+- *Chrome and Edge, measured (2026-12-14).* Each was run headless with a fresh profile and Chromium's net log, and
+  pointed at a SOCKS5 server that records what it is asked. The page used a new random name for each way a browser
+  looks a name up: DNS prefetch, preconnect, a link, an image, `fetch`, and WebRTC's STUN servers (a random name and
+  `stun.l.google.com`).
+  - *With `--proxy-server="socks5://127.0.0.1:9055"` alone:*
+    - Every page request went to the proxy by name.
+    - DNS prefetch made no request.
+    - The browser's own lookups of page names ran against its cache and hosts file only (Chromium's tasks 4 and 9).
+    - WebRTC leaked in both browsers. The STUN servers' names went to the system's DNS server on port 53, and STUN
+      packets went straight to 74.125.250.129:19302, so a page learns the real address and the resolver.
+  - *Adding `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` alone:*
+    - Chrome sent no STUN packets in 3 runs of 3.
+    - Edge sent them in 1 of 2.
+    - The STUN names were still looked up through the system's DNS in 3 of 5.
+  - *Adding that and `--host-resolver-rules="MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"`:* no DNS query and no STUN packet
+    in 6 runs of 6 (3 Chrome, 3 Edge), with page names still going to the proxy. The rule must keep its spaces:
+    written without them, it did nothing.
+  - *So the line for either browser is the proxy, both flags and a profile of its own (`--user-data-dir`).* A
+    browser already running with the same profile ignores new flags, which is Chromium's behaviour (not measured
+    here).
+  - Firefox and Brave are not measured.
+- *One click* (2026-12-14, `nlz-router --browser`; `router::browser`, which the desktop app calls too). Most people
+  cannot set a SOCKS5 proxy, so once connected the router opens their own browser, set up for it:
+  - Firefox if there is one, else Chrome, else Edge, found where each installs itself.
+  - A profile of its own under the data directory (`browser-firefox`, `browser-chrome`, `browser-edge`), so the
+    person's usual profile, history and settings are untouched and nothing set here reaches them.
+  - *Chrome and Edge:* the proxy and the two flags above, each passed as one word, as the measured runs passed them.
+  - *Firefox:* a `user.js` in its profile, provisional until Firefox is measured:
+    - the SOCKS5 proxy with names sent through it (`network.proxy.socks_remote_dns` and `socks5_remote_dns`);
+    - no exceptions and no falling back to a direct connection (`no_proxies_on` empty, `failover_direct` off);
+    - its own resolver over HTTPS off (`network.trr.mode` 5);
+    - WebRTC off (`media.peerconnection.enabled`);
+    - lookups and connections made ahead of a click off (DNS prefetch, link prefetch, the predictor, speculative
+      connections);
+    - the captive-portal and connectivity checks off.
+  - It opens on null0z.org. The manual proxy steps stay for other programs.
 
 ### One app (target shape)
 

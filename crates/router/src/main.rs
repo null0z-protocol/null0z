@@ -2,11 +2,13 @@
 //! and 1929, `CONNECT` only), and an HTTP `CONNECT` one if asked, whose streams go by circuits through three relays
 //! to places the last one lists. It relays nothing for anyone else.
 //!
-//! `nlz-router [-f <settings>] [<listen>] <exit name> <place>=<name> x4... [middle name]`.
+//! `nlz-router [--browser] [-f <settings>] [<listen>] [<exit name> <place>=<name> x4... [middle name]]`: the build
+//! for the public test network starts with its servers when none are named (`BUILT_IN`). With `--browser` it opens
+//! a browser set to use it once it is connected (`browser`).
 //! The settings file takes Tor's names for the options this client has (`settings`, section 19); the place to
-//! listen on, given here, is its `SocksPort`, Tor's 127.0.0.1:9050 if neither gives one. Each node is pinned by
-//! name, as `node` pins a peer: the program opens the encrypted link to it, takes its signature over the link's
-//! name, and asks it for the relays' notices. Each notice's signature is checked here; that its bond is on the
+//! listen on, given here, is its `SocksPort`, 127.0.0.1:9055 if neither gives one (Tor's is 9050). Each node is
+//! pinned by name, as `node` pins a peer: the program opens the encrypted link to it, takes its signature over the
+//! link's name, and asks it for the relays' notices. Each notice's signature is checked here; that its bond is on the
 //! chain is the word of the nodes asked (provisional: the client follows no chain). At least four nodes must
 //! answer, and a relay counts if more than half of them know it: no one node can make relays up or leave honest
 //! ones out. A node that leaves out more than a quarter of those is named and no longer counted, and three must
@@ -33,7 +35,7 @@ use std::time::{Duration, Instant};
 
 use circuit::Cell;
 use link::{Open, Seal};
-use peer::{Message, Notice};
+use peer::{Message, Notice, apart};
 
 use crate::circuits::{Ends, Router};
 use crate::control::{Control, VERSION};
@@ -52,6 +54,14 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[String]) -> io::Result<()> {
+    if args.first().is_some_and(|flag| ["--help", "-h", "help"].contains(&flag.as_str())) {
+        println!("{HELP}");
+        return Ok(());
+    }
+    let (browser, args) = match args {
+        [flag, rest @ ..] if flag == "--browser" => (true, rest),
+        _ => (false, args),
+    };
     let (mut settings, args) = match args {
         [flag, file, rest @ ..] if flag == "-f" => (Settings::read(&fs::read_to_string(file)?)?, rest),
         _ => (Settings::default(), args),
@@ -68,6 +78,9 @@ fn run(args: &[String]) -> io::Result<()> {
         }
         _ => args,
     };
+    // A build for the public test network starts with its servers when no exit or node is named.
+    let built: Vec<String> = BUILT_IN.iter().map(|arg| (*arg).to_owned()).collect();
+    let args = if args.is_empty() && !built.is_empty() { &built[..] } else { args };
     let [exit, rest @ ..] = args else { return usage() };
     let exit = name(exit)?;
     let (nodes, middle): (Vec<&String>, Vec<&String>) = rest.iter().partition(|arg| arg.contains('='));
@@ -78,10 +91,13 @@ fn run(args: &[String]) -> io::Result<()> {
     };
     let (socks, http) = (listening(&settings.socks, &settings)?, listening(&settings.http, &settings)?);
     let control = settings.control.as_deref().map(control::bind).transpose()?;
-    let notices = known(&nodes, &settings)?;
-    let (guard, mut link, seal, mut open) = guarded(&notices, &exit, &directory.join(STATE), &settings)?;
+    println!("{UNDER}\n\nLearning the relays...");
+    let notices = known(&nodes, &settings).inspect_err(|_| none())?;
+    println!("{} relays known.\nBuilding a path through three relays...", notices.len());
+    let (guard, mut link, seal, mut open) =
+        guarded(&notices, &exit, &directory.join(STATE), &settings).inspect_err(|_| none())?;
     // A path is drawn here once so a client that can draw none says so before it listens.
-    path(&notices, &guard, middle.as_ref(), &exit)?;
+    path(&notices, &guard, middle.as_ref(), &exit).inspect_err(|_| none())?;
     log::say(Warn, "use this for testing, not for privacy you depend on.");
     let pinned = [(!settings.entry.is_empty(), "guard"), (middle.is_some(), "middle"), (true, "exit")];
     let pinned: Vec<&str> = pinned.iter().filter(|(named, _)| *named).map(|(_, hop)| *hop).collect();
@@ -99,9 +115,17 @@ fn run(args: &[String]) -> io::Result<()> {
     let start = Instant::now();
     let first = router.build()?;
     let built = start.elapsed().as_secs_f64() * 1e3;
-    let at = socks.first().map(|(listener, _)| listener.local_addr()).transpose()?;
-    let at = at.map_or_else(|| "nowhere".into(), |at| at.to_string());
-    println!("circuit through {} relays in {built:.1} ms; SOCKS5 at {at}", first.hops());
+    let proxy = socks.first().map(|(listener, _)| listener.local_addr()).transpose()?;
+    let at = proxy.map_or_else(|| "nowhere".into(), |at| at.to_string());
+    log::say(Info, &format!("circuit through {} relays in {built:.1} ms", first.hops()));
+    println!(
+        "\nConnected.\n\nPoint your browser at this SOCKS5 proxy:\n  {at}\n{DNS}\n\nThe exit is {}.\n",
+        hex(&exit)
+    );
+    if let (true, Some(proxy)) = (browser, proxy) {
+        opened(proxy, &directory);
+    }
+    println!("To stop, press Ctrl+C.");
     let quiet = Arc::clone(&router);
     thread::spawn(move || {
         while quiet.say(&Message::Quiet).is_ok() {
@@ -283,7 +307,11 @@ fn told(
 /// A listener for each of `ports`, each closed to the world: on this machine, or behind a `SocksPolicy`.
 fn listening(ports: &[Port], settings: &Settings) -> io::Result<Vec<(TcpListener, Port)>> {
     let bound = |port: &Port| {
-        let listener = TcpListener::bind(&port.at)?;
+        let listener = TcpListener::bind(&port.at).inspect_err(|error| {
+            if let (ErrorKind::AddrInUse, Ok(at)) = (error.kind(), port.at.parse::<SocketAddr>()) {
+                taken(at);
+            }
+        })?;
         if !settings.closed(listener.local_addr()?.ip()) {
             let why = "a proxy on an address other machines reach needs a SocksPolicy saying who may use it";
             return Err(io::Error::new(ErrorKind::InvalidInput, why));
@@ -293,8 +321,44 @@ fn listening(ports: &[Port], settings: &Settings) -> io::Result<Vec<(TcpListener
     ports.iter().map(bound).collect()
 }
 
+/// What `nlz-router --help` prints: what the program is, what it takes, how to use and stop it.
+const HELP: &str = "nlz-router: NLZ Router, a SOCKS5 proxy on this computer whose streams go through three relays.
+
+usage: nlz-router [--browser] [-f <settings>] [<listen>] [<exit name> <place>=<name> x4... [<middle name>]]
+  --browser         once connected, open Firefox, else Chrome, else Edge, in a profile of its own set to use it
+  -f <settings>     a settings file, in Tor's names (docs/network.md, section 19)
+  <listen>          where the proxy listens: 127.0.0.1:9055 if neither this nor the settings give one
+  <exit name>       the relay the streams leave from, by its name (64 hex digits)
+  <place>=<name>    four nodes or more to learn the relays from, each pinned by its name
+  <middle name>     the middle relay; drawn afresh for each circuit if none is named
+The build for the public test network needs no exit or nodes: it starts with the network's three servers, the
+third its exit.
+
+Point a browser's SOCKS5 proxy at <listen> and send name lookups through it too. Ctrl+C stops it.
+The guard it keeps and the control port's cookie are in its data directory: DataDirectory in the settings, or
+%LOCALAPPDATA%\\nlz-router on Windows and ~/.nlz-router elsewhere. It is for testing, not for privacy you depend on.";
+
+/// Opens a browser pointed at `proxy` in a profile of its own under `directory`, and says which, or why not.
+fn opened(proxy: SocketAddr, directory: &Path) {
+    match router::browser::open(proxy, directory, router::browser::PAGE) {
+        Ok((browser, _)) => {
+            let profile = router::browser::profile(browser.kind, directory);
+            println!(
+                "Opened {:?} in a profile of its own, set to use NLZ Router:\n  {}\n",
+                browser.kind,
+                profile.display()
+            );
+        }
+        Err(error) => println!("No browser was opened: {error}.\nSet one to the proxy above by hand.\n"),
+    }
+}
+
+/// Says how the program is called.
 fn usage<T>() -> io::Result<T> {
-    eprintln!("usage: nlz-router [-f <settings>] [<listen>] <exit name> <place>=<name> x4... [<middle name>]");
+    eprintln!(
+        "usage: nlz-router [--browser] [-f <settings>] [<listen>] [<exit name> <place>=<name> x4... [<middle name>]]"
+    );
+    eprintln!("nlz-router --help says more.");
     Err(ErrorKind::InvalidInput.into())
 }
 
@@ -344,17 +408,30 @@ fn linked(place: &str, name: &[u8; 32], settings: &Settings) -> io::Result<(TcpS
     let mut link = proxy::connect(place, settings.proxy.as_ref())?;
     link.set_nodelay(true)?;
     link.set_read_timeout(Some(Duration::from_secs(30)))?;
-    let (seal, mut open) = link::connect(&mut link, random())?;
+    let (mut seal, mut open) = link::connect(&mut link, random())?;
     if !shown(&open.receive(&mut link)?, &seal, name) {
         return Err(io::Error::new(ErrorKind::PermissionDenied, format!("{place} is not the node named")));
     }
+    // A client, not a node: a relay gives it a place apart from its peers' and tells it nothing of the chain.
+    seal.send(&mut link, &Message::Client.encode())?;
     Ok((link, seal, open))
 }
 
 /// The fewest nodes a client asks for the relays, and the fewest that must be left once those that leave relays out
-/// are not counted: one dropped still leaves enough.
-const ASKED: usize = 4;
-const LEFT: usize = 3;
+/// are not counted: one dropped still leaves enough. The public test network has three servers at public addresses,
+/// all run by the project, so its build asks three and needs two (provisional).
+const ASKED: usize = if cfg!(feature = "public-test-network") { 3 } else { 4 };
+const LEFT: usize = ASKED - 1;
+
+/// The exit and the nodes a build for the public test network starts with when none are named: the network's three
+/// servers, each pinned by its name, the third its exit to the open web (`docs/network.md`, section 8).
+#[rustfmt::skip]
+const BUILT_IN: &[&str] = if cfg!(feature = "public-test-network") { &[
+    "9488cda017da1892e635a222aae5f7530e86e25dd82743f212171dcac37b4c79",
+    "5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3",
+    "77.216.251.212:18445=1f054ba6578664a6ce990f6e838b4fa08568ead6eefc97f11ed18c2242070029",
+    "68.164.5.219:18445=9488cda017da1892e635a222aae5f7530e86e25dd82743f212171dcac37b4c79",
+] } else { &[] };
 
 /// The relays that count among those the nodes asked know, and which nodes are not counted: those that left out
 /// more than a quarter of what most of the others agree on.
@@ -419,29 +496,31 @@ fn path(notices: &[Notice], guard: &[u8; 32], middle: Option<&[u8; 32]>, exit: &
     Ok([guard, middle, exit])
 }
 
-/// Whether two relays may share a path: not one relay, not bonded in one transaction (two bonds paid together are
-/// one owner's, the one family the client can see without the chain), not in one part of the network but on this
-/// machine's own addresses.
-fn apart(a: &Notice, b: &Notice) -> bool {
-    keys::node_name(&a.key) != keys::node_name(&b.key)
-        && a.bond.0 != b.bond.0
-        && (a.place.ip().is_loopback() || group(&a.place) != group(&b.place))
-}
-
-/// The part of the network a place is in: the first half of an IPv4 address, the first quarter of an IPv6 one.
-fn group(at: &SocketAddr) -> Vec<u8> {
-    match at.ip() {
-        std::net::IpAddr::V4(ip) => ip.octets()[..2].to_vec(),
-        std::net::IpAddr::V6(ip) => ip.octets()[..4].to_vec(),
-    }
-}
-
 /// Reads a SOCKS5 greeting and `CONNECT` and gives the place asked for as `host:port`, and the user name and
 /// password if the program gave them (RFC 1929). Any login is taken: it only keeps streams apart, as in Tor
 /// (`IsolateSOCKSAuth`), and one is chosen when offered, so a program that sets one gets its isolation.
 fn asked(local: &mut (impl Read + Write)) -> io::Result<(String, Option<Vec<u8>>)> {
     let mut head = [0; 2];
     local.read_exact(&mut head)?;
+    // What a program set up for another proxy sends first: SOCKS4's version, or an HTTP request's first letter.
+    if head[0] == 4 {
+        local.write_all(&[0, 91, 0, 0, 0, 0, 0, 0])?;
+        let why = "it asked in SOCKS4, which this proxy does not speak: set it to SOCKS5";
+        return Err(io::Error::new(ErrorKind::Unsupported, why));
+    }
+    if head[0].is_ascii_uppercase() {
+        // The request's head is read first: closed unread, the connection is reset and the page never shows.
+        let (mut seen, mut chunk) = (head.to_vec(), [0; 1024]);
+        while !seen.windows(4).any(|end| end == b"\r\n\r\n") && seen.len() < 16 << 10 {
+            match local.read(&mut chunk)? {
+                0 => break,
+                read => seen.extend_from_slice(&chunk[..read]),
+            }
+        }
+        local.write_all(NOT_HTTP)?;
+        let why = "it spoke HTTP to the SOCKS port: set it to a SOCKS5 proxy, or use HTTPTunnelPort";
+        return Err(io::Error::new(ErrorKind::Unsupported, why));
+    }
     let mut methods = vec![0; head[1].into()];
     local.read_exact(&mut methods)?;
     let Some(method) = [2, 0].into_iter().find(|method| head[0] == 5 && methods.contains(method)) else {
@@ -483,6 +562,39 @@ fn asked(local: &mut (impl Read + Write)) -> io::Result<(String, Option<Vec<u8>>
     local.read_exact(&mut port)?;
     Ok((format!("{host}:{}", u16::from_be_bytes(port)), auth))
 }
+
+/// The words a person reads in the terminal (the designs' `router.*`), apart from the log's.
+const UNDER: &str = "NLZ Router";
+const DNS: &str = "Turn on the browser's setting that sends name lookups through the proxy.";
+const NONE: &str = "No relays reachable.\nNLZ Router has stopped. It never uses relays it does not know.\n\nWhat to do:\n  \
+1. Check that this computer is online.\n  2. Wait a minute and start NLZ Router again.\n  \
+3. If it goes on, get the latest version from null0z.org.";
+/// What is logged of a program that spoke to the proxy in a way it does not take.
+pub const WRONG: &str = "A program spoke to the proxy in a way it does not take.";
+/// What to do about it, before the port.
+pub const WRONG_DO: &str = "In the browser's proxy settings, choose SOCKS5 (or \"SOCKS v5\"), not HTTP, and type";
+
+/// Says that another program holds the place to listen at, and how to start on the next port.
+fn taken(at: SocketAddr) {
+    let next = SocketAddr::new(at.ip(), at.port().wrapping_add(1));
+    println!(
+        "\nPort {} is taken.\nAnother program on this computer is using {at}. NLZ Router has stopped.\n",
+        at.port()
+    );
+    println!("Close the other program and start NLZ Router again.\nOr start it on another port:\n  nlz-router {next}");
+}
+
+/// Says that no relay could be reached, and what to do: the start stops after.
+fn none() {
+    println!("\n{NONE}");
+}
+
+/// The answer to a browser that asks the SOCKS port as an HTTP proxy, as Tor answers it.
+const NOT_HTTP: &[u8] =
+    b"HTTP/1.0 501 NLZ Router is not an HTTP proxy\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
+<html><head><title>NLZ Router is not an HTTP proxy</title></head><body><h1>NLZ Router is not an HTTP proxy</h1>\
+<p>This port is a SOCKS5 proxy. Set the browser to use SOCKS5 at this address and port, with names sent through \
+the proxy.</p></body></html>\n";
 
 /// Reads RFC 1929's user name and password and accepts them: the two, each after its length.
 fn login(local: &mut (impl Read + Write)) -> io::Result<Vec<u8>> {
@@ -648,6 +760,29 @@ mod tests {
         assert!(asked(&mut local).is_err());
         let (mut local, _) = listener.accept().unwrap();
         assert_eq!(asked(&mut local).unwrap(), ("10.0.0.1:80".into(), Some(b"\x02u1\x01p".to_vec())));
+        asker.join().unwrap();
+    }
+
+    #[test]
+    fn a_program_set_for_socks4_or_http_is_told_so() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let asker = thread::spawn(move || {
+            let mut four = TcpStream::connect(at).unwrap();
+            four.write_all(&[4, 1, 0, 80, 10, 0, 0, 1, 0]).unwrap();
+            let mut answer = [0; 8];
+            four.read_exact(&mut answer).unwrap();
+            assert_eq!(answer[..2], [0, 91], "SOCKS4's refusal");
+            let mut http = TcpStream::connect(at).unwrap();
+            http.write_all(b"GET http://null0z.org/ HTTP/1.1\r\nHost: null0z.org\r\n\r\n").unwrap();
+            let mut page = String::new();
+            http.read_to_string(&mut page).unwrap();
+            assert!(page.starts_with("HTTP/1.0 501 NLZ Router is not an HTTP proxy"));
+        });
+        for _ in 0..2 {
+            let (mut local, _) = listener.accept().unwrap();
+            assert_eq!(asked(&mut local).unwrap_err().kind(), ErrorKind::Unsupported);
+        }
         asker.join().unwrap();
     }
 }

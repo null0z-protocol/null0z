@@ -67,13 +67,21 @@ pub const STRETCH: u64 = if cfg!(feature = "test-network") {
 /// pay earned is). From the start: the public test network's chain began again on 2026-12-13.
 pub const HELD_FROM: u64 = 0;
 
-/// What block `height` sets aside for the relays while `relays` are registered: a period's pay for each, spread
-/// over the period, and never more than 0.5% of the subsidy (the owner's decision, 2026-12-12: every relay is paid
-/// in full up to that limit, 360 relays at 25 coins a block). It comes out of the miner's reward.
+/// What block `height` sets aside for the relays: 3.1% of the subsidy while the treasury takes its 6.9%, 5% after,
+/// whether or not any relay is registered (the owner's rule, 2026-12-13, `design/relay-pool.md`: the pool fills for
+/// the relays to come). Before `POOL_FROM`, a period's pay for each of the `relays` registered, spread over the
+/// period, up to 0.5%. It comes out of the miner's reward.
 #[must_use]
 pub fn relay_share(height: u64, relays: u64) -> u64 {
-    (relays.saturating_mul(RELAY_PAY) / WEEK).min(subsidy(height) / 200)
+    let most = subsidy(height) / 200;
+    let set = subsidy(height) * if height < HALVING { 31 } else { 50 } / PER;
+    // `checked_sub`, not a comparison: `POOL_FROM` is 0 on every network but one.
+    height.checked_sub(POOL_FROM).map_or((relays.saturating_mul(RELAY_PAY) / WEEK).min(most), |_| set)
 }
+
+/// The first block whose relay share is paid whatever the relays: block 360 of the public test network, whose chain
+/// ran by the earlier rule until then; from the first block elsewhere.
+pub const POOL_FROM: u64 = if cfg!(feature = "public-test-network") { 360 } else { 0 };
 
 /// The treasury's share of a subsidy, in parts of `PER`: 6.9%.
 const SHARE: u64 = 69;
@@ -121,6 +129,13 @@ mod tests {
                 last.saturating_sub(first) * subsidy(first)
             })
             .sum()
+    }
+
+    #[test]
+    fn the_relay_pool_fills_with_no_relay_registered() {
+        assert_eq!(relay_share(POOL_FROM + 1, 0), subsidy(1) * 31 / 1_000, "3.1%");
+        assert_eq!(relay_share(POOL_FROM + 1, 1_000), subsidy(1) * 31 / 1_000, "and no more with many");
+        assert_eq!(relay_share(HALVING, 0), subsidy(HALVING) / 20, "5% once the treasury's share ends");
     }
 
     #[test]

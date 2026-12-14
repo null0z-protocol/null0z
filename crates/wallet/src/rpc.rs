@@ -14,7 +14,7 @@ use hash::Digest;
 use keys::{Seed, TAddr};
 use rpc::{Json, coins, quote};
 use std::collections::HashMap;
-use std::io::{self, Error};
+use std::io::{self, Error, ErrorKind};
 use std::net::{SocketAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
@@ -37,6 +37,7 @@ pub fn serve(seed: &Seed, store: &Path, node: &str, place: &str) -> io::Result<(
         return Err(Error::other("the wallet answers on this computer only, at 127.0.0.1"));
     }
     let wallet = Wallet::open(seed, store, node)?;
+    private(&wallet.cookie)?;
     let listener = TcpListener::bind(at)?;
     println!("answering at {at}, the cookie in {}", wallet.cookie.display());
     std::thread::scope(|scope| {
@@ -49,6 +50,23 @@ pub fn serve(seed: &Seed, store: &Path, node: &str, place: &str) -> io::Result<(
         let secret = crate::random::<32>()?;
         Err(rpc::serve(&listener, &wallet.cookie, &secret, |method, params| wallet.called(method, params)))
     })
+}
+
+/// Whether the folder of `cookie`, which spends, is the user's own. On Unix the file is written for its owner alone
+/// (`rpc::serve`). On Windows it takes its folder's permissions, and a folder outside the user's profile, as one under
+/// `C:\` is, lets every account on the computer read it, so the wallet does not answer there (audit #89).
+fn private(cookie: &Path) -> io::Result<()> {
+    if cfg!(windows) {
+        let home = std::env::var_os("USERPROFILE").map(PathBuf::from).ok_or(ErrorKind::NotFound)?;
+        let folder = cookie.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        if !std::fs::canonicalize(folder)?.starts_with(std::fs::canonicalize(home)?) {
+            return Err(Error::other(
+                "on Windows the store must be in a folder under your user folder (C:\\Users\\<you>), which other \
+                 accounts cannot read: the cookie beside it spends",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// A payment `sendtoaddress` made, kept beside the store.

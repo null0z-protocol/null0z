@@ -43,6 +43,13 @@ pub struct Settings {
     pub warn: Vec<u16>,
     /// `RejectPlaintextPorts`: ports whose streams are refused.
     pub reject: Vec<u16>,
+    /// `SafeSocks`: a stream asked for by address alone is refused, since the program looked the name up itself,
+    /// outside the network.
+    pub safe_socks: bool,
+    /// `WarnUnsafeSocks`: such a stream is let through with a warning, at most one every five minutes.
+    pub warn_unsafe: bool,
+    /// `TestSocks`: each SOCKS request is logged as safe, by name, or unsafe, by address.
+    pub test_socks: bool,
     /// `Socks5Proxy` or `HTTPSProxy`: the proxy the client's links to nodes go through, if any.
     pub proxy: Option<Proxy>,
     /// `Log`: where the client's messages go, and from what severity.
@@ -161,6 +168,9 @@ const REFUSED: [(&str, &str); 20] = [
 ];
 /// What is said of an option that is neither taken nor refused.
 const LATER: &str = "not an option this client takes yet (docs/network.md, section 19)";
+/// Where the proxy listens if nothing says: not Tor's 9050, so the two run side by side and a browser set for one is
+/// not quietly using the other (provisional).
+pub const SOCKS: &str = "127.0.0.1:9055";
 /// Ports Tor warns of by default: telnet, POP2, POP3 and IMAP, which send passwords in the clear.
 const PLAIN: [u16; 4] = [23, 109, 110, 143];
 /// The guard drops a link that says nothing for 20 minutes (the node's `SILENT`): a keepalive must come sooner.
@@ -169,7 +179,7 @@ const SILENT: Duration = Duration::from_mins(20);
 impl Default for Settings {
     fn default() -> Self {
         Self {
-            socks: vec![Port::new("127.0.0.1:9050".into(), -1)],
+            socks: vec![Port::new(SOCKS.into(), -1)],
             http: vec![],
             policy: vec![],
             socks_timeout: Duration::from_secs(120),
@@ -184,6 +194,9 @@ impl Default for Settings {
             heartbeat: Duration::from_hours(6),
             warn: PLAIN.to_vec(),
             reject: vec![],
+            safe_socks: false,
+            warn_unsafe: true,
+            test_socks: false,
             proxy: None,
             log: Log::default(),
             control: None,
@@ -259,6 +272,9 @@ impl Settings {
                     Some(every) if every.is_zero() || every >= Duration::from_mins(30) => settings.heartbeat = every,
                     _ => return Err(bad("0, or 30 minutes or more")),
                 },
+                "SafeSocks" => settings.safe_socks = flag(value).ok_or_else(|| bad("0 or 1"))?,
+                "WarnUnsafeSocks" => settings.warn_unsafe = flag(value).ok_or_else(|| bad("0 or 1"))?,
+                "TestSocks" => settings.test_socks = flag(value).ok_or_else(|| bad("0 or 1"))?,
                 "WarnPlaintextPorts" => settings.warn = ports(value).ok_or_else(|| bad("not a list of ports"))?,
                 "RejectPlaintextPorts" => settings.reject = ports(value).ok_or_else(|| bad("not a list of ports"))?,
                 "Socks5Proxy" | "HTTPSProxy" if settings.proxy.is_some() => {
@@ -350,6 +366,15 @@ fn names(text: &str) -> Option<Vec<[u8; 32]>> {
 /// A time above zero.
 fn some(text: &str) -> Option<Duration> {
     interval(text).filter(|time| !time.is_zero())
+}
+
+/// Tor's yes or no: 1 or 0.
+fn flag(text: &str) -> Option<bool> {
+    match text {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    }
 }
 
 /// A `SocksPort` or `HTTPTunnelPort` value: a place or a port on 127.0.0.1, then Tor's isolation flags.
@@ -447,6 +472,10 @@ mod tests {
         ] {
             assert!(Settings::read(text).is_err(), "{text}");
         }
+        let settings = Settings::read("SafeSocks 1\nWarnUnsafeSocks 0\nTestSocks 1").unwrap();
+        assert!(settings.safe_socks && !settings.warn_unsafe && settings.test_socks);
+        assert!(Settings::default().warn_unsafe && Settings::default().socks[0].at == SOCKS);
+        assert!(Settings::read("SafeSocks yes").is_err());
         let error = Settings::read("SocksPort 127.0.0.1:9050\nExitNodes abc").unwrap_err().to_string();
         assert!(error.contains("line 2") && error.contains("ExitNodes"), "{error}");
         let error = Settings::read("StrictNodes 1").unwrap_err().to_string();

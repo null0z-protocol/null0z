@@ -11,18 +11,21 @@ workspace = true
 [features]
 # Circuits through relays (`docs/network.md`): the cell as a message. Off until a protocol number is set for it.
 circuits = ["dep:circuit"]
+# The public test network: its launch guards, the project's servers (`launch`).
+public-test-network = []
 
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }
 circuit = { version = "0.1.0", path = "../circuit", optional = true }
 forks = { version = "0.1.0", path = "../forks" }
 hash = { version = "0.1.0", path = "../hash" }
+# A relay's name from its key, for which relays may share a path (`apart`); already under `tx`.
+keys = { version = "0.1.0", path = "../keys" }
 state = { version = "0.1.0", path = "../state" }
 route = { version = "0.1.0", path = "../route" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]
 coinbase = { path = "../coinbase" }
-keys = { path = "../keys" }
 money = { path = "../money" }
 note = { path = "../note" }

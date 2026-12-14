@@ -61,6 +61,7 @@ pub fn made<'a>(command: &str, rest: &[&str], ledger: &'a Ledger) -> io::Result<
         ("swap-lock", [file, amount, lock, blocks]) => {
             let ((hash, with), height) = (self::lock(lock)?, ledger.end.height.saturating_add(number(blocks)?));
             println!("locked to the hash; this wallet's again from block {height}");
+            println!("{ORDER}");
             let to = vec![(address(file)?, units(amount)?, [0; note::MEMO])];
             Ok((to, None, Some(Swap::Lock { hash, with, height })))
         }
@@ -70,6 +71,14 @@ pub fn made<'a>(command: &str, rest: &[&str], ledger: &'a Ledger) -> io::Result<
             let opens = coin.note.lock.as_ref().is_some_and(|lock| note::locked_by(lock.with, &secret) == lock.hash);
             if !ledger.own(coin) || !opens {
                 return Err(Error::other("that secret does not open a note locked to this wallet at that place"));
+            }
+            // A claim shows the secret. Too near the refund's height, the payer can take the note back and the
+            // other chain's coins with the secret too, so it is not made (audit #90).
+            let refund = coin.note.lock.as_ref().map_or(0, |lock| lock.height);
+            if ledger.end.height.saturating_add(MARGIN) >= refund {
+                return Err(Error::other(format!(
+                    "the payer may take this note back from block {refund}, too near to claim it safely; not claimed"
+                )));
             }
             Ok((vec![], Some((coin, path)), Some(Swap::Claim(secret))))
         }
@@ -84,6 +93,16 @@ pub fn made<'a>(command: &str, rest: &[&str], ledger: &'a Ledger) -> io::Result<
         _ => usage(),
     }
 }
+
+/// The fewest blocks a claim must leave before the refund's height, for it to be mined in time (audit #90;
+/// provisional): an hour at five minutes a block.
+pub const MARGIN: u64 = 12;
+
+/// The order of a swap's two timelocks, printed with each lock made.
+const ORDER: &str = "the one who made the secret takes the other side's coins first, which shows the secret: so the \
+    lock that comes back to the secret's maker must open well after the other chain's lock comes back to the other \
+    side. Blocks come every 5 minutes on Null0z (1 on the public test network), 10 on Bitcoin, 2.5 on Litecoin; \
+    leave hours between the two";
 
 /// The hash in a lock file and which hash it is: `k` for SHA-256 (Bitcoin, Litecoin, and EVM's SHA-256
 /// precompile), `e` for Keccak-256 (EVM's own).
@@ -137,6 +156,7 @@ fn htlc(chain: &str, lock: &str, claim: &str, refund: &str, locktime: u32) -> io
             // longer preimage of the same hash, which opens nothing here, and take its note back after the height.
             println!("Lock the coins only in an HTLC contract whose claim takes a bytes32 preimage, never `bytes`;");
             println!("the claim shows the secret there.");
+            println!("{ORDER}");
             return Ok(());
         }
         _ => return usage(),
@@ -152,6 +172,7 @@ fn htlc(chain: &str, lock: &str, claim: &str, refund: &str, locktime: u32) -> io
     println!(
         "Pay the coins to the address; claim with <signature> <secret> 1, refund from {locktime} with <signature> 0."
     );
+    println!("{ORDER}");
     Ok(())
 }
 

@@ -11,7 +11,7 @@ use hash::{Digest, Second, Tag, hash, second, shake};
 use libcrux_ml_dsa::ml_dsa_87::{self, MLDSA87KeyPair, MLDSA87Signature, MLDSA87VerificationKey};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
 use slh_dsa::{Shake256s, SigningKey, VerifyingKey};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The wallet seed: 256 bits, written down as 24 words.
 pub type Seed = [u8; 32];
@@ -85,8 +85,39 @@ pub fn nk(seed: &Seed) -> Zeroizing<Digest> {
 
 /// The view key pair of address `index` (0 is the main address).
 #[must_use]
-pub fn view(seed: &Seed, index: u32) -> MlKem1024KeyPair {
-    mlkem1024::generate_key_pair(*derive(seed, b"view", index))
+pub fn view(seed: &Seed, index: u32) -> View {
+    View(Some(mlkem1024::generate_key_pair(*derive(seed, b"view", index))))
+}
+
+/// An ML-KEM-1024 key pair whose private key is wiped when it is dropped: libcrux's types are not (audit #87).
+pub struct View(Option<MlKem1024KeyPair>);
+
+impl std::ops::Deref for View {
+    type Target = MlKem1024KeyPair;
+    fn deref(&self) -> &MlKem1024KeyPair {
+        self.0.as_ref().unwrap_or_else(|| unreachable!("taken only when dropped"))
+    }
+}
+
+impl Drop for View {
+    fn drop(&mut self) {
+        if let Some(pair) = self.0.take() {
+            let mut private: [u8; 3_168] = pair.into_parts().0.into(); // ML-KEM-1024's private key
+            private.zeroize();
+        }
+    }
+}
+
+impl Drop for Spend {
+    fn drop(&mut self) {
+        self.ml_dsa.signing_key.as_ref_mut().zeroize(); // the SLH-DSA key and the enroll secret wipe themselves
+    }
+}
+
+impl Drop for Identity {
+    fn drop(&mut self) {
+        self.0.signing_key.as_ref_mut().zeroize();
+    }
 }
 
 /// Address `index`, ready to hand to a payer.
@@ -528,7 +559,7 @@ mod tests {
         let (mut one, other) = (transparent(&SEED, 0), transparent(&SEED, 1));
         assert_ne!(*one.enroll, *other.enroll);
         let before = t_address(&one);
-        one.enroll = other.enroll;
+        one.enroll = other.enroll.clone();
         let after = t_address(&one);
         assert!(after[..HALF] != before[..HALF] && after[HALF..] != before[HALF..], "in each half");
     }

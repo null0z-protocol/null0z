@@ -11,7 +11,8 @@
 //! them plain until `lock` seals it), `address`, `store`, `chain`, `peers` if the person wrote one (other
 //! computers' nodes, one a line), and the settings Run a node writes: `run` (`off`, `node` or `miner`; a folder
 //! from before with words and no `run` ran a node that mined, and still does), `rewards` (where mining pays, if
-//! not `address`), `threads`, `fast`, `relay` and `listed`.
+//! not `address`), `threads`, `fast`, `relay` and `listed`; and `port`, the port it last listened on, which tells
+//! the desktop app where this computer's node is.
 
 mod first;
 mod run;
@@ -25,7 +26,7 @@ use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::thread::sleep;
 use std::time::Duration;
-use words::{Choice, Leave, answers, asked, left, picked, said, secret, word};
+use words::{Choice, Leave, answers, asked, left, picked, said, secret, wipe, word};
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -54,6 +55,7 @@ fn started(args: &[String]) -> io::Result<()> {
         return Err(Error::other(word("error.role")));
     }
     made_private(data)?;
+    fs::write(data.join("port"), port)?;
     let mut home = Home { data: data.to_owned(), port: port.to_owned(), passphrase: None, node: None };
     match role {
         "node" => return home.node(false)?.status().map(drop),
@@ -156,10 +158,11 @@ impl Home {
             }
         }
         if renewed(&self.data, first)? {
-            println!(
-                "{}",
-                said("address.renewed", &[("old", &self.file("address").with_extension("old").display().to_string())])
-            );
+            // The old address by its ends: whole, it is thousands of characters.
+            let chars: Vec<char> = held.trim().chars().collect();
+            let ends = |range: std::ops::Range<usize>| chars.get(range).unwrap_or_default().iter().collect::<String>();
+            let old = format!("{}...{}", ends(0..10), ends(chars.len().saturating_sub(5)..chars.len()));
+            println!("{}\n{}", word("start.void.title"), said("start.void.text", &[("old", &old)]));
             if self.node.is_some() && run::running(self) == run::Run::Miner {
                 self.stop()?;
                 self.start()?;
@@ -451,14 +454,6 @@ fn lock(home: &mut Home) -> io::Result<String> {
     wipe(plain);
     home.passphrase = Some(chosen);
     Ok(word("lock.done").to_owned())
-}
-
-/// Overwrites `text`'s bytes before they are freed (audit #25): the passphrase and the words are not left in
-/// freed memory. Copies made on the way (the terminal's, the pipe's) are beyond reach.
-fn wipe(text: String) {
-    let mut bytes = text.into_bytes();
-    bytes.fill(0);
-    std::hint::black_box(&bytes);
 }
 
 /// The program of that name in the directory this one is in.

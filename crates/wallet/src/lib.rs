@@ -15,7 +15,7 @@ use channel::public::{CHANNEL, Channel, Held};
 use coinbase::Coinbase;
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed, TAddr};
-use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
+use libcrux_ml_kem::mlkem1024::{self, MlKem1024PublicKey};
 use link::{Open, Seal};
 use note::{Lock, LockHash, MEMO, Note, Output};
 use peer::{Message, Notice};
@@ -23,7 +23,7 @@ use spend::{Input, Witness};
 use state::Block;
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
-use std::io::{self, ErrorKind, Read, Write};
+use std::io::{self, Error, ErrorKind, Read, Write};
 use std::iter::{once, repeat};
 use std::net::TcpStream;
 use std::ops::Range;
@@ -172,7 +172,7 @@ pub struct Owned {
 
 /// What scanning needs, made once: each address's view key and two owner tags, and `nk`.
 pub struct Viewer {
-    addresses: Vec<(MlKem1024KeyPair, Digest, Digest)>,
+    addresses: Vec<(keys::View, Digest, Digest)>,
     nk: Zeroizing<Digest>,
     /// What the secrets of the wallet's saved notes come from.
     saving: Zeroizing<Digest>,
@@ -866,10 +866,16 @@ pub struct Node<S> {
     /// The relays registered on the chain as the wallet followed it: when there are three or more with notices,
     /// a payment goes by three of them, drawn here, and not by the node's peers.
     pub relays: Vec<Bond>,
+    /// The chain's time as the wallet followed it (`chain::End::earliest`), the launch rule's clock (`peer::launch`):
+    /// the machine's clock can be set ahead, the chain's cannot without work.
+    pub time: u64,
     /// The SOCKS5 proxy a link to the first relay goes by, if the wallet's links do.
     pub proxy: Option<String>,
     /// The names of the relays the last transaction sent went by, in order; none if it went by the node.
     pub by: Vec<[u8; 32]>,
+    /// Whether a transaction may go to the node as it is, when the wallet cannot draw three relays: only when the
+    /// one sending asked for it (`wallet --direct`), or for a hub's own transactions, a relay's already (audit #86).
+    pub direct: bool,
 }
 
 impl<S: Read + Write> Node<S> {
@@ -880,7 +886,19 @@ impl<S: Read + Write> Node<S> {
     pub fn connect(mut stream: S, randomness: [u8; 64]) -> io::Result<Self> {
         let (seal, open) = link::connect(&mut stream, randomness)?;
         let lot = Zeroizing::new(hash(Tag::Route, &[&randomness, b"asks"]));
-        Ok(Node { stream, seal, open, path: vec![], lot, asked: 0, relays: vec![], proxy: None, by: vec![] })
+        Ok(Node {
+            stream,
+            seal,
+            open,
+            path: vec![],
+            lot,
+            asked: 0,
+            relays: vec![],
+            time: 0,
+            proxy: None,
+            by: vec![],
+            direct: false,
+        })
     }
 
     /// The link, once the node at the other end has shown it is the one named `name` (`keys::node_name` of its
@@ -1010,53 +1028,36 @@ impl<S: Read + Write> Node<S> {
     pub fn stamped(&mut self, tx: Tx, nonce: u64, randomness: [u8; 32]) -> io::Result<()> {
         let stem = Message::Stem(Box::new(tx), nonce).encode();
         self.by.clear();
-        // By three relays the chain registers, drawn by the wallet and joined by it: no node it talks to picks
-        // the path, and a key no bond stands for is no relay. If the first cannot be reached, by the node's peers.
-        if let Ok(path) = self.drawn(&randomness) {
-            let keys: Vec<[u8; route::KEY]> = path.iter().map(|notice| notice.route).collect();
-            let mut count = 100_u8;
-            let fresh = || {
-                count += 1;
-                hash::hash(hash::Tag::Route, &[&randomness, &[count]])[..32].try_into().unwrap_or([0; 32])
-            };
-            let (packet, _) = route::wrap(&keys, &stem, fresh).ok_or(ErrorKind::InvalidData)?;
-            let link = hash::hash(hash::Tag::Route, &[&randomness, b"link"]);
-            if self.handed(path[0].place, packet, link).is_ok() {
-                self.by = path.iter().map(|notice| keys::node_name(&notice.key)).collect();
-                return Ok(());
+        // By three relays the chain registers, drawn by the wallet and joined by it: no node it talks to picks the
+        // path, and a key no bond stands for is no relay. There is no quiet second way: a path the node named could
+        // be its own, and a transaction sent to it as it is ties the payment to this wallet's address (audit #86).
+        let path = match self.drawn(&randomness) {
+            Ok(path) => path,
+            Err(_) if self.direct => {
+                self.seal.send(&mut self.stream, &stem)?;
+                return self
+                    .ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()));
             }
-        }
-        // Wrapped for the node, one of its peers and one of that peer's peers, as far as the node names them
-        // (`crates/route`): the node hands on what it cannot read, and the last reads a transaction it cannot
-        // tell came from here.
-        let ways = self.ask(&Message::GetRoutes, |answer| match answer {
-            Message::Paths(ways) => Some(ways),
-            _ => None,
-        })?;
-        let mut count = 0_u8;
-        let mut random = || {
+            Err(e) => return Err(Error::other(format!("{UNWRAPPED} ({e})"))),
+        };
+        let keys: Vec<[u8; route::KEY]> = path.iter().map(|notice| notice.route).collect();
+        let mut count = 100_u8;
+        let fresh = || {
             count += 1;
-            let mut bytes = [0; 32];
-            bytes.copy_from_slice(&hash::hash(hash::Tag::Route, &[&randomness, &[count]])[..32]);
-            bytes
+            hash::hash(hash::Tag::Route, &[&randomness, &[count]])[..32].try_into().unwrap_or([0; 32])
         };
-        let mut pick = |of: usize| usize::from(u16::from_le_bytes([random()[0], random()[1]])) % of.max(1);
-        let path: Vec<[u8; route::KEY]> = match &ways[..] {
-            [own, peers @ ..] if !own.is_empty() && !peers.is_empty() => {
-                let way = &peers[pick(peers.len())];
-                let on: Vec<_> = way.iter().skip(1).filter(|key| **key != own[0] && **key != way[0]).collect();
-                [own[0], way[0]].into_iter().chain(on.get(pick(on.len())).map(|key| **key)).collect()
-            }
-            _ => vec![],
-        };
-        let packet = route::wrap(&path, &stem, random);
-        let message = packet.map_or(stem, |(packet, _)| Message::Packet(packet).encode());
-        self.seal.send(&mut self.stream, &message)?;
-        self.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
+        let (packet, _) = route::wrap(&keys, &stem, fresh).ok_or(ErrorKind::InvalidData)?;
+        let link = hash::hash(hash::Tag::Route, &[&randomness, b"link"]);
+        self.handed(path[0].place, packet, link).map_err(|e| {
+            Error::other(format!("the first relay of the path did not take it, so it was not sent ({e})"))
+        })?;
+        self.by = path.iter().map(|notice| keys::node_name(&notice.key)).collect();
+        Ok(())
     }
 
-    /// Three registered relays, drawn at random from the notices the node gives that the chain stands behind. An
-    /// error if there are not three.
+    /// Three registered relays, drawn at random from the notices the node gives that the chain stands behind, the
+    /// first a launch guard while the launch rule holds (`peer::launch`). An error if there are not three, or no
+    /// launch guard among them while it holds.
     fn drawn(&mut self, randomness: &[u8; 32]) -> io::Result<Vec<Notice>> {
         if self.relays.len() < 3 {
             return Err(ErrorKind::NotFound.into());
@@ -1065,7 +1066,7 @@ impl<S: Read + Write> Node<S> {
             Message::Relays(notices) => Some(notices),
             _ => None,
         })?;
-        let path = draw(backed(notices, &self.relays), 3, randomness);
+        let path = launched(backed(notices, &self.relays), randomness, self.time);
         if path.len() == 3 { Ok(path) } else { Err(ErrorKind::NotFound.into()) }
     }
 
@@ -1113,6 +1114,11 @@ impl<S: Read + Write> Node<S> {
 }
 
 /// The notices among `notices` that the chain stands behind, one for each relay: the bond is one of `relays`,
+/// Why a transaction was not sent: fewer than three registered relays answered, and it would have reached the node
+/// as it is, tied to the address that sent it. It starts `relays:`, for a program reading it.
+pub const UNWRAPPED: &str = "relays: fewer than three registered relays answered, so the payment would reach the node \
+    unwrapped and tied to this computer's address: it was not sent (--direct sends it to the node as it is)";
+
 /// registered for the key's name, the key signed the notice, and it names a hub (a relay always runs one).
 #[must_use]
 pub fn backed(notices: Vec<Notice>, relays: &[Bond]) -> Vec<Notice> {
@@ -1128,12 +1134,34 @@ pub fn backed(notices: Vec<Notice>, relays: &[Bond]) -> Vec<Notice> {
     good
 }
 
-/// `count` of `notices` drawn at random by `randomness`, or as many as there are.
+/// A path of three of `notices` drawn by `randomness`, no two near (`peer::apart`): while the launch rule holds at
+/// `now`, its first a launch guard and none if no launch guard is among them, so the wallet never hands a packet to
+/// another first relay.
+#[must_use]
+pub fn launched(mut notices: Vec<Notice>, randomness: &[u8; 32], now: u64) -> Vec<Notice> {
+    if !peer::launch::on(now) {
+        return draw(notices, 3, randomness);
+    }
+    let names: Vec<[u8; 32]> = notices.iter().map(|notice| keys::node_name(&notice.key)).collect();
+    let lot = hash(Tag::Route, &[randomness, b"launch"]);
+    let Some(first) = peer::launch::drawn(&names, u64::from_le_bytes(std::array::from_fn(|at| lot[at]))) else {
+        return Vec::new();
+    };
+    let Some(at) = names.iter().position(|name| *name == first) else { return Vec::new() };
+    let first = notices.swap_remove(at);
+    notices.retain(|notice| peer::apart(notice, &first));
+    let mut path = vec![first];
+    path.extend(draw(notices, 2, randomness));
+    path
+}
+
+/// `count` of `notices` drawn at random by `randomness`, no two near (`peer::apart`), or as many as there are.
 #[must_use]
 pub fn draw(mut notices: Vec<Notice>, count: u8, randomness: &[u8; 32]) -> Vec<Notice> {
-    let mut path = vec![];
+    let mut path: Vec<Notice> = vec![];
     for draw in 0..count {
         let lot = hash(Tag::Route, &[randomness, b"draw", &[draw]]);
+        notices.retain(|notice| path.iter().all(|on| peer::apart(notice, on)));
         if !notices.is_empty() {
             path.push(notices.swap_remove(usize::from(u16::from_le_bytes([lot[0], lot[1]])) % notices.len()));
         }
@@ -1986,7 +2014,11 @@ mod tests {
             txs: [0; 64],
             nonce: 0,
         };
-        let coinbase = coinbase::pay(height, &[(miner.clone(), money::reward(height) + fees)], [1; 32]);
+        let coinbase = coinbase::pay(
+            height,
+            &[(miner.clone(), (money::reward(height) - money::relay_share(height, 0)) + fees)],
+            [1; 32],
+        );
         let mut block = Block { header, coinbase, reports: vec![], txs, merge: vec![] };
         block.header.txs = block.txs_root();
         state.apply(&block, &[0; 32], block.header.time, |_| true).unwrap();
@@ -2007,7 +2039,11 @@ mod tests {
             assert!(them.add(Block::decode(&next.encode()).unwrap(), NOW, WORK) && ours.add(next, NOW, WORK));
         }
         let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
-        assert_eq!((ours.notes.len(), held(&ours)), (1, money::reward(1)), "the first block pays nothing");
+        assert_eq!(
+            (ours.notes.len(), held(&ours)),
+            (1, (money::reward(1) - money::relay_share(1, 0))),
+            "the first block pays nothing"
+        );
         assert_eq!((ours.end.height, ours.anchor()), (state.height(), state.tree().root()));
 
         let (coins, fee) = choose(&ours.notes, 1, 7, 1).unwrap();
@@ -2029,7 +2065,11 @@ mod tests {
         let ours_tx = tx.encode();
         let paying = block(&mut state, &miner, vec![tx]);
         assert!(them.add(Block::decode(&paying.encode()).unwrap(), NOW, WORK) && ours.add(paying, NOW, WORK));
-        assert_eq!(held(&ours), money::reward(1) + money::reward(2) - 7 - fee, "another reward, less what was paid");
+        assert_eq!(
+            held(&ours),
+            (money::reward(1) - money::relay_share(1, 0)) + (money::reward(2) - money::relay_share(2, 0)) - 7 - fee,
+            "another reward, less what was paid"
+        );
         assert_eq!((ours.paid[0].mined, ours.paid[1].mined), (Some(at), None));
         let mut late = Ledger::new(Viewer::new(&THEM, 1));
         let third = block(&mut state, &miner, vec![]);

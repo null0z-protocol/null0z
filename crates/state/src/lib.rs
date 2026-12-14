@@ -585,6 +585,11 @@ mod tests {
     use money::reward as subsidy;
     use note::{Note, send};
 
+    /// The miner's part of block `height`'s new coins: the subsidy less the relays' share.
+    fn miners(height: u64) -> u64 {
+        subsidy(height) - money::relay_share(height, 0)
+    }
+
     const MINER: keys::Seed = [9; 32];
     /// Deriving an address makes an SLH-DSA key, which is slow; tests that run a maturity's worth of blocks derive it
     /// once.
@@ -664,7 +669,7 @@ mod tests {
         let ((id, index), coin) = coinbase::treasury(2).unwrap();
         assert_eq!(state.unspent(&id, index), Some((money::treasury(2), coin.t_addr)));
         assert_eq!(state.transparent(), money::treasury(1) + money::treasury(2));
-        assert_eq!(state.pool() + state.transparent(), money::subsidy(1) + money::subsidy(2));
+        assert_eq!(state.pool() + state.transparent() + state.relay_pool(), money::subsidy(1) + money::subsidy(2));
         // Invariant: a block taken off takes its coin with it.
         state.undo(undo.into_iter().next_back().unwrap());
         assert_eq!((state.unspent(&id, index), state.transparent()), (None, money::treasury(1)));
@@ -790,14 +795,14 @@ mod tests {
     #[test]
     fn coins_cross_between_the_pools_in_the_open() {
         let (mut state, id) = funded();
-        let mined = subsidy(1) + subsidy(2);
+        let mined = miners(1) + miners(2);
         assert_eq!((open(&state), state.pool()), (100, mined - 100), "fees stay with the miner's notes");
         assert_eq!(state.unspent(&id, 0), Some((100, keys::t_address(t_keys(0)))));
 
         let pay_tx = pay(&state, &[(id, 0)], vec![pays(60, 1), pays(30, 0)], 10);
         let paid = pay_tx.id();
         next(&mut state, vec![pay_tx]).unwrap();
-        assert_eq!((open(&state), state.pool()), (90, mined + subsidy(3) - 90));
+        assert_eq!((open(&state), state.pool()), (90, mined + miners(3) - 90));
         assert_eq!(state.unspent(&id, 0), None);
         assert_eq!(state.unspent(&paid, 1).unwrap().0, 30);
 
@@ -812,7 +817,7 @@ mod tests {
             Some(Reject::Proof)
         );
         state.apply(&b, &WORK, b.header.time, |asked| matches!(asked, Proved::Tx(_, 30))).unwrap();
-        assert_eq!((open(&state), state.pool()), (60, mined + subsidy(3) + subsidy(4) - 60));
+        assert_eq!((open(&state), state.pool()), (60, mined + miners(3) + miners(4) - 60));
     }
 
     #[test]
@@ -929,20 +934,21 @@ mod tests {
         let mut undone = state.clone();
         undone.undo(Undo::decode(&undo.encode()).unwrap());
         assert!(undone == before && undone.relay(&id, 0).is_none());
-        // Each block from the next sets aside a period's pay spread over the period; the period's end pays it out.
-        let (registered, end) = (before.height(), before.height().next_multiple_of(money::WEEK));
+        // Every block sets aside the relays' share, a relay or none; the period's end pays it out.
+        let end = before.height().next_multiple_of(money::WEEK);
         let left = end - state.height();
         grow(&mut state, left);
-        assert_eq!(state.relay_pool(), (end - registered - 1) * money::relay_share(1, 1));
+        assert_eq!(state.relay_pool(), (end - 1) * money::relay_share(1, 1));
         // The only relay: no one checks it, so it has earned nothing and the pool keeps its pay (audit #65).
         let mut unchecked = state.clone();
         grow(&mut unchecked, 1);
-        assert_eq!(unchecked.relay_pool(), (end - registered) * money::relay_share(1, 1));
+        assert_eq!(unchecked.relay_pool(), end * money::relay_share(1, 1));
         // As if it had passed every check of the period: one passed of one.
         let tally = [&[0; 16][..], &1u64.to_le_bytes(), &name, &1u64.to_le_bytes(), &1u64.to_le_bytes()].concat();
         state.checks = coinbase::Checks::decode(&mut &tally[..]).unwrap();
         grow(&mut state, 1);
-        let paid = (end - registered) * money::relay_share(1, 1);
+        // A period's pay at most; the rest stays in the pool for the relays to come.
+        let paid = (end * money::relay_share(1, 1)).min(money::RELAY_PAY);
         let at = [&end.to_le_bytes()[..], &id, &0u32.to_le_bytes(), &paid.to_le_bytes(), &bond(until)[..]];
         let pay = hash::hash(hash::Tag::RelayPay, &at);
         assert_eq!(
@@ -951,7 +957,7 @@ mod tests {
             "held at its bond, its owner's when the term ends"
         );
         assert_eq!(state.relay(&pay, 0), Some((name, paid)), "and counted with it, as interest");
-        assert_eq!(state.relay_pool(), 0);
+        assert_eq!(state.relay_pool(), end * money::relay_share(1, 1) - paid);
         let left = until - state.height();
         grow(&mut state, left);
         assert_eq!(state.relay(&id, 0), None, "its term is out");
@@ -1056,7 +1062,7 @@ mod tests {
         assert_eq!(next(&mut state.clone(), vec![unshield(&state, 1, vec![pays(all, 0)], 1)]), Err(Reject::Pool));
         let most = unshield(&state, 1, vec![pays(all - 1, 0)], 1);
         next(&mut state, vec![most]).unwrap();
-        assert_eq!((open(&state), state.pool()), (all - 1, subsidy(3) + 1));
+        assert_eq!((open(&state), state.pool()), (all - 1, miners(3) + 1));
     }
 
     #[test]
@@ -1064,7 +1070,7 @@ mod tests {
         let mut state = State::default();
         grow(&mut state, 3);
         assert_eq!(state.height(), 3);
-        assert_eq!(state.pool(), subsidy(1) + subsidy(2));
+        assert_eq!(state.pool(), miners(1) + miners(2));
     }
 
     #[test]

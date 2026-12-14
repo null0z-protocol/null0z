@@ -23,8 +23,13 @@ use peer::{Message, Notice};
 
 use crate::log::Severity::{Debug, Info, Notice as Told, Warn};
 use crate::settings::{Isolate, Port, Settings};
-use crate::{Front, Outcome, answer, asked, lock, log, path, post, proxy, random, reply, tunnel};
+use crate::{Front, Outcome, WRONG, WRONG_DO, answer, asked, lock, log, path, post, proxy, random, reply, tunnel};
 
+/// What is logged of a stream asked for by address, let through or refused under `SafeSocks`.
+const UNSAFE: &str = "A program asked for a site by number, not by name. The browser is looking up names by \
+itself, so your provider can see them. Turn on its setting that sends name lookups through the proxy.";
+const UNSAFE_REFUSED: &str = "A program asked for a site by number, not by name: refused under SafeSocks. Turn on \
+the browser's setting that sends name lookups through the proxy.";
 /// The most isolation groups with circuits at once: a stream of one group more is refused.
 const GROUPS: usize = 64;
 /// How many more circuits a stream tries after one whose exit did not answer in `CircuitStreamTimeout`.
@@ -49,6 +54,8 @@ pub struct Router {
     dormant: AtomicBool,
     /// When the last `SIGNAL NEWNYM` ran, or the one waiting will.
     newnym: Mutex<Option<Instant>>,
+    /// When a stream asked by address was last warned of (`WarnUnsafeSocks`).
+    warned: Mutex<Option<Instant>>,
     /// The settings it runs under.
     pub settings: Settings,
 }
@@ -110,6 +117,7 @@ impl Router {
             used: Mutex::new(Instant::now()),
             dormant: AtomicBool::new(false),
             newnym: Mutex::default(),
+            warned: Mutex::default(),
             settings,
         }
     }
@@ -313,6 +321,29 @@ impl Router {
         format!("{} circuits, {clean} clean, {streams} streams, {groups} isolation groups{dormant}", circuits.len())
     }
 
+    /// Whether a SOCKS stream asked for `host` may go on: asked by name, or by address with `SafeSocks` off. One
+    /// asked by address means the program looked the name up itself, outside the network: warned of at most once
+    /// every five minutes (`WarnUnsafeSocks`), refused under `SafeSocks`, each logged under `TestSocks`.
+    fn by_name(&self, host: &str) -> bool {
+        let named = host.trim_matches(['[', ']']).parse::<std::net::IpAddr>().is_err();
+        if self.settings.test_socks {
+            log::say(
+                Told,
+                if named { "a SOCKS5 request by name: safe" } else { "a SOCKS5 request by address: unsafe" },
+            );
+        }
+        if named {
+            return true;
+        }
+        let now = Instant::now();
+        let mut warned = lock(&self.warned);
+        if self.settings.warn_unsafe && warned.is_none_or(|at| now >= at + Duration::from_mins(5)) {
+            *warned = Some(now);
+            log::say(Warn, if self.settings.safe_socks { UNSAFE_REFUSED } else { UNSAFE });
+        }
+        !self.settings.safe_socks
+    }
+
     /// One local program's stream: asked for over SOCKS5 or HTTP `CONNECT`, opened on a circuit of its group, then
     /// carried both ways until either side ends it.
     fn serve(self: &Arc<Self>, mut local: TcpStream, port: &Port, front: Front) {
@@ -326,12 +357,26 @@ impl Router {
             Front::Socks => asked(&mut until),
             Front::Http => tunnel(&mut until).map(|place| (place, None)),
         };
-        let Ok((place, auth)) = asked else { return };
+        let (place, auth) = match asked {
+            Ok(asked) => asked,
+            Err(error) if error.kind() == ErrorKind::Unsupported => {
+                let port = local.local_addr().map_or(0, |at| at.port());
+                for line in [WRONG.to_string(), error.to_string(), format!("{WRONG_DO} {port}.")] {
+                    log::say(Warn, &line);
+                }
+                return;
+            }
+            Err(_) => return,
+        };
         let (host, number) = proxy::split(&place).unwrap_or(("", 0));
         // A `.nlz` name is the network's own: never asked of an exit, whose resolver is the open web's. Until names
         // are built none resolves (section 9: then the project's own alone, until registration opens).
         if nlz(host) {
             log::say(Told, "a stream to a .nlz name refused: names are not built yet");
+            _ = answer(&mut local, Outcome::Ruled);
+            return;
+        }
+        if matches!(front, Front::Socks) && !self.by_name(host) {
             _ = answer(&mut local, Outcome::Ruled);
             return;
         }

@@ -1,6 +1,5 @@
 activity.kind.received: Received
 activity.kind.sent: Sent
-address.renewed: This wallet's address has changed: addresses are made differently since the file address was written. Mining now pays the new one. NLZ mined to the old one is not this wallet's; the old address is kept in {old}.
 error.failed: That did not work: {why}
 error.no_node: There is no node to read the chain from. Turn on Run a node, or name a node in the file {peers}.
 error.role: The role is wallet, node or miner, or none.
@@ -182,6 +181,8 @@ sent.title: Sent
 settings.reads.own: This computer's node
 settings.reads: The wallet reads the chain from
 settings.rewards: Mining rewards go to
+start.void.text: The old one, {old}, was made by an older version and is not your wallet's. Mining now pays your wallet. Anything mined to the old address cannot be spent.
+start.void.title: The mining address was replaced.
 state.off: off
 state.on: on
 threads.ask: Mining threads, from 1 to {most}

@@ -245,9 +245,14 @@ mod tests {
     #[test]
     fn exact_pay_is_valid() {
         let fees = 3_000;
-        assert!(valid(&pay(HEIGHT, &[(miner(), subsidy(HEIGHT) + fees)], [1; 32]), fees, 0));
+        assert!(valid(
+            &pay(HEIGHT, &[(miner(), subsidy(HEIGHT) - money::relay_share(HEIGHT, 0) + fees)], [1; 32]),
+            fees,
+            0
+        ));
         let half = subsidy(HEIGHT) / 2;
-        let split = [(miner(), half), (keys::address(&MINER, 1), subsidy(HEIGHT) - half + fees)];
+        let rest = subsidy(HEIGHT) - money::relay_share(HEIGHT, 0) - half + fees;
+        let split = [(miner(), half), (keys::address(&MINER, 1), rest)];
         assert!(valid(&pay(HEIGHT, &split, [1; 32]), fees, 0));
         let less = mined(HEIGHT, 10);
         assert!(less < subsidy(HEIGHT) && valid(&pay(HEIGHT, &[(miner(), less + fees)], [1; 32]), fees, 10), "relays");
@@ -305,7 +310,8 @@ mod tests {
 
     #[test]
     fn bytes_round_trip() {
-        let coinbase = pay(HEIGHT, &[(miner(), 1), (miner(), subsidy(HEIGHT) - 1)], [1; 32]);
+        let coinbase =
+            pay(HEIGHT, &[(miner(), 1), (miner(), subsidy(HEIGHT) - money::relay_share(HEIGHT, 0) - 1)], [1; 32]);
         let back = Coinbase::decode(&coinbase.encode()).unwrap();
         assert_eq!(back.encode(), coinbase.encode());
         assert!(valid(&back, 0, 0));
@@ -321,7 +327,8 @@ mod tests {
         assert_ne!(id, treasury(HEIGHT + 1).unwrap().0.0, "a coin of its own each block");
         assert!(!valid(&pay(HEIGHT, &[(miner(), money::subsidy(HEIGHT))], [1; 32]), 0, 0), "the miner takes it all");
         assert!(treasury(0).is_none() && treasury(money::HALVING).is_none(), "nothing at genesis or after four years");
-        assert!(valid(&pay(money::HALVING, &[(miner(), money::subsidy(money::HALVING))], [1; 32]), 0, 0));
+        let after = money::subsidy(money::HALVING) - money::relay_share(money::HALVING, 0);
+        assert!(valid(&pay(money::HALVING, &[(miner(), after)], [1; 32]), 0, 0));
     }
 
     #[test]

@@ -26,7 +26,7 @@
 //! - `send {"passphrase","to","amount","memo"[,"direct"]}`, `to` a private, unified or public address, and
 //!   `move {"passphrase","direction":"shield"|"unshield","amount"[,"direct"]}` → `{"txid"}`, each answered after
 //!   `{"id":n,"event":"proving"}`. The wallet keeps no spend key between payments, so each first moves the notes
-//!   that are due, one transaction a note, and then pays from the rest (spec: "The pool schedule"). `"direct":true` sends it to the node as it is when three relays cannot be drawn
+//!   the payment spends from the pool before the newest, one transaction a note, and then pays from them (spec: "The pool schedule"). `"direct":true` sends it to the node as it is when three relays cannot be drawn
 //!   (audit #86); without it that is the error `relays`.
 //! - Events: `{"event":"node","state":"catching_up"|"up_to_date"|"unreachable","height","peers":null}`, once each
 //!   time it changes (a node tells a wallet nothing of its peers), and `{"event":"locked"}`.
@@ -36,7 +36,7 @@
 //! Provisional.
 
 use crate::rpc::lock as held;
-use crate::{ADDRESSES, HALT, Reader, SERVING, again, chain, random, send, tag, written};
+use crate::{ADDRESSES, HALT, Reader, SERVING, again, chain, random, readied, send, tag, written};
 use hash::Digest;
 use keys::Seed;
 use rpc::{Json, quote};
@@ -265,17 +265,14 @@ impl Service<'_> {
         let mut followed = chain(&reader, self.store, self.node, &[]).map_err(|e| wrong("node", &e.to_string()))?;
         followed.1.direct |= direct;
         self.direct.fetch_or(direct, Ordering::Relaxed);
-        // Each due note moves alone, so the moves do not go together in one transaction (`Ledger::due`); a note
-        // sent is not due again, and the count bounds the loop.
-        for _ in 0..followed.0.due().len() {
-            if followed.0.due().is_empty() {
-                break;
-            }
-            send("move", &[], seed, &reader, self.store, followed).map_err(|e| refused(&e))?;
-            followed = chain(&reader, self.store, self.node, &[]).map_err(|e| wrong("node", &e.to_string()))?;
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        // Only the notes the payment spends from the pool before the newest move first, as the program's (audit
+        // #139); the rest move at their drawn heights.
+        if ["pay", "unshield"].contains(&command) {
+            let ready = readied(command, &rest, seed, &reader, (self.store, self.node), followed);
+            followed = ready.map_err(|e| refused(&e))?;
             followed.1.direct |= direct;
         }
-        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         let sent = send(command, &rest, seed, &reader, self.store, followed);
         Ok(Zeroizing::new(format!(r#"{{"txid":"{}"}}"#, rpc::hex(&sent.map_err(|e| refused(&e))?))))
     }

@@ -505,6 +505,16 @@ from a random number and takes the first one free, so a number does not count th
 - A relay extends a circuit only to a node it is linked to whose name a current notice of the chain carries. It
   does not dial out for an Extend; that comes with the node's choice of peers.
 - The relay's onion key is the one its packets use (`route`).
+- A circuit passes at most eight relays (`relay::LONGEST`, audit #122), as Tor allows eight `RELAY_EARLY` cells.
+  Otherwise one client's cell could be carried round the same relays again and again, each pass a circuit with its
+  own share of the queue. A relay that extends writes how many relays come before the next one into the last byte
+  of the handshake's last part, which the handshake does not fill. The eighth relay refuses to extend.
+  - The client's first relay reads 0, and a client that writes more only shortens its own circuit.
+  - A relay of an older version reads the byte as padding and sends 0 on, so no protocol change is needed. The
+    count then holds from the last relay that keeps it.
+- An exit refuses a stream that turns out to reach its own machine at any of its addresses, not only the one
+  registered (audit #132): a link from a machine to itself has one address at both ends. A place the exit lists
+  may be on its own machine.
 - A link that goes ends every circuit with an end on it, and the other end is told.
 - Each link has a queue of cells (16,384, about 16 MB) and a thread that writes them. Cells go into the queues
   under the table's lock, in the order their layers were put on, since a hop's keys move on with each cell.
@@ -1997,7 +2007,7 @@ not keep either. Losing the file only costs new guards.
     - The browser's own lookups of page names ran against its cache and hosts file only (Chromium's tasks 4 and 9).
     - WebRTC leaked in both browsers. The STUN servers' names went to the system's DNS server on port 53, and STUN
       packets went straight to 74.125.250.129:19302, so a page learns the real address and the resolver.
-  - *Adding `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` alone:*
+  - *Adding `--force-webrtc-ip-handling-policy=disable_non_proxied_udp` alone (not the policy's switch; see below):*
     - Chrome sent no STUN packets in 3 runs of 3.
     - Edge sent them in 1 of 2.
     - The STUN names were still looked up through the system's DNS in 3 of 5.
@@ -2007,14 +2017,29 @@ not keep either. Losing the file only costs new guards.
   - *So the line for either browser is the proxy, both flags and a profile of its own (`--user-data-dir`).* A
     browser already running with the same profile ignores new flags, which is Chromium's behaviour (not measured
     here).
+  - *A STUN server named by address undid that (2026-12-14, privacy test 1 in `design/privacy-tests.md`).* Website's
+    page https://null0z.org/check offers STUN at Cloudflare's addresses, so no name is looked up and the rule above
+    does not apply. With `--force-webrtc-ip-handling-policy`, Chrome and Edge both sent STUN packets straight to
+    those addresses, around the proxy, and Edge showed the page the home's public IPv4 and IPv6 addresses. Chromium's
+    switch for the policy is `--webrtc-ip-handling-policy`. With it, or with the policy in the profile's
+    `Preferences` (`webrtc.ip_handling_policy`), neither browser sent a STUN packet: 2 runs of 2 each for the
+    switch, 1 each for the preferences. The router now passes that switch and writes the policy into a new
+    profile's `Preferences`, so either alone holds.
   - Firefox and Brave are not measured.
 - *One click* (2026-12-14, `nlz-router --browser`; `router::browser`, which the desktop app calls too). Most people
   cannot set a SOCKS5 proxy, so once connected the router opens their own browser, set up for it:
+  - It opens on https://null0z.org/check, which shows the address a site sees and whether it is a Null0z exit, so
+    the first page proves the browser goes by the network. The exits are listed in the site's Worker: a new or moved
+    exit is added there.
   - Chrome if there is one, else Edge, else Firefox, found where each installs itself. Firefox comes last until it
     is measured, so the one-click path uses only measured settings.
   - It prints `browser: chrome` (or `edge`, `firefox`) when one opens, and `no-browser:` and the reason when none
     is found, each the first word of its line, so a program running it can tell which. The router keeps running
     either way; its proxy is still there for other programs.
+  - The window shows only what a newcomer needs: the proxy's address and the setting for name lookups are printed
+    only when no browser opened; the browser's own output goes to `browser.log` in the data directory; and routine
+    guard notes (a guard drawn, a guard passed over for being too near the exit) are logged at `info`, shown with
+    `Log info`.
   - A profile of its own under the data directory (`browser-firefox`, `browser-chrome`, `browser-edge`), so the
     person's usual profile, history and settings are untouched and nothing set here reaches them.
   - *Chrome and Edge:* the proxy and the two flags above, each passed as one word, as the measured runs passed them.

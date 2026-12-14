@@ -548,13 +548,14 @@ impl Ledger {
     }
 
     /// The notes to move to the newest pool by a block at the next height: each in a pool before the newest, at a
-    /// height drawn for it in the period from its nullifier so a wallet's moves do not go together; and any older
-    /// at once. A note a transaction sent in the last `PENDING` blocks spends is not due again.
+    /// height drawn for it in the period so a wallet's moves do not go together; and any older at once. The draw is
+    /// under `nk`: a move shows its nullifier, and a draw from that alone would tell anyone how late each move
+    /// came, which sets a wallet catching up apart from the rest (audit #113). A note a transaction sent in the last `PENDING` blocks spends is not due again.
     #[must_use]
     pub fn due(&self) -> Vec<&Coin> {
         let (newest, height) = (self.newest(), self.end.height);
         let drawn = |coin: &Owned| {
-            let lot = hash::hash(hash::Tag::Lot, &[&coin.nullifier, &newest.to_le_bytes()]);
+            let lot = hash::hash(hash::Tag::Lot, &[&*self.viewer.nk, &coin.nullifier, &newest.to_le_bytes()]);
             u64::from_le_bytes(*lot.first_chunk().unwrap_or(&[0; 8])) % money::PERIOD
         };
         let unsent = |coin: &Owned| self.sent.iter().all(|(nullifier, _)| *nullifier != coin.nullifier);

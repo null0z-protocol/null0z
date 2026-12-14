@@ -390,12 +390,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                         let (writers, mut opening) = (lock(&self.exits.writers), lock(&self.exits.opening));
                         let keys = writers.keys().chain(opening.iter());
                         let each = keys.filter(|key| (key.0, key.1) == circuit).count();
-                        if writers.len() + opening.len() >= EXITS || each >= EXITS_EACH {
+                        // A stream's number is opened once at a time: ended and begun again while its first
+                        // opening still ran, it added nothing to the count, and each turn a thread (audit #121).
+                        let key = (circuit.0, circuit.1, stream);
+                        let twice = opening.contains(&key) || writers.contains_key(&key);
+                        if twice || writers.len() + opening.len() >= EXITS || each >= EXITS_EACH {
                             drop((writers, opening));
                             self.circuited(|relay| relay.end(circuit, stream));
                             continue;
                         }
-                        opening.insert((circuit.0, circuit.1, stream));
+                        opening.insert(key);
                         drop((writers, opening));
                         streams.spawn(move || self.begin(streams, circuit, stream, &place));
                     }
@@ -429,7 +433,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             Ok(at) => [at].into_iter().filter(|at| self.exits.places.contains(at) || self.reaches(*at)).collect(),
             Err(_) => place.to_socket_addrs().map_or_else(|_| vec![], |at| at.filter(|at| self.reaches(*at)).collect()),
         };
-        let opened = at.iter().find_map(|at| TcpStream::connect_timeout(at, CONNECT).ok());
+        // An address of this machine's other than the one registered is known only once reached: a link from the
+        // machine to itself has one address at both ends (audit #132). A listed place may be this machine's.
+        let opened = at.iter().find_map(|at| {
+            let far = TcpStream::connect_timeout(at, CONNECT).ok()?;
+            (self.exits.places.contains(at) || !itself(&far)).then_some(far)
+        });
         lock(&self.exits.opening).remove(&key);
         let Some((mut far, near)) = opened.and_then(|far| far.try_clone().ok().map(|near| (far, near))) else {
             self.circuited(|relay| relay.end(circuit, stream));
@@ -531,6 +540,11 @@ Its design is at <a href=\"https://null0z.org\">null0z.org</a>.</p>
 </body></html>
 ";
 
+/// Whether `link` goes from this machine to itself: one address at both ends, or ends that cannot be told.
+fn itself(link: &TcpStream) -> bool {
+    link.local_addr().ok().zip(link.peer_addr().ok()).is_none_or(|(near, far)| near.ip() == far.ip())
+}
+
 /// Whether `ip` is on the open web: not private, loopback, link-local, unspecified or multicast, Tor's `private`
 /// list (`policies.c`, `private_nets`) with the shared address space of carriers, 100.64.0.0/10, beside it.
 fn public(ip: IpAddr) -> bool {
@@ -619,7 +633,7 @@ fn write(
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, Lines, Meter, month, nlz, notice, public};
+    use super::{Limits, Lines, Meter, itself, month, nlz, notice, public};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -668,6 +682,9 @@ mod tests {
         }
         assert!(nlz("null0z.nlz") && nlz("A.NLZ") && nlz("x.nlz."));
         assert!(!nlz("null0z.org") && !nlz("nlz") && !nlz(".nl") && !nlz("é") && !nlz("aénlz"));
+        // A link from this machine to an address of its own has that address at both ends (audit #132).
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        assert!(itself(&TcpStream::connect(listener.local_addr().unwrap()).unwrap()));
     }
 
     #[test]

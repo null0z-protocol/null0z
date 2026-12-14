@@ -448,6 +448,10 @@ pub enum Stopped {
     Bad,
     /// Its chain has more work and branches off below the blocks this pruned node has. Not the peer's fault.
     Deep,
+    /// Its chain starts from another block 0: another network, or a node not yet updated after the test network
+    /// started again. Drop it, but not its fault: every node of a home shares one address, and one late to update
+    /// would have the rest refused.
+    Apart,
     /// This node's disk failed.
     Disk(ErrorKind),
 }
@@ -671,6 +675,9 @@ impl Peer {
         let mut keys = Vec::with_capacity(headers.len());
         for h in headers {
             keys.push(end.key());
+            if h.height == 0 && h.id() != chain::GENESIS_ID {
+                return self.stop(Stopped::Apart);
+            }
             if !end.push(h, now) {
                 return self.stop(Stopped::Bad);
             }
@@ -777,7 +784,7 @@ pub fn parted(mut bytes: &[u8]) -> Option<Vec<Message>> {
 #[must_use]
 pub fn served(message: &Message, forks: &Forks) -> Option<Message> {
     Some(match message {
-        Message::GetHeaders(locator) => Message::Headers(fit(forks.after(locator, BATCH))),
+        Message::GetHeaders(locator) => Message::Headers(fit(forks.after(locator, BATCH, HEADERS))),
         Message::GetBlock(id) => forks.block(id).map_or(Message::Missing(*id), |block| Message::Block(Box::new(block))),
         Message::GetLight(id) => forks.light(id).map_or(Message::Missing(*id), |block| Message::Light(Box::new(block))),
         _ => return None,
@@ -1040,6 +1047,13 @@ mod tests {
         let wrong = Message::Block(Box::new(mine(&mut State::default(), 2, 7).remove(1)));
         assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Bad));
         assert_eq!(forks.state().height(), 1, "nothing was stored past block 0");
+
+        // A chain from another block 0, as a node not yet updated after a reset has: apart, not blamed.
+        let mut other = blocks[0].header.clone();
+        other.time += 1;
+        *peer = Peer::new(forks).0;
+        let apart = Message::Headers(vec![other]);
+        assert_eq!(peer.receive(apart, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Apart));
         close(vec![a]);
     }
 

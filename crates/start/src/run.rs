@@ -40,16 +40,20 @@ pub fn running(home: &Home) -> Run {
     }
 }
 
-/// What Run a node says, in words; for a miner, the time a block takes it alone, which its node writes each minute.
+/// What Run a node says, in words; for a miner, the time a block takes it alone, what a block pays and when it may
+/// be spent, which its node measures and writes each minute (`alone`: seconds, coins, blocks).
 pub fn state(home: &Home) -> String {
     match running(home) {
         Run::Off => word("state.off").to_owned(),
         Run::Node => word("run.state.node").to_owned(),
         Run::Miner => {
-            let alone = fs::read_to_string(home.file("chain").join("alone")).ok().and_then(|s| s.trim().parse().ok());
-            match alone {
-                Some(seconds) => said("run.state.mining", &[("time", &took(seconds))]),
-                None => word("run.state.miner").to_owned(),
+            let alone = fs::read_to_string(home.file("chain").join("alone")).unwrap_or_default();
+            match alone.split_whitespace().collect::<Vec<_>>()[..] {
+                [seconds, reward, maturity] if seconds.parse::<u64>().is_ok() => said(
+                    "run.state.mining",
+                    &[("time", &took(seconds.parse().unwrap_or(0))), ("reward", reward), ("maturity", maturity)],
+                ),
+                _ => word("run.state.miner").to_owned(),
             }
         }
     }

@@ -536,6 +536,10 @@ impl State {
             // channels come only out of one (`coinbase::registered`).
             let whole = splits(relay) || relay.receiver.is_none() && bond.value >= self.bond;
             check(relay.bonds(bond) && term && whole, Reject::Relay)?;
+            // A name registered is its owner's while its term runs: a bond posted for it under another owner would
+            // be the output whose term ends last, and take the relay's pay (audit #115).
+            let others = |r: &Registered| r.0 == relay.name && r.1 > self.height && r.2 != relay.owner;
+            check(!self.relays.values().any(others), Reject::Relay)?;
         }
         // What a split takes from the bond stays with it, less the fee: at the bond's address, or in the channel. The
         // bond pays at most the most a wallet pays (16 floors), or a miner's own transaction would free a bond before
@@ -740,6 +744,7 @@ impl State {
         check(fits(block), Reject::Size)?;
         let merged = !block.merge.is_empty();
         check(block.rooted(), Reject::Txs)?;
+        check(one_owner(&block.txs), Reject::Relay)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
@@ -875,6 +880,13 @@ fn paid_in(pools: &mut [u64], tx: &Tx, t_in: u64, newest: u32) -> Result<(), Rej
 
 fn check(holds: bool, otherwise: Reject) -> Result<(), Reject> {
     if holds { Ok(()) } else { Err(otherwise) }
+}
+
+/// Whether no two of `txs` register one relay's name under different owners: `admitted` judges each against the
+/// chain before the block, and cannot see the other (audit #115).
+fn one_owner(txs: &[Tx]) -> bool {
+    let mut owners = HashMap::new();
+    txs.iter().filter_map(|tx| tx.relay.as_ref()).all(|r| *owners.entry(r.name).or_insert(r.owner) == r.owner)
 }
 
 /// The term of the bond `tx` registers for `relay`, when it is split off one it spends, a hub's channel or a bond
@@ -1299,6 +1311,19 @@ mod tests {
         let mut undone = state.clone();
         undone.undo(Undo::decode(&undo.encode()).unwrap());
         assert!(undone == before && undone.relay(&id, 0).is_none());
+        // The name is its owner's while its term runs: a bond for it under another owner, whose later term would
+        // make it the output the relay's pay is reckoned from, is refused, in a later block or the same (audit #115).
+        let other = keys::t_address(t_keys(1));
+        let taking = |state: &State| {
+            let (until, receiver) = (until + 1, keys::relay_receiver(&name));
+            let out = tx::TOutput { value: money::BOND, t_addr: keys::t_shared(&other, &receiver, until) };
+            let relay = tx::Relay { bond: 0, name, owner: other, until, receiver: None };
+            Tx { relay: Some(relay), ..unshield(state, 3, vec![out], 1) }
+        };
+        assert_eq!(refused(&state, taking(&state)), Reject::Relay, "another owner's bond for the name");
+        let both = vec![register(&before, money::BOND, until, bond(until)), taking(&before)];
+        assert_eq!(next(&mut before.clone(), both).unwrap_err(), Reject::Relay, "nor in one block");
+        next(&mut before.clone(), vec![taking(&before)]).unwrap();
         // Every block sets aside the relays' share, a relay registered or not (protocol 15); a period's end pays at
         // most a 200th of the pool.
         let (end, share) = (before.height().next_multiple_of(money::WEEK), money::relay_share(1));

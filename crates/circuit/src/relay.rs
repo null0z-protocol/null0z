@@ -61,6 +61,14 @@ pub const MOST: usize = 8192;
 pub const LINK: usize = 1024;
 /// The most handshakes one link may have begun and not finished (provisional): a flood of first parts holds no more.
 pub const PARTS: usize = 4;
+/// The most relays a circuit may pass, Tor's eight `RELAY_EARLY` cells (audit #122): so one client's cell is not
+/// carried round the same relays again and again, each pass a circuit with its own share of the queue. A relay that
+/// extends writes in the last byte of the last part of the handshake it sends on how many relays come before the
+/// next, a byte the handshake does not fill; the client's first relay reads 0 there. A relay of an older version
+/// sends 0 on, so the count holds from the last such relay.
+pub const LONGEST: u8 = 8;
+// The byte is the handshake's last part's own: the handshake ends before it.
+const _: () = assert!(!ONION.is_multiple_of(BODY));
 /// The ticks (`Relay::tick`, one a second) a handshake may take to come whole: one left half sent holds its place no
 /// longer.
 pub const HALF: u64 = 30;
@@ -108,6 +116,8 @@ struct Through<L> {
     pad: Option<Pad>,
     /// Whether the circuit has had its opening: one each, so one circuit cannot spend the relay's budget.
     opened: bool,
+    /// How many relays the circuit passed before this one.
+    before: u8,
 }
 
 impl<L: Copy + Ord + Hash> Relay<L> {
@@ -337,6 +347,7 @@ impl<L: Copy + Ord + Hash> Relay<L> {
             return;
         }
         let half = self.making.remove(&end).expect("just gathered").1;
+        let before = body[BODY - 1];
         let onion = <&[u8; ONION]>::try_from(&half[..]).expect("all of it");
         let Some((hop, reply)) = answer(&self.keys, &self.name, onion, random) else {
             self.let_go(end.0);
@@ -345,7 +356,17 @@ impl<L: Copy + Ord + Hash> Relay<L> {
         let (gather, flow) = (Gather::default(), Flow::default());
         self.through.insert(
             end,
-            Through { hop, gather, next: None, created: vec![], extended: false, flow, pad: None, opened: false },
+            Through {
+                hop,
+                gather,
+                next: None,
+                created: vec![],
+                extended: false,
+                flow,
+                pad: None,
+                opened: false,
+                before,
+            },
         );
         out.extend(parts(&reply[..]).into_iter().map(|part| sent(end, Command::Created, part)));
     }
@@ -423,7 +444,15 @@ impl<L: Copy + Ord + Hash> Relay<L> {
                 let Some(((name, half), next)) = to.zip(to.and_then(|(name, _)| link(name))) else {
                     return self.close(end, out);
                 };
-                if self.through[&end].next.is_some() {
+                // Not further than once, not with streams open here, which would be left with no circuit, not back
+                // along the link it came by, and not past the `LONGEST` relays (audit #120, #122).
+                let here = &self.through[&end];
+                let before = here.before;
+                if here.next.is_some()
+                    || !here.flow.streams().is_empty()
+                    || next == end.0
+                    || before.saturating_add(2) > LONGEST
+                {
                     return self.close(end, out);
                 }
                 let mine = u32::from(self.name < *name) << 31;
@@ -439,7 +468,11 @@ impl<L: Copy + Ord + Hash> Relay<L> {
                 };
                 self.away.insert((next, number), end);
                 self.through.get_mut(&end).expect("checked").next = Some((next, number));
-                out.extend(parts(half).into_iter().map(|part| sent((next, number), Command::Create, part)));
+                let mut half = parts(half);
+                if let Some(last) = half.last_mut() {
+                    last[BODY - 1] = before + 1;
+                }
+                out.extend(half.into_iter().map(|part| sent((next, number), Command::Create, part)));
             }
             // Streams only at the last hop, and nothing a relay says: a circuit asking otherwise ends.
             _ => self.close(end, out),
@@ -534,24 +567,32 @@ impl<L: Copy + Ord + Hash> Relay<L> {
         }
         let other = if let Some(through) = self.through.remove(&end) {
             self.let_go(end.0);
-            self.padded = self.padded.saturating_sub(through.pad.as_ref().map_or(0, Pad::left));
-            let streams = through.flow.streams();
-            for stream in &streams {
-                self.ages.remove((end, *stream));
-            }
-            self.asks.extend(streams.into_iter().map(|stream| Ask::End { circuit: end, stream }));
+            self.forget(end, &through);
             through.next.inspect(|next| {
                 self.away.remove(next);
             })
         } else if let Some(toward) = self.away.remove(&end) {
-            let unsent = self.through.remove(&toward).and_then(|through| through.pad).map_or(0, |pad| pad.left());
-            self.padded = self.padded.saturating_sub(unsent);
+            if let Some(through) = self.through.remove(&toward) {
+                self.forget(toward, &through);
+            }
             self.let_go(toward.0);
             Some(toward)
         } else {
             None
         };
         out.extend(other.map(|other| sent(other, Command::Destroy, Box::new([0; BODY]))));
+    }
+
+    /// Lets go of what the relay held for the circuit `through`, whose end toward the client is `end`, whichever
+    /// side ended it: its padding owed, its waiting bodies' ages, and its streams, which the exit is asked to end.
+    /// Ended from the far side it once kept these, and an exit's connections stayed open for good (audit #120).
+    fn forget(&mut self, end: End<L>, through: &Through<L>) {
+        self.padded = self.padded.saturating_sub(through.pad.as_ref().map_or(0, Pad::left));
+        let streams = through.flow.streams();
+        for stream in &streams {
+            self.ages.remove((end, *stream));
+        }
+        self.asks.extend(streams.into_iter().map(|stream| Ask::End { circuit: end, stream }));
     }
 }
 
@@ -716,6 +757,37 @@ mod tests {
         }
         assert_eq!(client.hops(), 3);
         client
+    }
+
+    #[test]
+    fn a_circuit_with_a_stream_open_is_not_extended_and_its_end_lets_go_of_all_it_held() {
+        // A circuit through relays 1 and 2, with a stream open at 2 and a body of it not yet handed on.
+        let mut net = Net::new();
+        let (mut client, cells) = Client::create(9, &net.names[0], &net.keys[0], || [40; 32]).unwrap();
+        from(&mut net, 0, cells.into_iter().map(|cell| (1, cell)).collect());
+        assert_eq!(deliver(&mut net, &mut client), [Event::Built]);
+        let cells = client.extend(&net.names[1], &net.keys[1], || [50; 32]).unwrap();
+        from(&mut net, 0, cells.into_iter().map(|cell| (1, cell)).collect());
+        assert_eq!(deliver(&mut net, &mut client), [Event::Built]);
+        let (stream, cells) = client.begin(b"place").unwrap();
+        from(&mut net, 0, cells.into_iter().map(|cell| (1, cell)).collect());
+        deliver(&mut net, &mut client);
+        let [Ask::Begin { circuit, .. }] = net.relays[1].asks()[..] else { panic!("one stream asked for") };
+        let out = net.relays[1].connected(circuit, stream);
+        from(&mut net, 2, out);
+        assert_eq!(deliver(&mut net, &mut client), [Event::Connected(stream)]);
+        let (cells, _) = client.send(stream, b"held", || [5; 32]);
+        from(&mut net, 0, cells.into_iter().map(|cell| (1, cell)).collect());
+        deliver(&mut net, &mut client);
+        assert_eq!(net.relays[1].asks().len(), 1);
+        assert_eq!(net.relays[1].ages.len(), 1);
+        // Extended now, the stream would be left with no circuit, and a Destroy from the far side once kept it open
+        // at the exit for good (audit #120): the circuit ends, the node is told to end the stream, nothing stays.
+        let cells = client.extend(&net.names[2], &net.keys[2], || [60; 32]).unwrap();
+        from(&mut net, 0, cells.into_iter().map(|cell| (1, cell)).collect());
+        net.run();
+        assert_eq!(net.relays[1].asks(), [Ask::End { circuit, stream }]);
+        assert!(net.relays[1].ages.is_empty() && net.relays.iter().all(Relay::<Link>::is_empty));
     }
 
     #[test]
@@ -920,6 +992,43 @@ mod tests {
         net.send(0, 1, Cell { circuit: 9, command: Command::Relay, body });
         net.run();
         assert!(net.relays.iter().all(Relay::<Link>::is_empty));
+    }
+
+    #[test]
+    fn a_circuit_passes_no_more_than_longest_relays_and_each_tells_the_next_its_place() {
+        // A relay told `before` relays came first, asked to extend to relay 2 over link 2: what it sends.
+        let extend = |before: u8| {
+            let (name, onion) = ([1; 32], Keys::new([1; 64]));
+            let key = onion.public();
+            let mut relay = Relay::<Link>::new(onion, name);
+            let (pending, half) = create(&name, &key, || [40; 32]).unwrap();
+            let mut half = parts(&half[..]);
+            half.last_mut().unwrap()[BODY - 1] = before;
+            let created: Vec<u8> = half
+                .into_iter()
+                .flat_map(|body| relay.take(1, &Cell { circuit: 9, command: Command::Create, body }, |_| None, [2; 32]))
+                .flat_map(|(_, cell)| cell.body.to_vec())
+                .take(REPLY)
+                .collect();
+            let mut circuit = Circuit::default();
+            circuit.push(pending.finish(&created.try_into().unwrap()).unwrap());
+            let next = Keys::new([2; 64]).public();
+            let (_, bodies) = circuit.extend(&[2; 32], &next, || [50; 32]).unwrap();
+            let links = |name: &Name| (*name == [2; 32]).then_some(2);
+            let out: Vec<(Link, Cell)> = bodies
+                .into_iter()
+                .flat_map(|body| relay.take(1, &Cell { circuit: 9, command: Command::Relay, body }, links, [3; 32]))
+                .collect();
+            out
+        };
+        // The client's first relay, told 0, tells the next it comes after one.
+        let out = extend(0);
+        assert!(out.iter().all(|(link, cell)| *link == 2 && cell.command == Command::Create));
+        assert_eq!(out.last().unwrap().1.body[BODY - 1], 1);
+        // The seventh may extend to an eighth; the eighth may not extend at all.
+        assert_eq!(extend(LONGEST - 2).last().unwrap().1.body[BODY - 1], LONGEST - 1);
+        let out = extend(LONGEST - 1);
+        assert!(out.iter().all(|(link, cell)| *link == 1 && cell.command == Command::Destroy) && !out.is_empty());
     }
 
     #[test]

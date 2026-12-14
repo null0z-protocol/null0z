@@ -360,16 +360,23 @@ impl Forks {
         ids
     }
 
-    /// Up to `most` headers of the active chain: those after the first block of `locator` that is on it, or from
-    /// the chain's first block if none is.
+    /// Up to `most` headers of the active chain, read until they pass `room` bytes: those after the first block of
+    /// `locator` that is on it, or from the chain's first block if none is. The reading stops there, so a question
+    /// costs no more of the disk than its answer holds (audit #134).
     #[must_use]
-    pub fn after(&self, locator: &[Digest], most: usize) -> Vec<Header> {
+    pub fn after(&self, locator: &[Digest], most: usize, room: usize) -> Vec<Header> {
         let on_chain = |id: &&Digest| {
             let height = usize::try_from(self.blocks.get(*id)?.header.height).ok()?;
             (self.active.get(height) == Some(*id)).then_some(height + 1)
         };
         let from = locator.iter().find_map(|id| on_chain(&id)).unwrap_or(0);
-        self.active[from..].iter().take(most).map_while(|id| self.full(id)).collect()
+        let mut left = Some(room);
+        let fits = |h: &Header| {
+            let fit = left.is_some();
+            left = left.and_then(|left| left.checked_sub(chain::HEADER + h.aux.len()));
+            fit
+        };
+        self.active[from..].iter().take(most).map_while(|id| self.full(id)).take_while(fits).collect()
     }
 
     /// Takes in `block` and makes its chain the active one if it now has the most work. Returns whether the tip
@@ -890,7 +897,7 @@ mod tests {
         let forks = open(&dir);
         assert!(forks.header(&id).unwrap().aux.is_empty(), "not held in memory");
         assert_eq!(forks.full(&id).unwrap().aux, vec![5; 70_000]);
-        assert_eq!(forks.after(&[], 3)[1].aux, vec![5; 70_000], "and sent whole");
+        assert_eq!(forks.after(&[], 3, usize::MAX)[1].aux, vec![5; 70_000], "and sent whole");
         fs::remove_dir_all(&dir).unwrap();
     }
 

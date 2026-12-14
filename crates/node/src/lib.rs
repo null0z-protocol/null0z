@@ -30,7 +30,7 @@ use coinbase::Miner;
 use forks::{Forks, Refused};
 use link::{Open, Seal};
 use mempool::Mempool;
-use mempool::Refused::{Invalid, Stamp};
+use mempool::Refused::{Clash, Fee, Invalid, Stamp};
 use peer::{Message, Notice, Peer, Stopped};
 use state::Report;
 use state::{Block, Reject, Wrong};
@@ -68,6 +68,9 @@ const SPOILED: u32 = 10;
 const REFUSED: u64 = 600;
 /// The most handshakes at once with peers that came (audit #6).
 const MEETING: usize = 64;
+/// The most of them from one part of the network (`group`), so one address cannot hold them all and keep every
+/// other peer out for the cost of its sockets (audit #118).
+const MEETING_EACH: usize = 8;
 /// How often a node with fewer than `WANT` peers tries one more.
 const DIAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long a peer may take over the key exchange, or to take what is sent to it.
@@ -120,11 +123,12 @@ const BACKS: usize = 64;
 const WAYS_BACK: usize = 4_096;
 /// Points against an address for what no honest node sends: a transaction with a proof or signature that does
 /// not hold, or no stamp; a block or answer that breaks the chain's rules. At `BAN` its links are refused for
-/// `BANNED` seconds; below it, `FORGIVEN` points a minute fall away. Provisional.
+/// `BANNED` seconds (an hour on the public test network, where a home's nodes share an address and are updated at
+/// different times); below it, `FORGIVEN` points a minute fall away. Provisional.
 const FORGED: u64 = 100;
 const BROKEN: u64 = 50;
 const BAN: u64 = 100;
-const BANNED: u64 = 86_400;
+const BANNED: u64 = if cfg!(feature = "public-test-network") { 3_600 } else { 86_400 };
 const FORGIVEN: u64 = 10;
 /// How long a peer that brought a new block or transaction is kept from being made room for. Provisional.
 const KEPT: u64 = 1_800;
@@ -220,8 +224,9 @@ pub struct Node<W, P> {
     /// The places each address has named that this node took into its book, counted: by address, not by place,
     /// and kept when its link ends, so one sender's share holds over many ports and links (audit #7). Locked alone.
     named: Mutex<Vec<(std::net::IpAddr, usize)>>,
-    /// Handshakes in progress with peers that came: each holds a thread and a key exchange (audit #6).
-    meeting: AtomicUsize,
+    /// Handshakes in progress with peers that came, each by the part of the network it came from: each holds a
+    /// thread and a key exchange (audit #6). Locked alone.
+    meeting: Mutex<Vec<u64>>,
     /// The proofs checked for relay in the minute that began at the first number: all, and those for peers that
     /// came to this node. Locked alone.
     proofs: Mutex<(u64, u32, u32)>,
@@ -259,6 +264,9 @@ pub struct Node<W, P> {
     newest: AtomicU32,
     /// The highest block a pinned peer has said is its last.
     best: AtomicU64,
+    /// The highest block any peer has said is its last: believed only to keep a node whose last block is old from
+    /// mining, which is all a peer that lies about it can do.
+    claimed: AtomicU64,
     /// Whether any peer has said its last block yet: until one has, the node cannot know it is not behind.
     heard: AtomicBool,
     /// When the node started.
@@ -404,11 +412,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             lone: AtomicU64::new(now()),
             newest: AtomicU32::new(peer::PROTOCOL),
             best: AtomicU64::new(0),
+            claimed: AtomicU64::new(0),
             heard: AtomicBool::new(false),
             started: now(),
             mined: Mutex::default(),
             odd: Mutex::default(),
-            meeting: AtomicUsize::new(0),
+            meeting: Mutex::new(vec![]),
             ways_at: AtomicU64::new(0),
             ways_wanted: AtomicBool::new(false),
         })
@@ -499,13 +508,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Whether the node has caught up: a peer has said its last block and no pinned peer's is above this node's,
-    /// or it has had peers for `UNTOLD` and none has said one, as on a chain started again, where no node has a
-    /// block to tell of. A node that mines before then mines on a chain the network's replaces, and every block of
-    /// it is lost.
+    /// nor any peer's while this node's last block is older than `chain::WAIT`; or it has had peers for `UNTOLD`
+    /// and none has said one, as on a chain started again, where no node has a block to tell of. A node that mines
+    /// before then mines on a chain the network's replaces, and every block of it is lost: a node a day behind
+    /// mines its next block at the least difficulty, after so long a wait, and finds dozens in seconds.
     #[must_use]
     pub fn synced(&self) -> bool {
         if self.heard.load(Relaxed) {
-            return self.best() < self.height();
+            let (height, time) = {
+                let forks = lock(&self.forks);
+                let state = forks.state();
+                (state.height(), forks.header(&state.tip()).map_or(0, |header| header.time))
+            };
+            let fresh = now().saturating_sub(time) <= chain::WAIT;
+            return self.best() < height && (fresh || self.claimed.load(Relaxed) < height);
         }
         !lock(&self.peers).is_empty() && now().saturating_sub(self.started) >= UNTOLD
     }
@@ -538,8 +554,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 format!("named {}", hex(&name[..4]))
             };
             let mut odd = lock(&self.odd);
-            if !odd.0.contains(&name) {
-                odd.0.truncate(KNOWN);
+            // Once full, no more are noted: a peer may say it is any number of nodes, each with a key made for
+            // the saying, and every name past the last kept was new again and a line of the log (audit #119).
+            if odd.0.len() < KNOWN && !odd.0.contains(&name) {
                 odd.0.push(name);
                 odd.1.push((who, protocol));
             }
@@ -753,6 +770,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if let Some(twin) = twin.filter(|twin| twin.signed() != notice.signed() && self.registered(&notice, now())) {
             let wrong = Wrong { key: notice.key.clone(), said: [twin.said(), notice.said()], taken: 0 };
             let mut wrongs = lock(&self.wrongs);
+            // Those too old to prove are dropped here too, or on a node that mines nothing an old one would keep a
+            // name's place for good (audit #117).
+            wrongs.retain(|wrong| now().saturating_sub(wrong.time()) <= money::HOLD * chain::TARGET);
             if !wrongs.iter().any(|known| known.name() == name) {
                 wrongs.push(wrong);
             }
@@ -856,15 +876,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Takes a relay's report, and if it is new and could go in the next block, holds it for the blocks this node
     /// mines and tells every peer but the one at `from`. Says whether it did. The signature is checked last.
     fn reported(&self, report: Report, from: Option<SocketAddr>) -> bool {
-        let fits = {
+        let (fits, stretch) = {
             let forks = lock(&self.forks);
-            forks.state().checks().fits(forks.state().height(), &report)
+            let height = forks.state().height();
+            (forks.state().checks().fits(height, &report), height / money::STRETCH)
         };
-        let new = !lock(&self.reports).contains(&report);
-        if !new || !fits || !keys::report_verify(&report.key, &report.signed(), &report.signature) {
+        // One report a checker a stretch, as a relay makes: a signature is new each time it is made, so a checker
+        // signing one report over and over would have every node hold and send on each copy (audit #116).
+        let new = |held: &[Report]| !held.iter().any(|held| held.stretch == report.stretch && held.key == report.key);
+        if !new(&lock(&self.reports)) || !fits || !keys::report_verify(&report.key, &report.signed(), &report.signature)
+        {
             return false;
         }
-        lock(&self.reports).push(report.clone());
+        let mut held = lock(&self.reports);
+        // Those of stretches past are dropped here too: a node that mines nothing builds no block to drop them in.
+        held.retain(|held| held.stretch + 1 >= stretch);
+        if !new(&held) {
+            return false;
+        }
+        held.push(report.clone());
+        drop(held);
         self.send(|to| Some(*to) != from, &Message::Report(Box::new(report)).encode());
         true
     }
@@ -1283,8 +1314,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(())
     }
 
-    /// Takes a transaction into the mempool, and remembers one refused after its proof was checked for `REFUSED`
-    /// seconds: a peer that sends it again, or a third that sends it on, costs no second check (audit #44).
+    /// Takes a transaction into the mempool, and remembers one the chain, the fee floor or a waiting transaction
+    /// refuses for `REFUSED` seconds: a peer that sends it again, or a third that sends it on, costs no second check (audit #44).
     fn admit(&self, tx: Tx, nonce: u64) -> Result<(), mempool::Refused> {
         let (id, light) = (tx.id(), tx.proof_hash());
         let forks = lock(&self.forks);
@@ -1296,8 +1327,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             known.push_back((id, light));
         }
+        let held = lock(&self.pool).held(&id).is_some();
         drop(forks);
-        if let Err(Invalid(_)) = added {
+        // One refused for its fee, or for spending what another waiting spends, is remembered too: sent again and
+        // again it took a proof's place in the minute's budget each time, checked or not (audit #125).
+        if matches!(added, Err(Invalid(_) | Fee)) || matches!(added, Err(Clash)) && !held {
             let mut refused = lock(&self.refused);
             if refused.len() >= KNOWN {
                 refused.pop_front();
@@ -1530,12 +1564,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         };
         let (end, client) = loop {
             let client = lock(&self.clients).iter().any(|(client, _)| *client == at);
-            let heard = if client {
-                self.client_said(at, &mut open, &mut stream)
-            } else {
-                self.heard(at, &mut peer, &mut open, &mut stream)
-            };
-            if let Err(e) = heard {
+            // A panic over a peer's message ends its link like any other fault, so what follows gives its place
+            // back: unwound past here, the peer stayed counted for good (audit #136). No lock is poisoned (`lock`).
+            let heard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if client {
+                    self.client_said(at, &mut open, &mut stream)
+                } else {
+                    self.heard(at, &mut peer, &mut open, &mut stream)
+                }
+            }));
+            if let Err(e) = heard.unwrap_or_else(|_| Err(ErrorKind::Other.into())) {
                 break (e, client);
             }
         };
@@ -1607,6 +1645,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         if let Some((_, had, since)) = blamed.iter_mut().find(|(ip, ..)| *ip == at.ip()) {
             let left = if *had >= BAN { *had } else { had.saturating_sub(now.saturating_sub(*since) / 60 * FORGIVEN) };
+            if *had < BAN && left + points >= BAN {
+                eprintln!("{} refused for {BANNED} s: {} points", at.ip(), left + points);
+            }
             (*had, *since) = (left + points, now);
         }
         ErrorKind::InvalidData.into()
@@ -1632,13 +1673,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             return Err(ErrorKind::ConnectionRefused.into());
         }
         // Handshakes with peers that came are few at once, each within `WAIT` as a whole (audit #6).
-        if !connected && self.meeting.fetch_add(1, Relaxed) >= MEETING {
-            self.meeting.fetch_sub(1, Relaxed);
-            return Err(ErrorKind::ConnectionRefused.into());
+        if !connected {
+            let (from, mut meeting) = (group(&at), lock(&self.meeting));
+            let each = meeting.iter().filter(|group| **group == from).count();
+            if meeting.len() >= MEETING || each >= MEETING_EACH {
+                return Err(ErrorKind::ConnectionRefused.into());
+            }
+            meeting.push(from);
         }
         let shaken = self.shake(stream, at, connected);
         if !connected {
-            self.meeting.fetch_sub(1, Relaxed);
+            let (from, mut meeting) = (group(&at), lock(&self.meeting));
+            if let Some(index) = meeting.iter().position(|group| *group == from) {
+                meeting.swap_remove(index);
+            }
         }
         let (seal, mut open) = shaken?;
         if full {
@@ -1755,19 +1803,25 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(())
     }
 
+    /// Notes the last block the peer at `at` said it has. A height a peer claims is shown as how far behind this
+    /// node is only if the peer is pinned, since any peer can claim one (audit #17); any peer's keeps a node whose
+    /// last block is old from mining (`synced`).
+    fn told(&self, at: SocketAddr, height: u64) {
+        self.heard.store(true, Relaxed);
+        self.claimed.fetch_max(height, Relaxed);
+        if lock(&self.pins).iter().any(|(pinned, _)| *pinned == at) {
+            self.best.fetch_max(height, Relaxed);
+        }
+    }
+
     /// Waits for the peer's next message, answers it, and tells the other peers if the chain has a new last block.
     /// A transaction goes to the mempool instead, and its sender is dropped only for what no honest node sends:
     /// no stamp, a proof that does not check or a signature that is not its owner's.
     fn heard(&self, at: SocketAddr, peer: &mut Peer, open: &mut Open, stream: &mut TcpStream) -> io::Result<()> {
         let bytes = open.receive(stream)?;
         let message = Message::decode(&bytes).ok_or(ErrorKind::InvalidData)?;
-        // A height a peer claims is shown as how far behind this node is: only a pinned peer's, since any peer can
-        // claim one (audit #17).
         if let Message::Tip(header) = &message {
-            self.heard.store(true, Relaxed);
-            if lock(&self.pins).iter().any(|(pinned, _)| *pinned == at) {
-                self.best.fetch_max(header.height, Relaxed);
-            }
+            self.told(at, header.height);
         }
         // Its protocol is believed once the signature over the link's name is its key's (audit #17).
         let link = matches!(message, Message::Am(..))
@@ -1783,6 +1837,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 seal.steps();
             }
         }
+        let claims = claims(&message);
         match message {
             Message::Am(..) | Message::Relay(..) | Message::Relays(..) | Message::GetRelays => {
                 self.relayed(at, message);
@@ -1795,7 +1850,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             Message::Client => return self.became(at),
             Message::Tx(..) => {
                 return match self.take(message, at) {
-                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(self.blame(at, FORGED)),
+                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) if !claims => Err(self.blame(at, FORGED)),
                     _ => Ok(()),
                 };
             }
@@ -1805,7 +1860,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             Message::Stem(..) => {
                 return match self.stemmed(message, Some(at), true) {
-                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) => Err(self.blame(at, FORGED)),
+                    Err(Stamp | Invalid(Reject::Proof | Reject::Signature)) if !claims => Err(self.blame(at, FORGED)),
                     _ => Ok(()),
                 };
             }
@@ -1856,6 +1911,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             // A fork too deep for this node is not the peer's fault, and it may still ask this node for blocks.
             Ok(None) | Err(Stopped::Deep) => {}
             Err(Stopped::Bad) => return Err(self.blame(at, BROKEN)),
+            Err(Stopped::Apart) => return Err(ErrorKind::InvalidData.into()),
             Err(Stopped::Disk(kind)) => return Err(kind.into()),
         }
         if let Some(tip) = tip {
@@ -1997,7 +2053,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Takes the client at `at` on `link`, if this is a relay with room for one.
     fn client(&self, at: SocketAddr, link: Link) -> io::Result<()> {
         let mut clients = lock(&self.clients);
-        if self.relay.is_none() || clients.len() >= self.most_clients {
+        // One part of the network has an eighth of the places (eight at the least), or one address, saying
+        // `Client` on link after link, took them all with a thread each (audit #133).
+        let each = clients.iter().filter(|(client, _)| group(client) == group(&at)).count();
+        if self.relay.is_none() || clients.len() >= self.most_clients || each >= (self.most_clients / 8).max(8) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
         clients.push((at, link));
@@ -2092,6 +2151,14 @@ pub fn miner(text: &str) -> Option<Miner> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"))
+}
+
+/// Whether `message` carries a transaction that claims a locked output with its secret, which holds only below
+/// the lock's height: a node a block behind takes one in good faith and sends it on as the lock runs out, so the
+/// peer that sent one refused for its signature is not blamed, or honest nodes would ban each other (audit #124).
+fn claims(message: &Message) -> bool {
+    let (Message::Tx(tx, _) | Message::Stem(tx, _)) = message else { return false };
+    tx.t_inputs.iter().any(|input| input.locked.as_ref().is_some_and(|locked| locked.secret.is_ok()))
 }
 
 /// The part of the network a place is in: the first half of an IPv4 address, the first quarter of an IPv6 one.
@@ -2401,6 +2468,19 @@ mod tests {
         until(|| a.height() == 6 && b.height() == 6);
         // Each has heard a last block and none is ahead of it: caught up, so a miner among them mines.
         until(|| [&a, &b, &c, &d].iter().all(|node| node.synced()));
+    }
+
+    #[test]
+    fn a_node_whose_last_block_is_old_does_not_mine_below_a_peer_s() {
+        // Part of the chain taken, the rest not yet: a peer that is not pinned has said a higher last block. The
+        // node's last block is long past, so its next would come at the least difficulty and be thrown away.
+        let (behind, _) = node("behind", &mine(6)[..3]);
+        behind.heard.store(true, Relaxed);
+        behind.claimed.store(5, Relaxed);
+        assert!(!behind.synced(), "a peer is ahead and the last block is old");
+        // Once it has what the peer said, or when no peer says more, it is caught up and mines.
+        behind.claimed.store(2, Relaxed);
+        assert!(behind.synced());
     }
 
     #[test]

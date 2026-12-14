@@ -158,7 +158,7 @@ node.log.window: the other window
 node.moved: Port {portno} was taken; using {newport}.
 node.started: The node is running. Its log is in {where}.
 node.stopped: The node is stopped
-receive.file: It is also in the file {file}.
+receive.file: Copy it whole from the file {file}. It is also below.
 receive.private.title: Full private address
 receive.public.note: Payments to this address arrive in your public balance. Anyone can see them.
 receive.public.title: Public address
@@ -176,8 +176,8 @@ run.is_off.text: The wallet works without one. It reads the chain from a node on
 run.is_off: This computer does not run a node
 run.is_on: This computer runs a node
 run.node.text: This computer checks every block and payment itself, and helps others do the same.
-run.state.miner: a node and miner
-run.state.mining: a node and miner, about {time} to a block alone
+run.state.miner: a node and miner, measuring its rate
+run.state.mining: a node and miner, about {time} a block at this rate; a block pays {reward} NLZ, which can be spent {maturity} blocks later
 run.state.node: a node
 secret.taken: taken
 send.amount.ask: Amount in NLZ

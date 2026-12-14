@@ -206,11 +206,15 @@ impl Home {
         if let Some(passphrase) = &self.passphrase {
             return Ok(format!("{passphrase}\n{text}"));
         }
-        // Checked once as it is typed, so a command that fails for another reason does not forget it.
-        let given = format!("{}\n{text}", secret(&format!("{}: ", word("first.pass.one")))?);
-        let Ok(address) = wallet(&["address", "0"], Some(given.clone())) else {
+        // Checked once as it is typed, so a command that fails for another reason does not forget it; asked until it
+        // opens the wallet, since a typo is no reason to close the program. Back, quit or the input's end leave.
+        let (given, address) = loop {
+            let given = format!("{}\n{text}", secret(&format!("{}: ", word("first.pass.one")))?);
+            if let Ok(address) = wallet(&["address", "0"], Some(given.clone())) {
+                break (given, address);
+            }
             wipe(given);
-            return Err(Error::other(word("locked.wrong")));
+            println!("{}", word("locked.wrong"));
         };
         self.passphrase = given.split_once('\n').map(|(passphrase, _)| passphrase.to_owned());
         self.readdressed(&given, &address)?;
@@ -232,7 +236,11 @@ impl Home {
             Some(passphrase) => format!("{passphrase}\n{text}"),
             None => return,
         };
-        let (Ok(node_at), false) = (self.node_at(), MOVING.swap(true, Relaxed)) else { return };
+        // The node first: with none yet, the flag stays down and the next turn tries again (audit #114).
+        let Ok(node_at) = self.node_at() else { return };
+        if MOVING.swap(true, Relaxed) {
+            return;
+        }
         let store = self.file("store").display().to_string();
         std::thread::spawn(move || {
             loop {
@@ -436,11 +444,12 @@ fn received(home: &mut Home) -> io::Result<String> {
     let private = fs::read_to_string(home.file("address"))?;
     let public = wallet(&["public-address", "0"], Some(home.given()?))?;
     let file = home.file("address").display().to_string();
+    // The file first: the address is thousands of characters, and copied from the file whole.
     Ok(format!(
         "\n{}\n{}\n{}\n\n{}\n{}\n{}",
         word("receive.private.title"),
-        private.trim(),
         said("receive.file", &[("file", &file)]),
+        private.trim(),
         word("receive.public.title"),
         public.trim(),
         word("receive.public.note"),

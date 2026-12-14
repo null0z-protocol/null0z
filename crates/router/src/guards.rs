@@ -15,7 +15,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use peer::Notice;
 
-use crate::log::Severity::Notice as Told;
+use crate::log::Severity::{Info, Notice as Told};
 use crate::{apart, hex, log, name, random, store};
 
 /// How many guards are kept.
@@ -107,7 +107,7 @@ pub fn kept(mut guards: Vec<Guard>, notices: &[Notice], excluded: &[[u8; 32]], n
         };
         let back = u64::from_le_bytes(random()) % (TERM / 10);
         guards.push(Guard { name: keys::node_name(&drawn.key), added: now.saturating_sub(back), listed: now });
-        log::say(Told, "a guard was drawn");
+        log::say(Info, "a guard was drawn");
     }
     guards
 }

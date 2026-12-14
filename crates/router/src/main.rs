@@ -118,12 +118,10 @@ fn run(args: &[String]) -> io::Result<()> {
     let proxy = socks.first().map(|(listener, _)| listener.local_addr()).transpose()?;
     let at = proxy.map_or_else(|| "nowhere".into(), |at| at.to_string());
     log::say(Info, &format!("circuit through {} relays in {built:.1} ms", first.hops()));
-    println!(
-        "\nConnected.\n\nPoint your browser at this SOCKS5 proxy:\n  {at}\n{DNS}\n\nThe exit is {}.\n",
-        hex(&exit)
-    );
-    if let (true, Some(proxy)) = (browser, proxy) {
-        opened(proxy, &directory);
+    println!("\nConnected. The exit is {}.\n", hex(&exit));
+    // A browser opened here is set already: the proxy's lines are for setting one by hand.
+    if !(browser && proxy.is_some_and(|proxy| opened(proxy, &directory))) {
+        println!("Point your browser at this SOCKS5 proxy:\n  {at}\n{DNS}\n");
     }
     println!("To stop, press Ctrl+C.");
     let quiet = Arc::clone(&router);
@@ -261,7 +259,8 @@ fn guarded(notices: &[Notice], exit: &[u8; 32], state: &Path, settings: &Setting
         let which = format!("guard {} of {}", at + 1, names.len());
         match notice_of(name) {
             None => log::say(Info, &format!("{which} is not among the relays that count")),
-            Some(notice) if !apart(notice, last) => log::say(Warn, &format!("{which} is too near the exit")),
+            // Passed over for the next: so a guard that is also the exit is not both ends of one path.
+            Some(notice) if !apart(notice, last) => log::say(Info, &format!("{which} is too near the exit")),
             Some(notice) => match linked(&notice.place.to_string(), name, settings) {
                 Ok((link, seal, open)) => {
                     log::say(Told, &format!("{which} is up"));
@@ -338,9 +337,10 @@ Point a browser's SOCKS5 proxy at <listen> and send name lookups through it too.
 The guard it keeps and the control port's cookie are in its data directory: DataDirectory in the settings, or
 %LOCALAPPDATA%\\nlz-router on Windows and ~/.nlz-router elsewhere. It is for testing, not for privacy you depend on.";
 
-/// Opens a browser pointed at `proxy` in a profile of its own under `directory`, and says which, or why not. Each
-/// answer's first line starts with a fixed word, `browser:` or `no-browser:`, for a program that runs this one.
-fn opened(proxy: SocketAddr, directory: &Path) {
+/// Opens a browser pointed at `proxy` in a profile of its own under `directory`, says which or why not, and whether
+/// one opened. Each answer's first line starts with a fixed word, `browser:` or `no-browser:`, for a program that
+/// runs this one.
+fn opened(proxy: SocketAddr, directory: &Path) -> bool {
     match router::browser::open(proxy, directory, router::browser::PAGE) {
         Ok((browser, _)) => {
             println!("browser: {}", format!("{:?}", browser.kind).to_lowercase());
@@ -350,8 +350,12 @@ fn opened(proxy: SocketAddr, directory: &Path) {
                 browser.kind,
                 profile.display()
             );
+            true
         }
-        Err(error) => println!("no-browser: {error}\nNo browser was opened.\nSet one to the proxy above by hand.\n"),
+        Err(error) => {
+            println!("no-browser: {error}\nNo browser was opened.\n");
+            false
+        }
     }
 }
 
@@ -486,11 +490,12 @@ fn path(notices: &[Notice], guard: &[u8; 32], middle: Option<&[u8; 32]>, exit: &
         named(middle)?
     } else {
         let open: Vec<&Notice> = notices.iter().filter(|n| apart(n, &guard) && apart(n, &exit)).collect();
-        let draw = usize::from(u16::from_le_bytes(random()));
+        // Drawn from 64 bits, so no relay is favoured by more than its count over 2^64 (audit #131).
+        let draw = u64::from_le_bytes(random()) % u64::try_from(open.len().max(1)).unwrap_or(1);
         let none = || {
             io::Error::new(ErrorKind::NotFound, "no relay is left for the middle, apart from the guard and the exit")
         };
-        (*open.get(draw % open.len().max(1)).ok_or_else(none)?).clone()
+        (*open.get(usize::try_from(draw).unwrap_or(0)).ok_or_else(none)?).clone()
     };
     if !apart(&guard, &exit) || !apart(&guard, &middle) || !apart(&middle, &exit) {
         return Err(io::Error::new(ErrorKind::InvalidInput, "two relays of the path are one or too near"));

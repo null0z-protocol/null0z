@@ -12,8 +12,9 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
 
-/// The page a browser opens on.
-pub const PAGE: &str = "https://null0z.org";
+/// The page a browser opens on: it shows the address a site sees and whether that is a Null0z exit, so the first
+/// page proves the browser goes by the network.
+pub const PAGE: &str = "https://null0z.org/check";
 
 /// Which browser, by how it takes its settings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -67,10 +68,23 @@ pub fn launch(browser: &Browser, proxy: SocketAddr, data: &Path, page: &str) -> 
         fs::write(profile.join("user.js"), user_js(proxy))?;
         command.arg("-profile").arg(&profile).args(["-no-remote", "-new-instance"]);
     } else {
+        // WebRTC's policy again in the profile's own settings, in case a browser stops taking it as a flag. Written
+        // only into a profile not yet made: a browser keeps what it finds there and adds its own.
+        let settings = profile.join("Default").join("Preferences");
+        if !settings.exists() {
+            fs::create_dir_all(profile.join("Default"))?;
+            fs::write(settings, PREFERENCES)?;
+        }
         command.args(flags(proxy, &profile));
     }
-    command.arg(page).spawn()
+    // The browser's own messages are its, not the router's: they go to a file beside its profile, not the window.
+    let log = fs::File::create(data.join("browser.log"))?;
+    command.arg(page).stdout(log.try_clone()?).stderr(log).spawn()
 }
+
+/// Chrome's and Edge's settings for a new profile: WebRTC's UDP only through the proxy, as the flag says.
+const PREFERENCES: &str = r#"{"webrtc": {"ip_handling_policy": "disable_non_proxied_udp",
+    "multiple_routes_enabled": false, "nonproxied_udp_enabled": false}}"#;
 
 /// The profile's directory under `data`, one for each browser.
 #[must_use]
@@ -84,13 +98,15 @@ pub fn profile(kind: Kind, data: &Path) -> PathBuf {
 
 /// Chrome's and Edge's flags: the proxy; every name the browser would look up itself made to fail, so names go
 /// only to the proxy (without it STUN's names went to the system's DNS); WebRTC's UDP only through the proxy, which
-/// has none, so no STUN packet leaves; and a profile of its own, since a running browser ignores new flags.
+/// has none, so no STUN packet leaves; and a profile of its own, since a running browser ignores new flags. WebRTC's
+/// switch is `webrtc-ip-handling-policy`: under `force-webrtc-ip-handling-policy`, measured 2026-12-14 on a STUN
+/// server named by address, Chrome and Edge sent STUN around the proxy and Edge showed a page the home's addresses.
 #[must_use]
 pub fn flags(proxy: SocketAddr, profile: &Path) -> Vec<String> {
     vec![
         format!("--proxy-server=socks5://{proxy}"),
         format!("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE {}", proxy.ip()),
-        "--force-webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
+        "--webrtc-ip-handling-policy=disable_non_proxied_udp".into(),
         format!("--user-data-dir={}", profile.display()),
         "--no-first-run".into(),
         "--no-default-browser-check".into(),
@@ -177,7 +193,7 @@ mod tests {
         let flags = flags(PROXY, &profile);
         assert_eq!(flags[0], "--proxy-server=socks5://127.0.0.1:9055");
         assert_eq!(flags[1], "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1");
-        assert_eq!(flags[2], "--force-webrtc-ip-handling-policy=disable_non_proxied_udp");
+        assert_eq!(flags[2], "--webrtc-ip-handling-policy=disable_non_proxied_udp");
         assert_eq!(flags[3], format!("--user-data-dir={}", Path::new("data").join("browser-edge").display()));
     }
 

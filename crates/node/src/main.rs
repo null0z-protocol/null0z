@@ -595,7 +595,8 @@ fn about(name: &str, text: &str) {
 /// it reached. On a terminal the last line is the status, written each second: the speed, the chain, and the
 /// chance that the tries since the last block would have found one. Finding a block is luck, so a share of the
 /// average work would pass 100% on every slow block; the chance, `1 - e^(-tries / difficulty)`, never does. Each
-/// minute the seconds a block takes this node alone go into the file `alone` of `dir`.
+/// minute the seconds a block takes this node alone go into the file `alone` of `dir`, with what a block pays its
+/// miner now and the blocks before it may be spent, for `start` to show; until the first minute's is measured, none.
 fn report(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     tried: &AtomicU64,
@@ -605,6 +606,7 @@ fn report(
     let (mut past, mut most, mut last, mut paused) = (std::collections::VecDeque::new(), 0, node.height(), false);
     let mut reported = (0, 0);
     let mut stall = Stall::default();
+    _ = fs::remove_file(dir.join("alone"));
     // The tries of this ten seconds so far, and those since the chain's last block.
     let (mut fresh, mut since) = (0_u64, 0_u64);
     for second in (1..=6 * RATE.as_secs()).cycle() {
@@ -650,7 +652,8 @@ fn report(
         if second == RATE.as_secs() {
             // The seconds to a block alone over the last minute, in the file `alone` for `start`'s list to show.
             if let Some(alone) = difficulty.checked_div(over(6).unwrap_or(now)) {
-                _ = fs::write(dir.join("alone"), alone.to_string());
+                let paid = wallet::coins(money::reward(height));
+                _ = fs::write(dir.join("alone"), format!("{alone} {paid} {}", money::MATURITY));
             }
             say(
                 "miner",
@@ -852,7 +855,7 @@ fn mine(
                 say(
                     "block",
                     &format!(
-                        "found block {}, the reward to this wallet ({} since the start)",
+                        "found block {}, waiting for the network to build on it ({} kept since the start)",
                         node.height(),
                         node.kept()
                     ),

@@ -272,7 +272,7 @@ fn tag(mut extra: &[u8]) -> Option<(u64, [u8; 32])> {
         let len = match kind {
             0 => return found.filter(|_| extra.iter().all(|byte| *byte == 0)), // padding to the end
             1 => 32,                                                           // the transaction's public key
-            4 => 32 * usize::try_from(varint(&mut extra)?).ok()?,              // further public keys
+            4 => usize::try_from(varint(&mut extra)?).ok()?.checked_mul(32)?,  // further public keys
             2 | 3 => usize::try_from(varint(&mut extra)?).ok()?,               // a nonce, the tag
             _ => return None,
         };
@@ -335,6 +335,13 @@ fn rooted(leaf: [u8; 32], (index, count): (u64, u64), branch: &[[u8; 32]]) -> Op
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_count_of_keys_too_large_to_multiply_is_no_tag() {
+        // 2^59 further public keys, 32 bytes each: the multiplication overflowed, and with overflow checks on a
+        // header from any peer stopped the thread that read it (audit #123).
+        assert_eq!(tag(&[4, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x08]), None);
+    }
 
     /// Monero's `tree_hash`, written as its code is: the leaves after the first `2 * cnt - count` paired, then
     /// halved to one.

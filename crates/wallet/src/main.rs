@@ -291,9 +291,8 @@ fn run() -> io::Result<()> {
             } else if *command == "move" {
                 moved(&seed, &reader, store, node, followed)?;
             } else if !held(command, rest, &seed, &followed.0)? {
-                // A payment from the notes moves those due first, as the desktop app's does (`serve`).
                 if ["pay", "unshield"].contains(command) {
-                    followed = moved(&seed, &reader, store, node, followed)?;
+                    followed = readied(command, rest, &seed, &reader, (store, node), followed)?;
                 }
                 send(command, rest, &seed, &reader, store, followed)?;
             }
@@ -545,11 +544,17 @@ fn chosen<'a>(
     amount: u64,
 ) -> io::Result<(Vec<wallet::Spent<'a>>, u64)> {
     let (scale, too_little) = (ledger.scale(), || Error::other("too little"));
-    Ok(match spent {
+    let chose = match spent {
         Some(coin) => (vec![*coin], wallet::fee_at(1, pays, scale).ok_or_else(too_little)?),
         None if public.is_empty() => wallet::choose(ledger.free(), pays, amount, scale).ok_or_else(too_little)?,
         None => (vec![], wallet::fee_at(0, 0, scale).ok_or_else(too_little)?),
-    })
+    };
+    // Asked only which notes a payment would move (`readied`): those from the pool before the newest, or none.
+    if NEEDS.load(std::sync::atomic::Ordering::Relaxed) {
+        let older = chose.0.iter().any(|(coin, _)| coin.pool < ledger.newest());
+        return Err(Error::other(Moving(if older { chose.0.len() } else { 0 })));
+    }
+    Ok(chose)
 }
 
 /// Moves each note due to move, one a transaction (`Ledger::due`), following the chain again after each; nothing
@@ -565,6 +570,71 @@ fn moved(seed: &Seed, reader: &Reader, store: &Path, node: &str, mut followed: F
     }
     Ok(followed)
 }
+
+/// The chain once the notes a payment would spend from the pool before the newest have moved to it and been
+/// mined: a payment spends one pool's notes, and from the pool before its change would be a move, public (audit
+/// #109). Only the notes it needs move, the largest first; the rest are left to move at their drawn heights
+/// (`Ledger::due`, `start`'s mover), so a wallet of many rewards does not prove every move before it pays.
+fn readied(
+    command: &str,
+    rest: &[&str],
+    seed: &Seed,
+    reader: &Reader,
+    (store, node): (&Path, &str),
+    followed: Followed,
+) -> io::Result<Followed> {
+    let newest = |ledger: &Ledger| ledger.free().filter(|(coin, _)| coin.pool == ledger.newest()).count();
+    NEEDS.store(true, std::sync::atomic::Ordering::Relaxed);
+    let asked = send(command, rest, seed, reader, store, followed);
+    NEEDS.store(false, std::sync::atomic::Ordering::Relaxed);
+    let needs = match asked {
+        Err(e) => e.get_ref().and_then(|e| e.downcast_ref::<Moving>()).map(|moving| moving.0).ok_or(e)?,
+        Ok(_) => return Err(Error::other("the payment was sent while only asked about")),
+    };
+    let mut followed = chain(reader, store, node, &[])?;
+    if needs == 0 {
+        return Ok(followed);
+    }
+    let minutes = (needs as u64 * 5 + chain::TARGET).div_ceil(60);
+    say(&format!("moving {needs} notes to the new pool before paying (about {minutes} minutes)"));
+    let had = newest(&followed.0);
+    for _ in 0..needs {
+        send("move", &["largest"], seed, reader, store, followed)?;
+        followed = chain(reader, store, node, &[])?;
+    }
+    // The moved notes are the payment's once a block holds them.
+    for _ in 0..(minutes * 6).max(60) {
+        if newest(&followed.0) >= had + needs {
+            return Ok(followed);
+        }
+        std::thread::sleep(Duration::from_secs(10));
+        followed = chain(reader, store, node, &[])?;
+    }
+    Err(Error::other("the moved notes were not mined in time: pay again once they are"))
+}
+
+/// The note a move spends: one alone, the first due, so a wallet's moves do not go together (`Ledger::due`); or
+/// for a payment that needs it now (`readied`), the largest in the pool before the newest.
+fn moving(ledger: &Ledger, largest: bool) -> io::Result<wallet::Spent<'_>> {
+    let older = ledger.free().filter(|(coin, _)| coin.pool < ledger.newest() && coin.note.lock.is_none());
+    let found = if largest { older.max_by_key(|(coin, _)| coin.note.value) } else { ledger.due().first().copied() };
+    found.map(|(coin, path)| (coin, *path)).ok_or_else(|| Error::other("no note is left to move"))
+}
+
+/// What a payment answers, before anything is sent, when its coins are in the pool before the newest: how many.
+#[derive(Debug)]
+struct Moving(usize);
+
+impl std::fmt::Display for Moving {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{} notes to move first", self.0)
+    }
+}
+
+impl std::error::Error for Moving {}
+
+/// Set while a payment is only asked which notes it would move (`readied`).
+static NEEDS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 fn send(
     command: &str,
@@ -595,10 +665,8 @@ fn send(
             (to, spent, swap) = swap::made(command, rest, &ledger)?;
             to.first().map_or((0, own), |(address, amount, _)| (*amount, address.owner))
         }
-        ("move", []) => {
-            // One note alone, the first due: a wallet's moves do not go together (`Ledger::due`).
-            let Some((coin, path)) = ledger.due().first().copied() else { return Err(Error::other("no note is due")) };
-            spent = Some((coin, *path));
+        ("move", [] | ["largest"]) => {
+            spent = Some(moving(&ledger, !rest.is_empty())?);
             (0, own)
         }
         ("renew", [file, place]) => {
@@ -1206,8 +1274,12 @@ fn follow(
         settled = node.follow(&mut ledger, now, &work);
     }
     if stored && settled.as_ref().is_err_and(|e| e.kind() == ErrorKind::InvalidData) {
-        // The node's chain left the stored one below where it was saved: read it from the first block.
+        // The node's chain left the stored one below where it was saved: read it from the first block. The list of
+        // payments was of that chain and goes with it: a reward's note is the same on both chains of one miner
+        // (`rho` is fixed by height), so one spent on the new chain would show an old payment as mined there.
+        eprintln!("the chain left this wallet's store: read again from the first block, its list of payments dropped");
         ledger = ledger.again();
+        ledger.paid.clear();
         settled = node.follow(&mut ledger, now, &work);
     }
     // A payment goes by relays the chain registers, as this wallet followed it, and the next run reads by them.

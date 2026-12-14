@@ -7,7 +7,8 @@ Before running anything, check that the files are the released ones. Each comes 
 release/testnet-1.key in the source, github.com/null0z-protocol/null0z, and on null0z.org). With a wallet
 program you built from the source:
 
-    wallet release-check node.exe wallet.exe start.exe Null0z.cmd Wallet.cmd Miner.cmd Node.cmd README.txt peers BUILDINFO.txt
+    wallet release-check node.exe wallet.exe start.exe nlz-router.exe Null0z.cmd Wallet.cmd Miner.cmd Node.cmd Browse.cmd
+        README.txt peers BUILDINFO.txt
 
 It names each file the key signed, with the release's number, and stops at the first it did not: do not run
 that one, nor anything in the folder.
@@ -22,6 +23,7 @@ To run, double-click one of:
     Wallet.cmd   the wallet alone; reads the chain from the nodes in peers, mines nothing
     Miner.cmd    mining alone, to this computer's wallet or to an address pasted the first time
     Node.cmd     a node that does not mine; a relay if the file data\relay holds its public place
+    Browse.cmd   a browser whose sites are reached through three relays (nlz-router), in a profile of its own
 
 The first run makes a wallet or restores one from its 24 words. A new wallet's words are shown once and three of
 them are typed back. Write them down: nothing else recovers the wallet.

@@ -194,10 +194,29 @@ impl Home {
 
     /// The wallet program's answer to `command` on this wallet's store and node, with what follows it.
     fn chain(&mut self, command: &str, rest: &[&str]) -> io::Result<String> {
+        self.sending(command, rest, "", false)
+    }
+
+    /// `chain` for a command that sends: with `direct` to the node itself, unhidden by relays, and with a memo as
+    /// the line after the words, never among the arguments, which any program can list.
+    fn sending(&mut self, command: &str, rest: &[&str], memo: &str, direct: bool) -> io::Result<String> {
         let (store, node_at) = (self.file("store").display().to_string(), self.node_at()?);
-        let args: Vec<&str> = [command, &store, &node_at].into_iter().chain(rest.iter().copied()).collect();
+        let memo = memo.replace(['\r', '\n'], " ");
+        let asked = !memo.trim().is_empty();
+        let args: Vec<&str> = direct
+            .then_some("--direct")
+            .into_iter()
+            .chain([command, &store, &node_at])
+            .chain(rest.iter().copied())
+            .chain(asked.then_some("-"))
+            .collect();
         let words = self.given()?;
-        wallet(&args, Some(words))
+        if !asked {
+            return wallet(&args, Some(words));
+        }
+        let given = format!("{words}\n{memo}");
+        wipe(words);
+        wallet(&args, Some(given))
     }
 
     /// The node program, given everything but how it is started: this folder's chain, the port, the settings
@@ -393,15 +412,32 @@ fn send(home: &mut Home) -> io::Result<String> {
     if public {
         println!("{}", word("send.public.note"));
     }
-    let amount = asked(&format!("{}: ", word("send.amount.ask")))?;
-    let to = to.display().to_string();
-    let sent = if public {
-        proving(|| home.chain("unshield", &[&to, &amount]))?
-    } else {
-        let memo = asked(&format!("{}: ", word("send.memo.ask")))?;
-        proving(|| home.chain("pay", &[&to, &amount, &memo]))?
+    let amount = asked(&format!("{}: ", word("send.amount.ask")));
+    let memo = match (&amount, public) {
+        (Ok(_), false) => asked(&format!("{}: ", word("send.memo.ask"))),
+        _ => Ok(String::new()),
     };
-    Ok(format!("{}\n{}\n{}", sent.trim_end(), word("sent.title"), word("sent.next")))
+    let named = to.display().to_string();
+    let sent =
+        amount.and_then(|amount| relayed(home, if public { "unshield" } else { "pay" }, &[&named, &amount], &memo?));
+    // Who was paid is no one else's business: a file this program wrote goes once the wallet has read it.
+    if to == home.file("to") {
+        let _ = fs::remove_file(&to);
+    }
+    Ok(format!("{}\n{}\n{}", sent?.trim_end(), word("sent.title"), word("sent.next")))
+}
+
+/// Sends by the wallet, through three relays; if fewer answered, the person is told the node would see this
+/// computer's address, and the payment goes to it directly only if they say so, for this payment alone.
+fn relayed(home: &mut Home, command: &str, rest: &[&str], memo: &str) -> io::Result<String> {
+    match proving(|| home.sending(command, rest, memo, false)) {
+        Err(e) if e.to_string().contains("relays:") => {
+            println!("\n{}\n{}\n{}", word("failed.title"), word("failed.relays.lead"), word("failed.direct.note"));
+            picked(word("failed.title"), &[("key.direct", word("failed.direct").to_owned())], true)?;
+            proving(|| home.sending(command, rest, memo, true))
+        }
+        sent => sent,
+    }
 }
 
 /// Whether an address's text is a public (transparent) one: Bech32m under the network's prefix, which a private
@@ -418,13 +454,15 @@ fn moved(home: &mut Home) -> io::Result<String> {
     let (key, _) = picked(word("move.title"), &choices, true)?;
     if key == "key.private" {
         println!("{}\n{}", word("move.shield.seen"), word("move.shield.what"));
-        return proving(|| home.chain("shield", &[]));
+        return relayed(home, "shield", &[], "");
     }
     println!("{}", word("move.unshield.seen"));
     let amount = asked(&format!("{}: ", word("send.amount.ask")))?;
     fs::write(home.file("to"), wallet(&["public-address", "0"], Some(home.given()?))?.trim())?;
     let to = home.file("to").display().to_string();
-    proving(|| home.chain("unshield", &[&to, &amount]))
+    let sent = relayed(home, "unshield", &[&to, &amount], "");
+    let _ = fs::remove_file(&to);
+    sent
 }
 
 /// The payments sent and those received.

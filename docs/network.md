@@ -1418,7 +1418,9 @@ Tor. The computing in it is about 0.15 ms a hop (section 4). A cell's round trip
      - One operator's relays are kin (`peer::launch::kin`) and never two hops of one path; `peer::apart` adds that to
        one relay, one bond and one /16, for the router and the wallet alike, and every hop is drawn apart from those
        before it (audit #105). So that a path can be made of the project's relays, the test network lists each as an
-       operator of its own.
+       operator of its own. That label is for the draw alone: all four are the project's, nothing counts them as
+       independent operators toward a share cap or a claim of so many operators, and the test network's claim stays
+       that the first hop is the project's own.
      - The wallet's circuit draws its first relay by the same rule (#106), and the wallet reads the rule's end by the
        chain's time, `chain::End::earliest`, not the machine's clock, which can be set ahead (#107). The router has no
        chain and keeps the clock.
@@ -1990,7 +1992,11 @@ not keep either. Losing the file only costs new guards.
   - Firefox and Brave are not measured.
 - *One click* (2026-12-14, `nlz-router --browser`; `router::browser`, which the desktop app calls too). Most people
   cannot set a SOCKS5 proxy, so once connected the router opens their own browser, set up for it:
-  - Firefox if there is one, else Chrome, else Edge, found where each installs itself.
+  - Chrome if there is one, else Edge, else Firefox, found where each installs itself. Firefox comes last until it
+    is measured, so the one-click path uses only measured settings.
+  - It prints `browser: chrome` (or `edge`, `firefox`) when one opens, and `no-browser:` and the reason when none
+    is found, each the first word of its line, so a program running it can tell which. The router keeps running
+    either way; its proxy is still there for other programs.
   - A profile of its own under the data directory (`browser-firefox`, `browser-chrome`, `browser-edge`), so the
     person's usual profile, history and settings are untouched and nothing set here reaches them.
   - *Chrome and Edge:* the proxy and the two flags above, each passed as one word, as the measured runs passed them.

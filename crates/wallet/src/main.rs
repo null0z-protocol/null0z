@@ -964,7 +964,9 @@ fn flags(mut args: Vec<String>) -> Vec<String> {
     if args.first().is_some_and(|flag| flag == "--direct") {
         let _ = DIRECT.set(args.remove(0));
     }
-    if args.first().is_some_and(|command| command == "pay") && args.get(5).is_some_and(|memo| memo == "-") {
+    // `pay <store> <node> <file> <amount> -`, or the same priced: `fee <store> <node> pay <file> <amount> -`.
+    let pay = if args.first().is_some_and(|command| command == "fee") { 3 } else { 0 };
+    if args.get(pay).is_some_and(|command| command == "pay") && args.get(pay + 5).is_some_and(|memo| memo == "-") {
         let _ = ASKED.set(());
     }
     args

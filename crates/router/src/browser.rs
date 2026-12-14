@@ -1,6 +1,7 @@
 //! Opens a browser already pointed at NLZ Router (`docs/network.md`, section 20), for people who cannot set a
-//! SOCKS5 proxy by hand: their own Firefox, else Chrome, else Edge, in a profile of its own under the router's data
-//! directory, so their usual profile is untouched and nothing set here reaches it. Firefox takes its settings from
+//! SOCKS5 proxy by hand: their own Chrome, else Edge, else Firefox, in a profile of its own under the router's data
+//! directory, so their usual profile is untouched and nothing set here reaches it. Firefox comes last while its
+//! settings are not yet measured, so the one-click path uses only the settings that were. Firefox takes its settings from
 //! the profile's `user.js`, Chrome and Edge from flags. Each set closes the leaks section 20 measured: names looked
 //! up outside the proxy, and WebRTC's packets sent around it.
 
@@ -37,17 +38,18 @@ pub struct Browser {
 /// Opens the first browser found, pointed at the SOCKS5 proxy at `proxy`, in a profile under `data`, on `page`.
 ///
 /// # Errors
-/// If there is no Firefox, Chrome or Edge, the profile cannot be written, or the browser does not start.
+/// If there is no Chrome, Edge or Firefox, the profile cannot be written, or the browser does not start.
 pub fn open(proxy: SocketAddr, data: &Path, page: &str) -> io::Result<(Browser, Child)> {
-    let browser = found().ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no Firefox, Chrome or Edge was found"))?;
+    let browser = found().ok_or_else(|| io::Error::new(ErrorKind::NotFound, "no Chrome, Edge or Firefox was found"))?;
     let child = launch(&browser, proxy, data, page)?;
     Ok((browser, child))
 }
 
-/// The first of Firefox, Chrome and Edge installed where each installs itself.
+/// The first of Chrome, Edge and Firefox installed where each installs itself: Firefox last until its settings
+/// are measured (`docs/network.md`, section 20).
 #[must_use]
 pub fn found() -> Option<Browser> {
-    [Kind::Firefox, Kind::Chrome, Kind::Edge]
+    [Kind::Chrome, Kind::Edge, Kind::Firefox]
         .into_iter()
         .flat_map(|kind| places(kind).into_iter().map(move |program| Browser { kind, program }))
         .find(|browser| browser.program.is_file())

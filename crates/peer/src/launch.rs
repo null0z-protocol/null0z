@@ -6,7 +6,8 @@
 
 /// The launch guards: each relay's operator and its name. One operator's relays are one family (`kin`), never two
 /// hops of a path. The public test network's servers are listed as operators of their own, so a path can be made
-/// of them.
+/// of them; all are the project's, and the labels are for the draw alone: nothing may count them as independent
+/// operators (a share cap, a claim of so many operators).
 #[rustfmt::skip]
 pub const GUARDS: &[(&str, [u8; 32])] = if cfg!(feature = "public-test-network") { &[
     ("server 1", named("9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3")),

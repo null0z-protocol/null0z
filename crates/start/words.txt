@@ -3,6 +3,10 @@ activity.kind.sent: Sent
 error.failed: That did not work: {why}
 error.no_node: There is no node to read the chain from. Turn on Run a node, or name a node in the file {peers}.
 error.role: The role is wallet, node or miner, or none.
+failed.direct.note: Sent directly, the node it goes to sees this computer's address.
+failed.direct: Send it directly
+failed.relays.lead: The wallet could not find three relays, so it did not send. Nothing left your wallet.
+failed.title: The payment did not go through
 first.check.again: Not sure of your paper? Go back to see the 24 words again.
 first.check.lead: Type words 4, 11 and 19 from your paper.
 first.check.title: Check what you wrote
@@ -96,6 +100,7 @@ help.words.q5: What if I lose the words?
 key.activity: activity
 key.back: back
 key.balance: balance
+key.direct: direct
 key.fast: fast
 key.help: help
 key.listed: listed

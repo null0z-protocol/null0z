@@ -11,7 +11,7 @@ use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
 use hash::{Digest, Second, Tag, hash, pair, second};
 use keys::Address;
-use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024KeyPair};
+use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext};
 use sha2::{Digest as _, Sha256};
 use sha3::Keccak256;
 use zeroize::{Zeroize, Zeroizing};
@@ -113,7 +113,7 @@ pub fn opening(note: &Note, to: &Address, randomness: [u8; 32]) -> Zeroizing<Dig
 #[must_use]
 pub fn receive(
     output: &Output,
-    view: &MlKem1024KeyPair,
+    view: &keys::View,
     owner: &Digest,
     owner2: &Digest,
 ) -> Option<(Note, Zeroizing<Digest>)> {

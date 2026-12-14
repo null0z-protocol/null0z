@@ -26,10 +26,11 @@ use crate::settings::{Isolate, Port, Settings};
 use crate::{Front, Outcome, WRONG, WRONG_DO, answer, asked, lock, log, path, post, proxy, random, reply, tunnel};
 
 /// What is logged of a stream asked for by address, let through or refused under `SafeSocks`.
-const UNSAFE: &str = "A program asked for a site by number, not by name. The browser is looking up names by \
-itself, so your provider can see them. Turn on its setting that sends name lookups through the proxy.";
-const UNSAFE_REFUSED: &str = "A program asked for a site by number, not by name: refused under SafeSocks. Turn on \
-the browser's setting that sends name lookups through the proxy.";
+const UNSAFE: &str = "A program asked for a site by number, not by name. If the number is what you typed, that is \
+fine. If not, the browser may be looking up names by itself, where your provider can see them: turn on its setting \
+that sends name lookups through the proxy.";
+const UNSAFE_REFUSED: &str = "A program asked for a site by number, not by name: refused under SafeSocks. If the \
+browser sent it, turn on its setting that sends name lookups through the proxy.";
 /// The most isolation groups with circuits at once: a stream of one group more is refused.
 const GROUPS: usize = 64;
 /// How many more circuits a stream tries after one whose exit did not answer in `CircuitStreamTimeout`.

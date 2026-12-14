@@ -13,7 +13,6 @@ pub mod public;
 
 use hash::Digest;
 use keys::{Address, Spend, T_KEY, T_SIGNATURE};
-use libcrux_ml_kem::mlkem1024::MlKem1024KeyPair;
 use note::{Lock, LockHash, MEMO, Note, Output};
 use tree::DEPTH;
 use tx::Tx;
@@ -100,7 +99,7 @@ impl Channel {
     #[must_use]
     pub fn opened(
         output: &Output,
-        view: &MlKem1024KeyPair,
+        view: &keys::View,
         ml_dsa: [u8; T_KEY],
         slh_dsa: [u8; 64],
         [enroll_cm, enroll2]: [Digest; 2],
@@ -165,7 +164,7 @@ impl Channel {
     pub fn paid(
         &self,
         payment: Payment,
-        view: &MlKem1024KeyPair,
+        view: &keys::View,
         to: &Address,
         nk: &Zeroizing<Digest>,
         position: u64,

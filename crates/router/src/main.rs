@@ -325,7 +325,7 @@ fn listening(ports: &[Port], settings: &Settings) -> io::Result<Vec<(TcpListener
 const HELP: &str = "nlz-router: NLZ Router, a SOCKS5 proxy on this computer whose streams go through three relays.
 
 usage: nlz-router [--browser] [-f <settings>] [<listen>] [<exit name> <place>=<name> x4... [<middle name>]]
-  --browser         once connected, open Firefox, else Chrome, else Edge, in a profile of its own set to use it
+  --browser         once connected, open Chrome, else Edge, else Firefox, in a profile of its own set to use it
   -f <settings>     a settings file, in Tor's names (docs/network.md, section 19)
   <listen>          where the proxy listens: 127.0.0.1:9055 if neither this nor the settings give one
   <exit name>       the relay the streams leave from, by its name (64 hex digits)
@@ -338,10 +338,12 @@ Point a browser's SOCKS5 proxy at <listen> and send name lookups through it too.
 The guard it keeps and the control port's cookie are in its data directory: DataDirectory in the settings, or
 %LOCALAPPDATA%\\nlz-router on Windows and ~/.nlz-router elsewhere. It is for testing, not for privacy you depend on.";
 
-/// Opens a browser pointed at `proxy` in a profile of its own under `directory`, and says which, or why not.
+/// Opens a browser pointed at `proxy` in a profile of its own under `directory`, and says which, or why not. Each
+/// answer's first line starts with a fixed word, `browser:` or `no-browser:`, for a program that runs this one.
 fn opened(proxy: SocketAddr, directory: &Path) {
     match router::browser::open(proxy, directory, router::browser::PAGE) {
         Ok((browser, _)) => {
+            println!("browser: {}", format!("{:?}", browser.kind).to_lowercase());
             let profile = router::browser::profile(browser.kind, directory);
             println!(
                 "Opened {:?} in a profile of its own, set to use NLZ Router:\n  {}\n",
@@ -349,7 +351,7 @@ fn opened(proxy: SocketAddr, directory: &Path) {
                 profile.display()
             );
         }
-        Err(error) => println!("No browser was opened: {error}.\nSet one to the proxy above by hand.\n"),
+        Err(error) => println!("no-browser: {error}\nNo browser was opened.\nSet one to the proxy above by hand.\n"),
     }
 }
 

@@ -9,7 +9,7 @@
 
 use hash::{Digest, Second, Tag, hash, second, shake};
 use libcrux_ml_dsa::ml_dsa_87::{self, MLDSA87KeyPair, MLDSA87Signature, MLDSA87VerificationKey};
-use libcrux_ml_kem::mlkem1024::{self, MlKem1024KeyPair, MlKem1024PublicKey};
+use libcrux_ml_kem::mlkem1024::{self, MlKem1024PrivateKey, MlKem1024PublicKey};
 use slh_dsa::{Shake256s, SigningKey, VerifyingKey};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -86,25 +86,35 @@ pub fn nk(seed: &Seed) -> Zeroizing<Digest> {
 /// The view key pair of address `index` (0 is the main address).
 #[must_use]
 pub fn view(seed: &Seed, index: u32) -> View {
-    View(Some(mlkem1024::generate_key_pair(*derive(seed, b"view", index))))
+    let (private, public) = mlkem1024::generate_key_pair(*derive(seed, b"view", index)).into_parts();
+    View { private, public }
 }
 
-/// An ML-KEM-1024 key pair whose private key is wiped when it is dropped: libcrux's types are not (audit #87).
-pub struct View(Option<MlKem1024KeyPair>);
+/// An ML-KEM-1024 key pair whose private key is wiped where it lies when it is dropped (audit #87): libcrux's pair
+/// gives no way to change its private key, so the two are kept apart. Wiping a copy taken out of the pair would
+/// leave the key itself in memory.
+pub struct View {
+    private: MlKem1024PrivateKey,
+    public: MlKem1024PublicKey,
+}
 
-impl std::ops::Deref for View {
-    type Target = MlKem1024KeyPair;
-    fn deref(&self) -> &MlKem1024KeyPair {
-        self.0.as_ref().unwrap_or_else(|| unreachable!("taken only when dropped"))
+impl View {
+    /// The private key, which opens what is sealed to the address.
+    #[must_use]
+    pub fn private_key(&self) -> &MlKem1024PrivateKey {
+        &self.private
+    }
+
+    /// The public key, the address's `kem`.
+    #[must_use]
+    pub fn public_key(&self) -> &MlKem1024PublicKey {
+        &self.public
     }
 }
 
 impl Drop for View {
     fn drop(&mut self) {
-        if let Some(pair) = self.0.take() {
-            let mut private: [u8; 3_168] = pair.into_parts().0.into(); // ML-KEM-1024's private key
-            private.zeroize();
-        }
+        self.private[0..].zeroize();
     }
 }
 

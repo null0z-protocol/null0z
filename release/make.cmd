@@ -1,10 +1,10 @@
 @echo off
-rem Makes the public test network's release for Windows: the three programs, the launcher, the nodes to join
+rem Makes the public test network's release for Windows: the four programs, the launchers, the nodes to join
 rem first (release\peers), a note and BUILDINFO.txt, in one folder and one zip under target\release-public.
 rem The programs are built exactly as shipped: from a clean commit, from Cargo.lock, with no network, stamped
 rem with the commit. BUILDINFO.txt says what built them, so anyone can build the same commit and compare the
 rem SHA-256 of each program. Sign afterwards:
-rem   wallet release-sign <release number> node.exe wallet.exe start.exe Null0z.cmd Wallet.cmd Miner.cmd Node.cmd README.txt peers BUILDINFO.txt < release.words
+rem   wallet release-sign <release number> node.exe wallet.exe start.exe nlz-router.exe Null0z.cmd Wallet.cmd Miner.cmd Node.cmd Browse.cmd README.txt peers BUILDINFO.txt < release.words
 rem (in the folder, then zip again). Every file is signed: a launcher or the peers file changed in the zip runs
 rem or joins what it names (audit 2026-12-12, #54).
 rem Usage: make.cmd [target directory], target\public-test by default.
@@ -23,15 +23,15 @@ if "%HOME_CARGO%"=="" set HOME_CARGO=%USERPROFILE%\.cargo
 set CFLAGS=-ffile-prefix-map=%HOME_CARGO%=cargo
 set CXXFLAGS=%CFLAGS%
 set REMAP=--config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=%HOME_CARGO%=cargo']"
-cargo build --release --locked --offline --features %FEATURES% -p node -p wallet -p start --target-dir %TARGET% %REMAP% || exit /b 1
+cargo build --release --locked --offline --features %FEATURES% -p node -p wallet -p start -p router --target-dir %TARGET% %REMAP% || exit /b 1
 if exist %DIR% rmdir /s /q %DIR%
 mkdir %DIR%
-for %%f in (node wallet start) do copy /y %TARGET%\release\%%f.exe %DIR% >nul || exit /b 1
-for %%f in (Null0z.cmd Wallet.cmd Miner.cmd Node.cmd README.txt peers) do copy /y release\%%f %DIR% >nul || exit /b 1
+for %%f in (node wallet start nlz-router) do copy /y %TARGET%\release\%%f.exe %DIR% >nul || exit /b 1
+for %%f in (Null0z.cmd Wallet.cmd Miner.cmd Node.cmd Browse.cmd README.txt peers) do copy /y release\%%f %DIR% >nul || exit /b 1
 set INFO=%DIR%\BUILDINFO.txt
 (
   echo commit %NULL0Z_COMMIT%
-  echo command release\make.cmd, which runs cargo build --release --locked --offline --features %FEATURES% -p node -p wallet -p start
+  echo command release\make.cmd, which runs cargo build --release --locked --offline --features %FEATURES% -p node -p wallet -p start -p router
   echo paths of the crates' source written as "cargo" ^(--remap-path-prefix, -ffile-prefix-map^)
   echo profile release, settings in Cargo.toml and .cargo\config.toml at that commit
   rustc -vV
@@ -40,7 +40,7 @@ set INFO=%DIR%\BUILDINFO.txt
   for /f "delims=" %%v in ('cmake --version ^| findstr /n "^" ^| findstr "^1:"') do echo %%v
   echo.
   echo SHA-256
-  for %%f in (node wallet start) do for /f "skip=1 delims=" %%h in ('certutil -hashfile %DIR%\%%f.exe SHA256 ^| findstr /v "CertUtil"') do echo %%h  %%f.exe
+  for %%f in (node wallet start nlz-router) do for /f "skip=1 delims=" %%h in ('certutil -hashfile %DIR%\%%f.exe SHA256 ^| findstr /v "CertUtil"') do echo %%h  %%f.exe
   for /f "skip=1 delims=" %%h in ('certutil -hashfile Cargo.lock SHA256 ^| findstr /v "CertUtil"') do echo %%h  Cargo.lock
 ) > %INFO%
 if exist %OUT%\null0z-testnet-1-windows-x64.zip del %OUT%\null0z-testnet-1-windows-x64.zip

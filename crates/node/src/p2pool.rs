@@ -2,7 +2,8 @@
 //! with JSON: `merge_mining_get_chain_id`, `merge_mining_get_aux_block` and `merge_mining_submit_solution`. A
 //! `P2Pool` node started with `--merge-mine http://<this place> <address>` asks for a block paying the address,
 //! puts its commitment under the merge-mining tag of every Monero block it mines, and hands over each one whose
-//! work meets this chain's difficulty.
+//! work meets this chain's difficulty. `P2Pool` sends an empty address when the one it was given does not fit its
+//! request buffer, as a shielded address does not; the block then pays the node's own (`--mine`).
 
 use crate::{Node, hex};
 use rpc::{Json, parse, quote, request, unhex};
@@ -14,25 +15,26 @@ use tx::Proved;
 /// How long a request may take to arrive.
 const SLOW: Duration = Duration::from_secs(10);
 
-/// Answers `P2Pool` at `listener`, one connection at a time, until the listener fails.
+/// Answers `P2Pool` at `listener`, one connection at a time, until the listener fails. `own` is the address a block
+/// pays when `P2Pool` names none.
 ///
 /// # Errors
 /// When the listener fails.
-pub fn serve<W, P>(node: &Node<W, P>, listener: &TcpListener) -> io::Error
+pub fn serve<W, P>(node: &Node<W, P>, listener: &TcpListener, own: Option<&str>) -> io::Error
 where
     W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
     P: Fn(Proved<'_>) -> bool + Sync,
 {
     loop {
         match listener.accept() {
-            Ok((stream, _)) => drop(answer(node, stream)),
+            Ok((stream, _)) => drop(answer(node, stream, own)),
             Err(e) => return e,
         }
     }
 }
 
 /// Reads one request from `stream` and answers it.
-fn answer<W, P>(node: &Node<W, P>, mut stream: TcpStream) -> io::Result<()>
+fn answer<W, P>(node: &Node<W, P>, mut stream: TcpStream, own: Option<&str>) -> io::Result<()>
 where
     W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
     P: Fn(Proved<'_>) -> bool + Sync,
@@ -45,16 +47,17 @@ where
         Json::Text(text) => quote(text),
         _ => "null".into(),
     };
-    let reply = match called(node, call.get("method").text(), call.get("params")) {
+    // An error is a plain string: `P2Pool` shows an error object only as "an unknown error occurred".
+    let reply = match called(node, call.get("method").text(), call.get("params"), own) {
         Ok(result) => format!(r#"{{"jsonrpc":"2.0","id":{id},"result":{result}}}"#),
-        Err(why) => format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{{"code":-1,"message":{}}}}}"#, quote(&why)),
+        Err(why) => format!(r#"{{"jsonrpc":"2.0","id":{id},"error":{}}}"#, quote(&why)),
     };
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", reply.len());
     stream.write_all(format!("{head}Connection: close\r\n\r\n{reply}").as_bytes())
 }
 
 /// The result of `method` with `params` as JSON, or why there is none.
-fn called<W, P>(node: &Node<W, P>, method: Option<&str>, params: &Json) -> Result<String, String>
+fn called<W, P>(node: &Node<W, P>, method: Option<&str>, params: &Json, own: Option<&str>) -> Result<String, String>
 where
     W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
     P: Fn(Proved<'_>) -> bool + Sync,
@@ -65,7 +68,8 @@ where
             Ok(format!(r#"{{"chain_id":"{id}","ticker":"NLZ","denomination":{}}}"#, money::COIN))
         }
         Some("merge_mining_get_aux_block") => {
-            let to = params.get("address").text().ok_or("no address")?;
+            let given = params.get("address").text().filter(|to| !to.is_empty());
+            let to = given.or(own).ok_or("no address, and this node mines to none (--mine)")?;
             let job = node.job(to).map_err(|e| format!("no block for that address: {e}"))?;
             let (commitment, header) = job.ok_or("the chain moved on; ask again")?;
             let hash = hex(&commitment);

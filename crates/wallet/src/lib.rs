@@ -2214,14 +2214,19 @@ mod tests {
     /// The next block on `state`, its reward to `miner`, also applied to `state`.
     fn block(state: &mut state::State, miner: &Address, txs: Vec<Tx>) -> Block {
         let height = state.height();
+        if height == 0 {
+            let block = state::genesis(); // every chain's first
+            state.apply(&block, &[0; 32], block.header.time, |_| true).unwrap();
+            return block;
+        }
         let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
         let header = chain::Header {
             aux: vec![],
             version: state::VERSION,
             height,
             prev: state.tip(),
-            time: 1_000_000 + height * chain::TARGET,
-            difficulty: state.difficulty(1_000_000 + height * chain::TARGET),
+            time: chain::GENESIS_TIME + height * chain::TARGET,
+            difficulty: state.difficulty(chain::GENESIS_TIME + height * chain::TARGET),
             tree: state.tree_after(&txs).unwrap(),
             txs: [0; 64],
             nonce: 0,

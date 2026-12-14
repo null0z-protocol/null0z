@@ -257,9 +257,12 @@ What is not, in order of what a break would cost:
    commitment and the tree above the tag, so a break of SHAKE breaks the nest too. What works is a second
    chain beside the first, a **shadow commitment**:
 
-       owner2 = H2(owner, ML-DSA key, SLH-DSA key, H2(nk), index, H2(s), H2(move key))    beside the owner tag
-       inner2 = H2(inner, owner2, r, lock)                                  given by the payer, as `inner` is
-       cm2    = H2(cm, value, rho, inner2)                                  in every output, beside `cm`
+       owner2 = H2(owner2, ML-DSA key, SLH-DSA key, H2(nk), index, H2(s), H2(move key))   beside the owner tag
+       inner2 = H2(inner2, owner2, r, lock)                                 given by the payer, as `inner` is
+       cm2    = H2(cm2, value, rho, inner2)                                 in every output, beside `cm`
+
+   The first name in each is its tag (`hash::Second`), not a value of the first chain: no value under SHAKE goes
+   into the second chain, so it stands if SHAKE falls.
 
    The spend circuit computes `cm2` from the same `value` and `rho` as `cm`, so no value exists under one
    hash that does not under the other. The receiver's wallet checks `inner2` against its own `owner2` when it
@@ -1849,3 +1852,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-13 | A 21 million cap: the subsidy halves to nothing, 2,099,997,495,380,000 units in all, the last in era 32; the relays' share 10% from block 420,000; the pool's payout easing from 0.5% a period to 0.1% (protocol 15) | In place of the tail of 0.3 decided 2026-12-07, under the owner's delegation to the economics lane ("Whatever is proven as sound by the economist"), its proofs checked the same day: a bounded supply, relays paid more in present value though less in the first nine years, the pool never negative and never paying more than it holds in integers to year 150 at 0 to 100,000 relays. Fee-only security is untested; that risk is about 60 years off and a tail can be added by upgrade |
 | 2026-12-13 | The treasury's coin of block h is its own at block `max(h + MATURITY, 2h)`: all of it by year 8 (protocol 15) | The economics lane's independence rule, under the owner's delegation: the treasury cannot spend its four years' share at once, so no one buying its coins early can steer the work, and it vests no faster than it was paid |
 | 2026-12-14 | The relays' share beside the treasury is 6.9% of the subsidy in era 1 (`money::RELAYS`, 69 per mille; 3.1% before), so miners keep 86.2% to block 420,000; 10% after, unchanged (protocol 15) | The owner: "Whichever is recommended", the recommendation being 6.9% for scarcity (design/relay-pool.md); the live test network keeps 3.1% until protocol 15's reset |
+| 2026-12-14 | A fixed block 0 (the owner: "we need a genesis block"): its header is built from constants (`state::genesis`: `chain::GENESIS_TIME`, `GENESIS_PREV`, difficulty `START`, a coinbase that pays nothing) and its ID is `chain::GENESIS_ID`; a header at height 0 joins a chain only if its ID is that one, and every node's directory starts with it. On the main network `GENESIS_PREV` will hold the ID of a Monero block at the launch, in the ID because `aux` is not; until then it is zeros. Each public test network reset writes its own time and ID (the planner, provisional); design/genesis.md | Without it anyone could mine a chain from block 0 in private before the launch, at difficulty 1 with times in the past, and bring it out with more work; and a launch or a reset waited on one node mining alone |

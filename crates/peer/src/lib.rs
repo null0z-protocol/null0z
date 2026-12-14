@@ -838,7 +838,7 @@ mod tests {
     use std::sync::LazyLock;
 
     static MINER: LazyLock<keys::Address> = LazyLock::new(|| keys::address(&[9; 32], 0));
-    const NOW: u64 = 2_000_000;
+    const NOW: u64 = chain::GENESIS_TIME + 1_000_000;
 
     /// A node, its side of the conversation with the other node, and the kinds of message it has sent.
     struct Node(Forks, Peer, Vec<u8>, PathBuf);
@@ -863,13 +863,18 @@ mod tests {
     fn mine_every(gap: u64, state: &mut State, blocks: usize, nonce: u64) -> Vec<Block> {
         let mined = (0..blocks).map(|_| {
             let height = state.height();
+            if height == 0 {
+                let b = state::genesis(); // every chain's first
+                state.apply(&b, &[0; 32], NOW, |_| true).unwrap();
+                return b;
+            }
             let header = Header {
                 aux: vec![],
                 version: state::VERSION,
                 height,
                 prev: state.tip(),
-                time: 1_000_000 + height * gap,
-                difficulty: state.difficulty(1_000_000 + height * gap),
+                time: chain::GENESIS_TIME + height * gap,
+                difficulty: state.difficulty(chain::GENESIS_TIME + height * gap),
                 tree: state.tree_after(&[]).unwrap(),
                 txs: [0; 64],
                 nonce,
@@ -913,7 +918,7 @@ mod tests {
         assert!(*b.0.state() == chain);
         assert!(!a.2.contains(&3) && !a.2.contains(&10), "the node with the chain asked for no block");
         let asked = |kind: u8| b.2.iter().map(|sent| usize::from(*sent == kind)).sum::<usize>();
-        assert_eq!((asked(3), asked(10)), (blocks.len() - 2, 2), "each block asked for once, two without proofs");
+        assert_eq!((asked(3), asked(10)), (blocks.len() - 3, 2), "each block but 0 asked for once, two without proofs");
 
         let next = mine(&mut chain, 1, 0).remove(0);
         a.0.add(&next, |_, _| [0; 32], NOW, |_| true).unwrap();
@@ -1031,10 +1036,10 @@ mod tests {
 
         *peer = Peer::new(forks).0;
         let ask = peer.receive(headers(), forks, NOW, |_, _| [0; 32], |_| true, |_| None).unwrap().unwrap();
-        assert_eq!(ask.encode(), Message::GetBlock(blocks[0].header.id()).encode());
-        let wrong = Message::Block(Box::new(mine(&mut State::default(), 1, 7).remove(0)));
+        assert_eq!(ask.encode(), Message::GetBlock(blocks[1].header.id()).encode(), "block 0 it has");
+        let wrong = Message::Block(Box::new(mine(&mut State::default(), 2, 7).remove(1)));
         assert_eq!(peer.receive(wrong, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Bad));
-        assert_eq!(forks.state().height(), 0, "nothing was stored");
+        assert_eq!(forks.state().height(), 1, "nothing was stored past block 0");
         close(vec![a]);
     }
 

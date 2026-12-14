@@ -1539,7 +1539,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 break (e, client);
             }
         };
-        if client {
+        if client && end.kind() == ErrorKind::UnexpectedEof {
+            eprintln!("a client's link closed");
+        } else if client {
             eprintln!("a client's link ended: {end}");
         }
         let mut peers = lock(&self.peers);
@@ -2258,13 +2260,18 @@ mod tests {
         let mut state = State::default();
         let mined = (0..blocks).map(|_| {
             let height = state.height();
+            if height == 0 {
+                let b = state::genesis(); // every chain's first
+                state.apply(&b, &[0; 32], now(), |_| true).unwrap();
+                return b;
+            }
             let header = Header {
                 aux: vec![],
                 version: state::VERSION,
                 height,
                 prev: state.tip(),
-                time: 1_000_000 + height * chain::TARGET,
-                difficulty: state.difficulty(1_000_000 + height * chain::TARGET),
+                time: chain::GENESIS_TIME + height * chain::TARGET,
+                difficulty: state.difficulty(chain::GENESIS_TIME + height * chain::TARGET),
                 tree: state.tree_after(&[]).unwrap(),
                 txs: [0; 64],
                 nonce: 0,
@@ -2400,12 +2407,12 @@ mod tests {
     fn a_mined_block_reaches_a_peer() {
         let ((a, a_at), (b, _)) = (node("miner", &[]), node("hears", &[]));
         assert!(!a.synced(), "no peer yet");
-        joined(&b, a_at, &b, 0);
+        joined(&b, a_at, &b, 1);
         until(|| !lock(&a.peers).is_empty());
         // A chain started again: no node has a block to tell of, so with a peer and nothing said it is caught up.
         until(|| a.synced() && b.synced());
         assert!(a.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, &a.work).unwrap());
-        until(|| b.height() == 1);
+        until(|| b.height() == 2);
     }
 
     #[test]
@@ -2414,8 +2421,8 @@ mod tests {
         let t_addr = keys::t_address(&keys::transparent(&[4; 32], 0));
         let miner = super::miner(&wallet::t_text(&t_addr)).unwrap();
         assert!(matches!(super::miner(&wallet::text(&MINER)), Some(Miner::Shielded(_))), "private by default");
-        // The first block pays nothing, so its coinbase has no coin; the second pays the reward in the open.
-        for height in 0..2 {
+        // Block 0 is the one in the code; each mined after it pays the reward in the open.
+        for height in 1..3 {
             assert!(a.mine(&miner, 1, &a.work).unwrap());
             let tip = lock(&a.forks).state().tip();
             let block = lock(&a.forks).light(&tip).unwrap();
@@ -3262,7 +3269,7 @@ mod tests {
     #[test]
     fn a_silent_peer_is_dropped_and_a_node_is_not_silent() {
         let ((a, a_at), (b, _)) = (node("silent-a", &[]), node("silent-b", &[]));
-        joined(&b, a_at, &b, 0);
+        joined(&b, a_at, &b, 1);
         let mut stream = TcpStream::connect(a_at).unwrap();
         let _link = link::connect(&mut stream, [7; 64]).unwrap();
         until(|| lock(&a.peers).len() == 2);
@@ -3273,8 +3280,8 @@ mod tests {
     #[test]
     fn nodes_that_join_one_node_find_each_other_and_a_node_knows_itself() {
         let ((a, a_at), (b, _), (c, _)) = (node("find-a", &[]), node("find-b", &[]), node("find-c", &[]));
-        joined(&b, a_at, &b, 0);
-        joined(&c, a_at, &c, 0);
+        joined(&b, a_at, &b, 1);
+        joined(&c, a_at, &c, 1);
         until(|| [&a, &b, &c].iter().all(|node| lock(&node.peers).len() == 2));
         a.connect(&a_at.to_string());
         until(|| lock(&a.book).own == [a_at] && lock(&a.peers).len() == 2);
@@ -3386,7 +3393,8 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let at = listener.local_addr().unwrap();
         let served = Arc::clone(&node);
-        thread::spawn(move || p2pool::serve(&*served, &listener));
+        let own = wallet::text(&MINER);
+        thread::spawn(move || p2pool::serve(&*served, &listener, Some(&own)));
         let call = |body: String| {
             let mut stream = TcpStream::connect(at).unwrap();
             let head = format!("POST /json_rpc HTTP/1.1\r\nHost: x\r\nContent-Length: {}\r\n\r\n", body.len());
@@ -3420,7 +3428,18 @@ mod tests {
             );
             call(format!(r#"{{"id":3,"method":"merge_mining_submit_solution","params":{params}}}"#))
         };
-        assert!(submit("zz").contains(r#""error":{"code":-1,"message":"no blob"}"#));
+        assert!(submit("zz").contains(r#""error":"no blob""#), "an error is a plain string");
+        // An empty address, as P2Pool sends one that does not fit its buffer: the node's own. A transparent one as
+        // given, and one that is no address refused.
+        let aux = |to: &str| {
+            let ask = format!(r#"{{"id":4,"method":"merge_mining_get_aux_block","params":{{"address":"{to}"}}}}"#);
+            call(ask)
+        };
+        assert!(aux("").contains(&format!(r#""aux_hash":"{hash}""#)), "the job for the node's own address");
+        let t_to = wallet::t_text(&keys::t_address(&keys::transparent(&[4; 32], 0)));
+        let open = hex(&node.job(&t_to).unwrap().unwrap().0);
+        assert!(open != hash && aux(&t_to).contains(&format!(r#""aux_hash":"{open}""#)), "a transparent address");
+        assert!(aux("nothing").contains(r#""error":"no block for that address"#));
         let commitment: Vec<u8> = (0..32).map(|i| u8::from_str_radix(&hash[2 * i..2 * i + 2], 16).unwrap()).collect();
         let mut blob =
             [&[16, 0, 1][..], &[8; 32], &[0; 4], &[2, 60, 1, 0xff, 5, 1, 1, 2], &[7; 32], &[35, 3, 33, 0]].concat();
@@ -3587,6 +3606,6 @@ mod tests {
         assert_eq!(open.receive(&mut stream).unwrap()[0], 24, "and asks for the relays it knows of");
         seal.send(&mut stream, &[9]).unwrap();
         assert!(open.receive(&mut stream).is_err());
-        assert_eq!(node.height(), 0);
+        assert_eq!(node.height(), 1, "block 0 alone");
     }
 }

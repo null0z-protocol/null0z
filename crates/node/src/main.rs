@@ -237,7 +237,7 @@ Settings, in this order:
   --relay <place>           be a relay at that public address, once a bond for its name is on the chain;
                             then --hub <port>, --exits <places>, --notice <place>, --bandwidth <rate>[,<burst>],
                             --accounting <amount>, --queues <amount>, --clients <number>
-  --p2pool <place>          answer P2Pool's merge-mining calls there
+  --p2pool <place>          answer P2Pool's merge-mining calls there, paying --mine's address when P2Pool names none
   --rpc <place>             the exchange interface
   --archive                 keep every block
   --merge                   merge the waiting payments' proofs; --mergers <address>,... has other machines do it
@@ -270,8 +270,9 @@ fn main() -> io::Result<()> {
         eprintln!("{flag} is out of place: the flags come in the order the usage line gives them");
         return Err(ErrorKind::InvalidInput.into());
     }
-    let miner = match file {
-        Some(file) => Some(node::miner(fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?),
+    let mined_to = file.map(fs::read_to_string).transpose()?.map(|text| text.trim().to_string());
+    let miner = match &mined_to {
+        Some(to) => Some(node::miner(to).ok_or(ErrorKind::InvalidInput)?),
         None => None,
     };
     let work = randomx::work();
@@ -320,7 +321,8 @@ fn main() -> io::Result<()> {
         }
         if let Some(p2pool) = &p2pool {
             let node = &node;
-            scope.spawn(move || say("p2pool", &node::p2pool::serve(node, p2pool).to_string()));
+            let own = mined_to.as_deref();
+            scope.spawn(move || say("p2pool", &node::p2pool::serve(node, p2pool, own).to_string()));
         }
         if let Some(rpc) = &rpc {
             let (node, dir) = (&node, Path::new(&dir));
@@ -932,10 +934,10 @@ mod tests {
         let node = Node::open(&dir, false, randomx::work(), |_| false).unwrap();
         let mined =
             node.mine(&coinbase::Miner::Shielded(Box::new(keys::address(&[9; 32], 0))), 100, randomx::work()).unwrap();
-        assert!(mined, "the first block's difficulty is 1");
-        assert_eq!(node.height(), 1);
+        assert!(mined, "the first block after block 0 is mined at difficulty 1");
+        assert_eq!(node.height(), 2);
         drop(node);
         let again = Node::open(&dir, false, |_: &[u8; 32], _: &[u8]| [0xff; 32], |_| false).unwrap();
-        assert_eq!(again.height(), 1, "and it is read back from the disk");
+        assert_eq!(again.height(), 2, "and it is read back from the disk");
     }
 }

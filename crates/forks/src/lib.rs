@@ -119,7 +119,7 @@ struct Known {
 
 impl Forks {
     /// Opens the node's directory, making it if it is not there: reads the snapshot, then takes in every block that
-    /// came after it. An archive node keeps every block file. `proof_ok` is as for [`State::apply`]. No
+    /// came after it, or block 0 (`state::genesis`) into a directory with none. An archive node keeps every block file. `proof_ok` is as for [`State::apply`]. No
     /// block read back is too new: each was held against the clock when it was first taken, and a clock set back
     /// since must not cut the chain short.
     ///
@@ -164,6 +164,14 @@ impl Forks {
             let (block, work) = forks.read(at, true)?;
             if let Err(Refused::Disk(kind)) = forks.take(&block, |_, _| work, Some(at), u64::MAX, &proof_ok) {
                 return Err(kind.into());
+            }
+        }
+        // Every chain starts with block 0, the one in the code. Its difficulty is `START`, which every hash meets.
+        if forks.active.is_empty() {
+            match forks.take(&state::genesis(), |_, _| [0; 32], None, u64::MAX, &proof_ok) {
+                Err(Refused::Disk(kind)) => return Err(kind.into()),
+                Err(_) => return Err(ErrorKind::InvalidData.into()),
+                Ok(_) => {}
             }
         }
         Ok(forks)
@@ -291,13 +299,14 @@ impl Forks {
         Some((forged, merged))
     }
 
-    /// The end of the chain at block `id`, for checking headers that follow it. 64 zero bytes name the chain with
-    /// no block, which every chain starts from: a node that holds blocks still measures another chain from its
+    /// The end of the chain at block `id`, for checking headers that follow it. 64 zero bytes, or what block 0
+    /// commits to in their place (`chain::GENESIS_PREV`), name the chain with no block, which every chain starts from: a node that holds blocks still measures another chain from its
     /// first block, or two nodes that each mined before they met could never agree.
     #[must_use]
     pub fn end(&self, id: &Digest) -> Option<End> {
         let Some(last) = self.blocks.get(id) else {
-            return (*id == [0; 64]).then(|| End::new(*id, 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]));
+            let none = *id == [0; 64] || *id == chain::GENESIS_PREV;
+            return none.then(|| End::new(*id, 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]));
         };
         let mut past = vec![];
         let mut at = id;
@@ -760,7 +769,7 @@ mod tests {
 
     static MINER: LazyLock<keys::Address> = LazyLock::new(|| keys::address(&[9; 32], 0));
     const WORK: [u8; 32] = [0; 32]; // meets any difficulty
-    const NOW: u64 = 2_000_000;
+    const NOW: u64 = chain::GENESIS_TIME + 1_000_000;
 
     /// The next block on `state`, told apart from its rivals by `nonce`, paying the miner `extra` too much.
     fn block(state: &State, nonce: u64, extra: u64) -> Block {
@@ -770,14 +779,17 @@ mod tests {
     /// [`block`], holding `txs`.
     fn with(state: &State, nonce: u64, extra: u64, txs: Vec<Tx>) -> Block {
         let height = state.height();
+        if height == 0 {
+            return state::genesis(); // every chain's first
+        }
         let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height) + extra)], [1; 32]);
         let header = Header {
             aux: vec![],
             version: state::VERSION,
             height,
             prev: state.tip(),
-            time: 1_000_000 + height * chain::TARGET,
-            difficulty: state.difficulty(1_000_000 + height * chain::TARGET),
+            time: chain::GENESIS_TIME + height * chain::TARGET,
+            difficulty: state.difficulty(chain::GENESIS_TIME + height * chain::TARGET),
             tree: state.tree_after(&txs).unwrap(),
             txs: [0; 64],
             nonce,
@@ -841,7 +853,7 @@ mod tests {
         let refused = Forks::open(&dir, false, |_| true).err().map(|e| e.kind());
         assert_eq!(refused, Some(ErrorKind::InvalidData));
         let aside = set_aside(&dir).unwrap();
-        assert_eq!(open(&dir).state().height(), 0, "fetched anew");
+        assert_eq!(open(&dir).state().height(), 1, "fetched anew from block 0");
         assert!(aside.join("snapshot").exists() && aside.join("0000000000.blocks").exists(), "kept, not deleted");
         assert_eq!(fs::read(dir.join("identity")).unwrap(), [7; 32], "the node's identity stays");
     }
@@ -850,7 +862,7 @@ mod tests {
     fn start(dir: &Path, shared: usize) -> (Forks, State) {
         let (mut forks, mut state) = (open(dir), State::default());
         for b in mine(&mut state, shared, 0) {
-            assert_eq!(add(&mut forks, &b), Ok(true));
+            assert_eq!(add(&mut forks, &b), Ok(b.header.height > 0), "block 0 is there from the start");
         }
         (forks, state)
     }
@@ -937,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn a_heavier_chain_from_the_first_block_replaces_one_mined_apart() {
+    fn a_heavier_chain_from_block_1_replaces_one_mined_apart() {
         let dir = dir("apart");
         let (mut forks, ours) = start(&dir, 2);
         let mut theirs = State::default();
@@ -961,19 +973,23 @@ mod tests {
     fn a_block_is_stored_only_if_it_fits_its_own_chain() {
         let dir = dir("fits");
         let (mut forks, mut ours) = (open(&dir), State::default());
+        let mut other = state::genesis();
+        other.header.time += 1;
+        assert_eq!(add(&mut forks, &other), Err(Refused::Header), "no block 0 but the one in the code");
+        ours.apply(&state::genesis(), &WORK, NOW, |_| true).unwrap();
         let quick = |state: &State| {
             let mut b = block(state, 0, 0);
-            b.header.time = 1_000_000 + state.height(); // a second apart, so the difficulty rises above 1
+            b.header.time = chain::GENESIS_TIME + state.height(); // a second apart, so the difficulty rises above 1
             b.header.difficulty = state.difficulty(b.header.time);
             b
         };
-        let (first, second) = (quick(&ours), block(&State::default(), 5, 0));
+        let (first, second) = (quick(&ours), block(&ours, 5, 0));
         ours.apply(&first, &WORK, NOW, |_| true).unwrap();
         let third = quick(&ours);
         assert_eq!(add(&mut forks, &third), Err(Refused::Orphan));
         assert_eq!(add(&mut forks, &first), Ok(true));
         assert_eq!(add(&mut forks, &first), Ok(false), "known already");
-        assert_eq!(add(&mut forks, &second), Ok(false), "another first block is a branch of its own");
+        assert_eq!(add(&mut forks, &second), Ok(false), "another block 1 is a branch of its own");
         add(&mut forks, &third).unwrap();
         ours.apply(&third, &WORK, NOW, |_| true).unwrap();
 
@@ -1114,7 +1130,7 @@ mod tests {
         }
         let ids: Vec<Digest> = blocks.iter().map(|b| b.txs.first().map_or([0; 64], Tx::id)).collect();
         for b in &blocks {
-            assert_eq!(add(&mut forks, b), Ok(true));
+            assert_eq!(add(&mut forks, b), Ok(b.header.height > 0), "block 0 is there from the start");
         }
         assert_eq!(forks.forged(|_, _| true), Some((vec![], vec![])));
         // The fault let proofs of an even first byte through.

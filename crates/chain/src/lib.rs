@@ -50,6 +50,61 @@ pub const EPOCH: u64 = 2_048;
 /// Blocks between the one whose ID becomes the key and the first mined under it: Monero's number.
 pub const LAG: u64 = 64;
 
+/// Block 0's time (design/genesis.md): the launch's, and on the public test network its last reset's, written into
+/// each release. Placeholders on the main network and the local test network until the launch. A chain is reckoned
+/// from it, so one that starts long after it runs at `START` until it is back on its schedule.
+pub const GENESIS_TIME: u64 = if cfg!(feature = "test-network") {
+    2_000_000
+} else if cfg!(feature = "public-test-network") {
+    1_797_260_400 // 2026-12-14 15:00 UTC, the reset of release 7
+} else {
+    1_000_000
+};
+/// Block 0's parent: the ID of a Monero block at the launch (or the reset), then zeros, so no chain can be begun
+/// before it. The ID is what commits, and `aux` is not in it. Zeros on the main network until the launch.
+#[rustfmt::skip]
+pub const GENESIS_PREV: Digest = if cfg!(feature = "public-test-network") {
+    // Monero block 3,827,796, 2026-12-14 14:04:12 UTC.
+    let monero: [u8; 32] = [
+        0x75, 0x40, 0x21, 0xe6, 0x2d, 0xe5, 0x67, 0x56, 0x41, 0xf1, 0xbf, 0x5f, 0xc3, 0x7e, 0xcf, 0xd0,
+        0xe9, 0x48, 0x80, 0x20, 0x08, 0xa8, 0x69, 0x2d, 0x73, 0x4a, 0x86, 0x56, 0xc5, 0xd1, 0xc3, 0x22,
+    ];
+    let mut prev = [0; 64];
+    let mut at = 0;
+    while at < 32 {
+        prev[at] = monero[at];
+        at += 1;
+    }
+    prev
+} else {
+    [0; 64]
+};
+/// Block 0's ID, the only block 0 a chain may have, so every node starts with it: no node mines alone at a launch,
+/// and no chain can be mined from block 0 in private and brought out heavier.
+#[rustfmt::skip]
+pub const GENESIS_ID: Digest = if cfg!(feature = "test-network") {
+    [
+        0xcd, 0xea, 0x81, 0x34, 0xd4, 0x03, 0xf3, 0x49, 0x1f, 0x21, 0x55, 0x84, 0xba, 0xac, 0xb3, 0x0f,
+        0x81, 0x5c, 0xe9, 0xc3, 0xa8, 0x16, 0x13, 0x68, 0xa4, 0x1f, 0xfc, 0x16, 0x3d, 0x55, 0x88, 0x30,
+        0x19, 0x32, 0x20, 0x11, 0x69, 0xfe, 0xcb, 0x9b, 0xb8, 0x05, 0x08, 0xba, 0x56, 0xdc, 0xd6, 0x29,
+        0x66, 0xc8, 0x03, 0x74, 0xb9, 0x08, 0xe9, 0x68, 0x2d, 0x9f, 0x28, 0x93, 0x07, 0x3b, 0x6b, 0x07,
+    ]
+} else if cfg!(feature = "public-test-network") {
+    [
+        0x68, 0x72, 0xdc, 0x53, 0x9d, 0xf6, 0xb2, 0xa3, 0x4f, 0x84, 0x03, 0xc4, 0x45, 0xb5, 0x3f, 0x12,
+        0xe2, 0x54, 0x2f, 0x30, 0x9c, 0x6d, 0x48, 0x22, 0x53, 0xe8, 0xc6, 0xa3, 0x89, 0xd5, 0x9d, 0x4a,
+        0xe8, 0x59, 0xb8, 0xf4, 0x61, 0x21, 0x4d, 0xff, 0x9f, 0xc4, 0x63, 0x1e, 0xe2, 0xbb, 0x40, 0x7d,
+        0xd8, 0x2d, 0x38, 0x30, 0x43, 0x7d, 0x7e, 0x39, 0x7a, 0x20, 0xff, 0xae, 0x2b, 0x05, 0x6d, 0xd6,
+    ]
+} else {
+    [
+        0x1b, 0xd0, 0xda, 0xa5, 0x18, 0xd3, 0xfb, 0x3b, 0xbc, 0xf9, 0xb3, 0xd9, 0xda, 0x29, 0x69, 0x39,
+        0xb7, 0x66, 0x5f, 0xe6, 0xcd, 0x40, 0x1a, 0x29, 0x29, 0x62, 0x83, 0x1c, 0x66, 0x9d, 0x3b, 0xee,
+        0xd2, 0x96, 0x9e, 0x01, 0x2b, 0x1c, 0x56, 0x01, 0xdd, 0x78, 0xda, 0x2b, 0xfd, 0x3d, 0x43, 0x66,
+        0x11, 0xb2, 0x1d, 0x3d, 0xbe, 0xe6, 0x1b, 0x51, 0x99, 0xa1, 0x35, 0x5f, 0x50, 0x2f, 0x99, 0x75,
+    ]
+};
+
 /// Bytes of a header on the wire with nothing in `aux`.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8 + 2;
 
@@ -235,7 +290,8 @@ impl End {
         median(&self.past.iter().map(|&(time, _)| time).collect::<Vec<_>>()) + 1
     }
 
-    /// Adds `h` if it has the parent, height, difficulty and time this chain requires next, and, merged, a
+    /// Adds `h` if it has the parent (block 0: is the one, `GENESIS_ID`), height, difficulty and time this chain
+    /// requires next, and, merged, a
     /// RandomX key that has not served past its life (from `KEYS_FROM`). Its proof of work is for the caller to check.
     pub fn push(&mut self, h: &Header, now: u64) -> bool {
         let times: Vec<u64> = self.past.iter().map(|&(time, _)| time).collect();
@@ -248,7 +304,7 @@ impl End {
             })
         };
         let fits = seen.is_some()
-            && h.prev == self.id
+            && (if h.height == 0 { h.id() == GENESIS_ID } else { h.prev == self.id })
             && h.height == self.height
             && h.difficulty == difficulty(self.genesis, self.anchor, h.height, &times, h.time)
             && time_ok(h.time, &times, now);
@@ -557,13 +613,15 @@ mod tests {
         let heights = [0, 1, EPOCH + LAG, EPOCH + LAG + 1, 2 * EPOCH + LAG, 2 * EPOCH + LAG + 1, 3 * EPOCH];
         assert_eq!(heights.map(key_height), [0, 0, 0, EPOCH, EPOCH, 2 * EPOCH, 2 * EPOCH]);
         // A chain grown header by header, and its end as a node builds it from the blocks it knows.
-        let (mut end, mut ids) = (End::new([0; 64], 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]), vec![]);
-        assert_eq!(end.key(), [0; 32]);
+        assert_eq!(End::new([0; 64], 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]).key(), [0; 32], "block 0's");
+        let first = (GENESIS_TIME, START);
+        let mut end = End::new(GENESIS_ID, 1, START.into(), (GENESIS_TIME, (0, 0)), vec![first], [[0; 64], GENESIS_ID]);
+        let mut ids = vec![GENESIS_ID];
         // On time from the first block, so every block at `START` and the anchor too.
-        let anchor = (1_000_000 + ANCHOR * TARGET, START);
-        for height in 0..2 * EPOCH + 2 * LAG {
-            let time = 1_000_000 + height * TARGET;
-            let (prev, difficulty) = (end.id, difficulty(1_000_000, anchor, height, &[time - TARGET], time));
+        let anchor = (GENESIS_TIME + ANCHOR * TARGET, START);
+        for height in 1..2 * EPOCH + 2 * LAG {
+            let time = GENESIS_TIME + height * TARGET;
+            let (prev, difficulty) = (end.id, difficulty(GENESIS_TIME, anchor, height, &[time - TARGET], time));
             let header = Header {
                 aux: vec![],
                 version: 0,
@@ -580,7 +638,7 @@ mod tests {
             let id = |height: u64| ids[usize::try_from(height).unwrap()];
             assert_eq!(end.key(), id(key_height(height + 1))[..32], "for the block at {}", height + 1);
             let epoch = |back: u64| (height / EPOCH).checked_sub(back).map_or([0; 64], |n| id(n * EPOCH));
-            let built = End::new(end.id, end.height, end.total, (1_000_000, anchor), vec![], [epoch(1), epoch(0)]);
+            let built = End::new(end.id, end.height, end.total, (GENESIS_TIME, anchor), vec![], [epoch(1), epoch(0)]);
             assert_eq!(built.key(), end.key());
         }
     }
@@ -611,7 +669,7 @@ mod tests {
         let header = |aux: Vec<u8>| Header {
             aux,
             version: 0,
-            height: 0,
+            height: 1,
             prev: [0; 64],
             time: TARGET,
             difficulty: 1,
@@ -639,7 +697,7 @@ mod tests {
         let mut bent = header(vec![1; 3]).encode();
         bent.splice(HEADER - 2..HEADER, [0xff, 0xff, 3, 0, 0, 0]);
         assert!(Header::decode(&mut &bent[..]).is_none(), "a short length written long");
-        let end = End::new([0; 64], 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]);
+        let end = End::new([0; 64], 1, 0, (0, (0, 0)), vec![], [[0; 64]; 2]);
         assert!(end.clone().push(&plain, TARGET) && !end.clone().push(&held, TARGET));
     }
 

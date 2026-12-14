@@ -24,6 +24,27 @@ use tx::{Paid, Proved, Tx};
 
 mod saved;
 
+/// Block 0, the same on every node (design/genesis.md): at `chain::GENESIS_TIME` after `chain::GENESIS_PREV`,
+/// paying nothing, as the subsidy has it. Its ID is `chain::GENESIS_ID`.
+#[must_use]
+pub fn genesis() -> Block {
+    let header = Header {
+        version: VERSION,
+        height: 0,
+        prev: chain::GENESIS_PREV,
+        time: chain::GENESIS_TIME,
+        difficulty: chain::START,
+        tree: State::default().tree_after(&[]).unwrap_or([0; 64]),
+        txs: [0; 64],
+        nonce: 0,
+        aux: vec![],
+    };
+    let coinbase = coinbase::pay(0, &[], [0; 32]);
+    let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![], merge: vec![] };
+    b.header.txs = b.txs_root();
+    b
+}
+
 /// Consensus rules version a header must carry.
 pub const VERSION: u16 = 1;
 /// How many recent block-end roots a transaction may name as its anchor (about 16.7 hours).
@@ -712,7 +733,7 @@ impl State {
         let times: Vec<u64> = self.history.iter().map(|&(time, _)| time).collect();
         check(h.version == VERSION, Reject::Version)?;
         check(h.height == self.height, Reject::Height)?;
-        check(h.prev == self.tip, Reject::Prev)?;
+        check(h.prev == if h.height == 0 { chain::GENESIS_PREV } else { self.tip }, Reject::Prev)?;
         check(chain::time_ok(h.time, &times, now), Reject::Time)?;
         check(h.difficulty == self.difficulty(h.time), Reject::Difficulty)?;
         check(chain::meets(work, h.difficulty), Reject::Work)?;
@@ -999,7 +1020,7 @@ mod tests {
             aux: vec![],
             version: VERSION,
             height,
-            prev: state.tip(),
+            prev: if height == 0 { chain::GENESIS_PREV } else { state.tip() },
             time: time(height),
             difficulty: state.difficulty(time(height)),
             tree: state.tree_after(&txs).unwrap(),
@@ -1211,6 +1232,20 @@ mod tests {
             state.undo(undo);
             assert!(state == before);
         }
+    }
+
+    #[test]
+    fn block_0_is_the_one_in_the_code_and_valid() {
+        let b = genesis();
+        let id = b.header.id().iter().fold(String::new(), |id, byte| id + &format!("0x{byte:02x}, "));
+        assert_eq!(b.header.id(), chain::GENESIS_ID, "a new block 0 (a reset): its ID in chain::GENESIS_ID is {id}");
+        let mut state = State::default();
+        state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        assert!(state.height() == 1 && state.transparent() == 0);
+        // No other block 0 is a chain's first, however well formed: here one a second later.
+        let mut end = chain::End::new([0; 64], 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]);
+        let later = Header { time: b.header.time + 1, ..b.header.clone() };
+        assert!(!end.clone().push(&later, later.time) && end.push(&b.header, b.header.time));
     }
 
     #[test]

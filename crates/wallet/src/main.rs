@@ -1094,7 +1094,7 @@ fn given() -> io::Result<Zeroizing<String>> {
 }
 
 /// The command's words, with the flags before it taken: `--tor <proxy>`, every link to a node by that SOCKS5
-/// proxy, Tor's; `--direct`, a transaction to the node as it is when three relays cannot be drawn. And whether
+/// proxy, Tor's; `--direct`, a transaction to the node as it is, not by relays. And whether
 /// `pay`'s memo is `-`, to be read after the words.
 fn flags(mut args: Vec<String>) -> Vec<String> {
     if args.first().is_some_and(|flag| flag == "--tor") && args.len() > 1 {

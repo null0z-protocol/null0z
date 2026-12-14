@@ -56,6 +56,8 @@ pub const CLIENTS: usize = 1024;
 /// node's places from it, and a home with a few miners behind one address still reaches it (2 was too few for
 /// three). Provisional.
 const GROUP: usize = 4;
+/// Seconds a node with peers waits for one to say its last block before it takes the chain to be new and mines.
+const UNTOLD: u64 = if cfg!(test) { 1 } else { 60 };
 /// The most nodes a node remembers hearing of. Provisional.
 const KNOWN: usize = 1_024;
 /// The fewest seconds between two tellings of this node's ways (audit #48).
@@ -259,6 +261,8 @@ pub struct Node<W, P> {
     best: AtomicU64,
     /// Whether any peer has said its last block yet: until one has, the node cannot know it is not behind.
     heard: AtomicBool,
+    /// When the node started.
+    started: u64,
     /// The height and ID of each block this node mined.
     mined: Mutex<Vec<(usize, [u8; 64])>>,
     /// The nodes that run another protocol, each told once, and those not yet told. Locked alone.
@@ -401,6 +405,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             newest: AtomicU32::new(peer::PROTOCOL),
             best: AtomicU64::new(0),
             heard: AtomicBool::new(false),
+            started: now(),
             mined: Mutex::default(),
             odd: Mutex::default(),
             meeting: AtomicUsize::new(0),
@@ -493,11 +498,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         self.best.load(Relaxed)
     }
 
-    /// Whether the node has caught up: a peer has said its last block and no pinned peer's is above this node's.
-    /// A node that mines before then mines on a chain the network's replaces, and every block of it is lost.
+    /// Whether the node has caught up: a peer has said its last block and no pinned peer's is above this node's,
+    /// or it has had peers for `UNTOLD` and none has said one, as on a chain started again, where no node has a
+    /// block to tell of. A node that mines before then mines on a chain the network's replaces, and every block of
+    /// it is lost.
     #[must_use]
     pub fn synced(&self) -> bool {
-        self.heard.load(Relaxed) && self.best() < self.height()
+        if self.heard.load(Relaxed) {
+            return self.best() < self.height();
+        }
+        !lock(&self.peers).is_empty() && now().saturating_sub(self.started) >= UNTOLD
     }
 
     /// The blocks this node mined that are still in the active chain.
@@ -1010,31 +1020,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 let ways: Vec<_> = lock(&self.routes).iter().map(way).take(peer::WAYS - 1).collect();
                 self.send(|to| *to == at, &Message::Paths([vec![vec![self.hop()]], ways].concat()).encode());
             }
-            // Its layer opened: on to the peer the layer names, or, as the path's last, a transaction on its
-            // first leg. A packet that opens to nothing is dropped: who handed it on did not make it.
-            Message::Packet(packet) if self.counted(at, 1) && !self.seen(&packet) => {
-                let fresh = random().ok();
-                let peeled = fresh.and_then(|fresh| self.route.peel(&packet, route::Kind::Packet, &fresh));
-                // Kept once it opens, so junk cannot push the packets opened out of the list (audit #46).
-                let peeled = peeled.filter(|_| self.opened(&packet)).map(|(peeled, _)| peeled);
-                match peeled {
-                    Some(route::Peeled::Next(name, packet)) => {
-                        let next = self.next(&name);
-                        self.send(|to| Some(*to) == next, &Message::Packet(packet).encode());
-                    }
-                    Some(route::Peeled::Last(bytes)) => {
-                        if let Some(stem @ Message::Stem(..)) = Message::decode(&bytes) {
-                            // Who handed the packet on could not read it, so it is told like any other peer, and
-                            // is not blamed. A refused one counts as `SPOILED` packets against its address, so
-                            // packets that force proof checks run out the minute soon (audit #4).
-                            if self.stemmed(stem, Some(at), false).is_err() {
-                                self.counted(at, SPOILED);
-                            }
-                        }
-                    }
-                    None => {}
-                }
-            }
+            Message::Packet(packet) if self.counted(at, 1) && !self.seen(&packet) => self.packet(at, &packet),
             // A packet that asks for an answer: handed on with the way back kept, or answered as the path's last.
             Message::Ask(id, packet) if self.counted(at, 1) && !self.seen(&packet) => {
                 let peeled = random().ok().and_then(|fresh| self.route.peel(&packet, route::Kind::Ask, &fresh));
@@ -1542,7 +1528,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             Ok(met) => met,
             Err(e) => return e,
         };
-        let end = loop {
+        let (end, client) = loop {
             let client = lock(&self.clients).iter().any(|(client, _)| *client == at);
             let heard = if client {
                 self.client_said(at, &mut open, &mut stream)
@@ -1550,9 +1536,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 self.heard(at, &mut peer, &mut open, &mut stream)
             };
             if let Err(e) = heard {
-                break e;
+                break (e, client);
             }
         };
+        if client {
+            eprintln!("a client's link ended: {end}");
+        }
         let mut peers = lock(&self.peers);
         let had = peers.len();
         peers.retain(|(peer, ..)| *peer != at);
@@ -1951,11 +1940,42 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         match Message::decode(&open.receive(stream)?).ok_or(ErrorKind::InvalidData)? {
             Message::Quiet => {}
             Message::GetRelays => written(self.link(at), &Message::Relays(self.relays()).encode()),
+            // A wallet's payment, the first leg's: handed on as from a peer.
+            Message::Packet(packet) if self.counted(at, 1) && !self.seen(&packet) => self.packet(at, &packet),
+            // The wallet's question after it, so its link is not closed under the packet: a client is given no
+            // blocks.
+            Message::GetBlock(id) => written(self.link(at), &Message::Missing(id).encode()),
             #[cfg(feature = "circuits")]
             Message::Cell(cell) => self.celled(at, &cell),
             _ => return Err(ErrorKind::InvalidData.into()),
         }
         Ok(())
+    }
+
+    /// A packet from `at` with its layer opened: on to the peer the layer names, or, as the path's last, a
+    /// transaction on its first leg. A packet that opens to nothing is dropped: who handed it on did not make it.
+    fn packet(&self, at: SocketAddr, packet: &[u8]) {
+        let fresh = random().ok();
+        let peeled = fresh.and_then(|fresh| self.route.peel(packet, route::Kind::Packet, &fresh));
+        // Kept once it opens, so junk cannot push the packets opened out of the list (audit #46).
+        let peeled = peeled.filter(|_| self.opened(packet)).map(|(peeled, _)| peeled);
+        match peeled {
+            Some(route::Peeled::Next(name, packet)) => {
+                let next = self.next(&name);
+                self.send(|to| Some(*to) == next, &Message::Packet(packet).encode());
+            }
+            Some(route::Peeled::Last(bytes)) => {
+                if let Some(stem @ Message::Stem(..)) = Message::decode(&bytes) {
+                    // Who handed the packet on could not read it, so it is told like any other peer, and is not
+                    // blamed. A refused one counts as `SPOILED` packets against its address, so packets that force
+                    // proof checks run out the minute soon (audit #4).
+                    if self.stemmed(stem, Some(at), false).is_err() {
+                        self.counted(at, SPOILED);
+                    }
+                }
+            }
+            None => {}
+        }
     }
 
     /// The peer at `at` says it is a client: its link moves from the peers' to the clients', if it came to this
@@ -2372,13 +2392,18 @@ mod tests {
         // third may hear it first from the fourth, whose place it learns, so each is waited for.
         joined(&d, a_at, &c, 6);
         until(|| a.height() == 6 && b.height() == 6);
+        // Each has heard a last block and none is ahead of it: caught up, so a miner among them mines.
+        until(|| [&a, &b, &c, &d].iter().all(|node| node.synced()));
     }
 
     #[test]
     fn a_mined_block_reaches_a_peer() {
         let ((a, a_at), (b, _)) = (node("miner", &[]), node("hears", &[]));
+        assert!(!a.synced(), "no peer yet");
         joined(&b, a_at, &b, 0);
         until(|| !lock(&a.peers).is_empty());
+        // A chain started again: no node has a block to tell of, so with a peer and nothing said it is caught up.
+        until(|| a.synced() && b.synced());
         assert!(a.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, &a.work).unwrap());
         until(|| b.height() == 1);
     }
@@ -3501,6 +3526,24 @@ mod tests {
                 _ => {}
             }
         }
+    }
+
+    #[test]
+    fn a_wallet_hands_its_payment_to_a_relay_as_a_client_and_it_reaches_the_last_of_three() {
+        let blocks = mine(2);
+        let place = "127.0.0.1:1".parse().unwrap();
+        let (a, a_at) = made("handed-a", &blocks, |_| true, |node| node.relaying(Some((place, 2))));
+        let ((b, b_at), (c, _)) = (node("handed-b", &blocks), node("handed-c", &blocks));
+        let tx = payment(&a);
+        let nonce = mempool::stamp(&tx);
+        joined(&b, a_at, &b, 2);
+        joined(&c, b_at, &c, 2);
+        until(|| lock(&b.routes).len() == 2);
+        let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce).encode();
+        let packet = route::wrap(&[a.hop(), b.hop(), c.hop()], &stem, route::Kind::Packet, || [5; 32]).unwrap().0;
+        // The wallet's own handoff: it says it is a client, hands the packet, and waits for the answer it asks.
+        wallet::hand(a_at, None, packet, [7; 64]).unwrap();
+        until(|| lock(&c.pool).held(&tx.id()).is_some());
     }
 
     #[test]

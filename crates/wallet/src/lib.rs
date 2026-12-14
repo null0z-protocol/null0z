@@ -1033,12 +1033,32 @@ pub struct Node<S> {
     pub proxy: Option<String>,
     /// The names of the relays the last transaction sent went by, in order; none if it went by the node.
     pub by: Vec<[u8; 32]>,
-    /// Whether a transaction may go to the node as it is, when the wallet cannot draw three relays: only when the
-    /// one sending asked for it (`wallet --direct`), or for a hub's own transactions, a relay's already (audit #86).
+    /// Whether a transaction goes to the node as it is, not by relays: only when the one sending asked for it
+    /// (`wallet --direct`), or for a hub's own transactions, a relay's already (audit #86).
     pub direct: bool,
     /// Set when the wallet locks while it follows the chain: following stops at the next block, so the keys it
     /// reads with go at once and not when a long read ends (audit #112).
     pub halt: Option<&'static std::sync::atomic::AtomicBool>,
+}
+
+/// Hands `packet` to the relay at `place` as a client, by the SOCKS5 proxy `proxy` if there is one, over a link of
+/// its own, and waits for an answer to a question so the link is not closed under the packet. `randomness` must be
+/// fresh and secret.
+///
+/// # Errors
+/// If the relay cannot be reached or ends the link before it answers.
+pub fn hand(place: std::net::SocketAddr, proxy: Option<&str>, packet: Vec<u8>, randomness: Digest) -> io::Result<()> {
+    let stream = match proxy {
+        Some(proxy) => link::proxied(proxy, &place.to_string())?,
+        None => TcpStream::connect_timeout(&place, Duration::from_secs(30))?,
+    };
+    stream.set_read_timeout(Some(Duration::from_secs(60)))?;
+    let mut first = Node::connect(stream, randomness)?;
+    // A client, not a peer: a relay whose places for peers from this part of the network are full still takes
+    // it, so a few nodes in one home or provider do not stop its payments (`node`'s `GROUP`).
+    first.seal.send(&mut first.stream, &Message::Client.encode())?;
+    first.seal.send(&mut first.stream, &Message::Packet(packet).encode())?;
+    first.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
 }
 
 impl<S: Read + Write> Node<S> {
@@ -1206,15 +1226,11 @@ impl<S: Read + Write> Node<S> {
         // By three relays the chain registers, drawn by the wallet and joined by it: no node it talks to picks the
         // path, and a key no bond stands for is no relay. There is no quiet second way: a path the node named could
         // be its own, and a transaction sent to it as it is ties the payment to this wallet's address (audit #86).
-        let path = match self.drawn(&randomness) {
-            Ok(path) => path,
-            Err(_) if self.direct => {
-                self.seal.send(&mut self.stream, &stem)?;
-                return self
-                    .ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()));
-            }
-            Err(e) => return Err(Error::other(format!("{UNWRAPPED} ({e})"))),
-        };
+        if self.direct {
+            self.seal.send(&mut self.stream, &stem)?;
+            return self.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()));
+        }
+        let path = self.drawn(&randomness).map_err(|e| Error::other(format!("{UNWRAPPED} ({e})")))?;
         let keys: Vec<route::Hop> = path.iter().map(|notice| (keys::node_name(&notice.key), notice.route)).collect();
         let mut count = 100_u8;
         let fresh = || {
@@ -1223,7 +1239,8 @@ impl<S: Read + Write> Node<S> {
         };
         let (packet, _) = route::wrap(&keys, &stem, route::Kind::Packet, fresh).ok_or(ErrorKind::InvalidData)?;
         let link = hash::hash(hash::Tag::Route, &[&randomness, b"link"]);
-        self.handed(path[0].place, packet, link).map_err(|e| Error::other(format!("{REFUSED} ({e})")))?;
+        hand(path[0].place, self.proxy.as_deref(), packet, link)
+            .map_err(|e| Error::other(format!("{REFUSED} ({e})")))?;
         self.by = path.iter().map(|notice| keys::node_name(&notice.key)).collect();
         Ok(())
     }
@@ -1241,22 +1258,6 @@ impl<S: Read + Write> Node<S> {
         })?;
         let path = launched(backed(notices, &self.relays), randomness, self.time);
         if path.len() == 3 { Ok(path) } else { Err(ErrorKind::NotFound.into()) }
-    }
-
-    /// Hands `packet` to the relay at `place` over a link of its own, and waits for an answer to a question so
-    /// the link is not closed under the packet. `randomness` must be fresh and secret.
-    fn handed(&self, place: std::net::SocketAddr, packet: Vec<u8>, randomness: Digest) -> io::Result<()> {
-        let stream = match &self.proxy {
-            Some(proxy) => link::proxied(proxy, &place.to_string())?,
-            None => TcpStream::connect_timeout(&place, Duration::from_secs(30))?,
-        };
-        stream.set_read_timeout(Some(Duration::from_secs(60)))?;
-        let mut first = Node::connect(stream, randomness)?;
-        // A client, not a peer: a relay whose places for peers from this part of the network are full still takes
-        // it, so a few nodes in one home or provider do not stop its payments (`node`'s `GROUP`).
-        first.seal.send(&mut first.stream, &Message::Client.encode())?;
-        first.seal.send(&mut first.stream, &Message::Packet(packet).encode())?;
-        first.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
     }
 
     /// Sends `message` and waits for the answer `wanted` picks; anything else the node says meanwhile is passed

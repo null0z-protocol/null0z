@@ -78,7 +78,7 @@ impl Block {
             return None;
         }
         let mut tx = &self.coinbase[..];
-        let (prefix, extra, _) = coinbase(&mut tx)?;
+        let (prefix, extra) = coinbase(&mut tx)?;
         let (params, root) = tag(extra).filter(|_| tx.is_empty())?;
         if rooted(*commitment, slot(params), &self.aux)? != root {
             return None;
@@ -113,58 +113,41 @@ impl Block {
     }
 }
 
-/// What a chain's merged blocks have shown of Monero, to bound the RandomX keys the next may use: the Monero
-/// height and time of the last, and the key of each of the last two Monero key epochs seen, the later last, as
-/// (the epoch's first height, key). All zeros before the first merged block.
+/// The RandomX keys a chain's merged blocks used last, to bound how long one key serves (audit #1, protocol 15): the
+/// two most recently used, the later last, each with the time of its first block. Nothing a merged block says of
+/// Monero is taken on trust, its height least: a forged height once raised the bar for every later merged block
+/// and a forged key held a Monero epoch, so one merged block could shut honest merge mining out.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Seen {
-    /// The Monero height of the last merged block.
-    pub height: u64,
-    /// Its time on this chain.
-    pub time: u64,
-    /// The last two Monero key epochs seen and their keys, the later last.
+    /// The two keys used last and when each was first used, the later last; zeros before the first merged block.
     pub keys: [(u64, [u8; 32]); 2],
 }
 
-/// Monero blocks a merged block may name below the last one's: a short reorganization of Monero (provisional).
-const BACK: u64 = 64;
-/// Monero blocks a merged block may name beyond the last one's, more than the time between them allows at one a
-/// minute, twice Monero's pace: a day of Monero's blocks (provisional).
-const AHEAD: u64 = 720;
+/// How long a key serves from its first merged block, in seconds of this chain's time: two of Monero's epochs at
+/// its pace (2 * 2,048 * 120 s, about 5.7 days), so Monero's own key always fits for as long as Monero uses it and
+/// no key serves long enough for a dataset built once into hardware to pay.
+pub const LIFE: u64 = 2 * 2_048 * 120;
 
 impl Seen {
-    /// What has been seen after a merged block at `time` whose Monero block is `block`, if its key is one
-    /// Monero's schedule allows: the key of the Monero epoch its height falls in, the same as before for an epoch
-    /// seen, a new one only for a later epoch, and a height no further on than the time since the last merged
-    /// block allows. So a chain takes a new key at most about once a Monero epoch (2,048 blocks, some 68 hours),
-    /// and a node builds a RandomX machine for no other.
+    /// What has been seen after a merged block at `time` whose Monero block is `block`, or `None` if its key has
+    /// served longer than [`LIFE`]. A key not held is new and always fits, so no block can keep Monero's next key
+    /// out; it costs a block's work, and a header that falls short costs its sender the link.
     #[must_use]
     pub fn next(&self, block: &Block, time: u64) -> Option<Seen> {
-        let height = coinbase(&mut &block.coinbase[..])?.2;
-        let epoch = crate::key_height(height);
-        let key = (epoch, block.seed);
-        if *self == Seen::default() {
-            return Some(Seen { height, time, keys: [(0, [0; 32]), key] });
+        let fresh = |(since, _): (u64, [u8; 32])| time.saturating_sub(since) <= LIFE;
+        let [before, last] = self.keys;
+        match block.seed {
+            key if key == last.1 => fresh(last).then_some(*self),
+            key if key == before.1 => fresh(before).then_some(Seen { keys: [last, before] }),
+            key => Some(Seen { keys: [last, (time, key)] }),
         }
-        let ahead = self.height + time.saturating_sub(self.time) / 60 + AHEAD;
-        if height + BACK < self.height || height > ahead {
-            return None;
-        }
-        let keys = match self.keys {
-            [_, last] if epoch == last.0 => (last == key).then_some(self.keys)?,
-            [before, _] if epoch == before.0 && self.keys[0] != (0, [0; 32]) => (before == key).then_some(self.keys)?,
-            [_, last] if epoch > last.0 => [last, key],
-            _ => return None,
-        };
-        Some(Seen { height: height.max(self.height), time, keys })
     }
 
     /// The bytes [`Seen::decode`] reads.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let [(first, one), (second, two)] = self.keys;
-        let n = u64::to_le_bytes;
-        [&n(self.height)[..], &n(self.time), &n(first), &one, &n(second), &two].concat()
+        [&first.to_le_bytes()[..], &one, &second.to_le_bytes(), &two].concat()
     }
 
     /// What [`Seen::encode`] wrote, from exactly `LEN` bytes.
@@ -172,11 +155,11 @@ impl Seen {
     pub fn decode(b: &[u8; Seen::LEN]) -> Seen {
         let n = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| b[at + i]));
         let key = |at: usize| std::array::from_fn(|i| b[at + i]);
-        Seen { height: n(0), time: n(8), keys: [(n(16), key(24)), (n(56), key(64))] }
+        Seen { keys: [(n(0), key(8)), (n(40), key(48))] }
     }
 
     /// Bytes of a `Seen`.
-    pub const LEN: usize = 96;
+    pub const LEN: usize = 80;
 }
 
 /// The hashes beside leaf `index` on its way to the root of Monero's tree of `leaves` (`tree_hash`), leaf first.
@@ -245,9 +228,8 @@ fn varint(b: &mut &[u8]) -> Option<u64> {
     None
 }
 
-/// A version 2 coinbase's prefix, its extra field and the Monero height it names, taken from the front of `tx` with the `RingCT` type after
-/// them, which must be none: one input that makes coins, outputs to keys, the extra field.
-fn coinbase<'a>(tx: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8], u64)> {
+/// A version 2 coinbase's prefix and its extra field, taken from the front of `tx` with the `RingCT` type after them, which must be none: one input that makes coins, outputs to keys, the extra field.
+fn coinbase<'a>(tx: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8])> {
     let start: &'a [u8] = tx;
     let mut b = start;
     let (version, _unlock) = (varint(&mut b)?, varint(&mut b)?);
@@ -257,7 +239,7 @@ fn coinbase<'a>(tx: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8], u64)> {
     if version != 2 || inputs != 1 || *gen_tag != 0xff {
         return None;
     }
-    let height = varint(&mut b)?;
+    varint(&mut b)?; // the Monero height, which this chain cannot check
     let outputs = varint(&mut b)?;
     if outputs > OUTPUTS {
         return None;
@@ -278,7 +260,7 @@ fn coinbase<'a>(tx: &mut &'a [u8]) -> Option<(&'a [u8], &'a [u8], u64)> {
     let prefix = &start[..start.len() - rest.len()];
     let (none, rest) = rest.split_first()?;
     *tx = rest;
-    (*none == 0).then_some((prefix, extra, height))
+    (*none == 0).then_some((prefix, extra))
 }
 
 /// The merge-mining tag in a coinbase's extra field: its parameters and root. The fields before it must be ones
@@ -449,7 +431,7 @@ mod tests {
         }
         // Not this chain's key: the Monero block's.
         h.aux = vec![];
-        assert!(crate::worked(&h, &[4; 32], only(([4; 32], h.encode()))));
+        assert!(crate::worked(&h, &[4; 32], only(([4; 32], crate::blob(&h).to_vec()))));
         h.aux = vec![1, 2, 3];
         assert!(!crate::worked(&h, &[4; 32], |_, _| [0; 32]), "an aux that is no Monero block");
     }
@@ -497,20 +479,21 @@ mod tests {
     }
 
     #[test]
-    fn a_merged_block_takes_the_key_of_its_monero_epoch_and_a_new_one_only_as_time_allows() {
+    fn any_new_key_fits_a_key_serves_for_its_life_and_no_merged_block_shuts_another_out() {
         let first = Seen::default().next(&at(10_000, 1), 1_000).unwrap();
-        assert_eq!(first.keys[1], (crate::key_height(10_000), [1; 32]), "the first merged block sets the key");
-        assert!(first.next(&at(10_005, 1), 1_100).is_some(), "the same epoch, the same key");
-        assert!(first.next(&at(10_005, 2), 1_100).is_none(), "the same epoch, another key");
-        assert!(first.next(&at(10_000 - 65, 1), 1_100).is_none(), "too far below the last");
-        assert!(first.next(&at(10_000 + 721, 1), 1_059).is_none(), "further on than the time allows");
-        // The next epoch's first block is at 10,305 (2,048 * 5 + 64 + 1), and a day of time passes.
-        let next = first.next(&at(10_320, 2), 1_000 + 86_400).unwrap();
-        assert_eq!(next.keys, [first.keys[1], (crate::key_height(10_320), [2; 32])]);
-        assert!(next.next(&at(10_300, 1), 86_500).is_some(), "the epoch before, still in reach, its own key");
-        assert!(next.next(&at(10_300, 3), 86_500).is_none(), "the epoch before, another key");
-        assert!(next.next(&at(10_320, 1), 86_500).is_none(), "an epoch keeps its key");
-        assert_eq!(Seen::decode(&next.encode().try_into().unwrap()), next);
+        assert_eq!(first.keys[1], (1_000, [1; 32]), "the first merged block's key, from its time");
+        assert_eq!(first.next(&at(10_005, 1), 1_100), Some(first), "the same key");
+        assert!(first.next(&at(10_005, 1), 1_000 + LIFE + 1).is_none(), "a key past its life");
+        // A forger names a height far on and a key of its own: neither keeps the honest key out (audit #1).
+        let forged = first.next(&at(10_000 + 100_000, 9), 1_200).unwrap();
+        assert_eq!(forged.keys, [first.keys[1], (1_200, [9; 32])]);
+        let honest = forged.next(&at(10_010, 1), 1_300).unwrap();
+        assert_eq!(honest.keys, [(1_200, [9; 32]), (1_000, [1; 32])], "the key used last moves last, its age kept");
+        let both = honest.next(&at(10_010, 9), 1_400).unwrap().next(&at(10_010, 8), 1_500).unwrap();
+        assert_eq!(both.keys, [(1_200, [9; 32]), (1_500, [8; 32])], "two new keys push the honest one out");
+        let back = both.next(&at(10_400, 1), 1_600).unwrap();
+        assert_eq!(back.keys[1], (1_600, [1; 32]), "and it comes back as new");
+        assert_eq!(Seen::decode(&back.encode().try_into().unwrap()), back);
     }
 
     #[test]

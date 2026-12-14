@@ -5,7 +5,7 @@
 //!
 //! ```text
 //!     nk_cm = hash(nk_cm, nk)
-//!     owner = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index, enroll_cm)
+//!     owner = hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index, enroll_cm, move_cm)
 //!     inner = hash(inner, owner, r, no lock)
 //!     cm    = hash(cm, value, rho, inner)
 //!     root  = the tree's, from the leaf cm up 40 levels of pair(node, left, right)
@@ -52,7 +52,7 @@ const PIECES: usize = 24 / ROUNDS;
 /// The parts of each hash, in bytes: `nk_cm`, the owner tag, `inner`, `cm` and an output's `rho`.
 const HASHES: [&[usize]; 5] = [
     &[64],
-    &[2592, 64, 64, 4, 64],
+    &[2592, 64, 64, 4, 64, 64],
     &[64, 64, 105],
     &[8, 64, 64],
     &[64, 4],
@@ -99,6 +99,8 @@ pub struct Input {
     pub index: u32,
     /// What the owner tag holds of the wallet's enroll secret, which no spend uses.
     pub enroll_cm: [u8; 64],
+    /// What the owner tag holds of the wallet's move key, which no spend uses yet.
+    pub move_cm: [u8; 64],
     /// The nullifier key.
     pub nk: [u8; 64],
     /// The note's randomness.
@@ -467,6 +469,7 @@ pub fn links<const N: usize>(payment: &Circuit, slot: usize, starts: &Starts) ->
             ),
             (places.input(0, 1).part(1).start, owner.part(1).start),
             (places.input(0, 1).part(4).start, owner.part(4).start),
+            (places.input(0, 1).part(5).start, owner.part(5).start),
             (places.input(0, 0).part(0).start, nk_cm.part(0).start),
         ];
         links.extend(
@@ -763,6 +766,7 @@ fn witness_with<const N: usize>(
                     nk_cm,
                     index,
                     note.enroll_cm.to_vec(),
+                    note.move_cm.to_vec(),
                 ],
                 &mut made[item + 3],
             );

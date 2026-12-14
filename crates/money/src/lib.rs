@@ -1,4 +1,4 @@
-//! The coin's supply: Bitcoin's curve at 300-second blocks, with a tail (spec: "Monetary policy").
+//! The coin's supply: Bitcoin's curve at 300-second blocks, to 21 million and no more (spec: "Monetary policy").
 //!
 //! Every per-block number is Bitcoin's divided by two, so halvings, maturity and the total fall on Bitcoin's dates.
 
@@ -15,30 +15,72 @@ pub const MATURITY: u64 = if cfg!(feature = "test-network") {
     200
 };
 
-/// The least bond that registers a relay: 1,000 coins, 200 on the public test network (the owner's number,
-/// 2026-12-12), 1 on the test network. The hub's channels come out of it. Provisional.
-pub const BOND: u64 = COIN
-    * if cfg!(feature = "test-network") {
-        1
-    } else if cfg!(feature = "public-test-network") {
-        200
-    } else {
-        1_000
-    };
-/// The fewest blocks a relay's bond stays locked from the block that registers it: about a month, 26 periods
-/// on the public test network, about four hours, so a bond's whole life is seen in a day of testing (the owner,
-/// 2026-12-13), 20 blocks on the test network. Provisional.
-pub const TERM: u64 = if cfg!(feature = "test-network") {
-    20
-} else if cfg!(feature = "public-test-network") {
-    26 * WEEK
-} else {
-    8_640
-};
+/// The bond's floor: the least the controller ([`bond_step`]) sets, one coin (the owner's number, 2026-12-13,
+/// protocol 15; `design/relay-pool.md`). A backstop against steering the bond to nothing; it does not price an
+/// attack. Provisional.
+pub const BOND: u64 = COIN;
 
-/// The most a registered relay is paid a pay period: 0.7 coins (spec: "How a relay is paid"; the owner's number,
-/// provisional).
-pub const RELAY_PAY: u64 = 7 * COIN / 10;
+/// The relays the bond's controller aims for, `T` (the owner's number, 2026-12-13): the per-/16 and family caps bind
+/// before the stake does. Provisional.
+pub const TARGET: u64 = 6_000;
+
+/// The periods of the launch year, through which the bond is paused ([`bond_paused`]) (`design/relay-pool.md`,
+/// "Decided: the launch year's pay").
+pub const LAUNCH: u64 = 52;
+
+/// What a relay is paid a period per coin of bond at full weight, in parts per million: 0.07%, a yield of 3.6% a
+/// year at a weight of 1 and 7.3% at the cap of 2 (`design/relay-pool.md`).
+pub const YIELD: u64 = 700;
+
+/// The bond through the launch year: a fifth of the supply at `height` shared by `TARGET` relays, the floor at
+/// least. It rises with the supply, so the controller starts from a bond the coin's age supports.
+#[must_use]
+pub fn bond_paused(height: u64) -> u64 {
+    (supply(height) / 5 / TARGET).max(BOND)
+}
+
+/// The bond after a period in which `relays` thousandths of a full relay were registered (each counting its bond
+/// over the bond, at most one): up `1 + (r - T)/(8T)`, at most 9/8; down `1 - (T - r)/(8T)` to `T/2`, then
+/// `15/16 - (T/2 - r)/(4T)`, at least 7/8 (the Cryptographer's continuous form, `design/relay-pool.md`). Never
+/// below the floor.
+#[must_use]
+pub fn bond_step(bond: u64, relays: u64) -> u64 {
+    let t = u128::from(TARGET) * 1_000;
+    let r = u128::from(relays);
+    let num = if 2 * r >= t { 14 * t + 2 * r } else { 13 * t + 4 * r }.clamp(14 * t, 18 * t);
+    u64::try_from(u128::from(bond) * num / (16 * t)).unwrap_or(u64::MAX).max(BOND)
+}
+
+/// The relays own's share of the pool is divided among, at least, in period `period`: 600 through the launch year,
+/// then rising in a straight line to `TARGET` over six years, so a relay's share eases as the network is expected
+/// to grow, at most about 3% a period (`T_n`, `design/relay-pool.md`).
+#[must_use]
+pub fn relays_least(period: u64) -> u64 {
+    600 + (TARGET - 600) * period.saturating_sub(LAUNCH).min(312) / 312
+}
+
+/// The coins issued before block `end`: every block's subsidy from the first.
+#[must_use]
+pub fn supply(end: u64) -> u64 {
+    (0..=end / HALVING)
+        .map(|era| {
+            let first = (era * HALVING).max(1);
+            let last = ((era + 1) * HALVING).min(end);
+            last.saturating_sub(first) * subsidy(first)
+        })
+        .sum()
+}
+/// The fewest blocks a relay's bond stays locked from the block that posts it: 26 periods, half a year (the owner's
+/// decision, 2026-12-13, protocol 15; `design/relay-pool.md`, "Decided: the bond term of half a year"). Its term
+/// weight is 1 at this and 2 at twice it. The test networks keep their short periods, so their terms are 26 of
+/// those.
+pub const TERM: u64 = 26 * WEEK;
+
+/// How long a relay's pay stays locked after the period's end that earns it: 13 periods, a quarter. It leaves the
+/// pool when it is earned and waits at an address of the relay's, so a wrong proved within the quarter takes it
+/// back; evidence of a wrong is admissible as long.
+pub const HOLD: u64 = 13 * WEEK;
+
 /// Blocks in a relay's pay period: a week, 2,016; nine minutes on the public test network, so its four-hour term
 /// holds 26 as the main network's half year will; 20 blocks on the test network, so a payout is seen soon.
 /// Provisional.
@@ -49,6 +91,22 @@ pub const WEEK: u64 = if cfg!(feature = "test-network") {
 } else {
     2_016
 };
+
+/// Blocks a shielded pool is the newest for (spec: "The pool schedule"): a week, 2,016; two hours on the public
+/// test network, 120, so a pool's life can be watched in a day (the owner, 2026-12-14); 20 on the test network.
+pub const PERIOD: u64 = if cfg!(feature = "test-network") {
+    20
+} else if cfg!(feature = "public-test-network") {
+    120
+} else {
+    2_016
+};
+
+/// The pool block `height` makes new notes in: one a period, from 0.
+#[must_use]
+pub fn pool_at(height: u64) -> u32 {
+    u32::try_from(height / PERIOD).unwrap_or(u32::MAX)
+}
 
 /// Blocks in a stretch, in which each registered relay is checked once by another the lot draws (spec: "Who
 /// judges a relay down"): 24 a period, seven hours; three blocks on the public test network, three a period, since
@@ -62,45 +120,49 @@ pub const STRETCH: u64 = if cfg!(feature = "test-network") {
     WEEK / 24
 };
 
-/// The first height whose relay pay is held at the relay's bond, its owner's only when the bond's term ends, so
-/// that pay a relay earned is what it stands to lose (the owner's decision, 2026-12-12: bonds are not taken, the
-/// pay earned is). From the start: the public test network's chain began again on 2026-12-13.
-pub const HELD_FROM: u64 = 0;
-
-/// What block `height` sets aside for the relays: 3.1% of the subsidy while the treasury takes its 6.9%, 5% after,
-/// whether or not any relay is registered (the owner's rule, 2026-12-13, `design/relay-pool.md`: the pool fills for
-/// the relays to come). Before `POOL_FROM`, a period's pay for each of the `relays` registered, spread over the
-/// period, up to 0.5%. It comes out of the miner's reward.
+/// What block `height` sets aside for the relays' pool, whether or not any relay is registered: 6.9% of its subsidy
+/// while the treasury takes 6.9%, 10% from the first halving, when the treasury's share ends (protocol 15, with
+/// the cap: spec, decisions log 2026-12-13). Coins saved while relays are few pay them when they are many. It comes
+/// out of the miner's reward.
 #[must_use]
-pub fn relay_share(height: u64, relays: u64) -> u64 {
-    let most = subsidy(height) / 200;
-    let set = subsidy(height) * if height < HALVING { 31 } else { 50 } / PER;
-    // `checked_sub`, not a comparison: `POOL_FROM` is 0 on every network but one.
-    height.checked_sub(POOL_FROM).map_or((relays.saturating_mul(RELAY_PAY) / WEEK).min(most), |_| set)
+pub fn relay_share(height: u64) -> u64 {
+    subsidy(height) / PER * if height < HALVING { RELAYS } else { RELAYS_LATER }
 }
 
-/// The first block whose relay share is paid whatever the relays: block 360 of the public test network, whose chain
-/// ran by the earlier rule until then; from the first block elsewhere.
-pub const POOL_FROM: u64 = if cfg!(feature = "public-test-network") { 360 } else { 0 };
+/// What the end of the period that block `height` closes pays out of the relays' `pool` at most: 0.5% of it in the
+/// first period, easing in a straight line over each halving's 208 periods towards 0.1% plus half what it was above
+/// that, and 0.1% from period 2,289 on, in parts per million `1,000 + (4,000 >> k) (416 - j) / 416` of period `w`,
+/// `k = w / 208`, `j = w % 208` (protocol 15, with the cap: spec, "How a relay is paid"). Pay follows the pool's
+/// inflow as it halves, so a relay registered late is paid at the same rate as one registered early.
+#[must_use]
+pub fn payout(pool: u64, height: u64) -> u64 {
+    let period = height / WEEK;
+    let (halvings, step) = (u32::try_from(period / 208).unwrap_or(u32::MAX), period % 208);
+    let ppm = 1_000 + 4_000u64.checked_shr(halvings).unwrap_or(0) * (416 - step) / 416;
+    u64::try_from(u128::from(pool) * u128::from(ppm) / 1_000_000).unwrap_or(0) // at most `pool`
+}
 
 /// The treasury's share of a subsidy, in parts of `PER`: 6.9%.
 const SHARE: u64 = 69;
+/// The relays' share, in parts of `PER`: 6.9% beside the treasury's (the owner's decision, 2026-12-14,
+/// design/relay-pool.md), 10% after it.
+const RELAYS: u64 = 69;
+const RELAYS_LATER: u64 = 100;
 /// What `SHARE` is out of.
 const PER: u64 = 1_000;
 
 /// The first subsidy.
 const START: u64 = 25 * COIN;
-/// The subsidy never falls below this; it takes over at block 2,940,000.
-const TAIL: u64 = 30 * COIN / 100;
 
-/// The new coins in block `height`. Genesis pays nothing, so nobody starts with coins.
+/// The new coins in block `height`: 25, halving every `HALVING` blocks to nothing, the last unit in era 32, so
+/// 20,999,974.9538 coins in all and never more (protocol 15: the cap in place of a tail of 0.3; spec, decisions log
+/// 2026-12-13). Genesis pays nothing, so nobody starts with coins.
 #[must_use]
 pub fn subsidy(height: u64) -> u64 {
     if height == 0 {
         return 0;
     }
-    let halved = u32::try_from(height / HALVING).ok().and_then(|n| START.checked_shr(n));
-    halved.unwrap_or(0).max(TAIL)
+    u32::try_from(height / HALVING).ok().and_then(|n| START.checked_shr(n)).unwrap_or(0)
 }
 
 /// The treasury's share of the new coins in block `height`: 6.9% for the first four years, nothing from the first
@@ -110,10 +172,10 @@ pub fn treasury(height: u64) -> u64 {
     if height < HALVING { subsidy(height) / PER * SHARE } else { 0 }
 }
 
-/// The new coins in block `height` that are its miner's: the subsidy less the treasury's share.
+/// The new coins in block `height` that are its miner's: the subsidy less the treasury's and the relays' shares.
 #[must_use]
 pub fn reward(height: u64) -> u64 {
-    subsidy(height) - treasury(height)
+    subsidy(height) - treasury(height) - relay_share(height)
 }
 
 #[cfg(test)]
@@ -121,22 +183,6 @@ mod tests {
     use super::*;
 
     /// All coins paid up to, not including, block `end`, a halving era at a time.
-    fn supply(end: u64) -> u64 {
-        (0..=end / HALVING)
-            .map(|era| {
-                let first = (era * HALVING).max(1);
-                let last = ((era + 1) * HALVING).min(end);
-                last.saturating_sub(first) * subsidy(first)
-            })
-            .sum()
-    }
-
-    #[test]
-    fn the_relay_pool_fills_with_no_relay_registered() {
-        assert_eq!(relay_share(POOL_FROM + 1, 0), subsidy(1) * 31 / 1_000, "3.1%");
-        assert_eq!(relay_share(POOL_FROM + 1, 1_000), subsidy(1) * 31 / 1_000, "and no more with many");
-        assert_eq!(relay_share(HALVING, 0), subsidy(HALVING) / 20, "5% once the treasury's share ends");
-    }
 
     #[test]
     fn halvings() {
@@ -150,25 +196,83 @@ mod tests {
     #[test]
     fn tail_takes_over_in_era_eight() {
         assert_eq!(subsidy(7 * HALVING - 1), 39_062_500);
-        assert_eq!(subsidy(7 * HALVING), TAIL);
-        assert_eq!(subsidy(u64::MAX), TAIL);
+        assert_eq!(subsidy(7 * HALVING), 39_062_500 / 2);
+        assert_eq!(
+            (subsidy(31 * HALVING), subsidy(32 * HALVING), subsidy(u64::MAX)),
+            (1, 0, 0),
+            "the last unit in the 32nd era, from block 31 × 420,000"
+        );
     }
 
     #[test]
     fn the_treasury_has_69_in_1000_for_four_years() {
         assert_eq!((treasury(0), reward(0)), (0, 0));
         assert_eq!(treasury(1), 1_725 * COIN / 1_000);
-        assert_eq!(treasury(1) + reward(1), subsidy(1));
+        assert_eq!(treasury(1) + reward(1) + relay_share(1), subsidy(1), "the relays' pool takes its share too");
         assert_eq!(treasury(HALVING - 1), treasury(1));
-        assert_eq!((treasury(HALVING), reward(HALVING)), (0, subsidy(HALVING)));
+        assert_eq!((treasury(HALVING), reward(HALVING) + relay_share(HALVING)), (0, subsidy(HALVING)));
         // All of it: 724,498.275 coins, 3.45% of 21 million.
         assert_eq!((HALVING - 1) * treasury(1), 724_498 * COIN + 27_500_000);
     }
 
-    /// 21,000,000 x (1 - 2^-7) less the 25 coins genesis does not pay; then 31,536 coins a year.
+    /// 21,000,000 x (1 - 2^-7) less the 25 coins genesis does not pay; all of it, to the unit, the cap.
     #[test]
     fn totals() {
         assert_eq!(supply(7 * HALVING), 20_835_912 * COIN + COIN / 2);
-        assert_eq!(supply(7 * HALVING + 105_120) - supply(7 * HALVING), 31_536 * COIN);
+        assert_eq!(supply(33 * HALVING), 2_099_997_495_380_000);
+        assert_eq!(supply(40 * HALVING), supply(33 * HALVING), "nothing after era 32");
+        assert_eq!((relay_share(HALVING - 1), relay_share(HALVING)), (25 * COIN / 1_000 * 69, 25 * COIN / 2_000 * 100));
+    }
+
+    #[test]
+    fn the_payout_eases_from_half_a_percent_to_a_tenth() {
+        let ppm = |period: u64| payout(1_000_000_000_000, period * WEEK) / 1_000_000;
+        assert_eq!((ppm(0), ppm(1), ppm(207)), (5_000, 4_990, 1_000 + 4_000 * 209 / 416));
+        assert_eq!((ppm(208), ppm(416)), (3_000, 2_000), "half the excess at each halving's periods");
+        assert!((1..3_000).all(|w| ppm(w) <= ppm(w - 1)), "never rising");
+        assert_eq!((ppm(2_288), ppm(2_289), ppm(1 << 40)), (1_001, 1_000, 1_000), "flat from period 2,289");
+        assert_eq!((payout(u64::MAX, 0), payout(0, 0), payout(199, 0)), (u64::MAX / 200, 0, 0));
+    }
+
+    #[test]
+    fn the_bond_steps_by_the_relays_registered_and_keeps_its_floor() {
+        let (b, t) = (8 * COIN, TARGET * 1_000);
+        assert_eq!(bond_step(b, t), b, "steady at the target");
+        assert_eq!(bond_step(b, 2 * t), b * 9 / 8, "up at most 9/8");
+        assert_eq!(bond_step(b, 9 * t), b * 9 / 8);
+        assert_eq!(bond_step(b, t / 2), b * 15 / 16, "15/16 at half");
+        assert_eq!(bond_step(b, t / 4), b * 7 / 8, "7/8 at a quarter");
+        assert_eq!(bond_step(b, 0), b * 7 / 8, "and no lower");
+        assert_eq!(bond_step(BOND, 0), BOND, "never below the floor");
+        let mut last = bond_step(b, 0);
+        for r in (0..=2 * t).step_by(1_000) {
+            let next = bond_step(b, r);
+            assert!(next >= last && next - last <= b / 10_000, "one continuous curve: {r}");
+            last = next;
+        }
+    }
+
+    #[test]
+    fn the_paused_bond_is_a_fifth_of_the_supply_over_the_target() {
+        assert_eq!(bond_paused(1), BOND);
+        let h = 2_000_000; // past the first halving, so the floor does not bind on any network
+        assert_eq!(bond_paused(h), supply(h) / 5 / TARGET);
+    }
+
+    #[test]
+    fn the_least_relays_ramp_from_600_to_the_target() {
+        assert_eq!([relays_least(0), relays_least(LAUNCH), relays_least(LAUNCH + 1)], [600, 600, 617]);
+        assert_eq!([relays_least(LAUNCH + 312), relays_least(10_000)], [TARGET, TARGET]);
+        assert!((1..2_000).all(|w| relays_least(w) >= relays_least(w - 1)), "never falls");
+    }
+
+    /// The Economist's figures for the owner's decision of 2026-12-14 (design/economics.md, E15).
+    #[test]
+    fn the_relays_take_6_9_percent_in_era_1_and_10_after() {
+        assert_eq!((relay_share(1), reward(1)), (1_725 * COIN / 1_000, 21_550 * COIN / 1_000));
+        // The share is the same through an era, and genesis pays nothing.
+        let era = |n: u64| relay_share(n * HALVING) * HALVING;
+        let all: u64 = (1..64).map(era).sum::<u64>() + relay_share(1) * (HALVING - 1);
+        assert_eq!(all, 1_774_494_915 * COIN / 1_000, "1,774,494.915 NLZ to the relays in all");
     }
 }

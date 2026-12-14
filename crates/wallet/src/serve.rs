@@ -1,0 +1,662 @@
+//! `wallet serve <store> <node>`: the wallet as a process of its own beside the desktop app, so the app holds no
+//! secret (design/wallet-service.md). Requests come on standard input, one JSON object a line, and each is
+//! answered in order on standard output, one line: `{"id":n,"call":"...",...}` gets `{"id":n,"ok":{...}}` or
+//! `{"id":n,"error":{"code":"...","message":"..."}}`. A line without an `id` is an event. What the wallet says as it
+//! works goes to standard error.
+//!
+//! Unlocked, it keeps what reading takes (the store's key, the view keys, `nk`), which shows the balance and the
+//! history and cannot spend. Each payment takes the passphrase again: the spend keys are made for it and wiped
+//! after. After `IDLE` with no request but reads (`balance`, `activity`, `addresses`) it wipes what it keeps and
+//! says `{"event":"locked"}`. The words are made or taken once, sealed under the passphrase in the file `words`
+//! beside the store, and only `new` gives them out.
+//!
+//! - `new {"passphrase"}` → `{"words"}` and `restore {"words","passphrase"}` → `{}`, only while there is no `words`
+//!   file; each leaves the wallet unlocked.
+//! - `unlock {"passphrase"}` → `{"addresses"}`; `lock` → `{}`.
+//! - `balance` → `{"private","public","waiting","moving","moves","pending_out","height"}`: `private` less what is sent and
+//!   not yet mined, which is `pending_out`; `waiting` the mining rewards not yet spendable; `moving` the notes of a
+//!   pool older than the one before, which are spent only once moved (spec: "The pool schedule"); `moves` the notes
+//!   the next payment moves first, each in a transaction of its own.
+//! - `activity {"from","count"}` → `{"items":[...]}`, newest first, change left out: `kind` (`received`, `sent`,
+//!   `mined`, `shielded`, `unshielded`), `id`, `amount`, `fee`, `height` (`null` while waiting), `memo`, `state`
+//!   (`waiting`, `mined`, `dropped`), `to` for what was sent, `ripens_at` for a reward not yet spendable: the
+//!   `height` of `balance` from which it is.
+//! - `addresses` → `{"private":[{"whole","short"}],"public":[{"whole","short"}]}`.
+//! - `fee {"for":"send","to","amount"}` or `{"for":"move","direction","amount"}` → `{"fee"}`.
+//! - `send {"passphrase","to","amount","memo"[,"direct"]}`, `to` a private, unified or public address, and
+//!   `move {"passphrase","direction":"shield"|"unshield","amount"[,"direct"]}` → `{"txid"}`, each answered after
+//!   `{"id":n,"event":"proving"}`. The wallet keeps no spend key between payments, so each first moves the notes
+//!   that are due, one transaction a note, and then pays from the rest (spec: "The pool schedule"). `"direct":true` sends it to the node as it is when three relays cannot be drawn
+//!   (audit #86); without it that is the error `relays`.
+//! - Events: `{"event":"node","state":"catching_up"|"up_to_date"|"unreachable","height","peers":null}`, once each
+//!   time it changes (a node tells a wallet nothing of its peers), and `{"event":"locked"}`.
+//!
+//! Amounts are whole units, 10^-8 NLZ. Error codes: `locked`, `passphrase`, `words`, `funds`, `address`, `amount`,
+//! `memo`, `relays`, `node`, `exists`, `call`. When standard input closes the process wipes what it holds and ends.
+//! Provisional.
+
+use crate::rpc::lock as held;
+use crate::{ADDRESSES, HALT, Reader, SERVING, again, chain, random, send, tag, written};
+use hash::Digest;
+use keys::Seed;
+use rpc::{Json, quote};
+use std::fmt::Write as _;
+use std::io::{self, BufRead, ErrorKind, Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
+use wallet::{Ledger, PENDING};
+use zeroize::{Zeroize, Zeroizing};
+
+/// How long the wallet stays unlocked with no request (design/wallet-service.md).
+const IDLE: Duration = Duration::from_secs(600);
+/// How often it follows the node.
+const EVERY: Duration = Duration::from_secs(10);
+/// The longest request, in bytes.
+const LONGEST: usize = 1 << 16;
+/// The coinbase outputs a reward of the wallet's is looked for among.
+pub(crate) const REWARDS: u32 = 4;
+
+/// What an answer holds: its `ok` object, or the error's code and why.
+type Answer = Result<Zeroizing<String>, Wrong>;
+/// An error's code and why.
+type Wrong = (&'static str, String);
+
+/// Answers the desktop app for the wallet whose view is in `store`, following the node at `node`.
+///
+/// # Errors
+/// When standard input cannot be read.
+pub fn serve(store: &Path, node: &str) -> io::Result<()> {
+    let _ = SERVING.set(());
+    let service = Service {
+        store,
+        node,
+        words: store.with_file_name("words"),
+        open: Mutex::new(None),
+        following: Mutex::new(()),
+        last: Mutex::new(Instant::now()),
+        told: Mutex::new(String::new()),
+        direct: std::sync::atomic::AtomicBool::new(false),
+        done: std::sync::atomic::AtomicBool::new(false),
+    };
+    std::thread::scope(|scope| {
+        scope.spawn(|| service.watch());
+        let answered = service.answer();
+        service.done.store(true, Ordering::Relaxed);
+        service.shut();
+        answered
+    })
+}
+
+/// The wallet as the calls see it.
+struct Service<'a> {
+    store: &'a Path,
+    node: &'a str,
+    /// The words sealed under the passphrase (`wallet::lock`), beside the store.
+    words: PathBuf,
+    /// What reading takes, and the chain as last followed: `None` while locked.
+    open: Mutex<Option<Open>>,
+    /// Held while the node is followed or a payment made, so the store is written by one at a time.
+    following: Mutex<()>,
+    /// When the last request came.
+    last: Mutex<Instant>,
+    /// The last `node` event, so each is told once.
+    told: Mutex<String>,
+    /// Whether a payment was sent to the node as it is: one sent again goes the same way.
+    direct: std::sync::atomic::AtomicBool,
+    done: std::sync::atomic::AtomicBool,
+}
+
+/// The wallet unlocked.
+struct Open {
+    /// Shared with a following under way, which drops its copy when it ends.
+    reader: Arc<Reader>,
+    view: Option<Ledger>,
+}
+
+impl Service<'_> {
+    /// Answers each request until standard input closes.
+    fn answer(&self) -> io::Result<()> {
+        let mut input = io::stdin().lock();
+        loop {
+            // Made at its size, so a passphrase read into it leaves no smaller buffer behind.
+            let mut line = Zeroizing::new(String::with_capacity(LONGEST));
+            match (&mut input).take(LONGEST as u64).read_line(&mut line) {
+                Ok(0) => return Ok(()),
+                Ok(_) => {}
+                // A line that is not UTF-8 is a request refused, not the end of the service (audit #111).
+                Err(e) if e.kind() == ErrorKind::InvalidData => {
+                    tell(r#"{"id":null,"error":{"code":"call","message":"a request is one line of UTF-8"}}"#);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+            let mut request = rpc::parse(line.trim()).unwrap_or(Json::Null);
+            // Only what the person does keeps the wallet open: an app that reads the balance on a timer would
+            // otherwise keep it open for good (audit #110).
+            if !matches!(request.get("call").text(), Some("balance" | "activity" | "addresses")) {
+                *held(&self.last) = Instant::now();
+            }
+            let id = request.get("id").number();
+            let answer = match id {
+                Some(id) => self.answered(id, &request),
+                None => Err(wrong("call", "a request is an object with a number for its id")),
+            };
+            wipe(&mut request);
+            let id = id.map_or("null".into(), |id| id.to_string());
+            match answer {
+                Ok(ok) => {
+                    let mut whole = Zeroizing::new(String::with_capacity(ok.len() + 32));
+                    let _ = write!(whole, r#"{{"id":{id},"ok":{}}}"#, *ok);
+                    tell(&whole);
+                }
+                Err((code, why)) => {
+                    tell(&format!(r#"{{"id":{id},"error":{{"code":"{code}","message":{}}}}}"#, quote(&why)));
+                }
+            }
+        }
+    }
+
+    /// The answer to the request numbered `id`.
+    fn answered(&self, id: u64, request: &Json) -> Answer {
+        let text = |key| request.get(key).text();
+        let passphrase = || {
+            let given = text("passphrase").map(str::trim).filter(|passphrase| !passphrase.is_empty());
+            given.ok_or_else(|| wrong("passphrase", "a passphrase is needed"))
+        };
+        match text("call") {
+            Some("new") => self.made(None, passphrase()?),
+            Some("restore") => self.made(Some(text("words").ok_or_else(|| wrong("words", "no words"))?), passphrase()?),
+            Some("unlock") => {
+                self.opened(&*self.seed(passphrase()?)?);
+                Ok(Zeroizing::new(format!(r#"{{"addresses":{ADDRESSES}}}"#)))
+            }
+            Some("lock") => {
+                self.shut();
+                Ok(Zeroizing::new("{}".into()))
+            }
+            Some("balance") => self.viewed(|view, reader| Ok(balance(view, reader))),
+            Some("activity") => {
+                let (from, count) = (request.get("from").number().unwrap_or(0), request.get("count").number());
+                self.viewed(|view, reader| Ok(activity(view, reader, from, count.unwrap_or(50))))
+            }
+            Some("addresses") => {
+                let open = held(&self.open);
+                Ok(addresses(&open.as_ref().ok_or_else(|| wrong("locked", "the wallet is locked"))?.reader))
+            }
+            Some("fee") => self.viewed(|view, _| fee(view, request)),
+            Some(call @ ("send" | "move")) => {
+                let seed = self.seed(passphrase()?)?;
+                let (command, rest) = self.viewed(|view, _| order(view, call, request))?;
+                tell(&format!(r#"{{"id":{id},"event":"proving"}}"#));
+                self.paid(&seed, command, &rest, request.get("direct") == &Json::Bool(true))
+            }
+            _ => Err(wrong("call", "no such call")),
+        }
+    }
+
+    /// Makes the wallet, from `words` or new, seals its words under `passphrase` and unlocks it: the new words, or
+    /// nothing for words given.
+    fn made(&self, words: Option<&str>, passphrase: &str) -> Answer {
+        if std::fs::metadata(&self.words).is_ok_and(|file| file.len() > 0) {
+            return Err(wrong("exists", "this wallet has its words already"));
+        }
+        let seed = match words {
+            Some(words) => {
+                wallet::seed(words).ok_or_else(|| wrong("words", "not 24 words of the list, or one wrong"))?
+            }
+            None => random::<32>().map_err(|e| failed(&e))?,
+        };
+        let sealed = wallet::lock(&seed, passphrase, *random::<28>().map_err(|e| failed(&e))?);
+        // Synced before it takes the name, so a crash leaves the words whole or not there.
+        let new = self.words.with_extension("new");
+        let mut file = std::fs::File::create(&new).map_err(|e| failed(&e))?;
+        file.write_all(sealed.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| failed(&e))?;
+        std::fs::rename(new, &self.words).map_err(|e| failed(&e))?;
+        self.opened(&seed);
+        if words.is_some() {
+            return Ok(Zeroizing::new("{}".into()));
+        }
+        let words = wallet::words(&seed);
+        let mut ok = Zeroizing::new(String::with_capacity(words.len() + 16));
+        let _ = write!(ok, r#"{{"words":"{}"}}"#, *words);
+        Ok(ok)
+    }
+
+    /// The seed sealed in the `words` file under `passphrase`.
+    fn seed(&self, passphrase: &str) -> Result<Zeroizing<Seed>, Wrong> {
+        let sealed =
+            std::fs::read_to_string(&self.words).map_err(|_| wrong("words", "no words yet: new or restore"))?;
+        wallet::unlock(sealed.trim(), passphrase).ok_or_else(|| wrong("passphrase", "not this wallet's passphrase"))
+    }
+
+    /// Keeps what reading takes for the wallet of `seed`; the chain is followed from the store at once.
+    fn opened(&self, seed: &Seed) {
+        let reader = Arc::new(Reader::new(seed, self.store));
+        // A following stopped by the last lock ends at its next block: it has, once this is held, so clearing the
+        // flag lets no read go on with the keys of before (audit #112).
+        let _one = held(&self.following);
+        HALT.store(false, Ordering::Relaxed);
+        *held(&self.open) = Some(Open { reader, view: None });
+        held(&self.told).clear();
+    }
+
+    /// Wipes what reading takes, and stops a following under way, which holds a copy of it (audit #112):
+    /// whether the wallet was open.
+    fn shut(&self) -> bool {
+        HALT.store(true, Ordering::Relaxed);
+        held(&self.open).take().is_some()
+    }
+
+    /// `then` of the chain as last followed, and of what reads it.
+    fn viewed<T>(&self, then: impl FnOnce(&Ledger, &Reader) -> Result<T, Wrong>) -> Result<T, Wrong> {
+        let open = held(&self.open);
+        let open = open.as_ref().ok_or_else(|| wrong("locked", "the wallet is locked"))?;
+        let view = open.view.as_ref().ok_or_else(|| wrong("node", "the chain is not read yet"))?;
+        then(view, &open.reader)
+    }
+
+    /// Makes, proves and sends the payment `command` with `rest`, as the command of that name does: its ID.
+    fn paid(&self, seed: &Seed, command: &str, rest: &[String], direct: bool) -> Answer {
+        let _one = held(&self.following);
+        let reader = held(&self.open).as_ref().map(|open| Arc::clone(&open.reader));
+        let reader = reader.ok_or_else(|| wrong("locked", "the wallet is locked"))?;
+        let mut followed = chain(&reader, self.store, self.node, &[]).map_err(|e| wrong("node", &e.to_string()))?;
+        followed.1.direct |= direct;
+        self.direct.fetch_or(direct, Ordering::Relaxed);
+        // Each due note moves alone, so the moves do not go together in one transaction (`Ledger::due`); a note
+        // sent is not due again, and the count bounds the loop.
+        for _ in 0..followed.0.due().len() {
+            if followed.0.due().is_empty() {
+                break;
+            }
+            send("move", &[], seed, &reader, self.store, followed).map_err(|e| refused(&e))?;
+            followed = chain(&reader, self.store, self.node, &[]).map_err(|e| wrong("node", &e.to_string()))?;
+            followed.1.direct |= direct;
+        }
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let sent = send(command, &rest, seed, &reader, self.store, followed);
+        Ok(Zeroizing::new(format!(r#"{{"txid":"{}"}}"#, rpc::hex(&sent.map_err(|e| refused(&e))?))))
+    }
+
+    /// Follows the node every `EVERY`, and at once after an unlock; locks after `IDLE` with no request but reads.
+    fn watch(&self) {
+        // What was followed last is kept as a weak pointer, and a following under way stops at its next block
+        // when the wallet locks (`shut`), so a lock wipes the keys at once (audit #112).
+        let (mut last, mut seen) = (None::<Instant>, Weak::<Reader>::new());
+        while !self.done.load(Ordering::Relaxed) {
+            std::thread::sleep(Duration::from_millis(500));
+            if held(&self.last).elapsed() >= IDLE && held(&self.open).is_some() && self.shut() {
+                tell(r#"{"event":"locked"}"#);
+            }
+            let reader = held(&self.open).as_ref().map(|open| Arc::clone(&open.reader));
+            let Some(reader) = reader else { continue };
+            if !Weak::ptr_eq(&seen, &Arc::downgrade(&reader)) || last.is_none_or(|at| at.elapsed() >= EVERY) {
+                (last, seen) = (Some(Instant::now()), Arc::downgrade(&reader));
+                drop(reader);
+                self.follow();
+            }
+        }
+    }
+
+    /// Follows the node, sends again what is sent and not mined, and keeps the chain if the wallet is still the
+    /// one unlocked.
+    fn follow(&self) {
+        let _one = held(&self.following);
+        let open = held(&self.open).as_ref().map(|open| (Arc::clone(&open.reader), open.view.is_none()));
+        let Some((reader, fresh)) = open else { return };
+        if fresh {
+            self.event("catching_up", None);
+        }
+        let (view, mut node, _) = match chain(&reader, self.store, self.node, &[]) {
+            Ok(followed) => followed,
+            // Stopped by a lock: the node is as it was, and the app was told `locked`.
+            Err(e) if e.kind() == ErrorKind::Interrupted => return,
+            Err(_) => return self.event("unreachable", None),
+        };
+        // A payment sent again goes as it went: a refusal here is no sign of the node.
+        node.direct |= self.direct.load(Ordering::Relaxed);
+        if let Err(e) = again(&reader.key, self.store, &view, &mut node) {
+            eprintln!("{e}");
+        }
+        let height = view.end.height;
+        if let Some(open) = held(&self.open).as_mut().filter(|open| Arc::ptr_eq(&open.reader, &reader)) {
+            open.view = Some(view);
+        }
+        self.event("up_to_date", Some(height));
+    }
+
+    /// Tells the node's state, if it is not what was told last.
+    fn event(&self, state: &str, height: Option<u64>) {
+        let height = height.map_or("null".into(), |height| height.to_string());
+        let line = format!(r#"{{"event":"node","state":"{state}","height":{height},"peers":null}}"#);
+        let mut told = held(&self.told);
+        if *told != line {
+            tell(&line);
+            *told = line;
+        }
+    }
+}
+
+/// The balance: what is spendable less what is sent and not mined, the public coins, the rewards not yet
+/// spendable, and what is out.
+fn balance(view: &Ledger, reader: &Reader) -> Zeroizing<String> {
+    let plain = || view.notes.iter().filter(|(coin, _)| view.own(coin) && coin.note.lock.is_none());
+    let current = |coin: &wallet::Owned| coin.pool + 1 >= view.newest();
+    let all: u64 = plain().filter(|(coin, _)| current(coin)).map(|(coin, _)| coin.note.value).sum();
+    let moving: u64 = plain().filter(|(coin, _)| !current(coin)).map(|(coin, _)| coin.note.value).sum();
+    let moves = view.due().len();
+    let out = pending_out(view, reader);
+    let waiting: u64 = view.ripening().iter().map(|(value, _)| value).sum();
+    let (public, height) = (wallet::total(&view.public).unwrap_or(u64::MAX), view.end.height);
+    let private = all.saturating_sub(out);
+    Zeroizing::new(format!(
+        r#"{{"private":{private},"public":{public},"waiting":{waiting},"moving":{moving},"moves":{moves},"pending_out":{out},"height":{height}}}"#
+    ))
+}
+
+/// What the wallet sent from its notes and is not yet mined, with the fees: a shielding, which pays address 0,
+/// spends none of them.
+fn pending_out(view: &Ledger, reader: &Reader) -> u64 {
+    let (home, height) = (home(reader), view.end.height);
+    let out = view.paid.iter().filter(|paid| paid.mined.is_none() && paid.at + PENDING > height);
+    out.filter(|paid| Some(paid.owner) != home).map(|paid| paid.amount + paid.fee).sum()
+}
+
+/// The owner tag of address 0, which a shielding pays.
+fn home(reader: &Reader) -> Option<Digest> {
+    reader.viewer.addresses().first().map(|address| address.owner)
+}
+
+/// The wallet's history, newest first, from `from` and `count` long.
+fn activity(view: &Ledger, reader: &Reader, from: u64, count: u64) -> Zeroizing<String> {
+    let (home, height) = (home(reader), view.end.height);
+    let mut items: Vec<(u64, String)> = vec![];
+    for (coin, _) in view.notes.iter().filter(|(coin, _)| view.own(coin) && !view.change(coin)) {
+        let mined = (0..REWARDS).any(|index| coinbase::rho(coin.height, index) == coin.note.rho);
+        let (kind, id) =
+            if mined { ("mined", format!("reward-{}", coin.height)) } else { ("received", coin.position.to_string()) };
+        let (amount, memo) = (coin.note.value, quote(&written(&coin.note.memo)));
+        let at = coin.height;
+        let item = format!(
+            r#""kind":"{kind}","id":"{id}","amount":{amount},"fee":0,"height":{at},"memo":{memo},"state":"mined""#
+        );
+        items.push((at, item));
+    }
+    // A reward is in the tree once the block at `matures_at` is: from the chain's height after it.
+    for (amount, matures_at) in view.ripening() {
+        let (at, ripens_at) = (matures_at.saturating_sub(money::MATURITY), matures_at + 1);
+        let item = format!(
+            r#""kind":"mined","id":"reward-{at}","amount":{amount},"fee":0,"height":{at},"memo":"","state":"waiting","ripens_at":{ripens_at}"#
+        );
+        items.push((at, item));
+    }
+    for paid in &view.paid {
+        let (state, at) = match paid.mined {
+            Some(at) => ("mined", at),
+            None if paid.at + PENDING > height => ("waiting", u64::MAX),
+            None => ("dropped", paid.at),
+        };
+        let t_addr = paid.owner[keys::T_ADDR..].iter().all(|byte| *byte == 0).then(|| &paid.owner[..keys::T_ADDR]);
+        let (kind, to) = match t_addr.and_then(|t_addr| t_addr.try_into().ok()) {
+            _ if Some(paid.owner) == home => ("shielded", String::new()),
+            Some(t_addr) => ("unshielded", format!(r#","to":{}"#, quote(&wallet::t_text(&t_addr)))),
+            None => ("sent", format!(r#","to":"{}""#, tag(&paid.owner))),
+        };
+        let (id, amount, fee, memo) = (rpc::hex(&paid.nullifier), paid.amount, paid.fee, quote(&written(&paid.memo)));
+        let mined = paid.mined.map_or("null".into(), |at| at.to_string());
+        let item = format!(
+            r#""kind":"{kind}","id":"{id}","amount":{amount},"fee":{fee},"height":{mined},"memo":{memo},"state":"{state}"{to}"#
+        );
+        items.push((at, item));
+    }
+    // What came to a public address, but for what the wallet's own unshielding paid it and change in the open.
+    let change = |tx: &Digest| view.moves.iter().any(|coin| coin.spent && coin.tx == *tx);
+    for coin in view.moves.iter().filter(|coin| !coin.spent && !change(&coin.tx)) {
+        let Some(t_addr) = view.t_addrs.get(coin.address as usize) else { continue };
+        let listed = crate::listed(t_addr);
+        let own = view.paid.iter().any(|p| p.owner == listed && p.mined == Some(coin.height) && p.amount == coin.value);
+        if !own {
+            let (id, amount, at) = (format!("{}:{}", rpc::hex(&coin.tx), coin.index), coin.value, coin.height);
+            items.push((
+                at,
+                format!(
+                    r#""kind":"received","id":"{id}","amount":{amount},"fee":0,"height":{at},"memo":"","state":"mined""#
+                ),
+            ));
+        }
+    }
+    items.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let page =
+        items.into_iter().skip(usize::try_from(from).unwrap_or(usize::MAX)).take(usize::try_from(count).unwrap_or(0));
+    let page: Vec<String> = page.map(|(_, item)| format!("{{{item}}}")).collect();
+    Zeroizing::new(format!(r#"{{"items":[{}]}}"#, page.join(",")))
+}
+
+/// The wallet's addresses, each whole and short.
+fn addresses(reader: &Reader) -> Zeroizing<String> {
+    let each = |text: String| {
+        let short =
+            format!("{}…{}", text.get(..12).unwrap_or_default(), text.get(text.len() - 8..).unwrap_or_default());
+        format!(r#"{{"whole":{},"short":{}}}"#, quote(&text), quote(&short))
+    };
+    let private: Vec<String> = reader.viewer.addresses().iter().map(|address| each(wallet::text(address))).collect();
+    let public = reader.t_addrs.iter().take(ADDRESSES as usize).map(|t_addr| each(wallet::t_text(t_addr)));
+    let public: Vec<String> = public.collect();
+    Zeroizing::new(format!(r#"{{"private":[{}],"public":[{}]}}"#, private.join(","), public.join(",")))
+}
+
+/// The fee a `send` or `move` would pay, its coins chosen as the payment chooses them.
+fn fee(view: &Ledger, request: &Json) -> Answer {
+    let amount = request.get("amount").number().ok_or_else(|| wrong("amount", "a whole number of units"))?;
+    let scale = view.scale();
+    let chosen = |pays| wallet::choose(view.free(), pays, amount, scale).map(|(_, fee)| fee);
+    let fee = match (request.get("for").text(), request.get("direction").text()) {
+        (Some("send"), _) => chosen(usize::from(!request.get("to").text().is_some_and(public))),
+        (Some("move"), Some("unshield")) => chosen(0),
+        (Some("move"), Some("shield")) => wallet::fee_at(0, 0, scale),
+        _ => return Err(wrong("call", "for is send or move, and a move's direction shield or unshield")),
+    };
+    let fee = fee.ok_or_else(|| wrong("funds", "too little"))?;
+    Ok(Zeroizing::new(format!(r#"{{"fee":{fee}}}"#)))
+}
+
+/// The wallet command a `send` or `move` is, and what follows it as the command's own words would.
+fn order(view: &Ledger, call: &str, request: &Json) -> Result<(&'static str, Vec<String>), Wrong> {
+    let amount = request.get("amount").number().filter(|amount| *amount > 0);
+    let coins = wallet::coins(amount.ok_or_else(|| wrong("amount", "a whole number of units above 0"))?);
+    match (call, request.get("direction").text()) {
+        ("send", _) => {
+            let to = request.get("to").text().map(str::trim).ok_or_else(|| wrong("address", "no address"))?;
+            if public(to) {
+                return Ok(("unshield", vec![to.into(), coins]));
+            }
+            wallet::parse(to).ok_or_else(|| wrong("address", "not an address"))?;
+            let memo = request.get("memo").text().unwrap_or_default();
+            if memo.len() > note::MEMO {
+                return Err(wrong("memo", &format!("a memo is {} bytes at most", note::MEMO)));
+            }
+            Ok(("pay", vec![to.into(), coins, memo.into()]))
+        }
+        ("move", Some("shield")) => {
+            let from = view.public.first().map(|coin| coin.address);
+            Ok(("shield", vec![from.ok_or_else(|| wrong("funds", "no public coins"))?.to_string(), coins]))
+        }
+        ("move", Some("unshield")) => {
+            let home = view.t_addrs.first().ok_or_else(|| wrong("node", "the chain is not read yet"))?;
+            Ok(("unshield", vec![wallet::t_text(home), coins]))
+        }
+        _ => Err(wrong("call", "a move's direction is shield or unshield")),
+    }
+}
+
+/// Whether `to` is a public address alone: a unified one is paid at its private receiver.
+fn public(to: &str) -> bool {
+    wallet::t_parse(to.trim()).is_some()
+}
+
+/// The error a refused payment is.
+fn refused(e: &io::Error) -> Wrong {
+    let why = e.to_string();
+    let code = match () {
+        () if why.starts_with("too little") => "funds",
+        () if why.starts_with("relays") => "relays",
+        () if e.kind() == ErrorKind::InvalidInput => "address",
+        () => "node",
+    };
+    (code, why)
+}
+
+/// An error of the operating system's, as an answer's.
+fn failed(e: &io::Error) -> Wrong {
+    ("node", e.to_string())
+}
+
+/// An error's code and why.
+fn wrong(code: &'static str, why: &str) -> Wrong {
+    (code, why.into())
+}
+
+/// Wipes every string of a request, where a passphrase or the words were.
+fn wipe(json: &mut Json) {
+    match json {
+        Json::Number(text) | Json::Text(text) => text.zeroize(),
+        Json::List(items) => items.iter_mut().for_each(wipe),
+        Json::Object(fields) => fields.iter_mut().for_each(|(key, value)| {
+            key.zeroize();
+            wipe(value);
+        }),
+        Json::Null | Json::Bool(_) => {}
+    }
+}
+
+/// Writes a line of the answers.
+fn tell(line: &str) {
+    let mut out = io::stdout().lock();
+    let _ = writeln!(out, "{line}").and_then(|()| out.flush());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wallet::{Paid, Viewer};
+
+    /// A service over a store in a folder of its own, with no node.
+    fn service(store: &Path) -> Service<'_> {
+        Service {
+            store,
+            node: "127.0.0.1:1",
+            words: store.with_file_name("words"),
+            open: Mutex::new(None),
+            following: Mutex::new(()),
+            last: Mutex::new(Instant::now()),
+            told: Mutex::new(String::new()),
+            direct: std::sync::atomic::AtomicBool::new(false),
+            done: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    fn asked(service: &Service, text: &str) -> Result<String, &'static str> {
+        let request = rpc::parse(text).expect("a request");
+        service.answered(1, &request).map(|ok| ok.to_string()).map_err(|(code, _)| code)
+    }
+
+    #[test]
+    fn the_words_are_made_once_sealed_and_the_passphrase_is_asked_again() {
+        let folder = std::env::temp_dir().join(format!("coin-serve-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let store = folder.join("store");
+        let service = service(&store);
+        assert_eq!(asked(&service, r#"{"call":"unlock","passphrase":"one"}"#), Err("words"), "no words yet");
+        assert_eq!(asked(&service, r#"{"call":"new","passphrase":"  "}"#), Err("passphrase"));
+        let made = asked(&service, r#"{"call":"new","passphrase":"one"}"#).unwrap();
+        let words = rpc::parse(&made).unwrap().get("words").text().unwrap().to_owned();
+        let sealed = std::fs::read_to_string(folder.join("words")).unwrap();
+        assert_eq!(
+            wallet::unlock(sealed.trim(), "one").map(|seed| wallet::words(&seed).to_string()),
+            Some(words.clone())
+        );
+        let again = format!(r#"{{"call":"restore","words":"{words}","passphrase":"two"}}"#);
+        assert_eq!(asked(&service, &again), Err("exists"), "the words are given once");
+        assert_eq!(asked(&service, r#"{"call":"new","passphrase":"two"}"#), Err("exists"));
+        assert_eq!(asked(&service, r#"{"call":"balance"}"#), Err("node"), "unlocked, the chain not read yet");
+        assert_eq!(asked(&service, r#"{"call":"lock"}"#).as_deref(), Ok("{}"));
+        assert_eq!(asked(&service, r#"{"call":"balance"}"#), Err("locked"));
+        assert_eq!(asked(&service, r#"{"call":"unlock","passphrase":"two"}"#), Err("passphrase"));
+        assert_eq!(asked(&service, r#"{"call":"send","passphrase":"two","to":"x","amount":1}"#), Err("passphrase"));
+        assert_eq!(asked(&service, r#"{"call":"unlock","passphrase":"one"}"#).as_deref(), Ok(r#"{"addresses":4}"#));
+        assert_eq!(asked(&service, r#"{"call":"pay"}"#), Err("call"));
+        let shown = rpc::parse(&asked(&service, r#"{"call":"addresses"}"#).unwrap()).unwrap();
+        let address = shown.get("private").param(0).get("whole").text().and_then(wallet::parse);
+        let seed = wallet::seed(&words).unwrap();
+        assert_eq!(address.map(|address| address.owner), Some(keys::address(&seed, 0).owner), "before any chain");
+        assert_eq!(
+            shown.get("public").param(3).get("whole").text(),
+            Some(wallet::t_text(&keys::t_address(&keys::transparent(&seed, 3))).as_str())
+        );
+        std::fs::remove_dir_all(&folder).unwrap();
+        let mut request = rpc::parse(r#"{"passphrase":"one","list":["two"]}"#).unwrap();
+        wipe(&mut request);
+        let (none, empty) = (String::new, || Json::Text(String::new()));
+        assert_eq!(
+            request,
+            Json::Object(vec![(none(), empty()), (none(), Json::List(vec![empty()]))]),
+            "wiped, keys too"
+        );
+    }
+
+    #[test]
+    fn the_balance_and_the_history_as_the_app_shows_them() {
+        let seed = [5; 32];
+        let missing = std::env::temp_dir().join(format!("coin-serve-none-{}", std::process::id()));
+        let reader = Reader::new(&seed, &missing);
+        let mut view = Ledger::new(Viewer::new(&seed, ADDRESSES));
+        view.t_addrs = reader.t_addrs[..ADDRESSES as usize].to_vec();
+        view.end.height = 100;
+        let own = keys::address(&seed, 0).owner;
+        let paid = |owner, amount, at, mined| Paid {
+            nullifier: [u8::try_from(at).unwrap(); 64],
+            owner,
+            amount,
+            fee: 7,
+            at,
+            mined,
+            memo: [0; note::MEMO],
+        };
+        let elsewhere = crate::listed(&[9; keys::T_ADDR]);
+        view.paid = vec![
+            paid([3; 64], 1_000, 10, None),
+            paid(elsewhere, 2_000, 40, Some(50)),
+            paid(own, 3_000, 98, None),
+            paid([4; 64], 4_000, 99, None),
+        ];
+        let balance = rpc::parse(&balance(&view, &reader)).unwrap();
+        assert_eq!(balance.get("pending_out").number(), Some(4_007), "what is out, the shielding and the dropped not");
+        assert_eq!((balance.get("private").number(), balance.get("height").number()), (Some(0), Some(100)));
+        assert_eq!((balance.get("moving").number(), balance.get("moves").number()), (Some(0), Some(0)));
+        let listed = rpc::parse(&activity(&view, &reader, 0, 10)).unwrap();
+        let items = |key: &str| {
+            (0..4)
+                .map(|at| listed.get("items").param(at).get(key).text().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let kinds = items("kind");
+        assert_eq!(kinds, ["shielded", "sent", "unshielded", "sent"], "the waiting first, then the newest");
+        let states = items("state");
+        assert_eq!(states, ["waiting", "waiting", "mined", "dropped"]);
+        assert_eq!(listed.get("items").param(2).get("to").text(), Some(wallet::t_text(&[9; keys::T_ADDR]).as_str()));
+        let page = rpc::parse(&activity(&view, &reader, 3, 10)).unwrap();
+        assert_eq!(page.get("items").param(0).get("amount").number(), Some(1_000));
+        let fee =
+            |text: &str| fee(&view, &rpc::parse(text).unwrap()).map(|ok| ok.to_string()).map_err(|(code, _)| code);
+        assert_eq!(fee(r#"{"for":"send","to":"x","amount":5}"#), Err("funds"), "no notes");
+        assert!(fee(r#"{"for":"move","direction":"shield","amount":5}"#).is_ok_and(|ok| ok.starts_with(r#"{"fee":"#)));
+        assert_eq!(fee(r#"{"for":"move","direction":"up","amount":5}"#), Err("call"));
+        let order = |text: &str| order(&view, "move", &rpc::parse(text).unwrap()).map_err(|(code, _)| code);
+        assert_eq!(order(r#"{"direction":"shield","amount":5}"#).map(|(command, _)| command), Err("funds"));
+        assert_eq!(order(r#"{"direction":"unshield","amount":0}"#).map(|(command, _)| command), Err("amount"));
+        let (command, rest) = order(r#"{"direction":"unshield","amount":150000000}"#).unwrap();
+        assert_eq!((command, rest), ("unshield", vec![wallet::t_text(&view.t_addrs[0]), "1.5".to_owned()]));
+    }
+}

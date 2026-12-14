@@ -1163,17 +1163,15 @@ pub(crate) mod tests {
 
         // The opening's transcript kept from where the linear check leaves it, for the headers.
         let sponge = keccak320::Sponge::new(p3_keccak::KeccakF {});
-        let kept = BitCommitment::<Poly64, Challenge, keccak320::Mmcs, Kept>::new(
+        let kept = BitCommitment::<Poly64, Challenge, keccak320::PlainMmcs, Kept>::new(
             batch.log_n(),
             &config.pcs,
             1,
             |cap| {
-                keccak320::Mmcs::new(
+                keccak320::PlainMmcs::new(
                     SerializingHasher::new(sponge),
                     CompressionFunctionFromHasher::new(sponge),
                     cap,
-                    #[cfg(feature = "salt")]
-                    <keccak320::OsWords as rand::SeedableRng>::from_seed([]),
                 )
             },
         )
@@ -1216,7 +1214,8 @@ pub(crate) mod tests {
         .expect("an opening's proof");
         assert_eq!(
             Some(&read.opening),
-            crate::gadgets::read::shape(&pcs, &config.pcs, shapes[0].len() + 6, &shapes).as_ref()
+            crate::gadgets::read::shape(&pcs, &config.pcs, shapes[0].len() + 6, &shapes, 0)
+                .as_ref()
         );
         let headers = [
             zerocheck::header(batch, config.pow_bits),
@@ -1600,7 +1599,14 @@ pub(crate) mod tests {
         assert_eq!(shapes, claim_shapes(batch));
         assert_eq!(
             Some(&read.opening),
-            crate::gadgets::read::shape(&pcs, &config.pcs, shapes[0].len() + 6, &shapes).as_ref()
+            crate::gadgets::read::shape(
+                &pcs,
+                &config.pcs,
+                shapes[0].len() + 6,
+                &shapes,
+                keccak320::SALT
+            )
+            .as_ref()
         );
         let whole = Verifier {
             sumchecks: shape,

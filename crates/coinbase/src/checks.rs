@@ -278,11 +278,27 @@ mod tests {
         checks.turn(3 * STRETCH, &[4; 64], &[na, nb]);
         assert_eq!((checks.tally(&na), checks.tally(&nb)), ((1, 1), (1, 2)));
         assert_eq!((checks.earned(&na, 700), checks.earned(&nb, 700)), (700, 350));
-        let bonds = [(([1; 64], 0), na, [1; keys::T_ADDR]), (([2; 64], 0), nb, [2; keys::T_ADDR])];
-        let (paid, kept) = crate::relay_pay(money::WEEK, 3 * money::RELAY_PAY, &bonds, &checks);
-        let values: Vec<u64> = paid.iter().map(|(_, out)| out.value).collect();
-        assert_eq!(values, [money::RELAY_PAY, money::RELAY_PAY / 2]);
-        assert_eq!(kept, 3 * money::RELAY_PAY - money::RELAY_PAY * 3 / 2, "what is not earned stays in the pool");
+        // Two relays at the floor's bond, past the launch year, the pool large: each is paid its yield, b less half.
+        let (b, w) = (money::BOND, crate::weight(money::TERM));
+        let bonds = [(([1; 64], 0), na, [1; keys::T_ADDR], w, b), (([2; 64], 0), nb, [2; keys::T_ADDR], w, b)];
+        let (height, pool) = (60 * money::WEEK, 1_000_000 * money::COIN);
+        let (paid, kept) = crate::relay_pay(height, pool, b, &bonds, &checks);
+        let values: Vec<_> = paid.iter().map(|((_, out), name)| (out.value, *name)).collect();
+        let full = b * money::YIELD / 1_000_000;
+        assert_eq!(values, [(full, na), (full / 2, nb)], "own's cap: the yield of each one's bond");
+        assert_eq!(kept, pool - full * 3 / 2, "what is not earned stays in the pool");
+        // A small pool: approved, shrunk to the payout and split by weight times bond.
+        let small = 2_000;
+        let (paid, _) = crate::relay_pay(height, small, b, &bonds, &checks);
+        let values: Vec<u64> = paid.iter().map(|((_, out), _)| out.value).collect();
+        let part = money::payout(small, height) / 2;
+        assert_eq!(values, [part, checks.earned(&nb, part)], "the payout of a small pool, split");
+        // A year's bond weighs 2: twice the part.
+        let year = [bonds[0], (bonds[1].0, nb, bonds[1].2, crate::weight(3 * money::TERM), b)];
+        let (paid, _) = crate::relay_pay(height, 3 * small, b, &year, &checks);
+        let values: Vec<u64> = paid.iter().map(|((_, out), _)| out.value).collect();
+        let all = money::payout(3 * small, height);
+        assert_eq!(values, [all / 3, checks.earned(&nb, all * 2 / 3)], "a third and two thirds of the payout");
         // At 90% a relay earns all; below, its share.
         checks.tally.insert(na, (4, 10));
         checks.tally.insert(nb, (9, 10));
@@ -307,5 +323,68 @@ mod tests {
             silent.turn(stretch * STRETCH, &[9; 64], &[na, nb]);
         }
         assert_eq!((silent.tally(&na), silent.earned(&na, 700)), ((0, 2), 0));
+    }
+
+    /// Theorem 10 of the economics as the economics model runs it: to year 10 at 10, 100, 600
+    /// and 6,000 relays, half at the launch year's last bond with weight 1, half at four times it with weight 2, the
+    /// bond paused through the launch year and stepped after it, every relay earning its whole pay. The pool never
+    /// pays more than it holds, nor `2 ρ Q`; no coin bonded earns more than `Y w`; and the small relays' pay holds
+    /// across the year's end.
+    #[test]
+    fn the_relays_pool_never_pays_more_than_it_holds_or_its_payout_in_integers() {
+        let inflow = |w: u64| ((w - 1) * money::WEEK + 1..=w * money::WEEK).map(money::relay_share).sum::<u64>();
+        for relays in [10u64, 100, 600, 6_000] {
+            let (mut checks, mut pool, mut bond, mut seen) = (Checks::default(), 0u64, money::BOND, vec![]);
+            let mut bonds: Vec<crate::Bond> = (0..relays)
+                .map(|i| {
+                    let name = hash::hash(hash::Tag::Relay, &[&i.to_le_bytes()])[..32].try_into().unwrap();
+                    checks.tally.insert(name, (1, 1));
+                    let term = if i < relays / 2 { money::TERM } else { 2 * money::TERM };
+                    (([1; 64], 0), name, [2; keys::T_ADDR], crate::weight(term), 0)
+                })
+                .collect();
+            for w in 1..=10 * 52 {
+                let height = w * money::WEEK;
+                pool += inflow(w);
+                if w <= money::LAUNCH {
+                    // Relays hold the bond of the period they joined in; here, the launch year's, as it ends.
+                    for (i, relay) in (0..).zip(&mut bonds) {
+                        relay.4 = if i < relays / 2 { bond } else { 4 * bond };
+                    }
+                }
+                let (paid, kept) = crate::relay_pay(height, pool, bond, &bonds, &checks);
+                let total: u64 = paid.iter().map(|((_, out), _)| out.value).sum();
+                let most = money::payout(pool, height) * 2 + relays;
+                assert!(total <= most && kept == pool - total, "{relays} relays, period {w}");
+                for (((_, out), _), relay) in paid.iter().zip(&bonds) {
+                    let cap = u128::from(money::YIELD) * u128::from(relay.3) * u128::from(relay.4) / 1_000_000_000;
+                    assert!(u128::from(out.value) <= cap, "{relays} relays, period {w}: at most Y w a coin");
+                }
+                if w <= money::LAUNCH {
+                    // The launch year pays by own's rule and nothing else, at 600 relays least.
+                    let y = |w: u64, b: u64| u128::from(money::YIELD) * u128::from(w) * u128::from(b) / 1_000_000_000;
+                    let payout = u128::from(money::payout(pool, height));
+                    let approved: u128 = bonds.iter().map(|relay| y(relay.3, relay.4.min(bond))).sum();
+                    let share = payout / u128::from(relays.max(600));
+                    for (((_, out), _), relay) in paid.iter().zip(&bonds) {
+                        let floor = y(relay.3, relay.4.min(bond)) * payout.min(approved) / approved.max(1);
+                        assert_eq!(u128::from(out.value), floor.max(share.min(y(relay.3, relay.4))), "period {w}");
+                    }
+                }
+                if (52..=54).contains(&w) {
+                    seen.push(paid[0].0.1.value);
+                }
+                bond = crate::next_bond(height, bond, &bonds);
+                pool = kept;
+            }
+            // The small relays' pay holds across the year's end, at every count: no step of more than 2% a period. Up
+            // to 600 relays it is the yield of the year's last bond, 0.0600 a period, where the model has 0.061: a
+            // period's bond is set as it starts, from the supply before it, so the last is 51/52 of the model's. At
+            // 6,000 the pool's payout binds, and pay rises with the pool.
+            assert!(seen.windows(2).all(|two| two[0].abs_diff(two[1]) * 50 <= two[0]), "{relays}: {seen:?}");
+            if relays <= 600 {
+                assert!(seen.iter().all(|v| *v == seen[0]) && seen[0] / (money::COIN / 10_000) == 599, "{relays}");
+            }
+        }
     }
 }

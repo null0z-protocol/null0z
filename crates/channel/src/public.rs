@@ -124,6 +124,8 @@ impl Channel {
             anchor: [0; 64],
             not_before,
             reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers: vec![],
             outputs: vec![],
             t_inputs: vec![TInput {

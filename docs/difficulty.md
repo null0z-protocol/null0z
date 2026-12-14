@@ -301,3 +301,20 @@ down:    94(9)  84(11) 54(17) 72(12) 80(11) 120(8) 60(14) 56(17) predicted 88 85
     well above the noise. Steadier miners means nothing else running on the stepping machine.
   - Proposed: one hour off and one hour back on, the laptop's threads alone, with the PC left at one thread and
     nothing else run.
+
+## The laptop's hour off and back on: measured (2026-12-14)
+
+The laptop's six threads, about 2,240 H/s or 30% of the network's work, were off from 07:31:15Z to 08:31:32Z.
+
+| Period | Blocks | Mean gap | Longest gap | Difficulty |
+|---|---|---|---|---|
+| Hour before | 546-603 | 60.2 s | | about 230,000 |
+| Laptop off | 604-647 (44) | 80.6 s (86 s over the first 16) | 331 s | 224,549 to 168,521 (-25%) |
+| First hour back | 648-732 (85) | 41.8 s | 193 s | 169,281 to 277,743 (+64%) |
+| Second hour back | 733-790 (58) | 61.6 s | 353 s | 269,657 to 261,720 (most 314,363 near 760) |
+
+The rule did what its formula says, both ways. At a half-life of 36 targets (2,160 s), the hour off ran about 906 s
+behind schedule: 2^(-906/2160) = 0.75, and 0.75 was measured. The first hour back ran about 1,547 s ahead:
+2^(1547/2160) = 1.64, and 1.64 was measured. In the second hour back the difficulty settled about 15% above where it
+stood before, with blocks at 61.6 s: the network's work was that much higher after the step, which is no overshoot.
+The longest gap in the three hours was 353 s; nothing stalled.

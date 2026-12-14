@@ -128,7 +128,8 @@ fn serve(dir: &str, at: &str, node: &str, fee: u64) -> io::Result<()> {
     println!("{} channels pay this hub and it pays in {}; the fee is {}", hub.ins.len(), hub.outs.len(), coins(fee));
     // The chain as the hub saw it a little before the end it last followed, if it kept that: it reads on from
     // there. A hold not watched then was made after that end, so nothing was paid to it below.
-    let kept = std::fs::read(dir.join("chain")).ok().and_then(|sealed| wallet::stored(&seed, &sealed));
+    let kept =
+        std::fs::read(dir.join("chain")).ok().and_then(|sealed| wallet::stored(&wallet::store_key(&seed), &sealed));
     let kept = kept.and_then(|view| Ledger::decode(Viewer::new(&[0; 32], 0), &view));
     let mut chain = kept.unwrap_or_else(|| Ledger::new(Viewer::new(&[0; 32], 0)));
     // What comes back to the hub: at its bonds' owners, and where payers pay it.
@@ -188,7 +189,7 @@ fn look(shared: &Shared) -> io::Result<()> {
             let mut waiting = held(&shared.settling);
             let due = waiting.take_if(|(at, _)| *at + SETTLED as u64 <= chain.end.height).map(|(_, view)| view);
             if let Some(view) = settled.or(due) {
-                super::save(&shared.seed, &shared.dir.join("chain"), &view)?;
+                super::save(&wallet::store_key(&shared.seed), &shared.dir.join("chain"), &view)?;
                 *waiting = None;
             }
             waiting.get_or_insert_with(|| (chain.end.height, chain.encode()));
@@ -567,8 +568,21 @@ fn signed(
     let (anchor, reveal, proof, nullifiers, outputs) = ([0; 64], [0; 32], vec![], vec![], vec![]);
     let t_inputs = from.iter().map(input).collect();
     let version = tx::VERSION;
-    let mut tx =
-        Tx { version, anchor, not_before: height, reveal, nullifiers, outputs, t_inputs, t_outputs, fee, proof, relay };
+    let mut tx = Tx {
+        version,
+        anchor,
+        not_before: height,
+        reveal,
+        pool: 0,
+        nullifiers,
+        outputs,
+        moves: vec![],
+        t_inputs,
+        t_outputs,
+        fee,
+        proof,
+        relay,
+    };
     let id = tx.id();
     for input in &mut tx.t_inputs {
         input.signature = keys::t_sign(keys, &id, *random()?);
@@ -651,31 +665,33 @@ fn open(hub: &str, channel: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The index of the next public address the wallet has never shown: each channel a hub opens to it goes to its
-/// own, so no two channels are linked by address.
-fn fresh(ledger: &Ledger) -> Option<u32> {
-    u32::try_from(ledger.t_addrs.len()).ok().filter(|index| *index < super::ADDRESSES + super::FRESH)
+/// The index of the next public address the wallet has never shown, past the `issued` that `wallet rpc` gave out
+/// on the same store too: each channel a hub opens to it goes to its own, so no two channels, and no channel and
+/// a depositor, are linked by address (audit #96).
+fn fresh(ledger: &Ledger, issued: usize) -> Option<u32> {
+    u32::try_from(ledger.t_addrs.len().max(issued)).ok().filter(|index| *index < super::ADDRESSES + super::FRESH)
 }
 
 /// Asks the hub at `hub` for a channel of `amount` to a fresh public address of this wallet's and writes it to
 /// `file`. The store keeps the address watched, so what the channel pays is found.
 fn want(store: &Path, hub: &str, node: &str, amount: u64, file: &str) -> io::Result<()> {
     let seed = seed()?;
-    let (mut ledger, ..) = chain(&seed, store, node, &[])?;
-    let index = fresh(&ledger);
+    let reader = super::Reader::new(&seed, store);
+    let (mut ledger, ..) = chain(&reader, store, node, &[])?;
+    let issued = std::fs::read_to_string(super::rpc::beside(store, "issued")).ok().and_then(|n| n.trim().parse().ok());
+    let index = fresh(&ledger, issued.unwrap_or(0));
     let index = index.ok_or_else(|| Error::other("the wallet's fresh public addresses are used up"))?;
     let receiver = keys::t_address(&keys::transparent(&seed, index));
     ledger.t_addrs.push(receiver);
-    super::save(&seed, store, &ledger.encode())?;
+    super::save(&reader.key, store, &ledger.encode())?;
     let (home, fee) = match Link::to(hub)?.ask(&Message::Want(receiver, amount))? {
         // No more than a channel's fee could ever be: the hub sets the charge, the one who pays it checks it.
         Message::Charge(home, fee) if fee <= 16 * tx::fee_floor(2) => (home, fee),
         other => return Err(Error::other(format!("the hub opens no channel: {}", why(&other)))),
     };
     println!("the channel's fee, {}, is paid first, to the hub's bond", coins(fee));
-    let charge = format!("{file}.charge");
-    std::fs::write(&charge, wallet::t_text(&home))?;
-    let paid = super::send("unshield", &[&charge, &coins(fee)], &seed, store, chain(&seed, store, node, &[])?)?;
+    let followed = chain(&reader, store, node, &[])?;
+    let paid = super::send("unshield", &[&wallet::t_text(&home), &coins(fee)], &seed, &reader, store, followed)?;
     println!("waiting for it to be mined, for the hub to open the channel");
     for _ in 0..super::LOOKS {
         std::thread::sleep(std::time::Duration::from_secs(10));
@@ -717,7 +733,7 @@ fn receive(store: &Path, hub: &str, node: &str, [channel, payment, amount, invoi
             break offer;
         }
     };
-    let (ledger, ..) = chain(&seed, store, node, &[])?;
+    let (ledger, ..) = chain(&super::Reader::new(&seed, store), store, node, &[])?;
     let height = ledger.end.height;
     let held = offer.held.iter().copied().find(|held| held.lock == lock(&secret) && held.amount >= amount);
     let held = held.filter(|held| held.height >= height + LEAST && offer.total == total && offer.good(&channel));
@@ -813,7 +829,7 @@ fn pay(store: &Path, hub: &str, node: &str, [channel, payment, invoice]: &[&str;
     if fee > dearest(amount) {
         return Err(Error::other(format!("the hub asks a fee of {}: too much, not paid", coins(fee))));
     }
-    let height = chain(&seed, store, node, &[])?.0.end.height;
+    let height = chain(&super::Reader::new(&seed, store), store, node, &[])?.0.end.height;
     let held =
         Held { amount: amount.checked_add(fee).ok_or(ErrorKind::InvalidInput)?, lock: key, height: height + HOLD };
     if held.height >= channel.height {
@@ -1001,7 +1017,8 @@ mod tests {
         let receiver = keys::t_address(&keys::transparent(seed, 5));
         let mut chain = Ledger::new(Viewer::new(seed, 0));
         chain.end.height = height;
-        let bond = wallet::Bond { at: ([1; 64], 0), name: [7; 32], owner, until: 100, value: 200, channel: false };
+        let bond =
+            wallet::Bond { at: ([1; 64], 0), name: [7; 32], owner, until: 100, value: 200, channel: false, term: 100 };
         chain.relays.push(bond);
         chain.t_addrs = vec![owner, receiver];
         (chain, owner, receiver)
@@ -1033,7 +1050,8 @@ mod tests {
         let key = *keys::transparent(&seed, wallet::BONDS.start).ml_dsa.verification_key.as_ref();
         let other = keys::t_other(&keys::transparent(&seed, wallet::BONDS.start));
         let channel = Channel { tx: [5; 64], index: 0, value: 90, key, other, receiver, height: 100, home: owner };
-        let open = wallet::Bond { at: ([5; 64], 0), name: [7; 32], owner, until: 100, value: 90, channel: true };
+        let open =
+            wallet::Bond { at: ([5; 64], 0), name: [7; 32], owner, until: 100, value: 90, channel: true, term: 100 };
         chain.relays.push(open);
         assert!(unclosed(&chain, [&channel].into_iter()).is_empty(), "before its height the receiver may close it");
         chain.end.height = 100;
@@ -1064,11 +1082,11 @@ mod tests {
     fn relay_design_7_each_channel_goes_to_a_fresh_address() {
         let (mut chain, ..) = bonded(&[3; 32], 50);
         chain.t_addrs = vec![[0; keys::T_ADDR]; 4];
-        assert_eq!(fresh(&chain), Some(4), "past the addresses the wallet shows");
+        assert_eq!(fresh(&chain, 0), Some(4), "past the addresses the wallet shows");
         chain.t_addrs.push([1; keys::T_ADDR]);
-        assert_eq!(fresh(&chain), Some(5), "never one given before");
+        assert_eq!(fresh(&chain, 0), Some(5), "never one given before");
         chain.t_addrs.resize((super::super::ADDRESSES + super::super::FRESH) as usize, [2; keys::T_ADDR]);
-        assert_eq!(fresh(&chain), None, "used up: refused, not one given twice");
+        assert_eq!(fresh(&chain, 0), None, "used up: refused, not one given twice");
     }
 
     #[test]

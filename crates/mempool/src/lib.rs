@@ -152,19 +152,34 @@ impl Mempool {
         self.txs.get(&tx.id()).is_some_and(|held| held.tx.proof == tx.proof && held.t_in == t_in)
     }
 
+    /// Whether it holds `pruned`, a payment a merged block carries with its proof's hash, with the proof that hash is
+    /// of: a proof checked when it came, which the block's merge must agree with.
+    #[must_use]
+    pub fn proves(&self, pruned: &Tx) -> bool {
+        let light = |held: &Held| held.tx.proof_hash()[..] == pruned.proof[..];
+        pruned.pruned() && self.txs.get(&pruned.id()).is_some_and(light)
+    }
+
     /// Transactions for the next block, the best paying per byte first, in at most `room` bytes of block and
     /// `proofs` bytes of proofs beside it and `transparent` bytes of transparent parts (`tx::BLOCK`, `tx::PROOFS`,
-    /// `tx::TRANSPARENT`, less what a merge carried beside them takes).
+    /// `tx::TRANSPARENT`, less what a merge carried beside them takes), those that move no note in
+    /// `tx::UNMOVED` and their proofs in `tx::UNMOVED_PROOFS`.
     #[must_use]
     pub fn template(&self, mut room: usize, mut proofs: usize, mut transparent: usize) -> Vec<&Tx> {
         let mut best: Vec<&Held> = self.txs.values().collect();
         best.sort_by(|a, b| b.rate(a));
+        let (mut unmoved, mut unmoved_proofs) = (tx::UNMOVED, tx::UNMOVED_PROOFS);
         let fits = |held: &&Held| {
             let (beside, t) = (held.tx.beside(), held.tx.transparent());
             let size = 4 + held.size - beside;
-            let fits = size <= room && beside <= proofs && t <= transparent;
+            let moving = !held.tx.moves.is_empty();
+            let kept = moving || size <= unmoved && beside <= unmoved_proofs;
+            let fits = size <= room && beside <= proofs && t <= transparent && kept;
             if fits {
                 (room, proofs, transparent) = (room - size, proofs - beside, transparent - t);
+                if !moving {
+                    (unmoved, unmoved_proofs) = (unmoved - size, unmoved_proofs - beside);
+                }
             }
             fits
         };
@@ -215,11 +230,7 @@ mod tests {
     fn apply(state: &mut State, txs: Vec<Tx>) {
         let height = state.height();
         let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
-        let coinbase = coinbase::pay(
-            height,
-            &[(keys::address(&[9; 32], 0), (money::reward(height) - money::relay_share(height, 0)) + fees)],
-            [1; 32],
-        );
+        let coinbase = coinbase::pay(height, &[(keys::address(&[9; 32], 0), money::reward(height) + fees)], [1; 32]);
         let header = chain::Header {
             aux: vec![],
             version: state::VERSION,
@@ -231,7 +242,7 @@ mod tests {
             txs: [0; 64],
             nonce: 0,
         };
-        let mut b = Block { header, coinbase, reports: vec![], txs, merge: vec![] };
+        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![] };
         b.header.txs = b.txs_root();
         state.apply(&b, &[0; 32], b.header.time, |_| true).unwrap();
     }
@@ -245,6 +256,8 @@ mod tests {
             anchor: state.tree().root(),
             not_before: 0,
             reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers: vec![[n; 64], [n + 100; 64]],
             outputs: vec![send(&note(n), &to, [3; 32]), send(&note(n + 100), &to, [3; 32])],
             t_inputs: vec![],
@@ -274,6 +287,8 @@ mod tests {
         assert_eq!(add(&mut pool, &state, &tx), Ok(()));
         assert!(pool.holds(&tx, 0), "its proof was checked under no transparent input");
         assert!(!pool.holds(&tx, 1), "the same proof under another t_in is checked again");
+        let pruned = Tx::decode(&tx.light()).unwrap();
+        assert!(pool.proves(&pruned) && !pool.proves(&tx), "a merged block's payment, its proof here");
         assert_eq!(add(&mut pool, &state, &tx), Err(Refused::Clash));
         let mut again = spend(&state, 1, 2 * STEP);
         again.nullifiers[1] = [50; 64];

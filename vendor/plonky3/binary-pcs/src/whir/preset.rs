@@ -129,7 +129,9 @@ pub mod keccak320 {
         fn word(&mut self) -> u64 {
             use rand::TryRng;
             if self.at == self.block.len() {
-                rand::rngs::SysRng.try_fill_bytes(&mut self.block).expect("the operating system gives randomness");
+                rand::rngs::SysRng
+                    .try_fill_bytes(&mut self.block)
+                    .expect("the operating system gives randomness");
                 self.at = 0;
             }
             let word = &mut self.block[self.at..self.at + 8];
@@ -169,8 +171,53 @@ pub mod keccak320 {
         type Seed = [u8; 0];
 
         fn from_seed(_: [u8; 0]) -> Self {
-            OsWords { block: alloc::vec![0; 1 << 16], at: 1 << 16 }
+            OsWords {
+                block: alloc::vec![0; 1 << 16],
+                at: 1 << 16,
+            }
         }
+    }
+
+    /// Merkle commitment with no salt, a merge's own at every level (protocol 15): a merge's trace is a function
+    /// of public values and the payments' proofs, so salting its leaves hides nothing, and its salts held most
+    /// of a gigabyte for every eight rows of a million.
+    pub type PlainMmcs = p3_merkle_tree::MerkleTreeMmcs<
+        Val,
+        u64,
+        SerializingHasher<Sponge>,
+        CompressionFunctionFromHasher<Sponge, 2, 8>,
+        2,
+        8,
+    >;
+
+    /// What the prover keeps between committing and opening, under the plain tree.
+    pub type PlainProverData = BooleanWhirData<Val, Challenge, PlainMmcs>;
+
+    /// One opening proof for every claim, under the plain tree.
+    pub type PlainOpeningProof = BooleanWhirDeferredProof<Val, Challenge, PlainMmcs>;
+
+    /// The bit commitment under the plain tree.
+    pub type PlainCommitment = BitCommitment<Val, Challenge, PlainMmcs, Challenger>;
+
+    /// The bit commitment under the plain tree for `2^num_variables` bits, one opening batching `claims`
+    /// weighted claims.
+    ///
+    /// # Errors
+    ///
+    /// As `BitCommitment::new`.
+    pub fn plain_commitment(
+        num_variables: usize,
+        params: &CommitmentParams,
+        claims: usize,
+    ) -> Result<PlainCommitment, CommitmentError> {
+        let sponge = Sponge::new(KeccakF {});
+        PlainCommitment::new(num_variables, params, claims, |cap_height| {
+            PlainMmcs::new(
+                SerializingHasher::new(sponge),
+                CompressionFunctionFromHasher::new(sponge),
+                cap_height,
+            )
+        })
     }
 
     /// The Fiat-Shamir sponge: SHAKE256 with 512-bit outputs.

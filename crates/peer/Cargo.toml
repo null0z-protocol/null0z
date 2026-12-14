@@ -17,6 +17,7 @@ public-test-network = []
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }
 circuit = { version = "0.1.0", path = "../circuit", optional = true }
+coinbase = { version = "0.1.0", path = "../coinbase" }
 forks = { version = "0.1.0", path = "../forks" }
 hash = { version = "0.1.0", path = "../hash" }
 # A relay's name from its key, for which relays may share a path (`apart`); already under `tx`.
@@ -26,6 +27,7 @@ route = { version = "0.1.0", path = "../route" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]
+keys = { path = "../keys" }
 coinbase = { path = "../coinbase" }
 money = { path = "../money" }
 note = { path = "../note" }

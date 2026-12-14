@@ -18,6 +18,12 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::LazyLock;
 use tx::{Paid, Tx};
 
+/// The code rate of a merge's own proofs, as the log of its inverse: a quarter (protocol 15; a sixteenth before,
+/// the payment's). Measured at 256 bits: a merge of four in 12.6 GB and 58 s, 1,029 kB, against 22.5 GB, 87 s and
+/// 714 kB at a sixteenth; soundness is the same opening term at both. A merge is a small part of a block's proof
+/// room, so the bytes count for less than how many machines can merge.
+const MERGE_RATE: usize = 2;
+
 /// The instances a merge is dealt over, as a power of two (`docs/recursion.md`: measured at 2^8 to 2^10).
 const LOG_BLOCK: usize = 9;
 
@@ -25,6 +31,8 @@ const LOG_BLOCK: usize = 9;
 /// shapes of merge. Seconds to make, so made once.
 pub struct Merger {
     config: FlockConfig,
+    /// The settings of the merge's own proofs: the payment's at `MERGE_RATE`.
+    merge: FlockConfig,
     /// A payment's circuit, padded as its proof hides it.
     payment: Circuit,
     /// Every payment's links, the public words unpinned, and how many words it pins.
@@ -77,9 +85,11 @@ impl Merger {
         let (circuit, (config, log_bits)) = (payment::signed::<N>(), hiding());
         let (payment, (links, pins)) = (circuit.padded(log_bits), shape::<N>(&circuit, log_bits));
         let first = Level::new(&config, &Batch::new(&payment, 0).ok()?, &links, true, 2, LOG_BLOCK)?;
-        let second = Level::new(&config, &first.batch(), &first.unpinned, false, 2, LOG_BLOCK)?;
-        let (_, above) = Verifier::of(&config, &second.batch(), &second.unpinned, false)?;
-        Some(Self { config, payment, links, pins, levels: [first, second], above })
+        let mut merge = config;
+        merge.pcs.log_inv_rate = MERGE_RATE;
+        let second = Level::new(&merge, &first.batch(), &first.unpinned, false, 2, LOG_BLOCK)?;
+        let (_, above) = Verifier::of(&merge, &second.batch(), &second.unpinned, false)?;
+        Some(Self { config, merge, payment, links, pins, levels: [first, second], above })
     }
 
     /// The level that merges `payments` payments to one: the first for two, the second for more.
@@ -122,7 +132,7 @@ impl Merger {
             let other = if twins(left, right) { None } else { Some(self.merged(right)?) };
             return self.above(txs.len(), self.merged(left)?, other);
         };
-        Some((level.prove(&self.config, &taken).ok()?.0, under))
+        Some((level.prove(&self.merge, &taken).ok()?.0, under))
     }
 
     /// The merge of two merges, of `leaves` payments together, from their proofs and what they merge; with no
@@ -131,7 +141,7 @@ impl Merger {
         let (shape, below) = (1 + usize::from(leaves > 4), self.level(leaves / 2));
         let read = |(proof, under): Whole| {
             let pins = tree::pins(&self.shapes()?, &under, &mut vec![Default::default(); 3])?;
-            let taken = Taken::wired(&self.config, &below.batch(), &below.unpinned.pinned(&pins), &proof)?;
+            let taken = Taken::wired(&self.merge, &below.batch(), &below.unpinned.pinned(&pins), &proof)?;
             let carried = Carried::of(&below.unpinned, taken.settling.clone())?;
             Some((taken, Under::Node(shape, under, carried)))
         };
@@ -141,7 +151,7 @@ impl Merger {
             None => first.clone(),
         };
         let (taken, under): (Vec<Taken>, Vec<Under>) = [first, second].into_iter().unzip();
-        Some((self.level(leaves).prove(&self.config, &taken).ok()?.0, under))
+        Some((self.level(leaves).prove(&self.merge, &taken).ok()?.0, under))
     }
 
     /// A part of a merge, for many machines to make one together: the merge of `txs`, a power of two of a
@@ -209,7 +219,7 @@ impl Merger {
         let links = level.unpinned.pinned(&pins);
         carried.next().is_none()
             && tree::holds(&shapes, &claims, &merged.folds, &mut sponge())
-            && verify_wired(&self.config, &level.batch(), &public, &links, &merged.proof, &mut sponge()).is_ok()
+            && verify_wired(&self.merge, &level.batch(), &public, &links, &merged.proof, &mut sponge()).is_ok()
     }
 }
 

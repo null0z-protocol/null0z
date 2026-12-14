@@ -4,7 +4,8 @@
 //! mines, started beside the wallet with its log in a window of its own.
 //!
 //! `start [folder [port [role]]]`. All it keeps is in the folder, `data` unless one is named, and a node listens
-//! on the port, 18444 unless one is named, so two networks' programs run side by side. The role, for the
+//! on the port, 18444 unless one is named (the next free one if another program holds it), so two networks'
+//! programs run side by side. The role, for the
 //! shortcuts from before, runs one thing alone: `wallet` (the list, reading the chain from the first node in
 //! `peers`), `miner` (a node that mines, in this window) or `node` (a node that does not mine, a relay if `relay`
 //! names its place). The folder holds `words` (the 24 words sealed under the passphrase; a file from before holds
@@ -12,7 +13,7 @@
 //! computers' nodes, one a line), and the settings Run a node writes: `run` (`off`, `node` or `miner`; a folder
 //! from before with words and no `run` ran a node that mined, and still does), `rewards` (where mining pays, if
 //! not `address`), `threads`, `fast`, `relay` and `listed`; and `port`, the port it last listened on, which tells
-//! the desktop app where this computer's node is.
+//! the desktop app where this computer's node is; `lock`, held while it runs, so one copy at a time uses the folder.
 
 mod first;
 mod run;
@@ -55,8 +56,17 @@ fn started(args: &[String]) -> io::Result<()> {
         return Err(Error::other(word("error.role")));
     }
     made_private(data)?;
-    fs::write(data.join("port"), port)?;
-    let mut home = Home { data: data.to_owned(), port: port.to_owned(), passphrase: None, node: None };
+    // One copy a folder: a second would run a second node on the first one's chain and store. The lock is the
+    // operating system's, so it ends with the program however that ends.
+    let lock = fs::File::create(data.join("lock"))?;
+    if let Err(fs::TryLockError::WouldBlock) = lock.try_lock() {
+        return Err(Error::other(said("error.twice", &[("folder", &data.display().to_string())])));
+    }
+    // Another program, or a copy of this one in another folder, may hold the port: the node takes the next free one, and
+    // `port` says which, so the wallet and the desktop app follow it.
+    let port = if role == "wallet" { port.to_owned() } else { free(port) };
+    fs::write(data.join("port"), &port)?;
+    let mut home = Home { data: data.to_owned(), port, passphrase: None, node: None };
     match role {
         "node" => return home.node(false)?.status().map(drop),
         "miner" => {
@@ -91,6 +101,21 @@ fn started(args: &[String]) -> io::Result<()> {
     }
     home.stop()?;
     shown
+}
+
+/// `port`, or the next one no program on this computer holds, said in one line if it moved. A port that is not
+/// a number is left for the node to refuse.
+fn free(port: &str) -> String {
+    let Ok(first) = port.parse::<u16>() else { return port.to_owned() };
+    let open = |port: &u16| std::net::TcpListener::bind((std::net::Ipv4Addr::UNSPECIFIED, *port)).is_ok();
+    match (first..=first.saturating_add(100)).find(open) {
+        Some(found) if found != first => {
+            let (portno, newport) = (first.to_string(), found.to_string());
+            println!("{}", said("node.moved", &[("portno", &portno), ("newport", &newport)]));
+            newport
+        }
+        _ => port.to_owned(),
+    }
 }
 
 /// The folder everything is kept in, the port its node listens on, the passphrase once typed (for as long as the
@@ -197,6 +222,26 @@ impl Home {
         self.sending(command, rest, "", false)
     }
 
+    /// Moves the wallet's due notes now and every `MOVES` while the program runs, on a thread of its own, once the
+    /// words can be read: a miner that never pays keeps its balance as the pools age (spec: "The pool schedule").
+    /// Started once; what it says and any failure stay quiet, and the next turn tries again.
+    fn keep_moving(&self) {
+        let Ok(text) = fs::read_to_string(self.file("words")) else { return };
+        let given = match &self.passphrase {
+            _ if !sealed(&text) => text,
+            Some(passphrase) => format!("{passphrase}\n{text}"),
+            None => return,
+        };
+        let (Ok(node_at), false) = (self.node_at(), MOVING.swap(true, Relaxed)) else { return };
+        let store = self.file("store").display().to_string();
+        std::thread::spawn(move || {
+            loop {
+                _ = wallet(&["move", &store, &node_at], Some(given.clone()));
+                sleep(MOVES);
+            }
+        });
+    }
+
     /// `chain` for a command that sends: with `direct` to the node itself, unhidden by relays, and with a memo as
     /// the line after the words, never among the arguments, which any program can list.
     fn sending(&mut self, command: &str, rest: &[&str], memo: &str, direct: bool) -> io::Result<String> {
@@ -293,6 +338,7 @@ fn menu(home: &mut Home, node: bool) -> io::Result<()> {
         Ok(reads) => println!("{}: {reads}", word("settings.reads")),
         Err(missing) => println!("{missing}"),
     }
+    home.keep_moving();
     let mut show = true;
     loop {
         let plain = fs::read_to_string(home.file("words")).is_ok_and(|text| !sealed(&text));
@@ -306,7 +352,7 @@ fn menu(home: &mut Home, node: bool) -> io::Result<()> {
         ]
         .into();
         if node {
-            choices.push(("key.node", said("menu.node", &[("state", state)])));
+            choices.push(("key.node", said("menu.node", &[("state", &state)])));
         }
         if plain {
             choices.push(("key.lock", word("menu.lock").to_owned()));
@@ -329,6 +375,7 @@ fn menu(home: &mut Home, node: bool) -> io::Result<()> {
             "key.lock" => lock(home),
             _ => Ok(help(&choices, &topic)),
         };
+        home.keep_moving();
         match shown {
             Ok(text) => println!("{}", text.trim_end()),
             Err(error) if left(&error) == Some(&Leave::Back) => show = true,
@@ -436,6 +483,8 @@ fn relayed(home: &mut Home, command: &str, rest: &[&str], memo: &str) -> io::Res
             picked(word("failed.title"), &[("key.direct", word("failed.direct").to_owned())], true)?;
             proving(|| home.sending(command, rest, memo, true))
         }
+        // The wallet's own words are for programs; the person reads one plain line.
+        Err(e) if e.to_string().contains("relay:") => Err(Error::other(word("failed.refused"))),
         sent => sent,
     }
 }
@@ -530,6 +579,8 @@ fn made_private(data: &Path) -> io::Result<()> {
 
 /// What the wallet program prints for these arguments, given `input` to read if it needs the words.
 fn wallet(args: &[&str], input: Option<String>) -> io::Result<String> {
+    // One at a time: the moving thread's and the list's would both write the store.
+    let _one = WALLET.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     let piped = if input.is_some() { Stdio::piped() } else { Stdio::null() };
     let mut child = beside("wallet")?.args(args).stdin(piped).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     if let (Some(input), Some(mut to)) = (input, child.stdin.take()) {
@@ -594,6 +645,12 @@ fn proving(pay: impl FnOnce() -> io::Result<String>) -> io::Result<String> {
 
 /// The cells of the bar, full after ten seconds.
 const CELLS: usize = 20;
+/// How often the wallet's due notes are moved while the program runs: a few blocks, well inside a pool's span.
+const MOVES: Duration = Duration::from_secs(600);
+/// Whether the thread that moves due notes is running.
+static MOVING: AtomicBool = AtomicBool::new(false);
+/// Held while a wallet program runs.
+static WALLET: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 /// The coin's name in letters, a line each: `null` and then `0z`, which is drawn in the coin's colour.
 #[rustfmt::skip]

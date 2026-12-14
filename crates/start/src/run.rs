@@ -3,7 +3,7 @@
 //! with nothing to say they were there (`threads`, `fast`, `relay`, `listed`) are choices in its list; they stay
 //! files, so a folder from before keeps its settings. A change to a running node restarts it.
 
-use crate::words::{Choice, Leave, answers, asked, left, picked, said, word};
+use crate::words::{Choice, Leave, answers, asked, left, list, picked, said, word};
 use crate::{Home, wallet};
 use std::fs;
 use std::io;
@@ -17,9 +17,6 @@ pub const BELOW: u32 = 0x4000;
 pub const APART: u32 = 0x10;
 /// How long the node is given to start listening.
 pub const START: Duration = Duration::from_secs(2);
-/// Whether the chain takes mining rewards at a public address: from protocol 15, so not on this branch.
-const PUBLIC_REWARDS: bool = false;
-
 /// What Run a node says this computer does.
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Run {
@@ -43,13 +40,33 @@ pub fn running(home: &Home) -> Run {
     }
 }
 
-/// What Run a node says, in words.
-pub fn state(home: &Home) -> &'static str {
+/// What Run a node says, in words; for a miner, the time a block takes it alone, which its node writes each minute.
+pub fn state(home: &Home) -> String {
     match running(home) {
-        Run::Off => word("state.off"),
-        Run::Node => word("run.state.node"),
-        Run::Miner => word("run.state.miner"),
+        Run::Off => word("state.off").to_owned(),
+        Run::Node => word("run.state.node").to_owned(),
+        Run::Miner => {
+            let alone = fs::read_to_string(home.file("chain").join("alone")).ok().and_then(|s| s.trim().parse().ok());
+            match alone {
+                Some(seconds) => said("run.state.mining", &[("time", &took(seconds))]),
+                None => word("run.state.miner").to_owned(),
+            }
+        }
     }
+}
+
+/// Seconds as a person reads them: minutes up to two hours, hours up to two days, then days.
+fn took(seconds: u64) -> String {
+    let (name, n) = if seconds < 120 {
+        ("time.seconds", seconds)
+    } else if seconds < 7_200 {
+        ("time.minutes", seconds / 60)
+    } else if seconds < 172_800 {
+        ("time.hours", seconds / 3_600)
+    } else {
+        ("time.days", seconds / 86_400)
+    };
+    said(name, &[("n", &n.to_string())])
 }
 
 /// The mining threads the file `threads` asks for, if it holds a number.
@@ -128,21 +145,19 @@ fn turned_on(home: &mut Home) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Where mining rewards go: this wallet's private address, the default, or its public one where the chain takes
-/// that.
+/// Where mining rewards go: this wallet's private address, what an empty answer picks, or its public one.
 fn rewards(home: &mut Home) -> io::Result<()> {
-    let private = ("key.private", word("first.rewards.private.text").to_owned());
-    if !PUBLIC_REWARDS {
-        println!("{}: {}", word("settings.rewards"), private.1);
-        return Ok(());
-    }
-    let choices = [private, ("key.public", word("first.rewards.public.text").to_owned())];
-    match picked(word("settings.rewards"), &choices, true)? {
-        ("key.public", _) => {
-            fs::write(home.file("rewards"), wallet(&["public-address", "0"], Some(home.given()?))?.trim())
-        }
-        _ => fs::remove_file(home.file("rewards"))
-            .or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) }),
+    let choices = [
+        ("key.private", word("first.rewards.private.text").to_owned()),
+        ("key.public", word("first.rewards.public.text").to_owned()),
+    ];
+    list(word("settings.rewards"), &choices);
+    let typed = asked(&format!("\n{}> ", word("rewards.enter")))?.trim().to_lowercase();
+    if !typed.is_empty() && word("key.public").starts_with(&typed) {
+        fs::write(home.file("rewards"), wallet(&["public-address", "0"], Some(home.given()?))?.trim())
+    } else {
+        fs::remove_file(home.file("rewards"))
+            .or_else(|e| if e.kind() == io::ErrorKind::NotFound { Ok(()) } else { Err(e) })
     }
 }
 

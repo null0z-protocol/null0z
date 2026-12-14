@@ -53,7 +53,7 @@ pub fn prove_wired(
     public.bind(batch, challenger)?;
 
     // Then the commitment, so every challenge depends on the witness.
-    let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, 1)?;
+    let pcs = keccak320::plain_commitment(batch.log_n(), &config.pcs, 1)?;
     // The words move into the commitment, which hands them back to the PIOP.
     let (commitment, data) = pcs.commit(witness.take_z(), challenger)?;
 

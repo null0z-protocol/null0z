@@ -33,8 +33,8 @@ pub struct Channel {
     pub ml_dsa: [u8; T_KEY],
     /// The payer's SLH-DSA key, made for this channel.
     pub slh_dsa: [u8; 64],
-    /// What the payer's owner tags hold of the enroll secret.
-    pub enroll_cm: Digest,
+    /// What the payer's owner tags hold of the enroll secret and the move key (`keys::owner_tag_of`).
+    pub beside: [Digest; 2],
     /// `nk_cm` of the receiver's `nk`, made for this channel.
     pub nk_cm: Digest,
     /// The note's second owner tag ([`owner2`]).
@@ -63,14 +63,15 @@ pub struct Payment {
 
 /// The owner tag of a channel's note: the payer's keys with the receiver's `nk_cm`.
 #[must_use]
-pub fn owner(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, enroll_cm: &Digest) -> Digest {
-    keys::owner_tag_of(ml_dsa, slh_dsa, nk_cm, enroll_cm, 0)
+pub fn owner(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, beside: &[Digest; 2]) -> Digest {
+    keys::owner_tag_of(ml_dsa, slh_dsa, nk_cm, beside, 0)
 }
 
-/// The second owner tag of a channel's note: the payer's keys and `keys::enroll2` with the receiver's `keys::nk2`.
+/// The second owner tag of a channel's note: the payer's keys, `keys::enroll2` and the move key's second with the
+/// receiver's `keys::nk2`.
 #[must_use]
-pub fn owner2(ml_dsa: &[u8; T_KEY], slh_dsa: &[u8; 64], nk2: Digest, enroll2: Digest) -> Digest {
-    keys::owner2(ml_dsa, slh_dsa, &[nk2, enroll2], 0)
+pub fn owner2(ml_dsa: &[u8; T_KEY], slh_dsa: &[u8; 64], nk2: Digest, [enroll2, move2]: [Digest; 2]) -> Digest {
+    keys::owner2(ml_dsa, slh_dsa, &[nk2, enroll2, move2], 0)
 }
 
 /// The lock of a channel's note that goes back to `refund` at `height`.
@@ -94,7 +95,8 @@ pub fn dummy(nk: &Digest, of: &Note) -> Digest {
 
 impl Channel {
     /// The channel `output` opens, read with the receiver's `view` key: `None` unless it pays this channel's tags,
-    /// `enroll` being the payer's `keys::enroll_cm` and `keys::enroll2`, a note under a channel's lock. Its value, its
+    /// `held` being the payer's `keys::enroll_cm` and move key's first, then their seconds, a note under a channel's
+    /// lock. Its value, its
     /// height and its depth in the chain are the caller's to judge.
     #[must_use]
     pub fn opened(
@@ -102,13 +104,13 @@ impl Channel {
         view: &keys::View,
         ml_dsa: [u8; T_KEY],
         slh_dsa: [u8; 64],
-        [enroll_cm, enroll2]: [Digest; 2],
+        [beside, seconds]: [[Digest; 2]; 2],
         nk: &Digest,
     ) -> Option<Channel> {
-        let (nk_cm, owner2) = (keys::nk_cm(nk), owner2(&ml_dsa, &slh_dsa, keys::nk2(nk), enroll2));
-        let (note, r) = note::receive(output, view, &owner(&ml_dsa, &slh_dsa, &nk_cm, &enroll_cm), &owner2)?;
+        let (nk_cm, owner2) = (keys::nk_cm(nk), owner2(&ml_dsa, &slh_dsa, keys::nk2(nk), seconds));
+        let (note, r) = note::receive(output, view, &owner(&ml_dsa, &slh_dsa, &nk_cm, &beside), &owner2)?;
         let locked = note.lock.as_ref().is_some_and(|held| *held == lock(held.height, held.refund));
-        let channel = Channel { ml_dsa, slh_dsa, enroll_cm, nk_cm, owner2, dummy: dummy(nk, &note), note, r };
+        let channel = Channel { ml_dsa, slh_dsa, beside, nk_cm, owner2, dummy: dummy(nk, &note), note, r };
         (locked && channel.note.value > 0).then_some(channel)
     }
 
@@ -119,6 +121,8 @@ impl Channel {
             anchor,
             not_before: 0,
             reveal: SECRET,
+            pool: 0,
+            moves: vec![],
             nullifiers: vec![note::nullifier(&self.note, &[0; 64], &self.r), self.dummy],
             outputs: outputs.into(),
             t_inputs: vec![],
@@ -172,7 +176,7 @@ impl Channel {
     ) -> Option<(u64, Tx, spend::Witness)> {
         let (note, r) = note::receive(&payment.outputs[0], view, &to.owner, &to.owner2)?;
         let (inner, inner2) = (note::inner(&to.owner, &r, None), note::inner2(&to.owner2, &r, None));
-        let (total, tag) = (note.value, owner(&self.ml_dsa, &self.slh_dsa, &self.nk_cm, &self.enroll_cm));
+        let (total, tag) = (note.value, owner(&self.ml_dsa, &self.slh_dsa, &self.nk_cm, &self.beside));
         let tx = self.close(payment.anchor, payment.outputs);
         let input = |note: &Note, r: &Digest, position, path| spend::Input {
             note: note.clone(),
@@ -185,7 +189,7 @@ impl Channel {
         let witness = spend::Witness {
             ml_dsa: self.ml_dsa,
             slh_dsa: self.slh_dsa,
-            enroll_cm: self.enroll_cm,
+            beside: self.beside,
             nk: nk.clone(),
             signature: payment.signature,
             inputs: vec![
@@ -239,7 +243,8 @@ mod tests {
     /// A channel of `VALUE` opened in a fresh tree: as the receiver reads it, with its anchor and path.
     fn open() -> (Channel, Digest, [Digest; DEPTH]) {
         let keys = keys::spend(&CHANNEL);
-        let ((ml_dsa, slh_dsa), enroll) = (keys::public(&keys), [keys::enroll_cm(&keys), keys::enroll2(&keys)]);
+        let ((ml_dsa, slh_dsa), [move_cm, move2]) = (keys::public(&keys), keys::moving(&CHANNEL));
+        let enroll = [[keys::enroll_cm(&keys), move_cm], [keys::enroll2(&keys), move2]];
         let nk = keys::nk(&RECEIVER);
         let to = Address {
             kem: keys::view(&RECEIVER, 7).public_key().clone(),
@@ -337,11 +342,11 @@ mod tests {
                 path,
                 index: 0,
             };
-            let tag = owner(&channel.ml_dsa, &channel.slh_dsa, &channel.nk_cm, &channel.enroll_cm);
+            let tag = owner(&channel.ml_dsa, &channel.slh_dsa, &channel.nk_cm, &channel.beside);
             let witness = spend::Witness {
                 ml_dsa,
                 slh_dsa,
-                enroll_cm: keys::enroll_cm(&keys),
+                beside: [keys::enroll_cm(&keys), keys::moving(&PAYER)[0]],
                 nk: nk.clone(),
                 signature: keys::sign(&keys, &tx.id(), [8; 32]),
                 inputs: vec![

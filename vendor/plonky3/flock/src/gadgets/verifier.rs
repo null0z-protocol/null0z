@@ -103,7 +103,14 @@ impl Verifier {
         let verifier = Self {
             sumchecks,
             headers: [stated.headers[1].len(), stated.headers[2].len()],
-            opening: read::shape(&pcs, &config.pcs, batch.log_n(), &claims)?,
+            // A payment's hidden proof shows its rows salted; a merge's own, plain (protocol 15).
+            opening: read::shape(
+                &pcs,
+                &config.pcs,
+                batch.log_n(),
+                &claims,
+                if masked { keccak320::SALT } else { 0 },
+            )?,
         };
         Some((verifier, stated))
     }

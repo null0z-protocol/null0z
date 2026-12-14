@@ -2,8 +2,9 @@
 //!
 //! The side that connects sends a fresh ML-KEM key; the other side seals a secret to it and sends that back. Both
 //! hash the secret with the key and the sealed secret into two AES keys, one for each direction. Every message
-//! then goes as its sealed length in four bytes and the message sealed under the next nonce, a counter, so one
-//! that is changed, dropped, repeated, moved or sent back to its sender does not open, and the link is over.
+//! then goes as its sealed length in four bytes and the message sealed under the next nonce, a counter, with those
+//! four bytes as associated data (protocol 15), so one that is changed, its length's marks included, dropped,
+//! repeated, moved or sent back to its sender does not open, and the link is over.
 //!
 //! Neither side proves who it is here, so this alone stops someone listening, not someone in the middle. A link
 //! has a name, the hash of what was sent to open it, which differs on the two sides of one in the middle: an
@@ -20,7 +21,7 @@
 //! memory later opens only what was sent since the last step.
 
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead, KeyInit, Nonce};
+use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use hash::{Digest, Tag, hash};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024PublicKey};
 use std::io::{self, ErrorKind, Read, Write};
@@ -138,12 +139,13 @@ impl Seal {
             padded.resize(len, 0);
             padded
         });
-        let plain = padded.as_deref().map_or(message, |padded| &padded[..]);
-        let sealed = self.0.cipher.encrypt(&nonce, plain).map_err(|_| ErrorKind::InvalidInput)?;
-        self.0.bytes += sealed.len() as u64;
-        let len = u32::try_from(sealed.len()).map_err(|_| ErrorKind::InvalidInput)?;
+        let msg = padded.as_deref().map_or(message, |padded| &padded[..]);
+        let len = u32::try_from(msg.len() + SEAL).map_err(|_| ErrorKind::InvalidInput)?;
         let marks = if self.2 { PADDED } else { 0 } | if stepped { STEPPED } else { 0 };
-        to.write_all(&(len | marks).to_le_bytes())?;
+        let aad = (len | marks).to_le_bytes();
+        let sealed = self.0.cipher.encrypt(&nonce, Payload { msg, aad: &aad }).map_err(|_| ErrorKind::InvalidInput)?;
+        self.0.bytes += sealed.len() as u64;
+        to.write_all(&aad)?;
         to.write_all(&sealed)?;
         to.flush()
     }
@@ -155,9 +157,9 @@ impl Open {
     /// # Errors
     /// If the stream fails or ends, the length is over the limit, or the message does not open.
     pub fn receive(&mut self, from: &mut impl Read) -> io::Result<Vec<u8>> {
-        let mut len = [0; 4];
-        from.read_exact(&mut len)?;
-        let len = u32::from_le_bytes(len);
+        let mut aad = [0; 4];
+        from.read_exact(&mut aad)?;
+        let len = u32::from_le_bytes(aad);
         let (padded, stepped, len) = (len & PADDED != 0, len & STEPPED != 0, len & !(PADDED | STEPPED));
         let len = u64::from(len);
         if len > (if padded { size(MOST + 4) } else { MOST } + SEAL) as u64 {
@@ -172,7 +174,8 @@ impl Open {
             self.0.step();
         }
         let nonce = self.0.nonce();
-        let plain = self.0.cipher.decrypt(&nonce, &sealed[..]).map_err(|_| ErrorKind::InvalidData)?;
+        let payload = Payload { msg: &sealed[..], aad: &aad };
+        let plain = self.0.cipher.decrypt(&nonce, payload).map_err(|_| ErrorKind::InvalidData)?;
         if !padded {
             return Ok(plain);
         }
@@ -373,6 +376,12 @@ mod tests {
             changed[bit / 8] ^= 1 << (bit % 8);
             assert_eq!(opened(&mut their_open, &changed), Err(ErrorKind::InvalidData));
         }
+        // The padded mark is under the tag (audit #19): taken off, the padding would read as the message.
+        let ((mut seal, _), (_, mut their_open)) = link();
+        seal.pad();
+        let mut changed = sealed(&mut seal, b"first");
+        changed[3] ^= 0x80;
+        assert_eq!(opened(&mut their_open, &changed), Err(ErrorKind::InvalidData));
     }
 
     #[test]

@@ -78,6 +78,10 @@ pub enum Tag {
     TOther,
     /// The treasury's coin of a block, as a transparent input names it: no transaction made it.
     Treasury,
+    /// A miner's reward paid in the open (`coinbase::public`).
+    Mined,
+    /// A header without its nonce, as its work blob carries it (`chain::blob`).
+    Head,
     /// A released file, as its signatures name it.
     Release,
     /// A relay's notice, as its lasting key signs it, and the address no key opens that a relay's bond names.
@@ -94,6 +98,10 @@ pub enum Tag {
     Circuit,
     /// The rounds of a cell's layer and the key that follows each cell (`crates/circuit`).
     Cell,
+    /// The root a header carries over every pool's tree (spec: "The pool schedule").
+    Pools,
+    /// What an owner tag holds of the move key, which may only move notes to the same owner (protocol 16).
+    Move,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -109,6 +117,8 @@ pub enum Second {
     Nk,
     /// What `owner2` holds of the enroll secret.
     Enroll,
+    /// What `owner2` holds of the move key.
+    Move,
     /// The second half of a transparent address.
     TAddr,
     /// The second half of what a transparent address holds beside its ML-DSA key.
@@ -274,6 +284,7 @@ fn named(name: Second) -> [u8; 128] {
         Second::Owner  => b"owner2",
         Second::Nk     => b"nk2",
         Second::Enroll => b"enroll2",
+        Second::Move   => b"move2",
         Second::TAddr  => b"t_addr2",
         Second::TOther => b"t_other2",
         Second::TShared => b"t_shared2",
@@ -341,6 +352,8 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::EnrollCm => b"enroll_cm",
         Tag::TOther => b"t_other",
         Tag::Treasury => b"treasury",
+        Tag::Mined => b"mined",
+        Tag::Head  => b"head",
         Tag::Release  => b"release",
         Tag::Relay    => b"relay",
         Tag::Merged   => b"merged",
@@ -349,6 +362,8 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Report   => b"report",
         Tag::Circuit  => b"circuit",
         Tag::Cell     => b"cell",
+        Tag::Pools    => b"pools",
+        Tag::Move     => b"move",
     }
 }
 

@@ -94,12 +94,13 @@ fn wiring<const N: usize>(circuit: &Circuit, log_bits: usize, tx: &Tx, t_in: u64
 /// The payment of `witness` in `tx`, as the circuit takes it.
 fn payment<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Option<Payment<N>> {
     let input = |input: &spend::Input| {
-        let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &witness.enroll_cm, input.index);
+        let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &witness.beside, input.index);
         Input {
             ml_dsa: witness.ml_dsa.to_vec(),
             slh_dsa: witness.slh_dsa.to_vec(),
             index: input.index,
-            enroll_cm: witness.enroll_cm,
+            enroll_cm: witness.beside[0],
+            move_cm: witness.beside[1],
             nk: *witness.nk,
             r: *input.r,
             value: input.note.value,
@@ -258,9 +259,10 @@ mod tests {
         let seed = [1; 32];
         let (keys, nk) = (keys::spend(&seed), keys::nk(&seed));
         let (ml_dsa, slh_dsa) = keys::public(&keys);
-        let enroll_cm = keys::enroll_cm(&keys);
-        let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, &enroll_cm, 0);
-        let owner2 = keys::owner2(&ml_dsa, &slh_dsa, &[keys::nk2(&nk), keys::enroll2(&keys)], 0);
+        let [move_cm, move2] = keys::moving(&seed);
+        let beside = [keys::enroll_cm(&keys), move_cm];
+        let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, &beside, 0);
+        let owner2 = keys::owner2(&ml_dsa, &slh_dsa, &[keys::nk2(&nk), keys::enroll2(&keys), move2], 0);
         let to = keys::Address { kem: keys::view(&seed, 0).public_key().clone(), owner, owner2 };
         let byte = |i: usize| u8::try_from(i).unwrap();
         let value = |i: usize| if i == 0 { 70 } else { 30 };
@@ -283,6 +285,8 @@ mod tests {
             anchor: tree.root(),
             not_before,
             reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers,
             outputs,
             t_inputs: vec![],
@@ -303,7 +307,7 @@ mod tests {
         let inputs = (0..notes).map(input).collect();
         let output = |(i, (inner, inner2))| spend::Output { value: made(i), inner, inner2 };
         let outputs = inners.into_iter().zip(seconds).enumerate().map(output).collect();
-        (tx, spend::Witness { ml_dsa, slh_dsa, enroll_cm, nk, signature, inputs, outputs })
+        (tx, spend::Witness { ml_dsa, slh_dsa, beside, nk, signature, inputs, outputs })
     }
 
     /// The transactions as a merger takes them, the second's transparent inputs bringing `t_in`.

@@ -11,7 +11,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use zeroize::Zeroizing;
 
 /// Writes the cookie of `secret` to `file`, then answers at `listener` one connection at a time with `called`,
@@ -150,7 +150,10 @@ pub fn units(json: &Json) -> Option<u64> {
 ///
 /// # Errors
 /// When the request cannot be read, or is not one: no length, a body over 8 MiB, or a header that goes on.
-pub fn request(from: &mut impl BufRead) -> io::Result<(Vec<u8>, Option<String>)> {
+pub fn request(
+    from: &mut impl BufRead,
+    allowed: impl Fn(Option<&str>) -> bool,
+) -> io::Result<(Vec<u8>, Option<String>)> {
     let (mut length, mut authorization) = (None, None);
     let mut line = String::new();
     for _ in 0..64 {
@@ -158,6 +161,10 @@ pub fn request(from: &mut impl BufRead) -> io::Result<(Vec<u8>, Option<String>)>
         from.take(8_192).read_line(&mut line)?;
         let line = line.trim_end();
         if line.is_empty() {
+            // The header is judged before the body is read: a caller without the cookie sends nothing more.
+            if !allowed(authorization.as_deref()) {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
             let length = length.filter(|length| *length <= BODY).ok_or(ErrorKind::InvalidData)?;
             let mut body = vec![0; length];
             from.read_exact(&mut body)?;
@@ -176,11 +183,9 @@ pub fn request(from: &mut impl BufRead) -> io::Result<(Vec<u8>, Option<String>)>
 
 /// The most bytes of a request: a Monero block with its coinbase and the hashes of its transactions, in hex.
 const BODY: usize = 8 << 20;
-/// How long a request may take to arrive.
+/// How long a whole request may take to arrive: the server answers one at a time, so a caller sending a byte at a
+/// time must not hold it (audit #95).
 const SLOW: Duration = Duration::from_secs(10);
-/// How long a request with a wrong cookie waits before it is told so: guessing is hopeless (2^256), and this keeps
-/// it slow besides.
-const WRONG: Duration = Duration::from_millis(250);
 /// How deep JSON values may nest in a request: `P2Pool`'s go two deep.
 const DEPTH: usize = 8;
 
@@ -206,13 +211,20 @@ fn answer(
     mut stream: TcpStream,
     called: impl Fn(Option<&str>, &Json) -> Result<String, (i32, String)>,
 ) -> io::Result<()> {
-    stream.set_read_timeout(Some(SLOW))?;
-    let (body, given) = request(&mut BufReader::new(&stream))?;
-    if !given.map(Zeroizing::new).is_some_and(|given| same(cookie.as_bytes(), given.as_bytes())) {
-        std::thread::sleep(WRONG);
-        let head = "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"jsonrpc\"\r\nContent-Length: 0\r\n";
-        return stream.write_all(format!("{head}Connection: close\r\n\r\n").as_bytes());
-    }
+    let carries = |given: Option<&str>| given.is_some_and(|given| same(cookie.as_bytes(), given.as_bytes()));
+    let until = Until { stream: &stream, end: Instant::now() + SLOW };
+    let body = match request(&mut BufReader::new(until), carries) {
+        Ok((body, given)) => {
+            drop(given.map(Zeroizing::new));
+            body
+        }
+        Err(e) if e.kind() == ErrorKind::PermissionDenied => {
+            let head =
+                "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Basic realm=\"jsonrpc\"\r\nContent-Length: 0\r\n";
+            return stream.write_all(format!("{head}Connection: close\r\n\r\n").as_bytes());
+        }
+        Err(e) => return Err(e),
+    };
     let call = String::from_utf8(body).ok().and_then(|text| parse(&text)).ok_or(ErrorKind::InvalidData)?;
     let id = match call.get("id") {
         Json::Number(number) => number.clone(),
@@ -227,6 +239,23 @@ fn answer(
     };
     let head = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n", reply.len());
     stream.write_all(format!("{head}Connection: close\r\n\r\n{reply}").as_bytes())
+}
+
+/// A stream read until a moment: each read waits only for what is left of the time.
+struct Until<'a> {
+    stream: &'a TcpStream,
+    end: Instant,
+}
+
+impl Read for Until<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let left = self.end.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.stream.set_read_timeout(Some(left))?;
+        (&mut &*self.stream).read(buf)
+    }
 }
 
 /// Whether `given` is `cookie`, in time that does not depend on where they differ.
@@ -304,12 +333,22 @@ fn list<T>(b: &mut &[u8], close: u8, mut item: impl FnMut(&mut &[u8]) -> Option<
 /// The JSON string at the front of `b`, with its escapes undone.
 fn text(b: &mut &[u8]) -> Option<String> {
     *b = b.strip_prefix(b"\"")?;
-    let mut out = vec![];
+    // Sized first, so the string is never moved as it grows and leaves no copy behind: `wallet serve` reads
+    // passphrases and words this way.
+    let mut size = 0;
+    unquoted(&mut &**b, |_| size += 1)?;
+    let mut out = Vec::with_capacity(size);
+    unquoted(b, |byte| out.push(byte))?;
+    String::from_utf8(out).ok()
+}
+
+/// Puts each byte of a string's text, its escapes undone, up to and past its closing quote.
+fn unquoted(b: &mut &[u8], mut put: impl FnMut(u8)) -> Option<()> {
     loop {
         let (c, rest) = b.split_first()?;
         *b = rest;
         match c {
-            b'"' => return String::from_utf8(out).ok(),
+            b'"' => return Some(()),
             b'\\' => {
                 let (escaped, rest) = b.split_first()?;
                 *b = rest;
@@ -327,9 +366,9 @@ fn text(b: &mut &[u8]) -> Option<String> {
                     }
                     _ => return None,
                 };
-                out.extend(plain.encode_utf8(&mut [0; 4]).as_bytes());
+                plain.encode_utf8(&mut [0; 4]).bytes().for_each(&mut put);
             }
-            _ => out.push(*c),
+            _ => put(*c),
         }
     }
 }

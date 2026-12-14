@@ -11,6 +11,12 @@ pub const DEPTH: usize = 40;
 /// Bytes of an encoded tree.
 pub const ENCODED: usize = 8 + 64 + DEPTH * 64;
 
+/// The root a header carries over every pool's tree, the first pool's first (spec: "The pool schedule").
+#[must_use]
+pub fn over(roots: &[Digest]) -> Digest {
+    hash::hash(Tag::Pools, &roots.iter().map(|root| &root[..]).collect::<Vec<_>>())
+}
+
 /// The tree, kept as its frontier.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Tree {

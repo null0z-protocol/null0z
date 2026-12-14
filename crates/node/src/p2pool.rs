@@ -38,7 +38,7 @@ where
     P: Fn(Proved<'_>) -> bool + Sync,
 {
     stream.set_read_timeout(Some(SLOW))?;
-    let (body, _) = request(&mut BufReader::new(&stream))?;
+    let (body, _) = request(&mut BufReader::new(&stream), |_| true)?;
     let call = String::from_utf8(body).ok().and_then(|text| parse(&text)).ok_or(ErrorKind::InvalidData)?;
     let id = match call.get("id") {
         Json::Number(number) => number.clone(),

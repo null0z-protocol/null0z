@@ -31,6 +31,7 @@ p3-binary-dft.workspace = true
 p3-binary-field.workspace = true
 p3-binary-pcs.workspace = true
 p3-challenger.workspace = true
+p3-commit.workspace = true
 p3-field.workspace = true
 p3-keccak.workspace = true
 p3-maybe-rayon.workspace = true

@@ -21,7 +21,6 @@
 //! no other (`docs/network.md`). A shielded transaction is taken if its
 //! spend proof checks (`proof::checks`): the whole spend, its signature included.
 
-use keys::Address;
 use node::Node;
 use std::fs;
 use std::io::{self, ErrorKind, IsTerminal, Write};
@@ -272,7 +271,7 @@ fn main() -> io::Result<()> {
         return Err(ErrorKind::InvalidInput.into());
     }
     let miner = match file {
-        Some(file) => Some(wallet::parse(fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?),
+        Some(file) => Some(node::miner(fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?),
         None => None,
     };
     let work = randomx::work();
@@ -307,11 +306,10 @@ fn main() -> io::Result<()> {
         let mode = if fast { ", fast mode, 2 GB shared" } else { "" };
         about("MINING", &format!("{threads} {}{mode}", if threads == 1 { "thread" } else { "threads" }));
         about("RANDOMX", &randomx::flags());
-        let text = wallet::text(miner);
-        about("REWARDS TO", &format!("{}...{}", &text[..16], &text[text.len() - 8..]));
+        about("REWARDS TO", &rewarded(miner));
     }
     about("TIMES", "UTC");
-    let (tried, found, named) = (AtomicU64::new(0), AtomicU64::new(0), !peers.is_empty());
+    let (tried, named) = (AtomicU64::new(0), !peers.is_empty());
     let dataset = randomx::Dataset::default(); // fast mode's, one for every mining thread
     thread::scope(|scope| {
         // Others make the mergers, 2 GB, when a merged block first comes; it then waits a minute to be checked.
@@ -334,7 +332,7 @@ fn main() -> io::Result<()> {
         }
         if let Some(miner) = &miner {
             for thread in 0..threads {
-                let (node, work, tried, dataset) = (&node, &work, (&tried, &found), &dataset);
+                let (node, work, tried, dataset) = (&node, &work, &tried, &dataset);
                 // The first asks the machine the node checks with, so mining on one thread takes no memory of its
                 // own: a check waits for one try at most.
                 scope.spawn(move || match thread {
@@ -343,7 +341,7 @@ fn main() -> io::Result<()> {
                     _ => mine(node, miner, tried, randomx::work(), named),
                 });
             }
-            scope.spawn(|| report(&node, &tried, &found, named));
+            scope.spawn(|| report(&node, &tried, named, Path::new(&dir)));
         } else {
             scope.spawn(|| quiet(&node));
         }
@@ -594,12 +592,13 @@ fn about(name: &str, text: &str) {
 /// the last ten seconds, the minute and the quarter of an hour (none before that long has passed), and the most
 /// it reached. On a terminal the last line is the status, written each second: the speed, the chain, and the
 /// chance that the tries since the last block would have found one. Finding a block is luck, so a share of the
-/// average work would pass 100% on every slow block; the chance, `1 - e^(-tries / difficulty)`, never does.
+/// average work would pass 100% on every slow block; the chance, `1 - e^(-tries / difficulty)`, never does. Each
+/// minute the seconds a block takes this node alone go into the file `alone` of `dir`.
 fn report(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     tried: &AtomicU64,
-    found: &AtomicU64,
     named: bool,
+    dir: &Path,
 ) {
     let (mut past, mut most, mut last, mut paused) = (std::collections::VecDeque::new(), 0, node.height(), false);
     let mut reported = (0, 0);
@@ -643,17 +642,21 @@ fn report(
              {waiting} tx | {} found{}",
             bar(odds),
             odds,
-            found.load(Relaxed),
+            node.kept(),
             watch(node, named, &mut paused),
         ));
         if second == RATE.as_secs() {
+            // The seconds to a block alone over the last minute, in the file `alone` for `start`'s list to show.
+            if let Some(alone) = difficulty.checked_div(over(6).unwrap_or(now)) {
+                _ = fs::write(dir.join("alone"), alone.to_string());
+            }
             say(
                 "miner",
                 &format!(
                     "speed 10s/60s/15m {now} {} {} H/s, max {most} H/s, {} blocks found",
                     shown(over(6)),
                     shown(over(90)),
-                    found.load(Relaxed)
+                    node.kept()
                 ),
             );
         }
@@ -708,6 +711,8 @@ fn version() -> io::Result<()> {
         anchor: [0; 64],
         not_before: 0,
         reveal: [0; 32],
+        pool: 0,
+        moves: vec![],
         nullifiers: vec![[1; 64], [2; 64]],
         outputs: vec![],
         t_inputs: vec![],
@@ -760,7 +765,7 @@ fn wrong(
         Some(format!("a peer runs protocol {}: update", node.newest()))
     } else if node.status().2 == 0 {
         Some("no peers".to_owned())
-    } else if paused {
+    } else if paused && node.alone() >= ALONE {
         Some("mining paused: no peer".to_owned())
     } else if node.best() > node.height().saturating_sub(1) {
         Some(format!("behind: a peer is at block {}", node.best()))
@@ -770,7 +775,7 @@ fn wrong(
 }
 
 /// Says once each peer that runs another protocol, and when mining pauses or goes on, and gives what the status
-/// line adds: that the node is out of date, or that mining waits for a peer.
+/// line adds: that the node is out of date, or that mining waits for a peer or for the chain.
 fn watch(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     named: bool,
@@ -784,10 +789,12 @@ fn watch(
     if waits(node, named) != std::mem::replace(paused, waits(node, named)) {
         say(
             "miner",
-            if *paused {
-                "paused: no peer for a while, and a chain mined alone is one the network would not take"
-            } else {
-                "going on: a peer is back"
+            match (*paused, node.alone() >= ALONE) {
+                (true, true) => {
+                    "paused: no peer for a while, and a chain mined alone is one the network would not take"
+                }
+                (true, false) => "waiting: the chain is still being fetched, and blocks mined on it would be lost",
+                (false, _) => "mining: the chain is current",
             },
         );
     }
@@ -796,29 +803,38 @@ fn watch(
         more += " | \x1b[1;31mout of date: update\x1b[0m";
     }
     if *paused {
-        more += " | paused: no peer";
+        more += if node.alone() >= ALONE { " | paused: no peer" } else { " | waiting: fetching the chain" };
     }
     more
 }
 
-/// Whether mining waits: the node was told of peers and has had none for `ALONE` seconds. The first node of a
-/// network, told of none, mines alone.
+/// Whether mining waits: the node was told of peers and has had none for `ALONE` seconds, or has not caught up
+/// with them. The first node of a network, told of none, mines alone.
 fn waits(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     named: bool,
 ) -> bool {
-    named && node.alone() >= ALONE
+    named && (node.alone() >= ALONE || !node.synced())
 }
 
 /// Seconds without a peer after which a node told of peers stops mining until one is back (provisional).
 const ALONE: u64 = if cfg!(feature = "test-network") { 30 } else { 600 };
 
+/// Where the rewards go, as the start-up line shows it: the address's two ends and whether it is private.
+fn rewarded(miner: &coinbase::Miner) -> String {
+    let (text, kind) = match miner {
+        coinbase::Miner::Shielded(address) => (wallet::text(address), "private"),
+        coinbase::Miner::Public(t_addr) => (wallet::t_text(t_addr), "public"),
+    };
+    format!("{}...{}, {kind}", &text[..16], &text[text.len() - 8..])
+}
+
 /// Mines on this thread for as long as the program runs and counts the tries that found nothing in `tried`. It
 /// waits while [`waits`] says so.
 fn mine(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
-    to: &Address,
-    (tried, found): (&AtomicU64, &AtomicU64),
+    to: &coinbase::Miner,
+    tried: &AtomicU64,
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
     named: bool,
 ) {
@@ -831,10 +847,13 @@ fn mine(
             // A block is found half way through its tries on average.
             Ok(true) => {
                 tried.fetch_add(TRIES / 2, Relaxed);
-                let found = found.fetch_add(1, Relaxed) + 1;
                 say(
                     "block",
-                    &format!("found block {}, the reward to this wallet ({found} since the start)", node.height()),
+                    &format!(
+                        "found block {}, the reward to this wallet ({} since the start)",
+                        node.height(),
+                        node.kept()
+                    ),
                 );
             }
             Ok(false) => _ = tried.fetch_add(TRIES, Relaxed),
@@ -911,7 +930,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("coin-node-{}-randomx", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let node = Node::open(&dir, false, randomx::work(), |_| false).unwrap();
-        let mined = node.mine(&keys::address(&[9; 32], 0), 100, randomx::work()).unwrap();
+        let mined =
+            node.mine(&coinbase::Miner::Shielded(Box::new(keys::address(&[9; 32], 0))), 100, randomx::work()).unwrap();
         assert!(mined, "the first block's difficulty is 1");
         assert_eq!(node.height(), 1);
         drop(node);

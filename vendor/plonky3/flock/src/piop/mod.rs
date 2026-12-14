@@ -5,7 +5,9 @@
 #[cfg(test)]
 pub(crate) mod tests;
 
-use p3_binary_pcs::whir::preset::keccak320::{ProverData, WitnessCommitment};
+use p3_binary_pcs::whir::preset::keccak320::{
+    PlainCommitment as WitnessCommitment, PlainProverData as ProverData,
+};
 use p3_binary_pcs::whir::{Region, WeightedClaim};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;

@@ -22,10 +22,11 @@ pub mod address;
 
 /// The proof format this build understands.
 pub const VERSION: u16 = 1;
-/// The largest proof a transaction may carry: what let the largest transaction fit a block when proofs counted
-/// in `BLOCK`, kept as the bound on one proof (spec: "Blocks").
-pub const MAX_PROOF: usize =
-    BLOCK - (2 + 64 + 8 + 32 + 1 + 16 * 64 + 1 + 16 * (128 + KEM + SEALED) + 2 + 2 + TRANSPARENT + 8 + 4);
+/// The largest proof a transaction may carry: 1 MiB, about 1.8 times the largest measured (594 kB, 16 notes in and
+/// 16 out at 256 bits). A proof's bytes grow up to 24 times as they decode, so a node spends at most about 24 MB on
+/// one, where the bound before, what let the largest transaction fit a block when proofs counted in `BLOCK`, let one
+/// take 0.5 GB (protocol 15, audit #35).
+pub const MAX_PROOF: usize = 1 << 20;
 /// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: a fifth of a block (the
 /// owner's decision 2026-12-13, protocol 14; a tenth before), so the shielded pool stays the main one. Out of the
 /// block's 20 MB, not added to it; shielded payments are bounded by the proofs' own room (`PROOFS`), which this
@@ -319,10 +320,15 @@ pub struct Tx {
     pub not_before: u64,
     /// A swap secret whose SHA-256 opens a hash lock, or random bytes; the two look alike (spec: "Swaps").
     pub reveal: [u8; 32],
+    /// The pool its inputs are in and its outputs go to, whose tree the anchor is a root of (spec: "The pool
+    /// schedule"); 0 when nothing is shielded.
+    pub pool: u32,
     /// One per input; each may appear on chain once.
     pub nullifiers: Vec<Digest>,
     /// The new notes.
     pub outputs: Vec<Output>,
+    /// Notes moved to the newest pool, each made in the open as a reward is: what leaves `pool` shows.
+    pub moves: Vec<Minted>,
     /// Transparent outputs spent.
     pub t_inputs: Vec<TInput>,
     /// Transparent outputs made.
@@ -333,6 +339,63 @@ pub struct Tx {
     pub proof: Vec<u8>,
     /// A relay this transaction registers (spec: "Network", relays registered on the chain).
     pub relay: Option<Relay>,
+}
+
+/// A note made in the open, its value public and its commitments recomputed by anyone: a miner's reward, or a note
+/// moved to the newest pool.
+pub struct Minted {
+    /// Amount in smallest units.
+    pub value: u64,
+    /// `hash(inner, owner tag, r, lock)`: hides the owner, lets anyone recompute `cm`.
+    pub inner: Digest,
+    /// The same of the second commitment, so anyone can recompute `cm2` too.
+    pub inner2: Digest,
+    /// The note as it goes on chain, sealed to its owner.
+    pub output: Output,
+}
+
+impl Minted {
+    /// The wire bytes.
+    #[must_use]
+    pub fn encode(&self) -> Vec<u8> {
+        let out = &self.output;
+        [&self.value.to_le_bytes()[..], &self.inner, &self.inner2, &out.cm, &out.cm2, out.kem.as_slice(), &out.sealed]
+            .concat()
+    }
+
+    /// One from the front of `b`.
+    pub fn decode(b: &mut &[u8]) -> Option<Minted> {
+        let value = u64::from_le_bytes(*take(b)?);
+        let (inner, inner2) = (*take(b)?, *take(b)?);
+        Some(Minted { value, inner, inner2, output: output(b)? })
+    }
+
+    /// Whether both commitments open to the public value under `rho`, and the sealed note is of the standard size.
+    #[must_use]
+    pub fn opens(&self, rho: &Digest) -> bool {
+        self.output.cm == note::commitment(self.value, rho, &self.inner)
+            && self.output.cm2 == note::commitment2(self.value, rho, &self.inner2)
+            && self.output.sealed.len() == SEALED
+    }
+}
+
+/// The most bytes of a block, beside their proofs, that transactions moving no note take: three quarters, the rest
+/// kept for moves (spec: "The pool schedule").
+pub const UNMOVED: usize = BLOCK / 4 * 3;
+
+/// The most bytes of proofs beside a block that transactions moving no note carry: three quarters again. A block
+/// with no merge fills its proofs long before its bytes (about 70 payments of 568 kB), so without this the quarter
+/// above would keep no move's place.
+pub const UNMOVED_PROOFS: usize = PROOFS / 4 * 3;
+
+/// The most notes one transaction moves.
+pub const MOVES: usize = 16;
+
+/// The `rho` of the `index`th note a transaction with first nullifier `nf` moves: past every output's, which the
+/// proof fixes at `note::rho(nf, i)` for the first 16, so no moved note and output share one.
+#[must_use]
+pub fn moved_rho(nf: &Digest, index: u32) -> Digest {
+    note::rho(nf, 0x8000_0000 | index)
 }
 
 /// A relay registered on the chain: one of the transaction's transparent outputs is its bond, at
@@ -419,11 +482,16 @@ impl Tx {
         // An input at a k-of-n address names the address, not who signs: the members sign one after another.
         let multis: Vec<Option<TAddr>> =
             self.t_inputs.iter().map(|input| input.multi.as_ref().map(Multi::address)).collect();
+        let (pool, moves) = (self.pool.to_le_bytes(), [count(self.moves.len()).to_le_bytes()].concat());
         let mut parts: Vec<&[u8]> = vec![NETWORK, &version, &self.anchor, &not_before, &self.reveal, &counts];
+        parts.extend([&pool[..], &moves]);
         parts.extend(self.nullifiers.iter().map(|nf| &nf[..]));
         for out in &self.outputs {
             parts.extend([&out.cm[..], &out.cm2, out.kem.as_slice(), &out.sealed]);
         }
+        // Each move whole: a relay or miner who changed its `inner` would take the coins.
+        let made: Vec<Vec<u8>> = self.moves.iter().map(Minted::encode).collect();
+        parts.extend(made.iter().map(Vec::as_slice));
         for ((input, index), multi) in self.t_inputs.iter().zip(&numbers).zip(&multis) {
             match multi {
                 Some(address) => parts.extend([&input.tx[..], index, address]),
@@ -453,10 +521,12 @@ impl Tx {
         self.t_inputs.iter().map(TInput::len).sum::<usize>() + self.t_outputs.len() * T_OUTPUT + relay
     }
 
-    /// `t_out`: the total of the transparent outputs.
+    /// `t_out`: what leaves the pool in the open, the transparent outputs and the moves together: the statement's
+    /// public total, which the proof balances the inputs against.
     #[must_use]
     pub fn t_out(&self) -> u64 {
-        self.t_outputs.iter().map(|out| out.value).sum() // `decode` checked that it fits
+        let moved = self.moves.iter().map(|made| made.value);
+        self.t_outputs.iter().map(|out| out.value).chain(moved).sum() // `decode` checked that it fits
     }
 
     /// The wire bytes.
@@ -468,12 +538,15 @@ impl Tx {
     /// The wire bytes with `proof` where the proof is.
     fn bytes(&self, proof: &[u8]) -> Vec<u8> {
         let head = [&self.version.to_le_bytes()[..], &self.anchor, &self.not_before.to_le_bytes(), &self.reveal];
-        let mut b = [&head.concat()[..], &count(self.nullifiers.len()).to_le_bytes()[..1]].concat();
+        let mut b =
+            [&head.concat()[..], &self.pool.to_le_bytes(), &count(self.nullifiers.len()).to_le_bytes()[..1]].concat();
         self.nullifiers.iter().for_each(|nf| b.extend(nf));
         b.push(count(self.outputs.len()).to_le_bytes()[0]);
         for out in &self.outputs {
             b.extend([&out.cm[..], &out.cm2, out.kem.as_slice(), &out.sealed].concat());
         }
+        b.push(count(self.moves.len()).to_le_bytes()[0]);
+        self.moves.iter().for_each(|made| b.extend(made.encode()));
         b.extend(count(self.t_inputs.len()).to_le_bytes());
         for input in &self.t_inputs {
             let index = input.index.to_le_bytes();
@@ -529,7 +602,13 @@ impl Tx {
         if self.proof.is_empty() || self.pruned() {
             return self.encode();
         }
-        self.bytes(&hash(Tag::Light, &[&self.proof]))
+        self.bytes(&self.proof_hash())
+    }
+
+    /// The hash a block carries where the proof was once it is pruned.
+    #[must_use]
+    pub fn proof_hash(&self) -> Digest {
+        hash(Tag::Light, &[&self.proof])
     }
 
     /// The bytes the proof takes beyond its hash: what counts against [`PROOFS`].
@@ -551,10 +630,13 @@ impl Tx {
         let anchor = *take(&mut b)?;
         let not_before = u64::from_le_bytes(*take(&mut b)?);
         let reveal = *take(&mut b)?;
+        let pool = u32::from_le_bytes(*take(&mut b)?);
         let inputs = take::<1>(&mut b)?[0];
         let nullifiers = (0..inputs).map(|_| take(&mut b).copied()).collect::<Option<_>>()?;
         let outputs = take::<1>(&mut b)?[0];
         let outputs = (0..outputs).map(|_| output(&mut b)).collect::<Option<_>>()?;
+        let moves = take::<1>(&mut b)?[0];
+        let moves = (0..moves).map(|_| Minted::decode(&mut b)).collect::<Option<_>>()?;
         let t_inputs = u16::from_le_bytes(*take(&mut b)?);
         let t_inputs = (0..t_inputs).map(|_| t_input(&mut b)).collect::<Option<_>>()?;
         let t_outputs = u16::from_le_bytes(*take(&mut b)?);
@@ -563,14 +645,28 @@ impl Tx {
         let len = usize::try_from(u32::from_le_bytes(*take(&mut b)?)).ok()?;
         let (proof, rest) = (b.get(..len)?.to_vec(), &b[len..]);
         let relay = if rest.is_empty() { None } else { Some(Relay::decode(rest)?) };
-        let tx =
-            Tx { version, anchor, not_before, reveal, nullifiers, outputs, t_inputs, t_outputs, fee, proof, relay };
+        let tx = Tx {
+            version,
+            anchor,
+            not_before,
+            reveal,
+            pool,
+            nullifiers,
+            outputs,
+            moves,
+            t_inputs,
+            t_outputs,
+            fee,
+            proof,
+            relay,
+        };
         tx.well_formed().then_some(tx)
     }
 
     fn well_formed(&self) -> bool {
         let unique = |list: &[&Digest]| list.iter().enumerate().all(|(i, x)| !list[..i].contains(x));
-        let cms: Vec<&Digest> = self.outputs.iter().map(|out| &out.cm).collect();
+        let cms: Vec<&Digest> =
+            self.outputs.iter().chain(self.moves.iter().map(|made| &made.output)).map(|out| &out.cm).collect();
         let spends: HashSet<_> = self.t_inputs.iter().map(|input| (input.tx, input.index)).collect();
         // Something is always spent, a nullifier or a transparent output, so no two transactions share an ID.
         let shape = match (self.nullifiers.len(), self.outputs.len()) {
@@ -585,7 +681,12 @@ impl Tx {
             && spends.len() == self.t_inputs.len()
             && self.relay.is_none_or(|relay| usize::from(relay.bond) < self.t_outputs.len())
             && self.transparent() <= TRANSPARENT
-            && self.t_outputs.iter().try_fold(self.fee, |sum, out| sum.checked_add(out.value)).is_some()
+            && self.t_outputs.iter().map(|out| out.value).chain(self.moves.iter().map(|made| made.value))
+                .try_fold(self.fee, u64::checked_add).is_some()
+            // A move spends a note, whose nullifier fixes its `rho`, and moves something.
+            && self.moves.len() <= MOVES
+            && (self.moves.is_empty() && self.pool == 0 || self.shielded())
+            && self.moves.iter().all(|made| made.value > 0 && made.output.sealed.len() == SEALED)
     }
 }
 
@@ -673,6 +774,8 @@ mod tests {
             anchor: [7; 64],
             not_before: 500,
             reveal: [8; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers: vec![[1; 64], [2; 64]],
             outputs: vec![send(&note(5), &to, [3; 32]), send(&note(6), &to, [4; 32])],
             t_inputs: vec![],
@@ -750,8 +853,11 @@ mod tests {
     #[test]
     fn the_spec_size_holds() {
         let without_proof = tx().encode().len() - 4 - 100;
-        assert_eq!(without_proof, 2 + 64 + 8 + 32 + 1 + 2 * 64 + 1 + 2 * (128 + KEM + SEALED) + 2 + 2 + 8);
-        assert_eq!(payment().encode().len(), 2 + 64 + 8 + 32 + 1 + 1 + 2 + 7_336 + FALLBACK + 2 + 2 * 56 + 8 + 4);
+        assert_eq!(without_proof, 2 + 64 + 8 + 32 + 4 + 1 + 2 * 64 + 1 + 2 * (128 + KEM + SEALED) + 1 + 2 + 2 + 8);
+        assert_eq!(
+            payment().encode().len(),
+            2 + 64 + 8 + 32 + 4 + 1 + 1 + 1 + 2 + 7_336 + FALLBACK + 2 + 2 * 56 + 8 + 4
+        );
     }
 
     #[test]
@@ -1000,6 +1106,12 @@ mod tests {
         let mut old = tx();
         old.version = 0;
         assert!(Tx::decode(&old.encode()).is_none(), "unknown version");
+
+        let mut big = tx();
+        big.proof = vec![9; MAX_PROOF];
+        assert!(Tx::decode(&big.encode()).is_some(), "a proof of the largest size");
+        big.proof.push(9);
+        assert!(Tx::decode(&big.encode()).is_none(), "a proof over the largest size");
     }
 
     #[test]

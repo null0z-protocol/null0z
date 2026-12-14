@@ -2,12 +2,14 @@ Null0z (NLZ), public test network 1
 
 This is a test network. Its coins are worth nothing and it may be started again from nothing at any time.
 
-Before running anything, check that the files are the released ones. Each comes with a file beside it,
-<file>.sig. The test network's release key is built into the wallet program (its text is
-release/testnet-1.key in the source, github.com/null0z-protocol/null0z, and on null0z.org). With a wallet
-program you built from the source:
+Before running anything, check that the files are the released ones. First, the download's SHA-256 against
+the one null0z.org gives for it. Then the signatures: each file comes with a file beside it, <file>.sig, under
+the test network's release key (its text is release/testnet-1.key in the source,
+github.com/null0z-protocol/null0z, and on null0z.org). The key is built into the wallet program, but the wallet
+in this download cannot vouch for its own download: check with a wallet you already trust, one built from the
+source or from an earlier release you checked:
 
-    wallet release-check node.exe wallet.exe start.exe nlz-router.exe Null0z.cmd Wallet.cmd Miner.cmd Node.cmd Browse.cmd
+    <trusted wallet> release-check node.exe wallet.exe start.exe nlz-router.exe Null0z.cmd Wallet.cmd Miner.cmd Node.cmd Browse.cmd
         README.txt peers BUILDINFO.txt
 
 It names each file the key signed, with the release's number, and stops at the first it did not: do not run
@@ -32,6 +34,8 @@ letters and Enter; help, back and quit work in each. Mining is off until chosen 
 at low priority. A reward can be spent 20 blocks after it is mined; blocks come about once a minute.
 
 Needs: Windows 10 or later, a 64-bit processor from 2013 or later (AVX2), 4 GB of memory free.
-Windows may ask once whether the node may take connections on port 18445.
+Windows may ask once whether the node may take connections on port 18445. If another program holds that port,
+the node takes the next free one and says which. A second copy on one computer needs a folder of its own, or it
+would share the first copy's chain: mkdir data2, copy peers data2, then start.exe data2 18446.
 
 Everything else, by hand: docs/running.md in the source.

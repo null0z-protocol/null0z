@@ -30,15 +30,20 @@ user's own device. There is no delegated or third-party proving.
   Bitcoin's schedule is kept in time, not in blocks: everything per block is Bitcoin's halved. 25-coin initial
   subsidy, halving every 420,000 blocks (about 4 years), 10^-8 smallest unit, 200-block coinbase maturity (about
   16.7 hours, as Bitcoin's 100 blocks).
-  Total supply curve, eras and dates are Bitcoin's.
+  Total supply curve, eras and dates are Bitcoin's: the subsidy halves to nothing, the last unit in era 32 (year
+  128), 2,099,997,495,380,000 units in all, 20,999,974.9538 coins, and never more (protocol 15; `money::subsidy`).
 - No pre-mine.
 - A treasury share (the owner's decision, 2026-12-09): for the first four years (blocks 1 to 419,999, up to the
-  first halving) 6.9% of each block's subsidy, 1.725 coins, is the treasury's and the miner has the rest; fees
-  are all the miner's. From the first halving on there is no share. It is taken from the subsidy, so the supply
-  curve is unchanged: 724,498.275 coins in all, 3.45% of 21 million. It is paid in the open, to one transparent
+  first halving) 6.9% of each block's subsidy, 1.725 coins, is the treasury's, 6.9% (1.725) goes to the relays'
+  pool (10% from the first halving, when the treasury's share ends; protocol 15), and the miner has the rest,
+  21.55; fees are all the miner's. From the first halving on there is no treasury share. It is taken from the
+  subsidy, so the supply curve is unchanged: 724,498.275 coins in all, 3.45% of 21 million. It is paid in the
+  open, to one transparent
   address fixed in the rules (`coinbase::TREASURY`), as a transparent coin every node makes for the block
   without any transaction (`coinbase::treasury`); what the treasury receives is public, and what it then does
-  with coins it shields is as private as anyone's. No coin exists before block 1.
+  with coins it shields is as private as anyone's. The coin of block h is made at block `max(h + 200, 2h)`
+  (`coinbase::vested`, protocol 15): a block of year 2 pays a coin the treasury may spend in year 4, and the whole
+  treasury vests by year 8, no faster than it was paid. No coin exists before block 1.
 - Difficulty recalculated every block, so a small new chain cannot stall. Timestamps must be later than the median
   of the previous 11 blocks and no more than two targets ahead of a node's clock (since 2026-12-11). Since
   protocol 14 the difficulty is ASERT (Bitcoin Cash's aserti3-2d, absolute form; `chain::difficulty`) anchored as
@@ -68,11 +73,12 @@ user's own device. There is no delegated or third-party proving.
   six; recovery after a large miner leaves grows with the half-life.
 - Coinbase amounts are public, so miner issuance can be audited. Coins forged inside the shielded pool are caught
   by turnstiles (see Proof versions).
-- Tail emission (the owner's decision): the subsidy never falls below 0.3 coin per block. That floor takes over at
-  block 2,940,000 (era 8, about 28 years after launch, when supply is 20,835,912.5, the 25 coins genesis does not
-  pay left out) and adds 31,536 coins a year
-  (~0.15% and falling). Chosen over a strict cap because fee-only security is unproven and fees cannot be seen on
-  a privacy chain.
+- A cap, no tail (protocol 15, in place of the owner's tail of 2026-12-07, under the owner's delegation): the
+  subsidy halves to nothing. Miners are paid 22.5, 11.25, 5.625 and so on, by era, and by fees alone from about
+  year 60; the relays' pool, filled at 10% of the subsidy after the first halving and paid out slowly, carries
+  relays' pay to about year 75, and their lasting pay then comes from users (names, or a share of the fee floor,
+  to be decided by about year 50). Chosen for a bounded supply; a tail can still be added by upgrade if fees fall
+  short.
 
 ## Cryptographic stack
 
@@ -123,9 +129,12 @@ user's own device. There is no delegated or third-party proving.
   - View keys: one ML-KEM-1024 key pair per address (the main address and each subaddress), so subaddresses
     cannot be linked to each other. Each active address costs one decapsulation per output when scanning; wallets
     show that cost and set a limit on active subaddresses once decapsulation speed is measured.
-- Owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index, enroll_cm), with
-  `nk_cm = hash(nk_cm, nk)` and `enroll_cm = hash(enroll_cm, s)` for the enroll secret `s`, which no spend uses
-  (see "A third switch"; a channel's note holds its payer's): whoever is given the keys and `nk_cm` can check a tag and cannot spend from it, which
+- Owner tag = hash(owner, ML-DSA public key, SLH-DSA public key, nk_cm, address index, enroll_cm, move_cm), with
+  `nk_cm = hash(nk_cm, nk)`, `enroll_cm = hash(enroll_cm, s)` for the enroll secret `s`, which no spend uses
+  (see "A third switch"; a channel's note holds its payer's), and `move_cm = hash(move, move key)` (protocol 15):
+  the move key is an ML-DSA-87 key drawn from the seed under its own label, never from the spend key, and signs
+  under its own context, `null0z-move`. No rule uses it before protocol 16, where it may only move a note to the
+  same owner, so a running wallet can move its notes without holding the spend key (see "The pool schedule"). whoever is given the keys and `nk_cm` can check a tag and cannot spend from it, which
   a payment channel needs (`channels.md`). Committing to both keys from
   genesis lets a later proof version authorize with SLH-DSA even if ML-DSA is broken, with no new keys or addresses
   (the coins still pass the turnstile into the new version's pool; see Proof versions). The index gives each
@@ -148,14 +157,16 @@ already needs the shared secret. Cost: one decapsulation per output per active a
 
 ## Transaction and spend circuit
 
-Public fields: version (2 B), anchor (64 B), `not_before` (8 B, see Swaps), reveal (32 B, see Swaps), nullifiers
-(64 B each), output commitments (64 B each), second commitments (64 B each), output ciphertexts (2,273 B each: ML-KEM 1,568 + sealed note 705),
-fee (8 B, public), transparent inputs and outputs (see Transparent pool), proof. The signature is a private witness
+Public fields: version (2 B), anchor (64 B), `not_before` (8 B, see Swaps), reveal (32 B, see Swaps), pool (4 B, protocol 15,
+see "The pool schedule"), nullifiers (64 B each), output commitments (64 B each), second commitments (64 B each),
+output ciphertexts (2,273 B each: ML-KEM 1,568 + sealed note 705), moves (protocol 15: value 8 B, `inner` and
+`inner2` 64 B each, and an output as above), fee (8 B, public), transparent inputs and outputs (see Transparent pool), proof. The signature is a private witness
 and is never published. The transaction ID hashes every
 field but the proof, together with the network name, so a transaction is valid on one chain only. ML-DSA signs the
 ID with the fixed context string "null0z-tx", so a spend key's signature can never be taken for anything else.
 
-The anchor must be the tree root (`Header.tree`) at the end of one of the last 200 blocks of the active chain (about 16.7 hours): a
+The anchor must be a root of the transaction's pool's tree (protocol 15; before it, of the one tree, `Header.tree`):
+its root at the end of one of the last 200 blocks of the active chain (about 16.7 hours), or its root now: a
 consensus rule. Wallets pick the newest such height divisible by 10, so the anchor does not reveal when the wallet
 last synced or how slow its computer proves.
 
@@ -246,7 +257,7 @@ What is not, in order of what a break would cost:
    commitment and the tree above the tag, so a break of SHAKE breaks the nest too. What works is a second
    chain beside the first, a **shadow commitment**:
 
-       owner2 = H2(owner, ML-DSA key, SLH-DSA key, H2(nk), index, H2(s))    in every address, beside the owner tag
+       owner2 = H2(owner, ML-DSA key, SLH-DSA key, H2(nk), index, H2(s), H2(move key))    beside the owner tag
        inner2 = H2(inner, owner2, r, lock)                                  given by the payer, as `inner` is
        cm2    = H2(cm, value, rho, inner2)                                  in every output, beside `cm`
 
@@ -415,6 +426,12 @@ the public chain, amount included; the wallet should say so.
 - `rho = hash(rho, "coinbase", height, index)`: fixed by the chain, so a miner cannot choose a `rho` that
   collides with someone else's note.
 - Coinbase commitments enter the tree only at height + 200, which enforces maturity even though spends are private.
+- Since protocol 15 a miner may take its part in the open instead (the owner's decision, 2026-12-13): a coinbase
+  also carries public outputs, a value and a transparent address each, which count with its notes towards the
+  amount due and the 16 outputs. Each becomes a transparent coin no transaction made, `hash(mined, height, index,
+  value, t_addr)` with index 0, and enters the unspent set at height + 200 like a note's commitment enters the
+  tree, so it is spendable from the next block. Private stays the default: `node --mine` takes the address in its
+  file, shielded unless the file holds a transparent one. The treasury's coin and the relays' pay are unchanged.
 
 ## Transparent pool (optional privacy)
 
@@ -880,9 +897,40 @@ it shows nothing until the pool runs short, and until then the forger can take o
 - Limit of all three: a forger need not leave the pool. Forged notes can be paid to someone inside it, in a
   swap for another coin, and the loss then falls on whoever leaves last. The fund above is for that.
 
-#### The pool schedule, as it could work (proposed 2026-12-09, provisional, not built)
+#### The pool schedule (proposed 2026-12-09; its core built on protocol 15, 2026-12-14, provisional)
 
-Not settled before this note; nothing here is measured. It waits on the merged proof.
+Built on protocol 15, with the Cryptographer's review of the design:
+
+- A pool a period: `money::PERIOD` blocks (2,016; 120 on the public test network, so a pool's life is seen in a
+  day; 20 on the test network), `money::pool_at(height)` the newest. Each pool has its own tree; the header's
+  `tree` is `tree::over`, a hash (tag `pools`) of every pool's root in order, the newest's from its first block.
+- A transaction names its pool (`Tx.pool`, in the ID; 0 when nothing is shielded). Its anchor is a root of that
+  pool: one of the last `ANCHORS` blocks left, or the pool's root now, which no block's age ends, so a note in
+  an old pool can always be spent. Its notes go into its pool's tree.
+- The newest pool and the one before take any transaction. An older one takes no transparent input or output
+  and no relay (`Reject::Aged`): its notes leave by moves and the fee, and a note paid into it has to move again.
+- A move (`Tx.moves`, at most 16, in the ID) is a note made in the open as a reward is (`tx::Minted`: value,
+  `inner`, `inner2`, sealed note), its `rho` `tx::moved_rho(nf[0], i)`, past every output's. It goes into the
+  newest pool's tree, its value counts in the statement's `t_out`, so the proof is unchanged, and anyone opens
+  both commitments to its value (`Reject::Move`). Its amount shows.
+- Every pool's balance is kept (`State::pools`), each transaction checked in the block's order: a spend that
+  would take its pool below zero is invalid (`Reject::Pool`), the forgery's proof. A reward counts in the pool
+  it is mined in and goes into that pool's tree when it matures.
+- Transactions that move nothing take at most three quarters of a block beside their proofs (`tx::UNMOVED`).
+- The wallet pays from the two newest pools, one pool a transaction, the newest first (audit #109): the one
+  before empties by moves, each alone. Change from the one before goes to the newest as a move. A move is from a
+  pool before the newest (audit #108), so no payment escapes the three quarters of a block by moving. `wallet move` sends one note due alone, at a height drawn for it
+  in the period from its nullifier, and any note of an older pool at once; until it moves such a note is in no
+  balance. Unlike the second bullet below, a payment's notes stay in its pool, not the newest: a move would
+  else show the payment's amount.
+
+A wallet that keeps no spend key while it runs (`wallet serve`) moves its due notes at its next payment, when the
+key is given, each alone and before the payment (the Planner, 2026-12-14). A key that can only move notes to the
+same owner, so moves could go in the background at the drawn heights, is on protocol 16's list: the address
+commits to it, and the circuit opens each move to the input's owner tag (not built, not measured).
+
+Not built: the hold, free or subsidised moves (a move pays the fee floor as any payment does), joining and
+splitting notes before a move. The rest of this section is the proposal as written before.
 
 - A period of one week (2,016 blocks; the owner's direction, 2026-12-09, in place of the 4 weeks first
   written here: moves are free and paid for, so a short period costs the holder nothing but being online). A
@@ -1042,8 +1090,8 @@ point). Provisional. What can be traced depends on where the fault was:
   bytes and a key at most 60, so the key is the ID's first 32 bytes. The first block has none before it: its key
   is 32 zero bytes. The key is a block of the chain the block is on, so a fork is checked under its own.
 - Merge mining with Monero (on since 2026-12-11, from the first block; `crates/chain/src/monero.rs`). A header's
-  `aux` is empty, and the block's work is RandomX over the header under the chain's key, or it holds a Monero
-  block that commits to the header, and the block's work is that Monero block's: RandomX under the key the Monero
+  `aux` is empty, and the block's work is RandomX over the header's work blob under the chain's key, or it holds a
+  Monero block that commits to the header, and the block's work is that Monero block's: RandomX under the key the Monero
   block was mined with, over Monero's hashing blob (its header, the root of its transactions, their number),
   judged against the header's difficulty by the same rule. Either kind may follow the other; the difficulty
   adjusts over both alike. What `aux` holds: the RandomX key (32 bytes), the Monero header (major and minor
@@ -1070,16 +1118,15 @@ point). Provisional. What can be traced depends on where the fault was:
     most one block of this chain (one tag, one place). Nor is one Monero block's work counted twice on one
     chain, since each header has its own ID.
   - The cost: a header under a key the node has no machine for makes it build one (0.31 s measured, light mode) before
-    it can judge the work; a peer whose header falls short is dropped. So the keys a chain may use are bounded
-    (2026-12-11, protocol 2, from height 400 on the public test network and from the first block elsewhere;
-    `chain::monero::Seen`, numbers provisional): a merged header's key must be the key of the Monero epoch its
-    coinbase's height falls in, as Monero's schedule has it. The chain keeps, block by block, the Monero height
-    and time of its last merged block and the keys of the last two Monero epochs it has seen; a merged header
-    names a Monero height no more than 64 below the last and no more than 720 plus one a minute since it beyond;
-    an epoch seen keeps its key, and a new key comes only with a later epoch. A chain therefore takes a new key
-    about once in Monero's 2,048 blocks, some 68 hours, and for most of an epoch no new key fits at all. What
-    is left: near an epoch's end a forger can still name any key for the next epoch, once a header, on a branch
-    of its own; that costs the node one machine (0.31 s) and the forger its link.
+    it can judge the work; a peer whose header falls short is dropped. Nothing a merged block says of Monero is
+    taken on trust (protocol 15, audit #1; before it the chain kept the Monero height of its last merged block
+    and a key per Monero epoch, so one block naming a height far on, or the next epoch under a key of its own,
+    shut honest merged blocks out): a new key always fits, and a key serves from its first merged block for
+    two of Monero's epochs at Monero's pace, 491,520 s of this chain's time (`chain::monero::Seen`, `LIFE`,
+    provisional), so Monero's own key fits for as long as Monero uses it and no key lasts long enough for a
+    dataset built into hardware to pay. The chain keeps the two keys used last and when each was first used; a
+    key pushed out comes back as new. A header under a new key costs the node one machine (0.31 s) and, if its
+    work falls short, its sender the link, as it always could near an epoch's end.
   - On the wire a header's `aux` length is 2 bytes below 65,535 and, from there, 65,535 followed by the length in
     4 bytes, so headers from before keep their bytes; at most 1 MiB, since a `P2Pool` coinbase pays each miner of
     its window, about 40 bytes each. A `Headers` message carries at most 32 MiB; one that might have been cut by
@@ -1198,13 +1245,23 @@ point). Provisional. What can be traced depends on where the fault was:
       relays are volunteers.
     - **How a relay is paid: by the network, by the period (the owner's direction, 2026-12-10; the pool and an
       equal pay built 2026-12-12, protocol 7, provisional; the checks built in protocol 13).** Built: each block sets aside
-      `money::relay_share` out of the miner's reward into the pool, 3.1% of the subsidy while the treasury takes its
+      `money::relay_share` out of the miner's reward into the pool, 6.9% of the subsidy (3.1% before protocol 15) while the treasury takes its
       6.9% and 5% after, whether or not a relay is registered (the owner's rule, 2026-12-13; from block 360 on the
       public test network, whose chain set aside a relay's pay per registered relay before), a balance in the state
       (`state::State::relay_pool`); at the end of each period (`money::WEEK`: 2,016 blocks, 360 on the public test
       network) `coinbase::relay_pay` pays each relay registered as the block comes what it earned by the checks
-      below of `RELAY_PAY` (0.7 coins), or of an equal part of the pool if it holds less, as a transparent coin
-      that no transaction made, as the treasury's is. Since protocol 13 the coin's id hashes the height, the bond,
+      below of its pay, as a transparent coin that no transaction made, as the treasury's is. Since protocol 15
+      (`design/relay-pool.md`, "Decided: the launch year's pay") relay `j`, of weight `w` (its term's, 1 to 2,
+      `coinbase::weight`) and bond `b`, is paid the largest of: the launch year's taper `A w b / Σ w b`, `A` the
+      period's inflow less a 52nd for each period gone (`money::taper`); approved, `Y w min(b, B) k`, with `Y` 0.07%
+      a period (`money::YIELD`), `B` the period's bond and `k` scaling the total down to the payout `ρ Q`; and own,
+      `min(ρ Q / max(n, T_n), Y w b)`, `T_n` 600 through the launch year and rising to 6,000 over six years after it
+      (`money::relays_least`). A period pays at most `A + 2 ρ Q`, and after the launch year no coin bonded earns more
+      than `Y w`, 7.3% a year at the weight's cap. The bond `B` (`state::State::bond`) is paused at a fifth of the
+      supply over 6,000 relays, one coin at least, through the 52 periods of the launch year, then set each period
+      by the controller (`money::bond_step`): up `1 + (r − T)/(8T)` to 9/8, down to 15/16 at `T/2` and 7/8 at `T/4`,
+      `r` the relays registered, each counting its bond over `B`, one at most, and `T` 6,000. A relay registers with
+      a bond of `B` and stays registered while its outputs hold half a coin. Since protocol 13 the coin's id hashes the height, the bond,
       the value and the address: a reorganization that changes a relay's pay changes the id too, so a
       transaction whose proof was checked against the value cannot meet another value under the same id. From `money::HELD_FROM` (block 720 on the public test network, the start elsewhere)
       the pay is held at the bond's own address, its owner's only when the bond's term ends, and `relay-end`
@@ -1264,6 +1321,16 @@ point). Provisional. What can be traced depends on where the fault was:
           pays at most `2 × need × 0.7` NLZ a week: up to twice the need, every relay gets the full 0.7;
           beyond that the week's amount is split evenly. Relays are never turned away; what is not paid
           stays in the pool.
+        - *A fixed share, saved while relays are few (the owner's decision, 2026-12-13, protocol 15, in place of
+          the rule below).* Every block sets aside 6.9% of its subsidy (3.1% before protocol 15), whether or not a relay is registered, 10%
+          from block 420,000 when the treasury's 6.9% ends (with the cap); the miner keeps 90%. Each period's end
+          pays out at most a part of the pool that eases with the halvings (`money::payout`): 0.5% in the first
+          period, falling in a straight line over each halving's 208 periods towards 0.1% plus half what it
+          was above it, and 0.1% from period 2,289 (year 44), in parts per million
+          `1,000 + (4,000 >> k) (416 - j) / 416` of period `w`, `k = w / 208`, `j = w % 208`. It is shared by
+          the relays in proportion to their term weights, each paid by its checks, at most 0.7 a weight; the
+          rest stays. Pay follows the pool's inflow as it halves; nothing is stranded. Registration fees go into the same pool
+          once the registry takes them. The model is `design/relay-pool.md`. Superseded:
         - *The pool takes what the relays' pay needs, up to 0.5% (the owner's decision, 2026-12-12, in place
           of `2 × need`).* Each block sets aside `min(relays × 0.7 / 2016, 0.5% of its subsidy)` NLZ; the rest
           is the miner's. Every working relay is paid the full 0.7 until that limit, which at 25 NLZ a block is
@@ -1775,3 +1842,10 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-13 | Two independent designs for every class of primitive, and a suite number on every key, address, signature, note ciphertext and proof, with a consensus table of when each suite is accepted for new outputs and when it may only be spent into another (provisional plan). Protocol 14: the suite numbers, and transparent spends signed under ML-DSA-87 and SLH-DSA-SHAKE-256s, both required, from its first block (`tx::SWITCH`). Protocol 15: BLAKE2b-512 replaces SHA-512 as the second hash (`second`, `owner2`, `cm2`, `inner2`, the second half of a transparent address), after its circuit cost is measured, with a suite retired on the test network first. Protocol 16, with the owner's word to fetch code: hybrid KEMs, ML-KEM-1024 with HQC-256 for notes and with Classic McEliece for links (HQC-256 rather than sntrup1277: sntrup1277 is a lattice too, and hedges only against structure). Later: SLH-DSA inside the shielded proof. SHAKE256, AES-256, ML-DSA and ML-KEM stay, hedged rather than dropped | The owner, 2026-12-12: cryptography whose design rests on one standards body is not to be relied on alone, and the network must be able to change a primitive without a redesign. A weakness in one design, a standards body's influence included, must not be enough to break the coin |
 | 2026-12-13 | The anonymity network is the coin's purpose; after protocol 14 the onion findings come right after the header-DoS root, then the wallet's security fixes, then cells of one size at a steady rate and two-way circuits through three hops | The owner, 2026-12-12 |
 | 2026-12-13 | Protocol 16 (provisional): notes sealed under ML-KEM-1024 and HQC-256 together, one key derivation over both shared secrets and both ciphertexts; links later under ML-KEM-1024 and Classic McEliece with pinned relay keys. Waits on the owner's word to fetch an implementation and on HQC's standard text. BLAKE2b-512 replaces SHA-512 as the second hash in protocol 14, not 15 | November 2026's lattice papers make the first asymptotic progress aimed at ML-KEM's ring, though nothing at the coin's parameters; HQC rests outside lattices. BLAKE2b costs fewer gates than SHA-512 in the circuit, and protocol 14 voids every address anyway |
+| 2026-12-13 | A block's own work is RandomX over an 80-byte blob, not the header's encoding (protocol 15, `chain::blob`): the first 39 bytes of `head` (TupleHash256 under the tag `head` of every header field but the nonce and `aux`), the 8-byte nonce, the other 25 bytes of `head`, the difficulty. The nonce sits at byte 39, as in Monero's blob, its low 4 bytes the miner's and its high 4 a pool's; the header and its ID are unchanged | Standard Monero miners (XMRig, Stratum pools) write a 4-byte nonce at byte 39 of a job's blob; the header's byte 39 is inside `prev`. Riding protocol 15's reset avoids a fork later. Merge-mined blocks are unchanged |
+| 2026-12-13 | A miner may take its reward in the open, to a transparent address, in place of a note (the owner: "it should default to private, but it should give them the choice to change it"; protocol 15). It amends 2026-12-07's "every coin is born shielded" | Privacy is the default but not forced; pools and exchanges need rewards they can show. The coin matures as a note does, so the rule for spending a reward stays one |
+| 2026-12-13 | The relays' pool (the owner's decision, protocol 15): every block sets aside 3.1% of its subsidy into `relay_pool`, whatever the relay count, and 5% from block 420,000, when the treasury's share ends; each period's end pays `min(0.5% of the pool, relays × RELAY_PAY)`, an equal part to each relay by its checks, at most 0.7 and 7/10,000 of its bond, the rest staying; registration fees join it. Replaces the 2026-12-12 rule (`min(relays × 0.7 / 2016, 0.5% of the subsidy)`). Built on branch `protocol-15` (`money::relay_share`, `money::PAYOUT`, `coinbase::relay_pay`). |
+| 2026-12-13 | Relays against hijacking and paid by standing (the owner: "All of your ideas are approved"; "Normal relays and guards maybe longer term relays are rewarded with higher nlz payouts from the network and again this needs to work based on how valuable the coin is"; "we need to have a fix for hijacked relays"). `docs/network.md` section 21: P1, the registry's Merkle root in each header; P3, a relay's weight min(throughput, k × bond); H1, an exit's places set by a transaction the bond's owner signs, H2, a day's delay on a change and no unauthenticated ports; H3, `relay-revoke` and `relay-rekey`; pay weighted as `design/relay-pool.md`'s controller has it (P = 0.0007 B; weight min(1, bond/B_ref) × term (1 to 2) × position (1.5 for a guard once its check exists); total min(0.5% of the pool, Σ weights × P)), replacing the 2026-12-11 rule that a longer term earns nothing more; H4's count of exit reports in consensus. Protocol 15 or later; scheduled with G2 to G5. |
+| 2026-12-13 | A 21 million cap: the subsidy halves to nothing, 2,099,997,495,380,000 units in all, the last in era 32; the relays' share 10% from block 420,000; the pool's payout easing from 0.5% a period to 0.1% (protocol 15) | In place of the tail of 0.3 decided 2026-12-07, under the owner's delegation to the economics lane ("Whatever is proven as sound by the economist"), its proofs checked the same day: a bounded supply, relays paid more in present value though less in the first nine years, the pool never negative and never paying more than it holds in integers to year 150 at 0 to 100,000 relays. Fee-only security is untested; that risk is about 60 years off and a tail can be added by upgrade |
+| 2026-12-13 | The treasury's coin of block h is its own at block `max(h + MATURITY, 2h)`: all of it by year 8 (protocol 15) | The economics lane's independence rule, under the owner's delegation: the treasury cannot spend its four years' share at once, so no one buying its coins early can steer the work, and it vests no faster than it was paid |
+| 2026-12-14 | The relays' share beside the treasury is 6.9% of the subsidy in era 1 (`money::RELAYS`, 69 per mille; 3.1% before), so miners keep 86.2% to block 420,000; 10% after, unchanged (protocol 15) | The owner: "Whichever is recommended", the recommendation being 6.9% for scarcity (design/relay-pool.md); the live test network keeps 3.1% until protocol 15's reset |

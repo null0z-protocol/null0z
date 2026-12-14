@@ -1414,6 +1414,7 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         ml_dsa: count(3, 2592),
         slh_dsa: count(5, 64),
         enroll_cm: digest(17),
+        move_cm: digest(18),
         index: 9 + at as u32,
         nk: digest(7),
         r: digest(11 + at as u8),
@@ -4454,7 +4455,7 @@ fn real_opening(
                 (
                     true,
                     rows.collect(),
-                    super::read::salted(&shown.proof, shown.rows.len()),
+                    <keccak320::Mmcs as super::read::Tree>::salted(&shown.proof, shown.rows.len()),
                 )
             }
             QueryOpenings::Extension(shown) => {
@@ -4465,7 +4466,7 @@ fn real_opening(
                 (
                     false,
                     rows.collect(),
-                    super::read::salted(&shown.proof, shown.rows.len()),
+                    <keccak320::Mmcs as super::read::Tree>::salted(&shown.proof, shown.rows.len()),
                 )
             }
         })

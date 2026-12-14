@@ -92,7 +92,8 @@ pub fn view(seed: &Seed, index: u32) -> View {
 
 /// An ML-KEM-1024 key pair whose private key is wiped where it lies when it is dropped (audit #87): libcrux's pair
 /// gives no way to change its private key, so the two are kept apart. Wiping a copy taken out of the pair would
-/// leave the key itself in memory.
+/// leave the key itself in memory. A copy is wiped as the key is.
+#[derive(Clone)]
 pub struct View {
     private: MlKem1024PrivateKey,
     public: MlKem1024PublicKey,
@@ -139,11 +140,12 @@ pub fn address(seed: &Seed, index: u32) -> Address {
 /// Several addresses at once. Making the spend keys is slow (SLH-DSA), so they are made once for all of them.
 #[must_use]
 pub fn addresses(seed: &Seed, indices: impl IntoIterator<Item = u32>) -> Vec<Address> {
-    let (keys, nk) = (spend(seed), nk(seed));
-    let ((ml_dsa, slh_dsa), enroll_cm, seconds) = (public(&keys), enroll_cm(&keys), [nk2(&nk), enroll2(&keys)]);
+    let (keys, nk, [move_cm, move2]) = (spend(seed), nk(seed), moving(seed));
+    let ((ml_dsa, slh_dsa), beside) = (public(&keys), [enroll_cm(&keys), move_cm]);
+    let seconds = [nk2(&nk), enroll2(&keys), move2];
     let address = |index| Address {
         kem: view(seed, index).public_key().clone(),
-        owner: owner_tag(&ml_dsa, &slh_dsa, &nk, &enroll_cm, index),
+        owner: owner_tag(&ml_dsa, &slh_dsa, &nk, &beside, index),
         owner2: owner2(&ml_dsa, &slh_dsa, &seconds, index),
     };
     indices.into_iter().map(address).collect()
@@ -173,14 +175,28 @@ pub fn enroll_cm(keys: &Spend) -> Digest {
 /// `hash(owner, ML-DSA key, SLH-DSA key, nk_cm, index, enroll_cm)`. The index gives each address its own tag, so
 /// tags do not link addresses; the spend circuit recomputes the tag from private inputs.
 #[must_use]
-pub fn owner_tag(ml_dsa: &[u8], slh_dsa: &[u8], nk: &Digest, enroll_cm: &Digest, index: u32) -> Digest {
-    owner_tag_of(ml_dsa, slh_dsa, &nk_cm(nk), enroll_cm, index)
+pub fn owner_tag(ml_dsa: &[u8], slh_dsa: &[u8], nk: &Digest, beside: &[Digest; 2], index: u32) -> Digest {
+    owner_tag_of(ml_dsa, slh_dsa, &nk_cm(nk), beside, index)
 }
 
-/// The owner tag from `nk_cm`, for whoever does not hold `nk`.
+/// The owner tag from `nk_cm`, for whoever does not hold `nk`. `beside` is [`enroll_cm`] and the first of
+/// [`moving`].
 #[must_use]
-pub fn owner_tag_of(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, enroll_cm: &Digest, index: u32) -> Digest {
-    hash(Tag::Owner, &[ml_dsa, slh_dsa, nk_cm, &index.to_le_bytes(), enroll_cm])
+pub fn owner_tag_of(ml_dsa: &[u8], slh_dsa: &[u8], nk_cm: &Digest, beside: &[Digest; 2], index: u32) -> Digest {
+    hash(Tag::Owner, &[ml_dsa, slh_dsa, nk_cm, &index.to_le_bytes(), &beside[0], &beside[1]])
+}
+
+/// What an owner tag and its second hold of the wallet's move key: `hash(move, key)` and `second(move2, key)`.
+/// The key is ML-DSA-87, drawn from the seed under its own label and never from the spend key; no spend uses it
+/// before protocol 16, where it may only move notes to the same owner, so a running wallet can move them without
+/// the spend key (spec: "The pool schedule"). It will sign under its own context, `null0z-move`.
+#[must_use]
+pub fn moving(seed: &Seed) -> [Digest; 2] {
+    let mut pair = ml_dsa_pair(seed, b"move", 0);
+    let key = pair.verification_key.as_ref();
+    let held = [hash(Tag::Move, &[key]), second(Second::Move, &[key])];
+    pair.signing_key.as_ref_mut().zeroize();
+    held
 }
 
 /// `second(nk2, nk)`: what a second owner tag holds of the nullifier key.
@@ -195,12 +211,12 @@ pub fn enroll2(keys: &Spend) -> Digest {
     second(Second::Enroll, &[&keys.enroll[..]])
 }
 
-/// `second(owner2, ML-DSA key, SLH-DSA key, nk2, index, enroll2)`, `seconds` being [`nk2`] and [`enroll2`]: the
-/// owner tag again with no Keccak in it. Notes commit to it beside the first (`note::commitment2`), so that if
+/// `second(owner2, ML-DSA key, SLH-DSA key, nk2, index, enroll2, move2)`, `seconds` being [`nk2`], [`enroll2`]
+/// and the second of [`moving`]: the owner tag again with no Keccak in it. Notes commit to it beside the first (`note::commitment2`), so that if
 /// SHAKE256 falls a later proof version can open that chain alone (spec: "Changing a primitive quickly").
 #[must_use]
-pub fn owner2(ml_dsa: &[u8; T_KEY], slh_dsa: &[u8; 64], seconds: &[Digest; 2], index: u32) -> Digest {
-    second(Second::Owner, &[ml_dsa, slh_dsa, &seconds[0], &index.to_le_bytes(), &seconds[1]])
+pub fn owner2(ml_dsa: &[u8; T_KEY], slh_dsa: &[u8; 64], seconds: &[Digest; 3], index: u32) -> Digest {
+    second(Second::Owner, &[ml_dsa, slh_dsa, &seconds[0], &index.to_le_bytes(), &seconds[1], &seconds[2]])
 }
 
 /// Signs transaction `id` with the shielded spend key, for the spend proof to check. `randomness` must be fresh.
@@ -498,17 +514,21 @@ fn t_key(key: &[u8]) -> Digest {
 
 fn pair(seed: &Seed, labels: [&[u8]; 4], index: u32) -> Spend {
     let [slh_dsa, pk_seed] = [labels[1], labels[2]].map(|label| derive(seed, label, index));
-    // The first draw whose key the spend proof can check: the first, but for one wallet in two billion.
-    let ml_dsa = |again| {
-        let drawn = draw(seed, labels[0], index, again);
-        let pair = ml_dsa_87::generate_key_pair(std::array::from_fn(|i| drawn[i]));
-        provable(pair.verification_key.as_ref()).then_some(pair)
-    };
     Spend {
-        ml_dsa: (0..).find_map(ml_dsa).expect("draws do not run out"),
+        ml_dsa: ml_dsa_pair(seed, labels[0], index),
         slh_dsa: SigningKey::slh_keygen_internal(&slh_dsa[..32], &slh_dsa[32..], &pk_seed[..32]),
         enroll: derive(seed, labels[3], index),
     }
+}
+
+/// The first draw under `label` whose key the spend proof can check: the first, but for one wallet in two billion.
+fn ml_dsa_pair(seed: &Seed, label: &[u8], index: u32) -> MLDSA87KeyPair {
+    let ml_dsa = |again| {
+        let drawn = draw(seed, label, index, again);
+        let pair = ml_dsa_87::generate_key_pair(std::array::from_fn(|i| drawn[i]));
+        provable(pair.verification_key.as_ref()).then_some(pair)
+    };
+    (0..).find_map(ml_dsa).expect("draws do not run out")
 }
 
 fn derive(seed: &Seed, label: &[u8], index: u32) -> Zeroizing<Digest> {
@@ -562,9 +582,12 @@ mod tests {
         // uses, so another secret is another tag, and the secret is not one of the other keys'.
         let (keys, nk) = (spend(&SEED), nk(&SEED));
         let (ml_dsa, slh_dsa) = public(&keys);
-        let tag = |enroll_cm: &Digest| owner_tag(&ml_dsa, &slh_dsa, &nk, enroll_cm, 0);
-        assert_eq!(tag(&enroll_cm(&keys)), address(&SEED, 0).owner);
-        assert_ne!(tag(&[0; 64]), address(&SEED, 0).owner);
+        let tag = |beside: &[Digest; 2]| owner_tag(&ml_dsa, &slh_dsa, &nk, beside, 0);
+        let moved = moving(&SEED)[0];
+        assert_eq!(tag(&[enroll_cm(&keys), moved]), address(&SEED, 0).owner);
+        assert_ne!(tag(&[[0; 64], moved]), address(&SEED, 0).owner);
+        assert_ne!(tag(&[enroll_cm(&keys), [0; 64]]), address(&SEED, 0).owner, "and the move key");
+        assert_ne!(moving(&SEED), moving(&[8; 32]));
         assert_ne!(*keys.enroll, *nk);
         let (mut one, other) = (transparent(&SEED, 0), transparent(&SEED, 1));
         assert_ne!(*one.enroll, *other.enroll);
@@ -578,14 +601,15 @@ mod tests {
     #[test]
     fn the_second_owner_tag_binds_keys_nk_index_and_enroll_secret() {
         let (keys, nk) = (spend(&SEED), nk(&SEED));
-        let ((ml_dsa, slh_dsa), seconds) = (public(&keys), [nk2(&nk), enroll2(&keys)]);
+        let ((ml_dsa, slh_dsa), seconds) = (public(&keys), [nk2(&nk), enroll2(&keys), moving(&SEED)[1]]);
         let own = address(&SEED, 0).owner2;
         assert_eq!(own, owner2(&ml_dsa, &slh_dsa, &seconds, 0));
         assert_ne!(own, address(&SEED, 0).owner);
         assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &seconds, 1));
         assert_ne!(own, owner2(&ml_dsa, &[0; 64], &seconds, 0));
-        assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &[nk2(&[0; 64]), seconds[1]], 0));
-        assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &[seconds[0], [0; 64]], 0));
+        assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &[nk2(&[0; 64]), seconds[1], seconds[2]], 0));
+        assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &[seconds[0], [0; 64], seconds[2]], 0));
+        assert_ne!(own, owner2(&ml_dsa, &slh_dsa, &[seconds[0], seconds[1], [0; 64]], 0), "the move key");
         let other = public(&transparent(&SEED, 0)).0;
         assert_ne!(own, owner2(&other, &slh_dsa, &seconds, 0));
     }

@@ -16,8 +16,8 @@ pub const TARGET: u64 = if cfg!(feature = "test-network") {
 } else {
     300
 };
-/// The height from which a merged block's RandomX key must be one Monero's schedule allows
-/// ([`monero::Seen::next`]): set ahead on the public test network, whose blocks before it were taken without the
+/// The height from which a merged block's RandomX key must not have served past its life
+/// ([`monero::Seen::next`]): set ahead on the public test network, whose blocks before it were taken without a key
 /// rule (protocol 2, 2026-12-11), and from the first block elsewhere.
 pub const KEYS_FROM: u64 = if cfg!(feature = "public-test-network") { 400 } else { 0 };
 /// ASERT's half-life: a chain a half-life behind its schedule has its difficulty halved. Thirty-six targets, three
@@ -236,7 +236,7 @@ impl End {
     }
 
     /// Adds `h` if it has the parent, height, difficulty and time this chain requires next, and, merged, a
-    /// RandomX key Monero's schedule allows (from `KEYS_FROM`). Its proof of work is for the caller to check.
+    /// RandomX key that has not served past its life (from `KEYS_FROM`). Its proof of work is for the caller to check.
     pub fn push(&mut self, h: &Header, now: u64) -> bool {
         let times: Vec<u64> = self.past.iter().map(|&(time, _)| time).collect();
         let seen = if h.aux.is_empty() {
@@ -272,7 +272,7 @@ impl End {
     }
 }
 
-/// Whether `h` carries the work it claims: RandomX under `key`, this chain's, over its own bytes, or, merge-mined,
+/// Whether `h` carries the work it claims: RandomX under `key`, this chain's, over its work [`blob`], or, merge-mined,
 /// under the Monero block's key over that block's hashing blob, if its coinbase commits to `h`. `work` is RandomX
 /// as a function of key and bytes.
 pub fn worked(h: &Header, key: &[u8; 32], work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> bool {
@@ -282,10 +282,29 @@ pub fn worked(h: &Header, key: &[u8; 32], work: impl FnOnce(&[u8; 32], &[u8]) ->
 /// The work hash of `h` as [`worked`] judges it, or `None` if its `aux` holds no Monero block that commits to it.
 pub fn work_of(h: &Header, key: &[u8; 32], work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> Option<[u8; 32]> {
     if h.aux.is_empty() {
-        return Some(work(key, &h.encode()));
+        return Some(work(key, &blob(h)));
     }
     let blob = Monero::decode(&h.aux)?.blob(&monero::commitment(h))?;
     Some(work(&blob.0, &blob.1))
+}
+
+/// Bytes in a header's work blob.
+pub const BLOB: usize = 80;
+/// Where a miner writes its four bytes of the nonce in the blob, as a Monero miner does in Monero's blob.
+pub const NONCE_AT: usize = 39;
+
+/// What a header's work is RandomX over (protocol 15), shaped so standard Monero miners can mine it: `head`, a
+/// hash of every field but the nonce and `aux`, with the nonce's 8 bytes placed at byte [`NONCE_AT`] in it, the
+/// low 4 the miner's and the high 4 the node's or a pool's, then the difficulty. A Stratum job is this blob;
+/// a miner changes bytes 39 to 42 alone. Merge-mined headers are judged by Monero's blob instead.
+#[must_use]
+pub fn blob(h: &Header) -> [u8; BLOB] {
+    let n = |x: u64| x.to_le_bytes();
+    let (version, height, time, difficulty) = (h.version.to_le_bytes(), n(h.height), n(h.time), n(h.difficulty));
+    let head = hash(Tag::Head, &[&version, &height, &h.prev, &time, &difficulty, &h.tree, &h.txs]);
+    let (front, back) = head.split_at(NONCE_AT);
+    let bytes = [front, &h.nonce.to_le_bytes(), back, &difficulty].concat();
+    bytes.try_into().unwrap_or([0; BLOB])
 }
 
 /// The height of the block whose ID keys RandomX for the block at `height`, as Monero has it: the key changes every
@@ -634,7 +653,7 @@ mod tests {
 
     #[test]
     fn an_end_saved_with_what_its_merged_blocks_showed_reads_back_and_one_saved_before_too() {
-        let seen = monero::Seen { height: 7, time: 8, keys: [(1, [2; 32]), (3, [4; 32])] };
+        let seen = monero::Seen { keys: [(1, [2; 32]), (3, [4; 32])] };
         let end = End::new([5; 64], 9, 10, (100, (7, 8)), vec![(100, 1), (105, 2)], [[6; 64], [7; 64]]).seen(seen);
         let back = End::decode(&end.encode()).unwrap();
         assert_eq!((back.encode(), back.monero()), (end.encode(), seen));
@@ -658,5 +677,47 @@ mod tests {
         };
         assert_ne!(h.id(), Header { nonce: 9, ..h.clone() }.id());
         assert_ne!(h.id(), Header { tree: [0; 64], ..h.clone() }.id());
+    }
+
+    #[test]
+    fn the_work_blob_covers_every_field_and_leaves_the_miner_four_bytes_at_39() {
+        let h = Header {
+            aux: vec![],
+            version: 1,
+            height: 2,
+            prev: [3; 64],
+            time: 4,
+            difficulty: 5,
+            tree: [6; 64],
+            txs: [7; 64],
+            nonce: 0,
+        };
+        let base = blob(&h);
+        let changed = [
+            Header { version: 9, ..h.clone() },
+            Header { height: 9, ..h.clone() },
+            Header { prev: [9; 64], ..h.clone() },
+            Header { time: 9, ..h.clone() },
+            Header { difficulty: 9, ..h.clone() },
+            Header { tree: [9; 64], ..h.clone() },
+            Header { txs: [9; 64], ..h.clone() },
+        ];
+        for other in &changed {
+            let other = blob(other);
+            assert_ne!(other[..NONCE_AT], base[..NONCE_AT], "the field shows before the nonce");
+            assert_ne!(other[NONCE_AT + 8..], base[NONCE_AT + 8..], "and after it");
+        }
+        // A pool sets the high four bytes for each miner; the miner turns the low four, and nothing else moves.
+        let pooled = Header { nonce: 0xdead_beef << 32, ..h.clone() };
+        let mined = Header { nonce: (0xdead_beef << 32) | 0x0102_0304, ..h.clone() };
+        let (pooled, mined) = (blob(&pooled), blob(&mined));
+        assert_eq!(pooled[NONCE_AT + 4..NONCE_AT + 8], 0xdead_beef_u32.to_le_bytes());
+        assert_eq!(mined[NONCE_AT..NONCE_AT + 4], 0x0102_0304_u32.to_le_bytes());
+        let moved: Vec<usize> = (0..BLOB).filter(|&i| pooled[i] != mined[i]).collect();
+        assert!(moved.iter().all(|i| (NONCE_AT..NONCE_AT + 4).contains(i)), "{moved:?}");
+        assert_eq!(base[..NONCE_AT], pooled[..NONCE_AT], "the nonce is not in `head`");
+        // The work is RandomX over the blob, so any field changes it.
+        let seen = |h: &Header| work_of(h, &[1; 32], |_, bytes| bytes[..32].try_into().unwrap()).unwrap();
+        assert!(changed.iter().all(|other| seen(other) != seen(&h)));
     }
 }

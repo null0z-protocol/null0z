@@ -45,7 +45,7 @@ pub fn verify_wired(
 ) -> Result<(), VerificationError> {
     // Bind the statement, then the commitment, where the prover did.
     public.bind(batch, challenger)?;
-    let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, 1)?;
+    let pcs = keccak320::plain_commitment(batch.log_n(), &config.pcs, 1)?;
     pcs.observe(&proof.commitment, challenger);
 
     // Replay the reductions down to one witness claim, then check its opening.

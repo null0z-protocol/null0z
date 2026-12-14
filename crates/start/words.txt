@@ -3,8 +3,10 @@ activity.kind.sent: Sent
 error.failed: That did not work: {why}
 error.no_node: There is no node to read the chain from. Turn on Run a node, or name a node in the file {peers}.
 error.role: The role is wallet, node or miner, or none.
+error.twice: Null0z is already running with the folder {folder}. Use that window, or start a second copy with a folder of its own.
 failed.direct.note: Sent directly, the node it goes to sees this computer's address.
 failed.direct: Send it directly
+failed.refused: The first relay did not take it, so nothing was sent and nothing left your wallet. Try again in a minute.
 failed.relays.lead: The wallet could not find three relays, so it did not send. Nothing left your wallet.
 failed.title: The payment did not go through
 first.check.again: Not sure of your paper? Go back to see the 24 words again.
@@ -153,6 +155,7 @@ nav.group.wallet: Wallet
 nav.run: Run a node
 node.log.file: the file {file}
 node.log.window: the other window
+node.moved: Port {portno} was taken; using {newport}.
 node.started: The node is running. Its log is in {where}.
 node.stopped: The node is stopped
 receive.file: It is also in the file {file}.
@@ -166,6 +169,7 @@ relay.is_off.text: A relay passes on other people's private traffic. It cannot r
 relay.is_off: This computer is not a relay
 relay.is_on: This computer is a relay
 relay.on_line.text: A relay that is often off earns nothing.
+rewards.enter: Enter for private, or type public
 role.miner.text: Also mine. Each block found pays new NLZ to your wallet.
 run.ask.title: What should this computer do?
 run.is_off.text: The wallet works without one. It reads the chain from a node on the network, through relays.
@@ -173,6 +177,7 @@ run.is_off: This computer does not run a node
 run.is_on: This computer runs a node
 run.node.text: This computer checks every block and payment itself, and helps others do the same.
 run.state.miner: a node and miner
+run.state.mining: a node and miner, about {time} to a block alone
 run.state.node: a node
 secret.taken: taken
 send.amount.ask: Amount in NLZ
@@ -192,6 +197,10 @@ state.off: off
 state.on: on
 threads.ask: Mining threads, from 1 to {most}
 threads.bad: Type a number from 1 to {most}.
+time.days: {n} days
+time.hours: {n} hours
+time.minutes: {n} minutes
+time.seconds: {n} seconds
 title.wallet: Null0z wallet
 unit.seconds: s
 usage.folder:   folder  Where the wallet and the chain are kept: data if none is named.

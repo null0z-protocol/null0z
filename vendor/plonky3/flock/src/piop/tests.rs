@@ -1,6 +1,6 @@
 use alloc::vec::Vec;
 
-use p3_binary_pcs::whir::preset::keccak320::{self, Commitment, OpeningProof};
+use p3_binary_pcs::whir::preset::keccak320::{self, Commitment, PlainOpeningProof as OpeningProof};
 use p3_binary_pcs::whir::{CommitmentParams, RegionLayout, WeightedOpening};
 use p3_field::PrimeCharacteristicRing;
 use p3_keccak::Shake256Hash;
@@ -72,7 +72,7 @@ impl Shared {
         let layout = RegionLayout::allocate(&[dummy_log(batch.log_n()), batch.log_n()]);
         let [region0, region1] = [layout.regions()[0], layout.regions()[1]];
         let pcs =
-            keccak320::witness_commitment(layout.num_variables, &CommitmentParams::default(), 2)
+            keccak320::plain_commitment(layout.num_variables, &CommitmentParams::default(), 2)
                 .unwrap();
         let mut words: Vec<u64> = (0..1 << (layout.num_variables - 6))
             .map(|_| rng.next_u64())
@@ -252,8 +252,8 @@ fn the_prover_refuses_a_region_or_words_off_the_batch() {
     });
     let batch = Batch::new(&circuit, log_instances).unwrap();
     let layout = RegionLayout::allocate(&[batch.log_n(), batch.log_n()]);
-    let pcs = keccak320::witness_commitment(layout.num_variables, &CommitmentParams::default(), 2)
-        .unwrap();
+    let pcs =
+        keccak320::plain_commitment(layout.num_variables, &CommitmentParams::default(), 2).unwrap();
     let mut words = Vec::from_iter(0..1u64 << (layout.num_variables - 6));
     layout.regions()[1]
         .words_mut(&mut words)

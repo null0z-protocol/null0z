@@ -7,24 +7,25 @@ mod tests;
 
 use alloc::vec::Vec;
 
-use p3_binary_pcs::whir::preset::keccak320::{self, WitnessCommitment};
+use p3_binary_pcs::whir::preset::keccak320::{self, PlainCommitment as WitnessCommitment};
 use p3_binary_pcs::whir::{CommitmentError, SuffixTensors, WeightedClaim, preset};
 
 use crate::config::{FlockChallenger, PcsParams};
 use crate::point::{QuirkyClaim, QuirkyPoint};
 use crate::{Challenge, Val};
 
-/// Merkle commitment to committed elements.
-pub type FlockMmcs = keccak320::Mmcs;
+/// Merkle commitment to committed elements: the plain tree, with no salt (protocol 15). Only a merge is proved
+/// here; a payment's hidden proof keeps its salted tree.
+pub type FlockMmcs = keccak320::PlainMmcs;
 
 /// A witness commitment.
 pub type Commitment = keccak320::Commitment;
 
 /// What the prover keeps between committing and opening.
-pub type ProverData = keccak320::ProverData;
+pub type ProverData = keccak320::PlainProverData;
 
 /// One opening proof for every claim.
-pub type OpeningProof = keccak320::OpeningProof;
+pub type OpeningProof = keccak320::PlainOpeningProof;
 
 /// Why committing or opening fails.
 pub type OpeningError = CommitmentError;
@@ -57,7 +58,7 @@ impl WitnessPcs {
         params: &PcsParams,
         claims: usize,
     ) -> Result<Self, OpeningError> {
-        preset::keccak320::witness_commitment(num_variables, params, claims).map(Self)
+        preset::keccak320::plain_commitment(num_variables, params, claims).map(Self)
     }
 
     /// Commit to a witness's packed words, taking them over, and observe the commitment.

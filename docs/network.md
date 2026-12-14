@@ -1356,12 +1356,30 @@ user asks of it.
 6. Steady-rate links, then congestion control.
 7. Exits, opt-in.
 
-Audit findings #45, #46 and #47 on `route` are Coin's to fix on the live packets. The cells do not repeat them:
+Audit findings #45, #46 and #47 on `route` are the live packets'. The cells do not repeat them:
 
 - one size;
 - the kind is inside the authenticated body;
 - a replay opens to noise;
 - no length shows a relay its place.
+
+#45 is fixed on `route` for protocol 15 (2026-12-14), as the cells do it:
+- *Kind and size bound.* Each layer's head is sealed under the packet's kind (one-way or asking for an answer)
+  and its size as associated data. The sender picks the size before wrapping, and every hop re-pads to it. A relay
+  that pads a packet to the next size, trims it, or hands it on as the other kind makes the next head fail to open,
+  so the packet is dropped. That leaves no mark for the last node to know it by, and dropping it was always in a
+  relay's power.
+- *Answers' chunks once, in order.* A way back passes chunk `n` only if it is the next it expects. So a relay's
+  cover never covers two chunks under one number, which would show their difference, and the key's stream, to
+  whoever saw both. A way is dropped after `CHUNKS` chunks or at `BACK` (120 s). A relay cannot see where an answer
+  ends: only the sender opens its first chunk.
+- *The sender checks.* A chunk past the length the first chunk gives, or one number twice, is the path's fault, and
+  the wallet drops the path rather than wait.
+- *Replays.* A node remembers each packet that opened, by the first 32 bytes of its layer's sealed secret, for at
+  least `BACK`, up to 65,536 (2 MB). When all are younger, a new packet is dropped rather than one pushed out, so
+  none can be sent again while its answer may come. Filling the list takes about 550 packets a second that open.
+- *Not closed, as in Tor:* a last node and an entry working together can still signal by the number and timing of
+  chunks: correlation, not a mark on the bytes.
 
 ## 15. Speed
 

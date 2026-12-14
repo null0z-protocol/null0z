@@ -72,6 +72,8 @@ fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io:
         anchor: [0; 64],
         not_before: watch.end.height,
         reveal: [0; 32],
+        pool: 0,
+        moves: vec![],
         nullifiers: vec![],
         outputs: vec![],
         t_inputs: watch.public.iter().map(input).collect(),
@@ -118,9 +120,10 @@ fn show(file: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The code that names a spend when a member signs it: the first eight bytes of its ID, in hex.
+/// The code that names a spend when a member signs it: the first 16 bytes of its ID, in hex, so a coordinator
+/// cannot find a second spend with the same code (2^64 work, not 2^32: audit #97).
 fn code(tx: &Tx) -> String {
-    super::release::hex(&tx.id()[..8])
+    super::release::hex(&tx.id()[..16])
 }
 
 /// Signs the spend in `file` with this wallet's key among the members, in the members' order beside the others

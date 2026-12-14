@@ -9,7 +9,7 @@
 //! `listtransactions [* [count [skip]]]`. Amounts are in NLZ; a block's hash is the node's `getblockhash` of its
 //! `blockheight`. Provisional.
 
-use crate::{chain, sent};
+use crate::{Reader, chain, sent};
 use hash::Digest;
 use keys::{Seed, TAddr};
 use rpc::{Json, coins, quote};
@@ -84,6 +84,7 @@ struct Sent {
 /// The wallet as the calls see it.
 struct Wallet<'a> {
     seed: &'a Seed,
+    reader: Reader,
     store: &'a Path,
     node: &'a str,
     cookie: PathBuf,
@@ -99,17 +100,20 @@ struct Wallet<'a> {
 impl<'a> Wallet<'a> {
     /// The wallet with every address it gave out, its payments, and the chain as the node has it now.
     fn open(seed: &'a Seed, store: &'a Path, node: &'a str) -> io::Result<Wallet<'a>> {
-        let (view, ..) = chain(seed, store, node, &[])?;
+        let reader = Reader::new(seed, store);
+        let (view, ..) = chain(&reader, store, node, &[])?;
         let mut addrs = view.t_addrs.clone();
         let given = std::fs::read_to_string(beside(store, "issued")).map_or(Ok(0), |text| text.trim().parse());
         let given: usize = given.map_err(|_| Error::other("the file of addresses given out is not a count"))?;
         for index in addrs.len()..given {
             addrs.push(keys::t_address(&keys::transparent(seed, u32::try_from(index).map_err(Error::other)?)));
         }
-        let sent = std::fs::read(beside(store, "withdrawals")).ok().and_then(|sealed| wallet::stored(seed, &sealed));
+        let sent =
+            std::fs::read(beside(store, "withdrawals")).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
         let sent = sent.map_or_else(Vec::new, |bytes| read_sent(&bytes));
         let wallet = Wallet {
             seed,
+            reader,
             store,
             node,
             cookie: beside(store, "cookie"),
@@ -126,7 +130,7 @@ impl<'a> Wallet<'a> {
     fn follow(&self) -> io::Result<()> {
         let _one = lock(&self.following);
         let addrs = lock(&self.addrs).clone();
-        let (view, ..) = chain(self.seed, self.store, self.node, &addrs)?;
+        let (view, ..) = chain(&self.reader, self.store, self.node, &addrs)?;
         *lock(&self.view) = view;
         Ok(())
     }
@@ -163,10 +167,10 @@ impl<'a> Wallet<'a> {
             Some("getreceivedbyaddress") => {
                 let text = params.param(0).text().ok_or_else(|| wrong(-5, "Invalid address"))?;
                 let t_addr = tx::address::t_parse(text).ok_or_else(|| wrong(-5, "Invalid address"))?;
-                let index = lock(&self.addrs).iter().position(|own| *own == t_addr);
-                let index = index.ok_or_else(|| wrong(-4, "Address not found in wallet"))?;
                 let least = params.param(1).number().unwrap_or(1);
                 let view = lock(&self.view);
+                let index = view.t_addrs.iter().position(|own| *own == t_addr);
+                let index = index.ok_or_else(|| wrong(-4, "Address not found in wallet"))?;
                 let received = view
                     .moves
                     .iter()
@@ -180,7 +184,8 @@ impl<'a> Wallet<'a> {
     /// The next transparent address, watched from now on, and the count given out kept beside the store.
     fn new_address(&self) -> io::Result<String> {
         let mut addrs = lock(&self.addrs);
-        let index = u32::try_from(addrs.len()).map_err(Error::other)?;
+        // After every address the store watches too: a hub on the same store takes them from there (audit #96).
+        let index = u32::try_from(addrs.len().max(lock(&self.view).t_addrs.len())).map_err(Error::other)?;
         let t_addr = keys::t_address(&keys::transparent(self.seed, index));
         std::fs::write(beside(self.store, "issued"), (index + 1).to_string())?;
         addrs.push(t_addr);
@@ -210,7 +215,7 @@ impl<'a> Wallet<'a> {
         let failed = |e: io::Error| (-4, e.to_string());
         let _one = lock(&self.following);
         let addrs = lock(&self.addrs).clone();
-        let (view, mut node, _) = chain(self.seed, self.store, self.node, &addrs).map_err(failed)?;
+        let (view, mut node, _) = chain(&self.reader, self.store, self.node, &addrs).map_err(failed)?;
         let (fee, height) = (wallet::fee_at(0, 0, view.scale()).unwrap_or(u64::MAX), view.end.height);
         *lock(&self.view) = view;
         let (mut spent, mut total) = (vec![], 0u64);
@@ -233,7 +238,7 @@ impl<'a> Wallet<'a> {
         let mut kept = lock(&self.sent);
         kept.push(Sent { tx: id, to, amount, fee, at: height, coins });
         let bytes = write_sent(&kept);
-        let sealed = wallet::store(self.seed, &bytes, *crate::random::<12>().map_err(failed)?);
+        let sealed = wallet::store(&self.reader.key, &bytes, *crate::random::<12>().map_err(failed)?);
         std::fs::write(beside(self.store, "withdrawals"), sealed).map_err(failed)?;
         Ok(id)
     }
@@ -248,10 +253,12 @@ impl<'a> Wallet<'a> {
         }
         let height = moves.first().map(|m| m.height);
         let net: i128 = moves.iter().map(|m| if m.spent { -i128::from(m.value) } else { i128::from(m.value) }).sum();
-        let addrs = lock(&self.addrs);
+        // The view's own list: a hub on the same store may have added addresses after this server's (audit #96).
         let mut details: Vec<String> = (moves.iter())
             .filter(|m| !m.spent && ours.is_none())
-            .map(|m| entry("receive", &addrs[m.address as usize], i128::from(m.value), Some(m.index)))
+            .filter_map(|m| {
+                Some(entry("receive", view.t_addrs.get(m.address as usize)?, i128::from(m.value), Some(m.index)))
+            })
             .collect();
         let (amount, fee) = match ours {
             Some(sent) => {
@@ -272,12 +279,13 @@ impl<'a> Wallet<'a> {
 
     /// Every receipt and payment as `listtransactions` lists them, oldest first, those waiting last.
     fn entries(&self) -> Vec<String> {
-        let (view, kept, addrs) = (lock(&self.view), lock(&self.sent), lock(&self.addrs));
+        let (view, kept) = (lock(&self.view), lock(&self.sent));
         let mut listed: Vec<(u64, String)> = vec![];
         // The change of a payment made here is no receipt, as Bitcoin's wallet lists none.
         let change = |tx: &Digest| kept.iter().any(|sent| sent.tx == *tx);
         for m in view.moves.iter().filter(|m| !m.spent && !change(&m.tx)) {
-            let text = entry("receive", &addrs[m.address as usize], i128::from(m.value), Some(m.index));
+            let Some(at) = view.t_addrs.get(m.address as usize) else { continue };
+            let text = entry("receive", at, i128::from(m.value), Some(m.index));
             listed.push((m.height, mined(&text, &view, m.height, &m.tx)));
         }
         for sent in kept.iter() {
@@ -325,7 +333,7 @@ fn signed(units: i128) -> String {
 }
 
 /// The file beside `store` with `.` and `what` after its name.
-fn beside(store: &Path, what: &str) -> PathBuf {
+pub(crate) fn beside(store: &Path, what: &str) -> PathBuf {
     let mut name = store.as_os_str().to_owned();
     name.push(format!(".{what}"));
     name.into()
@@ -365,7 +373,7 @@ fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Option<&'a [u8; N]> {
 }
 
 /// The guarded value, whether or not a thread that held it panicked.
-fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 

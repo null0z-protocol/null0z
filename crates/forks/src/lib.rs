@@ -770,11 +770,7 @@ mod tests {
     /// [`block`], holding `txs`.
     fn with(state: &State, nonce: u64, extra: u64, txs: Vec<Tx>) -> Block {
         let height = state.height();
-        let coinbase = coinbase::pay(
-            height,
-            &[(MINER.clone(), (money::reward(height) - money::relay_share(height, 0)) + extra)],
-            [1; 32],
-        );
+        let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height) + extra)], [1; 32]);
         let header = Header {
             aux: vec![],
             version: state::VERSION,
@@ -786,7 +782,7 @@ mod tests {
             txs: [0; 64],
             nonce,
         };
-        let mut b = Block { header, coinbase, reports: vec![], txs, merge: vec![] };
+        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![] };
         b.header.txs = b.txs_root();
         b
     }
@@ -799,6 +795,8 @@ mod tests {
             anchor: state.tree().root(),
             not_before: state.height(),
             reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers: vec![[proof; 64], [proof + 100; 64]],
             outputs: vec![note::send(&note, &MINER, [3; 32]), note::send(&note, &MINER, [4; 32])],
             t_inputs: vec![],

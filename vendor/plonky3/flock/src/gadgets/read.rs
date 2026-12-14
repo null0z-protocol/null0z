@@ -4,13 +4,15 @@
 use alloc::vec::Vec;
 
 use p3_binary_field::{Poly64, Poly320};
-use p3_binary_pcs::whir::preset::keccak320::{OpeningProof, SALT, WitnessCommitment};
-use p3_binary_pcs::whir::{CommitmentParams, WeightedOpening};
+use p3_binary_pcs::whir::preset::keccak320::{self, WitnessCommitment};
+use p3_binary_pcs::whir::{BooleanWhirDeferredProof, CommitmentParams, WeightedOpening};
 use p3_challenger::CanObserve;
+use p3_commit::Mmcs;
 use p3_field::PrimeCharacteristicRing;
 use p3_merkle_tree::PrunedMerklePaths;
 use p3_multilinear_util::point::Point;
 use p3_sumcheck::SumcheckData;
+use p3_symmetric::MerkleCap;
 use p3_whir::pcs::proof::QueryOpenings;
 
 use super::claims::{Fixed, Given};
@@ -48,14 +50,16 @@ pub fn headers(commitment: &WitnessCommitment, claims: &[usize]) -> Option<[Vec<
     Some([reduction.0, opening.0])
 }
 
-/// The shape of an opening of `claims` under a commitment to `2^bits` bits, from the parameters alone: what
-/// every proof of them has, so a circuit that checks one is made with no proof in hand.
+/// The shape of an opening of `claims` under a commitment to `2^bits` bits whose rows carry `salt` words of salt,
+/// from the parameters alone: what every proof of them has, so a circuit that checks one is made with no proof in
+/// hand.
 #[must_use]
 pub fn shape(
     commitment: &WitnessCommitment,
     params: &CommitmentParams,
     bits: usize,
     claims: &[Vec<Fixed>],
+    salt: usize,
 ) -> Option<Opening> {
     let (folds, rows, closing) = commitment.pcs().schedule();
     let (ground, folds_ground) = commitment.pcs().grinding();
@@ -74,7 +78,7 @@ pub fn shape(
             }
             - folds[at],
         log_width: folds[at],
-        salt: SALT,
+        salt,
         words: at == 0,
         left: opening::LEFT,
         variables: folds[at + 1..].iter().sum::<usize>() + closing,
@@ -107,26 +111,41 @@ type Opened = (
     Vec<[u64; DIGEST]>,
 );
 
-/// The salt of each of `rows` rows and the shared proof's siblings, from a step's proof.
-#[cfg(feature = "salt")]
-pub(super) fn salted(
-    (salts, paths): &(Vec<Vec<Vec<Poly64>>>, PrunedMerklePaths<u64, DIGEST>),
-    _rows: usize,
-) -> (Vec<Vec<u64>>, Vec<[u64; DIGEST]>) {
-    let salt = |of: &Vec<Vec<Poly64>>| of.concat().iter().map(|word| word.to_bits()).collect();
-    (
-        salts.iter().map(salt).collect(),
-        paths.sibling_hashes.clone(),
-    )
+/// A tree an opening's rows are shown under, as a merge reads the proofs it takes: a payment's salted tree, or
+/// a merge's own plain one (protocol 15).
+pub trait Tree: Mmcs<Poly64, Commitment = MerkleCap<Poly64, [u64; DIGEST]>> {
+    /// The words of salt each row is hashed with.
+    const SALT: usize;
+
+    /// The salt of each of `rows` rows and the shared proof's siblings, from a step's proof.
+    fn salted(proof: &Self::MultiProof, rows: usize) -> (Vec<Vec<u64>>, Vec<[u64; DIGEST]>);
 }
 
-/// The salt of each of `rows` rows, none, and the shared proof's siblings, from a step's proof.
-#[cfg(not(feature = "salt"))]
-pub(super) fn salted(
-    paths: &PrunedMerklePaths<u64, DIGEST>,
-    rows: usize,
-) -> (Vec<Vec<u64>>, Vec<[u64; DIGEST]>) {
-    (alloc::vec![Vec::new(); rows], paths.sibling_hashes.clone())
+impl Tree for keccak320::PlainMmcs {
+    const SALT: usize = 0;
+
+    fn salted(
+        paths: &PrunedMerklePaths<u64, DIGEST>,
+        rows: usize,
+    ) -> (Vec<Vec<u64>>, Vec<[u64; DIGEST]>) {
+        (alloc::vec![Vec::new(); rows], paths.sibling_hashes.clone())
+    }
+}
+
+#[cfg(feature = "salt")]
+impl Tree for keccak320::Mmcs {
+    const SALT: usize = keccak320::SALT;
+
+    fn salted(
+        (salts, paths): &(Vec<Vec<Vec<Poly64>>>, PrunedMerklePaths<u64, DIGEST>),
+        _rows: usize,
+    ) -> (Vec<Vec<u64>>, Vec<[u64; DIGEST]>) {
+        let salt = |of: &Vec<Vec<Poly64>>| of.concat().iter().map(|word| word.to_bits()).collect();
+        (
+            salts.iter().map(salt).collect(),
+            paths.sibling_hashes.clone(),
+        )
+    }
 }
 
 /// An opening's proof, read.
@@ -153,14 +172,15 @@ fn limbs(element: Poly320) -> [u64; LIMBS] {
 
 impl Read {
     /// The proof of an opening of claims of these shapes under `commitment`, which is of `2^bits` bits and
-    /// was made with `params`. Nothing when the proof is not of an opening's form.
+    /// was made with `params`, its rows shown under the tree `M`. Nothing when the proof is not of an opening's
+    /// form.
     #[must_use]
-    pub fn new(
+    pub fn new<M: Tree>(
         commitment: &WitnessCommitment,
         params: &CommitmentParams,
         bits: usize,
         claims: &[Vec<Fixed>],
-        proof: &OpeningProof,
+        proof: &BooleanWhirDeferredProof<Poly64, Poly320, M>,
     ) -> Option<Self> {
         let whir = &proof.opening;
         let count = |data: &SumcheckData<Poly64, Poly320>| data.polynomial_evaluations.len();
@@ -186,13 +206,13 @@ impl Read {
                             .map(|word| [word.to_bits(), 0, 0, 0, 0])
                             .collect()
                     });
-                    let (salts, siblings) = salted(&shown.proof, shown.rows.len());
+                    let (salts, siblings) = M::salted(&shown.proof, shown.rows.len());
                     (true, rows.collect(), salts, siblings)
                 }
                 QueryOpenings::Extension(shown) => {
                     let rows = (shown.rows.iter())
                         .map(|row| row.iter().map(|&element| limbs(element)).collect());
-                    let (salts, siblings) = salted(&shown.proof, shown.rows.len());
+                    let (salts, siblings) = M::salted(&shown.proof, shown.rows.len());
                     (false, rows.collect(), salts, siblings)
                 }
             })
@@ -206,7 +226,7 @@ impl Read {
                 }
         };
         if opened.iter().any(|(_, rows, salts, _)| {
-            salts.len() != rows.len() || salts.iter().any(|salt| salt.len() != SALT)
+            salts.len() != rows.len() || salts.iter().any(|salt| salt.len() != M::SALT)
         }) {
             return None;
         }
@@ -214,7 +234,7 @@ impl Read {
             rows: opened[at].1.len(),
             depth: domain(at) - runs[at],
             log_width: runs[at],
-            salt: SALT,
+            salt: M::SALT,
             words: opened[at].0,
             left: opening::LEFT,
             variables: runs[at + 1..].iter().sum::<usize>() + count(last_folds),

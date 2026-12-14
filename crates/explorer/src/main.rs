@@ -45,7 +45,7 @@ fn main() {
 }
 
 /// A block at the chain's end: its height, its ID, and the relays' pool after it.
-type End = (u64, Digest, u64, coinbase::Checks);
+type End = (u64, Digest, u64, u64, coinbase::Checks);
 
 /// An output that is part of a relay's bond, as the chain counts it: the bond itself, a coin that came to the
 /// bond's address (`coinbase::home`), or a channel its hub split off it. The height of its block, the output, the
@@ -61,6 +61,7 @@ struct Bond {
     value: u64,
     channel: bool,
     spent: u64,
+    term: u64,
 }
 
 /// Asks the node at `node` for its chain after `known`, for as long as the link holds, and writes each block
@@ -88,12 +89,14 @@ fn follow(node: &str, to: &Path, known: &mut Vec<End>, bonds: &mut Vec<Bond>) ->
             let block = block.filter(|block| block.header == header && block.rooted()).ok_or(ErrorKind::InvalidData)?;
             bonds.retain(|bond| bond.height < header.height);
             bonds.iter_mut().filter(|bond| bond.spent >= header.height).for_each(|bond| bond.spent = 0);
-            let (pool, mut checks) = known.last().map_or_default(|(_, _, pool, checks)| (*pool, checks.clone()));
-            let (relays, pool) = relays(&block, pool, &mut checks, bonds);
+            let start = (0, money::BOND, coinbase::Checks::default());
+            let (pool, mut bond, mut checks) =
+                known.last().map_or(start, |(_, _, pool, bond, checks)| (*pool, *bond, checks.clone()));
+            let (relays, pool) = relays(&block, pool, &mut bond, &mut checks, bonds);
             let file = to.join(format!("{}.json", header.height));
             std::fs::write(file.with_extension("new"), json(&block, &id, link.protocol, &relays))?;
             std::fs::rename(file.with_extension("new"), file)?;
-            known.push((header.height, id, pool, checks));
+            known.push((header.height, id, pool, bond, checks));
             let past = known.len().saturating_sub(KEPT);
             known.drain(..past);
             let gone = |height: u64| height + KEPT as u64 <= header.height;
@@ -154,26 +157,33 @@ impl Link {
 /// What block `block` set aside for the relays and paid them, by the rules every node applies (`state::State`),
 /// with the pool before it at `pool`; marks the registered outputs it spends and adds those it registers to
 /// `bonds`. Returns that and the pool after it.
-fn relays(block: &Block, pool: u64, checks: &mut coinbase::Checks, bonds: &mut Vec<Bond>) -> (Relays, u64) {
+fn relays(
+    block: &Block,
+    pool: u64,
+    bond: &mut u64,
+    checks: &mut coinbase::Checks,
+    bonds: &mut Vec<Bond>,
+) -> (Relays, u64) {
     let height = block.header.height;
     let held = bonds.iter().filter(|bond| bond.spent == 0 && bond.until > height);
-    let registered = coinbase::registered(height, held.clone().map(|b| ((b.at, b.name, b.until, b.owner), b.value)));
-    let share = money::relay_share(height, registered.len() as u64);
-    let to = |relay: &coinbase::Registration| coinbase::relay_to(height, relay.3, coinbase::held_at(relay));
-    let paid: Vec<coinbase::Bond> = registered.iter().map(|r| (r.0, r.1, to(r))).collect();
+    let outputs = held.clone().map(|b| ((b.at, b.name, b.until, b.owner, b.term), b.value));
+    let registered = coinbase::registered(height, outputs);
+    // A proved wrong's pay taken back joins the pool with the block's share (`state` checks it).
+    let share = money::relay_share(height) + block.wrongs.iter().map(|wrong| wrong.taken).sum::<u64>();
+    let paid = coinbase::bonds(height, &registered);
     let names: Vec<_> = paid.iter().map(|bond| bond.1).collect();
     checks.take(height, &block.header.id(), &names, &block.reports); // the node checked them
-    let (made, after) = coinbase::relay_pay(height, pool + share, &paid, checks);
+    let (made, after) = coinbase::relay_pay(height, pool + share, *bond, &paid, checks);
+    *bond = coinbase::next_bond(height, *bond, &paid);
     let stakes = registered
         .iter()
         .map(|relay| {
-            let own: Vec<&Bond> = held.clone().filter(|bond| bond.name == relay.1).collect();
+            let own: Vec<&Bond> = held.clone().filter(|bond| bond.name == relay.0.1).collect();
             let channels = own.iter().filter(|bond| bond.channel).map(|bond| bond.value).sum();
-            (relay.1, own.iter().map(|bond| bond.value).sum(), channels, relay.2)
+            (relay.0.1, own.iter().map(|bond| bond.value).sum(), channels, relay.0.2)
         })
         .collect();
-    let mut coins: Vec<((Digest, u32), u64, TAddr)> =
-        made.iter().map(|(at, out)| (*at, out.value, out.t_addr)).collect();
+    let mut coins: Vec<((Digest, u32), u64, TAddr)> = Vec::new();
     for tx in &block.txs {
         for input in &tx.t_inputs {
             if let Some(bond) = bonds.iter_mut().find(|bond| bond.spent == 0 && bond.at == (input.tx, input.index)) {
@@ -186,14 +196,22 @@ fn relays(block: &Block, pool: u64, checks: &mut coinbase::Checks, bonds: &mut V
                 tx.t_outputs.get(usize::from(relay.bond)).map_or(0, |out| out.value),
             );
             let (until, name, owner, channel) = (relay.until, relay.name, relay.owner, relay.receiver.is_some());
-            bonds.push(Bond { height, at, until, name, owner, value, channel, spent: 0 });
+            // Split off a bond it spends, it keeps that bond's term, as the state reckons it.
+            let split = bonds.iter().find(|bond| {
+                bond.spent == height
+                    && tx.t_inputs.iter().any(|input| (input.tx, input.index) == bond.at)
+                    && (bond.name, bond.until) == (name, until)
+            });
+            let term = split.map_or(until.saturating_sub(height), |bond| bond.term);
+            bonds.push(Bond { height, at, until, name, owner, value, channel, spent: 0, term });
         }
         coins.extend((0u32..).zip(&tx.t_outputs).map(|(index, out)| ((tx.id(), index), out.value, out.t_addr)));
     }
-    // Coins that come to a bond's address are the bond's (`coinbase::home`), as the state counts them.
+    // Coins that come to a bond's address are the bond's (`coinbase::home`), as the state counts them: a bond spent
+    // here counts too, raised in place; relay pay does not.
     let homes: Vec<(TAddr, Bond)> = bonds
         .iter()
-        .filter(|bond| bond.spent == 0)
+        .filter(|bond| bond.spent == 0 || bond.spent == height)
         .map(|bond| (coinbase::home(&bond.name, bond.until, &bond.owner), bond.clone()))
         .collect();
     for (at, value, t_addr) in coins {
@@ -202,13 +220,13 @@ fn relays(block: &Block, pool: u64, checks: &mut coinbase::Checks, bonds: &mut V
             bonds.push(Bond { height, at, value, channel: false, spent: 0, ..bond });
         }
     }
-    let paid = made.into_iter().zip(&registered).map(|(coin, relay)| (coin, relay.1)).collect();
-    (Relays { share, pool: after, paid, stakes }, after)
+    let paid = made;
+    (Relays { share: money::relay_share(height), pool: after, paid, stakes }, after)
 }
 
-/// A block's part in the relays' pay: what it set aside, the pool after it, the coins it paid with the name of
-/// each relay paid, and the relays registered as it came, each with its bond's total, how much of it is out in
-/// channels, and the height its term ends.
+/// A block's part in the relays' pay: what it set aside (pay a proved wrong takes back is not new), the pool after
+/// it, the coins it paid with the name of each relay paid, and the relays registered as it came, each with its
+/// bond's total, how much of it is out in channels, and the height its term ends.
 struct Relays {
     share: u64,
     pool: u64,
@@ -220,9 +238,12 @@ struct Relays {
 /// makes, its fee and its transparent part, and no more is on the chain. Amounts are in the smallest unit; the
 /// nonce is text, since it need not fit the numbers of JSON's readers. `bytes` counts each proof as its hash.
 /// `merged` says a Monero block carries the work; `protocol` is the one the node it came from runs. `treasury` is
-/// the coin every node makes for the treasury at this height, which no transaction carries (`coinbase::treasury`),
-/// and `treasury_to` its address as text. A transparent input spent by k of n members' signatures carries `k` and
-/// `n`. Each transparent output is its value and address; a relay's registration
+/// the treasury's share of this block, and `treasury_coin` the treasury's coin that vests at it, which every node
+/// makes and no transaction carries (`coinbase::vested`), `treasury_vested` that coin's value, and `treasury_to` its
+/// address as text. `reward` is the miner's, notes and coins in the open together, and `mined` the coins in the open,
+/// which no transaction carries either (`coinbase::public`). A transaction's `pool` is the pool it pays in and
+/// `moved` the value of each note it moves to the newest, which the chain shows. A transparent input spent by k of n
+/// members' signatures carries `k` and `n`. Each transparent output is its value and address; a relay's registration
 /// is the relay's name, which output is its bond, the address the bond returns to and the height it may.
 /// A hub's channel registered for its relay also names its `receiver`. `relay_share` is what the block set aside
 /// for the relays, `relay_pool` what the pool holds after it, `relay_paid` the coins it paid them, which no
@@ -231,19 +252,33 @@ struct Relays {
 fn json(block: &Block, id: &Digest, protocol: u32, relays: &Relays) -> String {
     let Header { version, height, prev, time, difficulty, nonce, aux, .. } = &block.header;
     let merged = !aux.is_empty();
-    let (coin, share) =
-        coinbase::treasury(*height).map_or((String::new(), 0), |((id, _), coin)| (hex(&id), coin.value));
-    let reward: u64 = block.coinbase.rewards.iter().map(|reward| reward.value).sum();
+    let share = money::treasury(*height);
+    let coin = coinbase::vested(*height).map_or(String::new(), |((id, _), _)| hex(&id));
+    let public = coinbase::public(&block.coinbase);
+    let reward: u64 = block.coinbase.rewards.iter().map(|reward| reward.value).sum::<u64>()
+        + public.iter().map(|(_, out)| out.value).sum::<u64>();
+    let vested = coinbase::vested(*height).map_or(0, |(_, out)| out.value);
     let fees: u64 = block.txs.iter().map(|tx| tx.fee).sum();
     let mut out = format!(
         "{{\"height\":{height},\"id\":\"{}\",\"prev\":\"{}\",\"time\":{time},\"difficulty\":{difficulty},\
          \"nonce\":\"{nonce}\",\"version\":{version},\"bytes\":{},\"reward\":{reward},\"fees\":{fees},\
          \"merged\":{merged},\"protocol\":{protocol},\"treasury\":{share},\"treasury_coin\":\"{coin}\",\
-         \"treasury_to\":\"{}\",\"relay_share\":{},\"relay_pool\":{},\"relay_paid\":[{}],\"relays\":[{}],\"txs\":[",
+         \"treasury_vested\":{vested},\"treasury_to\":\"{}\",\"mined\":[{}],\"relay_share\":{},\
+         \"relay_pool\":{},\"relay_paid\":[{}],\"relays\":[{}],\"txs\":[",
         hex(id),
         hex(prev),
         block.encode().len(),
         t_text(&coinbase::TREASURY),
+        public
+            .iter()
+            .map(|((coin, _), out)| format!(
+                "{{\"coin\":\"{}\",\"value\":{},\"to\":\"{}\"}}",
+                hex(coin),
+                out.value,
+                t_text(&out.t_addr)
+            ))
+            .collect::<Vec<_>>()
+            .join(","),
         relays.share,
         relays.pool,
         relays
@@ -297,11 +332,14 @@ fn json(block: &Block, id: &Digest, protocol: u32, relays: &Relays) -> String {
         });
         let _ = write!(
             out,
-            "{}{{\"id\":\"{}\",\"inputs\":{},\"outputs\":{},\"fee\":{},\"t_in\":[{}],\"t_out\":[{}],\"relay\":{relay}}}",
+            "{}{{\"id\":\"{}\",\"inputs\":{},\"outputs\":{},\"pool\":{},\"moved\":[{}],\"fee\":{},\
+             \"t_in\":[{}],\"t_out\":[{}],\"relay\":{relay}}}",
             if at == 0 { "" } else { "," },
             hex(&tx.id()),
             tx.nullifiers.len(),
             tx.outputs.len(),
+            tx.pool,
+            tx.moves.iter().map(|moved| moved.value.to_string()).collect::<Vec<_>>().join(","),
             tx.fee,
             spent.join(","),
             made.join(","),
@@ -317,17 +355,17 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-/// The files of the chain's end in `to`: `end`, a height, an ID, the relays' pool and the checks after it a
+/// The files of the chain's end in `to`: `end`, a height, an ID, the relays' pool, the bond and the checks after it a
 /// line, oldest first; `relays`, a registered output a line.
 fn keep(to: &Path, known: &[End], bonds: &[Bond]) -> io::Result<()> {
-    let end = known.iter().fold(String::new(), |mut lines, (height, id, pool, checks)| {
-        let _ = writeln!(lines, "{height} {} {pool} {}", hex(id), hex(&checks.encode()));
+    let end = known.iter().fold(String::new(), |mut lines, (height, id, pool, bond, checks)| {
+        let _ = writeln!(lines, "{height} {} {pool} {bond} {}", hex(id), hex(&checks.encode()));
         lines
     });
     let relays = bonds.iter().fold(String::new(), |mut lines, bond| {
-        let Bond { height, at: (tx, index), until, name, owner, value, channel, spent } = bond;
+        let Bond { height, at: (tx, index), until, name, owner, value, channel, spent, term } = bond;
         let (tx, name, owner, channel) = (hex(tx), hex(name), hex(owner), u8::from(*channel));
-        let _ = writeln!(lines, "{height} {tx} {index} {until} {name} {owner} {value} {channel} {spent}");
+        let _ = writeln!(lines, "{height} {tx} {index} {until} {name} {owner} {value} {channel} {spent} {term}");
         lines
     });
     std::fs::write(to.join("relays.new"), relays)?;
@@ -340,14 +378,14 @@ fn keep(to: &Path, known: &[End], bonds: &[Bond]) -> io::Result<()> {
 /// block.
 fn kept(to: &Path) -> (Vec<End>, Vec<Bond>) {
     let end = |line: &str| match line.split(' ').collect::<Vec<_>>()[..] {
-        [height, id, pool, checks] => {
+        [height, id, pool, bond, checks] => {
             let checks = coinbase::Checks::decode(&mut &bytes(checks)?[..])?;
-            Some((height.parse().ok()?, bytes(id)?.try_into().ok()?, pool.parse().ok()?, checks))
+            Some((height.parse().ok()?, bytes(id)?.try_into().ok()?, pool.parse().ok()?, bond.parse().ok()?, checks))
         }
         _ => None,
     };
     let bond = |line: &str| match line.split(' ').collect::<Vec<_>>()[..] {
-        [height, tx, index, until, name, owner, value, channel, spent] => Some(Bond {
+        [height, tx, index, until, name, owner, value, channel, spent, term] => Some(Bond {
             height: height.parse().ok()?,
             at: (bytes(tx)?.try_into().ok()?, index.parse().ok()?),
             until: until.parse().ok()?,
@@ -356,6 +394,7 @@ fn kept(to: &Path) -> (Vec<End>, Vec<Bond>) {
             value: value.parse().ok()?,
             channel: channel == "1",
             spent: spent.parse().ok()?,
+            term: term.parse().ok()?,
         }),
         _ => None,
     };
@@ -381,7 +420,7 @@ mod tests {
     #[test]
     fn a_header_keeps_the_blocks_up_to_the_one_it_follows() {
         let none = coinbase::Checks::default;
-        let known = [(1, [1; 64], 0, none()), (2, [2; 64], 0, none()), (3, [3; 64], 0, none())];
+        let known = [(1, [1; 64], 0, 1, none()), (2, [2; 64], 0, 1, none()), (3, [3; 64], 0, 1, none())];
         assert_eq!(place(&known, &header(4, [3; 64])), Some(3));
         assert_eq!(place(&known, &header(3, [2; 64])), Some(2), "another third block replaces the third");
         assert_eq!(place(&known, &header(0, [0; 64])), Some(0), "a chain read from its first block");
@@ -395,7 +434,7 @@ mod tests {
         std::fs::create_dir_all(&to).unwrap();
         assert_eq!(kept(&to), (vec![], vec![]));
         let none = coinbase::Checks::default;
-        let known = vec![(7, [0xab; 64], 0, none()), (8, [0x01; 64], 1_234, none())];
+        let known = vec![(7, [0xab; 64], 0, 1, none()), (8, [0x01; 64], 1_234, 5, none())];
         let bonds = vec![Bond {
             height: 5,
             at: ([3; 64], 1),
@@ -405,6 +444,7 @@ mod tests {
             value: 10,
             channel: true,
             spent: 7,
+            term: 400,
         }];
         keep(&to, &known, &bonds).unwrap();
         assert_eq!(kept(&to), (known, bonds));

@@ -60,7 +60,7 @@ pub const PENDING: u64 = 24;
 /// leaves the saved view good. Provisional.
 pub const SETTLED: usize = 20;
 /// Bytes of a note in a saved view: its place, address, owner tag, `r`, nullifier and path, then the note.
-const COIN: usize = 8 + 4 + 64 + 64 + 64 + DEPTH * 64 + 8 + 64 + MEMO + note::LOCK;
+const COIN: usize = 4 + 8 + 8 + 4 + 64 + 64 + 64 + DEPTH * 64 + 8 + 64 + MEMO + note::LOCK;
 /// Bytes of a sent payment in a saved view.
 const PAID: usize = 64 + 64 + 4 * 8 + MEMO;
 /// The bytes of a move in the store: its transaction, index, address, value, height and whether it was spent.
@@ -109,7 +109,8 @@ pub fn words(seed: &Seed) -> Zeroizing<String> {
 /// written down wrong).
 #[must_use]
 pub fn seed(words: &str) -> Option<Zeroizing<Seed>> {
-    let mnemonic = Mnemonic::parse_normalized(&words.split_whitespace().collect::<Vec<_>>().join(" ")).ok()?;
+    let joined = Zeroizing::new(words.split_whitespace().collect::<Vec<_>>().join(" ")); // audit #98
+    let mnemonic = Mnemonic::parse_normalized(&joined).ok()?;
     let (entropy, len) = mnemonic.to_entropy_array();
     let entropy = Zeroizing::new(entropy);
     (len == 32).then(|| Zeroizing::new(std::array::from_fn(|i| entropy[i])))
@@ -156,8 +157,12 @@ pub fn unlock(text: &str, passphrase: &str) -> Option<Zeroizing<Seed>> {
 
 /// A note the wallet may spend: its own, or one another wallet saved with this one as its backup.
 pub struct Owned {
-    /// Its place in the commitment tree.
+    /// The pool whose tree holds it (spec: "The pool schedule").
+    pub pool: u32,
+    /// Its place in that pool's tree.
     pub position: u64,
+    /// The block it came in: for a mining reward, the block that mined it, not the one it matured in.
+    pub height: u64,
     /// The wallet's address that spends it: the one it was paid to, or the one its lock names for the refund.
     pub address: u32,
     /// The owner tag it was paid to: another wallet's if this one is its backup.
@@ -170,7 +175,8 @@ pub struct Owned {
     pub nullifier: Digest,
 }
 
-/// What scanning needs, made once: each address's view key and two owner tags, and `nk`.
+/// What scanning needs, made once: each address's view key and two owner tags, and `nk`. Nothing in it spends.
+#[derive(Clone)]
 pub struct Viewer {
     addresses: Vec<(keys::View, Digest, Digest)>,
     nk: Zeroizing<Digest>,
@@ -185,6 +191,17 @@ impl Viewer {
         let watched = |(index, to): (u32, Address)| (keys::view(seed, index), to.owner, to.owner2);
         let addresses = (0..).zip(keys::addresses(seed, 0..count)).map(watched).collect();
         Viewer { addresses, nk: keys::nk(seed), saving: secrets(seed) }
+    }
+
+    /// The addresses watched, as a payer is given them.
+    #[must_use]
+    pub fn addresses(&self) -> Vec<Address> {
+        let address = |(view, owner, owner2): &(keys::View, Digest, Digest)| Address {
+            kem: view.public_key().clone(),
+            owner: *owner,
+            owner2: *owner2,
+        };
+        self.addresses.iter().map(address).collect()
     }
 
     /// Whether the note is the wallet's to spend: under no lock, or under one the wallet made when it saved the
@@ -203,7 +220,7 @@ impl Viewer {
             for (address, (view, owner, owner2)) in (0u32..).zip(&self.addresses) {
                 if let Some((note, r)) = note::receive(output, view, owner, owner2) {
                     let nullifier = note::nullifier(&note, &self.nk, &r);
-                    found.push(Owned { position, address, owner: *owner, note, r, nullifier });
+                    found.push(Owned { pool: 0, position, height: 0, address, owner: *owner, note, r, nullifier });
                 }
             }
         }
@@ -308,11 +325,19 @@ pub fn choose<'a>(
 ) -> Option<(Vec<Spent<'a>>, u64)> {
     let plain = notes.into_iter().filter(|(coin, _)| coin.note.lock.is_none() && coin.note.value > 0);
     let mut plain: Vec<Spent> = plain.map(|(coin, path)| (coin, *path)).collect();
-    plain.sort_by_key(|(coin, _)| Reverse(coin.note.value));
-    (0..=plain.len()).find_map(|count| {
-        let (fee, coins) = (fee_at(count, pays, scale)?, &plain[..count]);
-        let held = coins.iter().try_fold(0u64, |sum, (coin, _)| sum.checked_add(coin.note.value))?;
-        (held >= amount.checked_add(fee)?).then(|| (coins.to_vec(), fee))
+    plain.sort_by_key(|(coin, _)| (Reverse(coin.pool), Reverse(coin.note.value)));
+    // One pool's notes in a transaction, the newest pool's first: a payment from the pool before would make its
+    // change a move, public, and its payee's note one in that pool, public when moved. Notes there move alone
+    // (audit #109).
+    let mut pools: Vec<u32> = plain.iter().map(|(coin, _)| coin.pool).collect();
+    pools.dedup();
+    pools.into_iter().find_map(|pool| {
+        let these: Vec<Spent> = plain.iter().filter(|(coin, _)| coin.pool == pool).copied().collect();
+        (0..=these.len()).find_map(|count| {
+            let (fee, coins) = (fee_at(count, pays, scale)?, &these[..count]);
+            let held = coins.iter().try_fold(0u64, |sum, (coin, _)| sum.checked_add(coin.note.value))?;
+            (held >= amount.checked_add(fee)?).then(|| (coins.to_vec(), fee))
+        })
     })
 }
 
@@ -342,7 +367,8 @@ pub struct Paid {
 /// about the chain must do the chain's work; it checks no transaction.
 pub struct Ledger {
     viewer: Viewer,
-    tree: Tree,
+    /// Each pool's tree, the first pool's first.
+    trees: Vec<Tree>,
     /// The coinbases of the last blocks, whose rewards are not yet in the tree: `money::MATURITY` at most.
     maturing: VecDeque<Coinbase>,
     /// The end of the chain taken: its last block's ID (zeros for none), the number of blocks, and its work.
@@ -369,14 +395,16 @@ pub struct Ledger {
     pub relays: Vec<Bond>,
     /// Coins set aside for the relays and not yet paid to them, as a node counts them (`state::State::relay_pool`).
     pub relay_pool: u64,
+    /// The bond of the period, as a node sets it (`state::State::bond`).
+    pub bond: u64,
     /// Who checks whom and each relay's count of the period, as a node counts them (`state::State::checks`): what
     /// the relays' pay follows.
     pub checks: coinbase::Checks,
     /// The transparent addresses the wallet's bonds come back to, `keys::t_address` of each of `BONDS`: a relay's
     /// pay is looked for at them. Empty until the wallet sets them.
     pub bond_addrs: Vec<TAddr>,
-    /// The relay pay earned by the wallet's bonds and held at them, each its owner's when its bond's term ends
-    /// (`coinbase::relay_to`): `relay-end` takes it with the bond.
+    /// The relay pay earned by the wallet's bonds, each held a quarter at an address of its relay's and its owner's
+    /// from `bond`'s height on (`coinbase::pay_at`): `relay-end` takes what is released.
     pub held: Vec<Public>,
     /// Every transparent coin a transaction paid to `t_addrs` and every one a transaction spent, oldest first: what
     /// an exchange's calls list (`wallet rpc`).
@@ -422,6 +450,20 @@ pub struct Bond {
     /// Whether it is a channel the relay's hub opened, shared with a receiver, and no bond: its owner takes it
     /// back as a channel, not with `relay-end`.
     pub channel: bool,
+    /// The term chosen when the bond was posted, in blocks: its term weight (`coinbase::weight`).
+    pub term: u64,
+}
+
+/// The transparent coins a store lists as come and gone (`Ledger::moves`), and whether bytes were left over.
+fn moves(b: &[u8]) -> Option<(Vec<Move>, bool)> {
+    let (moves, worn) = b.as_chunks::<MOVE>();
+    let moves = moves.iter().map(|b| {
+        let b = &mut &b[..];
+        let (tx, index, address) = (*take(b)?, u32::from_le_bytes(*take(b)?), u32::from_le_bytes(*take(b)?));
+        let (value, height, [gone]) = (u64::from_le_bytes(*take(b)?), u64::from_le_bytes(*take(b)?), *take(b)?);
+        Some(Move { tx, index, address, value, height, spent: gone == 1 })
+    });
+    Some((moves.collect::<Option<_>>()?, !worn.is_empty()))
 }
 
 impl Ledger {
@@ -429,11 +471,11 @@ impl Ledger {
     #[must_use]
     pub fn new(viewer: Viewer) -> Ledger {
         let end = End::new([0; 64], 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]);
-        let (tree, maturing) = (Tree::default(), VecDeque::new());
+        let (trees, maturing) = (vec![Tree::default()], VecDeque::new());
         let (notes, sent, paid) = (vec![], vec![], vec![]);
         Ledger {
             viewer,
-            tree,
+            trees,
             maturing,
             end,
             notes,
@@ -445,6 +487,7 @@ impl Ledger {
             shown: vec![],
             relays: vec![],
             relay_pool: 0,
+            bond: money::BOND,
             checks: coinbase::Checks::default(),
             bond_addrs: vec![],
             held: vec![],
@@ -456,7 +499,7 @@ impl Ledger {
     /// The bonds and hub channels that count at the end of the chain taken: unspent, term not out, and their
     /// relay registered (`coinbase::registered`).
     pub fn registered(&self) -> impl Iterator<Item = &Bond> {
-        let names: Vec<[u8; 32]> = self.reckoned(self.end.height).into_iter().map(|relay| relay.1).collect();
+        let names: Vec<[u8; 32]> = self.reckoned(self.end.height).into_iter().map(|(relay, _)| relay.1).collect();
         self.relays.iter().filter(move |bond| bond.until > self.end.height && names.contains(&bond.name))
     }
 
@@ -472,8 +515,9 @@ impl Ledger {
     }
 
     /// The relays registered as block `height` comes, once each, as a node reckons them.
-    fn reckoned(&self, height: u64) -> Vec<coinbase::Registration> {
-        let outputs = self.relays.iter().map(|bond| ((bond.at, bond.name, bond.until, bond.owner), bond.value));
+    fn reckoned(&self, height: u64) -> Vec<(coinbase::Registration, u64)> {
+        let outputs =
+            self.relays.iter().map(|bond| ((bond.at, bond.name, bond.until, bond.owner, bond.term), bond.value));
         coinbase::registered(height, outputs)
     }
 
@@ -485,10 +529,38 @@ impl Ledger {
         Ledger { paid, t_addrs: self.t_addrs, ..Ledger::new(self.viewer) }
     }
 
-    /// The root of the tree after the last block: the anchor for a transaction made now.
+    /// The root of the newest pool's tree after the last block: the anchor for a transaction made now.
     #[must_use]
     pub fn anchor(&self) -> Digest {
-        self.tree.root()
+        self.anchor_of(self.newest())
+    }
+
+    /// The root of `pool`'s tree after the last block: the anchor for spending its notes.
+    #[must_use]
+    pub fn anchor_of(&self, pool: u32) -> Digest {
+        self.trees.get(pool as usize).map_or_else(|| Tree::default().root(), Tree::root)
+    }
+
+    /// The pool the next block makes notes in.
+    #[must_use]
+    pub fn newest(&self) -> u32 {
+        money::pool_at(self.end.height)
+    }
+
+    /// The notes to move to the newest pool by a block at the next height: each in a pool before the newest, at a
+    /// height drawn for it in the period from its nullifier so a wallet's moves do not go together; and any older
+    /// at once. A note a transaction sent in the last `PENDING` blocks spends is not due again.
+    #[must_use]
+    pub fn due(&self) -> Vec<&Coin> {
+        let (newest, height) = (self.newest(), self.end.height);
+        let drawn = |coin: &Owned| {
+            let lot = hash::hash(hash::Tag::Lot, &[&coin.nullifier, &newest.to_le_bytes()]);
+            u64::from_le_bytes(*lot.first_chunk().unwrap_or(&[0; 8])) % money::PERIOD
+        };
+        let unsent = |coin: &Owned| self.sent.iter().all(|(nullifier, _)| *nullifier != coin.nullifier);
+        let plain = |coin: &Owned| coin.note.lock.is_none() && coin.note.value > 0 && unsent(coin);
+        let due = |coin: &Owned| coin.pool + 1 < newest || coin.pool < newest && height % money::PERIOD >= drawn(coin);
+        self.notes.iter().filter(|(coin, _)| plain(coin) && due(coin)).collect()
     }
 
     /// Whether `coin` is locked to this wallet under another's lock, as a swap pays: this wallet's with the
@@ -512,16 +584,33 @@ impl Ledger {
         self.paid.iter().any(|paid| (0..).take(most).any(|index| note::rho(&paid.nullifier, index) == coin.note.rho))
     }
 
-    /// The notes no transaction sent in the last `PENDING` blocks spends.
+    /// The wallet's mining rewards not yet in the tree, each with its value and the height it can be spent from.
+    #[must_use]
+    pub fn ripening(&self) -> Vec<(u64, u64)> {
+        let each = self.maturing.iter().flat_map(|coinbase| {
+            let found = self.viewer.scan(coinbase.rewards.iter().map(|reward| (0, &reward.output)));
+            found.into_iter().map(|coin| (coin.note.value, coinbase::matures_at(coinbase.height)))
+        });
+        each.collect()
+    }
+
+    /// The notes a payment may spend: in the newest pool or the one before, and spent by no transaction sent in
+    /// the last `PENDING` blocks. One in an older pool moves first ([`Ledger::due`]): until then it counts as not
+    /// yet received.
     pub fn free(&self) -> impl Iterator<Item = &Coin> {
-        self.notes.iter().filter(|(coin, _)| self.sent.iter().all(|(nullifier, _)| *nullifier != coin.nullifier))
+        let oldest = self.newest().saturating_sub(1);
+        let unsent = |coin: &Owned| self.sent.iter().all(|(nullifier, _)| *nullifier != coin.nullifier);
+        self.notes.iter().filter(move |(coin, _)| coin.pool >= oldest && unsent(coin))
     }
 
     /// The view as bytes, for the wallet to keep. They hold its notes: [`store`] seals them.
     #[must_use]
     pub fn encode(&self) -> Zeroizing<Vec<u8>> {
-        let mut b = Zeroizing::new(self.tree.encode());
-        let mut put = |bytes: &[u8]| b.extend([&(bytes.len() as u64).to_le_bytes()[..], bytes].concat());
+        // Each part wiped, and the whole made at its size: a buffer that grows leaves its old copies (audit #98).
+        let trees: Vec<u8> = self.trees.iter().flat_map(Tree::encode).collect();
+        let mut parts = vec![Zeroizing::new(chunk(&trees))];
+        let mut put =
+            |bytes: &[u8]| parts.push(Zeroizing::new([&(bytes.len() as u64).to_le_bytes()[..], bytes].concat()));
         put(&self.end.encode());
         put(&self
             .sent
@@ -553,18 +642,32 @@ impl Ledger {
             [&coin.tx[..], &numbers.concat(), &until.to_le_bytes(), &name].concat()
         });
         put(&held.collect::<Vec<_>>());
-        put(&self.relays.iter().map(|bond| u8::from(bond.channel)).collect::<Vec<_>>());
+        // Each relay's channel mark and term share a chunk: a view kept before terms holds the mark alone.
+        put(&self
+            .relays
+            .iter()
+            .flat_map(|bond| [&[u8::from(bond.channel)][..], &bond.term.to_le_bytes()].concat())
+            .collect::<Vec<_>>());
         let moves = self.moves.iter().flat_map(|m| {
             let numbers = [&m.index.to_le_bytes()[..], &m.address.to_le_bytes(), &m.value.to_le_bytes()];
             [&m.tx[..], &numbers.concat(), &m.height.to_le_bytes(), &[u8::from(m.spent)]].concat()
         });
         put(&moves.collect::<Vec<_>>());
+        put(&self.bond.to_le_bytes());
         for (coin, path) in &self.notes {
             let (note, lock) = (&coin.note, note::lock_bytes(coin.note.lock.as_ref()));
             let (place, value) = (coin.position.to_le_bytes(), note.value.to_le_bytes());
-            b.extend([&place[..], &coin.address.to_le_bytes(), &coin.owner, &coin.r[..], &coin.nullifier].concat());
-            b.extend(path.as_flattened());
-            b.extend(Zeroizing::new([&value[..], &note.rho, &note.memo, &lock].concat()).iter());
+            let (pool, height, address) =
+                (coin.pool.to_le_bytes(), coin.height.to_le_bytes(), coin.address.to_le_bytes());
+            let opening = [&pool[..], &place, &height, &address, &coin.owner, &coin.r[..], &coin.nullifier];
+            let opening = Zeroizing::new(opening.concat());
+            parts.push(Zeroizing::new(
+                [&opening[..], path.as_flattened(), &value, &note.rho, &note.memo, &lock].concat(),
+            ));
+        }
+        let mut b = Zeroizing::new(Vec::with_capacity(parts.iter().map(|part| part.len()).sum()));
+        for part in &parts {
+            b.extend_from_slice(part);
         }
         b
     }
@@ -574,14 +677,17 @@ impl Ledger {
     pub fn decode(viewer: Viewer, b: &[u8]) -> Option<Ledger> {
         // A view kept before relay pay was held has no list of it, nor of which relays' outputs are channels; one
         // kept before the moves has none of them: each reads as one with none.
-        let read = Self::read(b, 2).or_else(|| Self::read(b, 1)).or_else(|| Self::read(b, 0));
+        let read =
+            Self::read(b, 3).or_else(|| Self::read(b, 2)).or_else(|| Self::read(b, 1)).or_else(|| Self::read(b, 0));
         read.map(|ledger| Ledger { viewer, ..ledger })
     }
 
     fn read(mut b: &[u8], parts: u8) -> Option<Ledger> {
         let held_too = parts >= 1;
         let b = &mut b;
-        let (tree, end) = (Tree::decode(take(b)?), End::decode(chunked(b)?)?);
+        let (trees, frame) = chunked(b)?.as_chunks::<{ tree::ENCODED }>();
+        let trees: Vec<Tree> = trees.iter().map(Tree::decode).collect();
+        let end = End::decode(chunked(b)?)?;
         let (sent, rest) = chunked(b)?.as_chunks::<72>();
         let sent = sent.iter().map(|b| Some((*b.first_chunk()?, u64::from_le_bytes(*b.last_chunk()?))));
         let sent = sent.collect::<Option<_>>()?;
@@ -617,7 +723,7 @@ impl Ledger {
             let b = &mut &b[..];
             let (tx, index, name, owner) = (*take(b)?, u32::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
             let (until, value) = (u64::from_le_bytes(*take(b)?), u64::from_le_bytes(*take(b)?));
-            Some(Bond { at: (tx, index), name, owner, until, value, channel: false })
+            Some(Bond { at: (tx, index), name, owner, until, value, channel: false, term: money::TERM })
         });
         let mut relays: Vec<Bond> = bonds.collect::<Option<_>>()?;
         let (relay_pool, checks) = chunked(b)?.split_first_chunk()?;
@@ -634,34 +740,24 @@ impl Ledger {
         });
         let held = held.collect::<Option<_>>()?;
         let channels = if held_too { chunked(b)? } else { &[] };
-        if held_too && channels.len() != relays.len() {
+        let each = if channels.len() == relays.len() { 1 } else { 9 };
+        if held_too && channels.len() != each * relays.len() {
             return None;
         }
-        relays.iter_mut().zip(channels).for_each(|(bond, channel)| bond.channel = *channel == 1);
-        let (moves, worn) = if parts >= 2 { chunked(b)? } else { &[] }.as_chunks::<MOVE>();
-        let moves = moves.iter().map(|b| {
-            let b = &mut &b[..];
-            let (tx, index, address) = (*take(b)?, u32::from_le_bytes(*take(b)?), u32::from_le_bytes(*take(b)?));
-            let (value, height, [gone]) = (u64::from_le_bytes(*take(b)?), u64::from_le_bytes(*take(b)?), *take(b)?);
-            Some(Move { tx, index, address, value, height, spent: gone == 1 })
-        });
-        let moves = moves.collect::<Option<_>>()?;
+        for (bond, mark) in relays.iter_mut().zip(channels.chunks(each)) {
+            bond.channel = mark[0] == 1;
+            bond.term = mark.get(1..).and_then(|term| term.try_into().ok()).map_or(money::TERM, u64::from_le_bytes);
+        }
+        let (moves, worn) = moves(if parts >= 2 { chunked(b)? } else { &[] })?;
+        let bond = if parts >= 3 { u64::from_le_bytes(*chunked(b)?.first_chunk()?) } else { money::BOND };
         let (coins, left) = b.as_chunks::<COIN>();
-        let notes = coins.iter().map(|b| {
-            let b = &mut &b[..];
-            let (position, address) = (u64::from_le_bytes(*take(b)?), u32::from_le_bytes(*take(b)?));
-            let (owner, r, nullifier) = (*take(b)?, Zeroizing::new(*take(b)?), *take(b)?);
-            let path = *take::<{ DEPTH * 64 }>(b)?.as_chunks().0.first_chunk()?;
-            let (value, rho, memo) = (u64::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
-            let lock = if b.iter().all(|byte| *byte == 0) { None } else { Some(note::lock_from(b)?) };
-            Some((Owned { position, address, owner, note: Note { value, rho, memo, lock }, r, nullifier }, path))
-        });
-        let notes = notes.collect::<Option<_>>()?;
+        let notes = coins.iter().map(|b| read_coin(&mut &b[..])).collect::<Option<_>>()?;
         let whole = rest.is_empty() && odd.is_empty() && part.is_empty() && torn.is_empty() && left.is_empty();
         let none = Viewer { addresses: vec![], nk: Zeroizing::new([0; 64]), saving: Zeroizing::new([0; 64]) };
-        (whole && cut.is_empty() && shred.is_empty() && frayed.is_empty() && worn.is_empty()).then_some(Ledger {
+        let whole = whole && frame.is_empty() && !trees.is_empty();
+        (whole && cut.is_empty() && shred.is_empty() && frayed.is_empty() && !worn).then_some(Ledger {
             viewer: none,
-            tree,
+            trees,
             maturing,
             end,
             notes,
@@ -673,6 +769,7 @@ impl Ledger {
             shown: vec![],
             relays,
             relay_pool,
+            bond,
             checks,
             bond_addrs: bond_addrs.to_vec(),
             held,
@@ -683,7 +780,8 @@ impl Ledger {
 
     /// Takes the chain's next block, with `now` and `work` as for `forks::Forks::add`. Returns whether its header
     /// follows the chain with the work it claims, the block is the header's, and the tree is then the one the
-    /// header names; if not, this is not the chain from its first block and the view is of no use.
+    /// header names; if not, this is not the chain from its first block and the view is of no use: it may be
+    /// half changed, and is dropped (`Node::follow` errs, and the ledger is read again from the first block).
     pub fn add(&mut self, block: Block, now: u64, work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32]) -> bool {
         let (header, key, mut end) = (&block.header, self.end.key(), self.end.clone());
         let worked = end.push(header, now) && chain::worked(header, &key, &work);
@@ -692,29 +790,52 @@ impl Ledger {
         }
         self.end = end;
         self.busy.push_back(block.txs.len());
-        if self.busy.len() > SEEN {
-            self.busy.pop_front();
-        }
+        self.busy.drain(..self.busy.len().saturating_sub(SEEN));
         // What the block sets aside for the relays, and pays them at a period's end, as a node works it out.
         let registered = self.reckoned(header.height);
-        let to = |relay: &coinbase::Registration| coinbase::relay_to(header.height, relay.3, coinbase::held_at(relay));
-        let bonds: Vec<coinbase::Bond> = registered.iter().map(|relay| (relay.0, relay.1, to(relay))).collect();
+        let bonds = coinbase::bonds(header.height, &registered);
         let names: Vec<_> = bonds.iter().map(|bond| bond.1).collect();
         if !self.checks.take(header.height, &header.id(), &names, &block.reports) {
             return false;
         }
-        let share = money::relay_share(header.height, bonds.len() as u64);
-        let (pay, relay_pool) = coinbase::relay_pay(header.height, self.relay_pool + share, &bonds, &self.checks);
-        self.relay_pool = relay_pool;
+        // A proved wrong takes back its relay's pay still held, this wallet's too (`state` checks `taken`).
+        let taken: u64 = block.wrongs.iter().map(|wrong| wrong.taken).sum();
+        let wronged: Vec<[u8; 32]> = block.wrongs.iter().map(coinbase::wrong::Wrong::name).collect();
+        self.held.retain(|coin| {
+            coin.bond.is_none_or(|(release, name)| release <= header.height || !wronged.contains(&name))
+        });
+        // A block's numbers are the node's to give: a sum that overflows is a chain that is not one (audit #94).
+        let Some(pool) =
+            self.relay_pool.checked_add(money::relay_share(header.height)).and_then(|p| p.checked_add(taken))
+        else {
+            return false;
+        };
+        let (pay, relay_pool) = coinbase::relay_pay(header.height, pool, self.bond, &bonds, &self.checks);
+        (self.relay_pool, self.bond) = (relay_pool, coinbase::next_bond(header.height, self.bond, &bonds));
+        let newest = money::pool_at(header.height);
+        if self.trees.len() <= newest as usize {
+            self.trees.resize_with(newest as usize + 1, Tree::default);
+        }
         let due = self.maturing.len() as u64 == money::MATURITY;
-        let matured = self.maturing.pop_front_if(|_| due).map_or_default(|coinbase| coinbase.rewards);
+        let matured = self.maturing.pop_front_if(|_| due);
+        let mined = matured.as_ref().map_or_default(coinbase::public);
+        let mined_at = matured.as_ref().map_or(header.height, |coinbase| coinbase.height);
+        let at = matured.as_ref().map_or(newest, |coinbase| money::pool_at(coinbase.height));
+        let matured = matured.map_or_default(|coinbase| coinbase.rewards);
         let matured: Vec<Output> = matured.into_iter().map(|reward| reward.output).collect();
+        // In a node's order (`state`): the rewards to the pool they were mined in, then each transaction's notes to
+        // its pool and its moves to the newest.
+        let made = block.txs.iter().flat_map(|tx| {
+            let moved = tx.moves.iter().map(move |made| (newest, &made.output, header.height));
+            tx.outputs.iter().map(|output| (tx.pool, output, header.height)).chain(moved)
+        });
         let mut pointed: Option<Saved> = None;
-        for output in matured.iter().chain(block.txs.iter().flat_map(|tx| &tx.outputs)) {
-            let Some(position) = self.tree.append(output.cm) else { return false };
+        for (pool, output, height) in matured.iter().map(|output| (at, output, mined_at)).chain(made) {
+            let Some(tree) = self.trees.get_mut(pool as usize) else { return false };
+            let Some(position) = tree.append(output.cm) else { return false };
             self.sought.retain(|sought| *sought != (position, output.cm));
-            for (coin, path) in &mut self.notes {
-                tree::follow(path, coin.position, &self.tree, &output.cm);
+            for (coin, path) in self.notes.iter_mut().filter(|(coin, _)| coin.pool == pool) {
+                tree::follow(path, coin.position, tree, &output.cm);
             }
             let found = self.viewer.scan([(position, output)]);
             // A pointer counts if the chain holds what it opens, which a saving puts next to it. A note the
@@ -726,11 +847,11 @@ impl Ledger {
                     .addresses
                     .iter()
                     .position(|(_, tag, _)| Some(tag) == note.lock.as_ref().map(|lock| &lock.refund));
-                Some(Owned { position, address: address?.try_into().ok()?, owner, note, r, nullifier })
+                Some(Owned { pool, position, height, address: address?.try_into().ok()?, owner, note, r, nullifier })
             });
             pointed = self.viewer.saved(&found).pop();
-            let found = found.into_iter().filter(|coin| coin.note.value > 0).chain(backed);
-            self.notes.extend(found.map(|coin| (coin, self.tree.path())));
+            let found = found.into_iter().filter(|coin| coin.note.value > 0).map(|coin| Owned { pool, height, ..coin });
+            self.notes.extend(found.chain(backed).map(|coin| (coin, tree.path())));
         }
         let spent: HashSet<&Digest> = block.txs.iter().flat_map(|tx| &tx.nullifiers).collect();
         self.notes.retain(|(coin, _)| !spent.contains(&coin.nullifier));
@@ -741,25 +862,7 @@ impl Ledger {
         let (spent, height) = (self.spending(&block), header.height);
         self.public.retain(|coin| !spent.contains(&(coin.tx, coin.index)));
         self.held.retain(|coin| !spent.contains(&(coin.tx, coin.index)));
-        self.relays.retain(|bond| !spent.contains(&bond.at));
-        for tx in &block.txs {
-            let Some(relay) = &tx.relay else { continue };
-            let index = u32::from(relay.bond);
-            let value = tx.t_outputs.get(usize::from(relay.bond)).map_or(0, |out| out.value);
-            let (name, owner, until) = (relay.name, relay.owner, relay.until);
-            let channel = relay.receiver.is_some();
-            self.relays.push(Bond { at: (tx.id(), index), name, owner, until, value, channel });
-        }
-        // Coins that come to a bond's address are the bond's (`coinbase::home`), as a node counts them.
-        let homes: HashMap<TAddr, Bond> =
-            self.relays.iter().map(|bond| (coinbase::home(&bond.name, bond.until, &bond.owner), *bond)).collect();
-        let paid = pay.iter().map(|(at, coin)| (*at, coin));
-        let made = block.txs.iter().flat_map(|tx| (0u32..).zip(&tx.t_outputs).map(move |(i, out)| ((tx.id(), i), out)));
-        for (at, out) in paid.chain(made) {
-            if let Some(bond) = homes.get(&out.t_addr).filter(|_| !self.relays.iter().any(|bond| bond.at == at)) {
-                self.relays.push(Bond { at, value: out.value, channel: false, ..*bond });
-            }
-        }
+        self.bonded(&block.txs, header.height, &spent, &mined);
         let paid = transparent(&self.t_addrs, &block.txs);
         self.moves.extend(paid.iter().map(|coin| {
             let (tx, index, address, value) = (coin.tx, coin.index, coin.address, coin.value);
@@ -770,23 +873,61 @@ impl Ledger {
         self.shown.extend(locked.filter_map(|locked| locked.secret.ok()));
         // And every shielded `reveal`: a swap's claim shows its secret there, among random bytes.
         self.shown.extend(block.txs.iter().filter(|tx| tx.shielded()).map(|tx| tx.reveal));
-        // The treasury's coin of the block, if this is the treasury's wallet.
+        // The treasury's coin that vests at the block, if this is the treasury's wallet.
         let ours = |t_addr: &TAddr| (0u32..).zip(&self.t_addrs).find(|(_, own)| *own == t_addr).map(|(index, _)| index);
-        let share =
-            coinbase::treasury(header.height).and_then(|(at, coin)| Some((at, coin.value, ours(&coin.t_addr)?)));
+        let share = coinbase::vested(header.height).and_then(|(at, coin)| Some((at, coin.value, ours(&coin.t_addr)?)));
         self.public.extend(share.map(|((tx, index), value, address)| Public { tx, index, address, value, bond: None }));
-        // The relays' pay to the wallet's relays: held, or before `money::HELD_FROM` at the owner. The owner is one
-        // of the bonds' addresses, or for a hub's channel the wallet's own.
+        // A reward in the open that matures here, if this wallet mined it (`coinbase::public`).
+        for ((tx, index), coin) in mined {
+            let Some(address) = ours(&coin.t_addr) else { continue };
+            self.public.push(Public { tx, index, address, value: coin.value, bond: None });
+        }
+        // The relays' pay to the wallet's relays, held a quarter (`coinbase::pay_at`). The owner is one of the
+        // bonds' addresses, or for a hub's channel the wallet's own.
         let bonded = |t_addr: &TAddr| (BONDS).zip(&self.bond_addrs).find(|(_, own)| *own == t_addr).map(|(i, _)| i);
         let own = |t_addr: &TAddr| bonded(t_addr).or_else(|| ours(t_addr));
-        for ((_, name, until, owner), ((tx, index), coin)) in registered.into_iter().zip(pay) {
-            let Some(address) = own(&owner) else { continue };
-            let held = coin.t_addr != owner;
-            let earned = Public { tx, index, address, value: coin.value, bond: held.then_some((until, name)) };
-            if held { &mut self.held } else { &mut self.public }.push(earned);
+        let release = header.height.saturating_add(money::HOLD);
+        for (((tx, index), coin), name) in pay {
+            let owner = registered.iter().find(|(relay, _)| relay.1 == name).map(|(relay, _)| relay.3);
+            let Some(address) = owner.and_then(|owner| own(&owner)) else { continue };
+            self.held.push(Public { tx, index, address, value: coin.value, bond: Some((release, name)) });
         }
         self.maturing.push_back(block.coinbase);
-        self.tree.root() == block.header.tree
+        tree::over(&self.trees.iter().map(Tree::root).collect::<Vec<_>>()) == block.header.tree
+    }
+
+    /// Follows the relays' outputs through a block at `height` with `txs`, which spent the transparent outputs
+    /// `spent`, as a node does (`state`): registrations, and coins that come to a bond's address, `mined` too.
+    fn bonded(&mut self, txs: &[Tx], height: u64, spent: &HashSet<(Digest, u32)>, mined: &[coinbase::Made]) {
+        let (gone, kept): (Vec<Bond>, Vec<Bond>) = self.relays.iter().partition(|bond| spent.contains(&bond.at));
+        self.relays = kept;
+        for tx in txs {
+            let Some(relay) = &tx.relay else { continue };
+            let index = u32::from(relay.bond);
+            let value = tx.t_outputs.get(usize::from(relay.bond)).map_or(0, |out| out.value);
+            let (name, owner, until) = (relay.name, relay.owner, relay.until);
+            let channel = relay.receiver.is_some();
+            // Split off a bond it spends, a channel keeps that bond's term, as a node reckons it (`state`).
+            let split = gone.iter().find(|bond| {
+                tx.t_inputs.iter().any(|input| (input.tx, input.index) == bond.at)
+                    && (bond.name, bond.until) == (name, until)
+            });
+            let term = split.map_or(until.saturating_sub(height), |bond| bond.term);
+            self.relays.push(Bond { at: (tx.id(), index), name, owner, until, value, channel, term });
+        }
+        // Coins that come to a bond's address are the bond's (`coinbase::home`), as a node counts them: a bond spent
+        // here counts too, raised in place; relay pay does not.
+        let homes: HashMap<TAddr, Bond> = gone
+            .iter()
+            .chain(&self.relays)
+            .map(|bond| (coinbase::home(&bond.name, bond.until, &bond.owner), *bond))
+            .collect();
+        let made = txs.iter().flat_map(|tx| (0u32..).zip(&tx.t_outputs).map(move |(i, out)| ((tx.id(), i), out)));
+        for (at, out) in mined.iter().map(|(at, coin)| (*at, coin)).chain(made) {
+            if let Some(bond) = homes.get(&out.t_addr).filter(|_| !self.relays.iter().any(|bond| bond.at == at)) {
+                self.relays.push(Bond { at, value: out.value, channel: false, ..*bond });
+            }
+        }
     }
 }
 
@@ -809,6 +950,18 @@ impl Ledger {
     }
 }
 
+/// A note of the wallet's as [`Ledger::encode`] wrote it, with its path.
+fn read_coin(b: &mut &[u8]) -> Option<Coin> {
+    let pool = u32::from_le_bytes(*take(b)?);
+    let (position, height) = (u64::from_le_bytes(*take(b)?), u64::from_le_bytes(*take(b)?));
+    let address = u32::from_le_bytes(*take(b)?);
+    let (owner, r, nullifier) = (*take(b)?, Zeroizing::new(*take(b)?), *take(b)?);
+    let path = *take::<{ DEPTH * 64 }>(b)?.as_chunks().0.first_chunk()?;
+    let (value, rho, memo) = (u64::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
+    let lock = if b.iter().all(|byte| *byte == 0) { None } else { Some(note::lock_from(b)?) };
+    Some((Owned { pool, position, height, address, owner, note: Note { value, rho, memo, lock }, r, nullifier }, path))
+}
+
 /// `bytes` as a list item: after their length.
 fn chunk(bytes: &[u8]) -> Vec<u8> {
     [&(bytes.len() as u64).to_le_bytes()[..], bytes].concat()
@@ -823,9 +976,15 @@ fn chunked<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
 }
 
 /// The cipher for what the wallet keeps on its own disk: AES-256-GCM under a key from the seed.
-fn cipher(seed: &Seed) -> Aes256Gcm {
-    let key = Zeroizing::new(hash(Tag::Key, &[b"store", seed]));
+fn cipher(key: &Digest) -> Aes256Gcm {
     Aes256Gcm::new_from_slice(&key[..32]).expect("32 bytes is an AES-256 key")
+}
+
+/// The key the wallet's own files are sealed under ([`store`]): what reading them takes in place of the seed, so a
+/// wallet that only reads (`wallet serve` between payments) holds no key that spends.
+#[must_use]
+pub fn store_key(seed: &Seed) -> Zeroizing<Digest> {
+    Zeroizing::new(hash(Tag::Key, &[b"store", seed]))
 }
 
 /// `bytes` sealed for the wallet's own disk, so that a file found there shows nothing without the 24 words.
@@ -834,16 +993,16 @@ fn cipher(seed: &Seed) -> Aes256Gcm {
 /// # Panics
 /// Never: AES-GCM refuses only plaintexts over 64 GB.
 #[must_use]
-pub fn store(seed: &Seed, bytes: &[u8], randomness: [u8; 12]) -> Vec<u8> {
-    let sealed = cipher(seed).encrypt(&Nonce::<Aes256Gcm>::from(randomness), bytes);
+pub fn store(key: &Digest, bytes: &[u8], randomness: [u8; 12]) -> Vec<u8> {
+    let sealed = cipher(key).encrypt(&Nonce::<Aes256Gcm>::from(randomness), bytes);
     [&randomness[..], &sealed.expect("a wallet's view is far below the GCM limit")].concat()
 }
 
 /// What [`store`] sealed, or `None` if the bytes are not this wallet's or were changed.
 #[must_use]
-pub fn stored(seed: &Seed, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub fn stored(key: &Digest, sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     let (nonce, sealed) = sealed.split_first_chunk::<12>()?;
-    cipher(seed).decrypt(&Nonce::<Aes256Gcm>::from(*nonce), sealed).ok().map(Zeroizing::new)
+    cipher(key).decrypt(&Nonce::<Aes256Gcm>::from(*nonce), sealed).ok().map(Zeroizing::new)
 }
 
 /// The most blocks asked for in one packet through relays.
@@ -858,8 +1017,9 @@ pub struct Node<S> {
     stream: S,
     seal: Seal,
     open: Open,
-    /// The keys for packets of the relays the questions go by, this link's own node first; none to ask the node.
-    pub path: Vec<[u8; route::KEY]>,
+    /// The relays the questions go by, each its name and key for packets, this link's own node first; none to ask
+    /// the node.
+    pub path: Vec<route::Hop>,
     /// The secret each packet's randomness is drawn from, with the packets wrapped so far.
     lot: Zeroizing<Digest>,
     asked: u64,
@@ -876,6 +1036,9 @@ pub struct Node<S> {
     /// Whether a transaction may go to the node as it is, when the wallet cannot draw three relays: only when the
     /// one sending asked for it (`wallet --direct`), or for a hub's own transactions, a relay's already (audit #86).
     pub direct: bool,
+    /// Set when the wallet locks while it follows the chain: following stops at the next block, so the keys it
+    /// reads with go at once and not when a long read ends (audit #112).
+    pub halt: Option<&'static std::sync::atomic::AtomicBool>,
 }
 
 impl<S: Read + Write> Node<S> {
@@ -898,6 +1061,7 @@ impl<S: Read + Write> Node<S> {
             proxy: None,
             by: vec![],
             direct: false,
+            halt: None,
         })
     }
 
@@ -940,6 +1104,9 @@ impl<S: Read + Write> Node<S> {
             while at < headers.len() {
                 let asks: Vec<_> = headers[at..].iter().take(LIGHTS).map(|h| Message::GetLight(h.id())).collect();
                 for answer in self.fetch(&asks)? {
+                    if self.halt.is_some_and(|halt| halt.load(std::sync::atomic::Ordering::Relaxed)) {
+                        return Err(ErrorKind::Interrupted.into());
+                    }
                     if headers.len() - at == SETTLED {
                         settled = Some(ledger.encode());
                     }
@@ -989,7 +1156,8 @@ impl<S: Read + Write> Node<S> {
             count += 1;
             std::array::from_fn(|i| hash(Tag::Route, &[&lot, &[count]])[i])
         };
-        let (packet, backs) = route::wrap(&self.path, &peer::joined(asks), fresh).ok_or(ErrorKind::InvalidData)?;
+        let (packet, backs) =
+            route::wrap(&self.path, &peer::joined(asks), route::Kind::Ask, fresh).ok_or(ErrorKind::InvalidData)?;
         let id = u64::from_le_bytes(std::array::from_fn(|i| lot[i]));
         self.seal.send(&mut self.stream, &Message::Ask(id, packet).encode())?;
         let (mut chunks, mut all) = (vec![], None);
@@ -999,6 +1167,13 @@ impl<S: Read + Write> Node<S> {
                 continue;
             }
             all = all.or_else(|| route::chunks(&backs, &chunk));
+            // A chunk past the answer's length, or one number twice, no honest path sends: the path is at fault, and
+            // is dropped rather than waited on (audit #45).
+            if all.is_some_and(|all| usize::try_from(n).map_or(true, |n| n >= all))
+                || chunks.iter().any(|(m, _)| *m == n)
+            {
+                return Err(ErrorKind::InvalidData.into());
+            }
             chunks.push((n, chunk));
             if chunks.len() >= all.ok_or(ErrorKind::InvalidData)? {
                 let answers = route::read(&backs, &chunks).and_then(|bytes| peer::parted(&bytes));
@@ -1040,17 +1215,15 @@ impl<S: Read + Write> Node<S> {
             }
             Err(e) => return Err(Error::other(format!("{UNWRAPPED} ({e})"))),
         };
-        let keys: Vec<[u8; route::KEY]> = path.iter().map(|notice| notice.route).collect();
+        let keys: Vec<route::Hop> = path.iter().map(|notice| (keys::node_name(&notice.key), notice.route)).collect();
         let mut count = 100_u8;
         let fresh = || {
             count += 1;
             hash::hash(hash::Tag::Route, &[&randomness, &[count]])[..32].try_into().unwrap_or([0; 32])
         };
-        let (packet, _) = route::wrap(&keys, &stem, fresh).ok_or(ErrorKind::InvalidData)?;
+        let (packet, _) = route::wrap(&keys, &stem, route::Kind::Packet, fresh).ok_or(ErrorKind::InvalidData)?;
         let link = hash::hash(hash::Tag::Route, &[&randomness, b"link"]);
-        self.handed(path[0].place, packet, link).map_err(|e| {
-            Error::other(format!("the first relay of the path did not take it, so it was not sent ({e})"))
-        })?;
+        self.handed(path[0].place, packet, link).map_err(|e| Error::other(format!("{REFUSED} ({e})")))?;
         self.by = path.iter().map(|notice| keys::node_name(&notice.key)).collect();
         Ok(())
     }
@@ -1079,6 +1252,9 @@ impl<S: Read + Write> Node<S> {
         };
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         let mut first = Node::connect(stream, randomness)?;
+        // A client, not a peer: a relay whose places for peers from this part of the network are full still takes
+        // it, so a few nodes in one home or provider do not stop its payments (`node`'s `GROUP`).
+        first.seal.send(&mut first.stream, &Message::Client.encode())?;
         first.seal.send(&mut first.stream, &Message::Packet(packet).encode())?;
         first.ask(&Message::GetBlock([0; 64]), |answer| matches!(answer, Message::Missing(_)).then_some(()))
     }
@@ -1113,12 +1289,16 @@ impl<S: Read + Write> Node<S> {
     }
 }
 
-/// The notices among `notices` that the chain stands behind, one for each relay: the bond is one of `relays`,
 /// Why a transaction was not sent: fewer than three registered relays answered, and it would have reached the node
 /// as it is, tied to the address that sent it. It starts `relays:`, for a program reading it.
 pub const UNWRAPPED: &str = "relays: fewer than three registered relays answered, so the payment would reach the node \
     unwrapped and tied to this computer's address: it was not sent (--direct sends it to the node as it is)";
 
+/// What a payment ends with when the first relay of its path did not take it: nothing was sent and nothing spent.
+/// It starts `relay:`, for a program reading it.
+pub const REFUSED: &str = "relay: the first relay did not take the payment, so it was not sent; try again in a minute";
+
+/// The notices among `notices` that the chain stands behind, one for each relay: the bond is one of `relays`,
 /// registered for the key's name, the key signed the notice, and it names a hub (a relay always runs one).
 #[must_use]
 pub fn backed(notices: Vec<Notice>, relays: &[Bond]) -> Vec<Notice> {
@@ -1169,15 +1349,26 @@ pub fn draw(mut notices: Vec<Notice>, count: u8, randomness: &[u8; 32]) -> Vec<N
     path
 }
 
+/// The note `value` moved to the newest pool by a transaction whose first nullifier is `nf`, back to `own`.
+fn moved(value: u64, nf: &Digest, own: &Address, randomness: [u8; 32]) -> tx::Minted {
+    let note = Note { value, rho: tx::moved_rho(nf, 0), memo: [0; MEMO], lock: None };
+    let (output, inner, inner2) = note::seal(&note, own, randomness);
+    tx::Minted { value, inner, inner2, output }
+}
+
 /// A shielded transaction, its proof still to make, and the witness that proof needs. The payment's notes, each
 /// with its path under `anchor`, and its transparent coins pay each address its value and memo, the transparent
 /// outputs and the fee; what is left comes back to the wallet's address 0. Notes of value 0 fill inputs and outputs
 /// up to the smallest standard shape. A saved note among the coins is spent with its [`secret`]. Each transparent
 /// coin's address makes its keys and signs, which is slow.
 ///
-/// `None` if the coins hold too little, no shape is large enough, more than one coin is locked (a transaction
-/// reveals one secret), or the statement does not hold: a path that does not lead to the anchor, or a locked coin
-/// that is not a saved note of this wallet.
+/// The notes are of one pool, and `anchor` is a root of it; with none, the pool is the newest at `height`. What
+/// comes back from a pool before the newest goes to the newest as a move (spec: "The pool schedule"), so a payment
+/// to no one is the move of its notes.
+///
+/// `None` if the coins hold too little or are of two pools, no shape is large enough, more than one coin is locked
+/// (a transaction reveals one secret), or the statement does not hold: a path that does not lead to the anchor, or
+/// a locked coin that is not a saved note of this wallet.
 #[must_use]
 pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness: [u8; 32]) -> Option<(Tx, Witness)> {
     let Payment { coins, public, to, t_to, fee, swap, save } = pay;
@@ -1191,6 +1382,8 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
     let (t_in, held) =
         (total(public)?, coins.iter().try_fold(0u64, |sum, (coin, _)| sum.checked_add(coin.note.value))?);
     let change = held.checked_add(t_in)?.checked_sub(paid)?;
+    let (newest, pool) = (money::pool_at(height), coins.first().map_or(money::pool_at(height), |(coin, _)| coin.pool));
+    coins.iter().all(|(coin, _)| coin.pool == pool).then_some(())?;
     let (ins, outs) = shape(coins.len(), to.len() + 2 * usize::from(save.is_some()) + usize::from(locking.is_some()))?;
     let addresses = keys::addresses(seed, once(0).chain(coins.iter().map(|(coin, _)| coin.address)));
     let own = &addresses[0];
@@ -1228,6 +1421,9 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
         _ => return None,
     };
     let rho = |i| note::rho(&nullifiers[0], i);
+    let moves: Vec<_> =
+        (pool < newest && change > 0).then(|| moved(change, &nullifiers[0], own, randomness)).into_iter().collect();
+    let change = if moves.is_empty() { change } else { 0 };
     // The pointer goes first and the saved note next to it: the backup wallet looks for it there.
     let saved = save.map(|(backup, value)| {
         let [saved, pointer] = saving(seed, 0, backup, value, &[rho(1), rho(0)], height, randomness);
@@ -1238,8 +1434,9 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
     // A swap's pointer back to this wallet goes first and its locked payment next to it, as a saving's do.
     let lock = |(hash, with, height)| Lock { hash, height, refund: own.owner, with };
     let pointer = locking.map(|locked| {
-        let (address, value, _) = &to[0];
-        let note = Note { value: *value, rho: rho(1), memo: [0; MEMO], lock: Some(lock(locked)) };
+        // The very note locked, its memo too, so the pointer opens it (audit #91).
+        let (address, value, memo) = &to[0];
+        let note = Note { value: *value, rho: rho(1), memo: *memo, lock: Some(lock(locked)) };
         (own, pointer(&note, &note::opening(&note, address, randomness), &address.owner))
     });
     let (outputs, made) = saved
@@ -1264,8 +1461,10 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
         anchor,
         not_before: height,
         reveal,
+        pool,
         nullifiers,
         outputs,
+        moves,
         t_inputs: vec![],
         t_outputs: t_to,
         fee,
@@ -1275,7 +1474,8 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
     let tx = funded(seed, public, tx, randomness);
     let keys = keys::spend(seed);
     let ((ml_dsa, slh_dsa), signature) = (keys::public(&keys), keys::sign(&keys, &tx.id(), randomness));
-    let witness = Witness { ml_dsa, slh_dsa, enroll_cm: keys::enroll_cm(&keys), nk, signature, inputs, outputs: made };
+    let beside = [keys::enroll_cm(&keys), keys::moving(seed)[0]];
+    let witness = Witness { ml_dsa, slh_dsa, beside, nk, signature, inputs, outputs: made };
     spend::holds(&tx, t_in, &witness).then_some((tx, witness))
 }
 
@@ -1541,6 +1741,8 @@ pub fn pay(seed: &Seed, coins: &[Public], to: Vec<TOutput>, fee: u64, height: u6
         anchor: [0; 64],
         not_before: height,
         reveal: [0; 32],
+        pool: 0,
+        moves: vec![],
         nullifiers: vec![],
         outputs: vec![],
         t_inputs: vec![],
@@ -1997,6 +2199,15 @@ mod tests {
         assert_eq!(chosen(1, 9 * step), Some((vec![5, 3, 2, 1], 2)));
         assert_eq!(chosen(1, 9 * step + 1), None, "the saved note and the empty one are left alone");
         assert_eq!((fee(16, 15), fee(17, 1), fee(1, 16)), (Some(8 * step), None, None));
+        // With the largest in the next pool, a transaction takes one pool's notes, the newest pool's first.
+        let mut found = found;
+        found[1].0.pool = 1;
+        let chosen = |pays, amount| {
+            let (coins, fee) = choose(&found, pays, amount, 1)?;
+            Some((coins.iter().map(|(coin, _)| coin.note.value / step).collect::<Vec<_>>(), fee / step))
+        };
+        assert_eq!(chosen(1, 4 * step), Some((vec![5], 1)), "the newest pool first");
+        assert_eq!(chosen(1, 6 * step), None, "never two pools in one");
     }
 
     /// The next block on `state`, its reward to `miner`, also applied to `state`.
@@ -2014,12 +2225,8 @@ mod tests {
             txs: [0; 64],
             nonce: 0,
         };
-        let coinbase = coinbase::pay(
-            height,
-            &[(miner.clone(), (money::reward(height) - money::relay_share(height, 0)) + fees)],
-            [1; 32],
-        );
-        let mut block = Block { header, coinbase, reports: vec![], txs, merge: vec![] };
+        let coinbase = coinbase::pay(height, &[(miner.clone(), money::reward(height) + fees)], [1; 32]);
+        let mut block = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![] };
         block.header.txs = block.txs_root();
         state.apply(&block, &[0; 32], block.header.time, |_| true).unwrap();
         Block::decode(&block.encode()).unwrap()
@@ -2039,11 +2246,7 @@ mod tests {
             assert!(them.add(Block::decode(&next.encode()).unwrap(), NOW, WORK) && ours.add(next, NOW, WORK));
         }
         let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
-        assert_eq!(
-            (ours.notes.len(), held(&ours)),
-            (1, (money::reward(1) - money::relay_share(1, 0))),
-            "the first block pays nothing"
-        );
+        assert_eq!((ours.notes.len(), held(&ours)), (1, money::reward(1)), "the first block pays nothing");
         assert_eq!((ours.end.height, ours.anchor()), (state.height(), state.tree().root()));
 
         let (coins, fee) = choose(&ours.notes, 1, 7, 1).unwrap();
@@ -2065,11 +2268,7 @@ mod tests {
         let ours_tx = tx.encode();
         let paying = block(&mut state, &miner, vec![tx]);
         assert!(them.add(Block::decode(&paying.encode()).unwrap(), NOW, WORK) && ours.add(paying, NOW, WORK));
-        assert_eq!(
-            held(&ours),
-            (money::reward(1) - money::relay_share(1, 0)) + (money::reward(2) - money::relay_share(2, 0)) - 7 - fee,
-            "another reward, less what was paid"
-        );
+        assert_eq!(held(&ours), money::reward(1) + money::reward(2) - 7 - fee, "another reward, less what was paid");
         assert_eq!((ours.paid[0].mined, ours.paid[1].mined), (Some(at), None));
         let mut late = Ledger::new(Viewer::new(&THEM, 1));
         let third = block(&mut state, &miner, vec![]);
@@ -2077,9 +2276,10 @@ mod tests {
         assert!(ours.add(third, NOW, WORK));
 
         // The view is kept sealed, and read back it goes on where it stopped.
-        let sealed = store(&SEED, &ours.encode(), [3; 12]);
-        assert!(stored(&THEM, &sealed).is_none() && stored(&SEED, &sealed[1..]).is_none());
-        let mut kept = Ledger::decode(Viewer::new(&SEED, 2), &stored(&SEED, &sealed).unwrap()).unwrap();
+        let (key, theirs) = (store_key(&SEED), store_key(&THEM));
+        let sealed = store(&key, &ours.encode(), [3; 12]);
+        assert!(stored(&theirs, &sealed).is_none() && stored(&key, &sealed[1..]).is_none());
+        let mut kept = Ledger::decode(Viewer::new(&SEED, 2), &stored(&key, &sealed).unwrap()).unwrap();
         assert!(kept.encode() == ours.encode() && Ledger::decode(Viewer::new(&SEED, 2), &sealed).is_none());
         assert_eq!(kept.paid, ours.paid);
         let again = Ledger::decode(Viewer::new(&SEED, 2), &ours.encode()).unwrap().again();
@@ -2241,15 +2441,15 @@ mod tests {
         let mut theirs = Ledger::new(Viewer::new(&TREASURY, 1));
         theirs.t_addrs = vec![coinbase::TREASURY];
         let mut add = |theirs: &mut Ledger, txs| assert!(theirs.add(block(&mut state, &miner, txs), NOW, WORK));
-        (0..3).for_each(|_| add(&mut theirs, vec![]));
+        (0..=coinbase::vests(2)).for_each(|_| add(&mut theirs, vec![]));
         let shares: Vec<u64> = theirs.public.iter().map(|coin| coin.value).collect();
-        assert_eq!(shares, [money::treasury(1), money::treasury(2)], "genesis pays no one");
+        assert_eq!(shares, [money::treasury(1), money::treasury(2)], "genesis pays no one; each vests in turn");
         let fee = fee(0, 0).unwrap();
         let shield = Payment { coins: &[], public: &theirs.public, to: &[], t_to: vec![], fee, swap: None, save: None };
         let (mut tx, _) = spend(&TREASURY, shield, theirs.anchor(), theirs.end.height, [3; 32]).unwrap();
         tx.proof = vec![1];
         add(&mut theirs, vec![tx]);
-        assert_eq!(theirs.public.len(), 1, "the two shielded, the new block's share in their place");
+        assert_eq!(theirs.public.len(), 1, "the two shielded, the next block's coin vested in their place");
         assert!(theirs.notes.iter().any(|(coin, _)| coin.note.value == 2 * money::treasury(1) - fee));
     }
 
@@ -2441,6 +2641,8 @@ mod tests {
             anchor: [0; 64],
             not_before: 0,
             reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers: vec![],
             outputs: vec![],
             t_inputs: vec![],

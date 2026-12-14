@@ -54,7 +54,9 @@ The node has a window of its own for its log (on Linux the file `node.log` in th
 new block, and once a minute the speed over ten seconds, a minute and a quarter of an hour. The window's last
 line is the status, written over every ten seconds: the speed, the height, the difficulty, a bar of how much of
 the work a block takes on average has been done since the last one, the peers, the transactions waiting and the
-blocks found. In the wallet's window a command is a word or its first letter, and a bar fills while a payment
+blocks found that are still in the chain. A node told of peers mines only once one has said its last block and no
+pinned peer's is ahead: blocks mined while the chain is still being fetched would be replaced. Each minute it writes
+the seconds a block takes it alone to the file `alone` of its directory, which the list's Run a node line shows. In the wallet's window a command is a word or its first letter, and a bar fills while a payment
 is proven. The first window is the wallet's, and nothing the node says breaks into what is typed there; a
 passphrase is not shown as it is typed and its line is wiped. `q` stops the node; a wallet window closed any
 other way leaves the node running until its own window is closed. Type a letter and Enter: `b` balance, `a` my address, `p`
@@ -117,7 +119,7 @@ node chain2 127.0.0.1:18445 127.0.0.1:18444
 refuses a payment with no proof.
 
 `chain` is the directory the node keeps the chain in. The address is where it listens. Any further addresses are
-nodes to connect to. `--mine` pays rewards and fees to the address in the file. Mining uses one thread unless
+nodes to connect to. `--mine` pays rewards and fees to the address in the file: privately to one `wallet address` writes, the default, or in the open to one `wallet public-address` writes (protocol 15), which a pool or an exchange can show; the node says which as it starts. Mining uses one thread unless
 `--threads` gives more; a mining node takes about 265 MB (measured on one thread), and each thread after the first 256 MB more. The node prints a log with the time (UTC) on each line: each
 block it finds, where the chain is at each new block, and once a minute its speed over ten seconds, a minute and a quarter of an hour; on a terminal the last line is a status written over as it changes. When no block has come for six blocks' time
 it says why, as far as it can tell: no peer, a peer on a newer protocol, mining paused, or peers that have
@@ -345,6 +347,11 @@ store. `exchanges.md` is the whole guide: deposits, confirmations, withdrawals a
 `sendrawtransaction` takes a transaction in its wire form, in hex, stamps it and sends it on. `validateaddress` takes a unified address for its
 transparent receiver. `estimatesmartfee` gives the floor of a transaction with two outputs, not a rate a
 kilobyte. Provisional.
+
+`wallet serve <store> <node>` is the wallet for the desktop app: a process of its own answering one JSON line per
+request on standard input and output, the words sealed under a passphrase in the file `words` beside the store,
+asked for again for each payment. Unlocked it holds the view keys alone, and it locks after ten minutes idle.
+Its calls are listed at the top of `crates/wallet/src/serve.rs`. Provisional.
 
 ## Over Tor
 

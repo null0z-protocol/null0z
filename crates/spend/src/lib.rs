@@ -43,8 +43,8 @@ pub struct Witness {
     pub ml_dsa: [u8; T_KEY],
     /// The spender's SLH-DSA public key.
     pub slh_dsa: [u8; 64],
-    /// What the spender's owner tags hold of the enroll secret.
-    pub enroll_cm: Digest,
+    /// What the spender's owner tags hold of the enroll secret and the move key (`keys::owner_tag`).
+    pub beside: [Digest; 2],
     /// The spender's nullifier key.
     pub nk: Zeroizing<Digest>,
     /// By `ml_dsa`, over the transaction ID.
@@ -80,7 +80,7 @@ pub fn holds(tx: &Tx, t_in: u64, witness: &Witness) -> bool {
 impl Input {
     /// Whether this input gives `nf` and the keys in `witness` may spend it in `tx`.
     fn spends(&self, tx: &Tx, witness: &Witness, nf: &Digest) -> bool {
-        let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &witness.enroll_cm, self.index);
+        let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &witness.beside, self.index);
         let allowed = match &self.note.lock {
             None => spender == self.owner,
             Some(lock) => {
@@ -112,8 +112,10 @@ mod tests {
     fn wallet(seed: &Seed) -> (Spend, Zeroizing<Digest>, Address) {
         let (keys, nk) = (keys::spend(seed), keys::nk(seed));
         let (ml_dsa, slh_dsa) = keys::public(&keys);
-        let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, &keys::enroll_cm(&keys), 0);
-        let owner2 = keys::owner2(&ml_dsa, &slh_dsa, &[keys::nk2(&nk), keys::enroll2(&keys)], 0);
+        let [move_cm, move2] = keys::moving(seed);
+        let beside = [keys::enroll_cm(&keys), move_cm];
+        let owner = keys::owner_tag(&ml_dsa, &slh_dsa, &nk, &beside, 0);
+        let owner2 = keys::owner2(&ml_dsa, &slh_dsa, &[keys::nk2(&nk), keys::enroll2(&keys), move2], 0);
         (keys, nk, Address { kem: keys::view(seed, 0).public_key().clone(), owner, owner2 })
     }
 
@@ -137,6 +139,7 @@ mod tests {
     /// Coins of value go into a fresh tree; `change` sets the transaction's other fields before it is signed.
     fn spend(seed: &Seed, coins: &[(Note, Digest)], values: &[u64], change: impl FnOnce(&mut Tx)) -> (Tx, Witness) {
         let (keys, nk, to) = wallet(seed);
+        let beside = [keys::enroll_cm(&keys), keys::moving(seed)[0]];
         let (ml_dsa, slh_dsa) = keys::public(&keys);
         let r = |i: usize| Zeroizing::new([20 + u8::try_from(i).unwrap(); 64]);
         let position = |i: usize| coins[..i].iter().filter(|(note, _)| note.value > 0).count();
@@ -159,6 +162,8 @@ mod tests {
             anchor: tree.root(),
             not_before: 0,
             reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers,
             outputs,
             t_inputs: vec![],
@@ -180,7 +185,7 @@ mod tests {
         let inputs = coins.iter().enumerate().map(input).collect();
         let made = |((&value, inner), inner2)| Output { value, inner, inner2 };
         let outputs = values.iter().zip(inners).zip(seconds).map(made).collect();
-        (tx, Witness { ml_dsa, slh_dsa, enroll_cm: keys::enroll_cm(&keys), nk, signature, inputs, outputs })
+        (tx, Witness { ml_dsa, slh_dsa, beside, nk, signature, inputs, outputs })
     }
 
     #[test]

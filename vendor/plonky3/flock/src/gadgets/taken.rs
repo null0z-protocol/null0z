@@ -4,11 +4,13 @@
 use alloc::vec::Vec;
 
 use p3_binary_field::Poly64;
-use p3_binary_pcs::whir::preset::keccak320::{self, Commitment, OpeningProof};
+use p3_binary_field::Poly320;
+use p3_binary_pcs::whir::BooleanWhirDeferredProof;
+use p3_binary_pcs::whir::preset::keccak320::{self, Commitment};
 use p3_field::PrimeCharacteristicRing;
 use p3_keccak::Shake256Hash;
 
-use super::read::Read;
+use super::read::{Read, Tree};
 use super::rounds::LIMBS;
 use super::sumchecks;
 use super::verifier::{Given, Stated, Told, Verifier};
@@ -91,8 +93,9 @@ impl Taken {
         Self::new(config, batch, wiring, parts, None)
     }
 
-    /// The proof's parts read: the transcript replayed to the linear check's end for its settling.
-    fn new(
+    /// The proof's parts read, its rows shown under the tree `M`: the transcript replayed to the linear check's
+    /// end for its settling.
+    fn new<M: Tree>(
         config: &FlockConfig,
         batch: &Batch<'_>,
         wiring: &Wiring,
@@ -100,7 +103,7 @@ impl Taken {
             &Commitment,
             &ZerocheckProof,
             &LincheckProof,
-            &OpeningProof,
+            &BooleanWhirDeferredProof<Poly64, Poly320, M>,
         ),
         mask: Option<Mask<'_>>,
     ) -> Option<Self> {

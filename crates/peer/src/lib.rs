@@ -15,7 +15,7 @@ pub mod launch;
 
 use chain::{End, HEADER, Header};
 use forks::{Forks, Refused};
-use hash::{Digest, Tag, hash};
+use hash::Digest;
 use state::Block;
 use state::Report;
 use std::collections::VecDeque;
@@ -33,16 +33,16 @@ const REKEYS: usize = 8;
 pub const HEADERS: usize = 32 << 20;
 /// The most blocks a node names to say where its chain is: enough for any height.
 const LOCATOR: usize = 64;
-/// The most keys one `Routes` names: a node's own and some of its peers'.
+/// The most nodes one `Routes` names: the node itself and some of its peers.
 pub const ROUTES: usize = 9;
-/// The most ways one `Paths` names: the node's own key and a way for each peer.
+/// The most ways one `Paths` names: the node itself and a way for each peer.
 pub const WAYS: usize = 33;
 /// The most proofs asked for in one message: more than a block of the smallest payments holds.
 pub const PLACES: usize = 4_096;
 /// The most nodes named in one message.
 pub const NAMED: usize = 32;
 /// A node's address on the wire: 16 bytes, an IPv4 address written as IPv6 writes one, then the port.
-const NODE: usize = 18;
+const NODE: usize = coinbase::wrong::PLACE;
 
 /// The version of what nodes say to each other and of the rules they hold blocks to, said with `Am`. It goes up
 /// with every change an older node would not understand. A node keeps a link to a peer that runs `OLDEST` or
@@ -66,14 +66,18 @@ const NODE: usize = 18;
 /// reports they make (`coinbase::checks`); a new chain. 14: pay by checks passed, a stretch unchecked counting as none;
 /// BLAKE2b-512 the second hash; transparent spends under ML-DSA-87 and SLH-DSA both, a channel's cooperative close
 /// under ML-DSA-87, each key's SLH-DSA signature once a transaction; 4 MB of transparent room; the proof at 2^-256
-/// with salted leaves; difficulty by ASERT from the first block; a new chain.
-pub const PROTOCOL: u32 = 14;
+/// with salted leaves; difficulty by ASERT from the first block; a new chain. 15: rewards in the open if a miner
+/// asks; the relays' pool, set aside every block; a block's own work over an 80-byte blob, the nonce at byte 39;
+/// the bond's term of half a year, its term weight, pay held a quarter, raising and renewal; forfeit for proved
+/// wrongs; a new chain.
+pub const PROTOCOL: u32 = 15;
 /// The first protocol whose nodes read padded messages.
 pub const PADS: u32 = 3;
 /// The first protocol whose nodes read a link's new keys.
 pub const STEPS: u32 = 6;
-/// The oldest protocol this node still speaks: 14, whose chain started again.
-pub const OLDEST: u32 = 14;
+/// The oldest protocol this node still speaks: 15, whose chain started again. A node of 14 is refused at once
+/// rather than parted from by work its chain does not have.
+pub const OLDEST: u32 = 15;
 
 /// Bytes of a node's identity key, an ML-DSA-87 key.
 pub const AM_KEY: usize = 2592;
@@ -139,8 +143,14 @@ impl Notice {
     /// What the lasting key signs: everything but the key and the signature, and the network.
     #[must_use]
     pub fn signed(&self) -> Digest {
-        let (index, hub, time) = (self.bond.1.to_le_bytes(), self.hub.to_le_bytes(), self.time.to_le_bytes());
-        hash(Tag::Relay, &[tx::NETWORK, &self.bond.0, &index, &node(&self.place), &hub, &self.route, &time])
+        coinbase::wrong::signed(&self.bond, &node(&self.place), self.hub, &self.route, self.time)
+    }
+
+    /// What it said, as a proved wrong carries it (`coinbase::wrong`).
+    #[must_use]
+    pub fn said(&self) -> coinbase::wrong::Said {
+        let (bond, place, hub, time) = (self.bond, node(&self.place), self.hub, self.time);
+        coinbase::wrong::Said { bond, place, hub, route: Box::new(self.route), time, signature: self.signature.clone() }
     }
 
     fn encode(&self) -> Vec<u8> {
@@ -192,14 +202,15 @@ pub enum Message {
     /// peer the same way, or tells every peer of it, and does not show meanwhile that it holds it. So the node a
     /// transaction is first seen at by all is not the one it came from.
     Stem(Box<Tx>, u64),
-    /// Asks a node for the keys a path through it can use: a wallet's question, answered with `Paths`.
+    /// Asks a node for the nodes a path through it can use: a wallet's question, answered with `Paths`.
     GetRoutes,
-    /// The sender's own key, then some of its peers', at most `ROUTES` in all: said to each peer whenever they
-    /// change, so a node knows who its peers can hand a packet on to.
-    Routes(Vec<[u8; route::KEY]>),
-    /// The ways on from a node: its own key alone first, then for each of its peers that peer's `Routes`. A
-    /// path is the node, a peer, and one of that peer's peers: links that are up as it is said.
-    Paths(Vec<Vec<[u8; route::KEY]>>),
+    /// The sender's name and key, then some of its peers', at most `ROUTES` in all: said to each peer whenever
+    /// they change, so a node knows who its peers can hand a packet on to. The first name is the one the sender's
+    /// link proved.
+    Routes(Vec<route::Hop>),
+    /// The ways on from a node: itself alone first, then for each of its peers that peer's `Routes`. A path is
+    /// the node, a peer, and one of that peer's peers: links that are up as it is said.
+    Paths(Vec<Vec<route::Hop>>),
     /// A message wrapped for a path of nodes, this one's layer outermost: of one of `route::SIZES`.
     Packet(Vec<u8>),
     /// The sender holds a waiting transaction with this ID. A node without it asks for it, so a transaction's
@@ -275,7 +286,7 @@ impl Message {
             Message::Relay(notice) => (23, notice.encode()),
             Message::GetRelays => (24, vec![]),
             Message::Relays(notices) => (25, notices.iter().flat_map(Notice::encode).collect()),
-            Message::Routes(keys) => (17, keys.concat()),
+            Message::Routes(hops) => (17, hops.iter().flat_map(hop).collect()),
             Message::Packet(packet) => (18, packet.clone()),
             Message::Ask(id, packet) => (26, [&id.to_le_bytes()[..], packet].concat()),
             Message::Back(id, n, chunk) => (27, [&id.to_le_bytes()[..], &n.to_le_bytes(), chunk].concat()),
@@ -284,8 +295,10 @@ impl Message {
             #[cfg(feature = "circuits")]
             Message::Cell(cell) => (29, cell.to_vec()),
             Message::Paths(ways) => {
-                let way =
-                    |way: &Vec<[u8; route::KEY]>| [&[u8::try_from(way.len()).unwrap_or(0)][..], &way.concat()].concat();
+                let way = |way: &Vec<route::Hop>| {
+                    [&[u8::try_from(way.len()).unwrap_or(0)][..], &way.iter().flat_map(hop).collect::<Vec<_>>()]
+                        .concat()
+                };
                 (19, ways.iter().flat_map(way).collect())
             }
         };
@@ -296,7 +309,7 @@ impl Message {
     #[must_use]
     pub fn decode(b: &[u8]) -> Option<Message> {
         let (&kind, body) = b.split_first()?;
-        let (ids, nodes, keys) = (body.as_chunks::<64>(), body.as_chunks::<NODE>(), body.as_chunks::<{ route::KEY }>());
+        let (ids, nodes) = (body.as_chunks::<64>(), body.as_chunks::<NODE>());
         let headers = |mut b: &[u8]| -> Option<Vec<Header>> {
             let most = b.len() / HEADER;
             let headers =
@@ -362,7 +375,7 @@ impl Message {
             25 if body.len() % Notice::LEN == 0 && body.len() <= RELAYS * Notice::LEN => {
                 Message::Relays(body.chunks(Notice::LEN).map(Notice::decode).collect::<Option<_>>()?)
             }
-            17 if keys.1.is_empty() && (1..=ROUTES).contains(&keys.0.len()) => Message::Routes(keys.0.to_vec()),
+            17 if body.len() % HOP == 0 && (1..=ROUTES).contains(&(body.len() / HOP)) => Message::Routes(hops(body)),
             18 if route::SIZES.contains(&body.len()) => Message::Packet(body.to_vec()),
             26 => {
                 let (id, packet) = body.split_first_chunk()?;
@@ -381,11 +394,11 @@ impl Message {
             19 => {
                 let (mut rest, mut ways) = (body, vec![]);
                 while let Some((&count, after)) = rest.split_first() {
-                    let (way, after) = after.split_at_checked(usize::from(count) * route::KEY)?;
-                    ways.push(way.as_chunks::<{ route::KEY }>().0.to_vec());
+                    let (way, after) = after.split_at_checked(usize::from(count) * HOP)?;
+                    ways.push(hops(way));
                     rest = after;
                 }
-                let fits = |way: &Vec<[u8; route::KEY]>| (1..=ROUTES).contains(&way.len());
+                let fits = |way: &Vec<route::Hop>| (1..=ROUTES).contains(&way.len());
                 if ways.len() > WAYS || !ways.iter().all(fits) {
                     return None;
                 }
@@ -403,6 +416,20 @@ fn node(at: &SocketAddr) -> [u8; NODE] {
         SocketAddr::V6(at) => *at.ip(),
     };
     std::array::from_fn(|i| if i < 16 { ip.octets()[i] } else { at.port().to_le_bytes()[i - 16] })
+}
+
+/// Bytes of a node on a path as it is written: its name, then its key.
+const HOP: usize = 32 + route::KEY;
+
+/// A node on a path as wire bytes.
+fn hop((name, key): &route::Hop) -> Vec<u8> {
+    [&name[..], key].concat()
+}
+
+/// The nodes on a path from wire bytes, whole `HOP`s.
+fn hops(b: &[u8]) -> Vec<route::Hop> {
+    let split = |b: &[u8; HOP]| b.split_first_chunk::<32>().and_then(|(name, key)| Some((*name, key.try_into().ok()?)));
+    b.as_chunks::<HOP>().0.iter().filter_map(split).collect()
 }
 
 /// A node's address from wire bytes, or `None` unless these are the bytes it is written as.
@@ -847,12 +874,8 @@ mod tests {
                 txs: [0; 64],
                 nonce,
             };
-            let coinbase = coinbase::pay(
-                height,
-                &[(MINER.clone(), (money::reward(height) - money::relay_share(height, 0)))],
-                [1; 32],
-            );
-            let mut b = Block { header, coinbase, reports: vec![], txs: vec![], merge: vec![] };
+            let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height))], [1; 32]);
+            let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![], merge: vec![] };
             b.header.txs = b.txs_root();
             state.apply(&b, &[0; 32], NOW, |_| true).unwrap();
             b
@@ -918,6 +941,8 @@ mod tests {
             anchor: chain.tree().root(),
             not_before: 0,
             reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers: vec![[1; 64], [2; 64]],
             outputs: vec![note::send(&note, &MINER, [3; 32]), note::send(&note, &MINER, [4; 32])],
             t_inputs: vec![],
@@ -1051,6 +1076,8 @@ mod tests {
             anchor: [1; 64],
             not_before: 0,
             reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
             nullifiers: vec![[1; 64], [2; 64]],
             outputs: coinbase::pay(0, &to, [1; 32]).rewards.into_iter().map(|reward| reward.output).collect(),
             t_inputs: vec![],
@@ -1081,6 +1108,8 @@ mod tests {
             Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),
             Message::Relay(Box::new(notice.clone())),
             Message::Relays(vec![notice.clone(), notice]),
+            Message::Routes(vec![([1; 32], [6; route::KEY]), ([2; 32], [7; route::KEY])]),
+            Message::Paths(vec![vec![([1; 32], [6; route::KEY])], vec![([2; 32], [7; route::KEY]); 2]]),
             Message::Ask(9, vec![1; route::SIZES[0]]),
             Message::Back(9, 3, vec![2; route::CHUNK]),
             Message::Report(Box::new(Report {

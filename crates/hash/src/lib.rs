@@ -118,6 +118,9 @@ pub enum Tag {
     /// A sealed descriptor's work stamp, which a directory ranks it by: the stamp and the sealed bytes, its index
     /// among them.
     Publish,
+    /// The state a wallet with no notes has at a release's checkpoint, which the release carries
+    /// (`chain::CHECKPOINT`).
+    State,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -387,6 +390,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Float    => b"float",
         Tag::Revoked  => b"revoked",
         Tag::Publish  => b"publish",
+        Tag::State    => b"state",
     }
 }
 

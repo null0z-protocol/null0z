@@ -5,7 +5,7 @@
 //! identity file> [node]` moves its bond to another relay's name, each by the relay's own wallet, the bond's owner,
 //! against the node at that place (this machine's at the network's port by default; `docs/network.md`, section 19).
 //! Otherwise
-//! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--relay <place> [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
+//! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place> [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With `--mine` it mines too, paying the address whose text is in the file (`wallet address`
@@ -232,7 +232,7 @@ fn called() -> io::Result<Option<(String, String, Vec<String>)>> {
         _ => {
             let (Some(dir), Some(at)) = (args.next(), args.next()) else {
                 eprintln!(
-                    "usage: node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--relay <place> [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]..."
+                    "usage: node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place> [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]..."
                 );
                 eprintln!("node --help says what each does.");
                 return Err(ErrorKind::InvalidInput.into());
@@ -254,6 +254,7 @@ usage: node <folder> <address to listen on> [setting]... [peer]...
 Settings, in this order:
   --tor <proxy>             every link through Tor's SOCKS5 proxy at that address
   --unlisted                tell no peer where this node listens: for a computer at home
+  --until-input-ends        save the chain and stop when standard input closes: for a program that runs the node
   --relay <place>           be a relay at that public address, once a bond for its name is on the chain;
                             it passes payments there too, from the address it writes to relay.address;
                             then --exits <places>, --notice <place>, --bandwidth <rate>[,<burst>],
@@ -271,14 +272,16 @@ Other forms:
   node --rekey <folder> <new name or identity file> [node]
                             move this relay's bond to a rebuilt host's name; that host keeps this identity as float
   node --version            print the build and the protocol
-Ctrl+C stops it. docs/running.md says more.
+Ctrl+C stops it, or closing its input with --until-input-ends. docs/running.md says more.
 example: node chain 0.0.0.0:18444 --unlisted --mine my.addr 5.180.151.214:18445";
 
 fn main() -> io::Result<()> {
     let Some((dir, at, mut rest)) = called()? else { return Ok(()) };
-    // A computer at home keeps its place to itself: it tells no peer where it listens, so none passes it on. Taken
-    // wherever it stands among the arguments, since updaters already out in the world put it after the others.
-    let unlisted = rest.iter().position(|flag| flag == "--unlisted").map(|at| rest.remove(at)).is_some();
+    // A computer at home keeps its place to itself: it tells no peer where it listens, so none passes it on. A
+    // program that runs the node (the app, `start`) stops it by closing its standard input. Both are taken wherever
+    // they stand among the arguments, since updaters already out in the world put the first after the others.
+    let mut taken = |flag: &str| rest.iter().position(|given| given == flag).map(|at| rest.remove(at)).is_some();
+    let (unlisted, held) = (taken("--unlisted"), taken("--until-input-ends"));
     // Tor's proxy, if every link is to go by it.
     let tor = valued(&mut rest, "--tor");
     let (relay, exits, limits) = relaying(&mut rest)?;
@@ -318,14 +321,16 @@ fn main() -> io::Result<()> {
         if mergers.is_empty() { proof::merge::merged(paid) } else { proof::merge::merged_by(paid, &ask) }
     };
     let listener = TcpListener::bind(listening(&at, unlisted)?)?;
-    if io::stdout().is_terminal() {
-        // The window's name, and the coin's.
-        print!("\x1b]0;Null0z node{}\x07", if file.is_some() { " and miner" } else { "" });
-        logo(if file.is_some() { "node and miner" } else { "node" });
-    }
+    titled(file.is_some());
     about("VERSION", &format!("{}, protocol {}", env!("CARGO_PKG_VERSION"), peer::PROTOCOL));
     about("NETWORK", &String::from_utf8_lossy(tx::NETWORK));
     about("HEIGHT", &node.height().to_string());
+    if !node.holds_checkpoint() {
+        say(
+            "chain",
+            "this chain has another block at the release's checkpoint: the release's wallets will not read it",
+        );
+    }
     about("LISTENING", &heard_at(listener.local_addr()?, tor.as_deref(), unlisted));
     about("NODE ID", &node.name());
     linked(relay, &exits, limits, [p2pool.as_ref(), rpc.as_ref()], peers)?;
@@ -342,6 +347,7 @@ fn main() -> io::Result<()> {
     let (tried, named) = (AtomicU64::new(0), !peers.is_empty());
     let dataset = randomx::Dataset::default(); // fast mode's, one for every mining thread
     thread::scope(|scope| {
+        held.then(|| scope.spawn(|| stopped(&node)));
         // Others make the mergers, 2 GB, when a merged block first comes; it then waits a minute to be checked.
         merging.then(|| scope.spawn(proof::merge::ready));
         for peer in peers {
@@ -379,6 +385,17 @@ fn main() -> io::Result<()> {
         node.listen(&listener);
     });
     Ok(())
+}
+
+/// Waits for standard input to end, then saves the chain and ends the program: a clean stop the program that runs
+/// the node asks for by closing it.
+fn stopped(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>) {
+    let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
+    match node.stop() {
+        Ok(height) => say("chain", &format!("stopped at {height}")),
+        Err(e) => say("chain", &format!("stopped; the disk failed saving the chain, which opens from the blocks: {e}")),
+    }
+    std::process::exit(0);
 }
 
 /// Starts passing payments, as a relay does, following the node on this machine, which listens at `here`; `bond`
@@ -544,6 +561,14 @@ const LOGO: [(&str, &str); 5] = [
 /// The frame's top and bottom lines.
 const FRAME: [&str; 2] =
     ["+============================================+", "+-- private . post-quantum . proof of work --+"];
+/// On a terminal, names the window and draws the coin's name: a node, or a node and miner.
+fn titled(mining: bool) {
+    if io::stdout().is_terminal() {
+        print!("\x1b]0;Null0z node{}\x07", if mining { " and miner" } else { "" });
+        logo(if mining { "node and miner" } else { "node" });
+    }
+}
+
 /// Draws the coin's name in its frame, and `under` it what the program is.
 fn logo(under: &str) {
     let (grey, white, green, off) = ("\x1b[90m", "\x1b[1;97m", "\x1b[1;38;5;48m", "\x1b[0m");

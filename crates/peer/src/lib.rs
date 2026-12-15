@@ -195,6 +195,12 @@ pub enum Message {
     GetLight(Digest),
     /// The block asked for, each proof as its hash.
     Light(Box<Block>),
+    /// Asks for the headers as `GetHeaders` does, each with its `aux` left out: by a wallet reading below the
+    /// built-in checkpoint (`chain::CHECKPOINT`), which takes them without their work. Answered with `Headers`.
+    GetBare(Vec<Digest>),
+    /// Asks for a block as `GetLight` does, but with its header's `aux` left out: by a wallet that has the header
+    /// already, which `aux` is not in the ID of, so the Monero block crosses once. Answered with `Light`.
+    GetBody(Digest),
     /// Asks for the proofs of these transactions of a block, by their places in it: what a node lacks after it
     /// has put back the proofs it holds into the block that came without them. At least one, at most `PLACES`.
     GetProofs(Digest, Vec<u32>),
@@ -272,6 +278,12 @@ fn refused(body: &[u8]) -> Option<Message> {
 pub const WHY: usize = 200;
 
 impl Message {
+    /// Whether this is a question a wallet reads the chain by: `GetHeaders`, `GetBare`, `GetLight` or `GetBody`.
+    #[must_use]
+    pub fn read(&self) -> bool {
+        matches!(self, Message::GetHeaders(_) | Message::GetBare(_) | Message::GetLight(_) | Message::GetBody(_))
+    }
+
     /// The wire bytes: the kind in one byte, then the IDs, headers or block with nothing between them.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -287,6 +299,8 @@ impl Message {
             Message::At(port, id) => (8, [&port.to_le_bytes()[..], &id.to_le_bytes()].concat()),
             Message::Peers(nodes) => (9, nodes.iter().flat_map(node).collect()),
             Message::GetLight(id) => (10, id.to_vec()),
+            Message::GetBody(id) => (32, id.to_vec()),
+            Message::GetBare(ids) => (33, ids.concat()),
             Message::Light(block) => (11, block.light()),
             Message::Have(id) => (12, id.to_vec()),
             Message::GetTx(id) => (13, id.to_vec()),
@@ -360,6 +374,8 @@ impl Message {
                 Message::Peers(nodes.0.iter().map(named).collect::<Option<_>>()?)
             }
             10 => Message::GetLight(body.try_into().ok()?),
+            32 => Message::GetBody(body.try_into().ok()?),
+            33 if ids.1.is_empty() && ids.0.len() <= LOCATOR => Message::GetBare(ids.0.to_vec()),
             11 if body.len() <= tx::BLOCK => Message::Light(Box::new(Block::decode(body)?)),
             12 => Message::Have(body.try_into().ok()?),
             13 => Message::GetTx(body.try_into().ok()?),
@@ -552,9 +568,14 @@ impl Peer {
     ) -> Result<Option<Message>, Stopped> {
         let wanted = |want: &VecDeque<Digest>, block: &Block| want.front() == Some(&block.header.id());
         match (message, &mut self.0) {
-            (asked @ (Message::GetHeaders(_) | Message::GetBlock(_) | Message::GetLight(_)), _) => {
-                Ok(served(&asked, forks))
-            }
+            (
+                asked @ (Message::GetHeaders(_)
+                | Message::GetBare(_)
+                | Message::GetBlock(_)
+                | Message::GetLight(_)
+                | Message::GetBody(_)),
+                _,
+            ) => Ok(served(&asked, forks)),
             (Message::Light(mut block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
                 // A merge is in no mempool, and its transactions keep no proof to put back: it is asked for whole.
                 if !block.merge.is_empty() {
@@ -789,12 +810,11 @@ pub const ASKS: usize = 256;
 pub const ANSWERS: usize = 8 << 20;
 
 /// The questions in what an `Ask` carries: each its length in four bytes and the message. Only questions about the
-/// chain a wallet reads: `GetHeaders`, `GetLight` and `GetRelays`. `None` if anything else is there, or more
+/// chain a wallet reads ([`Message::read`]) and `GetRelays`. `None` if anything else is there, or more
 /// than `ASKS`.
 #[must_use]
 pub fn asked(bytes: &[u8]) -> Option<Vec<Message>> {
-    let chain =
-        |message: &Message| matches!(message, Message::GetHeaders(_) | Message::GetLight(_) | Message::GetRelays);
+    let chain = |message: &Message| message.read() || matches!(message, Message::GetRelays);
     parted(bytes).filter(|asks| asks.len() <= ASKS && asks.iter().all(chain))
 }
 
@@ -820,13 +840,19 @@ pub fn parted(mut bytes: &[u8]) -> Option<Vec<Message>> {
     bytes.is_empty().then_some(messages)
 }
 
-/// The answer to a question about the chain that needs no conversation: `GetHeaders`, `GetBlock` or `GetLight`.
+/// The answer to a question about the chain that needs no conversation: `GetBlock` or one a wallet reads by
+/// ([`Message::read`]).
 #[must_use]
 pub fn served(message: &Message, forks: &Forks) -> Option<Message> {
     Some(match message {
         Message::GetHeaders(locator) => Message::Headers(fit(forks.after(locator, BATCH, HEADERS))),
+        Message::GetBare(locator) => Message::Headers(forks.bare(locator, BATCH)),
         Message::GetBlock(id) => forks.block(id).map_or(Message::Missing(*id), |block| Message::Block(Box::new(block))),
         Message::GetLight(id) => forks.light(id).map_or(Message::Missing(*id), |block| Message::Light(Box::new(block))),
+        Message::GetBody(id) => forks.light(id).map_or(Message::Missing(*id), |mut block| {
+            block.header.aux.clear();
+            Message::Light(Box::new(block))
+        }),
         _ => return None,
     })
 }
@@ -1022,6 +1048,20 @@ mod tests {
             said = to.1.receive(heard, &mut to.0, NOW, |_, _| [0; 32], |_| true, |_| held.clone()).unwrap().unwrap();
         }
         assert!(*b.0.state() == chain && a.2 == [2, 11] && b.2 == [10], "the proof it held was put back");
+        let id = next.header.id();
+        let Some(Message::Light(body)) = served(&Message::GetBody(id), &a.0) else { panic!("no body") };
+        assert!(body.header.id() == id && body.header.aux.is_empty(), "the header's aux left out");
+        let ids = |answer| match answer {
+            Some(Message::Headers(headers)) => headers.iter().map(|h| (h.id(), h.aux.is_empty())).collect::<Vec<_>>(),
+            _ => vec![],
+        };
+        let bare = ids(served(&Message::GetBare(vec![[0; 64]]), &a.0));
+        let whole = ids(served(&Message::GetHeaders(vec![[0; 64]]), &a.0));
+        assert!(!bare.is_empty() && bare.iter().all(|(_, empty)| *empty), "bare headers");
+        assert_eq!(
+            bare.iter().map(|(id, _)| id).collect::<Vec<_>>(),
+            whole.iter().map(|(id, _)| id).collect::<Vec<_>>()
+        );
         let news = tip(&a.0).unwrap();
         talk(&mut a, &mut c, vec![(true, news)]).unwrap();
         assert!(*c.0.state() == chain);
@@ -1183,6 +1223,8 @@ mod tests {
             Message::Headers(vec![header.clone(), header.clone()]),
             Message::Tip(header.clone()),
             Message::GetBlock(id),
+            Message::GetBody(id),
+            Message::GetBare(vec![id]),
             Message::Block(Box::new(block)),
             Message::Missing(id),
             Message::Tx(Box::new(tx), 7),
@@ -1225,7 +1267,12 @@ mod tests {
         assert!(matches!(Message::decode(&[24]), Some(Message::GetRelays)));
         assert!(Message::decode(&Message::Back(9, route::CHUNKS, vec![2; route::CHUNK]).encode()).is_none());
         // What an `Ask` carries: questions about the chain only, and every byte used.
-        let asks = joined(&[Message::GetHeaders(vec![id]), Message::GetLight(id), Message::GetRelays]);
+        let asks = joined(&[
+            Message::GetHeaders(vec![id]),
+            Message::GetBare(vec![id]),
+            Message::GetBody(id),
+            Message::GetRelays,
+        ]);
         assert_eq!(asked(&asks).map(|asks| joined(&asks)), Some(asks.clone()));
         assert!(asked(&asks[..asks.len() - 1]).is_none() && asked(&joined(&[Message::GetBlock(id)])).is_none());
         assert!(asked(&joined(&(0..=ASKS).map(|_| Message::GetRelays).collect::<Vec<_>>())).is_none());

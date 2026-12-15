@@ -102,6 +102,11 @@ wallet address 0 < my.words > my.addr
 command that needs the words reads them from standard input. `my.addr` is an address to be paid at; it is safe
 to give out.
 
+A wallet made now was paid nothing before the release's checkpoint, so it can read the chain from there:
+`wallet birthday > my.birthday` writes that height, kept beside the store (`my.birthday` for `my.store`). Without the
+file the wallet reads from the first block. A birthday given for restored words can hide coins paid before it, never
+lose them: removing the file and reading again shows them.
+
 ## A node, and mining
 
 ```
@@ -440,6 +445,7 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet public-address <index>` | A transparent address, for coins held in the open: 88 characters, `nlz1q…` (`tnlz1q…` on the public test network), the form an exchange asks for |
 | `wallet unified-address <index>` | Address `index`'s transparent and shielded receivers in one Bech32m text, about 2,800 characters (`nlzu1…`, `tnlzu1…` on the public test network): `pay` takes it and pays the shielded receiver; an exchange may read the transparent one alone (provisional) |
 | `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open. The pool hides which note paid, not the amount: one shielded and the same amount unshielded soon after are as good as one payment between the two addresses, so let time pass and amounts differ |
+| `wallet pay-public <store> <node> <address file> <amount>` | Pays a transparent address from the public coins, in the open, largest first, the change back to the largest coin's address. Coins of several of the wallet's public addresses in one payment show those addresses as one holder's |
 | `wallet fee <store> <node> pay <address file> <amount> [memo]` (or `unshield ...`) | Prints the fee that payment would pay, with its coins chosen as for the payment; proves, sends and keeps nothing. Too little to pay is said the same way |
 | `wallet move <store> <node> [now]` | What `start` runs in the background: moves the one note due from a pool before the newest, each at a block drawn for it; `now` moves every such note at once. A run that moves nothing pays the matured mining rewards, up to 16, to the wallet itself in common values while their pool is the newest, each after a wait drawn for it, so a reward never moves later as the block's payout to the unit; the fee is a 16-input payment's, 8,000 units |
 | `wallet shield <store> <node> [address index [amount]]` | Moves the public coins of one address, that one or the oldest coin's, into a private note; run it again for the next address once it is mined, so no transaction links two addresses. With an amount (not `all`, the default) it moves that much, from the fewest coins, and the rest comes back to the same address in the open |

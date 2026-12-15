@@ -314,7 +314,7 @@ fn look(shared: &Shared) -> io::Result<()> {
         }
         Err(error) => {
             // The node's chain left the one followed: read it again from the first block.
-            *chain = std::mem::replace(&mut *chain, Ledger::new(Viewer::new(&[0; 32], 0))).again();
+            *chain = std::mem::replace(&mut *chain, Ledger::new(Viewer::new(&[0; 32], 0))).again(None);
             return Err(error);
         }
     }

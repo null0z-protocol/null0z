@@ -105,6 +105,38 @@ pub const GENESIS_ID: Digest = if cfg!(feature = "test-network") {
     ]
 };
 
+/// The checkpoint built into each release: a block's height, its ID, what the chain's merged blocks had shown of
+/// Monero by it (`monero::Seen::encode`), and the hash (`Tag::State`) of the state a wallet with no notes has after
+/// it, which the release carries beside. A wallet takes the headers up to it bare, without `aux` or work, and checks
+/// only that they chain to this ID, which every field but `aux` is in; a wallet made after it starts from the state.
+/// The program it runs is trusted already. At least 288 blocks under the tip when the release is made, as deep as a
+/// node reorganizes by itself (a day on the main network; `wallet checkpoint` makes it); none for a chain no release
+/// has seen that far. Provisional.
+pub const CHECKPOINT: Option<(u64, Digest, [u8; monero::Seen::LEN], Digest)> = if cfg!(feature = "public-test-network")
+{
+    // Release 11, on the public test network's chain begun 2026-12-15.
+    Some((
+        259,
+        [
+            158, 133, 168, 249, 33, 170, 124, 245, 124, 127, 234, 196, 254, 92, 193, 141, 88, 149, 131, 25, 151, 171,
+            175, 247, 199, 217, 221, 174, 136, 99, 164, 192, 34, 156, 78, 33, 44, 253, 166, 10, 32, 172, 183, 197, 86,
+            156, 221, 59, 26, 129, 177, 199, 181, 17, 126, 121, 90, 89, 158, 56, 252, 174, 136, 71,
+        ],
+        [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 145, 1, 33, 107, 0, 0, 0, 0, 232, 3, 57, 21, 222, 200, 122, 229, 4, 93, 178, 51, 215, 75, 148,
+            205, 92, 161, 142, 197, 127, 155, 241, 6, 7, 108, 148, 107, 10, 1, 184, 206,
+        ],
+        [
+            80, 201, 42, 7, 10, 69, 2, 116, 128, 98, 166, 77, 152, 60, 165, 32, 229, 22, 128, 159, 58, 138, 234, 95,
+            52, 207, 9, 210, 232, 167, 22, 72, 173, 210, 230, 23, 40, 25, 8, 237, 190, 58, 117, 177, 202, 254, 120,
+            197, 169, 204, 39, 148, 226, 217, 98, 19, 225, 133, 119, 230, 93, 116, 29, 67,
+        ],
+    ))
+} else {
+    None
+};
+
 /// Bytes of a header on the wire with nothing in `aux`.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8 + 2;
 

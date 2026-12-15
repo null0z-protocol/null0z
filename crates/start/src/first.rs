@@ -17,15 +17,15 @@ const LEAST: usize = 8;
 /// Sets up the wallet in `home`: its words sealed in `words` under the passphrase chosen, which `home` keeps for
 /// this run.
 pub fn run(home: &mut Home) -> io::Result<()> {
-    let words = loop {
+    let (words, new) = loop {
         let choices = [
             ("key.new", format!("{}. {}", word("first.wallet.new"), word("first.wallet.new.text"))),
             ("key.restore", format!("{}. {}", word("first.wallet.restore"), word("first.wallet.restore.text"))),
         ];
         println!("\n{}", word("first.wallet.lead"));
         let made = match picked(word("first.wallet.title"), &choices, true)? {
-            ("key.new", _) => made(),
-            ("key.restore", _) => restored(),
+            ("key.new", _) => made().map(|words| (words, true)),
+            ("key.restore", _) => restored().map(|words| (words, false)),
             _ => {
                 for (question, answer) in [("help.start.q3", "help.start.a3"), ("help.words.q4", "help.words.a4")] {
                     println!("\n  {}\n  {}", word(question), word(answer));
@@ -46,6 +46,17 @@ pub fn run(home: &mut Home) -> io::Result<()> {
             chosen => break chosen?,
         }
     };
+    // A new wallet was paid nothing before this program: it reads from the release's checkpoint, and the birthday
+    // is kept before the words, so words without it are the only torn state, the slow and safe one.
+    // Each wallet made here sets it anew: one left from a wallet before would hide what this one was paid (#199).
+    let birthday = home.file("store").with_extension("birthday");
+    if new {
+        fs::write(&birthday, wallet(&["birthday"], None)?.trim())?;
+    } else if let Err(e) = fs::remove_file(&birthday)
+        && e.kind() != io::ErrorKind::NotFound
+    {
+        return Err(e);
+    }
     write_private(&home.file("words"), &wallet(&["lock"], Some(format!("{chosen}\n{words}")))?)?;
     wipe(words);
     home.passphrase = Some(chosen);

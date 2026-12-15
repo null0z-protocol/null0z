@@ -884,16 +884,27 @@ Null0z exit. The client prints `browser: <kind>` or `no-browser: <reason>` as th
 running either way; the proxy's address is printed only when no browser opened, and the browser's output goes to
 `browser.log`.
 
-- *Chrome and Edge:* `--proxy-server=socks5://<proxy>`, `--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE <proxy's
-  address>` (spaces required), `--webrtc-ip-handling-policy=disable_non_proxied_udp`, `--user-data-dir`; the profile's
-  `Preferences` set the same WebRTC policy and `https_only_mode_enabled`.
+- *Chrome and Edge:* `--proxy-server=socks5://<proxy>`, `--webrtc-ip-handling-policy=disable_non_proxied_udp`,
+  `--disable-features=MediaRouter,DialMediaRouteProvider,msImplicitSignin` (Cast, which otherwise connects to devices on
+  the local network around the proxy; Edge's implicit sign-in, which otherwise signs a new profile in to the Windows
+  user's Microsoft account and syncs its browsing), `--user-data-dir`; the profile's `Preferences` set the same WebRTC
+  policy and `https_only_mode_enabled`, and its `Local State` sets Secure DNS strict at a loopback port of the client's
+  that refuses every connection, so every name the browser would look up itself fails, with no fallback to the system's
+  resolver: WebRTC's STUN and TURN names among them, which the WebRTC policy alone leaves to the system's DNS.
+- A browser with Secure DNS on connects to that port within seconds of starting; one with it turned off whatever its
+  profile says (by a policy, a managed computer or parental controls) never does. So the client first runs the browser
+  headless, on no page, in a profile of its own set the same way (`browser-chrome-check`, `browser-edge-check`), and
+  opens it only once it has connected; one that has not within 30 s is never opened, and a `no-browser:` line says
+  why. A profile whose Secure DNS was changed, or that is signed in to an account, is not opened.
 - *Firefox:* a `user.js`: SOCKS5 with names through it, no exceptions or direct fallback, `network.trr.mode` 5, WebRTC
   off, prefetching, the predictor and speculative connections off, captive-portal and connectivity checks off,
   `dom.security.https_only_mode`.
 - Edge opens plain pages despite its setting, so under `--browser` the proxy rejects port 80, and the client says so
   when Edge opens. No system-wide browser policy is changed.
 
-A browser pointed at the proxy by hand leaks through DNS, WebRTC and its fingerprint unless set as above.
+A browser pointed at the proxy by hand leaks through DNS, WebRTC and its fingerprint unless set as above. Edge left to
+itself signs a new profile in to the Windows user's Microsoft account and syncs its browsing, tying it to a person; the
+client turns that off and does not open a profile signed in to an account.
 
 ## 19. Defences
 

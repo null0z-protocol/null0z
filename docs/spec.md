@@ -1643,8 +1643,14 @@ point). Provisional. What can be traced depends on where the fault was:
   the one its header names, and that the tree is the header's. So a node that lies about the chain must do the
   chain's work; no transaction is checked, and no second node is asked whether a heavier chain exists. It keeps
   its view (the tree, the rewards still maturing, its notes and their paths) in one file, sealed with AES-256-GCM
-  under a key from the seed, saved as of 20 blocks before the chain's end so that a change of the last blocks
-  leaves it good; if the node's chain left it deeper than that, the wallet reads from the first block again. The
+  under a key from the seed, saved as of the last block whose height is a multiple of 60 and at least 20 blocks
+  before the chain's end, so that a change of the last blocks leaves it good and the saved root is one every wallet
+  shares; if the node's chain left it deeper than that, the wallet reads from the first block again. A session's
+  first payment, asked for before the chain is read on, is proven against that saved root (always a 60th block's,
+  so it does not show when the wallet last read) if the node's chain is at most 160 blocks past it, so the root is
+  still among the last 200 anchors when it is mined; it goes by the relays from the last run, or by a node on the
+  same machine, never directly for want of a path. A refusal is shown and the payment is not made again on another
+  root by itself; every other payment reads the chain first (2026-12-15, provisional). The
   notes of a payment it sent are left alone for 24 blocks, then count as unspent again if no block spent them.
   Through relays (protocol 5, 2026-12-12, provisional): the wallet keeps the relays' notices from its last run
   beside its store, and when the node it is told of is not on the same machine it links to one of those relays

@@ -142,7 +142,7 @@ pub fn rekey(dir: &Path, node: &str, new: Option<&str>) -> io::Result<std::proce
     let command = if new.is_some() { "relay-rekey" } else { "relay-revoke" };
     let store = dir.join("owner").to_string_lossy().into_owned();
     let args = [store, node.to_string(), crate::name(dir)?].into_iter().chain(new);
-    let mut child = Command::new(program()?).arg(command).args(args).stdin(Stdio::piped()).spawn()?;
+    let mut child = wallet(&program()?).arg(command).args(args).stdin(Stdio::piped()).spawn()?;
     let mut input = child.stdin.take().ok_or(ErrorKind::BrokenPipe)?;
     input.write_all(Zeroizing::new(format!("{}\n", *wallet::words(&*seed(dir)?))).as_bytes())?;
     drop(input); // the wallet reads its words to the input's end
@@ -161,6 +161,16 @@ fn named(new: &str) -> io::Result<String> {
 /// The wallet program, beside the node's.
 fn program() -> io::Result<std::path::PathBuf> {
     Ok(std::env::current_exe()?.with_file_name(format!("wallet{}", std::env::consts::EXE_SUFFIX)))
+}
+
+/// The wallet program as a command with no console of its own on Windows, so a relay the app or `start` runs
+/// opens no window for it.
+fn wallet(program: &Path) -> Command {
+    let mut command = Command::new(program);
+    // CREATE_NO_WINDOW.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    command
 }
 
 /// The seed of the relay's wallet, whose address 0 owns its bond: the hash of its identity seed under its own tag, or
@@ -182,7 +192,7 @@ fn run(
     say: fn(&str),
 ) -> io::Result<std::process::ExitStatus> {
     let mut child =
-        Command::new(program).arg("relay-serve").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        wallet(program).arg("relay-serve").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
     let mut input = child.stdin.take().ok_or(ErrorKind::BrokenPipe)?;
     let token = Zeroizing::new(crate::hex(token));
     let words = Zeroizing::new(format!("{}\n{}\n", *wallet::words(seed), *token));

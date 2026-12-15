@@ -373,11 +373,7 @@ impl Forks {
     /// costs no more of the disk than its answer holds (audit #134).
     #[must_use]
     pub fn after(&self, locator: &[Digest], most: usize, room: usize) -> Vec<Header> {
-        let on_chain = |id: &&Digest| {
-            let height = usize::try_from(self.blocks.get(*id)?.header.height).ok()?;
-            (self.active.get(height) == Some(*id)).then_some(height + 1)
-        };
-        let from = locator.iter().find_map(|id| on_chain(&id)).unwrap_or(0);
+        let from = self.past(locator);
         let mut left = Some(room);
         let fits = |h: &Header| {
             let fit = left.is_some();
@@ -385,6 +381,23 @@ impl Forks {
             fit
         };
         self.active[from..].iter().take(most).map_while(|id| self.full(id)).take_while(fits).collect()
+    }
+
+    /// Up to `most` headers of the active chain from where [`Forks::after`] starts, each without its `aux`: from
+    /// memory, so the question reads nothing from the disk, and the answer is `most` long wherever the chain goes
+    /// on, which is how who asked tells its end.
+    #[must_use]
+    pub fn bare(&self, locator: &[Digest], most: usize) -> Vec<Header> {
+        self.active[self.past(locator)..].iter().take(most).filter_map(|id| self.header(id).cloned()).collect()
+    }
+
+    /// The height after the first block of `locator` that is on the active chain, 0 if none is.
+    fn past(&self, locator: &[Digest]) -> usize {
+        let on_chain = |id: &Digest| {
+            let height = usize::try_from(self.blocks.get(id)?.header.height).ok()?;
+            (self.active.get(height) == Some(id)).then_some(height + 1)
+        };
+        locator.iter().find_map(on_chain).unwrap_or(0)
     }
 
     /// Takes in `block` and makes its chain the active one if it now has the most work. Returns whether the tip
@@ -654,8 +667,12 @@ impl Forks {
 
     /// Writes the snapshot, then drops what a node no longer needs: headers of side branches below the floor,
     /// block files with nothing at or above it, and the proofs of every block before the last snapshot. Blocks
-    /// that arrive from now on go to a new file, which is where opening starts reading.
-    fn save(&mut self) -> io::Result<()> {
+    /// that arrive from now on go to a new file, which is where opening starts reading. Done every `EVERY` blocks,
+    /// and when a node is asked to stop, so it opens without taking those blocks again.
+    ///
+    /// # Errors
+    /// If the disk fails: the snapshot before stays whole.
+    pub fn save(&mut self) -> io::Result<()> {
         let (from, proofs, floor, active) = (self.store.turn()?, self.proofs.turn()?, self.floor(), &self.active);
         let on_chain =
             |id: &Digest, h: &Header| usize::try_from(h.height).is_ok_and(|height| active.get(height) == Some(id));
@@ -930,6 +947,13 @@ mod tests {
         assert!(forks.header(&id).unwrap().aux.is_empty(), "not held in memory");
         assert_eq!(forks.full(&id).unwrap().aux, vec![5; 70_000]);
         assert_eq!(forks.after(&[], 3, usize::MAX)[1].aux, vec![5; 70_000], "and sent whole");
+        // Bare, it is as many headers as were asked for whatever their aux weighs, and none of it is read.
+        assert_eq!(forks.after(&[], 3, 70_000).len(), 2, "whole, the second fills the room");
+        let bare = forks.bare(&[], 3);
+        assert!(bare.len() == 3 && bare.iter().all(|header| header.aux.is_empty()), "none of it read");
+        let whole: Vec<_> = forks.after(&[], 3, usize::MAX).iter().map(Header::id).collect();
+        assert_eq!(bare.iter().map(Header::id).collect::<Vec<_>>(), whole);
+        assert_eq!(forks.bare(&[bare[0].id()], 9).len(), forks.bare(&[], 9).len() - 1, "from after the block named");
         fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -16,7 +16,7 @@ use p3_field::op_assign_macros::{
 };
 use p3_field::{
     Algebra, AlgebraIdentity, BasedVectorSpace, ExtensionField, Field, Packable,
-    PackedFieldExtension, Powers, PrimeCharacteristicRing, RawDataSerializable,
+    PrimeCharacteristicRing, RawDataSerializable,
 };
 use rand::Rng;
 use rand::distr::{Distribution, StandardUniform};
@@ -449,7 +449,8 @@ impl ExtensionField<Poly64> for Poly320 {
         target_feature = "aes"
     )
 )))]
-impl PackedFieldExtension<Poly64, Self> for Poly320 {
+// Named by path: where a packed type takes its place (arm64 with PMULL), the names would be unused imports.
+impl p3_field::PackedFieldExtension<Poly64, Self> for Poly320 {
     #[inline]
     fn from_ext_fn(f: impl Fn(usize) -> Self) -> Self {
         f(0)
@@ -474,7 +475,7 @@ impl PackedFieldExtension<Poly64, Self> for Poly320 {
     }
 
     #[inline]
-    fn packed_ext_powers(base: Self) -> Powers<Self> {
+    fn packed_ext_powers(base: Self) -> p3_field::Powers<Self> {
         base.powers()
     }
 }

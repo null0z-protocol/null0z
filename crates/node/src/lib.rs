@@ -510,6 +510,25 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         hex(&keys::node_name(self.identity.key()))
     }
 
+    /// Whether the active chain, where it reaches the release's checkpoint (`chain::CHECKPOINT`), has the block
+    /// built in: a wallet of this release reads no other chain, so a node that holds another says so at start.
+    #[must_use]
+    pub fn holds_checkpoint(&self) -> bool {
+        let at = |height: u64| lock(&self.forks).at(usize::try_from(height).ok()?);
+        chain::CHECKPOINT.is_none_or(|(height, id, ..)| at(height).is_none_or(|held| held == id))
+    }
+
+    /// Saves the chain whole, as before stopping: the number of blocks it holds. A block taken after it is in the
+    /// block files, which opening reads on from.
+    ///
+    /// # Errors
+    /// If the disk fails.
+    pub fn stop(&self) -> io::Result<u64> {
+        let mut forks = lock(&self.forks);
+        forks.save()?;
+        Ok(forks.state().height())
+    }
+
     /// The number of blocks in the active chain.
     pub fn height(&self) -> u64 {
         lock(&self.forks).state().height()
@@ -2820,6 +2839,53 @@ mod tests {
         assert!(a.opened(&packet(OPENED)) && !a.seen(&packet(0)), "past BACK, the old are forgotten");
     }
 
+    /// A wallet's link to the node at `at`, which reads a test chain: no release's checkpoint is on it.
+    fn reader(at: SocketAddr) -> wallet::Node<TcpStream> {
+        let mut wallet = wallet::Node::connect(TcpStream::connect(at).unwrap(), [7; 64]).unwrap();
+        wallet.checkpoint = None;
+        wallet
+    }
+
+    #[test]
+    fn a_wallet_reads_bare_to_the_checkpoint_and_leaves_a_chain_that_misses_it() {
+        let blocks = mine(5);
+        let (_a, at) = node("bare", &blocks);
+        let seen: [u8; 80] = chain::monero::Seen::default().encode().try_into().unwrap();
+        // The height read to, and how many headers' work was looked at.
+        let read = |(height, id, seen)| {
+            let mut wallet = reader(at);
+            wallet.checkpoint = Some((height, id, seen, [0; 64]));
+            let mut ledger = wallet::Ledger::new(wallet::Viewer::new(&[9; 32], 1));
+            let worked = AtomicU64::new(0);
+            let work = |_: &[u8; 32], _: &[u8]| {
+                worked.fetch_add(1, Relaxed);
+                [0; 32]
+            };
+            wallet.follow(&mut ledger, now(), work).map(|_| (ledger.end.height, worked.into_inner()))
+        };
+        assert_eq!(read((4, blocks[4].header.id(), seen)).unwrap(), (5, 0), "every block to the checkpoint, bare");
+        assert_eq!(read((2, blocks[2].header.id(), seen)).unwrap(), (5, 2), "above it each block's work is looked at");
+        assert!(read((4, [1; 64], seen)).is_err(), "a chain that does not reach the ID built in");
+    }
+
+    #[test]
+    fn a_node_behind_the_wallets_view_is_waited_for_not_read_again_from_the_first_block() {
+        use wallet::{Ledger, Viewer};
+        let blocks = mine(5);
+        let ((_a, a_at), (_b, b_at)) = (node("ahead", &blocks), node("behind", &blocks[..3]));
+        let follow = |at, ledger: &mut Ledger| {
+            let mut wallet = reader(at);
+            wallet.follow(ledger, now(), |_, _| [0; 32])
+        };
+        let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
+        follow(a_at, &mut ledger).unwrap();
+        let end = (ledger.end.id, ledger.end.height);
+        assert_eq!(follow(b_at, &mut ledger).unwrap_err().kind(), std::io::ErrorKind::WouldBlock);
+        assert_eq!((ledger.end.id, ledger.end.height), end, "nothing taken from it");
+        follow(a_at, &mut ledger).unwrap();
+        assert_eq!(ledger.end.height, 5, "a node that holds the view's last block reads on as before");
+    }
+
     #[test]
     fn a_wallet_reads_the_chain_through_three_nodes() {
         use wallet::{Ledger, Viewer};
@@ -2831,7 +2897,7 @@ mod tests {
         until(|| lock(&a.routes).iter().any(|(.., on)| on.len() == 2) && lock(&b.routes).len() == 2);
         // The path's last answers from its own chain: the wallet reads all five blocks, and the first two nodes
         // keep a way back each while the answer may come.
-        let mut wallet = wallet::Node::connect(TcpStream::connect(a_at).unwrap(), [7; 64]).unwrap();
+        let mut wallet = reader(a_at);
         wallet.path = vec![a.hop(), b.hop(), c.hop()];
         let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
         wallet.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
@@ -3464,7 +3530,7 @@ mod tests {
             (checking("wallet-a", &blocks, proof::proves), checking("wallet-b", &blocks, proof::proves));
         joined(&b, a_at, &b, a.height());
         until(|| !lock(&a.peers).is_empty());
-        let link = |at| wallet::Node::connect(TcpStream::connect(at).unwrap(), [7; 64]).unwrap();
+        let link = reader;
         let held = |ledger: &Ledger| ledger.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>();
 
         // A new link each time: proving is longer than a test's node waits for a silent peer.
@@ -3525,7 +3591,7 @@ mod tests {
         joined(&b, a_at, &b, a.height());
         until(|| !lock(&a.peers).is_empty());
         let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
-        let link = wallet::Node::connect(TcpStream::connect(a_at).unwrap(), [7; 64]).unwrap();
+        let link = reader(a_at);
         { link }.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
         let (coins, fee) = wallet::choose(&ledger.notes, 1, 7, 1).unwrap();
         let to = [(keys::address(&[6; 32], 0), 7, [0; 512])];

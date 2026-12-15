@@ -5,6 +5,10 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      commit:
+        description: A published commit whose Linux programs to build, to compare with a signed release
+        required: false
 
 permissions:
   contents: read
@@ -22,6 +26,9 @@ jobs:
     steps:
       - name: The servers' tools
         run: |
+          # The image has no root certificates for the snapshot's https: they come from its own archive, which apt
+          # checks by signature, and change nothing that is built.
+          apt-get update -q && apt-get install -q -y --no-install-recommends ca-certificates
           apt-get update -q --snapshot $SNAPSHOT
           apt-get install -q -y --no-install-recommends --snapshot $SNAPSHOT ca-certificates curl git procps \
             gcc=4:13.2.0-7ubuntu1 g++=4:13.2.0-7ubuntu1 gcc-13=13.3.0-6ubuntu2~24.04.2 g++-13=13.3.0-6ubuntu2~24.04.2 \
@@ -34,6 +41,8 @@ jobs:
           chmod +x /tmp/rustup-init && /tmp/rustup-init -q -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.commit }}
       - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: The processor and the tools
         run: |
@@ -54,10 +63,10 @@ jobs:
           bin=target/test-network/release
           $bin/wallet new > my.words
           $bin/wallet address 0 < my.words > my.addr
-          $bin/node chain 127.0.0.1:18551 --mine my.addr > node.log 2>&1 &
+          $bin/node chain 127.0.0.1:18551 --mine my.addr > node.log 2>&1 & node=$!
           sleep 90
           $bin/wallet balance my.store 127.0.0.1:18551 < my.words | tee balance.txt
-          kill %1
+          kill $node
           tail -20 node.log
           grep -q "found block" node.log
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

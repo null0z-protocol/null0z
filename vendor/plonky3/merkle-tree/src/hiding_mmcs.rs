@@ -181,6 +181,11 @@ where
         self.inner.commit(salted_inputs)
     }
 
+    /// The leaves and their salts, side by side in the inner tree's matrices.
+    fn wipe<M: Matrix<P::Value>>(&self, prover_data: &mut Self::ProverData<M>) {
+        self.inner.wipe(prover_data);
+    }
+
     fn open_batch<M: Matrix<P::Value>>(
         &self,
         index: usize,

@@ -1,4 +1,4 @@
-//! The client's guards (`docs/network.md`, section 2 rule 5 and section 15 rule 3): three relays kept in the file
+//! The client's guards (`docs/network.md`, section 2 rule 5 and section 14 rule 3): three relays kept in the file
 //! `state` of the data directory, each for 60 days from when it was drawn, and the first that counts, is apart from
 //! the exit and answers is the one used. A guard is dropped sooner only when the network's word on it changes: its
 //! relay no longer among those most nodes list, for 20 days, or `ExcludeNodes` naming it. Being down is no reason:

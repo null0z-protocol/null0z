@@ -109,10 +109,16 @@ pub fn wrap(
     mut random: impl FnMut() -> [u8; 32],
 ) -> Option<(Vec<u8>, Vec<Back>)> {
     // Each layer adds a sealed secret, a head and the body's seal; the size is chosen first, since each head holds it.
-    let need = path.len().checked_mul(KEY + HEAD + SEAL)?.checked_add(message.len())?;
+    let layers = path.len().checked_mul(KEY + HEAD + SEAL)?;
+    let need = layers.checked_add(4)?.checked_add(message.len())?;
     let size = SIZES.into_iter().find(|size| *size >= need).filter(|_| !path.is_empty())?;
     let aad = bound(kind, size)?;
-    let (mut inside, mut next, mut backs) = (message.to_vec(), [0; 32], vec![]);
+    // The message fills the packet under its innermost layer, its length in front, so the length each head holds
+    // follows from the packet's size and the layer's place: the first node, which sees who sent the packet, read
+    // a payment's length to the byte there, and a payment's length tells it from every other (audit #137).
+    let mut inside = [&u32::try_from(message.len()).ok()?.to_le_bytes()[..], message].concat();
+    inside.resize(size - layers, 0);
+    let (mut next, mut backs) = ([0; 32], vec![]);
     for (name, key) in path.iter().rev() {
         let public = MlKem1024PublicKey::from(*key);
         if !mlkem1024::validate_public_key(&public) {
@@ -242,7 +248,8 @@ impl Keys {
         let len = usize::try_from(u32::from_le_bytes(len.try_into().ok()?)).ok()?;
         let inside = body.decrypt(&Nonce::<Aes256Gcm>::default(), rest.get(..len.checked_add(SEAL)?)?).ok()?;
         let peeled = if *next == [0; 32] {
-            Peeled::Last(inside)
+            let (len, message) = inside.split_first_chunk::<4>()?;
+            Peeled::Last(message.get(..usize::try_from(u32::from_le_bytes(*len)).ok()?)?.to_vec())
         } else {
             Peeled::Next(*next, filled(inside, packet.len(), randomness))
         };
@@ -285,14 +292,14 @@ mod tests {
                 Peeled::Last(read) => assert_eq!((at, read), (2, message.clone())),
             }
         }
-        // The filling at the end is no part of a layer: a node that changes it changes nothing.
+        // The message fills the packet under its innermost layer, whatever its length, so no layer's head tells a
+        // short one from a long one: the packet's last byte is the sealed body's, and a change to it opens nothing.
         let mut packet = wrap(&path[2..], &[5; 10], Kind::Packet, || [4; 32]).unwrap().0;
         assert_eq!(packet.len(), SIZES[0]);
+        let read = nodes[2].peel(&packet, Kind::Packet, &[9; 32]).map(|(peeled, _)| peeled);
+        assert_eq!(read, Some(Peeled::Last(vec![5; 10])));
         *packet.last_mut().unwrap() ^= 1;
-        assert_eq!(
-            nodes[2].peel(&packet, Kind::Packet, &[9; 32]).map(|(peeled, _)| peeled),
-            Some(Peeled::Last(vec![5; 10]))
-        );
+        assert!(nodes[2].peel(&packet, Kind::Packet, &[9; 32]).is_none());
         // No path, a key that is not one, or more than the largest size holds: nothing is wrapped.
         assert!(wrap(&[], &message, Kind::Packet, || [4; 32]).is_none());
         assert!(wrap(&[([1; 32], [0xff; KEY])], &message, Kind::Packet, || [4; 32]).is_none());

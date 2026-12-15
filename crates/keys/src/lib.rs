@@ -279,8 +279,8 @@ pub fn t_address(keys: &Spend) -> TAddr {
     t_addr(keys.ml_dsa.verification_key.as_ref(), &t_other(keys))
 }
 
-/// `hash(t_other, hash of the SLH-DSA key, enroll_cm)` of `keys`, then `second(t_other2, SLH-DSA key, enroll2)`:
-/// what a transparent input shows in place of what its address holds beside the ML-DSA key.
+/// `hash(t_other, hash of the SLH-DSA key, enroll_cm, enroll2)` of `keys`, then `second(t_other2, SLH-DSA key,
+/// enroll_cm, enroll2)`: what a transparent input shows in place of what its address holds beside the ML-DSA key.
 #[must_use]
 pub fn t_other(keys: &Spend) -> TAddr {
     t_other_of(&public(keys).1, &[enroll_cm(keys), enroll2(keys)])
@@ -290,8 +290,11 @@ pub fn t_other(keys: &Spend) -> TAddr {
 /// What a transparent input shows once it must sign with that key ([`t_fallback`]).
 #[must_use]
 pub fn t_other_of(slh_dsa: &[u8; 64], enroll: &[Digest; 2]) -> TAddr {
-    let first = hash(Tag::TOther, &[&t_key(slh_dsa), &enroll[0]]);
-    halves(first, second(Second::TOther, &[slh_dsa, &enroll[1]]))
+    // Each half is of everything the other is of, here and in every address below: with a half of its own inputs
+    // each, the halves are searched one at a time, a second preimage at 2^193 in place of 2^384 and a collision
+    // of an address several make together at 2^97 in place of 2^192 (audit #146).
+    let first = hash(Tag::TOther, &[&t_key(slh_dsa), &enroll[0], &enroll[1]]);
+    halves(first, second(Second::TOther, &[slh_dsa, &enroll[0], &enroll[1]]))
 }
 
 /// Bytes of an SLH-DSA-SHAKE-256s signature.
@@ -321,47 +324,39 @@ pub fn t_fallback_verify(slh_dsa: &[u8; 64], id: &Digest, signature: &[u8; T_FAL
         .is_some_and(|(key, signature)| key.try_verify_with_context(id, T_CONTEXT, &signature).is_ok())
 }
 
-/// `hash(t_addr, hash of the ML-DSA key, other's first half)`, then `second(t_addr2, ML-DSA key, other's second
-/// half)`: from the ML-DSA key a transparent input shows and what it keeps back ([`t_other`]). Committing to all
+/// `hash(t_addr, hash of the ML-DSA key, other)`, then `second(t_addr2, ML-DSA key, other)`: from the ML-DSA key a transparent input shows and what it keeps back ([`t_other`]). Committing to all
 /// three keeps the SLH-DSA fallback and the enroll secret.
 #[must_use]
 pub fn t_addr(ml_dsa: &[u8; T_KEY], other: &TAddr) -> TAddr {
-    let (first, other2) = other.split_at(HALF);
-    halves(hash(Tag::TAddr, &[&t_key(ml_dsa), first]), second(Second::TAddr, &[ml_dsa, other2]))
+    halves(hash(Tag::TAddr, &[&t_key(ml_dsa), other]), second(Second::TAddr, &[ml_dsa, other]))
 }
 
-/// `hash(t_shared, payer's address, receiver's address, height)`, each half from the addresses' own halves: the
+/// `hash(t_shared, payer's address, receiver's address, height)`, and the same under the second hash: the
 /// transparent address of coins both must sign to spend, or the payer alone from `height` on. What a payment
 /// channel locks (`docs/channels.md`).
 #[must_use]
 pub fn t_shared(payer: &TAddr, receiver: &TAddr, height: u64) -> TAddr {
-    let (height, (payer, payer2), (receiver, receiver2)) =
-        (height.to_le_bytes(), payer.split_at(HALF), receiver.split_at(HALF));
-    halves(hash(Tag::TShared, &[payer, receiver, &height]), second(Second::TShared, &[payer2, receiver2, &height]))
+    let of: [&[u8]; 3] = [payer, receiver, &height.to_le_bytes()];
+    halves(hash(Tag::TShared, &of), second(Second::TShared, &of))
 }
 
-/// `hash(t_multi, k, n, members' addresses)`, each half from the members' own halves: the transparent address of
+/// `hash(t_multi, k, n, members' addresses)`, and the same under the second hash: the transparent address of
 /// coins any `k` of the `members` sign to spend, each with its own key (spec: "Multisignature addresses"). The
 /// order of `members` is part of it; a spend shows them all and its signers in that order.
 #[must_use]
 pub fn t_multi(k: u8, members: &[TAddr]) -> TAddr {
     let counts = [k, u8::try_from(members.len()).unwrap_or(u8::MAX)];
-    let firsts: Vec<&[u8]> = std::iter::once(&counts[..]).chain(members.iter().map(|m| &m[..HALF])).collect();
-    let seconds: Vec<&[u8]> = std::iter::once(&counts[..]).chain(members.iter().map(|m| &m[HALF..])).collect();
-    halves(hash(Tag::TMulti, &firsts), second(Second::TMulti, &seconds))
+    let of: Vec<&[u8]> = std::iter::once(&counts[..]).chain(members.iter().map(|m| &m[..])).collect();
+    halves(hash(Tag::TMulti, &of), second(Second::TMulti, &of))
 }
 
-/// `hash(t_locked, owner's address, refund's address, height, lock)`, each half from the addresses' own halves:
+/// `hash(t_locked, owner's address, refund's address, height, lock)`, and the same under the second hash:
 /// the transparent address of coins the owner spends with the secret `lock` is the SHA-256 of, or the refund
 /// alone from `height` on. What a payment through a hub waits in (`docs/channels.md`, "Through a hub").
 #[must_use]
 pub fn t_locked(owner: &TAddr, refund: &TAddr, height: u64, lock: &[u8; 32]) -> TAddr {
-    let (height, (owner, owner2), (refund, refund2)) =
-        (height.to_le_bytes(), owner.split_at(HALF), refund.split_at(HALF));
-    halves(
-        hash(Tag::TLocked, &[owner, refund, &height, lock]),
-        second(Second::TLocked, &[owner2, refund2, &height, lock]),
-    )
+    let of: [&[u8]; 4] = [owner, refund, &height.to_le_bytes(), lock];
+    halves(hash(Tag::TLocked, &of), second(Second::TLocked, &of))
 }
 
 /// The first [`HALF`] bytes of each digest, as one.
@@ -396,6 +391,8 @@ pub fn link_verify(ml_dsa: &[u8; T_KEY], name: &Digest, signature: &[u8; T_SIGNA
 
 /// The context of a node's signature over a link's name.
 const NODE_CONTEXT: &[u8] = b"null0z-node";
+/// The context of a service's signature over its descriptor (`docs/network.md` section 9).
+const SERVICE_CONTEXT: &[u8] = b"null0z-service";
 const RELEASE_CONTEXT: &[u8] = b"null0z-release";
 
 /// Bytes of a release's signature: ML-DSA-87's, then SLH-DSA's.
@@ -460,6 +457,18 @@ impl Identity {
     pub fn report(&self, report: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
         signed(REPORT_CONTEXT, &self.0, report, randomness)
     }
+
+    /// Signs the hash of a service's descriptor, the service's identity being this key. `randomness` must be fresh.
+    #[must_use]
+    pub fn descriptor(&self, descriptor: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+        signed(SERVICE_CONTEXT, &self.0, descriptor, randomness)
+    }
+}
+
+/// Whether `signature` is the service's with identity `key` over the hash of its descriptor.
+#[must_use]
+pub fn descriptor_verify(key: &[u8; T_KEY], descriptor: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(SERVICE_CONTEXT, key, descriptor, signature)
 }
 
 /// Whether `signature` is the relay's with lasting `key` over the hash of its report.

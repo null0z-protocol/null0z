@@ -1,4 +1,4 @@
-//! The client's settings file (`docs/network.md`, section 19): Tor's option names, one `Option value` a line, so a
+//! The client's settings file (`docs/network.md`, section 17): Tor's option names, one `Option value` a line, so a
 //! torrc's lines for the options here carry over unchanged. A line that is blank or starts with `#` is skipped. An
 //! option this client does not take is an error, never passed over, so no one believes a setting holds that does
 //! not.
@@ -142,7 +142,7 @@ impl std::fmt::Debug for Proxy {
     }
 }
 
-/// Tor's options this client refuses, and why (`docs/network.md`, section 19): a file that sets one stops the client.
+/// Tor's options this client refuses, and why (`docs/network.md`, section 17): a file that sets one stops the client.
 #[rustfmt::skip]
 const REFUSED: [(&str, &str); 20] = [
     ("StrictNodes",              "refused: there is no looser reading of ExcludeNodes here to make strict"),
@@ -167,7 +167,7 @@ const REFUSED: [(&str, &str); 20] = [
     ("Sandbox",                  "refused here: it needs system calls this code does not make; use the system's own"),
 ];
 /// What is said of an option that is neither taken nor refused.
-const LATER: &str = "not an option this client takes yet (docs/network.md, section 19)";
+const LATER: &str = "not an option this client takes yet (docs/network.md, section 17)";
 /// Where the proxy listens if nothing says: not Tor's 9050, so the two run side by side and a browser set for one is
 /// not quietly using the other (provisional).
 pub const SOCKS: &str = "127.0.0.1:9055";

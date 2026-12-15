@@ -1,10 +1,10 @@
 # Null0z
 
-Null0z: a post-quantum onion network with its own private money to pay the relays.
+Null0z: a private, post-quantum payment and routing protocol.
 
-Its money, NLZ, is a proof-of-work currency with shielded payments and post-quantum cryptography. It uses no
-elliptic curves. This repository holds the node, the miner, the command-line wallet and the protocol
-specification, written in Rust.
+Traffic is routed in layers through three paid relays. Payments in NLZ are private by default, with a public balance
+beside them, mined by proof of work, and pay the relays. No elliptic curves. This repository holds the node, the
+miner, the command-line wallet and the protocol specification, written in Rust.
 
 Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https://explorer.null0z.org). X: [@Null0z](https://x.com/Null0z). Discord: [discord.gg/T7kuRMAeT7](https://discord.gg/T7kuRMAeT7). Telegram: [t.me/null0z_protocol](https://t.me/null0z_protocol)
 

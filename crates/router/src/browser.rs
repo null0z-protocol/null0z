@@ -1,9 +1,10 @@
-//! Opens a browser already pointed at NLZ Router (`docs/network.md`, section 20), for people who cannot set a
+//! Opens a browser already pointed at NLZ Router (`docs/network.md`, section 18), for people who cannot set a
 //! SOCKS5 proxy by hand: their own Chrome, else Edge, else Firefox, in a profile of its own under the router's data
 //! directory, so their usual profile is untouched and nothing set here reaches it. Firefox comes last while its
-//! settings are not yet measured, so the one-click path uses only the settings that were. Firefox takes its settings from
-//! the profile's `user.js`, Chrome and Edge from flags. Each set closes the leaks section 20 measured: names looked
-//! up outside the proxy, and WebRTC's packets sent around it.
+//! settings are not yet measured, so the one-click path uses only the settings that were. Firefox takes its settings
+//! from the profile's `user.js`, Chrome and Edge from flags and the profile's preferences. Each set closes the leaks
+//! section 18 names, names looked up outside the proxy and WebRTC's packets sent around it, and asks for HTTPS
+//! only.
 
 use std::fmt::Write;
 use std::fs;
@@ -47,7 +48,7 @@ pub fn open(proxy: SocketAddr, data: &Path, page: &str) -> io::Result<(Browser, 
 }
 
 /// The first of Chrome, Edge and Firefox installed where each installs itself: Firefox last until its settings
-/// are measured (`docs/network.md`, section 20).
+/// are measured.
 #[must_use]
 pub fn found() -> Option<Browser> {
     [Kind::Chrome, Kind::Edge, Kind::Firefox]
@@ -82,9 +83,11 @@ pub fn launch(browser: &Browser, proxy: SocketAddr, data: &Path, page: &str) -> 
     command.arg(page).stdout(log.try_clone()?).stderr(log).spawn()
 }
 
-/// Chrome's and Edge's settings for a new profile: WebRTC's UDP only through the proxy, as the flag says.
+/// Chrome's and Edge's settings for a new profile: WebRTC's UDP only through the proxy, as the flag says; and
+/// HTTPS only, a plain page asked for before it is opened, so an exit cannot rewrite a page unseen (section 18). Chrome
+/// keeps to it; Edge reads the setting and still opens a plain page.
 const PREFERENCES: &str = r#"{"webrtc": {"ip_handling_policy": "disable_non_proxied_udp",
-    "multiple_routes_enabled": false, "nonproxied_udp_enabled": false}}"#;
+    "multiple_routes_enabled": false, "nonproxied_udp_enabled": false}, "https_only_mode_enabled": true}"#;
 
 /// The profile's directory under `data`, one for each browser.
 #[must_use]
@@ -114,14 +117,14 @@ pub fn flags(proxy: SocketAddr, profile: &Path) -> Vec<String> {
 }
 
 /// Firefox's settings: the proxy with names sent through it and no way around it, WebRTC off, the lookups and
-/// connections Firefox makes ahead of a click turned off, and its own resolver over HTTPS off, so every name goes to
-/// the proxy. Provisional until Firefox is measured as Chrome and Edge were.
+/// connections Firefox makes ahead of a click turned off, its own resolver over HTTPS off, so every name goes to the
+/// proxy, and HTTPS only. Provisional until Firefox is measured as Chrome and Edge were.
 #[must_use]
 pub fn user_js(proxy: SocketAddr) -> String {
     let ip = proxy.ip().to_string();
     let port = proxy.port().to_string();
     #[rustfmt::skip]
-    let settings: [(&str, &str); 19] = [
+    let settings: [(&str, &str); 20] = [
         ("network.proxy.type",                          "1"),
         ("network.proxy.socks",                         &ip),
         ("network.proxy.socks_port",                    &port),
@@ -141,6 +144,7 @@ pub fn user_js(proxy: SocketAddr) -> String {
         ("browser.places.speculativeConnect.enabled",   "false"),
         ("network.captive-portal-service.enabled",      "false"),
         ("network.connectivity-service.enabled",        "false"),
+        ("dom.security.https_only_mode",                "true"),
     ];
     let value = |value: &str| match value.parse::<u32>() {
         Ok(_) => value.to_owned(),
@@ -208,10 +212,11 @@ mod tests {
             "user_pref(\"network.proxy.no_proxies_on\", \"\");",
             "user_pref(\"media.peerconnection.enabled\", false);",
             "user_pref(\"network.trr.mode\", 5);",
+            "user_pref(\"dom.security.https_only_mode\", true);",
         ] {
             assert!(settings.lines().any(|set| set == line), "{line}");
         }
-        assert_eq!(settings.lines().count(), 19);
+        assert_eq!(settings.lines().count(), 20);
     }
 
     #[test]

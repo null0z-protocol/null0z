@@ -18,9 +18,11 @@ mod layer;
 pub mod message;
 pub mod pad;
 pub mod relay;
+mod trace;
 
 pub use handshake::{KEY, Keys, ONION, Pending, REPLY, answer, create};
 pub use layer::{BODY, Layer, recognized};
+pub use trace::trace;
 
 /// A relay's name: the first half of the hash of its lasting ML-DSA-87 key, as the chain registered it and as it
 /// shows itself on a link (`keys::node_name`).
@@ -88,6 +90,14 @@ impl Cell {
         let body = Box::new(<[u8; BODY]>::try_from(body).ok()?);
         (*suite == SUITE).then_some(Cell { circuit: u32::from_le_bytes(*circuit), command, body })
     }
+}
+
+/// Whether `host` is the network's own: its last label, after any trailing dots and space, is `nlz`. Such a name never
+/// goes to the open web's resolver, at a client or an exit, so the test is this one at both (audit #158).
+#[must_use]
+pub fn nlz(host: &str) -> bool {
+    let host = host.trim().trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    host.rsplit('.').next().is_some_and(|label| label.trim().eq_ignore_ascii_case("nlz"))
 }
 
 /// The cells' bodies that carry `bytes` (a half of a handshake) in order, the last filled with zeros.
@@ -198,6 +208,16 @@ impl Hop {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_name_of_the_network_s_own_is_told_however_it_ends() {
+        for own in ["null0z.nlz", "A.NLZ", "x.nlz.", "x.nlz ", "x.nlz\t", "x.nlz..", "x.nlz . ", "nlz", " x.nLz"] {
+            assert!(nlz(own), "{own:?}");
+        }
+        for open in ["null0z.org", "x.nlz.org", "nlz.org", ".nl", "é", "aénlz", "xnlz", ""] {
+            assert!(!nlz(open), "{open:?}");
+        }
+    }
 
     /// Three relays, a client that builds a circuit through them as a client would, a cell each way.
     fn built() -> (Circuit, Vec<Hop>) {

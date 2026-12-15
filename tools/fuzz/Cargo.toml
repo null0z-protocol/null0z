@@ -15,11 +15,13 @@ cargo-fuzz = true
 # libFuzzer's driver: the one outside dependency, of the fuzz targets alone.
 libfuzzer-sys = "=0.4.10"
 chain = { path = "../../crates/chain" }
+circuit = { path = "../../crates/circuit" }
 coinbase = { path = "../../crates/coinbase" }
 link = { path = "../../crates/link" }
 peer = { path = "../../crates/peer" }
 proof = { path = "../../crates/proof" }
 route = { path = "../../crates/route" }
+router = { path = "../../crates/router" }
 state = { path = "../../crates/state" }
 tx = { path = "../../crates/tx" }
 wallet = { path = "../../crates/wallet" }
@@ -69,3 +71,31 @@ name = "text"
 path = "fuzz_targets/text.rs"
 test = false
 doc = false
+
+[[bin]]
+name = "cell"
+path = "fuzz_targets/cell.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "relay"
+path = "fuzz_targets/relay.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "gather"
+path = "fuzz_targets/gather.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "socks"
+path = "fuzz_targets/socks.rs"
+test = false
+doc = false
+bench = false

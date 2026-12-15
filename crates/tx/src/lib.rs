@@ -445,13 +445,21 @@ impl Relay {
     }
 }
 
-/// Which of `txs` one merge can cover (`docs/block.md`): the shielded ones whose shape another of them has,
-/// since a merge is a tree for each shape and a tree is of two payments or more.
+/// The most payments of one shape a merge covers: its prover has a level for a merge of two payments and one for
+/// a merge of two merges of two, and none yet for merges of four.
+pub const MERGED_MOST: usize = 4;
+
+/// Which of `txs` one merge can cover (`docs/block.md`): the first [`MERGED_MOST`] of each shape, when another
+/// of them has it, since a merge is a tree for each shape and a tree is of two payments or more. The rest keep
+/// their own proofs.
 #[must_use]
 pub fn merges(txs: &[&Tx]) -> Vec<bool> {
     let shape = |tx: &Tx| (tx.nullifiers.len(), tx.outputs.len());
     let twice = |of: (usize, usize)| txs.iter().filter(|tx| shape(tx) == of).count() > 1;
-    txs.iter().map(|tx| SHAPES.contains(&shape(tx)) && twice(shape(tx))).collect()
+    let before = |at: usize| txs[..at].iter().filter(|tx| shape(tx) == shape(txs[at])).count();
+    (0..txs.len())
+        .map(|at| SHAPES.contains(&shape(txs[at])) && twice(shape(txs[at])) && before(at) < MERGED_MOST)
+        .collect()
 }
 
 /// A transaction and `t_in`, the total its transparent inputs bring.
@@ -840,6 +848,10 @@ mod tests {
         };
         let txs = [of(2), of(4), of(2), of(16), of(0), of(0)];
         assert_eq!(merges(&txs.iter().collect::<Vec<_>>()), [true, false, true, false, false, false]);
+        // Six of one shape among three of another: the first four of each are merged, the rest keep their proofs.
+        let txs = [of(2), of(2), of(4), of(2), of(2), of(4), of(2), of(4), of(2)];
+        let merged = [true, true, true, true, true, true, false, true, false];
+        assert_eq!(merges(&txs.iter().collect::<Vec<_>>()), merged);
     }
 
     #[test]

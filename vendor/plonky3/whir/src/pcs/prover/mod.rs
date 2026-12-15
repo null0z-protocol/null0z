@@ -47,6 +47,12 @@ type WhirRoundState<EF, F, MT> = RoundState<
     <MT as Mmcs<F>>::ProverData<FlatMatrixView<F, EF, DenseMatrix<EF>>>,
 >;
 
+/// The round data of [`WhirRoundState`].
+type WhirRoundData<EF, F, MT> = RoundData<
+    Arc<<MT as Mmcs<F>>::ProverData<DenseMatrix<F>>>,
+    <MT as Mmcs<F>>::ProverData<FlatMatrixView<F, EF, DenseMatrix<EF>>>,
+>;
+
 /// Active Merkle prover data for the polynomial currently being queried.
 #[derive(Debug)]
 enum RoundData<BaseData, ExtData> {
@@ -291,6 +297,8 @@ where
 
         // Require that every described step was played.
         transcript.finish();
+        self.wipe(&mut round_state.round_data);
+        round_state.sumcheck_prover.wipe();
 
         Ok(WhirProof {
             initial_ood_answers,
@@ -301,6 +309,19 @@ where
             final_openings,
             final_sumcheck,
         })
+    }
+
+    /// Overwrite with zeros a codeword no query reads any more, and its salts: it encodes the witness or a fold
+    /// of it. Initial data another owner still shares is that owner's to wipe.
+    fn wipe(&self, data: &mut WhirRoundData<EF, F, MT>) {
+        match data {
+            RoundData::Base(data) => {
+                if let Some(data) = Arc::get_mut(data) {
+                    self.mmcs.wipe(data);
+                }
+            }
+            RoundData::Ext(data) => self.mmcs.wipe(data),
+        }
     }
 
     #[instrument(skip_all, level = "debug", fields(round_number = round_index, log_size = self.num_variables - self.total_folded_through(round_index)))]
@@ -438,7 +459,8 @@ where
 
         // Update round state for next iteration.
         round_state.folding_randomness = folding_randomness;
-        round_state.round_data = RoundData::Ext(prover_data);
+        let mut queried = mem::replace(&mut round_state.round_data, RoundData::Ext(prover_data));
+        self.wipe(&mut queried);
 
         WhirRoundProof {
             commitment,

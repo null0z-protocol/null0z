@@ -5,7 +5,7 @@
 //! `nlz-router [--browser] [-f <settings>] [<listen>] [<exit name> <place>=<name> x4... [middle name]]`: the build
 //! for the public test network starts with its servers when none are named (`BUILT_IN`). With `--browser` it opens
 //! a browser set to use it once it is connected (`browser`).
-//! The settings file takes Tor's names for the options this client has (`settings`, section 19); the place to
+//! The settings file takes Tor's names for the options this client has (`settings`, section 17); the place to
 //! listen on, given here, is its `SocksPort`, 127.0.0.1:9055 if neither gives one (Tor's is 9050). Each node is
 //! pinned by name, as `node` pins a peer: the program opens the encrypted link to it, takes its signature over the
 //! link's name, and asks it for the relays' notices. Each notice's signature is checked here; that its bond is on the
@@ -25,8 +25,8 @@ mod settings;
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs::{self, OpenOptions};
-use std::io::{self, ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpListener, TcpStream};
+use std::io::{self, ErrorKind, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -41,6 +41,7 @@ use crate::circuits::{Ends, Router};
 use crate::control::{Control, VERSION};
 use crate::log::Severity::{Info, Notice as Told, Warn};
 use crate::settings::{Port, Settings};
+use router::socks;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -103,6 +104,11 @@ fn run(args: &[String]) -> io::Result<()> {
     let pinned: Vec<&str> = pinned.iter().filter(|(named, _)| *named).map(|(_, hop)| *hop).collect();
     let ours =
         vec![("nlz/pinned", pinned.join(" ")), ("nlz/relays", notices.len().to_string()), ("nlz/exit", hex(&exit))];
+    // The browser it opens may fall back to a plain page, which an exit could change (Edge does, docs/network.md,
+    // section 18): so the proxy refuses port 80, where the browser cannot undo it.
+    if browser && !settings.reject.contains(&80) {
+        settings.reject.push(80);
+    }
     let ends = Ends { guard, middle, exit };
     link.set_read_timeout(None)?;
     let router = Arc::new(Router::new((seal, link.try_clone()?), notices, ends, settings));
@@ -325,7 +331,8 @@ const HELP: &str = "nlz-router: NLZ Router, a SOCKS5 proxy on this computer whos
 
 usage: nlz-router [--browser] [-f <settings>] [<listen>] [<exit name> <place>=<name> x4... [<middle name>]]
   --browser         once connected, open Chrome, else Edge, else Firefox, in a profile of its own set to use it
-  -f <settings>     a settings file, in Tor's names (docs/network.md, section 19)
+                    and refuse streams to port 80, plain web pages
+  -f <settings>     a settings file, in Tor's names (docs/network.md, section 17)
   <listen>          where the proxy listens: 127.0.0.1:9055 if neither this nor the settings give one
   <exit name>       the relay the streams leave from, by its name (64 hex digits)
   <place>=<name>    four nodes or more to learn the relays from, each pinned by its name
@@ -350,6 +357,12 @@ fn opened(proxy: SocketAddr, directory: &Path) -> bool {
                 browser.kind,
                 profile.display()
             );
+            // Edge reads the profile's HTTPS-only setting and still opens plain pages (docs/network.md, section 18).
+            if browser.kind == router::browser::Kind::Edge {
+                println!(
+                    "Edge opens plain http:// pages, which an exit can change. Chrome does not: install it to use it.\n"
+                );
+            }
             true
         }
         Err(error) => {
@@ -386,7 +399,11 @@ enum Outcome {
 }
 
 fn post(seal: &mut Seal, link: &mut TcpStream, cells: &[Cell]) -> io::Result<()> {
-    cells.iter().try_for_each(|cell| seal.send(link, &Message::Cell(Box::new(cell.encode())).encode()))
+    cells.iter().try_for_each(|cell| {
+        seal.send(link, &Message::Cell(Box::new(cell.encode())).encode())?;
+        circuit::trace("link", "guard", "out", 1);
+        Ok(())
+    })
 }
 
 /// Whether `said` is the guard named `name` saying who it is: its key's signature over the link's name.
@@ -503,73 +520,6 @@ fn path(notices: &[Notice], guard: &[u8; 32], middle: Option<&[u8; 32]>, exit: &
     Ok([guard, middle, exit])
 }
 
-/// Reads a SOCKS5 greeting and `CONNECT` and gives the place asked for as `host:port`, and the user name and
-/// password if the program gave them (RFC 1929). Any login is taken: it only keeps streams apart, as in Tor
-/// (`IsolateSOCKSAuth`), and one is chosen when offered, so a program that sets one gets its isolation.
-fn asked(local: &mut (impl Read + Write)) -> io::Result<(String, Option<Vec<u8>>)> {
-    let mut head = [0; 2];
-    local.read_exact(&mut head)?;
-    // What a program set up for another proxy sends first: SOCKS4's version, or an HTTP request's first letter.
-    if head[0] == 4 {
-        local.write_all(&[0, 91, 0, 0, 0, 0, 0, 0])?;
-        let why = "it asked in SOCKS4, which this proxy does not speak: set it to SOCKS5";
-        return Err(io::Error::new(ErrorKind::Unsupported, why));
-    }
-    if head[0].is_ascii_uppercase() {
-        // The request's head is read first: closed unread, the connection is reset and the page never shows.
-        let (mut seen, mut chunk) = (head.to_vec(), [0; 1024]);
-        while !seen.windows(4).any(|end| end == b"\r\n\r\n") && seen.len() < 16 << 10 {
-            match local.read(&mut chunk)? {
-                0 => break,
-                read => seen.extend_from_slice(&chunk[..read]),
-            }
-        }
-        local.write_all(NOT_HTTP)?;
-        let why = "it spoke HTTP to the SOCKS port: set it to a SOCKS5 proxy, or use HTTPTunnelPort";
-        return Err(io::Error::new(ErrorKind::Unsupported, why));
-    }
-    let mut methods = vec![0; head[1].into()];
-    local.read_exact(&mut methods)?;
-    let Some(method) = [2, 0].into_iter().find(|method| head[0] == 5 && methods.contains(method)) else {
-        local.write_all(&[5, 0xff])?;
-        return Err(ErrorKind::InvalidData.into());
-    };
-    local.write_all(&[5, method])?;
-    let auth = if method == 2 { Some(login(local)?) } else { None };
-    let mut request = [0; 4];
-    local.read_exact(&mut request)?;
-    if request[..3] != [5, 1, 0] {
-        socks(local, 7)?;
-        return Err(ErrorKind::InvalidData.into());
-    }
-    let host = match request[3] {
-        1 => {
-            let mut ip = [0; 4];
-            local.read_exact(&mut ip)?;
-            Ipv4Addr::from(ip).to_string()
-        }
-        3 => {
-            let mut length = [0; 1];
-            local.read_exact(&mut length)?;
-            let mut host = vec![0; length[0].into()];
-            local.read_exact(&mut host)?;
-            String::from_utf8(host).map_err(|_| ErrorKind::InvalidData)?
-        }
-        4 => {
-            let mut ip = [0; 16];
-            local.read_exact(&mut ip)?;
-            format!("[{}]", Ipv6Addr::from(ip))
-        }
-        _ => {
-            socks(local, 8)?;
-            return Err(ErrorKind::InvalidData.into());
-        }
-    };
-    let mut port = [0; 2];
-    local.read_exact(&mut port)?;
-    Ok((format!("{host}:{}", u16::from_be_bytes(port)), auth))
-}
-
 /// The words a person reads in the terminal (the designs' `router.*`), apart from the log's.
 const UNDER: &str = "NLZ Router";
 const DNS: &str = "Turn on the browser's setting that sends name lookups through the proxy.";
@@ -596,31 +546,6 @@ fn none() {
     println!("\n{NONE}");
 }
 
-/// The answer to a browser that asks the SOCKS port as an HTTP proxy, as Tor answers it.
-const NOT_HTTP: &[u8] =
-    b"HTTP/1.0 501 NLZ Router is not an HTTP proxy\r\nContent-Type: text/html; charset=utf-8\r\n\r\n\
-<html><head><title>NLZ Router is not an HTTP proxy</title></head><body><h1>NLZ Router is not an HTTP proxy</h1>\
-<p>This port is a SOCKS5 proxy. Set the browser to use SOCKS5 at this address and port, with names sent through \
-the proxy.</p></body></html>\n";
-
-/// Reads RFC 1929's user name and password and accepts them: the two, each after its length.
-fn login(local: &mut (impl Read + Write)) -> io::Result<Vec<u8>> {
-    let mut head = [0; 2];
-    local.read_exact(&mut head)?;
-    let mut user = vec![0; head[1].into()];
-    local.read_exact(&mut user)?;
-    let mut length = [0; 1];
-    local.read_exact(&mut length)?;
-    let mut password = vec![0; length[0].into()];
-    local.read_exact(&mut password)?;
-    if head[0] != 1 {
-        local.write_all(&[1, 1])?;
-        return Err(ErrorKind::InvalidData.into());
-    }
-    local.write_all(&[1, 0])?;
-    Ok([&[head[1]][..], &user, &length, &password].concat())
-}
-
 /// The SOCKS5 reply for `outcome`: 0 open, 1 failed, 2 not allowed by the rules, 5 refused, 6 too late.
 fn reply(local: &mut TcpStream, outcome: Outcome) -> io::Result<()> {
     let code = match outcome {
@@ -630,28 +555,7 @@ fn reply(local: &mut TcpStream, outcome: Outcome) -> io::Result<()> {
         Outcome::Refused => 5,
         Outcome::Late => 6,
     };
-    socks(local, code)
-}
-
-/// A SOCKS5 reply with its code; 7 is a command and 8 an address type the proxy does not take.
-fn socks(local: &mut impl Write, code: u8) -> io::Result<()> {
-    local.write_all(&[5, code, 0, 1, 0, 0, 0, 0, 0, 0])
-}
-
-/// Reads an HTTP `CONNECT` request and gives the place asked for; anything else is answered 405 and refused.
-fn tunnel(local: &mut (impl Read + Write)) -> io::Result<String> {
-    let head = proxy::head(local)?;
-    let line = head.split(|byte| *byte == b'\r').next().unwrap_or_default();
-    let words: Vec<&[u8]> = line.split(|byte| *byte == b' ').collect();
-    match words[..] {
-        [b"CONNECT", place, version] if version.starts_with(b"HTTP/1.") => {
-            String::from_utf8(place.to_vec()).map_err(|_| ErrorKind::InvalidData.into())
-        }
-        _ => {
-            local.write_all(b"HTTP/1.0 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n")?;
-            Err(ErrorKind::InvalidData.into())
-        }
-    }
+    socks::code(local, code)
 }
 
 /// The HTTP answer to a `CONNECT` for `outcome`.
@@ -699,6 +603,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use router::socks::asked;
+    use std::io::Read;
 
     #[test]
     fn a_name_is_64_hex_digits() {

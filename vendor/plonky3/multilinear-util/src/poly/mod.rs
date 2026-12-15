@@ -164,6 +164,12 @@ impl<F> Poly<F> {
         self.0
     }
 
+    /// Overwrite the table with zeros, halves already folded away included, leaving no evaluations: a prover's
+    /// folds of its witness are as secret as the witness.
+    pub fn wipe(&mut self) {
+        p3_util::wipe(&mut self.0);
+    }
+
     /// Keeps the lower half of the evaluation table and drops the upper half.
     ///
     /// Binding the first variable writes its result over the lower half.

@@ -87,6 +87,8 @@ tracing-forest = "0.3.1"
 tracing-subscriber = { version = "0.3.23", default-features = false, features = [
     "alloc",
 ] }
+# Wipes what a proof's prover held of its witness and masks (the coin's `p3_util::wipe`, `p3-flock`).
+zeroize = { version = "=1.9.2", default-features = false, features = ["alloc"] }
 
 # Local dependencies
 p3-air = { path = "air", version = "0.8.0" }

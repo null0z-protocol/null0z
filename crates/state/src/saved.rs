@@ -184,13 +184,14 @@ fn coin(b: &mut Vec<u8>, (at, (value, t_addr)): (&(Digest, u32), &(u64, TAddr)))
     b.extend([&value.to_le_bytes()[..], t_addr].concat());
 }
 
-fn relay(b: &mut Vec<u8>, (at, (name, until, owner, term)): (&(Digest, u32), &Registered)) {
+fn relay(b: &mut Vec<u8>, (at, (name, until, owner, term, posted)): (&(Digest, u32), &Registered)) {
     point(b, at);
-    b.extend([&name[..], &until.to_le_bytes(), owner, &term.to_le_bytes()].concat());
+    b.extend([&name[..], &until.to_le_bytes(), owner].concat());
+    b.extend([term.to_le_bytes(), posted.to_le_bytes()].concat());
 }
 
 fn read_relay(b: &mut &[u8]) -> Option<((Digest, u32), Registered)> {
-    Some((read_point(b)?, (*take(b)?, number(b)?, *take(b)?, number(b)?)))
+    Some((read_point(b)?, (*take(b)?, number(b)?, *take(b)?, number(b)?, number(b)?)))
 }
 
 fn held(b: &mut Vec<u8>, (at, (name, release)): (&(Digest, u32), &Held)) {

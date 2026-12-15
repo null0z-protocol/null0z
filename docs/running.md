@@ -234,28 +234,37 @@ ExecStart=/home/null0z/null0z/target/public-test/release/node /home/null0z/chain
 ```
 
 `203.0.113.7` is the server's own public address. The flags come in the order of the node's usage line (`--relay` before `--archive`); one out of place is refused. `node --name <directory>`, given the node's directory, prints the
-relay's name; scripts read it there, not from the start-up lines, which are for people. Then, from any wallet with the coins, register it:
+relay's name; scripts read it there, not from the start-up lines, which are for people.
+
+A relay passes payments between channels at its own place (18445 here, the one port to open), with a wallet of its
+own whose seed comes from the node's identity: there is nothing else to run, and the file `identity` is the one
+secret to keep. A payer's link is the node's like a peer's, and its first message inside the link says it pays; the
+node passes it to that wallet on this machine alone. At start the node writes that wallet's public address to the
+file `relay.address` in its directory and logs `passes payments from <address>; the bond in force is now <amount>
+NLZ`, the period's bond. Each bond it posts or renews is logged as `posted a bond of <amount> NLZ for <name>, to
+block <height>`. Pay it the bond and a fee from any wallet:
 
 ```
-wallet relay-bond my.store <node> <name> 200 1440 < my.words
+wallet unshield my.store <node> /home/null0z/chain/relay.address 1.001 < my.words
 ```
 
-That locks 200 NLZ, the least bond on the public test network, for 1,440 blocks (a day there; 30 days on the
-main network) to the relay of that name; the term counts from the block the
-bond is in. The bond pays no fee for its hub's channels: whoever asks for a channel pays it (`hub-want`). Once that block is mined the relay says so to the network by itself, within ten seconds.
-`wallet relays my.store <node>` lists every relay registered once: its bond, how much of it is out in its hub's
-channels, which wallet's it is, and where its hub is. A relay always runs a hub, at the port after the relay's
-unless the node is given `--hub <port>`, and the bond is all it puts up: the hub splits each channel a receiver
-asks for off the bond, to the bond's term, and puts back into it what comes back when channels close and what
-payers paid it, so the total stays the same. The relay's pay is held in the bond too. Each bond
-comes back to a public address of its own, one the wallet uses for nothing else, so bonds do not show which
-wallet made them or that two relays are one owner's. When a bond's term is out the relay is no longer used, and
-`wallet relay-end my.store <node>` takes back every bond whose term is out, with all its pay and what came back
-to it, straight into a private note: the coins never lie at a public address. A channel the hub opened that its
-receiver has not closed by the term's end the hub takes back into the bond at that height; until then `relay-end`
-says how much is still out and waits. Bonds made before 2026-12-12 came back to address 0 and are taken back
-the same way. To keep a relay registered, bond
-it again before its term ends; the relay moves to the new bond by itself.
+Once the address holds the period's bond (`money::BOND`, 1 NLZ on the public test network) and a fee, and no bond
+for the relay's name is live, the node posts a bond of the whole balance less the fee, for `money::TERM` blocks,
+owned by the relay's own key. Once that block is mined the relay says so to the network by itself, within ten
+seconds. About 20 blocks before the term ends it renews the bond into a new term, so the relay stands without a
+gap. The bond pays no fee for its channels: whoever asks for a channel pays it (`relay-want`).
+`wallet relays my.store <node>` lists every relay registered once: its bond, how much of it is out in its
+channels, which wallet's it is, and where it passes payments. The bond is all a relay puts up: it splits each
+channel a receiver asks for off the bond, to the bond's term, and puts back into it what comes back when channels
+close and what payers paid it, so the total stays the same. The relay's pay is held at the bond's owner.
+
+To take the coins back, write a public address as text (`wallet public-address 0` prints one) to the file
+`return` in the node's directory. The node stops renewing; when the term ends and every channel out of the bond
+is back, it pays the bond, its pay and what came back to that address, and logs it. It bonds again once `return`
+is deleted and coins arrive. A bond posted with `wallet relay-bond <store> <node> <name> <amount> [blocks]` from
+another wallet still registers the relay, and `wallet relay-end my.store <node>` takes such bonds back at their
+term's end, straight into a private note; a channel out of one that its receiver has not closed by the term's end
+the relay takes back into the bond at that height, and until then `relay-end` says how much is still out and waits.
 
 Once relays are registered, a wallet told of a node on another machine reads the chain through three of them
 from its second run on (the relays it knows are kept beside the store, in `my.store.relays`): the node that
@@ -283,7 +292,7 @@ runs under.
 A relay's machine taken over is a relay in someone else's hands. In October 2026 more than 300 of Tor's exit
 relays were taken over this way: one password, used for SSH, for `sudo` and for a backup, let an attacker in
 weeks before it acted, and all it changed was the relay's settings, to draw traffic it could intercept
-(`docs/network.md`, section 21). The rules below close that way in; the protocol's part (what an exit carries
+(`docs/network.md`, section 19). The rules below close that way in; the protocol's part (what an exit carries
 set on the chain by the bond's owner, revocation in one block) comes with protocol 15.
 
 - **The bond's wallet is never on the relay's machine.** `relay-bond`, `relay-end` and every other wallet command
@@ -304,10 +313,28 @@ set on the chain by the bond's owner, revocation in one block) comes with protoc
 - **Watched from outside.** `wallet relays my.store <node>` run from another machine shows what the chain holds for
   the relay; a relay that is not where it should be, or a notice that changes when no one changed it, is a reason
   to stop.
-- **If it was taken over:** take the machine off the network, rebuild it from nothing, and start the node with a
-  new directory, so with a new `identity`, then bond the new name. Until revocation is built (section 21, H3) the
-  old name stays registered to its bond's term, and whoever holds the old `identity` can run it: keep terms short
-  enough that this matters little.
+- **If it was taken over:** revoke it at once, from a copy of its directory's `identity` on another machine (H3):
+
+  ```
+  node --revoke <directory> [node]
+  ```
+
+  From the next block the old name is no relay and no node lists it; the bond stays locked to its term under a name
+  no key holds. `[node]` is a node to send it by, this machine's at the network's port (18445 on the public test
+  network) by default. Then take the machine off the network, rebuild it from nothing and start the node with a new
+  directory, so with a new `identity`; `node --name <new directory>` prints its name. Move the bond to it:
+
+  ```
+  node --rekey <old directory> <new name or new identity file> [node]
+  ```
+
+  Copy the old `identity` into the new directory as `float`: the relay's wallet there owns the bond with it and
+  renews it. The new name keeps the bond and what it had to post, and its term starts again. A rekey works from the
+  revoked name too, and straight from a live one when a host is moved. The same from a wallet that owns a bond:
+  `wallet relay-revoke <store> <node> <relay name>` and `wallet relay-rekey <store> <node> <relay name> <new name>`,
+  the words on standard input. Under release 9 a relay's bond is owned by its own wallet, which comes from its
+  `identity`, so whoever took a copy of `identity` can revoke or move the bond as well: keep terms short enough that
+  this matters little.
 
 ## Merge mining with Monero
 
@@ -387,9 +414,16 @@ wallet --tor 127.0.0.1:9050 balance my.store abcdefgh.onion:18444 < my.words
   show which address reached which node. Use it against today's observers; the coin's own protection of
   where a payment came from is the first leg each payment takes from node to node (`docs/spec.md`,
   "Network"), which needs no setting.
+- With `--tor` a payment still takes its three relays: Tor carries it from the wallet to the first relay, so
+  that relay sees a Tor exit's address instead of the wallet's, and the relays carry it on as before. A relay's
+  pay is by its bond and the checks it passes, not by the payments it carries, so Tor in front takes nothing
+  from it.
+- **Recommended on the public test network**, while one operator runs every relay: its first relay and its
+  last are then one party, which could tie the payment to your address; Tor keeps your address from both.
+- Run against Tor itself on 2026-12-14 (Tor 0.4.9.18, the expert bundle of Tor Browser 16.0.4): ten of ten
+  circuits, each on its own SOCKS credentials, reached a relay's port 18445 through an exit.
 - Not built: nodes telling each other of onion addresses (name your peers by hand), I2P, and padding (the
-  sizes of messages show). **Not yet run against Tor itself**: tested with a stand-in proxy that speaks the
-  same protocol.
+  sizes of messages show).
 
 ## Wallet commands
 
@@ -405,22 +439,23 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet pay <store> <node> <list file>` | Pays up to 15 people in one payment, with one proof: the list has a line for each, `<address file> <amount> [memo]` |
 | `wallet public-address <index>` | A transparent address, for coins held in the open: 88 characters, `nlz1q…` (`tnlz1q…` on the public test network), the form an exchange asks for |
 | `wallet unified-address <index>` | Address `index`'s transparent and shielded receivers in one Bech32m text, about 2,800 characters (`nlzu1…`, `tnlzu1…` on the public test network): `pay` takes it and pays the shielded receiver; an exchange may read the transparent one alone (provisional) |
-| `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open |
+| `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open. The pool hides which note paid, not the amount: one shielded and the same amount unshielded soon after are as good as one payment between the two addresses, so let time pass and amounts differ |
 | `wallet fee <store> <node> pay <address file> <amount> [memo]` (or `unshield ...`) | Prints the fee that payment would pay, with its coins chosen as for the payment; proves, sends and keeps nothing. Too little to pay is said the same way |
+| `wallet move <store> <node> [now]` | What `start` runs in the background: moves the one note due from a pool before the newest, each at a block drawn for it; `now` moves every such note at once. A run that moves nothing pays the matured mining rewards, up to 16, to the wallet itself in common values while their pool is the newest, each after a wait drawn for it, so a reward never moves later as the block's payout to the unit; the fee is a 16-input payment's, 8,000 units |
 | `wallet shield <store> <node> [address index [amount]]` | Moves the public coins of one address, that one or the oldest coin's, into a private note; run it again for the next address once it is mined, so no transaction links two addresses. With an amount (not `all`, the default) it moves that much, from the fewest coins, and the rest comes back to the same address in the open |
 | `wallet channel-open <store> <node> <address file> <amount> <blocks> <channel file>` | Opens a payment channel to that transparent address, in the open, for that many blocks, and writes the channel file to hand the receiver |
 | `wallet channel-pay <channel file> <total> <payment file>` | Pays in the channel at once, with nothing sent to the chain: `total` is all the receiver has been paid so far. Hand the receiver the payment file |
 | `wallet channel-check <node> <channel file> [payment file]` | The receiver's: is the channel on the chain, unspent and 20 blocks deep, and is the payment good |
-| `wallet channel-close <node> <channel file> <payment file> [store]` | The receiver's: sends the chain the last payment before the channel ends. Given the wallet's store it waits for the close to be mined and shields what it paid into a private note; without, shield it yourself |
-| `wallet channel-refund <node> <channel file> [store]` | The payer's: takes the coins back once the channel has ended without a close; shielded the same way given the store |
+| `wallet channel-close <node> <channel file> <payment file> <store \| --public>` | The receiver's: sends the chain the last payment before the channel ends, waits for it to be mined and shields what it paid into a private note; `--public` in place of the store leaves it in the open |
+| `wallet channel-refund <node> <channel file> <store \| --public>` | The payer's: takes the coins back once the channel has ended without a close; shielded the same way |
 | `wallet save <store> <node> <backup address file> <amount>` | Saves that much: the wallet's to take back at any time, the backup wallet's too once the lock opens |
 | `wallet take <store> <node> <place>` | Moves the saved note at that place into a plain note |
 | `wallet renew <store> <node> <backup address file> <place>` | Saves a saved note again, with a new lock |
 | `wallet disclose <store> <node> <place>` | Prints what shows someone else the note at that place |
 | `wallet report <store> <node> <from place> <to place>` | The same for every note held whose place, as `received` shows it, is from the first up to the second, one a line; the wallet's own change is left out |
-| `wallet channel-secret <secret file> <lock file>` | For a payment through a hub: makes a secret to keep and its lock to give the payer |
+| `wallet channel-secret <secret file> <lock file>` | For a payment through a relay: makes a secret to keep and its lock to give the payer |
 | `wallet channel-hold <channel file> <total> <amount> <lock file> <height> <payment file>` | Pays in a channel with that amount held under the lock: the receiver's with the secret, the payer's again from that block |
-| `wallet channel-claim <node> <channel file> <payment file> <secret file>` | After `channel-close` with such a payment: takes the held coins, showing the secret on the chain |
+| `wallet channel-claim <node> <channel file> <payment file> <secret file> <store \| --public>` | After `channel-close` with such a payment: takes the held coins, showing the secret on the chain, and shields them as `channel-close` does |
 | `wallet channel-shown <node> <lock file> <secret file>` | Needs no words: writes the lock's secret if the chain shows it |
 | `wallet channel-back <node> <channel file> <payment file>` | The payer's: takes held coins back from their block on, if they were not claimed |
 | `wallet swap-secret <secret file> <lock file> [sha256 \| keccak256]` | For an atomic swap: makes a secret to keep and its lock to give the other side; SHA-256 unless asked (Bitcoin, Litecoin, EVM's SHA-256), Keccak-256 for EVM contracts that use it |
@@ -431,18 +466,17 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet swap-claim <store> <node> <place> <secret file>` | Takes a note locked to you, showing the secret on the chain; `balance` lists such notes under Swapped and `received` gives their places |
 | `wallet swap-refund <store> <node> <place>` | Takes back a note you locked, from its lock's height, if it was not claimed |
 | `wallet swap-watch <node> <lock file> <secret file>` | Needs no words: writes the lock's secret if the chain shows it, once the other side has claimed |
-| `wallet hub <directory> <address to listen on> <node> <fee>` | Runs a hub that passes payments on for that fee, with the hub wallet's words; it stays running |
-| `wallet hub-open <hub> <channel file>` | Needs no words: tells the hub of your channel to it |
+| `wallet relay-open <relay> <channel file>` | Needs no words: tells the relay of your channel to it, at the relay's own place |
 | `wallet multi-address <k> <multi file> <member address file>...` | Makes the address any k of the members sign for, from each member's `public-address` file; writes the multi file and prints the address. Pay to it like any public address |
 | `wallet multi-spend <node> <multi file> <address file> <amount> <spend file>` | Needs no words: writes a spend of the address's coins, the rest back to it |
 | `wallet multi-sign <spend file> [<code>]` | With the file alone, shows what the spend pays and the code that names it; with the code, one member signs, with its words; k members in turn, in any order |
 | `wallet multi-send <node> <spend file>` | Needs no words: sends the spend once k have signed (from block 1,000 on the public test network) |
-| `wallet hub-want <store> <hub> <node> <amount> <channel file>` | Asks the hub for a channel of that amount to a fresh public address of your wallet's, a new one each time, to be paid in; the hub splits it off its relay's bond. The channel's fees, its opening and its close (0.00002), are yours: the wallet pays them to the bond's address first (a shielded payment, a minute or two to be mined), then the hub opens the channel |
-| `wallet hub-receive <store> <hub> <node> <channel file> <payment file> <amount> <invoice file>` | Waits at the hub for a payment and writes the invoice to give the payer; if the hub takes the secret and does not pay, closes the channel and claims on the chain by itself |
-| `wallet hub-pay <store> <hub> <node> <channel file> <payment file> <invoice file>` | Pays the invoice through the hub, with its fee |
+| `wallet relay-want <store> <relay> <node> <amount> <channel file>` | Asks a relay for a channel of that amount to a fresh public address of your wallet's, a new one each time, to be paid in; the relay splits it off its bond. The channel's fees, its opening and its close (0.00002), are yours: the wallet pays them to the bond's address first (a shielded payment, a minute or two to be mined), then the relay opens the channel |
+| `wallet relay-receive <store> <relay> <node> <channel file> <payment file> <amount> <invoice file>` | Waits at the relay for a payment and writes the invoice to give the payer; if the relay takes the secret and does not pay, closes the channel and claims on the chain by itself |
+| `wallet relay-pay <store> <relay> <node> <channel file> <payment file> <invoice file>` | Pays the invoice through the relay, with its fee |
 | `wallet check <node> <file> [address file]` | Needs no words: says whether the chain holds each disclosed payment |
 
-Each takes the words on standard input except `check`, `channel-secret`, `channel-shown`, and `hub-open`, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.
+Each takes the words on standard input except `check`, `channel-secret`, `channel-shown`, and `relay-open`, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.
 The fee is the fee of the transaction's shape, printed before proving: the floor while recent blocks are under
 half full, and up to 16 times it as they fill.
 

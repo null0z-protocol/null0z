@@ -1,4 +1,4 @@
-//! The first run (design/usability.md, "What the desktop app is"; the designs' first-run screens): make a wallet,
+//! The first run (spec: "Wallets"): make a wallet,
 //! with its 24 words written down and three of them typed back, or restore one from its words; then a passphrase
 //! that seals them on this computer. Run a node starts off.
 

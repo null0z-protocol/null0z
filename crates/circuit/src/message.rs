@@ -43,6 +43,16 @@ pub enum Kind {
     /// Between a client and its middle relay: one byte, the padding machine to run (`pad`), or 0 to stop; the
     /// relay's answer is the number it runs, or 0.
     Machine,
+    /// To the last hop, a directory: keep this sealed descriptor: its work stamp (8 bytes), the ID of a recent block
+    /// (64) it was stamped under, then the descriptor.
+    Publish,
+    /// From it: one byte, 0 if it kept the descriptor, else the bits of work it would take, or 255 if none would.
+    Published,
+    /// To a directory: the descriptor it keeps at this index (32 bytes) and place (one byte), the highest revision
+    /// at place 0.
+    Fetch,
+    /// From it: that descriptor, or nothing.
+    Found,
 }
 
 /// A message on a circuit.
@@ -106,6 +116,10 @@ impl Gather {
             7 => Kind::Sendme,
             8 => Kind::Drop,
             9 => Kind::Machine,
+            10 => Kind::Publish,
+            11 => Kind::Published,
+            12 => Kind::Fetch,
+            13 => Kind::Found,
             _ => return Err(Broken),
         };
         let stream = u32::from_le_bytes([body[33], body[34], body[35], body[36]]);

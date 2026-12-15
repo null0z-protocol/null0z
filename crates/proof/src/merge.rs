@@ -175,7 +175,7 @@ impl Merger {
     /// of two and at least two, or one's proof is not of its transaction's shape.
     #[must_use]
     pub fn merge(&self, txs: &[Paid<'_>]) -> Option<Merged> {
-        if txs.len() < 2 || !txs.len().is_power_of_two() {
+        if !(2..=MOST).contains(&txs.len()) || !txs.len().is_power_of_two() {
             return None;
         }
         self.whole(txs, self.part(txs, None)?)
@@ -241,13 +241,14 @@ pub fn ready() {
 }
 
 /// The payments `paid` by shape, in their order, with each shape's merger: a shape none has is left out.
-/// `None` if one is of no shape, or is the only one of its shape: that one keeps its proof.
+/// `None` if one is of no shape, or is the only one of its shape, or more than [`MOST`] are of one: those keep
+/// their proofs.
 fn shapes<'a, 'b>(paid: &'a [Paid<'b>]) -> Option<Vec<(&'static Merger, Vec<Paid<'b>>)>> {
     let of = |shape: (usize, usize)| -> Vec<Paid<'b>> {
         paid.iter().filter(|(tx, _)| (tx.nullifiers.len(), tx.outputs.len()) == shape).copied().collect()
     };
     let by: Vec<Vec<Paid<'b>>> = tx::SHAPES.map(of).into_iter().collect();
-    if by.iter().map(Vec::len).sum::<usize>() != paid.len() || by.iter().any(|of| of.len() == 1) {
+    if by.iter().map(Vec::len).sum::<usize>() != paid.len() || by.iter().any(|of| of.len() == 1 || of.len() > MOST) {
         return None;
     }
     let filled = |(merger, of): (&'static LazyLock<Option<Merger>>, Vec<Paid<'b>>)| {
@@ -296,8 +297,9 @@ pub fn checks(paid: &[Paid<'_>], merge: &[u8]) -> bool {
 /// parts of its two halves. With no halves the transactions carry their proofs.
 type Job = (u8, u32, Vec<(Vec<u8>, u64)>, Option<(Part, Option<Part>)>);
 
-/// The most leaves a job may name: more than a block of the smallest payments holds.
-const LEAVES: usize = 1 << 12;
+/// The most leaves a tree of one shape has (`tx::MERGED_MOST`): the second level verifies merges of two, so a
+/// merge of two merges of four, which a tree of eight needs, is of a shape no level reads.
+const MOST: usize = tx::MERGED_MOST;
 
 /// Does a job, as [`merged_by`] cut it, and gives its part as bytes. The bytes come from whoever reaches the
 /// machine, so a job of no shape, or one the prover panics on, is `None`.
@@ -307,7 +309,7 @@ pub fn work(job: &[u8]) -> Option<Vec<u8>> {
         let ((shape, leaves, txs, halves), []) = postcard::take_from_bytes::<Job>(job).ok()? else { return None };
         let (merger, leaves) = (MERGERS.get(usize::from(shape))?.as_ref()?, usize::try_from(leaves).ok()?);
         let of =
-            (leaves.is_power_of_two() && (2..=LEAVES).contains(&leaves)).then_some(tx::SHAPES[usize::from(shape)])?;
+            (leaves.is_power_of_two() && (2..=MOST).contains(&leaves)).then_some(tx::SHAPES[usize::from(shape)])?;
         let txs: Vec<(Tx, u64)> = txs.iter().map(|(tx, t_in)| Some((Tx::decode(tx)?, *t_in))).collect::<Option<_>>()?;
         let paid: Vec<Paid<'_>> = txs.iter().map(|(tx, t_in)| (tx, *t_in)).collect();
         let fits = paid.len() <= leaves && paid.iter().all(|(tx, _)| (tx.nullifiers.len(), tx.outputs.len()) == of);

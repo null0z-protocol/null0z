@@ -168,8 +168,15 @@ impl ProductSumcheck {
     }
 
     /// The witness as it stands.
-    pub(crate) fn into_z(self) -> Vec<Challenge> {
-        self.z
+    pub(crate) fn into_z(mut self) -> Vec<Challenge> {
+        core::mem::take(&mut self.z)
+    }
+}
+
+/// The folded witness is a secret's fold; the weights are the verifier's.
+impl Drop for ProductSumcheck {
+    fn drop(&mut self) {
+        p3_util::wipe(&mut self.z);
     }
 }
 

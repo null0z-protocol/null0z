@@ -6,13 +6,13 @@
 //! request buffer, as a shielded address does not; the block then pays the node's own (`--mine`).
 
 use crate::{Node, hex};
-use rpc::{Json, parse, quote, request, unhex};
+use rpc::{Json, Until, parse, quote, request, unhex};
 use std::io::{self, BufReader, ErrorKind, Write};
 use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 use tx::Proved;
 
-/// How long a request may take to arrive.
+/// How long a whole request may take to arrive, not each read (audit #135).
 const SLOW: Duration = Duration::from_secs(10);
 
 /// Answers `P2Pool` at `listener`, one connection at a time, until the listener fails. `own` is the address a block
@@ -39,8 +39,7 @@ where
     W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
     P: Fn(Proved<'_>) -> bool + Sync,
 {
-    stream.set_read_timeout(Some(SLOW))?;
-    let (body, _) = request(&mut BufReader::new(&stream), |_| true)?;
+    let (body, _) = request(&mut BufReader::new(Until::new(&stream, SLOW)), |_| true)?;
     let call = String::from_utf8(body).ok().and_then(|text| parse(&text)).ok_or(ErrorKind::InvalidData)?;
     let id = match call.get("id") {
         Json::Number(number) => number.clone(),

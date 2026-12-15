@@ -23,8 +23,12 @@ jobs:
           cargo --version
       - name: Build for the 5-second test network
         run: cargo build --release --locked --features test-network -p node -p wallet -p start --target-dir target/test-network
-      - name: Build for the public test network
-        run: cargo build --release --locked --features public-test-network -p node -p wallet -p start --target-dir target/public-test
+      - name: Build the public test network's release, as the servers build the signed one
+        run: |
+          cargo fetch --locked
+          JOBS=$(nproc) sh tools/linux-release.sh
+          # The hashes published beside the signed files: equal hashes mean this build and the signed one are the same.
+          { echo '### Linux release'; echo '```'; sed -n '1p;/^SHA-256/,$p' target/release-public/null0z-testnet-1/BUILDINFO.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
       - name: A node mines and a wallet reads its chain
         run: |
           bin=target/test-network/release
@@ -36,17 +40,10 @@ jobs:
           kill %1
           tail -20 node.log
           grep -q "found block" node.log
-      - name: Pack the public test network's programs
-        run: |
-          mkdir null0z-testnet-1
-          cp target/public-test/release/{node,merger,wallet,start} null0z-testnet-1/
-          ldd null0z-testnet-1/node
-          # Hashes to compare a download against, not signatures: `wallet release-sign` signs releases.
-          sha256sum null0z-testnet-1/*
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: null0z-testnet-1-linux-x64
-          path: null0z-testnet-1
+          path: target/release-public/null0z-testnet-1
 
   tests:
     runs-on: ubuntu-24.04

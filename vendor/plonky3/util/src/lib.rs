@@ -19,6 +19,13 @@ pub mod linear_map;
 pub mod transpose;
 pub mod zip_eq;
 
+/// Empty `values` and overwrite its whole allocation with zeros, spare capacity included: a table that held a
+/// prover's secret leaves nothing of it in freed memory. The writes are volatile, so they are not optimized away.
+pub fn wipe<T>(values: &mut Vec<T>) {
+    values.clear();
+    zeroize::Zeroize::zeroize(values.spare_capacity_mut());
+}
+
 /// Computes `ceil(log_2(n))`.
 #[must_use]
 pub const fn log2_ceil_usize(n: usize) -> usize {

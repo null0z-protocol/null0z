@@ -1,4 +1,4 @@
-//! Run a node (design/usability.md, "What the desktop app is"; the designs' Run a node, Mining and Relay screens):
+//! Run a node (spec: "Network"):
 //! off at first; on, a node or a node that mines, asking where mining rewards go. The settings that were files
 //! with nothing to say they were there (`threads`, `fast`, `relay`, `listed`) are choices in its list; they stay
 //! files, so a folder from before keeps its settings. A change to a running node restarts it.

@@ -1,0 +1,21 @@
+[package]
+name = "service"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+aes-gcm-siv = { version = "=0.12.1", default-features = false, features = ["aes", "alloc"] } # seals descriptors; a repeated nonce gives nothing away (RFC 8452, review finding R3)
+chain = { version = "0.1.0", path = "../chain" }
+circuit = { version = "0.1.0", path = "../circuit" }
+hash = { version = "0.1.0", path = "../hash" }
+keys = { version = "0.1.0", path = "../keys" }
+tx = { version = "0.1.0", path = "../tx" }
+
+[features]
+public-test-network = ["tx/public-test-network", "chain/public-test-network"] # its network name and block time
+test-network = ["chain/test-network"] # its block time

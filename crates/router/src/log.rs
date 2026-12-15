@@ -1,4 +1,4 @@
-//! Where the client's messages go (`docs/network.md`, section 19, Tor's `Log`): standard error unless the settings
+//! Where the client's messages go (`docs/network.md`, section 17, Tor's `Log`): standard error unless the settings
 //! say otherwise, from a least severity. No message names a place a stream asks for, as Tor's `SafeLogging` has it.
 
 use std::fs::OpenOptions;

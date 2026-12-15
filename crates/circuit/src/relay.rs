@@ -12,11 +12,11 @@
 //! [`Relay::connected`], [`Relay::send`], [`Relay::handed`] and [`Relay::end`].
 
 use crate::ages::Ages;
-use crate::flow::Flow;
+use crate::flow::{self, Flow};
 use crate::message::{DATA, Gather, Kind, Message};
-use crate::pad::{self, Pad};
+use crate::pad::{self, Pad, Shape};
 use crate::{BODY, Cell, Command, Hop, Keys, Name, ONION, REPLY, answer, parts};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
 use std::time::Instant;
 
@@ -51,6 +51,13 @@ pub enum Ask<L> {
         /// The stream.
         stream: u32,
     },
+    /// A `Publish` or `Fetch` for the node's directory: then `answer`.
+    Directory {
+        /// The circuit.
+        circuit: End<L>,
+        /// The message.
+        message: Message,
+    },
 }
 
 /// The most circuits a relay holds through it at once, made or being made (provisional): what one relay's memory
@@ -72,6 +79,11 @@ const _: () = assert!(!ONION.is_multiple_of(BODY));
 /// The ticks (`Relay::tick`, one a second) a handshake may take to come whole: one left half sent holds its place no
 /// longer.
 pub const HALF: u64 = 30;
+
+/// The directory messages a circuit carries to its last hop before the circuit ends (provisional): a service
+/// publishes to one directory a circuit and a client fetches once or twice, and each costs the directory a hash of up
+/// to a descriptor and a `Fetch` brings back up to sixteen cells for one (audit #156).
+pub const DIRECTORY: u8 = 16;
 
 /// The `Data` bodies a relay holds for all its circuits' streams before it lets go of the circuit whose oldest body
 /// has waited longest (provisional: about 64 MB; review finding N9). Each circuit holds no more than its window, so this bounds what many circuits can make
@@ -116,8 +128,13 @@ struct Through<L> {
     pad: Option<Pad>,
     /// Whether the circuit has had its opening: one each, so one circuit cannot spend the relay's budget.
     opened: bool,
+    /// Machine 3, and the cells toward the client it holds, without this relay's layer: a layer is put on as a cell
+    /// goes, for each moves the layer's key on.
+    shape: Option<(Shape, VecDeque<Box<[u8; BODY]>>)>,
     /// How many relays the circuit passed before this one.
     before: u8,
+    /// The directory messages it has carried to this relay, its last hop.
+    asked: u8,
 }
 
 impl<L: Copy + Ord + Hash> Relay<L> {
@@ -181,12 +198,25 @@ impl<L: Copy + Ord + Hash> Relay<L> {
                 if let Some(&toward) = self.away.get(&end) {
                     let mut body = cell.body.clone();
                     let through = self.through.get_mut(&toward).expect("both ends are kept");
-                    through.hop.back(&mut body);
                     if let Some(pad) = &mut through.pad {
                         pad.real(1);
                     }
                     self.relayed[1] += 1;
-                    out.push(sent(toward, Command::Relay, body));
+                    if let Some((_, held)) = &mut through.shape {
+                        // Held under stream 0, which no stream is, with what the relay holds for streams: so its
+                        // limit bounds every shaped circuit together, and one holds no more than its window, all an
+                        // honest end has on the way (audit #154).
+                        held.push_back(body);
+                        self.ages.push((toward, 0));
+                        if held.len() > flow::CIRCUIT as usize {
+                            self.close(toward, &mut out);
+                        } else if self.ages.len() > HOLD {
+                            self.shed(&mut out);
+                        }
+                    } else {
+                        through.hop.back(&mut body);
+                        out.push(sent(toward, Command::Relay, body));
+                    }
                 }
             }
             Command::Destroy => self.destroy(end, &mut out),
@@ -206,6 +236,16 @@ impl<L: Copy + Ord + Hash> Relay<L> {
             return vec![];
         };
         back(circuit, through, &Message { kind: Kind::Connected, stream, data: vec![] })
+    }
+
+    /// The node's directory answers a `Directory` ask with `message`, a `Published` or a `Found`: the client is
+    /// told. Nothing if the circuit is gone or the message does not fit one.
+    pub fn answer(&mut self, circuit: End<L>, message: &Message) -> Vec<(L, Cell)> {
+        let Some(through) = self.through.get_mut(&circuit) else { return vec![] };
+        if message.bodies().is_none() {
+            return vec![];
+        }
+        back(circuit, through, message)
     }
 
     /// The stream is over at the node's side (it would not open it, or what it reaches closed): the client is told.
@@ -290,27 +330,47 @@ impl<L: Copy + Ord + Hash> Relay<L> {
         out
     }
 
-    /// The padding cells due at `now` on every circuit, toward its client. The node calls it more often than `tick`
-    /// for padding spread over its window rather than once a second.
+    /// The padding cells due at `now` on every circuit, toward its client, and the cells a shape lets go. The node
+    /// calls it more often than `tick` for padding spread over its window rather than once a second.
     pub fn pad(&mut self, now: Instant) -> Vec<(L, Cell)> {
         let mut out = vec![];
+        let drop = Message { kind: Kind::Drop, stream: 0, data: vec![] };
         for (end, through) in &mut self.through {
-            let Some(pad) = &mut through.pad else { continue };
-            let due = pad.due(now);
-            if pad.next().is_none() {
-                through.pad = None;
+            if let Some(pad) = &mut through.pad {
+                let due = pad.due(now);
+                if pad.next().is_none() {
+                    through.pad = None;
+                }
+                for _ in 0..due {
+                    out.extend(back(*end, through, &drop));
+                }
             }
-            for _ in 0..due {
-                out.extend(back(*end, through, &Message { kind: Kind::Drop, stream: 0, data: vec![] }));
+            let Some((shape, held)) = &mut through.shape else { continue };
+            let (real, padding) = shape.due(now, held.len());
+            let going: Vec<_> = held.drain(..real).collect();
+            self.ages.pop((*end, 0), going.len());
+            for mut body in going {
+                through.hop.back(&mut body);
+                out.push(sent(*end, Command::Relay, body));
+            }
+            for _ in 0..padding {
+                out.extend(back(*end, through, &drop));
             }
         }
         out
     }
 
-    /// When a padding cell is next due on any circuit.
+    /// When a padding cell is next due on any circuit: now, while a circuit is shaped.
     #[must_use]
     pub fn padding(&self) -> Option<Instant> {
-        self.through.values().filter_map(|through| through.pad.as_ref()?.next()).min()
+        let shaped = self.through.values().any(|through| through.shape.is_some()).then(Instant::now);
+        self.through.values().filter_map(|through| through.pad.as_ref()?.next()).chain(shaped).min()
+    }
+
+    /// The padding cells a relay sends in a minute before it refuses new machines: a quarter of what it relayed the
+    /// minute before, and a floor.
+    fn cap(&self) -> usize {
+        self.relayed[0] / 4 + PADS
     }
 
     /// The link `link` is gone: every circuit with an end on it ends, and the relays at their other ends are told.
@@ -365,6 +425,8 @@ impl<L: Copy + Ord + Hash> Relay<L> {
                 flow,
                 pad: None,
                 opened: false,
+                shape: None,
+                asked: 0,
                 before,
             },
         );
@@ -439,6 +501,10 @@ impl<L: Copy + Ord + Hash> Relay<L> {
             Kind::Drop => {}
             Kind::Machine if !last => self.machine(end, message, random, out),
             Kind::Begin | Kind::Data | Kind::End | Kind::Sendme if last => self.stream(end, message, out),
+            Kind::Publish | Kind::Fetch if last && self.through[&end].asked < DIRECTORY => {
+                self.through.get_mut(&end).expect("the caller checked").asked += 1;
+                self.asks.push(Ask::Directory { circuit: end, message: message.clone() });
+            }
             Kind::Extend => {
                 let to = message.data.split_first_chunk::<32>().filter(|(_, half)| half.len() == ONION);
                 let Some(((name, half), next)) = to.zip(to.and_then(|(name, _)| link(name))) else {
@@ -480,19 +546,33 @@ impl<L: Copy + Ord + Hash> Relay<L> {
     }
 
     /// A client asks for a padding machine: the relay runs it if it is one it knows and its budget for the minute
-    /// allows, and answers with its number, or 0.
+    /// allows, and answers with its number, or 0. A shape is asked for once, as the circuit's first stream opens, and
+    /// takes its whole budget from the minute's as the opening does, so shapes alone never pass the cap (audit #155).
     fn machine(&mut self, end: End<L>, message: &Message, seed: [u8; 32], out: &mut Vec<(L, Cell)>) {
-        let room = self.padded + pad::IN <= self.relayed[0] / 4 + PADS;
+        let cap = self.cap();
+        let room = |padded: usize, cost: usize| padded + cost <= cap;
         let through = self.through.get_mut(&end).expect("the caller checked");
-        // What a stopped opening did not send goes back to the budget.
-        self.padded = self.padded.saturating_sub(through.pad.take().map_or(0, |pad| pad.left()));
-        let run = message.data == [pad::SETUP] && room && !through.opened;
-        if run {
-            (self.padded, through.opened) = (self.padded + pad::IN, true);
-            through.pad = Some(Pad::new(pad::IN, Instant::now(), seed));
-        }
-        let answer = Message { kind: Kind::Machine, stream: 0, data: vec![if run { pad::SETUP } else { 0 }] };
-        out.extend(back(end, through, &answer));
+        let run = if message.data == [pad::SHAPE] {
+            let shape = Shape::new(Instant::now(), seed);
+            let cost = usize::try_from(shape.left()).unwrap_or(usize::MAX);
+            let run = room(self.padded, cost) && through.shape.is_none();
+            if run {
+                self.padded += cost;
+                through.shape = Some((shape, VecDeque::new()));
+            }
+            run
+        } else {
+            // What a stopped opening did not send goes back to the budget.
+            self.padded = self.padded.saturating_sub(through.pad.take().map_or(0, |pad| pad.left()));
+            let run = message.data == [pad::SETUP] && room(self.padded, pad::IN) && !through.opened;
+            if run {
+                (self.padded, through.opened) = (self.padded + pad::IN, true);
+                through.pad = Some(Pad::new(pad::IN, Instant::now(), seed));
+            }
+            run
+        };
+        let number = if run { message.data[0] } else { 0 };
+        out.extend(back(end, through, &Message { kind: Kind::Machine, stream: 0, data: vec![number] }));
     }
 
     /// A message about a stream, at the circuit's last hop.
@@ -588,6 +668,9 @@ impl<L: Copy + Ord + Hash> Relay<L> {
     /// Ended from the far side it once kept these, and an exit's connections stayed open for good (audit #120).
     fn forget(&mut self, end: End<L>, through: &Through<L>) {
         self.padded = self.padded.saturating_sub(through.pad.as_ref().map_or(0, Pad::left));
+        let unsent = through.shape.as_ref().map_or(0, |(shape, _)| usize::try_from(shape.left()).unwrap_or(0));
+        self.padded = self.padded.saturating_sub(unsent);
+        self.ages.remove((end, 0));
         let streams = through.flow.streams();
         for stream in &streams {
             self.ages.remove((end, *stream));
@@ -823,6 +906,43 @@ mod tests {
     }
 
     #[test]
+    fn a_directory_at_the_last_hop_is_asked_and_its_answer_comes_back_to_the_client() {
+        let mut net = Net::new();
+        let mut client = client(&mut net);
+        let publish = Message { kind: Kind::Publish, stream: 0, data: vec![3; crate::message::MOST] };
+        for cell in client.directory(&publish).unwrap() {
+            net.send(0, 1, cell);
+        }
+        assert_eq!(deliver(&mut net, &mut client), []);
+        assert!(net.relays[0].asks().is_empty() && net.relays[1].asks().is_empty());
+        let asks = net.relays[2].asks();
+        let [Ask::Directory { circuit, message }] = &asks[..] else { panic!("{asks:?}") };
+        assert_eq!(message, &publish);
+        let found = Message { kind: Kind::Found, stream: 0, data: vec![4; 12_000] };
+        let out = net.relays[2].answer(*circuit, &found);
+        from(&mut net, 3, out);
+        assert_eq!(deliver(&mut net, &mut client), [Event::Answer(found)]);
+        // Those two alone, on the circuit itself, and none too long.
+        assert!(client.directory(&Message { kind: Kind::Begin, stream: 0, data: vec![] }).is_none());
+        assert!(client.directory(&Message { kind: Kind::Fetch, stream: 1, data: vec![0; 33] }).is_none());
+        let long = Message { kind: Kind::Publish, stream: 0, data: vec![0; crate::message::MOST + 1] };
+        assert!(client.directory(&long).is_none());
+        // A circuit carries `DIRECTORY` of them, the one above among them; the next ends it.
+        let fetch = Message { kind: Kind::Fetch, stream: 0, data: vec![0; 33] };
+        for _ in 1..DIRECTORY {
+            for cell in client.directory(&fetch).unwrap() {
+                net.send(0, 1, cell);
+            }
+        }
+        assert_eq!(deliver(&mut net, &mut client), []);
+        assert_eq!(net.relays[2].asks().len(), usize::from(DIRECTORY) - 1);
+        for cell in client.directory(&fetch).unwrap() {
+            net.send(0, 1, cell);
+        }
+        assert_eq!(deliver(&mut net, &mut client), [Event::Gone], "past it the exit ends the circuit");
+    }
+
+    #[test]
     fn a_stream_carries_bytes_both_ways_within_its_windows() {
         let mut net = Net::new();
         let mut client = client(&mut net);
@@ -934,6 +1054,18 @@ mod tests {
     }
 
     #[test]
+    fn a_client_is_told_its_middle_runs_no_padding() {
+        let mut net = Net::new();
+        let mut client = numbered(&mut net, 1);
+        net.relays[1].padded = PADS;
+        for cell in client.machine(Instant::now(), [60; 32]) {
+            net.send(0, 1, cell);
+        }
+        assert_eq!(deliver(&mut net, &mut client), [Event::Refused], "counted, and the circuit kept (audit #155)");
+        assert!(!client.is_gone());
+    }
+
+    #[test]
     fn the_middle_relay_pads_the_opening_and_padding_goes_no_further() {
         let mut net = Net::new();
         let mut client = numbered(&mut net, 1);
@@ -961,6 +1093,56 @@ mod tests {
     }
 
     #[test]
+    fn a_shaped_middle_holds_cells_toward_the_client_lets_them_go_at_its_rate_and_no_more_than_a_window() {
+        let mut net = Net::new();
+        let mut circuit = built(&mut net);
+        net.relays[1].relayed[0] = 4 * usize::try_from(pad::BUDGET).unwrap(); // room for any budget a shape draws
+        let mut body = Message { kind: Kind::Machine, stream: 0, data: vec![pad::SHAPE] }.bodies().unwrap().remove(0);
+        circuit.seal(1, &mut body);
+        net.send(0, 1, Cell { circuit: 9, command: Command::Relay, body });
+        let mut answer = net.run()[0].body.clone();
+        assert_eq!(circuit.open(&mut answer), Some(1));
+        assert_eq!(Gather::default().take(&answer).unwrap().unwrap().data, [pad::SHAPE], "the middle shapes");
+        let middle = &mut net.relays[1];
+        let away = *middle.away.keys().next().unwrap();
+        let now = Instant::now();
+        let held = |middle: &mut Relay<Link>, count: usize| {
+            for _ in 0..count {
+                let cell = Cell { circuit: away.1, command: Command::Relay, body: Box::new([5; BODY]) };
+                assert_eq!(middle.take(away.0, &cell, |_| None, [1; 32]), [], "held");
+            }
+        };
+        held(middle, 2 * HOLD / 3);
+        assert_eq!(middle.ages.len(), 2 * HOLD / 3, "held with what the relay holds for streams (audit #154)");
+        assert!(middle.padding().is_some());
+        assert_eq!(middle.pad(now).len(), 0, "a surge begins");
+        let out = middle.pad(now + std::time::Duration::from_secs(1) / 4);
+        assert_eq!((out.len(), middle.ages.len()), (34, 2 * HOLD / 3 - 34), "a quarter second at the surge's rate");
+        // Each cell goes with the middle's layer on, in the order it goes, so the client's keys keep step: an answer
+        // the middle sends after them opens as the middle's.
+        let mut ask = Message { kind: Kind::Machine, stream: 0, data: vec![pad::SHAPE] }.bodies().unwrap().remove(0);
+        circuit.seal(1, &mut ask);
+        from(&mut net, 2, out);
+        net.send(0, 1, Cell { circuit: 9, command: Command::Relay, body: ask });
+        let back = net.run();
+        assert_eq!(back.len(), 34 + 1);
+        for cell in &back[..34] {
+            assert_eq!(circuit.open(&mut cell.body.clone()), None, "not the middle's own");
+        }
+        let mut last = back[34].body.clone();
+        assert_eq!(circuit.open(&mut last), Some(1));
+        assert_eq!(Gather::default().take(&last).unwrap().unwrap().data, [0], "one shape a circuit");
+        // Past what the relay may hold in all, the circuit that has waited longest ends; one circuit alone ends past
+        // its window (`flow::CIRCUIT`), which is more than this crate's tests let a relay hold.
+        let middle = &mut net.relays[1];
+        let room = HOLD - middle.ages.len();
+        held(middle, room);
+        let cell = Cell { circuit: away.1, command: Command::Relay, body: Box::new([5; BODY]) };
+        let out = middle.take(away.0, &cell, |_| None, [1; 32]);
+        assert!(out.iter().all(|(_, cell)| cell.command == Command::Destroy) && !out.is_empty());
+    }
+
+    #[test]
     fn a_machine_not_known_or_past_the_budget_is_answered_0() {
         let mut net = Net::new();
         let mut circuit = built(&mut net);
@@ -974,6 +1156,9 @@ mod tests {
             Gather::default().take(&body).unwrap().unwrap().data
         };
         assert_eq!(ask(&mut net, 7), [0], "no machine 7");
+        net.relays[1].padded = PADS;
+        assert_eq!(ask(&mut net, pad::SHAPE), [0], "a shape takes its budget whole, and none is left (audit #155)");
+        net.relays[1].padded = 0;
         assert_eq!(net.relays[1].padding(), None);
         net.relays[1].padded = PADS;
         assert_eq!(ask(&mut net, pad::SETUP), [0], "an idle relay pads no more than its floor in a minute");

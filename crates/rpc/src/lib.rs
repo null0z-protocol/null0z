@@ -212,8 +212,7 @@ fn answer(
     called: impl Fn(Option<&str>, &Json) -> Result<String, (i32, String)>,
 ) -> io::Result<()> {
     let carries = |given: Option<&str>| given.is_some_and(|given| same(cookie.as_bytes(), given.as_bytes()));
-    let until = Until { stream: &stream, end: Instant::now() + SLOW };
-    let body = match request(&mut BufReader::new(until), carries) {
+    let body = match request(&mut BufReader::new(Until::new(&stream, SLOW)), carries) {
         Ok((body, given)) => {
             drop(given.map(Zeroizing::new));
             body
@@ -241,10 +240,19 @@ fn answer(
     stream.write_all(format!("{head}Connection: close\r\n\r\n{reply}").as_bytes())
 }
 
-/// A stream read until a moment: each read waits only for what is left of the time.
-struct Until<'a> {
+/// A stream read until a moment: each read waits only for what is left of the time, so a caller sending a byte
+/// at a time cannot hold the reader past it (audit #95, #135).
+pub struct Until<'a> {
     stream: &'a TcpStream,
     end: Instant,
+}
+
+impl<'a> Until<'a> {
+    /// `stream`, read for at most `time` from now.
+    #[must_use]
+    pub fn new(stream: &'a TcpStream, time: Duration) -> Self {
+        Until { stream, end: Instant::now() + time }
+    }
 }
 
 impl Read for Until<'_> {

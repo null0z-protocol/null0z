@@ -1,4 +1,4 @@
-//! The client's circuits (`docs/network.md`, sections 18 and 19). Every circuit goes over the one link to the guard
+//! The client's circuits (`docs/network.md`, sections 16 and 17). Every circuit goes over the one link to the guard
 //! and ends at the exit; the middle is drawn afresh for each. A stream takes a circuit of its isolation group that
 //! is not yet dirty (`MaxCircuitDirtiness` since it was taken), else a clean one, else one built for it. One clean
 //! circuit is kept ready while the client was used within `CircuitsAvailableTimeout`, and none once it has been
@@ -23,7 +23,8 @@ use peer::{Message, Notice};
 
 use crate::log::Severity::{Debug, Info, Notice as Told, Warn};
 use crate::settings::{Isolate, Port, Settings};
-use crate::{Front, Outcome, WRONG, WRONG_DO, answer, asked, lock, log, path, post, proxy, random, reply, tunnel};
+use crate::{Front, Outcome, WRONG, WRONG_DO, answer, lock, log, path, post, proxy, random, reply};
+use router::socks::{asked, tunnel};
 
 /// What is logged of a stream asked for by address, let through or refused under `SafeSocks`.
 const UNSAFE: &str = "A program asked for a site by number, not by name. If the number is what you typed, that is \
@@ -199,6 +200,7 @@ impl Router {
                 Err(error) => return error,
             };
             let Some(Message::Cell(cell)) = Message::decode(&said) else { continue };
+            circuit::trace("link", "guard", "in", 1);
             let Some(cell) = Cell::decode(&cell[..]) else { continue };
             let Some(circuit) = lock(&self.circuits).get(&cell.circuit).cloned() else { continue };
             let mut client = lock(&circuit.client);
@@ -223,6 +225,12 @@ impl Router {
                     }
                     Event::Gone => {
                         self.forget(cell.circuit, "the last hop broke its rules");
+                        continue;
+                    }
+                    // The router asks no directory yet (services, `docs/network.md` section 9): passed over.
+                    Event::Answer(_) => continue,
+                    Event::Refused => {
+                        log::say(Told, "a middle relay ran no padding on a circuit: it had no room this minute");
                         continue;
                     }
                 };
@@ -369,10 +377,14 @@ impl Router {
             }
             Err(_) => return,
         };
-        let (host, number) = proxy::split(&place).unwrap_or(("", 0));
+        // A place with no port is refused here, or its name would reach the exit untested (audit #158).
+        let Ok((host, number)) = proxy::split(&place) else {
+            _ = answer(&mut local, Outcome::Ruled);
+            return;
+        };
         // A `.nlz` name is the network's own: never asked of an exit, whose resolver is the open web's. Until names
         // are built none resolves (section 9: then the project's own alone, until registration opens).
-        if nlz(host) {
+        if circuit::nlz(host) {
             log::say(Told, "a stream to a .nlz name refused: names are not built yet");
             _ = answer(&mut local, Outcome::Ruled);
             return;
@@ -486,9 +498,15 @@ impl Router {
         }
     }
 
-    /// Starts the opening's padding on a circuit just built (`design/padding.md`, machine 1), and sends the client's
+    /// Starts the opening's padding on a circuit just built (`docs/network.md`, section 19, machine 1), and sends the client's
     /// padding cells as they fall due, on a thread of its own for the opening's two seconds.
+    /// In a build with the feature `privacy-tests`, `NLZ_TEST_UNPADDED` set turns it off, for a test measuring what the
+    /// padding is worth; a client without it is told apart by that, so it is no
+    /// setting, and no release has it (audit #157).
     fn padded(self: &Arc<Self>, circuit: &Arc<Circuit>) {
+        if cfg!(feature = "privacy-tests") && std::env::var_os("NLZ_TEST_UNPADDED").is_some() {
+            return;
+        }
         if circuit.layered(self, |client| client.machine(Instant::now(), random())).is_err() {
             return;
         }
@@ -647,12 +665,6 @@ impl Write for Until<'_> {
         let mut stream = self.0;
         stream.flush()
     }
-}
-
-/// Whether `host` is a `.nlz` name.
-fn nlz(host: &str) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host).as_bytes();
-    host.len() >= 4 && host[host.len() - 4..].eq_ignore_ascii_case(b".nlz")
 }
 
 /// The isolation groups that have circuits.

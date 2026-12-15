@@ -30,8 +30,12 @@ user's own device. There is no delegated or third-party proving.
   Bitcoin's schedule is kept in time, not in blocks: everything per block is Bitcoin's halved. 25-coin initial
   subsidy, halving every 420,000 blocks (about 4 years), 10^-8 smallest unit, 200-block coinbase maturity (about
   16.7 hours, as Bitcoin's 100 blocks).
-  Total supply curve, eras and dates are Bitcoin's: the subsidy halves to nothing, the last unit in era 32 (year
-  128), 2,099,997,495,380,000 units in all, 20,999,974.9538 coins, and never more (protocol 15; `money::subsidy`).
+  The curve, eras and dates are Bitcoin's until the halving falls below a tail of 0.3 coins a block, at block
+  2,940,000 (year 28; 19,531,250 units against 30,000,000), when 20,835,912.5 coins have been issued; from there
+  0.3 a block for ever (`money::TAIL`, `TAILS`, `subsidy`), about 0.15% a year at year 28 and falling, 21 million
+  at block 3,486,959. Half the tail is the relays' pool's, half the miner's (`money::relay_share`), so both are paid
+  from issuance when fees alone would not pay them, and users never pay for privacy (E18, the owner, 2026-12-14,
+  in place of the cap of 2026-12-13).
 - No pre-mine.
 - A treasury share (the owner's decision, 2026-12-09): for the first four years (blocks 1 to 419,999, up to the
   first halving) 6.9% of each block's subsidy, 1.725 coins, is the treasury's, 6.9% (1.725) goes to the relays'
@@ -923,7 +927,7 @@ Built on protocol 15, with the Cryptographer's review of the design:
 - The wallet pays from the two newest pools, one pool a transaction, the newest first (audit #109): the one
   before empties by moves, each alone. Change from the one before goes to the newest as a move. A move is from a
   pool before the newest (audit #108), so no payment escapes the three quarters of a block by moving. `wallet move` sends one note due alone, at a height drawn for it
-  in the period from its nullifier, and any note of an older pool at once; until it moves such a note is in no
+  in the period under the wallet's `nk` from its nullifier and the newest pool's number (audit #113), and any note of an older pool at once; until it moves such a note is in no
   balance. Unlike the second bullet below, a payment's notes stay in its pool, not the newest: a move would
   else show the payment's amount.
 
@@ -1143,9 +1147,11 @@ point). Provisional. What can be traced depends on where the fault was:
   work, the one a node saw first. A node keeps a block off the active chain if it is within the size limit, has
   the height, difficulty and time its own chain requires, and shows the work for that difficulty; it checks the
   rest of the rules only when that chain becomes the heaviest (`crates/forks`).
-- How far back a chain branches off is not a rule: the most work wins at any depth, so two parts of the network
-  that were split rejoin on the heavier chain however long the split lasted. Pruning limits only what a node can
-  do by itself. An archive node follows any such chain, applying it again from the first block when the fork is
+- How far back a chain branches off is not a rule of the chain, but a node does not take by itself one that
+  leaves its own more than 288 blocks (a day) back (`forks::DEEPEST`, release 9, provisional): a longer private
+  chain is how a miner with most of the work rewrites payments (`docs/difficulty.md`). Its operator, who sees the
+  other chain's tip, chooses, so two parts of the network split longer than a day rejoin by hand. Below that the
+  most work wins. Pruning limits only what a node can do by itself. An archive node follows any such chain, applying it again from the first block when the fork is
   below its undo data. A pruned node has the last 2,016 blocks (about a week); for a fork below them it fetches
   the heavier chain from an archive node and checks it from the first block (the fetching is peer-to-peer work,
   not built yet; until then it reports that it cannot follow). Blocks at the low difficulty of the chain's early
@@ -1249,12 +1255,12 @@ point). Provisional. What can be traced depends on where the fault was:
     - **How a relay is paid: by the network, by the period (the owner's direction, 2026-12-10; the pool and an
       equal pay built 2026-12-12, protocol 7, provisional; the checks built in protocol 13).** Built: each block sets aside
       `money::relay_share` out of the miner's reward into the pool, 6.9% of the subsidy (3.1% before protocol 15) while the treasury takes its
-      6.9% and 5% after, whether or not a relay is registered (the owner's rule, 2026-12-13; from block 360 on the
+      6.9% and 10% after, whether or not a relay is registered (the owner's rule, 2026-12-13; from block 360 on the
       public test network, whose chain set aside a relay's pay per registered relay before), a balance in the state
       (`state::State::relay_pool`); at the end of each period (`money::WEEK`: 2,016 blocks, 360 on the public test
       network) `coinbase::relay_pay` pays each relay registered as the block comes what it earned by the checks
       below of its pay, as a transparent coin that no transaction made, as the treasury's is. Since protocol 15
-      (`design/relay-pool.md`, "Decided: the launch year's pay") relay `j`, of weight `w` (its term's, 1 to 2,
+      relay `j`, of weight `w` (its term's, 1 to 2,
       `coinbase::weight`) and bond `b`, is paid the largest of: the launch year's taper `A w b / Σ w b`, `A` the
       period's inflow less a 52nd for each period gone (`money::taper`); approved, `Y w min(b, B) k`, with `Y` 0.07%
       a period (`money::YIELD`), `B` the period's bond and `k` scaling the total down to the payout `ρ Q`; and own,
@@ -1333,7 +1339,7 @@ point). Provisional. What can be traced depends on where the fault was:
           `1,000 + (4,000 >> k) (416 - j) / 416` of period `w`, `k = w / 208`, `j = w % 208`. It is shared by
           the relays in proportion to their term weights, each paid by its checks, at most 0.7 a weight; the
           rest stays. Pay follows the pool's inflow as it halves; nothing is stranded. Registration fees go into the same pool
-          once the registry takes them. The model is `design/relay-pool.md`. Superseded:
+          once the registry takes them. Superseded:
         - *The pool takes what the relays' pay needs, up to 0.5% (the owner's decision, 2026-12-12, in place
           of `2 × need`).* Each block sets aside `min(relays × 0.7 / 2016, 0.5% of its subsidy)` NLZ; the rest
           is the miner's. Every working relay is paid the full 0.7 until that limit, which at 25 NLZ a block is
@@ -1371,13 +1377,19 @@ point). Provisional. What can be traced depends on where the fault was:
         - *The relay design, line by line (the owner's statement, 2026-12-12).* Each release is checked
           against this list. Each line names the test that holds it; `cargo test relay_design` runs them all.
           1. A relay has one bond: 1,000 NLZ, 200 on the public test network (`money::BOND`), posted whole in
-             one output. The bond is the relay's whole stake and its hub's money. It stays a relay while its
-             outputs hold half a bond (`coinbase::KEPT`, protocol 12, provisional): a split's fee, a channel's
-             rest before the hub sweeps it home and a payment passed on before the payer's comes back all take
-             some out for a while, and under protocol 11 the first split's fee unregistered a bond of exactly
-             200 on the public test network. Tests: `state`
-             `relay_design_1_2_a_bond_registers_the_relay_and_its_pay_accrues_into_it` and
-             `relay_design_1_3_a_whole_bond_stays_a_relay_through_its_splits`.
+             one output. The bond is the relay's whole stake and its hub's money. It stays a relay while what
+             it counts is at least half of what its registration had to post (`coinbase::kept`; release 9, the
+             owner's decision that a bond used in channels is still bonded): every unspent output the registry
+             holds for its name, those at the bond's address and the channels split off them, a channel whole
+             while open. A channel a payer opened to it, a hold's locked output and what a close pays elsewhere
+             than the bond's address never count, and a channel stops counting at its close, though the relay
+             may hold the receiver's key and close it at once. Pay and the bond's controller use the least it
+             counted as each block of the period came (`Checks::hold`), so coins brought in for a period's last
+             block earn nothing. Tests: `state`
+             `relay_design_1_2_a_bond_registers_the_relay_and_its_pay_accrues_into_it`,
+             `relay_design_1_3_a_whole_bond_stays_a_relay_through_its_splits`,
+             `a_channel_a_payer_opens_to_a_relay_is_no_part_of_its_bond` and
+             `a_bond_raised_for_a_periods_last_block_earns_on_the_half_held_through_it`.
           2. The relay's pay accrues into the bond like interest: it is held at the bond's address and counts
              with it. Same test.
           3. The hub opens every channel out of the bond, and nothing leaves the bond by any other way while
@@ -1417,11 +1429,20 @@ point). Provisional. What can be traced depends on where the fault was:
              checks of it that passed and the reports it owed that it made (`coinbase::checks`). Tests:
              `coinbase` `relay_design_8_each_relay_is_checked_by_another_drawn_by_lot` and
              `relay_design_8_pay_follows_the_checks_passed_and_the_reports_made`.
+          9. Rekey and revocation (`docs/network.md`, section 19, release 9, provisional): the bond's owner, ML-DSA-87
+             and SLH-DSA both, spends every coin at the bond's address into one bond under another name, the
+             same owner and a term ending no sooner (`coinbase::carries`); the old name and its channels leave
+             the registry from the next block, the new name keeps what the bond had to post and starts its
+             term again. A revocation is a rekey to `coinbase::revoked`, a name no key holds. Tests: `state`
+             `relay_design_h3_a_rekey_is_the_owner_s_alone_and_takes_the_whole_bond_on` and
+             `relay_design_h3_the_owner_rekeys_or_revokes_a_relay_from_the_next_block`; `wallet`
+             `relay_design_h3_a_rekey_moves_every_coin_of_the_bond_and_a_revoke_to_no_key_s_name`.
           Open for the owner: pay is the same for every relay, as *Terms* has it, so a bond that grew past
           `money::BOND` with its pay earns no more for it; and earned pay does not extend the term. Today a
           relay renews by `relay-end` and a new `relay-bond`, which may bond all it earned.
-        - What is lost goes to the treasury's address (the owner's decision, 2026-12-10), so no relay gains
-          by another's fall; the treasury's key holder must not be among the checkers.
+        - What is lost, the relay's pay still held, goes back to the relays' pool (`coinbase::wrong`, protocol
+          15; the treasury's address before), so no one party gains by another's fall: it is paid out over the
+          periods to every relay as the pool is.
       - **Who judges a relay down: the network, and no one party (the owner's decision, 2026-12-10;
         built 2026-12-12 as protocol 13, `coinbase::checks`, numbers provisional).**
         - *Checkers are drawn by lot.* A period is cut into 24 stretches (`money::STRETCH`: 84 blocks, seven
@@ -1848,8 +1869,10 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-13 | A block's own work is RandomX over an 80-byte blob, not the header's encoding (protocol 15, `chain::blob`): the first 39 bytes of `head` (TupleHash256 under the tag `head` of every header field but the nonce and `aux`), the 8-byte nonce, the other 25 bytes of `head`, the difficulty. The nonce sits at byte 39, as in Monero's blob, its low 4 bytes the miner's and its high 4 a pool's; the header and its ID are unchanged | Standard Monero miners (XMRig, Stratum pools) write a 4-byte nonce at byte 39 of a job's blob; the header's byte 39 is inside `prev`. Riding protocol 15's reset avoids a fork later. Merge-mined blocks are unchanged |
 | 2026-12-13 | A miner may take its reward in the open, to a transparent address, in place of a note (the owner: "it should default to private, but it should give them the choice to change it"; protocol 15). It amends 2026-12-07's "every coin is born shielded" | Privacy is the default but not forced; pools and exchanges need rewards they can show. The coin matures as a note does, so the rule for spending a reward stays one |
 | 2026-12-13 | The relays' pool (the owner's decision, protocol 15): every block sets aside 3.1% of its subsidy into `relay_pool`, whatever the relay count, and 5% from block 420,000, when the treasury's share ends; each period's end pays `min(0.5% of the pool, relays × RELAY_PAY)`, an equal part to each relay by its checks, at most 0.7 and 7/10,000 of its bond, the rest staying; registration fees join it. Replaces the 2026-12-12 rule (`min(relays × 0.7 / 2016, 0.5% of the subsidy)`). Built on branch `protocol-15` (`money::relay_share`, `money::PAYOUT`, `coinbase::relay_pay`). |
-| 2026-12-13 | Relays against hijacking and paid by standing (the owner: "All of your ideas are approved"; "Normal relays and guards maybe longer term relays are rewarded with higher nlz payouts from the network and again this needs to work based on how valuable the coin is"; "we need to have a fix for hijacked relays"). `docs/network.md` section 21: P1, the registry's Merkle root in each header; P3, a relay's weight min(throughput, k × bond); H1, an exit's places set by a transaction the bond's owner signs, H2, a day's delay on a change and no unauthenticated ports; H3, `relay-revoke` and `relay-rekey`; pay weighted as `design/relay-pool.md`'s controller has it (P = 0.0007 B; weight min(1, bond/B_ref) × term (1 to 2) × position (1.5 for a guard once its check exists); total min(0.5% of the pool, Σ weights × P)), replacing the 2026-12-11 rule that a longer term earns nothing more; H4's count of exit reports in consensus. Protocol 15 or later; scheduled with G2 to G5. |
+| 2026-12-13 | Relays against hijacking and paid by standing (the owner: "All of your ideas are approved"; "Normal relays and guards maybe longer term relays are rewarded with higher nlz payouts from the network and again this needs to work based on how valuable the coin is"; "we need to have a fix for hijacked relays"). `docs/network.md` section 19: P1, the registry's Merkle root in each header; P3, a relay's weight min(throughput, k × bond); H1, an exit's places set by a transaction the bond's owner signs, H2, a day's delay on a change and no unauthenticated ports; H3, `relay-revoke` and `relay-rekey`; pay weighted by the pool's controller (P = 0.0007 B; weight min(1, bond/B_ref) × term (1 to 2) × position (1.5 for a guard once its check exists); total min(0.5% of the pool, Σ weights × P)), replacing the 2026-12-11 rule that a longer term earns nothing more; H4's count of exit reports in consensus. Protocol 15 or later; scheduled with G2 to G5. |
 | 2026-12-13 | A 21 million cap: the subsidy halves to nothing, 2,099,997,495,380,000 units in all, the last in era 32; the relays' share 10% from block 420,000; the pool's payout easing from 0.5% a period to 0.1% (protocol 15) | In place of the tail of 0.3 decided 2026-12-07, under the owner's delegation to the economics lane ("Whatever is proven as sound by the economist"), its proofs checked the same day: a bounded supply, relays paid more in present value though less in the first nine years, the pool never negative and never paying more than it holds in integers to year 150 at 0 to 100,000 relays. Fee-only security is untested; that risk is about 60 years off and a tail can be added by upgrade |
 | 2026-12-13 | The treasury's coin of block h is its own at block `max(h + MATURITY, 2h)`: all of it by year 8 (protocol 15) | The economics lane's independence rule, under the owner's delegation: the treasury cannot spend its four years' share at once, so no one buying its coins early can steer the work, and it vests no faster than it was paid |
-| 2026-12-14 | The relays' share beside the treasury is 6.9% of the subsidy in era 1 (`money::RELAYS`, 69 per mille; 3.1% before), so miners keep 86.2% to block 420,000; 10% after, unchanged (protocol 15) | The owner: "Whichever is recommended", the recommendation being 6.9% for scarcity (design/relay-pool.md); the live test network keeps 3.1% until protocol 15's reset |
-| 2026-12-14 | A fixed block 0 (the owner: "we need a genesis block"): its header is built from constants (`state::genesis`: `chain::GENESIS_TIME`, `GENESIS_PREV`, difficulty `START`, a coinbase that pays nothing) and its ID is `chain::GENESIS_ID`; a header at height 0 joins a chain only if its ID is that one, and every node's directory starts with it. On the main network `GENESIS_PREV` will hold the ID of a Monero block at the launch, in the ID because `aux` is not; until then it is zeros. Each public test network reset writes its own time and ID (the planner, provisional); design/genesis.md | Without it anyone could mine a chain from block 0 in private before the launch, at difficulty 1 with times in the past, and bring it out with more work; and a launch or a reset waited on one node mining alone |
+| 2026-12-14 | The relays' share beside the treasury is 6.9% of the subsidy in era 1 (`money::RELAYS`, 69 per mille; 3.1% before), so miners keep 86.2% to block 420,000; 10% after, unchanged (protocol 15) | The owner: "Whichever is recommended", the recommendation being 6.9% for scarcity; the live test network keeps 3.1% until protocol 15's reset |
+| 2026-12-14 | A fixed block 0 (the owner: "we need a genesis block"): its header is built from constants (`state::genesis`: `chain::GENESIS_TIME`, `GENESIS_PREV`, difficulty `START`, a coinbase that pays nothing) and its ID is `chain::GENESIS_ID`; a header at height 0 joins a chain only if its ID is that one, and every node's directory starts with it. On the main network `GENESIS_PREV` will hold the ID of a Monero block at the launch, in the ID because `aux` is not; until then it is zeros. Each public test network reset writes its own time and ID (the planner, provisional) | Without it anyone could mine a chain from block 0 in private before the launch, at difficulty 1 with times in the past, and bring it out with more work; and a launch or a reset waited on one node mining alone |
+| 2026-12-14 | Padding on by default: the network's padding machines ship turned on from release 11, and links at a steady rate from protocol 16; NLZ Router's and the node's defaults follow `docs/network.md` | The owner: "yes padding on by default" |
+| 2026-12-14 | A tail: from block 2,940,000 (year 28), where the halving first falls below it, the subsidy is 0.3 coins a block for ever, half to the relays' pool and half to the miner (`money::TAIL`, `TAILS`); 20,835,912.5 coins before it, 21 million at block 3,486,959. It replaces the cap of 2026-12-13 for the main network's first block; the test networks never reach it | The owner: "not having it is a bad idea": under a cap the relays' pay and the miners' subsidy both go to zero, and users never pay for privacy |

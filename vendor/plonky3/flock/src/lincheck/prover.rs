@@ -58,7 +58,8 @@ pub fn prove_bits<C>(
 where
     C: CanObserve<Val> + CanSample<Val>,
 {
-    let (proof, claim, _) = run(batch, z, claims, public, wiring, challenger, false);
+    let (proof, claim, mut folded) = run(batch, z, claims, public, wiring, challenger, false);
+    p3_util::wipe(&mut folded);
     (proof, claim)
 }
 

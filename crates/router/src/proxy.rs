@@ -1,4 +1,4 @@
-//! The client's links to nodes through a proxy (`docs/network.md`, section 19: Tor's `Socks5Proxy` and `HTTPSProxy`).
+//! The client's links to nodes through a proxy (`docs/network.md`, section 17: Tor's `Socks5Proxy` and `HTTPSProxy`).
 //! The node then sees the proxy's address and the proxy sees which nodes the client links to, not what it says.
 
 use std::io::{self, ErrorKind, Read, Write};
@@ -6,9 +6,6 @@ use std::net::{IpAddr, TcpStream};
 use std::time::Duration;
 
 use crate::settings::Proxy;
-
-/// The most an HTTP proxy's answer, or an HTTP `CONNECT` request, may hold before its end.
-pub const HEAD: usize = 8192;
 
 /// A TCP connection to `place`, `host:port`, through `proxy` if there is one.
 ///
@@ -82,26 +79,9 @@ fn socks5(stream: &mut TcpStream, place: &str, login: Option<&(String, String)>)
 fn https(stream: &mut TcpStream, place: &str, login: Option<&str>) -> io::Result<bool> {
     let auth = login.map_or(String::new(), |login| format!("Proxy-Authorization: Basic {}\r\n", base64(login)));
     stream.write_all(format!("CONNECT {place} HTTP/1.1\r\nHost: {place}\r\n{auth}\r\n").as_bytes())?;
-    let head = head(stream)?;
+    let head = router::socks::head(stream)?;
     let status = head.split(|byte| *byte == b' ').nth(1);
     Ok(head.starts_with(b"HTTP/1.") && status == Some(b"200"))
-}
-
-/// An HTTP head, read a byte at a time up to its blank line so nothing after it is taken.
-///
-/// # Errors
-/// If the stream ends first, or the head is longer than `HEAD`.
-pub fn head(stream: &mut impl Read) -> io::Result<Vec<u8>> {
-    let mut head = Vec::new();
-    let mut byte = [0; 1];
-    while !head.ends_with(b"\r\n\r\n") {
-        if head.len() == HEAD {
-            return Err(ErrorKind::InvalidData.into());
-        }
-        stream.read_exact(&mut byte)?;
-        head.push(byte[0]);
-    }
-    Ok(head)
 }
 
 /// A place's host and port, the port after the last colon; an IPv6 host loses its brackets.

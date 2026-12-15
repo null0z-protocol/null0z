@@ -102,6 +102,22 @@ pub enum Tag {
     Pools,
     /// What an owner tag holds of the move key, which may only move notes to the same owner (protocol 16).
     Move,
+    /// Where a service's descriptor is kept for a period: its address name, the period and the replica
+    /// (`docs/network.md` section 9).
+    Index,
+    /// A directory's place on a period's ring: its relay name and the period's seed.
+    Ring,
+    /// The key a service's descriptor is sealed under: its address name, the period and the revision.
+    Descriptor,
+    /// What a service signs: the network and its descriptor.
+    Service,
+    /// The seed of the wallet a relay passes payments with, from the relay's identity seed: one secret to keep.
+    Float,
+    /// The name a revoked relay's bond is moved to, from the bond's outpoint: no lasting key hashes to it.
+    Revoked,
+    /// A sealed descriptor's work stamp, which a directory ranks it by: the stamp and the sealed bytes, its index
+    /// among them.
+    Publish,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -364,6 +380,13 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Cell     => b"cell",
         Tag::Pools    => b"pools",
         Tag::Move     => b"move",
+        Tag::Index    => b"index",
+        Tag::Ring     => b"ring",
+        Tag::Descriptor => b"descriptor",
+        Tag::Service  => b"service",
+        Tag::Float    => b"float",
+        Tag::Revoked  => b"revoked",
+        Tag::Publish  => b"publish",
     }
 }
 

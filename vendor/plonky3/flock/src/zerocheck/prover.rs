@@ -44,6 +44,16 @@ struct Folded {
     pending: Vec<Poly320>,
 }
 
+/// The tables are folds of the witness's products.
+impl Drop for Folded {
+    fn drop(&mut self) {
+        for (t, nxt) in self.t.iter_mut().zip(&mut self.nxt) {
+            t.wipe();
+            p3_util::wipe(nxt);
+        }
+    }
+}
+
 /// The multilinear rounds' prover, stepped one round at a time.
 struct RoundProver<'a> {
     /// The packed bits.

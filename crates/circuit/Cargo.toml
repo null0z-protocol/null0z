@@ -8,6 +8,11 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The privacy tests' record of when cells pass (`trace`), and NLZ Router's switch that turns its padding off: for a
+# test network of one's own, never in a release or a server's build (audit #157).
+privacy-tests = []
+
 [dependencies]
 aes = "=0.9.4" # AES-256, the stream of a cell's layer; already under aes-gcm
 ctr = "=0.10.1" # its counter mode; already under aes-gcm

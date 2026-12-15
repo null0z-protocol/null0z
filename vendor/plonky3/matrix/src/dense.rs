@@ -41,12 +41,19 @@ pub type RowMajorMatrixCow<'a, T> = DenseMatrix<T, Cow<'a, [T]>>;
 
 pub trait DenseStorage<T>: Borrow<[T]> + Send + Sync {
     fn to_vec(self) -> Vec<T>;
+
+    /// Overwrite owned storage with zeros, leaving it empty; borrowed storage is its owner's to wipe.
+    fn wipe(&mut self) {}
 }
 
 // Cow doesn't impl IntoOwned so we can't blanket it
 impl<T: Clone + Send + Sync> DenseStorage<T> for Vec<T> {
     fn to_vec(self) -> Self {
         self
+    }
+
+    fn wipe(&mut self) {
+        p3_util::wipe(self);
     }
 }
 
@@ -495,6 +502,10 @@ impl<T: Clone + Send + Sync, S: DenseStorage<T>> Matrix<T> for DenseMatrix<T, S>
     #[inline]
     fn width(&self) -> usize {
         self.width
+    }
+
+    fn wipe(&mut self) {
+        self.values.wipe();
     }
 
     #[inline]

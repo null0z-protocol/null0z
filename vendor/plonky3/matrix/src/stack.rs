@@ -214,6 +214,11 @@ impl<T: Send + Sync + Clone, Left: Matrix<T>, Right: Matrix<T>> Matrix<T>
         self.left.width() + self.right.width()
     }
 
+    fn wipe(&mut self) {
+        self.left.wipe();
+        self.right.wipe();
+    }
+
     fn height(&self) -> usize {
         // A checked read passes any row below this height to both matrices.
         //

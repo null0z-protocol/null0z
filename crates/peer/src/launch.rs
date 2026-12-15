@@ -1,4 +1,4 @@
-//! The launch guards (`docs/network.md`, section 15): until `END` a client's first hop is drawn from this list
+//! The launch guards (`docs/network.md`, section 14): until `END` a client's first hop is drawn from this list
 //! alone, an operator evenly and then one of its relays, and if none of those answers the client stops rather than
 //! try another relay. The list is compiled into the release, so the release's signatures under ML-DSA-87 and
 //! SLH-DSA stand behind it. The public test network's holds the project's servers; other builds hold none, and

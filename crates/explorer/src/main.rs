@@ -62,6 +62,7 @@ struct Bond {
     channel: bool,
     spent: u64,
     term: u64,
+    posted: u64,
 }
 
 /// Asks the node at `node` for its chain after `known`, for as long as the link holds, and writes each block
@@ -166,15 +167,18 @@ fn relays(
 ) -> (Relays, u64) {
     let height = block.header.height;
     let held = bonds.iter().filter(|bond| bond.spent == 0 && bond.until > height);
-    let outputs = held.clone().map(|b| ((b.at, b.name, b.until, b.owner, b.term), b.value));
+    let outputs = held.clone().map(|b| ((b.at, b.name, b.until, b.owner, b.term, b.posted), b.value, !b.channel));
     let registered = coinbase::registered(height, outputs);
     // A proved wrong's pay taken back joins the pool with the block's share (`state` checks it).
-    let share = money::relay_share(height) + block.wrongs.iter().map(|wrong| wrong.taken).sum::<u64>();
-    let paid = coinbase::bonds(height, &registered);
-    let names: Vec<_> = paid.iter().map(|bond| bond.1).collect();
+    // Checked: the node's block holds these, but a reader that panics on one stops (audit #177).
+    let taken = block.wrongs.iter().try_fold(0u64, |sum, wrong| sum.checked_add(wrong.taken));
+    let share = taken.and_then(|taken| money::relay_share(height).checked_add(taken)).unwrap_or(u64::MAX);
+    let names: Vec<_> = registered.iter().map(|(relay, _)| relay.1).collect();
     checks.take(height, &block.header.id(), &names, &block.reports); // the node checked them
-    let (made, after) = coinbase::relay_pay(height, pool + share, *bond, &paid, checks);
-    *bond = coinbase::next_bond(height, *bond, &paid);
+    checks.hold(height, &registered);
+    let paid = coinbase::bonds(height, &registered, checks);
+    let (made, after) = coinbase::relay_pay(height, pool.saturating_add(share), *bond, &paid, checks);
+    let in_force = std::mem::replace(bond, coinbase::next_bond(height, *bond, &paid));
     let stakes = registered
         .iter()
         .map(|relay| {
@@ -196,14 +200,15 @@ fn relays(
                 tx.t_outputs.get(usize::from(relay.bond)).map_or(0, |out| out.value),
             );
             let (until, name, owner, channel) = (relay.until, relay.name, relay.owner, relay.receiver.is_some());
-            // Split off a bond it spends, it keeps that bond's term, as the state reckons it.
+            // Split off a bond it spends, it keeps that bond's term and what it had to post, as the state reckons it.
             let split = bonds.iter().find(|bond| {
                 bond.spent == height
                     && tx.t_inputs.iter().any(|input| (input.tx, input.index) == bond.at)
                     && (bond.name, bond.until) == (name, until)
             });
-            let term = split.map_or(until.saturating_sub(height), |bond| bond.term);
-            bonds.push(Bond { height, at, until, name, owner, value, channel, spent: 0, term });
+            let (term, posted) =
+                split.map_or((until.saturating_sub(height), in_force), |bond| (bond.term, bond.posted));
+            bonds.push(Bond { height, at, until, name, owner, value, channel, spent: 0, term, posted });
         }
         coins.extend((0u32..).zip(&tx.t_outputs).map(|(index, out)| ((tx.id(), index), out.value, out.t_addr)));
     }
@@ -363,9 +368,10 @@ fn keep(to: &Path, known: &[End], bonds: &[Bond]) -> io::Result<()> {
         lines
     });
     let relays = bonds.iter().fold(String::new(), |mut lines, bond| {
-        let Bond { height, at: (tx, index), until, name, owner, value, channel, spent, term } = bond;
+        let Bond { height, at: (tx, index), until, name, owner, value, channel, spent, term, posted } = bond;
         let (tx, name, owner, channel) = (hex(tx), hex(name), hex(owner), u8::from(*channel));
-        let _ = writeln!(lines, "{height} {tx} {index} {until} {name} {owner} {value} {channel} {spent} {term}");
+        let _ =
+            writeln!(lines, "{height} {tx} {index} {until} {name} {owner} {value} {channel} {spent} {term} {posted}");
         lines
     });
     std::fs::write(to.join("relays.new"), relays)?;
@@ -385,7 +391,7 @@ fn kept(to: &Path) -> (Vec<End>, Vec<Bond>) {
         _ => None,
     };
     let bond = |line: &str| match line.split(' ').collect::<Vec<_>>()[..] {
-        [height, tx, index, until, name, owner, value, channel, spent, term] => Some(Bond {
+        [height, tx, index, until, name, owner, value, channel, spent, term, posted] => Some(Bond {
             height: height.parse().ok()?,
             at: (bytes(tx)?.try_into().ok()?, index.parse().ok()?),
             until: until.parse().ok()?,
@@ -395,6 +401,7 @@ fn kept(to: &Path) -> (Vec<End>, Vec<Bond>) {
             channel: channel == "1",
             spent: spent.parse().ok()?,
             term: term.parse().ok()?,
+            posted: posted.parse().ok()?,
         }),
         _ => None,
     };
@@ -445,6 +452,7 @@ mod tests {
             channel: true,
             spent: 7,
             term: 400,
+            posted: 20,
         }];
         keep(&to, &known, &bonds).unwrap();
         assert_eq!(kept(&to), (known, bonds));

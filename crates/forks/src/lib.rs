@@ -16,8 +16,9 @@
 //! older block is still its header's without them (`Block::light`): a wallet can read it and a node can put it
 //! back on its chain, but only an archive node can hand it to a node that must check it.
 //!
-//! How far back a chain may branch off is not a rule: the most work wins at any depth. An archive node follows
-//! such a chain by applying its blocks again from the first. A pruned node no longer has them, so it answers
+//! How far back a chain may branch off is not a rule of the chain, but no node takes by itself one that leaves
+//! its own more than `DEEPEST` blocks back; below that the most work wins. An archive node follows such a chain by
+//! applying its blocks again from the first. A pruned node no longer has them, so it answers
 //! `Refused::Deep`, which tells the peer-to-peer code to fetch the chain again from an archive node.
 //!
 //! Not here yet: that fetching; a database for the state, which is held in memory and written whole. A block
@@ -40,6 +41,12 @@ pub const KEEP: usize = if cfg!(test) { 12 } else { 2_016 };
 /// Blocks between snapshots: about a day.
 const EVERY: u64 = if cfg!(test) { 5 } else { 288 };
 
+/// How far below its tip a chain may branch off and this node still take it by itself when it has more work: a day
+/// of blocks. A longer private chain is how a miner with most of the work rewrites history (`docs/difficulty.md`,
+/// #148); a node that refuses it keeps its own, and its operator, who sees the other chain's tip, decides.
+/// Provisional (release 9).
+pub const DEEPEST: u64 = if cfg!(test) { 40 } else { 288 };
+
 /// Why a block was not taken.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -49,8 +56,9 @@ pub enum Refused {
     Header,
     /// Its proof of work does not meet its difficulty.
     Work,
-    /// It branches off below the blocks this pruned node still has. Not a verdict on the block: if peers show
-    /// that chain to have the most work, the node must fetch it from the first block and check it.
+    /// It branches off below the blocks this pruned node still has, or more than `DEEPEST` below its tip. Not a
+    /// verdict on the block: if peers show that chain to have the most work, the node must fetch it from the first
+    /// block and check it, or its operator choose it.
     Deep,
     /// Its chain had the most work, but one of the chain's blocks broke this rule. That block and those built on it
     /// in this chain are forgotten.
@@ -441,6 +449,9 @@ impl Forks {
         if total <= self.active.last().map_or(0, |id| self.blocks[id].total) {
             return Ok(false);
         }
+        if self.leaves(&id) && !self.outweighs(total) {
+            return Err(Refused::Deep);
+        }
         self.switch(id, now, proof_ok)?;
         self.undos.drain(..self.undos.len().saturating_sub(KEEP));
         Ok(true)
@@ -451,6 +462,27 @@ impl Forks {
     #[must_use]
     pub fn deep(&self, end: &End) -> bool {
         !self.archive && end.height < self.floor()
+    }
+
+    /// Whether a chain that goes on from `end` leaves the active one more than `DEEPEST` blocks below its end.
+    #[must_use]
+    pub fn far(&self, end: &End) -> bool {
+        end.height.saturating_add(DEEPEST) < self.state.height()
+    }
+
+    /// Whether a chain of `total` work is taken though it leaves the active one more than `DEEPEST` back: it has
+    /// twice the active chain's work from the first block. A miner with most of the work cannot double a chain's
+    /// whole work in a private one; a node that was first shown a cheap chain of `DEEPEST` blocks leaves it for
+    /// the real one (audit #150).
+    #[must_use]
+    pub fn outweighs(&self, total: u128) -> bool {
+        total / 2 >= self.active.last().map_or(0, |id| self.blocks[id].total)
+    }
+
+    /// Whether the chain ending in `tip` leaves the active one more than `DEEPEST` blocks below its end.
+    fn leaves(&self, tip: &Digest) -> bool {
+        let Some(below) = self.state.height().checked_sub(DEEPEST) else { return false };
+        usize::try_from(below).ok().and_then(|at| self.active.get(at)) != Some(&self.ancestor(tip, below))
     }
 
     /// The lowest height a node still holds blocks and undo data for.
@@ -1187,6 +1219,44 @@ mod tests {
         drop(all);
         assert!(*Forks::open(&archive, true, |_| true).unwrap().state() == heavier);
         fs::remove_dir_all(&dir).unwrap();
+        fs::remove_dir_all(&archive).unwrap();
+    }
+
+    #[test]
+    fn a_node_first_shown_a_cheap_chain_leaves_it_for_one_of_twice_the_work() {
+        let archive = dir("cheap");
+        let mut all = Forks::open(&archive, true, |_| true).unwrap();
+        let (mut cheap, mut real, deepest) = (State::default(), State::default(), usize::try_from(DEEPEST).unwrap());
+        for b in mine(&mut cheap, deepest + 2, 0) {
+            let _ = add(&mut all, &b);
+        }
+        assert!(*all.state() == cheap);
+        let mut refused = false;
+        for b in mine(&mut real, 3 * (deepest + 2), 1) {
+            refused |= add(&mut all, &b) == Err(Refused::Deep);
+        }
+        assert!(refused, "not at a little more work");
+        assert!(*all.state() == real, "at twice the work the node is on the real chain");
+        fs::remove_dir_all(&archive).unwrap();
+    }
+
+    #[test]
+    fn no_node_takes_by_itself_a_chain_that_leaves_its_own_more_than_a_day_back() {
+        let archive = dir("deepest");
+        let mut all = Forks::open(&archive, true, |_| true).unwrap();
+        let mut ours = State::default();
+        for b in mine(&mut ours, 3, 0) {
+            let _ = add(&mut all, &b);
+        }
+        let (mut theirs, deepest) = (ours.clone(), usize::try_from(DEEPEST).unwrap());
+        for b in mine(&mut ours, deepest + 1, 0) {
+            assert_eq!(add(&mut all, &b), Ok(true));
+        }
+        let mut refused = false;
+        for b in mine(&mut theirs, deepest + 4, 1) {
+            refused |= add(&mut all, &b) == Err(Refused::Deep);
+        }
+        assert!(refused && *all.state() == ours, "heavier, but it branches off more than DEEPEST back");
         fs::remove_dir_all(&archive).unwrap();
     }
 }

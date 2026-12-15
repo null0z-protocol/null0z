@@ -123,6 +123,35 @@ block can gain so is 2^(-600/3600), a ninth of the difficulty, once, and only af
 relative to the parent undoes a time set wrong at the next block, whose gap is shorter by as much (tested in
 `chain`).
 
+## A private miner's block times (audit #148, 2026-12-14)
+
+A chain cannot tell a private miner's blocks stamped one second apart from a real rise in hash rate. Its blocks
+run behind the schedule, so each is 2^(1/36) harder than the last for as long as it likes: the same hashes on
+average, bet on fewer and heavier blocks. The spread of its work tends to sqrt(ln 2 / (2 x 36)) = 0.098 of its
+mean and does not shrink with time, where honest work's does. Neither the fall within a wait nor the future
+limit is used: without the fall the figure is the same, and a floor of half the parent's difficulty changes
+nothing (the timestamp simulations: continuous time, 20,000 to 40,000
+runs).
+
+| Attacker's share | Ahead after 24 h | 48 h | 96 h | 192 h |
+|---|---|---|---|---|
+| 0.35 or less | none seen | none seen | none seen | none seen |
+| 0.40 | 0.2% | 0.05% | | none in 20,000 |
+| 0.45 | 7.5% (1.5% stamping as it goes) | 5.0% (0.04%) | 3.3% | 2.7% |
+
+Only a longer half-life narrows the spread, as its square root, at the cost of recovery (`half_life.py`, E17):
+
+| Half-life | 0.45 ahead at 24 / 48 / 192 h | No wait helps above | Recovery after 10× / 100× / 1,000× leaves | A day's mean block time, 5-95% |
+|---|---|---|---|---|
+| 36 targets (3 h, kept) | 8.0 / 4.8 / 3.0% | about 0.43 | 10 / 20 / 30 h | 286-315 s |
+| 72 targets (6 h) | 5.7 / 2.2 / 0.5% | about 0.45 | 20 / 40 / 60 h | 280-324 s |
+| 144 targets (12 h) | 5.1 / 1.3 / 0.0% | about 0.47 | 40 / 80 / 120 h | 270-336 s |
+
+Recovery is the half-life times log2(m + 1), set by the schedule term. Kept at 36 (provisional, the Planner on the
+Economist's figures): 72 lifts the limit from 0.43 to 0.45 of the work and narrows the hopper's gain (7.3% against
+9.5%, above), but doubles every recovery, and merge-mined work joins and leaves in large steps. The defence is the
+receiver's: `docs/exchanges.md` counts confirmations against these figures.
+
 ## Baseline miners
 
 No rule makes the first block after a 1,000-fold miner leaves come in minutes: some hash rate that does not leave

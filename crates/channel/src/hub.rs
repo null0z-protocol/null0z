@@ -336,6 +336,11 @@ impl Hub {
         if self.passing.contains_key(&held.lock) || running.len() >= MOST || from_it >= MOST / 2 {
             return Err(Refused::Busy);
         }
+        // One lock, one hold in a word: with an older hold under the same lock beside it, one that ran out, the
+        // hub took the new one for run out too, forgot it and was not paid for what it passed on (audit #184).
+        if payment.held.iter().filter(|other| other.lock == held.lock).count() > 1 {
+            return Err(Refused::Payment);
+        }
         let ends = held.height.checked_sub(MARGIN).filter(|ends| *ends >= height.saturating_add(LEAST));
         let Some(ends) = ends.filter(|ends| held.height < paying.channel.height && *ends < paid.channel.height) else {
             return Err(Refused::Height);
@@ -367,8 +372,8 @@ impl Hub {
     /// their payers. Returns the channels of each, the paying one first.
     pub fn expire(&mut self, height: u64) -> Vec<(Id, Id)> {
         let runs = |from: &Id, key: &[u8; 32]| {
-            let held = self.ins.get(from).and_then(|side| side.held().iter().find(|held| held.lock == *key));
-            held.is_some_and(|held| held.height > height)
+            let held = self.ins.get(from).map_or(&[][..], Side::held);
+            held.iter().any(|held| held.lock == *key && held.height > height)
         };
         let over: Vec<[u8; 32]> =
             self.passing.iter().filter(|(key, (from, _))| !runs(from, key)).map(|(key, _)| *key).collect();
@@ -683,6 +688,18 @@ mod tests {
         assert!(hub.passing.is_empty() && hub.ins[&from].last.is_none() && hub.outs[&to].last.is_none());
         let good = good(&hub);
         assert!(refused(&mut hub, good).is_none());
+    }
+
+    #[test]
+    fn audit_184_a_second_hold_under_a_lock_that_ran_out_is_not_passed_on() {
+        let (mut hub, [alice, own, _], [from, to]) = hub();
+        let first = held(51_000, HEIGHT + HOLD, 7);
+        hub.pass((from, to), word(&hub, &alice, from, 0, &[first]), HEIGHT, &own, [2; 32]).unwrap();
+        let later = HEIGHT + HOLD;
+        assert_eq!(hub.expire(later), vec![(from, to)], "nobody showed the secret");
+        let both = word(&hub, &alice, from, 0, &[first, held(400_000, later + HOLD, 7)]);
+        assert_eq!(hub.pass((from, to), both, later, &own, [2; 32]).err(), Some(Refused::Payment));
+        assert!(hub.passing.is_empty());
     }
 
     #[test]

@@ -28,7 +28,7 @@ pub use checks::Checks;
 /// which anyone can spend from. Before any network whose coins have value it is replaced by the treasury's real
 /// address, in hex.
 pub const TREASURY: keys::TAddr =
-    unhex(b"4b4e5236f821c0a23092328030738a6fb5c63b2b1b79121391d4bd09402c959601ada8aa136fd52149c2f9b0b62ca1ff");
+    unhex(b"091f6ba0770e5225ce5a3f76b1565fcf360523f0022c7023def55f441136a2890558a1855db4759544ea5be3f80fa2bf");
 
 /// [`keys::T_ADDR`] bytes from twice as many hex characters.
 const fn unhex(hex: &[u8; 2 * keys::T_ADDR]) -> keys::TAddr {
@@ -157,29 +157,50 @@ pub fn valid(coinbase: &Coinbase, fees: u64) -> bool {
 }
 
 /// An output registered for a relay, a bond or a channel its hub opened: where it is, the relay's name, the height
-/// its term ends, the address it comes back to, and the term chosen when its bond was posted, in blocks.
-pub type Registration = ((Digest, u32), [u8; 32], u64, TAddr, u64);
+/// its term ends, the address it comes back to, the term chosen when its bond was posted, in blocks, and the bond
+/// its registration had to post.
+pub type Registration = ((Digest, u32), [u8; 32], u64, TAddr, u64, u64);
 
-/// The relays registered at `height` among `outputs`, each with the coins its outputs hold. A relay starts from a
-/// whole bond, the period's bond in one output (`state`), and stays registered while its outputs whose terms run,
-/// the bond and its hub's channels alike, hold at least half the floor (`KEPT`); its pay and its count in the bond's
-/// controller follow what they hold. Each relay is given once, in order of name, by the output whose term ends last
-/// (the first by place of those), which its pay is reckoned from.
+/// The relays registered at `height` among `outputs`, the registry's unspent outputs, each with its coins and
+/// whether they are at its bond's own address ([`home`]) and not in a channel. A relay starts from a whole bond, the
+/// period's bond in one output (`state`), and stays registered while what it counts is at least half of what its
+/// registration had to post ([`kept`]). It counts every output the registry holds for its name: those at its bond's
+/// address and the channels split off them, whole while they are open, for a bond is the relay's in its entirety
+/// when its channels use it (the owner's decision, release 9). A channel a payer opened to the relay, a hold's locked
+/// output and whatever a close pays elsewhere than the bond's address are no output of the registry, and a channel
+/// stops counting at its close, though the relay may hold its receiver's key and close it when it likes (audits
+/// #126, #149). Its pay and its count in the bond's controller follow the least it counted in the period
+/// (`Checks::hold`, [`bonds`]).
+/// Each relay is given once, in order of name, by the output at its bond's address whose term ends last (the first
+/// by place of those), which its pay is reckoned from, with what it counts.
 #[must_use]
-pub fn registered(height: u64, outputs: impl IntoIterator<Item = (Registration, u64)>) -> Vec<(Registration, u64)> {
-    let mut names: std::collections::BTreeMap<[u8; 32], (u64, Registration)> = std::collections::BTreeMap::new();
-    for (output, value) in outputs.into_iter().filter(|((_, _, until, ..), _)| *until > height) {
-        let (total, first) = names.entry(output.1).or_insert((0, output));
-        *total = total.saturating_add(value);
-        if (output.2, std::cmp::Reverse(output.0)) > (first.2, std::cmp::Reverse(first.0)) {
-            *first = output;
+pub fn registered(
+    height: u64,
+    outputs: impl IntoIterator<Item = (Registration, u64, bool)>,
+) -> Vec<(Registration, u64)> {
+    let mut names: std::collections::BTreeMap<[u8; 32], (u64, Registration, bool)> = std::collections::BTreeMap::new();
+    for (output, value, bonded) in outputs.into_iter().filter(|((_, _, until, ..), ..)| *until > height) {
+        let (counted, first, first_bonded) = names.entry(output.1).or_insert((0, output, bonded));
+        *counted = counted.saturating_add(value);
+        let later = (output.2, std::cmp::Reverse(output.0)) > (first.2, std::cmp::Reverse(first.0));
+        if (bonded, later) > (*first_bonded, false) || bonded == *first_bonded && later {
+            (*first, *first_bonded) = (output, bonded);
         }
     }
-    names.into_values().filter(|(total, _)| *total >= KEPT).map(|(total, first)| (first, total)).collect()
+    names
+        .into_values()
+        .filter(|(counted, first, _)| *counted >= kept(first.5))
+        .map(|(counted, first, _)| (first, counted))
+        .collect()
 }
 
-/// The least a relay's outputs hold together for it to stay registered: half the bond's floor (provisional).
-pub const KEPT: u64 = money::BOND / 2;
+/// The least a relay counts ([`registered`]) to stay registered, where its registration had to post `posted`: half
+/// of it, so the bond is held for the term and not lent for a block (audit #149). Set when the relay registers and
+/// when it renews, and moved by nothing else: a bond raised in place or a floor that rose keeps it.
+#[must_use]
+pub const fn kept(posted: u64) -> u64 {
+    posted / 2
+}
 
 /// The address of the bond of the relay `name` under `owner` and the term ending at `until`, which the owner alone
 /// opens, from the term's end, or before it to split a channel off, raise the bond or renew it (`state`). Coins
@@ -190,11 +211,34 @@ pub fn home(name: &[u8; 32], until: u64, owner: &TAddr) -> TAddr {
     keys::t_shared(owner, &keys::relay_receiver(name), until)
 }
 
+/// Whether `relay`, the registration of a transaction that spends the bond `from` (its name, term's end and owner)
+/// before its term, carries that bond on: under the same owner, as a bond and not a channel, its term ending no
+/// sooner (`state`). Under the same name it is a renewal. Under another it is a rekey (`docs/network.md`, section 19):
+/// the old name is registered no longer from the next block, with its channels, and the new one keeps what the bond
+/// had to post while its term starts again. The spend is the bond owner's alone, ML-DSA-87 and SLH-DSA both, and the
+/// outpoint it spends cannot be spent again, so the relay's own key never suffices and no rekey is replayed. To
+/// [`revoked`] it is a revocation. A relay's pay and tally go by name: what the old name earned in the period follows
+/// the rules as they are, and the new name earns from its registration (provisional).
+#[must_use]
+pub fn carries((_, until, owner): ([u8; 32], u64, TAddr), relay: &tx::Relay) -> bool {
+    relay.receiver.is_none() && relay.owner == owner && relay.until >= until
+}
+
+/// The name a revocation moves the bond at `outpoint` to (`docs/network.md`, section 19): no lasting key hashes to it
+/// (`keys::node_name`), so no node signs a notice or a report for it, and its coins stay a bond at that name's
+/// address ([`home`]) to the term's end. Its owner may move it again to a real name.
+#[must_use]
+pub fn revoked(outpoint: &(Digest, u32)) -> [u8; 32] {
+    // The network's name too, so the name a revocation on one network gives is no name on another.
+    let digest = hash(Tag::Revoked, &[tx::NETWORK, &outpoint.0, &outpoint.1.to_le_bytes()]);
+    std::array::from_fn(|i| digest[i])
+}
+
 /// A transparent coin no transaction made, as an input names it and as it is.
 pub type Made = ((Digest, u32), TOutput);
 
 /// The relays' pay at block `height` out of `pool`, the coins set aside for them, with `bond` the bond of the period
-/// (spec: "How a relay is paid"; protocol 15, `design/relay-pool.md`, "Decided: the launch year's pay"). At the end
+/// (spec: "How a relay is paid"; protocol 15). At the end
 /// of each period (`money::WEEK`) relay `j`, of weight `w` and bond `b`, is paid the larger of:
 /// - approved, `Y w min(b, B) k`, `Y` the yield (`money::YIELD`) and `k` scaling the total down to the payout `ρ Q`
 ///   (`money::payout`) where it falls short;
@@ -250,18 +294,21 @@ pub fn next_bond(height: u64, bond: u64, bonds: &[Bond]) -> u64 {
         return money::bond_paused(height);
     }
     let full = |b: u64| u64::try_from(u128::from(b) * 1_000 / u128::from(bond)).unwrap_or(u64::MAX).min(1_000);
-    money::bond_step(bond, bonds.iter().map(|relay| full(relay.4)).sum())
+    money::bond_step(height, bond, bonds.iter().map(|relay| full(relay.4)).sum())
 }
 
 /// A registered relay as its pay names it: its bond, its name, the address it is paid at, its weight in thousandths
-/// ([`weight`]) and the coins its outputs hold.
+/// ([`weight`]) and the least it counted in the period ([`bonds`]).
 pub type Bond = ((Digest, u32), checks::Name, TAddr, u64, u64);
 
-/// The registered relays, each with the coins it holds, as block `height` pays them ([`relay_pay`]).
+/// The relays `registered` as block `height` comes, as it pays them ([`relay_pay`]) and the bond's controller counts
+/// them ([`next_bond`]): each with the least it counted as each block of the period came (`checks`, after
+/// [`Checks::hold`] of the block), not what it counts at the end, so a period's pay is earned on coins held through
+/// it.
 #[must_use]
-pub fn bonds(height: u64, registered: &[(Registration, u64)]) -> Vec<Bond> {
-    let bond = |(relay, value): &(Registration, u64)| {
-        (relay.0, relay.1, pay_at(&relay.1, &relay.3, height), weight(relay.4), *value)
+pub fn bonds(height: u64, registered: &[(Registration, u64)], checks: &Checks) -> Vec<Bond> {
+    let bond = |(relay, _): &(Registration, u64)| {
+        (relay.0, relay.1, pay_at(&relay.1, &relay.3, height), weight(relay.4), checks.least(&relay.1))
     };
     registered.iter().map(bond).collect()
 }

@@ -42,6 +42,7 @@ use super::sponge::{self, Place};
 use crate::Witness;
 use crate::circuit::{Circuit, Part, Port};
 use crate::wiring::Link;
+use zeroize::Zeroize;
 
 /// Levels of the note tree.
 pub const DEPTH: usize = 40;
@@ -119,6 +120,29 @@ pub struct Input {
     pub siblings: Vec<[u64; DIGEST]>,
 }
 
+impl Zeroize for Input {
+    fn zeroize(&mut self) {
+        (
+            self.ml_dsa.zeroize(),
+            self.slh_dsa.zeroize(),
+            self.index.zeroize(),
+        );
+        (
+            self.enroll_cm.zeroize(),
+            self.move_cm.zeroize(),
+            self.nk.zeroize(),
+            self.r.zeroize(),
+        );
+        (
+            self.value.zeroize(),
+            self.rho.zeroize(),
+            self.owner.zeroize(),
+            self.lock.zeroize(),
+        );
+        (self.position.zeroize(), self.siblings.zeroize());
+    }
+}
+
 /// A note made: its value, and the hash of its owner tag, randomness and lock.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Output {
@@ -128,6 +152,16 @@ pub struct Output {
     pub inner2: [u8; 64],
     /// The note's value.
     pub value: u64,
+}
+
+impl Zeroize for Output {
+    fn zeroize(&mut self) {
+        (
+            self.inner.zeroize(),
+            self.inner2.zeroize(),
+            self.value.zeroize(),
+        );
+    }
 }
 
 /// A payment of `N` notes in and `N` out.
@@ -149,6 +183,14 @@ pub struct Payment<const N: usize> {
     pub reveal: [[u64; 4]; 2],
     /// The transaction's `not_before`.
     pub not_before: u64,
+}
+
+/// The notes; the rest is the statement, which is public.
+impl<const N: usize> Zeroize for Payment<N> {
+    fn zeroize(&mut self) {
+        self.inputs.zeroize();
+        self.outputs.zeroize();
+    }
 }
 
 /// The words of a payment that are its statement.
@@ -972,7 +1014,7 @@ fn witness_with<const N: usize>(
     }
     // In the order of the circuit's parts.
     let mut kinds: Vec<Option<Witness>> = kinds.into_iter().map(Some).collect();
-    let ordered: Vec<Witness> = (0..places.at.len())
+    let mut ordered: Vec<Witness> = (0..places.at.len())
         .map(|place| {
             let kind = places
                 .at
@@ -982,5 +1024,8 @@ fn witness_with<const N: usize>(
             kinds[kind].take().expect("each part once")
         })
         .collect();
-    Witness::composite(payment, &ordered)
+    let whole = Witness::composite(payment, &ordered);
+    // Each part is a copy of the whole's words.
+    ordered.iter_mut().for_each(Zeroize::zeroize);
+    whole
 }

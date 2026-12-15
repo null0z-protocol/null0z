@@ -8,6 +8,7 @@ use alloc::vec::Vec;
 
 use p3_binary_field::PackedGf2x64;
 use p3_maybe_rayon::prelude::*;
+use zeroize::Zeroize;
 
 use self::walk::{Lanes, Program};
 use crate::circuit::Circuit;
@@ -33,6 +34,15 @@ pub struct Witness {
     bz: Vec<u64>,
     /// Instances, as a power of two.
     log_instances: usize,
+}
+
+/// A payment's tables are its secrets, bit for bit.
+impl Zeroize for Witness {
+    fn zeroize(&mut self) {
+        [&mut self.z, &mut self.az, &mut self.bz]
+            .into_iter()
+            .for_each(p3_util::wipe);
+    }
 }
 
 impl Witness {

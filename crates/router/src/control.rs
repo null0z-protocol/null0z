@@ -1,4 +1,4 @@
-//! The control port (`docs/network.md`, section 19): the part of Tor's control protocol a program needs to watch
+//! The control port (`docs/network.md`, section 17): the part of Tor's control protocol a program needs to watch
 //! this client and ask it for new circuits, and no more. It listens on this machine alone and takes a command only
 //! after the cookie: 32 bytes from the operating system, fresh each start, in a file its owner alone reads. A web
 //! page can make a browser send a request to 127.0.0.1 too, so a first line that is not one of the commands taken

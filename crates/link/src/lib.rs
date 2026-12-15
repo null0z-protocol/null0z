@@ -27,7 +27,7 @@ use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024PublicKey};
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::time::Duration;
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// The most bytes in one message: a block with its proofs, and the byte that says it is one.
 pub const MOST: usize = tx::BLOCK + tx::PROOFS + 1;
@@ -66,28 +66,49 @@ struct Half {
 /// # Errors
 /// If the stream fails.
 pub fn connect(stream: &mut (impl Read + Write), randomness: [u8; 64]) -> io::Result<(Seal, Open)> {
-    let pair = mlkem1024::generate_key_pair(randomness);
-    stream.write_all(pair.public_key().as_slice())?;
+    // The seed and the private key are wiped on every way out: read later from memory, either opens a recorded
+    // link from its start (audit #129).
+    let randomness = Zeroizing::new(randomness);
+    let (private, public) = mlkem1024::generate_key_pair(*randomness).into_parts();
+    let private = Wiped(private);
+    stream.write_all(public.as_slice())?;
     stream.flush()?;
     let mut sealed = [0; KEM];
     stream.read_exact(&mut sealed)?;
-    let secret = Zeroizing::new(mlkem1024::decapsulate(pair.private_key(), &MlKem1024Ciphertext::from(sealed)));
-    let (ours, theirs) = halves(&secret, pair.public_key().as_slice(), &sealed);
-    Ok((Seal(ours, hash(Tag::Name, &[pair.public_key().as_slice(), &sealed]), false, false), Open(theirs)))
+    let secret = Zeroizing::new(mlkem1024::decapsulate(&private.0, &MlKem1024Ciphertext::from(sealed)));
+    let (ours, theirs) = halves(&secret, public.as_slice(), &sealed);
+    Ok((Seal(ours, hash(Tag::Name, &[public.as_slice(), &sealed]), false, false), Open(theirs)))
 }
+
+/// An ML-KEM private key wiped when dropped: the library's type is not.
+struct Wiped(mlkem1024::MlKem1024PrivateKey);
+
+impl Drop for Wiped {
+    // Not inlined: here the key's own bytes are overwritten through the reference, which a caller that knows the
+    // key is about to go would leave out, wiping only the copy.
+    #[inline(never)]
+    fn drop(&mut self) {
+        let mut bytes: [u8; PRIVATE] = std::mem::take(&mut self.0).into();
+        bytes.zeroize();
+    }
+}
+
+/// The bytes of an ML-KEM-1024 private key.
+const PRIVATE: usize = 3168;
 
 /// Opens a link as the side that was connected to. `randomness` must be fresh and secret.
 ///
 /// # Errors
 /// If the stream fails or the key sent is not an ML-KEM key.
 pub fn accept(stream: &mut (impl Read + Write), randomness: [u8; 32]) -> io::Result<(Seal, Open)> {
+    let randomness = Zeroizing::new(randomness);
     let mut key = [0; KEM];
     stream.read_exact(&mut key)?;
     let public = MlKem1024PublicKey::from(key);
     if !mlkem1024::validate_public_key(&public) {
         return Err(ErrorKind::InvalidData.into());
     }
-    let (sealed, secret) = mlkem1024::encapsulate(&public, randomness);
+    let (sealed, secret) = mlkem1024::encapsulate(&public, *randomness);
     let secret = Zeroizing::new(secret);
     stream.write_all(sealed.as_slice())?;
     stream.flush()?;

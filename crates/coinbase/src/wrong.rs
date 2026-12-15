@@ -1,5 +1,4 @@
-//! A relay's proved wrong (spec: "What a relay can lose"; `design/relay-pool.md`, "Decided: the bond term of half a
-//! year"): two notices its lasting key signed for the same time that say different things. Anyone who sees both can
+//! A relay's proved wrong (spec: "What a relay can lose"): two notices its lasting key signed for the same time that say different things. Anyone who sees both can
 //! put them in a block, and the relay's pay still held (`crate::pay_at`) goes back to the relays' pool, with no
 //! share to whoever showed it, so framing a relay earns nothing. A failed check is never a proved wrong: it is a
 //! checker's word.

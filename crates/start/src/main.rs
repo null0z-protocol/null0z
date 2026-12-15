@@ -1,4 +1,4 @@
-//! The program a person starts (spec: "Wallets", "Network"; design/usability.md, "What the desktop app is"). It is
+//! The program a person starts (spec: "Wallets", "Network"). It is
 //! a wallet first: the first run makes or restores one and seals its words under a passphrase, and every run after
 //! goes straight to the wallet's list. Run a node, off at first, is a choice in that list: a node, or a node that
 //! mines, started beside the wallet with its log in a window of its own.

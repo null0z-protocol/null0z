@@ -17,6 +17,8 @@ workspace = true
 # The public test network: a notice is signed under the network's name, so the client is built for the network
 # whose relays it reads.
 public-test-network = ["tx/public-test-network", "peer/public-test-network"]
+# The privacy tests' trace of cell times and the switch that turns padding off, for a test network of one's own.
+privacy-tests = ["circuit/privacy-tests"]
 
 [dependencies]
 circuit = { version = "0.1.0", path = "../circuit" }

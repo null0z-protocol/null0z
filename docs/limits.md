@@ -1,7 +1,7 @@
 # Limits, trust and claims
 
 What a user of Null0z has to trust, what is still classical, what is not finished, and which claims are settled
-and which are provisional. Written 2026-12-12 against the code at that date; `docs/state.md` has the detail.
+and which are provisional. Written 2026-12-12 against the code at that date.
 
 ## Who holds which keys
 
@@ -101,7 +101,7 @@ spec's 256 and is the owner's to confirm. That figure is:
 
 ## Not finished
 
-From `docs/state.md`, "The whole plan: what is not built", the parts that bear on trust:
+The parts not yet built that bear on trust:
 
 - The nullifier set kept on disk: it is in memory, and full blocks outgrow a 4 GB node in one to two years.
 - The checks behind relay pay; paying a relay privately; circuits that stay up; send-time padding.

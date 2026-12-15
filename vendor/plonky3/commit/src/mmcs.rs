@@ -105,6 +105,10 @@ pub trait Mmcs<T: Send + Sync + Clone>: Clone {
         self.commit(vec![input])
     }
 
+    /// Overwrite with zeros the committed matrices `prover_data` holds, and whatever hides them: a prover's
+    /// rows may be secret. Nothing by default.
+    fn wipe<M: Matrix<T>>(&self, _prover_data: &mut Self::ProverData<M>) {}
+
     /// Commit to one matrix of `dimensions` a closure produces, handing this scheme its rows as they finish.
     ///
     /// The closure calls the sink once per finished row, in blocks of whole rows, from any worker.
@@ -294,6 +298,10 @@ impl<T: Send + Sync + Clone, M: Mmcs<T>> Mmcs<T> for &M {
         inputs: Vec<Mat>,
     ) -> (Self::Commitment, Self::ProverData<Mat>) {
         (**self).commit(inputs)
+    }
+
+    fn wipe<Mat: Matrix<T>>(&self, prover_data: &mut Self::ProverData<Mat>) {
+        (**self).wipe(prover_data);
     }
 
     fn open_batch<Mat: Matrix<T>>(

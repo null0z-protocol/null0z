@@ -62,6 +62,10 @@ where
         self.0.height()
     }
 
+    fn wipe(&mut self) {
+        self.0.wipe();
+    }
+
     fn contiguous_rows(&self, rows: Range<usize>) -> Option<impl Deref<Target = [F]>> {
         let rows = self.0.contiguous_rows(rows)?;
         <EF as BasedVectorSpace<F>>::flatten_slice_to_base(&rows)?;

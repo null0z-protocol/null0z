@@ -96,7 +96,7 @@ where
         }
         VariableOrder::Suffix => {
             // The folding blocks are already rows, so the message is the live evaluations.
-            let unpacked;
+            let mut unpacked = Vec::new();
             let message = match poly {
                 PolyMaybePacked::Scalar(scalar) => scalar.into_slice(),
                 PolyMaybePacked::Packed(packed) => {
@@ -121,12 +121,15 @@ where
                     &unpacked
                 }
             };
-            info_span!("dft", height, width).in_scope(|| {
+            let encoded = info_span!("dft", height, width).in_scope(|| {
                 dft.encode_extension_batch_borrowed(
                     RowMajorMatrixView::new(message, width),
                     log_inv_rate,
                 )
-            })
+            });
+            // The unpacked copy is of a fold of the witness.
+            p3_util::wipe(&mut unpacked);
+            encoded
         }
     };
 

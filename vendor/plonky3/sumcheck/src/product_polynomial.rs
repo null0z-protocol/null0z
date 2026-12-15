@@ -142,6 +142,14 @@ pub struct ProductPolynomial<F: Field, EF: ExtensionField<F>> {
 }
 
 impl<F: Field, EF: ExtensionField<F>> ProductPolynomial<F, EF> {
+    /// Overwrite the evaluations with zeros; the weights are the verifier's.
+    pub(crate) fn wipe(&mut self) {
+        match &mut self.inner {
+            MaybePacked::Packed { evals, .. } => evals.wipe(),
+            MaybePacked::Unpacked { evals, .. } => evals.wipe(),
+        }
+    }
+
     /// Creates a packed pair, switching to scalar storage for a single packing.
     ///
     /// Suffix rounds split adjacent SIMD lanes and compact two packings into one;

@@ -266,6 +266,15 @@ pub struct Table<F: Field> {
 }
 
 impl<F: Field> Table<F> {
+    /// Overwrite the cells with zeros if this is their last holder: a committed witness is secret.
+    pub fn wipe(&mut self) {
+        match Arc::get_mut(&mut self.storage) {
+            Some(TableStorage::Dense(cells)) => cells.wipe(),
+            Some(TableStorage::Boolean { words, .. }) => words.wipe(),
+            None => {}
+        }
+    }
+
     /// Creates a table from a row-major matrix with one polynomial per row.
     ///
     /// # Panics

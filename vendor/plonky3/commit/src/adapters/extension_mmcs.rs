@@ -131,6 +131,10 @@ where
             .commit(inputs.into_iter().map(FlatMatrixView::new).collect())
     }
 
+    fn wipe<M: Matrix<EF>>(&self, prover_data: &mut Self::ProverData<M>) {
+        self.inner.wipe(prover_data);
+    }
+
     fn open_batch<M: Matrix<EF>>(
         &self,
         index: usize,

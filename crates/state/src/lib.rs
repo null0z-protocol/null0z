@@ -17,14 +17,14 @@ pub use coinbase::wrong::Wrong;
 use coinbase::{Checks, Coinbase};
 use hash::{Digest, Tag, hash};
 use keys::TAddr;
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tree::Tree;
 use tx::{Paid, Proved, Tx};
 
 mod saved;
 
-/// Block 0, the same on every node (design/genesis.md): at `chain::GENESIS_TIME` after `chain::GENESIS_PREV`,
+/// Block 0, the same on every node (spec: "Consensus"): at `chain::GENESIS_TIME` after `chain::GENESIS_PREV`,
 /// paying nothing, as the subsidy has it. Its ID is `chain::GENESIS_ID`.
 #[must_use]
 pub fn genesis() -> Block {
@@ -269,9 +269,10 @@ type Wronged = ([u8; 32], u64);
 /// A transparent coin as the state holds it, by where it is.
 type Coin = ((Digest, u32), (u64, TAddr));
 
-/// A registered relay as the state keeps it, under its bond: its name, the height its term ends and the address
-/// its bond comes back to, which its pay goes to.
-pub type Registered = ([u8; 32], u64, TAddr, u64);
+/// A registered relay as the state keeps it, under its bond: its name, the height its term ends, the address its
+/// bond comes back to, which its pay goes to, its term, and the bond its registration had to post
+/// (`coinbase::kept`).
+pub type Registered = ([u8; 32], u64, TAddr, u64, u64);
 
 /// A height, the commitments of the rewards that mature there, and the miners' coins in the open that do.
 type Maturing = (u64, Vec<Digest>, Vec<((Digest, u32), (u64, TAddr))>);
@@ -392,10 +393,20 @@ impl State {
         self.registered().into_iter().map(|((at, name, ..), _)| (at, name))
     }
 
-    /// The relays registered as the next block comes.
+    /// Every relay registered now, once each, with the height it has been registered since without a break
+    /// (`coinbase::Checks::since`). A services' directory ring takes relays registered two periods before the
+    /// period, so no name is ground for a place on it once its seed is known (`docs/network.md` section 9, audit
+    /// #153). A renewal keeps it, for the name is never unregistered; a rekey is a new name, a new place on the ring,
+    /// and starts it; so does a name that fell under what it must keep, for one block or a term.
+    pub fn relays_since(&self) -> impl Iterator<Item = ([u8; 32], u64)> {
+        self.relays().map(|(_, name)| (name, self.checks.since(&name).unwrap_or(self.height)))
+    }
+
+    /// The relays registered as the next block comes, each with what it counts: its bond's coins and its channels'.
     fn registered(&self) -> Vec<(coinbase::Registration, u64)> {
-        let held = |(at, &(name, until, owner, term)): (&(Digest, u32), &Registered)| {
-            Some(((*at, name, until, owner, term), self.unspent.get(at)?.0))
+        let held = |(at, &(name, until, owner, term, posted)): (&(Digest, u32), &Registered)| {
+            let &(value, t_addr) = self.unspent.get(at)?;
+            Some(((*at, name, until, owner, term, posted), value, t_addr == coinbase::home(&name, until, &owner)))
         };
         coinbase::registered(self.height, self.relays.iter().filter_map(held))
     }
@@ -509,7 +520,7 @@ impl State {
             let &(value, t_addr) = self.unspent.get(&(input.tx, input.index)).ok_or(Reject::Unspent)?;
             let at = (input.tx, input.index);
             let bond = self.relays.get(&at).filter(|r| r.1 > self.height && coinbase::home(&r.0, r.1, &r.2) == t_addr);
-            let bond = bond.map(|&(name, until, owner, _)| (name, until, owner));
+            let bond = bond.map(|&(name, until, owner, ..)| (name, until, owner));
             check(bond.is_none() || split.is_none_or(|split| Some(split) == bond), Reject::Relay)?;
             let not_before = bond.map_or(tx.not_before, |r| r.1);
             let before = &tx.t_inputs[..i];
@@ -524,17 +535,15 @@ impl State {
         // A renewal spends the bond into a new one of the same relay and owner whose term ends no sooner, so the
         // relay stands without a gap and the bond is never free before its term ends (the owner's decision,
         // 2026-12-13, protocol 15). Raising a bond in place is a split whose output at the bond's address holds more.
-        let renews = |relay: &tx::Relay| {
-            split.is_some_and(|(name, until, owner)| {
-                relay.receiver.is_none() && (relay.name, relay.owner) == (name, owner) && relay.until >= until
-            })
-        };
+        // A rekey is the same under a new name (`rekeys`).
+        let renews = |relay: &tx::Relay| split.is_some_and(|from| coinbase::carries(from, relay));
+        let rekey = |relay: &tx::Relay| split.is_some_and(|from| rekeys(from, relay));
         if let Some(relay) = &tx.relay {
             let bond = &tx.t_outputs[usize::from(relay.bond)]; // `Tx::decode` checked that it is there
-            let term = relay.until >= self.height.saturating_add(money::TERM) || splits(relay);
-            // Anything but a split posts a whole bond in one output: a relay starts from a whole bond, and its
-            // channels come only out of one (`coinbase::registered`).
-            let whole = splits(relay) || relay.receiver.is_none() && bond.value >= self.bond;
+            let term = relay.until >= self.height.saturating_add(money::TERM) || splits(relay) || rekey(relay);
+            // Anything but a split or a rekey posts a whole bond in one output: a relay starts from a whole bond, and
+            // its channels come only out of one (`coinbase::registered`). A rekey keeps what its bond had to post.
+            let whole = splits(relay) || rekey(relay) || relay.receiver.is_none() && bond.value >= self.bond;
             check(relay.bonds(bond) && term && whole, Reject::Relay)?;
             // A name registered is its owner's while its term runs: a bond posted for it under another owner would
             // be the output whose term ends last, and take the relay's pay (audit #115).
@@ -551,6 +560,7 @@ impl State {
             let kept = (0..).zip(&tx.t_outputs).filter(|(i, out)| out.t_addr == home || Some(*i) == channel);
             let fee = tx.fee.min(16 * tx::fee_floor(tx.outputs.len()));
             check(kept.map(|(_, out)| out.value).sum::<u64>() + fee >= taken, Reject::Relay)?;
+            check(!tx.relay.as_ref().is_some_and(rekey) || self.leaves(tx, &name, &owner), Reject::Relay)?;
         }
         if tx.shielded() {
             check(self.anchored(tx), Reject::Anchor)?;
@@ -568,6 +578,77 @@ impl State {
         Ok(t_in)
     }
 
+    /// Whether `tx`, a rekey of the relay `name` under `owner`, leaves nothing of it registered: it spends every coin at
+    /// the name's bond addresses whose term runs and pays none back to one, or what stayed there would keep the old
+    /// name a relay (`docs/network.md`, section 19).
+    fn leaves(&self, tx: &Tx, name: &[u8; 32], owner: &TAddr) -> bool {
+        let ours = |r: &&Registered| r.0 == *name && r.2 == *owner;
+        let homes: Vec<TAddr> = self.relays.values().filter(ours).map(|r| coinbase::home(&r.0, r.1, &r.2)).collect();
+        let held = |(at, r): &(&(Digest, u32), &Registered)| {
+            ours(r) && r.1 > self.height && self.unspent.get(at).is_some_and(|coin| homes.contains(&coin.1))
+        };
+        let spent = |(at, _): (&(Digest, u32), _)| tx.t_inputs.iter().any(|input| (input.tx, input.index) == *at);
+        self.relays.iter().filter(held).all(spent) && tx.t_outputs.iter().all(|out| !homes.contains(&out.t_addr))
+    }
+
+    /// Registers the output `tx` names for `relay` in a block at `height` that spent the registered outputs `spent`,
+    /// and returns where it is. A registration and a renewal post the bond in force; a split keeps what its bond
+    /// was posted at, and its term; a rekey of the bond `rekeyed` keeps what it was posted at, and its term starts
+    /// again, as a registration's does (`docs/network.md` P2).
+    fn registers(
+        &mut self,
+        tx: &Tx,
+        relay: &tx::Relay,
+        height: u64,
+        spent: &[((Digest, u32), Registered)],
+        rekeyed: Option<&Registered>,
+    ) -> (Digest, u32) {
+        let at = (tx.id(), u32::from(relay.bond));
+        let fresh = |posted| (relay.until.saturating_sub(height), posted);
+        let (term, posted) = match rekeyed {
+            Some(from) => fresh(from.4),
+            None => split_of(tx, relay, spent).unwrap_or_else(|| fresh(self.bond)),
+        };
+        self.relays.insert(at, (relay.name, relay.until, relay.owner, term, posted));
+        at
+    }
+
+    /// Takes the outputs of `txs`, in a block at `height`, into the unspent coins and `t_made`, and into the relays:
+    /// each registration, then what came to a bond's address but `paid`, the relays' pay. `r_spent` is the relays'
+    /// outputs the block spent, `t_spent` the coins it spent, and `r_spent` gains every output of a name a rekey
+    /// ended. Returns the outputs it registered.
+    fn made(
+        &mut self,
+        txs: &[Tx],
+        height: u64,
+        r_spent: &mut Vec<((Digest, u32), Registered)>,
+        t_spent: &[Coin],
+        t_made: &mut Vec<(Digest, u32)>,
+        paid: &[(Digest, u32)],
+    ) -> Vec<(Digest, u32)> {
+        let at_home = |(at, r): &&((Digest, u32), Registered)| {
+            t_spent.iter().any(|(spent, (_, t_addr))| spent == at && *t_addr == coinbase::home(&r.0, r.1, &r.2))
+        };
+        let bonds: Vec<_> = r_spent.iter().filter(at_home).copied().collect();
+        let (mut r_made, mut rekeyed) = (Vec::new(), Vec::new());
+        for tx in txs {
+            let id = tx.id();
+            t_made.extend((0u32..).zip(&tx.t_outputs).map(|(i, _)| (id, i)));
+            if let Some(relay) = &tx.relay {
+                let from = rekeyed_by(tx, relay, &bonds);
+                r_made.push(self.registers(tx, relay, height, r_spent, from));
+                rekeyed.extend(from.copied());
+            }
+            self.unspent.extend((0u32..).zip(&tx.t_outputs).map(|(i, out)| ((id, i), (out.value, out.t_addr))));
+        }
+        // A rekeyed name ends with its channels: one closing back to its bond's address would register it again.
+        let ended = |r: &Registered| rekeyed.iter().any(|from: &Registered| (from.0, from.2) == (r.0, r.2));
+        r_spent.extend(self.relays.extract_if(|at, r| ended(r) && !r_made.contains(at)));
+        let live: Vec<_> = r_spent.iter().filter(|(_, r)| !ended(r)).copied().collect();
+        r_made.extend(self.homed(t_made.iter().filter(|at| !paid.contains(at)), &live));
+        r_made
+    }
+
     /// Registers each of `made` that came to a bond's address with that bond (`coinbase::home`), a bond spent in
     /// the same block too: raised in place, its address holds it again. Returns those it registered.
     fn homed<'a>(
@@ -575,8 +656,13 @@ impl State {
         made: impl Iterator<Item = &'a (Digest, u32)>,
         spent: &[((Digest, u32), Registered)],
     ) -> Vec<(Digest, u32)> {
-        let bonds = spent.iter().map(|(_, r)| r).chain(self.relays.values());
-        let homes: HashMap<TAddr, Registered> = bonds.map(|r| (coinbase::home(&r.0, r.1, &r.2), *r)).collect();
+        // One address may hold bonds registered at different heights, each with its own term and posted: the coin
+        // carries the strictest (`strictest`), the same on every node whatever order its tables give them in.
+        let mut homes: HashMap<TAddr, Registered> = HashMap::new();
+        for r in spent.iter().map(|(_, r)| r).chain(self.relays.values()) {
+            let held = homes.entry(coinbase::home(&r.0, r.1, &r.2)).or_insert(*r);
+            *held = strictest(*held, *r);
+        }
         let mut registered = Vec::new();
         for at in made {
             let bond = self.unspent.get(at).and_then(|(_, t_addr)| homes.get(t_addr));
@@ -748,7 +834,8 @@ impl State {
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
-        let (newest, mut spent, mut t_spent) = (money::pool_at(h.height), HashSet::new(), HashSet::new());
+        // The coins spent in one order on every node: what a registered output carries is read from them.
+        let (newest, mut spent, mut t_spent) = (money::pool_at(h.height), HashSet::new(), BTreeSet::new());
         let mut pools = self.pools_with(newest);
         // In a merged block a shielded transaction with its proof's hash where the proof was is the merge's; one
         // with a proof of its own is checked by it. Both once every cheaper rule has held.
@@ -765,8 +852,8 @@ impl State {
                 paid_in(&mut pools, tx, t_in, newest)?;
             }
         }
-        // The relays registered as the block comes: what it sets aside for them, and whom a period's end pays.
-        let bonds = coinbase::bonds(h.height, &self.registered());
+        // The relays registered as the block comes: whom a period's end pays.
+        let registered = self.registered();
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;
         check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees), Reject::Coinbase)?;
         // The rewards' notes count in the pool they are mined in from now; those in the open are transparent coins.
@@ -779,18 +866,20 @@ impl State {
         // (audit #14).
         check(!merged || proof_ok(Proved::Merge(&shielded, &block.merge)), Reject::Proof)?;
         check(all_hold(&own, &proof_ok), Reject::Proof)?;
-        let (mut checks, names): (_, Vec<_>) = (self.checks.clone(), bonds.iter().map(|bond| bond.1).collect());
+        let (mut checks, names): (_, Vec<_>) = (self.checks.clone(), registered.iter().map(|(r, _)| r.1).collect());
         check(checks.take(h.height, &h.id(), &names, &block.reports), Reject::Report)?;
+        // Pay follows the least each relay counted through the period, this block's coming the last of it.
+        checks.hold(h.height, &registered);
+        let bonds = coinbase::bonds(h.height, &registered, &checks);
         let taken = self.taken(block)?;
 
         let matured = self.maturing.pop_front_if(|(at, ..)| *at == h.height);
         self.maturing.push_back(maturing(&block.coinbase));
         self.spent.extend(&spent);
-        let r_spent: Vec<_> = t_spent.iter().filter_map(|at| Some((*at, self.relays.remove(at)?))).collect();
+        let mut r_spent: Vec<_> = t_spent.iter().filter_map(|at| Some((*at, self.relays.remove(at)?))).collect();
         let mut h_spent: Vec<_> = t_spent.iter().filter_map(|at| Some((*at, self.held.remove(at)?))).collect();
         let mut t_spent: Vec<_> = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
         let wronged = self.forfeit(block, &mut t_spent, &mut h_spent);
-        let mut r_made = Vec::new();
         // The treasury's coin that vests here, which no transaction makes (`coinbase::vested`).
         let mut t_made: Vec<(Digest, u32)> = Vec::new();
         // And miners' rewards in the open that mature here (`coinbase::public`), spendable from the next block.
@@ -809,17 +898,7 @@ impl State {
             self.unspent.insert(at, (coin.value, coin.t_addr));
             self.held.insert(at, (name, h.height + money::HOLD));
         }
-        for tx in &block.txs {
-            let id = tx.id();
-            t_made.extend((0u32..).zip(&tx.t_outputs).map(|(i, _)| (id, i)));
-            if let Some(relay) = &tx.relay {
-                r_made.push((id, u32::from(relay.bond)));
-                let term = term(tx, relay, &r_spent).unwrap_or(relay.until.saturating_sub(h.height));
-                self.relays.insert((id, u32::from(relay.bond)), (relay.name, relay.until, relay.owner, term));
-            }
-            self.unspent.extend((0u32..).zip(&tx.t_outputs).map(|(i, out)| ((id, i), (out.value, out.t_addr))));
-        }
-        r_made.extend(self.homed(t_made.iter().filter(|at| !paid.contains(at)), &r_spent));
+        let r_made = self.made(&block.txs, h.height, &mut r_spent, &t_spent, &mut t_made, &paid);
         let (trees, anchor) = self.planted(grown);
         self.history.push_back((h.time, h.difficulty));
         let past = if self.history.len() > chain::MEDIAN_OF { self.history.pop_front() } else { None };
@@ -889,13 +968,34 @@ fn one_owner(txs: &[Tx]) -> bool {
     txs.iter().filter_map(|tx| tx.relay.as_ref()).all(|r| *owners.entry(r.name).or_insert(r.owner) == r.owner)
 }
 
-/// The term of the bond `tx` registers for `relay`, when it is split off one it spends, a hub's channel or a bond
-/// raised in place: that bond's, so its weight does not shorten as the term runs.
-fn term(tx: &Tx, relay: &tx::Relay, spent: &[((Digest, u32), Registered)]) -> Option<u64> {
+/// Whether `relay` rekeys the bond `from` (its name, term's end and owner): carries it on under a new name
+/// (`coinbase::carries`), so the old one is registered no longer from the next block.
+fn rekeys(from: ([u8; 32], u64, TAddr), relay: &tx::Relay) -> bool {
+    coinbase::carries(from, relay) && relay.name != from.0
+}
+
+/// The bond among `bonds`, bonds `tx` spends at their own addresses, that `tx` rekeys for `relay`, if it rekeys one.
+fn rekeyed_by<'a>(tx: &Tx, relay: &tx::Relay, bonds: &'a [((Digest, u32), Registered)]) -> Option<&'a Registered> {
+    let spends = |at: &(Digest, u32)| tx.t_inputs.iter().any(|input| (input.tx, input.index) == *at);
+    let rekeyed = bonds.iter().filter(|(at, r)| spends(at) && rekeys((r.0, r.1, r.2), relay)).map(|(_, r)| r);
+    rekeyed.max_by_key(|r| (r.4, r.3))
+}
+
+/// Of two registrations of one bond's address, the one that had to post more, then the one of the longer term:
+/// what an output that comes of both carries. Two whole bonds posted for one name and term at different heights
+/// differ in both, and taking whichever a table gave first set nodes apart (audit #171).
+fn strictest(a: Registered, b: Registered) -> Registered {
+    if (b.4, b.3) > (a.4, a.3) { b } else { a }
+}
+
+/// The term of the bond `tx` registers for `relay` and what it had to post, when it is split off one it spends, a
+/// channel or a bond raised in place: that bond's, so its weight does not shorten as the term runs and what it must
+/// keep does not move with the bond in force.
+fn split_of(tx: &Tx, relay: &tx::Relay, spent: &[((Digest, u32), Registered)]) -> Option<(u64, u64)> {
     let bond = |(at, r): &((Digest, u32), Registered)| {
         tx.t_inputs.iter().any(|input| (input.tx, input.index) == *at) && (r.0, r.1) == (relay.name, relay.until)
     };
-    spent.iter().find(|spent| bond(spent)).map(|(_, r)| r.3)
+    spent.iter().filter(|spent| bond(spent)).map(|(_, r)| (r.3, r.4)).max_by_key(|(term, posted)| (*posted, *term))
 }
 
 #[cfg(test)]
@@ -1145,6 +1245,35 @@ mod tests {
         }
     }
 
+    /// Checks in which the relay `name` alone passed every check of a whole period and made every report it owed,
+    /// and has counted `least` as each block of the period came.
+    fn passed(name: [u8; 32], least: u64) -> Checks {
+        let (s, one) = (coinbase::checks::STRETCHES.to_le_bytes().repeat(5), 1u64.to_le_bytes());
+        let held = [&one[..], &name, &least.to_le_bytes()].concat();
+        Checks::decode(&mut &[&[0; 16][..], &one, &name, &s, &held, &[0; 8]].concat()[..]).unwrap()
+    }
+
+    /// Grows `state` past the next period's first block and gives the relay `name` a whole period's checks passed
+    /// there, with the least it has counted since that block: a relay counts from the first period it is registered
+    /// all through (audit #151).
+    fn into_next(state: &mut State, name: [u8; 32]) {
+        let left = state.height().next_multiple_of(money::WEEK) + 2 - state.height();
+        grow(state, left);
+        state.checks = passed(name, state.checks.least(&name));
+    }
+
+    /// The close of the channel at `channel`, shared by address 0 and address 1 to `until`, into `outs`, both keys
+    /// signing: as a relay closes a channel it split off to its own second key.
+    fn closed(state: &State, channel: (Digest, u32), until: u64, outs: Vec<tx::TOutput>) -> Tx {
+        let mut tx = pay(state, &[channel], outs, 1);
+        let (id, receiver) = (tx.id(), t_keys(1));
+        let theirs =
+            (*receiver.ml_dsa.verification_key.as_ref(), keys::t_other(receiver), keys::t_sign(receiver, &id, [4; 32]));
+        let shared = tx::Shared { height: until, receiver: keys::t_address(receiver), second: Some(Box::new(theirs)) };
+        (tx.t_inputs[0].shared, tx.t_inputs[0].fallback) = (Some(shared), None);
+        tx
+    }
+
     /// A chain with 100 transparent coins at address 0, in output 0 of the returned transaction.
     fn funded() -> (State, Digest) {
         let mut state = State::default();
@@ -1334,9 +1463,7 @@ mod tests {
         let mut unchecked = state.clone();
         grow(&mut unchecked, 1);
         assert_eq!(unchecked.relay_pool(), end * share);
-        // As if it had passed every check of the period: one passed of one.
-        let tally = [&[0; 16][..], &1u64.to_le_bytes(), &name, &1u64.to_le_bytes(), &1u64.to_le_bytes()].concat();
-        state.checks = coinbase::Checks::decode(&mut &tally[..]).unwrap();
+        state.checks = passed(name, money::BOND); // as if registered all through the period
         grow(&mut state, 1);
         // A bond of the floor's coin at the least term: its yield, which a pool this large pays in full (protocol 15).
         let paid = money::YIELD * money::BOND / 1_000_000;
@@ -1367,8 +1494,7 @@ mod tests {
         // Paid at the period's end as if it passed every check, and held a quarter.
         let left = state.height().next_multiple_of(money::WEEK) - state.height();
         grow(&mut state, left);
-        let tally = [&[0; 16][..], &1u64.to_le_bytes(), &name, &1u64.to_le_bytes(), &1u64.to_le_bytes()].concat();
-        state.checks = Checks::decode(&mut &tally[..]).unwrap();
+        state.checks = passed(name, money::BOND);
         grow(&mut state, 1);
         let held = state.held_of(&name, state.height());
         assert!(held > 0);
@@ -1456,6 +1582,12 @@ mod tests {
         let tx = Tx { relay: Some(relay), ..tx };
         let bond = (tx.id(), 0);
         next(&mut state, vec![tx]).unwrap();
+        let posted = state.height();
+        assert_eq!(
+            state.relays_since().collect::<Vec<_>>(),
+            [(name, posted)],
+            "registered since the block it was posted"
+        );
         let tx = unshield(&state, 3, vec![tx::TOutput { value: 5, t_addr: keys::t_address(t_keys(0)) }], 1);
         let more = (tx.id(), 0);
         next(&mut state, vec![tx]).unwrap();
@@ -1506,6 +1638,11 @@ mod tests {
         assert_eq!(state.relay(&renewed.0, 0), Some((name, money::BOND + 3)), "the relay stands without a gap");
         let term = state.relays[&renewed].3;
         assert!(term >= 2 * money::TERM - 1 && coinbase::weight(term) == 2_000, "a year's weight");
+        assert_eq!(
+            state.relays_since().collect::<Vec<_>>(),
+            [(name, posted)],
+            "a renewal keeps the name's first height"
+        );
     }
 
     #[test]
@@ -1528,22 +1665,256 @@ mod tests {
         let tx = post(&state, bond, money::BOND, home);
         let mut from = (tx.id(), 0);
         next(&mut state, vec![tx]).unwrap();
-        // Each split pays its fee out of the bond, which then holds less than a whole bond: still the relay.
-        for _ in 0..2 {
-            let value = state.relay(&from.0, from.1).unwrap().1;
+        // A split puts `opened` in a channel and leaves the rest at the bond's address, less a fee of one.
+        let split = |state: &State, from: (Digest, u32), opened: u64| {
+            let left = state.relay(&from.0, from.1).unwrap().1 - opened - 1;
             let out = |value, t_addr| tx::TOutput { value, t_addr };
-            let open = out(money::BOND / 40, keys::t_shared(&owner, &receiver, until));
-            let mut tx = pay(&state, &[from], vec![open, out(value - money::BOND / 40 - 1, home)], 1);
+            let outputs = vec![out(opened, keys::t_shared(&owner, &receiver, until)), out(left, home)];
+            let mut tx = pay(state, &[from], outputs, 1);
             for input in &mut tx.t_inputs {
                 let receiver = keys::relay_receiver(&name);
                 input.shared = Some(tx::Shared { height: until, receiver, second: None });
             }
             tx.relay = Some(channel);
             sign(&mut tx, t_keys(0));
+            tx
+        };
+        // Each split pays its fee out of the bond, which then holds less than a whole bond: still the relay.
+        for _ in 0..2 {
+            let tx = split(&state, from, money::BOND / 40);
             from = (tx.id(), 1);
             next(&mut state, vec![tx]).unwrap();
             assert_eq!(state.relays().count(), 1, "a split with its fee keeps the relay");
         }
+        // Audit #149 as the owner decided it (release 9): what the relay's own channels hold counts with its bond's
+        // address while they are open, so a relay with nearly all its bond in channels stays registered and is paid
+        // on the whole.
+        let (held, kept) = (state.relay(&from.0, from.1).unwrap().1, coinbase::kept(state.relays[&from].4));
+        assert_eq!(kept, money::BOND / 2, "what it had to post is kept through its splits");
+        let tx = split(&state, from, held - 2);
+        let channel = (tx.id(), 0);
+        next(&mut state, vec![tx]).unwrap();
+        let counted = money::BOND - 3;
+        let counts = |state: &State| state.registered().iter().map(|(_, counted)| *counted).collect::<Vec<_>>();
+        assert_eq!(counts(&state), [counted], "one coin at its address, the rest in its channels, less three fees");
+        into_next(&mut state, name);
+        grow(&mut state, money::WEEK - 1);
+        let whole = money::YIELD * coinbase::weight(state.relays[&channel].3) * counted / 1_000_000_000;
+        assert_eq!(state.held_of(&name, state.height()), whole, "paid on the whole");
+        // Its channel to its own second key closed, those coins count no more from that block: the coin at its
+        // bond's address and the two small channels are under half.
+        let close = closed(&state, channel, until, vec![tx::TOutput { value: held - 3, t_addr: owner }]);
+        next(&mut state, vec![close]).unwrap();
+        assert_eq!(state.relays().count(), 0, "closed to itself, it is no relay");
+    }
+
+    #[test]
+    fn a_channel_a_payer_opens_to_a_relay_is_no_part_of_its_bond() {
+        let mut state = State::default();
+        grow(&mut state, 50);
+        let (name, owner, payer) = ([7; 32], keys::t_address(t_keys(0)), keys::t_address(t_keys(1)));
+        let until = state.height() + money::TERM;
+        let (outs, relay) = bond_of(name, until, money::BOND);
+        let tx = Tx { relay, ..unshield(&state, 1, outs, 1) };
+        next(&mut state, vec![tx]).unwrap();
+        // A payer's channel to the relay, and coins paid to the address a channel of the relay's own would have.
+        let out = |t_addr| tx::TOutput { value: money::BOND, t_addr };
+        let outs = vec![out(keys::t_shared(&payer, &owner, until)), out(keys::t_shared(&owner, &payer, until))];
+        let tx = unshield(&state, 3, outs, 1);
+        let id = tx.id();
+        next(&mut state, vec![tx]).unwrap();
+        assert_eq!((state.relay(&id, 0), state.relay(&id, 1)), (None, None));
+        assert_eq!(state.registered().iter().map(|(_, counted)| *counted).collect::<Vec<_>>(), [money::BOND]);
+    }
+
+    #[test]
+    fn a_bond_raised_for_a_periods_last_block_earns_on_the_half_held_through_it() {
+        let mut state = State::default();
+        grow(&mut state, 50);
+        let (name, owner, receiver) = ([6; 32], keys::t_address(t_keys(0)), keys::t_address(t_keys(1)));
+        let until = state.height() + money::TERM;
+        let (home, out) = (coinbase::home(&name, until, &owner), |value, t_addr| tx::TOutput { value, t_addr });
+        let (outs, relay) = bond_of(name, until, money::BOND);
+        let tx = Tx { relay, ..unshield(&state, 1, outs, 1) };
+        let bond = (tx.id(), 0);
+        next(&mut state, vec![tx]).unwrap();
+        // Half taken out through a channel to its own second key, split off and closed at once.
+        let opened = out(money::BOND / 2 - 2, keys::t_shared(&owner, &receiver, until));
+        let mut split = pay(&state, &[bond], vec![opened, out(money::BOND / 2 + 1, home)], 1);
+        let shared = tx::Shared { height: until, receiver: keys::relay_receiver(&name), second: None };
+        (split.t_inputs[0].shared, split.relay) =
+            (Some(shared), Some(tx::Relay { receiver: Some(receiver), ..relay.unwrap() }));
+        sign(&mut split, t_keys(0));
+        let channel = (split.id(), 0);
+        next(&mut state, vec![split]).unwrap();
+        let close = closed(&state, channel, until, vec![out(money::BOND / 2 - 3, owner)]);
+        next(&mut state, vec![close]).unwrap();
+        let half = money::BOND / 2 + 1;
+        let counts = |state: &State| state.registered().iter().map(|(_, counted)| *counted).collect::<Vec<_>>();
+        assert_eq!(counts(&state), [half], "half held, and still the relay");
+        let coin = unshield(&state, 3, vec![pays(money::BOND / 2 + 1, 0)], 1);
+        let coin = (coin.id(), next(&mut state, vec![coin]).map(|()| 0).unwrap());
+        into_next(&mut state, name);
+        // The other half brought back for the period's last block.
+        let end = state.height().next_multiple_of(money::WEEK);
+        let left = end - 1 - state.height();
+        grow(&mut state, left);
+        let raised = pay(&state, &[coin], vec![out(money::BOND / 2, home)], 1);
+        next(&mut state, vec![raised]).unwrap();
+        assert_eq!(counts(&state), [half + money::BOND / 2], "as the period's last block comes");
+        grow(&mut state, 1);
+        assert_eq!(state.held_of(&name, state.height()), money::YIELD * half / 1_000_000, "paid on the half");
+    }
+
+    /// The bond of the relay `[5; 32]` at address 0 to `until`, with a coin that came to its address, a channel split
+    /// off it and another owner's relay `[3; 32]`, some blocks on and the bond in force moved since it was posted.
+    /// Returns the bond's two coins at its address, what they hold together, and `until`.
+    fn rekeyable() -> (State, [(Digest, u32); 2], u64, u64) {
+        let mut state = State::default();
+        grow(&mut state, 50);
+        let (name, owner, receiver) = ([5; 32], keys::t_address(t_keys(0)), keys::t_address(t_keys(1)));
+        let until = state.height() + money::TERM;
+        let home = coinbase::home(&name, until, &owner);
+        let post = |state: &State, nf, relay: tx::Relay| {
+            let to = coinbase::home(&relay.name, relay.until, &relay.owner);
+            Tx { relay: Some(relay), ..unshield(state, nf, vec![tx::TOutput { value: money::BOND, t_addr: to }], 1) }
+        };
+        let tx = post(&state, 1, tx::Relay { bond: 0, name, owner, until, receiver: None });
+        let bond = (tx.id(), 0);
+        next(&mut state, vec![tx]).unwrap();
+        let tx = unshield(&state, 3, vec![tx::TOutput { value: 500, t_addr: home }], 1);
+        let gift = (tx.id(), 0);
+        next(&mut state, vec![tx]).unwrap();
+        let other = tx::Relay { bond: 0, name: [3; 32], owner: receiver, until: until + 10, receiver: None };
+        let other = post(&state, 5, other);
+        next(&mut state, vec![other]).unwrap();
+        let channel = tx::TOutput { value: 1_000, t_addr: keys::t_shared(&owner, &receiver, until) };
+        let rest = tx::TOutput { value: money::BOND - 1_001, t_addr: home };
+        let relay = Some(tx::Relay { bond: 0, name, owner, until, receiver: Some(receiver) });
+        let tx = rekeyed(&state, &[bond], (name, until), vec![channel, rest], relay, t_keys(0));
+        let bond = (tx.id(), 1);
+        next(&mut state, vec![tx]).unwrap();
+        grow(&mut state, 5);
+        state.bond = 2 * money::BOND;
+        (state, [bond, gift], money::BOND - 1_001 + 500, until)
+    }
+
+    /// A spend of the bond coins `from` of the relay `old` to the term's end `until` by the key `keys`, before its
+    /// term, as a split, a renewal or a rekey is, into `outs` for `relay`.
+    fn rekeyed(
+        state: &State,
+        from: &[(Digest, u32)],
+        (old, until): ([u8; 32], u64),
+        outs: Vec<tx::TOutput>,
+        relay: Option<tx::Relay>,
+        keys: &keys::Spend,
+    ) -> Tx {
+        let mut tx = pay(state, from, outs, 1);
+        for input in &mut tx.t_inputs {
+            input.shared = Some(tx::Shared { height: until, receiver: keys::relay_receiver(&old), second: None });
+        }
+        tx.relay = relay;
+        sign(&mut tx, keys);
+        tx
+    }
+
+    /// A bond of `value` for the relay `name` to `until` under address 0, and its registration.
+    #[test]
+    fn audit_171_a_coin_come_home_to_two_bonds_carries_the_stricter_on_every_node() {
+        let mut state = State::default();
+        grow(&mut state, 50);
+        let (name, until) = ([4; 32], state.height() + money::TERM + 10);
+        let (outs, relay) = bond_of(name, until, money::BOND);
+        let longer = until - state.height();
+        let bond = Tx { relay, ..unshield(&state, 1, outs, 1) };
+        next(&mut state, vec![bond]).unwrap();
+        grow(&mut state, 5);
+        // A second whole bond for the same name and term's end, posted later: its term is shorter.
+        let (outs, relay) = bond_of(name, until, money::BOND);
+        let bond = Tx { relay, ..unshield(&state, 3, outs, 1) };
+        next(&mut state, vec![bond]).unwrap();
+        let home = coinbase::home(&name, until, &keys::t_address(t_keys(0)));
+        for nullifier in [5, 7, 9, 11] {
+            let coin = unshield(&state, nullifier, vec![tx::TOutput { value: 1, t_addr: home }], 1);
+            let at = (coin.id(), 0);
+            next(&mut state, vec![coin]).unwrap();
+            assert_eq!(state.relays[&at].3, longer, "the longer term, whichever its table gave first");
+        }
+    }
+
+    fn bond_of(name: [u8; 32], until: u64, value: u64) -> (Vec<tx::TOutput>, Option<tx::Relay>) {
+        let owner = keys::t_address(t_keys(0));
+        let out = tx::TOutput { value, t_addr: coinbase::home(&name, until, &owner) };
+        (vec![out], Some(tx::Relay { bond: 0, name, owner, until, receiver: None }))
+    }
+
+    #[test]
+    fn relay_design_h3_a_rekey_is_the_owner_s_alone_and_takes_the_whole_bond_on() {
+        let (state, both, all, until) = rekeyable();
+        let (old, owner) = (([5; 32], until), keys::t_address(t_keys(0)));
+        let refused = |tx| next(&mut state.clone(), vec![tx]).unwrap_err();
+        let (outs, relay) = bond_of([4; 32], until, all - 1);
+        let tx = rekeyed(&state, &both, old, outs, relay, t_keys(1));
+        assert_eq!(refused(tx), Reject::Signature, "anyone but the owner, the relay's own key among them");
+        let (outs, relay) = bond_of([4; 32], until, money::BOND - 1_002);
+        let tx = rekeyed(&state, &both[..1], old, outs, relay, t_keys(0));
+        assert_eq!(refused(tx), Reject::Relay, "a coin left at the old name's address keeps it a relay");
+        let (mut outs, relay) = bond_of([4; 32], until, all - 2);
+        outs.push(tx::TOutput { value: 1, t_addr: coinbase::home(&old.0, until, &owner) });
+        assert_eq!(refused(rekeyed(&state, &both, old, outs, relay, t_keys(0))), Reject::Relay, "nor one paid back");
+        let (mut outs, relay) = bond_of([4; 32], until, all - 2);
+        outs.push(tx::TOutput { value: 1, t_addr: owner });
+        assert_eq!(refused(rekeyed(&state, &both, old, outs, relay, t_keys(0))), Reject::Relay, "a coin taken out");
+        let (outs, relay) = bond_of([4; 32], until - 1, all - 1);
+        assert_eq!(refused(rekeyed(&state, &both, old, outs, relay, t_keys(0))), Reject::Relay, "sooner");
+        let (outs, relay) = bond_of([3; 32], until, all - 1);
+        let tx = rekeyed(&state, &both, old, outs, relay, t_keys(0));
+        assert_eq!(refused(tx), Reject::Relay, "to a name another owner holds");
+    }
+
+    #[test]
+    fn relay_design_h3_the_owner_rekeys_or_revokes_a_relay_from_the_next_block() {
+        let (mut state, both, all, until) = rekeyable();
+        let (name, owner, new) = ([5; 32], keys::t_address(t_keys(0)), [4; 32]);
+        // From the next block the old name is no relay, its channel no part of one, and a coin paid to its address in
+        // the same block not its bond; the new name keeps what the bond had to post, and its term starts again.
+        let (outs, relay) = bond_of(new, until, all - 1);
+        let tx = rekeyed(&state, &both, (name, until), outs, relay, t_keys(0));
+        let (at, height, before) = ((tx.id(), 0), state.height(), state.clone());
+        let late = unshield(&state, 7, vec![tx::TOutput { value: 9, t_addr: coinbase::home(&name, until, &owner) }], 1);
+        let late_id = late.id();
+        let b = block(&state, vec![tx, late]);
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        assert_eq!(state.relays().map(|(_, name)| name).collect::<Vec<_>>(), [[3; 32], new]);
+        assert!(!state.relays.values().any(|r| r.0 == name), "the old name and its channel are gone");
+        assert_eq!(state.relay(&late_id, 0), None);
+        assert_eq!((state.relays[&at].3, state.relays[&at].4), (until - height, money::BOND));
+        let since = state.relays_since().find(|(relay, _)| *relay == new).map(|(_, since)| since);
+        assert_eq!(since, Some(state.height()), "a new name is registered from the rekey, a new place on the ring");
+        assert!(State::decode(&state.encode()) == Some(state.clone()));
+        let mut undone = state.clone();
+        undone.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(undone == before);
+        // Revoked: moved to a name no lasting key hashes to, so no node signs for it; its coins stay a bond to the
+        // term's end.
+        let dead = coinbase::revoked(&at);
+        let (outs, relay) = bond_of(dead, until, all - 2);
+        let tx = rekeyed(&state, &[at], (new, until), outs, relay, t_keys(0));
+        let at = (tx.id(), 0);
+        next(&mut state, vec![tx]).unwrap();
+        assert!(state.relays().count() == 2 && state.relays().any(|(_, of)| of == dead) && dead != new);
+        assert_eq!(state.unspent(&at.0, 0), Some((all - 2, coinbase::home(&dead, until, &owner))));
+        let freed =
+            rekeyed(&state, &[at], (dead, until), vec![tx::TOutput { value: all - 3, t_addr: owner }], None, t_keys(0));
+        assert_eq!(next(&mut state.clone(), vec![freed]), Err(Reject::Relay), "not freed before its term");
+        // And the owner moves it again, to a real name.
+        let (outs, relay) = bond_of([2; 32], until, all - 3);
+        let tx = rekeyed(&state, &[at], (dead, until), outs, relay, t_keys(0));
+        next(&mut state, vec![tx]).unwrap();
+        assert_eq!(state.relays().map(|(_, name)| name).collect::<Vec<_>>(), [[2; 32], [3; 32]]);
+        let left = until - state.height();
+        grow(&mut state, left);
+        assert_eq!(state.relays().map(|(_, name)| name).collect::<Vec<_>>(), [[3; 32]], "its term is out");
     }
 
     #[test]

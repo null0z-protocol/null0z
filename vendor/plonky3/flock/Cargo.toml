@@ -45,6 +45,8 @@ p3-whir.workspace = true
 serde = { workspace = true, features = ["derive", "alloc"] }
 thiserror.workspace = true
 tracing.workspace = true
+# Wipes the witness, its masks and the prover's copies of them once a proof is made.
+zeroize.workspace = true
 
 [dev-dependencies]
 p3-binary-field = { path = "../binary-field", features = ["test-utils"] }

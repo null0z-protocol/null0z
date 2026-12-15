@@ -441,14 +441,14 @@ impl<F: Field, EF: ExtensionField<F>> Layout<F, EF> for SuffixProver<F, EF> {
 
 /// The residual prover pairing the compressed polynomial with its weights.
 fn residual_prover<F: Field, EF: ExtensionField<F>>(
-    compressed: Poly<EF>,
+    mut compressed: Poly<EF>,
     weights: Poly<EF>,
     sum: EF,
 ) -> SumcheckProver<F, EF> {
     let poly = if F::Packing::WIDTH > 1 && compressed.num_evals() > F::Packing::WIDTH {
         // Release each scalar source before allocating the next packed table.
         let packed_evals = compressed.pack::<F, EF>();
-        drop(compressed);
+        compressed.wipe();
         let packed_weights = weights.pack::<F, EF>();
         drop(weights);
         ProductPolynomial::new_packed(VariableOrder::Suffix, packed_evals, packed_weights)
@@ -472,7 +472,7 @@ impl<F: Field, EF: ExtensionField<F>> SuffixProver<F, EF> {
     /// - Folding challenges sampled during preprocessing.
     #[tracing::instrument(skip_all)]
     pub fn into_sumcheck_with_weight<W, Ch>(
-        self,
+        mut self,
         mut weight: W,
         sumcheck_data: &mut SumcheckData<F, EF>,
         pow_bits: usize,
@@ -499,6 +499,8 @@ impl<F: Field, EF: ExtensionField<F>> SuffixProver<F, EF> {
             .par_iter_mut()
             .zip(extra.as_slice().par_iter())
             .for_each(|(weight, &extra)| *weight += scale * extra);
+        // The committed tables end here: what is left of them is their fold.
+        self.claims.tables.iter_mut().for_each(Table::wipe);
         (residual_prover(compressed, weights, sum), rs)
     }
 

@@ -1,4 +1,4 @@
-//! Everything a person reads and types (design/usability.md, "All words in one file" and "Help everywhere"): the
+//! Everything a person reads and types (spec: "Wallets"): the
 //! words file, `name: text` a line, built into the program; the questions, with `back` and `quit` answered the
 //! same way at each; and the lists of choices, each picked by its word or its first letters.
 

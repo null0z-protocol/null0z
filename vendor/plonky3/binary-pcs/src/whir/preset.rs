@@ -142,6 +142,14 @@ pub mod keccak320 {
         }
     }
 
+    /// The words not yet handed out would be the next salts.
+    #[cfg(feature = "salt")]
+    impl Drop for OsWords {
+        fn drop(&mut self) {
+            p3_util::wipe(&mut self.block);
+        }
+    }
+
     #[cfg(feature = "salt")]
     impl rand::TryRng for OsWords {
         type Error = core::convert::Infallible;

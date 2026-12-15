@@ -1534,6 +1534,11 @@ impl<F: Field, EF: ExtensionField<F>> SumcheckProver<F, EF> {
         self.sum
     }
 
+    /// Overwrite the evaluations with zeros once the last round is played: they are folds of the witness.
+    pub fn wipe(&mut self) {
+        self.poly.wipe();
+    }
+
     /// Returns the number of remaining (unbound) variables.
     ///
     /// A held binding has already consumed a variable.

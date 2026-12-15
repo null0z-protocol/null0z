@@ -11,7 +11,7 @@ use p3_keccak::Shake256Hash;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use tx::{Proved, Tx};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 pub mod merge;
 
@@ -114,10 +114,14 @@ fn payment<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Opti
     let output = |output: &spend::Output| Output { inner: output.inner, inner2: output.inner2, value: output.value };
     let reveal =
         [note::LockHash::Sha256, note::LockHash::Keccak256].map(|with| lanes(&note::locked_by(with, &tx.reveal)));
+    if witness.inputs.len() != N || witness.outputs.len() != N {
+        return None;
+    }
+    // Made in place: a vector of them would be freed unwiped.
     Some(Payment {
-        inputs: witness.inputs.iter().map(input).collect::<Vec<_>>().try_into().ok()?,
+        inputs: std::array::from_fn(|i| input(&witness.inputs[i])),
         anchor: lanes(&tx.anchor),
-        outputs: witness.outputs.iter().map(output).collect::<Vec<_>>().try_into().ok()?,
+        outputs: std::array::from_fn(|i| output(&witness.outputs[i])),
         t_in,
         t_out: tx.t_out(),
         fee: tx.fee,
@@ -128,21 +132,28 @@ fn payment<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Opti
 
 /// [`prove`] for a transaction of `N` notes in and out.
 fn proven<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Option<Vec<u8>> {
-    let (paid, circuit, (config, log_bits)) = (payment::<N>(tx, t_in, witness)?, payment::signed::<N>(), hiding());
+    // The notes, the masks and the witness are wiped when this returns, by any path; the prover wipes its own
+    // copies (`hidden::prove`).
+    let paid = Zeroizing::new(payment::<N>(tx, t_in, witness)?);
+    let (circuit, (config, log_bits)) = (payment::signed::<N>(), hiding());
     let failed = Cell::new(false);
     let mut random = random(&failed);
-    let blinds: Vec<Blind> = (0..1 << blind::LOG_COPIES)
-        .map(|_| Blind {
-            left: std::array::from_fn(|_| random()),
-            right: std::array::from_fn(|_| random()),
-            pad: std::array::from_fn(|_| random()),
-        })
-        .collect();
-    let made = payment::signed_witness(&circuit, &paid, &blinds, &starts(), &tx.id(), &witness.signature);
+    let blinds: Zeroizing<Vec<Blind>> = Zeroizing::new(
+        (0..1 << blind::LOG_COPIES)
+            .map(|_| Blind {
+                left: std::array::from_fn(|_| random()),
+                right: std::array::from_fn(|_| random()),
+                pad: std::array::from_fn(|_| random()),
+            })
+            .collect(),
+    );
+    let made =
+        Zeroizing::new(payment::signed_witness(&circuit, &paid, &blinds, &starts(), &tx.id(), &witness.signature));
     let (padded, wiring) = (circuit.padded(log_bits), wiring::<N>(&circuit, log_bits, tx, t_in));
     let batch = Batch::new(&padded, 0).ok()?;
-    let made = made.padded(&circuit, log_bits, random);
+    let mut made = made.padded(&circuit, log_bits, random);
     if failed.get() {
+        made.zeroize(); // the witness, padded, is the payment's secrets in the clear
         return None;
     }
     // The hiding tree's salts come from the operating system and panic if it gives none (their generator cannot

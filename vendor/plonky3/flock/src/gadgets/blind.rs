@@ -15,6 +15,7 @@
 
 use super::Gadget;
 use crate::circuit::{Builder, Circuit};
+use zeroize::Zeroize;
 
 /// Words of random bits on each side: 384 gates, the challenge field's 320 bits and a margin.
 pub const WORDS: usize = 6;
@@ -34,6 +35,16 @@ pub struct Blind {
     pub right: [u64; WORDS],
     /// The words no gate reads.
     pub pad: [u64; PAD],
+}
+
+impl Zeroize for Blind {
+    fn zeroize(&mut self) {
+        (
+            self.left.zeroize(),
+            self.right.zeroize(),
+            self.pad.zeroize(),
+        );
+    }
 }
 
 impl Gadget for Blind {

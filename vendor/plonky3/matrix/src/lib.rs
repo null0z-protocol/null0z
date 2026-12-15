@@ -81,6 +81,10 @@ pub trait Matrix<T: Send + Sync + Clone>: Send + Sync {
     /// Returns the number of rows in the matrix.
     fn height(&self) -> usize;
 
+    /// Overwrite with zeros what the matrix owns, leaving it empty: a committed matrix may hold a prover's
+    /// secret. A view owns nothing, so by default this does nothing.
+    fn wipe(&mut self) {}
+
     /// Returns the dimensions (width, height) of the matrix.
     fn dimensions(&self) -> Dimensions {
         Dimensions {

@@ -27,6 +27,7 @@ use p3_field::PrimeCharacteristicRing;
 use p3_multilinear_util::point::Point;
 use p3_sumcheck::lagrange::extrapolate_01inf;
 use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
 
 use crate::config::{FlockChallenger, FlockConfig};
 use crate::error::{ProvingError, VerificationError};
@@ -270,22 +271,25 @@ pub fn prove(
     batch: &Batch<'_>,
     public: &PublicPorts,
     wiring: &Wiring,
-    mut witness: Witness,
+    witness: Witness,
     challenger: &mut FlockChallenger,
 ) -> Result<HiddenProof, ProvingError> {
+    // The witness and its masks are wiped however this ends; the commitment's copy when its opening is done.
+    let mut witness = Zeroizing::new(witness);
     covered(config, batch)?;
     public.bind(batch, challenger)?;
     let log_n = batch.log_n();
     let pcs = keccak320::witness_commitment(log_n, &config.pcs, 3)?;
-    let z = witness.take_z();
-    let mask: Vec<u64> = region_words(batch).map(|word| z[word]).collect();
+    let z = Zeroizing::new(witness.take_z());
+    let mask: Zeroizing<Vec<u64>> =
+        Zeroizing::new(region_words(batch).map(|word| z[word]).collect());
     public.check_words(batch, &z)?;
     wiring.check(batch)?;
     wiring.broken(batch, &z).map_or(Ok(()), Err)?;
-    let (commitment, data) = pcs.commit(z.clone(), challenger)?;
+    let (commitment, data) = pcs.commit(z.to_vec(), challenger)?;
 
     // The zerocheck with the mask added, then replayed as the verifier will, for the mask's weights.
-    let values: Vec<Challenge> = (0..SKIP_SIZE + 2 * (batch.log_n() - K_SKIP))
+    let mut values: Vec<Challenge> = (0..SKIP_SIZE + 2 * (batch.log_n() - K_SKIP))
         .map(|value| {
             Poly320::new(core::array::from_fn(|limb| {
                 Poly64::new(mask[word_of(value, limb)])
@@ -295,6 +299,7 @@ pub fn prove(
     let mut replay = challenger.clone();
     let (zerocheck, claims) =
         zerocheck::prove_masked(batch, &witness, &values, config.pow_bits, challenger);
+    p3_util::wipe(&mut values);
     let (_, mut running, weights) =
         zerocheck::verify_masked(batch, &zerocheck, config.pow_bits, &mut replay)?;
 
@@ -325,7 +330,7 @@ pub fn prove(
         let pairs = |t: &[Challenge]| -> Vec<(Challenge, Challenge)> {
             t.chunks(2).map(|p| (p[0], p[0] + p[1])).collect()
         };
-        let (pw, pm) = (pairs(&w), pairs(&m));
+        let (pw, mut pm) = (pairs(&w), pairs(&m));
         let message = [
             pw.iter().zip(&pm).map(|(a, b)| a.0 * b.0).sum(),
             pw.iter().zip(&pm).map(|(a, b)| a.1 * b.1).sum(),
@@ -337,12 +342,13 @@ pub fn prove(
             message,
             point.is_empty().then_some(cover_sum),
         );
-        for (table, pairs) in [(&mut w, pw), (&mut m, pm)] {
-            *table = pairs
-                .into_iter()
-                .map(|(low, step)| low + r * step)
-                .collect();
-        }
+        let fold = |pairs: &[(Challenge, Challenge)]| -> Vec<Challenge> {
+            pairs.iter().map(|&(low, step)| low + r * step).collect()
+        };
+        w = fold(&pw);
+        p3_util::wipe(&mut m);
+        m = fold(&pm);
+        p3_util::wipe(&mut pm);
         if point.is_empty() {
             mask_first = message[1];
         } else {
@@ -352,6 +358,7 @@ pub fn prove(
     }
     point.reverse();
     let mask_value = m[0];
+    p3_util::wipe(&mut m);
     observe(challenger, &[mask_value]);
 
     let [cover_claim, value_claim] = region_claims(batch, cover, cover_sum, point, mask_value);

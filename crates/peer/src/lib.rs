@@ -61,7 +61,7 @@ const NODE: usize = coinbase::wrong::PLACE;
 /// `tx::MULTI_FROM`. 10: transparent addresses of 48 bytes, 24 under each hash (`keys::T_ADDR`), written in
 /// Bech32m: a new chain. 11: one bond a relay: its hub's channels split off it before its term, and coins that
 /// come to its address count with it (`coinbase::home`); a new chain. 12: a relay starts from a whole bond in one
-/// output and stays registered while it holds half of one (`coinbase::KEPT`), so a split's fee no longer drops
+/// output and stays registered while its bond's address holds half of what it had to post (`coinbase::kept`), so a split's fee no longer drops
 /// it; a new chain. 13: relays check each other, report in blocks, and are paid by the checks they pass and the
 /// reports they make (`coinbase::checks`); a new chain. 14: pay by checks passed, a stretch unchecked counting as none;
 /// BLAKE2b-512 the second hash; transparent spends under ML-DSA-87 and SLH-DSA both, a channel's cooperative close
@@ -78,6 +78,10 @@ pub const STEPS: u32 = 6;
 /// The oldest protocol this node still speaks: 15, whose chain started again. A node of 14 is refused at once
 /// rather than parted from by work its chain does not have.
 pub const OLDEST: u32 = 15;
+
+/// The first message a wallet sends on a link to a relay's port to pay through it, in place of a node's `Am`: no
+/// message decodes from it, and inside the link a watcher cannot tell it from a peer's first word.
+pub const PAY: &[u8] = b"null0z-pay";
 
 /// Bytes of a node's identity key, an ML-DSA-87 key.
 pub const AM_KEY: usize = 2592;
@@ -100,7 +104,8 @@ pub struct Notice {
     /// Where it takes connections.
     pub place: SocketAddr,
     /// The port of its hub, at the same address: a relay always runs a hub (the owner's decision, 2026-12-12),
-    /// which opens channels to receivers and passes payments.
+    /// which opens channels to receivers and passes payments. Since release 9 the place's own port: a payer's
+    /// link opens there with [`PAY`].
     pub hub: u16,
     /// The key that opens layers wrapped for it, new each time it starts (`crates/route`).
     pub route: [u8; route::KEY],
@@ -251,7 +256,20 @@ pub enum Message {
     /// apart from its peers' and tells it nothing of the chain; it may ask for the relays and send cells, and is
     /// dropped for anything else.
     Client,
+    /// The transaction with this ID, which the receiver sent, was not taken, and why: told only to the link that
+    /// handed it over, so a wallet sending its own payment learns it was refused. At most `WHY` bytes of text.
+    Refused(Digest, String),
 }
+
+/// A `Message::Refused` from its body: the ID, the reason's length in a byte, and the reason.
+fn refused(body: &[u8]) -> Option<Message> {
+    let (id, rest) = body.split_first_chunk::<64>()?;
+    let (len, why) = rest.split_first()?;
+    Some(Message::Refused(*id, String::from_utf8(why.to_vec()).ok().filter(|why| why.len() == usize::from(*len))?))
+}
+
+/// The longest reason a `Message::Refused` gives, its length in one byte before it.
+pub const WHY: usize = 200;
 
 impl Message {
     /// The wire bytes: the kind in one byte, then the IDs, headers or block with nothing between them.
@@ -292,6 +310,10 @@ impl Message {
             Message::Back(id, n, chunk) => (27, [&id.to_le_bytes()[..], &n.to_le_bytes(), chunk].concat()),
             Message::Report(report) => (28, report.encode()),
             Message::Client => (30, vec![]),
+            Message::Refused(id, why) => {
+                let why = &why.as_bytes()[..why.len().min(WHY)];
+                (31, [&id[..], &[u8::try_from(why.len()).unwrap_or(0)], why].concat())
+            }
             #[cfg(feature = "circuits")]
             Message::Cell(cell) => (29, cell.to_vec()),
             Message::Paths(ways) => {
@@ -329,6 +351,7 @@ impl Message {
             }
             7 if body.is_empty() => Message::Quiet,
             30 if body.is_empty() => Message::Client,
+            31 => refused(body)?,
             8 => {
                 let (port, id) = body.split_first_chunk()?;
                 Message::At(u16::from_le_bytes(*port), u64::from_le_bytes(id.try_into().ok()?))
@@ -598,7 +621,8 @@ impl Peer {
                 | Message::Report(_)
                 | Message::GetRelays
                 | Message::Relays(_)
-                | Message::Client,
+                | Message::Client
+                | Message::Refused(..),
                 _,
             ) => Ok(None),
             #[cfg(feature = "circuits")]
@@ -637,10 +661,19 @@ impl Peer {
                 self.1 = 0;
                 Ok(Some(self.next(forks)))
             }
+            // A chain that leaves this node's deep is taken at twice its work, which only its last blocks show: the
+            // headers were measured to their end, so the blocks before it are kept and the fetch goes on. Stopping
+            // at the first left a node on a cheap chain one block nearer the real one at each new tip (audit #179).
+            Err(Refused::Deep) if self.more() => Ok(Some(self.next(forks))),
             Err(Refused::Deep) => self.stop(Stopped::Deep),
             Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
             Err(_) => self.stop(Stopped::Bad),
         }
+    }
+
+    /// Whether the fetch has blocks or batches left after the one just taken.
+    fn more(&self) -> bool {
+        matches!(&self.0, Stage::Fetching { marks, want, .. } if want.len() > 1 || !marks.is_empty())
     }
 
     /// Checks the next headers of the peer's chain. When the chain ends, starts fetching it if it has more work
@@ -682,7 +715,9 @@ impl Peer {
                 return self.stop(Stopped::Bad);
             }
         }
-        let heavier = end.total > forks.end(&forks.state().tip()).map_or(0, |ours| ours.total);
+        // A chain that leaves this node's more than `forks::DEEPEST` back is worth fetching only at twice its work.
+        let heavier = end.total > forks.end(&forks.state().tip()).map_or(0, |ours| ours.total)
+            && (forks.outweighs(end.total) || !forks.end(from).is_some_and(|start| forks.far(&start)));
         if !full(headers) && !heavier {
             return Ok(self.idle());
         }
@@ -696,7 +731,10 @@ impl Peer {
             }
             if rekeyed > REKEYS { [0; 32] } else { work(key, bytes) }
         };
-        let worked = headers.iter().zip(&keys).all(|(h, key)| chain::worked(h, key, &mut keyed));
+        // A header this node holds had its work checked when it came: a peer that sent the node's own batch again
+        // and again kept the chain's lock busy with RandomX for nothing (gate, 2026-12-14).
+        let known = |h: &Header| forks.end(&h.id()).is_some();
+        let worked = headers.iter().zip(&keys).all(|(h, key)| known(h) || chain::worked(h, key, &mut keyed));
         if !worked || rekeyed > REKEYS {
             return self.stop(Stopped::Bad);
         }
@@ -832,6 +870,11 @@ mod tests {
         assert!(matches!(Message::decode(before), Some(Message::Am(_, _, 0))), "a build from before is protocol 0");
         assert!(Message::decode(&am[..am.len() - 1]).is_none());
         assert!(Message::decode(&[&am[..], &[0]].concat()).is_none());
+    }
+
+    #[test]
+    fn a_payer_s_first_word_is_no_message() {
+        assert!(Message::decode(PAY).is_none());
     }
 
     #[test]
@@ -1008,6 +1051,20 @@ mod tests {
     }
 
     #[test]
+    fn a_node_first_shown_a_cheap_chain_fetches_one_of_twice_the_work_to_its_end() {
+        let deepest = usize::try_from(forks::DEEPEST).unwrap();
+        let (mut cheap, mut real) = (State::default(), State::default());
+        let (short, long) = (mine(&mut cheap, deepest + 2, 0), mine(&mut real, 3 * (deepest + 2), 1));
+        let (mut a, a_asks) = node("cheap", &short);
+        let (mut b, b_asks) = node("real", &long);
+        assert!(*a.0.state() == cheap);
+        // The blocks between the cheap chain's work and twice it are refused as deep one by one; the fetch goes on.
+        talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
+        assert!(*a.0.state() == real && *b.0.state() == real);
+        close(vec![a, b]);
+    }
+
+    #[test]
     fn the_headers_of_a_lighter_chain_cost_no_work() {
         let mut ours = State::default();
         let shared = mine(&mut ours, 2, 0);
@@ -1123,6 +1180,7 @@ mod tests {
             Message::Missing(id),
             Message::Tx(Box::new(tx), 7),
             Message::At(18_444, 7),
+            Message::Refused([5; 64], "spends what a waiting transaction spends".into()),
             Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE]), PROTOCOL),
             Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),
             Message::Relay(Box::new(notice.clone())),

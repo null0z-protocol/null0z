@@ -35,6 +35,13 @@ pub enum Event {
     Data(u32, Vec<u8>),
     /// The stream is over.
     End(u32),
+    /// A directory's answer: a `Published` or a `Found`.
+    Answer(Message),
+    /// The middle relay runs no padding machine on this circuit: it had no room, or the machine was not one it knows.
+    /// The circuit is used regardless, for building another through a different middle would let whoever spends a
+    /// relay's budget steer clients to other middles (`docs/network.md`, section 19); the refusal is counted (audit
+    /// #155).
+    Refused,
     /// The circuit is over.
     Gone,
 }
@@ -132,6 +139,16 @@ impl Client {
         Some((stream, self.message(&Message { kind: Kind::Begin, stream, data: place.to_vec() })))
     }
 
+    /// Asks the last hop, a directory, to keep a sealed descriptor (`Publish`) or to give one (`Fetch`): the cells.
+    /// `None` while the circuit is not built, or for any other message or one too long.
+    pub fn directory(&mut self, message: &Message) -> Option<Vec<Cell>> {
+        let asked = matches!(message.kind, Kind::Publish | Kind::Fetch) && message.stream == 0;
+        if !asked || self.pending.is_some() || self.circuit.is_empty() || self.gone || message.bodies().is_none() {
+            return None;
+        }
+        Some(self.message(message))
+    }
+
     /// How many bytes the stream may send now.
     #[must_use]
     pub fn room(&self, stream: u32) -> usize {
@@ -193,6 +210,9 @@ impl Client {
                 },
                 // The middle relay says only what padding asks: a `Drop`, or its answer to `Machine`, in one body.
                 Some(1) => match Gather::default().take(&body) {
+                    Ok(Some(Message { kind: Kind::Machine, data, .. })) if data == [0] => {
+                        Some((vec![], vec![Event::Refused]))
+                    }
                     Ok(Some(Message { kind: Kind::Drop | Kind::Machine, .. })) => Some((vec![], vec![])),
                     _ => None,
                 },
@@ -245,6 +265,7 @@ impl Client {
                 Some((sendmes.iter().flat_map(|sendme| self.message(sendme)).collect(), ended.into_iter().collect()))
             }
             Kind::Sendme => self.flow.sendme(message, Instant::now()).ok().map(|()| none),
+            Kind::Published | Kind::Found => Some((vec![], vec![Event::Answer(message.clone())])),
             Kind::Drop | Kind::Connected => Some(none),
             _ => None,
         }

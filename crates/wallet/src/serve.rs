@@ -1,5 +1,5 @@
 //! `wallet serve <store> <node>`: the wallet as a process of its own beside the desktop app, so the app holds no
-//! secret (design/wallet-service.md). Requests come on standard input, one JSON object a line, and each is
+//! secret. Requests come on standard input, one JSON object a line, and each is
 //! answered in order on standard output, one line: `{"id":n,"call":"...",...}` gets `{"id":n,"ok":{...}}` or
 //! `{"id":n,"error":{"code":"...","message":"..."}}`. A line without an `id` is an event. What the wallet says as it
 //! works goes to standard error.
@@ -13,8 +13,9 @@
 //! - `new {"passphrase"}` → `{"words"}` and `restore {"words","passphrase"}` → `{}`, only while there is no `words`
 //!   file; each leaves the wallet unlocked.
 //! - `unlock {"passphrase"}` → `{"addresses"}`; `lock` → `{}`.
-//! - `balance` → `{"private","public","waiting","moving","moves","pending_out","height"}`: `private` less what is sent and
-//!   not yet mined, which is `pending_out`; `waiting` the mining rewards not yet spendable; `moving` the notes of a
+//! - `balance` → `{"private","public","waiting","ripens_at","moving","moves","pending_out","height"}`: `private` less
+//!   what is sent and not yet mined, which is `pending_out`; `waiting` the mining rewards not yet spendable, the first
+//!   of them from `ripens_at` (`null` with none), the `height` from which it is; `moving` the notes of a
 //!   pool older than the one before, which are spent only once moved (spec: "The pool schedule"); `moves` the notes
 //!   the next payment moves first, each in a transaction of its own.
 //! - `activity {"from","count"}` → `{"items":[...]}`, newest first, change left out: `kind` (`received`, `sent`,
@@ -25,9 +26,12 @@
 //! - `fee {"for":"send","to","amount"}` or `{"for":"move","direction","amount"}` → `{"fee"}`.
 //! - `send {"passphrase","to","amount","memo"[,"direct"]}`, `to` a private, unified or public address, and
 //!   `move {"passphrase","direction":"shield"|"unshield","amount"[,"direct"]}` → `{"txid"}`, each answered after
-//!   `{"id":n,"event":"proving"}`. The wallet keeps no spend key between payments, so each first moves the notes
-//!   the payment spends from the pool before the newest, one transaction a note, and then pays from them (spec: "The pool schedule"). `"direct":true` sends it to the node as it is when three relays cannot be drawn
-//!   (audit #86); without it that is the error `relays`.
+//!   `{"id":n,"event":"proving"}`. A payment spends the newest pool's notes alone (#141). `"direct":true` sends it
+//!   to the node as it is when three relays cannot be drawn (audit #86); without it that is the error `relays`.
+//! - `move {"passphrase","direction":"pools"}` → `{}`: the mover's step, as `wallet move` takes it, the first note
+//!   `moves` counts moved, or with none the rewards due re-noted, one transaction (spec: "The pool schedule"). The
+//!   wallet keeps no spend key between requests, so the app asks for it now and then while `moves` is above 0 or
+//!   rewards wait, at times of its own, never with a payment.
 //! - Events: `{"event":"node","state":"catching_up"|"up_to_date"|"unreachable","height","peers":null}`, once each
 //!   time it changes (a node tells a wallet nothing of its peers), and `{"event":"locked"}`.
 //!
@@ -36,7 +40,7 @@
 //! Provisional.
 
 use crate::rpc::lock as held;
-use crate::{ADDRESSES, HALT, Reader, SERVING, again, chain, random, readied, send, tag, written};
+use crate::{ADDRESSES, HALT, REACHED, Reader, SERVING, again, chain, moved, random, send, tag, waiting, written};
 use hash::Digest;
 use keys::Seed;
 use rpc::{Json, quote};
@@ -49,7 +53,7 @@ use std::time::{Duration, Instant};
 use wallet::{Ledger, PENDING};
 use zeroize::{Zeroize, Zeroizing};
 
-/// How long the wallet stays unlocked with no request (design/wallet-service.md).
+/// How long the wallet stays unlocked with no request.
 const IDLE: Duration = Duration::from_secs(600);
 /// How often it follows the node.
 const EVERY: Duration = Duration::from_secs(10);
@@ -77,7 +81,6 @@ pub fn serve(store: &Path, node: &str) -> io::Result<()> {
         following: Mutex::new(()),
         last: Mutex::new(Instant::now()),
         told: Mutex::new(String::new()),
-        direct: std::sync::atomic::AtomicBool::new(false),
         done: std::sync::atomic::AtomicBool::new(false),
     };
     std::thread::scope(|scope| {
@@ -103,8 +106,6 @@ struct Service<'a> {
     last: Mutex<Instant>,
     /// The last `node` event, so each is told once.
     told: Mutex<String>,
-    /// Whether a payment was sent to the node as it is: one sent again goes the same way.
-    direct: std::sync::atomic::AtomicBool,
     done: std::sync::atomic::AtomicBool,
 }
 
@@ -186,6 +187,10 @@ impl Service<'_> {
                 Ok(addresses(&open.as_ref().ok_or_else(|| wrong("locked", "the wallet is locked"))?.reader))
             }
             Some("fee") => self.viewed(|view, _| fee(view, request)),
+            Some("move") if request.get("direction").text() == Some("pools") => {
+                let seed = self.seed(passphrase()?)?;
+                self.pools(&seed)
+            }
             Some(call @ ("send" | "move")) => {
                 let seed = self.seed(passphrase()?)?;
                 let (command, rest) = self.viewed(|view, _| order(view, call, request))?;
@@ -259,22 +264,28 @@ impl Service<'_> {
 
     /// Makes, proves and sends the payment `command` with `rest`, as the command of that name does: its ID.
     fn paid(&self, seed: &Seed, command: &str, rest: &[String], direct: bool) -> Answer {
+        // Each step on standard error, which the app may time: a payment's wait is measured, not guessed.
+        eprintln!("reading the chain");
         let _one = held(&self.following);
         let reader = held(&self.open).as_ref().map(|open| Arc::clone(&open.reader));
         let reader = reader.ok_or_else(|| wrong("locked", "the wallet is locked"))?;
         let mut followed = chain(&reader, self.store, self.node, &[]).map_err(|e| wrong("node", &e.to_string()))?;
         followed.1.direct |= direct;
-        self.direct.fetch_or(direct, Ordering::Relaxed);
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
-        // Only the notes the payment spends from the pool before the newest move first, as the program's (audit
-        // #139); the rest move at their drawn heights.
-        if ["pay", "unshield"].contains(&command) {
-            let ready = readied(command, &rest, seed, &reader, (self.store, self.node), followed);
-            followed = ready.map_err(|e| refused(&e))?;
-            followed.1.direct |= direct;
-        }
+        // A payment spends the newest pool's notes alone; what waits to move is the refusal's reason (#141).
         let sent = send(command, &rest, seed, &reader, self.store, followed);
         Ok(Zeroizing::new(format!(r#"{{"txid":"{}"}}"#, rpc::hex(&sent.map_err(|e| refused(&e))?))))
+    }
+
+    /// The mover's step, as `wallet move` takes it: the first note due moved, or else the rewards due re-noted
+    /// (audit #162). The wallet keeps no spend key between requests, so the app asks for it.
+    fn pools(&self, seed: &Seed) -> Answer {
+        let _one = held(&self.following);
+        let reader = held(&self.open).as_ref().map(|open| Arc::clone(&open.reader));
+        let reader = reader.ok_or_else(|| wrong("locked", "the wallet is locked"))?;
+        let followed = chain(&reader, self.store, self.node, &[]).map_err(|e| wrong("node", &e.to_string()))?;
+        moved(seed, &reader, self.store, self.node, followed, false).map_err(|e| refused(&e))?;
+        Ok(Zeroizing::new("{}".to_owned()))
     }
 
     /// Follows the node every `EVERY`, and at once after an unlock; locks after `IDLE` with no request but reads.
@@ -306,14 +317,31 @@ impl Service<'_> {
         if fresh {
             self.event("catching_up", None);
         }
-        let (view, mut node, _) = match chain(&reader, self.store, self.node, &[]) {
+        // A long read tells how far it has come each second, so the app shows a height while it catches up.
+        let read = std::sync::atomic::AtomicBool::new(false);
+        let followed = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                while !read.load(Ordering::Relaxed) {
+                    std::thread::sleep(Duration::from_secs(1));
+                    let reached = REACHED.load(Ordering::Relaxed);
+                    if fresh && reached > 0 && !read.load(Ordering::Relaxed) {
+                        self.event("catching_up", Some(reached));
+                    }
+                }
+            });
+            let followed = chain(&reader, self.store, self.node, &[]);
+            read.store(true, Ordering::Relaxed);
+            followed
+        });
+        let (view, mut node, _) = match followed {
             Ok(followed) => followed,
             // Stopped by a lock: the node is as it was, and the app was told `locked`.
             Err(e) if e.kind() == ErrorKind::Interrupted => return,
             Err(_) => return self.event("unreachable", None),
         };
-        // A payment sent again goes as it went: a refusal here is no sign of the node.
-        node.direct |= self.direct.load(Ordering::Relaxed);
+        // A payment sent again goes by the relays, also after one sent directly: that choice was for the one payment,
+        // and one that went by relays, handed to the node as it is, would show whose it was (audit #140). A refusal
+        // here is no sign of the node.
         if let Err(e) = again(&reader.key, self.store, &view, &mut node) {
             eprintln!("{e}");
         }
@@ -337,7 +365,7 @@ impl Service<'_> {
 }
 
 /// The balance: what is spendable less what is sent and not mined, the public coins, the rewards not yet
-/// spendable, and what is out.
+/// spendable with the first block one of them can be spent at (`null` with none), and what is out.
 fn balance(view: &Ledger, reader: &Reader) -> Zeroizing<String> {
     let plain = || view.notes.iter().filter(|(coin, _)| view.own(coin) && coin.note.lock.is_none());
     let current = |coin: &wallet::Owned| coin.pool + 1 >= view.newest();
@@ -346,10 +374,12 @@ fn balance(view: &Ledger, reader: &Reader) -> Zeroizing<String> {
     let moves = view.due().len();
     let out = pending_out(view, reader);
     let waiting: u64 = view.ripening().iter().map(|(value, _)| value).sum();
+    let ripens_at = view.ripening().iter().map(|(_, matures_at)| matures_at + 1).min();
+    let ripens_at = ripens_at.map_or_else(|| "null".to_owned(), |at| at.to_string());
     let (public, height) = (wallet::total(&view.public).unwrap_or(u64::MAX), view.end.height);
     let private = all.saturating_sub(out);
     Zeroizing::new(format!(
-        r#"{{"private":{private},"public":{public},"waiting":{waiting},"moving":{moving},"moves":{moves},"pending_out":{out},"height":{height}}}"#
+        r#"{{"private":{private},"public":{public},"waiting":{waiting},"ripens_at":{ripens_at},"moving":{moving},"moves":{moves},"pending_out":{out},"height":{height}}}"#
     ))
 }
 
@@ -448,14 +478,16 @@ fn addresses(reader: &Reader) -> Zeroizing<String> {
 fn fee(view: &Ledger, request: &Json) -> Answer {
     let amount = request.get("amount").number().ok_or_else(|| wrong("amount", "a whole number of units"))?;
     let scale = view.scale();
-    let chosen = |pays| wallet::choose(view.free(), pays, amount, scale).map(|(_, fee)| fee);
+    // A payment spends the newest pool's notes alone (#141), so its fee is reckoned on them.
+    let newest = || view.free().filter(|(coin, _)| coin.pool == view.newest());
+    let chosen = |pays| wallet::choose(newest(), pays, amount, scale).map(|(_, fee)| fee);
     let fee = match (request.get("for").text(), request.get("direction").text()) {
         (Some("send"), _) => chosen(usize::from(!request.get("to").text().is_some_and(public))),
         (Some("move"), Some("unshield")) => chosen(0),
-        (Some("move"), Some("shield")) => wallet::fee_at(0, 0, scale),
+        (Some("move"), Some("shield")) => wallet::spread(0, amount, scale),
         _ => return Err(wrong("call", "for is send or move, and a move's direction shield or unshield")),
     };
-    let fee = fee.ok_or_else(|| wrong("funds", "too little"))?;
+    let fee = fee.ok_or_else(|| wrong("funds", &waiting(view).to_string()))?;
     Ok(Zeroizing::new(format!(r#"{{"fee":{fee}}}"#)))
 }
 
@@ -549,7 +581,6 @@ mod tests {
             following: Mutex::new(()),
             last: Mutex::new(Instant::now()),
             told: Mutex::new(String::new()),
-            direct: std::sync::atomic::AtomicBool::new(false),
             done: std::sync::atomic::AtomicBool::new(false),
         }
     }
@@ -628,7 +659,9 @@ mod tests {
             paid(own, 3_000, 98, None),
             paid([4; 64], 4_000, 99, None),
         ];
-        let balance = rpc::parse(&balance(&view, &reader)).unwrap();
+        let raw = balance(&view, &reader);
+        assert!(raw.contains(r#""waiting":0,"ripens_at":null"#), "no reward ripens: {}", raw.as_str());
+        let balance = rpc::parse(&raw).unwrap();
         assert_eq!(balance.get("pending_out").number(), Some(4_007), "what is out, the shielding and the dropped not");
         assert_eq!((balance.get("private").number(), balance.get("height").number()), (Some(0), Some(100)));
         assert_eq!((balance.get("moving").number(), balance.get("moves").number()), (Some(0), Some(0)));
@@ -648,7 +681,9 @@ mod tests {
         let fee =
             |text: &str| fee(&view, &rpc::parse(text).unwrap()).map(|ok| ok.to_string()).map_err(|(code, _)| code);
         assert_eq!(fee(r#"{"for":"send","to":"x","amount":5}"#), Err("funds"), "no notes");
-        assert!(fee(r#"{"for":"move","direction":"shield","amount":5}"#).is_ok_and(|ok| ok.starts_with(r#"{"fee":"#)));
+        assert!(
+            fee(r#"{"for":"move","direction":"shield","amount":500000}"#).is_ok_and(|ok| ok.starts_with(r#"{"fee":"#))
+        );
         assert_eq!(fee(r#"{"for":"move","direction":"up","amount":5}"#), Err("call"));
         let order = |text: &str| order(&view, "move", &rpc::parse(text).unwrap()).map_err(|(code, _)| code);
         assert_eq!(order(r#"{"direction":"shield","amount":5}"#).map(|(command, _)| command), Err("funds"));

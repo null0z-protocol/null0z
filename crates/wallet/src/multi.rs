@@ -2,7 +2,7 @@
 //! addresses, a spend of its coins written to a file, each member signing that file in turn with its own words,
 //! and sending it once `k` have. No member's words leave its machine; the file holds nothing secret.
 
-use super::{ADDRESSES, connect, follow, random, seed, t_address, units, usage};
+use super::{ADDRESSES, follow, random, seed, t_address, units, usage};
 use keys::TAddr;
 use std::io::{self, Error, ErrorKind};
 use tx::{Multi, TInput, TOutput, Tx};
@@ -182,7 +182,9 @@ fn send(node: &str, file: &str) -> io::Result<()> {
     if short || tx.t_inputs.iter().any(|input| input.key == [0; keys::T_KEY]) {
         return Err(Error::other("not yet signed by enough members"));
     }
-    connect(node)?.send(tx, *random()?)?;
+    // The link follows the chain first: a path of relays is drawn from the registrations it shows (audit #142).
+    let (_, mut link, _) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
+    link.send(tx, *random()?)?;
     println!("sent; the chain takes it from block {} on", tx::MULTI_FROM);
     Ok(())
 }

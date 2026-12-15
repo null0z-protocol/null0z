@@ -113,6 +113,11 @@ where
         (cap, tree)
     }
 
+    /// The leaves: the digests above them are of salted rows, or of public ones.
+    fn wipe<M: Matrix<P::Value>>(&self, prover_data: &mut Self::ProverData<M>) {
+        prover_data.leaves.iter_mut().for_each(Matrix::wipe);
+    }
+
     /// Hash every row as the producer hands it over, then build the tree above those digests.
     fn commit_matrix_streamed<Fill>(
         &self,

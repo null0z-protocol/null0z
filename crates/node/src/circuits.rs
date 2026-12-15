@@ -19,7 +19,7 @@
 //! stream has a thread that reads what it reaches and sends it on as the circuit's windows let it, and one that
 //! writes what the client sent and tells the table as each body goes on, so a slow reader there slows the client.
 //!
-//! An operator may limit what the relay sends for circuits (section 19, the relay's settings): a rate in bytes a
+//! An operator may limit what the relay sends for circuits (section 17, the relay's settings): a rate in bytes a
 //! second with a burst, and an amount a calendar month past which the relay takes no new circuit until the month
 //! ends. Circuits already made go on, and a client moves its streams to a new circuit within ten minutes, so the
 //! month's amount is passed by at most that much. Chain traffic is not counted: it is small beside a circuit's.
@@ -36,7 +36,7 @@ use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAdd
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::{self, Scope};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tx::Proved;
@@ -49,8 +49,8 @@ const CONNECT: Duration = Duration::from_secs(10);
 /// How long a stream's reader waits before it looks again at a window that was shut.
 const SHUT: Duration = Duration::from_millis(5);
 
-/// How often the relay looks for padding due (`design/padding.md`): a middle's opening is 24 cells over 2 s, one in
-/// about 80 ms, so they go out near their drawn times rather than together at each second's tick.
+/// How often the relay looks for padding due (`docs/network.md`, section 19): a middle's opening is 24 cells over 2 s,
+/// one in about 80 ms, so they go out near their drawn times rather than together at each second's tick.
 const PADDING: Duration = Duration::from_millis(20);
 
 /// The cells one link's queue holds (provisional): about 16 MB.
@@ -270,7 +270,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// The node as a relay that sends for circuits only as `limits` let it, its month's count kept in the file
-    /// `accounting` of `dir` (`docs/network.md`, section 19).
+    /// `accounting` of `dir` (`docs/network.md`, section 17).
     #[must_use]
     pub fn limited(mut self, limits: Limits, dir: &Path) -> Self {
         let file = dir.join("accounting");
@@ -300,16 +300,62 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     pub(crate) fn circuited(&self, relay: impl FnOnce(&mut Relay<SocketAddr>) -> Vec<(SocketAddr, Cell)>) {
         let mut circuits = lock(&self.circuits);
         let out = relay(&mut circuits);
+        self.asked(circuits, out);
+    }
+
+    /// Sends `out` and hands on what the circuits asked; a directory's answer goes back the same way.
+    fn asked(&self, mut circuits: MutexGuard<Relay<SocketAddr>>, out: Vec<(SocketAddr, Cell)>) {
         self.cells(&mut circuits, out);
+        let mut directory = vec![];
         for ask in circuits.asks() {
             match ask {
                 Ask::Begin { circuit, stream, place } if !self.listed(&place) => {
                     let out = circuits.end(circuit, stream);
                     self.cells(&mut circuits, out);
                 }
+                Ask::Directory { circuit, message } => directory.push((circuit, message)),
                 ask => _ = lock(&self.exits.asked).send(ask),
             }
         }
+        // The directory reads the chain, which is not locked under the circuits.
+        drop(circuits);
+        for (circuit, message) in directory {
+            let answer = self.directory(&message);
+            let mut circuits = lock(&self.circuits);
+            let out = circuits.answer(circuit, &answer);
+            self.asked(circuits, out);
+        }
+    }
+
+    /// The directory's answer to a `Publish` or a `Fetch`. A descriptor is kept under one of the last
+    /// `service::RECENT` blocks, for an index of this relay's arc of the ring of relays registered two periods before
+    /// this service period, in this period or the next once the next one's seed is on the chain.
+    ///
+    /// The chain's part is read once for each tip, and only when the chain is not locked: a block checked under its
+    /// lock never holds up the circuits a link carries, and what was read for the tip before serves meanwhile. A
+    /// `Fetch` reads none of it, and a `Publish` none before its stamp shows the work (audit #156).
+    fn directory(&self, message: &circuit::message::Message) -> circuit::message::Message {
+        use circuit::message::{Kind, Message};
+        let (mut directory, now) = (lock(&self.directory), Instant::now());
+        if message.kind != Kind::Publish {
+            let found = directory.kept.fetch(&message.data, now).map_or_else(Vec::new, <[u8]>::to_vec);
+            return Message { kind: Kind::Found, stream: 0, data: found };
+        }
+        if let Ok(forks) = self.forks.try_lock() {
+            let tip = forks.at(usize::try_from(forks.state().height()).unwrap_or(0).wrapping_sub(1));
+            if directory.chain.as_ref().is_none_or(|chain| chain.tip != tip) {
+                directory.chain = Some(Chain::read(&forks, tip));
+            }
+        }
+        let Directory { kept, chain } = &mut *directory;
+        let Some(chain) = chain else {
+            return Message { kind: Kind::Published, stream: 0, data: vec![service::NEVER] };
+        };
+        let own = keys::node_name(self.identity.key());
+        let ours =
+            |index: &[u8; 32]| chain.rings.iter().flatten().any(|(ring, seed)| service::keeps(index, &own, ring, seed));
+        let code = kept.publish(&message.data, now, |id| chain.recent.contains(id), ours);
+        Message { kind: Kind::Published, stream: 0, data: vec![code] }
     }
 
     /// Whether `place` is one the node opens streams to. A name is judged by its port here; what it resolves to, when
@@ -319,14 +365,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         match place.parse() {
             Ok(at) => self.exits.places.contains(&at) || self.reaches(at),
             Err(_) => place.rsplit_once(':').is_some_and(|(host, port)| {
-                !host.is_empty() && !nlz(host) && port.parse().is_ok_and(|port| self.carries(port))
+                !host.is_empty() && !circuit::nlz(host) && port.parse().is_ok_and(|port| self.carries(port))
             }),
         }
     }
 
     /// Whether the open web's `at` is one the node's ports take it to.
     fn reaches(&self, at: SocketAddr) -> bool {
-        self.carries(at.port()) && public(at.ip()) && self.relay.is_none_or(|(own, _)| own.ip() != at.ip())
+        self.carries(at.port()) && public(at.ip()) && self.relay.is_none_or(|own| own.ip() != at.ip())
     }
 
     /// Whether the node's policy accepts `port`.
@@ -412,6 +458,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     Ask::End { circuit, stream } => {
                         _ = lock(&self.exits.writers).remove(&(circuit.0, circuit.1, stream));
                     }
+                    // Answered as it came, in `circuited`.
+                    Ask::Directory { .. } => {}
                 }
             }
         });
@@ -458,6 +506,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             _ = far.shutdown(Shutdown::Both);
             return;
         }
+        // A place is a stranger's bytes: no space or line in it may break the record's lines.
+        circuit::trace(
+            "open",
+            format_args!("{}/{}/{stream}", circuit.0, circuit.1),
+            &place.replace(char::is_whitespace, "_"),
+            0,
+        );
         streams.spawn(move || self.write(near, &written, circuit, stream));
         let mut read = vec![0; 16 * DATA];
         'reading: loop {
@@ -473,6 +528,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 Ok(0) | Err(_) => break,
                 Ok(count) => count,
             };
+            circuit::trace("exit", format_args!("{}/{}/{stream}", circuit.0, circuit.1), "in", count);
             let mut at = 0;
             while at < count {
                 let mut sent = 0;
@@ -504,6 +560,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 lock(&self.exits.writers).remove(&(circuit.0, circuit.1, stream));
                 break;
             }
+            circuit::trace("exit", format_args!("{}/{}/{stream}", circuit.0, circuit.1), "out", data.len());
             self.circuited(|relay| relay.handed(circuit, stream, 1));
         }
         _ = near.shutdown(Shutdown::Both);
@@ -578,10 +635,38 @@ fn public(ip: IpAddr) -> bool {
     }
 }
 
-/// Whether `host` is a `.nlz` name.
-fn nlz(host: &str) -> bool {
-    let host = host.strip_suffix('.').unwrap_or(host).as_bytes();
-    host.len() >= 4 && host[host.len() - 4..].eq_ignore_ascii_case(b".nlz")
+/// What a relay keeps as a services' directory: the descriptors, and the part of the chain it judges them by.
+#[derive(Default)]
+pub(crate) struct Directory {
+    kept: service::Directory,
+    chain: Option<Chain>,
+}
+
+/// The part of the chain a directory judges a `Publish` by, read at one tip: the last `service::RECENT` blocks' IDs,
+/// and this service period's ring and seed and the next one's, once its seed is on the chain.
+struct Chain {
+    tip: Option<hash::Digest>,
+    recent: Vec<hash::Digest>,
+    rings: [Option<(Vec<[u8; 32]>, hash::Digest)>; 2],
+}
+
+impl Chain {
+    /// Reads the chain's part at `tip`, the active chain's last block.
+    fn read(forks: &forks::Forks, tip: Option<hash::Digest>) -> Self {
+        let height = forks.state().height();
+        let at = |height: u64| forks.at(usize::try_from(height).ok()?);
+        let recent = (height.saturating_sub(service::RECENT)..height).filter_map(at).collect();
+        let relays: Vec<([u8; 32], u64)> = forks.state().relays_since().collect();
+        // A period's ring: the relays registered two whole periods before it, so no name was ground for a place once
+        // its seed was known (audit #153). Its seed is the ID of the block 12 before it.
+        let ring = |period: u64| {
+            let start = period * service::PERIOD;
+            let fit = relays.iter().filter(|(_, since)| since + 2 * service::PERIOD <= start);
+            Some((fit.map(|(name, _)| *name).collect(), at(start.saturating_sub(12))?))
+        };
+        let period = height / service::PERIOD;
+        Chain { tip, recent, rings: [ring(period), ring(period + 1)] }
+    }
 }
 
 /// Writes a link's queued cells, a circuit's in order and the circuits in turn, until the queue goes or the link
@@ -620,6 +705,7 @@ fn write(
         if !sent {
             break;
         }
+        circuit::trace("link", at, "out", 1);
     }
     // What is left in the queue goes with it. Nothing is queued once it is closed, and a cell is counted under the
     // ledger's lock, so none is missed. Looking through the keys happens once, as the link ends.
@@ -633,7 +719,7 @@ fn write(
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, Lines, Meter, itself, month, nlz, notice, public};
+    use super::{Limits, Lines, Meter, itself, month, notice, public};
     use std::io::{Read, Write};
     use std::net::{TcpListener, TcpStream};
     use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -680,8 +766,6 @@ mod tests {
         ] {
             assert!(public(open.parse().unwrap()), "{open}");
         }
-        assert!(nlz("null0z.nlz") && nlz("A.NLZ") && nlz("x.nlz."));
-        assert!(!nlz("null0z.org") && !nlz("nlz") && !nlz(".nl") && !nlz("é") && !nlz("aénlz"));
         // A link from this machine to an address of its own has that address at both ends (audit #132).
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         assert!(itself(&TcpStream::connect(listener.local_addr().unwrap()).unwrap()));

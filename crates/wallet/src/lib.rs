@@ -65,6 +65,8 @@ const COIN: usize = 4 + 8 + 8 + 4 + 64 + 64 + 64 + DEPTH * 64 + 8 + 64 + MEMO + 
 const PAID: usize = 64 + 64 + 4 * 8 + MEMO;
 /// The bytes of a move in the store: its transaction, index, address, value, height and whether it was spent.
 const MOVE: usize = 64 + 4 + 4 + 8 + 8 + 1;
+/// Bytes of a note received and spent in the store: its place, height, value, whether mined, and memo.
+const RECEIVED: usize = 3 * 8 + 1 + MEMO;
 /// Bytes of a transparent coin in a saved view: its transaction, its place there, its address and its value.
 const PUBLIC: usize = 64 + 4 + 4 + 8;
 /// Bytes of a held coin in the store: a public coin and the term and name of its bond.
@@ -376,6 +378,33 @@ pub struct Paid {
     pub mined: Option<u64>,
     /// The memo sent with it.
     pub memo: [u8; MEMO],
+    /// Whether public coins paid it: a shielding, or relay pay taken in. A payment to the wallet's own address 0
+    /// from its notes pays the same owner tag and is not one.
+    pub public: bool,
+}
+
+/// A note paid to the wallet and since spent: what the history shows of it once it is gone from the notes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Received {
+    /// Its place in its pool's tree.
+    pub position: u64,
+    /// The height of the block that made it.
+    pub height: u64,
+    /// Amount in smallest units.
+    pub value: u64,
+    /// Whether it was a mining reward.
+    pub mined: bool,
+    /// The memo it came with.
+    pub memo: [u8; MEMO],
+}
+
+/// How many rewards a block pays at most, for telling a reward from a payment by its `rho`.
+pub const REWARDS: u32 = 4;
+
+/// Whether `coin` is a mining reward: its `rho` is one its block's height fixes (`coinbase::rho`).
+#[must_use]
+pub fn mined(coin: &Owned) -> bool {
+    (0..REWARDS).any(|index| coinbase::rho(coin.height, index) == coin.note.rho)
 }
 
 /// The wallet's view of a chain, made block by block from the first: the commitment tree, and the wallet's unspent
@@ -426,6 +455,9 @@ pub struct Ledger {
     /// Every transparent coin a transaction paid to `t_addrs` and every one a transaction spent, oldest first: what
     /// an exchange's calls list (`wallet rpc`).
     pub moves: Vec<Move>,
+    /// The notes paid to the wallet, change and others' saved notes aside, that a block since spent, oldest
+    /// first: unspent ones are in `notes`.
+    pub received: Vec<Received>,
     /// How many transactions each of the last `SEEN` blocks read held, newest last; not kept on disk.
     busy: VecDeque<usize>,
 }
@@ -499,6 +531,25 @@ fn moves(b: &[u8]) -> Option<(Vec<Move>, bool)> {
     Some((moves.collect::<Option<_>>()?, !worn.is_empty()))
 }
 
+/// The notes received and spent as [`Ledger::encode`] wrote them, after marking each of `paid` public as `kinds`
+/// says: `None` if either is torn.
+fn received(paid: &mut [Paid], kinds: &[u8], b: &[u8]) -> Option<Vec<Received>> {
+    if kinds.len() != paid.len() {
+        return None;
+    }
+    for (paid, kind) in paid.iter_mut().zip(kinds) {
+        paid.public = *kind == 1;
+    }
+    let (each, torn) = b.as_chunks::<RECEIVED>();
+    let each = each.iter().map(|b| {
+        let b = &mut &b[..];
+        let [position, height, value] = take::<24>(b)?.as_chunks().0.first_chunk()?.map(u64::from_le_bytes);
+        let [mined] = *take(b)?;
+        Some(Received { position, height, value, mined: mined == 1, memo: *take(b)? })
+    });
+    each.collect::<Option<_>>().filter(|_| torn.is_empty())
+}
+
 impl Ledger {
     /// A view of no blocks yet, for the notes `viewer` finds.
     #[must_use]
@@ -525,6 +576,7 @@ impl Ledger {
             bond_addrs: vec![],
             held: vec![],
             moves: vec![],
+            received: vec![],
             busy: VecDeque::new(),
         }
     }
@@ -588,13 +640,26 @@ impl Ledger {
     /// `PENDING` blocks spends is not due again, nor one worth no more than a move's fee (audit #161).
     #[must_use]
     pub fn due(&self) -> Vec<&Coin> {
+        self.movable().filter(|(coin, _)| self.due_at(coin) <= self.end.height).collect()
+    }
+
+    /// The height from which the notes still to move are all due, `None` with none to move: the latest of their
+    /// drawn heights, which a person waiting to spend them is told.
+    #[must_use]
+    pub fn moved_by(&self) -> Option<u64> {
+        self.movable().map(|(coin, _)| self.due_at(coin)).max()
+    }
+
+    /// The height from which `coin` is due to move (`Ledger::due`): its drawn height in the newest pool's period,
+    /// or now for a note older than the pool before.
+    fn due_at(&self, coin: &Owned) -> u64 {
         let (newest, height) = (self.newest(), self.end.height);
-        let drawn = |coin: &Owned| {
-            let lot = hash::hash(hash::Tag::Lot, &[&*self.viewer.nk, &coin.nullifier, &newest.to_le_bytes()]);
-            u64::from_le_bytes(*lot.first_chunk().unwrap_or(&[0; 8])) % money::PERIOD
-        };
-        let due = |coin: &Owned| coin.pool + 1 < newest || height % money::PERIOD >= drawn(coin);
-        self.movable().filter(|(coin, _)| due(coin)).collect()
+        if coin.pool + 1 < newest {
+            return height;
+        }
+        let lot = hash::hash(hash::Tag::Lot, &[&*self.viewer.nk, &coin.nullifier, &newest.to_le_bytes()]);
+        let drawn = u64::from_le_bytes(*lot.first_chunk().unwrap_or(&[0; 8])) % money::PERIOD;
+        u64::from(newest) * money::PERIOD + drawn
     }
 
     /// The notes a move may take: in any pool before the newest, however old (no pool closes, spec: "The pool
@@ -731,6 +796,12 @@ impl Ledger {
         });
         put(&moves.collect::<Vec<_>>());
         put(&self.bond.to_le_bytes());
+        put(&self.paid.iter().map(|paid| u8::from(paid.public)).collect::<Vec<_>>());
+        let received = self.received.iter().flat_map(|r| {
+            let numbers = [r.position, r.height, r.value].map(u64::to_le_bytes);
+            [numbers.as_flattened(), &[u8::from(r.mined)], &r.memo].concat()
+        });
+        put(&Zeroizing::new(received.collect::<Vec<_>>()));
         for (coin, path) in &self.notes {
             let (note, lock) = (&coin.note, note::lock_bytes(coin.note.lock.as_ref()));
             let (place, value) = (coin.position.to_le_bytes(), note.value.to_le_bytes());
@@ -753,10 +824,14 @@ impl Ledger {
     #[must_use]
     pub fn decode(viewer: Viewer, b: &[u8]) -> Option<Ledger> {
         // A view kept before relay pay was held has no list of it, nor of which relays' outputs are channels; one
-        // kept before the moves has none of them: each reads as one with none.
-        let read =
-            Self::read(b, 3).or_else(|| Self::read(b, 2)).or_else(|| Self::read(b, 1)).or_else(|| Self::read(b, 0));
-        read.map(|ledger| Ledger { viewer, ..ledger })
+        // kept before the moves has none of them; one kept before the spent notes received none of those, and a
+        // payment to address 0 in it is taken for a shielding: each reads as one with none.
+        let (parts, mut ledger) = (0..=4).rev().find_map(|parts| Some((parts, Self::read(b, parts)?)))?;
+        let home = viewer.addresses.first().map(|(_, tag, _)| *tag);
+        for paid in ledger.paid.iter_mut().filter(|paid| parts < 4 && Some(paid.owner) == home) {
+            paid.public = true;
+        }
+        Some(Ledger { viewer, ..ledger })
     }
 
     fn read(mut b: &[u8], parts: u8) -> Option<Ledger> {
@@ -781,9 +856,10 @@ impl Ledger {
                 at,
                 mined: (mined != u64::MAX).then_some(mined),
                 memo: *take(b)?,
+                public: false,
             })
         });
-        let (paid, mut coinbases, mut maturing) = (paid.collect::<Option<_>>()?, chunked(b)?, VecDeque::new());
+        let (mut paid, mut coinbases, mut maturing) = (paid.collect::<Option<Vec<_>>>()?, chunked(b)?, VecDeque::new());
         while !coinbases.is_empty() {
             maturing.push_back(Coinbase::decode(chunked(&mut coinbases)?)?);
         }
@@ -831,6 +907,7 @@ impl Ledger {
         }
         let (moves, worn) = moves(if parts >= 2 { chunked(b)? } else { &[] })?;
         let bond = if parts >= 3 { u64::from_le_bytes(*chunked(b)?.first_chunk()?) } else { money::BOND };
+        let received = if parts >= 4 { received(&mut paid, chunked(b)?, chunked(b)?)? } else { vec![] };
         let (coins, left) = b.as_chunks::<COIN>();
         let notes = coins.iter().map(|b| read_coin(&mut &b[..])).collect::<Option<_>>()?;
         let whole = rest.is_empty() && odd.is_empty() && part.is_empty() && torn.is_empty() && left.is_empty();
@@ -855,6 +932,7 @@ impl Ledger {
             bond_addrs: bond_addrs.to_vec(),
             held,
             moves,
+            received,
             busy: VecDeque::new(),
         })
     }
@@ -934,6 +1012,7 @@ impl Ledger {
             self.notes.extend(found.chain(backed).map(|coin| (coin, tree.path())));
         }
         let spent: HashSet<&Digest> = block.txs.iter().flat_map(|tx| &tx.nullifiers).collect();
+        self.spent(&spent);
         self.notes.retain(|(coin, _)| !spent.contains(&coin.nullifier));
         self.sent.retain(|(_, at)| at.saturating_add(PENDING) > self.end.height);
         for paid in self.paid.iter_mut().filter(|paid| paid.mined.is_none() && spent.contains(&paid.nullifier)) {
@@ -1042,6 +1121,22 @@ impl Ledger {
 }
 
 impl Ledger {
+    /// Keeps in `received` what was paid to the wallet of the notes `spent` takes: its history once they are gone.
+    fn spent(&mut self, spent: &HashSet<&Digest>) {
+        let gone = self.notes.iter().filter(|(coin, _)| spent.contains(&coin.nullifier));
+        let gone: Vec<Received> = gone
+            .filter(|(coin, _)| self.own(coin) && !self.change(coin))
+            .map(|(coin, _)| Received {
+                position: coin.position,
+                height: coin.height,
+                value: coin.note.value,
+                mined: mined(coin),
+                memo: coin.note.memo,
+            })
+            .collect();
+        self.received.extend(gone);
+    }
+
     /// The transparent coins `block` spends, each the wallet's among them kept as a move.
     fn spending(&mut self, block: &Block) -> HashSet<(Digest, u32)> {
         let by: HashMap<(Digest, u32), Digest> = (block.txs.iter())
@@ -2247,7 +2342,16 @@ mod tests {
         let outputs = [note(note::rho(&sent, 1)), note([8; 64])].map(|note| send(&note, &to, [1; 32]));
         let found = Viewer::new(&SEED, 1).scan((0u64..).zip(&outputs));
         let mut ledger = Ledger::new(Viewer::new(&SEED, 1));
-        let paid = Paid { nullifier: sent, owner: [0; 64], amount: 1, fee: 0, at: 0, mined: None, memo: [0; MEMO] };
+        let paid = Paid {
+            nullifier: sent,
+            owner: [0; 64],
+            amount: 1,
+            fee: 0,
+            at: 0,
+            mined: None,
+            memo: [0; MEMO],
+            public: false,
+        };
         ledger.paid.push(paid);
         assert_eq!(found.iter().map(|coin| ledger.change(coin)).collect::<Vec<_>>(), [true, false]);
     }
@@ -2443,13 +2547,16 @@ mod tests {
         tx.proof = vec![1];
         // The list of payments sent: a payment in it is marked once a block spends its note.
         let (nullifier, owner, at) = (tx.nullifiers[0], keys::address(&THEM, 0).owner, ours.end.height);
-        let paid = Paid { nullifier, owner, amount: 7, fee, at, mined: None, memo: [4; MEMO] };
-        ours.paid = vec![paid.clone(), Paid { nullifier: [5; 64], ..paid.clone() }];
+        let paid = Paid { nullifier, owner, amount: 7, fee, at, mined: None, memo: [4; MEMO], public: false };
+        ours.paid = vec![paid.clone(), Paid { nullifier: [5; 64], public: true, ..paid.clone() }];
         let ours_tx = tx.encode();
         let paying = block(&mut state, &miner, vec![tx]);
         assert!(them.add(Block::decode(&paying.encode()).unwrap(), NOW, WORK) && ours.add(paying, NOW, WORK));
         assert_eq!(held(&ours), money::reward(1) + money::reward(2) - 7 - fee, "another reward, less what was paid");
         assert_eq!((ours.paid[0].mined, ours.paid[1].mined), (Some(at), None));
+        // The reward it spent stays in the history; the change is no payment received.
+        let got = ours.received.iter().map(|got| (got.height, got.value, got.mined)).collect::<Vec<_>>();
+        assert_eq!(got, [(1, money::reward(1), true)]);
         let mut late = Ledger::new(Viewer::new(&THEM, 1));
         let third = block(&mut state, &miner, vec![]);
         assert!(!late.add(Block::decode(&third.encode()).unwrap(), NOW, WORK), "a block that is not the first");

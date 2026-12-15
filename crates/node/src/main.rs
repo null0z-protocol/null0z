@@ -895,7 +895,8 @@ fn mine(
                     "block",
                     &format!(
                         "found block {}, waiting for the network to build on it ({} kept since the start)",
-                        node.height(),
+                        // The state's height is the next block's: the one found is the last.
+                        node.height().saturating_sub(1),
                         node.kept()
                     ),
                 );

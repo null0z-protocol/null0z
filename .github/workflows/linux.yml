@@ -13,8 +13,28 @@ jobs:
   programs:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    # The servers' tools, fixed, so the signed Linux programs build here byte for byte: Ubuntu 24.04 by digest, its
+    # compilers, linker and CMake at the versions the servers build with, from Ubuntu's snapshot of the day they were
+    # read, and Rust from rustup's checked installer. The runner's own tools gave other bytes (cmake 3.31, another gcc).
+    container: ubuntu:24.04@sha256:168a88cc61bdd95c8f871e3903d4e0a525e340c2b28a70dadd6d1503ecc7c391
+    env:
+      SNAPSHOT: 20261215T000000Z
     steps:
+      - name: The servers' tools
+        run: |
+          apt-get update -q --snapshot $SNAPSHOT
+          apt-get install -q -y --no-install-recommends --snapshot $SNAPSHOT ca-certificates curl git procps \
+            gcc=4:13.2.0-7ubuntu1 g++=4:13.2.0-7ubuntu1 gcc-13=13.3.0-6ubuntu2~24.04.2 g++-13=13.3.0-6ubuntu2~24.04.2 \
+            cpp-13=13.3.0-6ubuntu2~24.04.2 libgcc-13-dev=13.3.0-6ubuntu2~24.04.2 \
+            libstdc++-13-dev=13.3.0-6ubuntu2~24.04.2 binutils=2.42-4ubuntu2.12 \
+            binutils-x86-64-linux-gnu=2.42-4ubuntu2.12 libc6-dev=2.39-0ubuntu8.13 \
+            cmake=3.28.3-1build7 cmake-data=3.28.3-1build7 make=4.3-4.1build2
+          curl -sSf -o /tmp/rustup-init https://static.rust-lang.org/rustup/archive/1.29.3/x86_64-unknown-linux-gnu/rustup-init
+          echo "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55  /tmp/rustup-init" | sha256sum -c
+          chmod +x /tmp/rustup-init && /tmp/rustup-init -q -y --profile minimal --default-toolchain none
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - run: git config --global --add safe.directory "$GITHUB_WORKSPACE"
       - name: The processor and the tools
         run: |
           grep -o -w 'avx2\|aes\|pclmulqdq' /proc/cpuinfo | sort -u

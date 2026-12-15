@@ -425,7 +425,7 @@ fn received(ledger: &Ledger) {
         println!("Mining reward, block {found}: {} NLZ, found, spendable at block {}", coins(value), matures_at + 1);
     }
     for (coin, _) in &ledger.notes {
-        if (0..serve::REWARDS).any(|index| coinbase::rho(coin.height, index) == coin.note.rho) {
+        if wallet::mined(coin) {
             println!("Mining reward, block {}: {} NLZ", coin.height, coins(coin.note.value));
             continue;
         }
@@ -744,7 +744,8 @@ fn send(
     }
     say(&format!("paying {} and a fee of {}; proving", wallet::coins(amount), wallet::coins(fee)));
     let (spent, at) = (tx.nullifiers.clone(), height);
-    let paid = listing(Paid { nullifier: spent[0], owner, amount, fee, at, mined: None, memo }, &to);
+    let paid = Paid { nullifier: spent[0], owner, amount, fee, at, mined: None, memo, public: !public.is_empty() };
+    let paid = listing(paid, &to);
     let tx = wallet::prove(tx, t_in, &witness);
     say("proven; stamping and sending");
     let id = tx.id();

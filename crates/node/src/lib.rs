@@ -1733,8 +1733,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             blamed.push((at.ip(), 0, now));
         }
         if let Some((_, had, since)) = blamed.iter_mut().find(|(ip, ..)| *ip == at.ip()) {
-            let left = if *had >= BAN { *had } else { had.saturating_sub(now.saturating_sub(*since) / 60 * FORGIVEN) };
-            if *had < BAN && left + points >= BAN {
+            // A ban that ran out is forgotten whole: kept, one more point banned the peer for a full term again, with
+            // no line in the log.
+            let left = if *had < BAN {
+                had.saturating_sub(now.saturating_sub(*since) / 60 * FORGIVEN)
+            } else if *since + BANNED > now {
+                *had
+            } else {
+                0
+            };
+            if left < BAN && left + points >= BAN {
                 eprintln!("{} refused for {BANNED} s: {} points", at.ip(), left + points);
             }
             (*had, *since) = (left + points, now);
@@ -1762,8 +1770,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         // Before the key exchange, which costs: a peer that came has a place only among those kept for such.
         let peers: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
         let dialed = lock(&self.book).dialed.clone();
-        let nodes = lock(&self.nodes).clone();
-        let full = !room(at, connected, &peers, &dialed, &nodes) && (connected || !self.make_room(at, &peers, &dialed));
+        let full = !room(at, connected, &peers, &dialed) && (connected || !self.make_room(at, &peers, &dialed));
         // A relay that came to the end of them may still have a place for a client, apart from its peers'.
         if full && (connected || self.relay.is_none() || lock(&self.clients).len() >= self.most_clients) {
             return Err(ErrorKind::ConnectionRefused.into());
@@ -1806,7 +1813,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         // Many handshakes from one part of the network pass the check before them at once: it is made again
         // here, where they are counted one by one (audit #5).
         let listed: Vec<SocketAddr> = peers.iter().map(|(at, ..)| *at).collect();
-        if peers.len() >= PEERS || !connected && !room(at, false, &listed, &dialed, &nodes) {
+        if peers.len() >= PEERS || !connected && !room(at, false, &listed, &dialed) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
         // What is sent to it from here on must be taken soon: a peer that reads nothing is dropped.
@@ -2281,14 +2288,14 @@ fn group(at: &SocketAddr) -> u64 {
 
 /// Says whether a node with `peers`, of which it chose `dialed`, has a place for the peer at `at` (spec:
 /// "Network"). One it chose itself (`connected`) has any of the `PEERS` places. One that came has only those not
-/// kept for the node's own choices, `WANT` of them, and at most `GROUP` from one part of the network: so
-/// whoever opens many links cannot take every place, and those that hold theirs longest keep them. Of `nodes`,
-/// those that have shown themselves nodes, a part has at most `GROUP`, and at most as many more links that have
-/// not, wallets'. The same machine's own links are not counted by part: a node behind Tor is reached from there.
-fn room(at: SocketAddr, connected: bool, peers: &[SocketAddr], dialed: &[SocketAddr], nodes: &[SocketAddr]) -> bool {
+/// kept for the node's own choices, `WANT` of them, and at most `2 * GROUP` from one part of the network: so
+/// whoever opens many links cannot take every place, and those that hold theirs longest keep them. Of those,
+/// at most `GROUP` show themselves nodes (`Node::shown`, once the link speaks); the rest are wallets', so a home
+/// whose nodes fill its part still opens its wallets. The same machine's own links are not counted by part: a
+/// node behind Tor is reached from there.
+fn room(at: SocketAddr, connected: bool, peers: &[SocketAddr], dialed: &[SocketAddr]) -> bool {
     let came = || peers.iter().filter(|peer| !dialed.contains(peer));
-    let near = || came().filter(|peer| group(peer) == group(&at));
-    let fits = near().filter(|peer| nodes.contains(peer)).count() < GROUP && near().count() < 2 * GROUP;
+    let fits = came().filter(|peer| group(peer) == group(&at)).count() < 2 * GROUP;
     peers.len() < PEERS && (connected || came().count() < PEERS - WANT && (at.ip().is_loopback() || fits))
 }
 
@@ -2746,6 +2753,11 @@ mod tests {
         assert!(!a.banned(slow) && a.banned(bad));
         a.blame(slow, FORGED);
         assert!(a.banned(slow));
+        // A ban that ran out is forgotten: one more fault does not ban again.
+        lock(&a.blamed).iter_mut().for_each(|blamed| blamed.2 -= BANNED);
+        assert!(!a.banned(bad));
+        a.blame(bad, BROKEN);
+        assert!(!a.banned(bad));
     }
 
     #[test]
@@ -3582,25 +3594,24 @@ mod tests {
     #[test]
     fn peers_that_come_cannot_take_every_place_and_the_next_joined_is_far_from_the_rest() {
         let at = |a: u8, b: u8, c: u8| SocketAddr::from(([a, b, c, 1], 1));
-        // Four nodes from one part of the network have places; a fifth from it has none, one from elsewhere has.
+        // Four nodes from one part of the network leave places for its wallets, up to as many again; a fifth node
+        // is refused once it shows itself one (`Node::shown`).
         let peers = [at(9, 9, 1), at(9, 9, 2), at(9, 9, 4), at(9, 9, 5)];
-        assert!(!room(at(9, 9, 3), false, &peers, &[], &peers) && room(at(9, 8, 3), false, &peers, &[], &peers));
-        assert!(room(at(9, 9, 3), true, &peers, &[], &peers), "a peer the node chose is not counted so");
-        let chose = room(at(9, 9, 3), false, &peers, &peers[..1], &peers);
-        assert!(chose, "nor is one it chose counted among those that came");
-        assert!(room(at(127, 0, 0), false, &[at(127, 0, 1), at(127, 0, 2)], &[], &[]));
-        // Links that have not shown themselves nodes, a home's wallets, leave a node's places to its nodes, up to
-        // as many again.
-        let home = [at(9, 9, 1), at(9, 9, 2), at(9, 9, 4), at(9, 9, 5), at(9, 9, 6), at(9, 9, 7), at(9, 9, 8)];
-        assert!(room(at(9, 9, 3), false, &home, &[], &home[..2]), "two nodes and five wallets from one home");
+        assert!(room(at(9, 9, 3), false, &peers, &[]), "a home whose nodes fill its part opens its wallets");
+        let home = [&peers[..], &[at(9, 9, 6), at(9, 9, 7), at(9, 9, 8)]].concat();
+        assert!(room(at(9, 9, 3), false, &home, &[]) && room(at(9, 8, 3), false, &home, &[]));
         let eight = [&home[..], &[at(9, 9, 3)]].concat();
-        assert!(!room(at(9, 9, 9), false, &eight, &[], &[]), "but not more than twice as many links in all");
+        assert!(!room(at(9, 9, 9), false, &eight, &[]), "but not more than twice as many links in all");
+        assert!(room(at(9, 8, 3), false, &eight, &[]), "one from elsewhere has a place");
+        assert!(room(at(9, 9, 9), true, &eight, &[]), "a peer the node chose is not counted so");
+        assert!(room(at(9, 9, 9), false, &eight, &eight[..1]), "nor is one it chose counted among those that came");
+        assert!(room(at(127, 0, 0), false, &[at(127, 0, 1), at(127, 0, 2)], &[]));
         // Those that came fill all but the places kept for the node's own choices, which stay open to those.
         let came: Vec<SocketAddr> = (0..PEERS - WANT).map(|i| at(10, u8::try_from(i).unwrap(), 0)).collect();
-        assert!(!room(at(11, 0, 0), false, &came, &[], &came) && room(at(11, 0, 0), true, &came, &[], &came));
-        assert!(room(at(11, 0, 0), false, &came[1..], &[], &[]));
+        assert!(!room(at(11, 0, 0), false, &came, &[]) && room(at(11, 0, 0), true, &came, &[]));
+        assert!(room(at(11, 0, 0), false, &came[1..], &[]));
         let all: Vec<SocketAddr> = (0..PEERS).map(|i| at(10, u8::try_from(i).unwrap(), 0)).collect();
-        assert!(!room(at(11, 0, 0), true, &all, &all, &all));
+        assert!(!room(at(11, 0, 0), true, &all, &all));
         // The next joined is drawn by lot from the places in a part no peer is in, or from all if there is none.
         let free = [at(9, 9, 7), at(5, 5, 5), at(6, 6, 6)];
         assert!((0..9).all(|lot| pick(&free, &peers, lot) != Some(free[0])));

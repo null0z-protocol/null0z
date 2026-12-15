@@ -691,6 +691,11 @@ impl Peer {
         // right.
         let early = headers.iter().position(|h| h.time > now.saturating_add(chain::FUTURE_LIMIT));
         let headers = &headers[..early.unwrap_or(headers.len())];
+        // Before the start is looked up: another block 0 also names another block before it (`GENESIS_PREV`), and
+        // a peer not yet updated for a reset was banned as broken instead of left apart.
+        if headers.iter().any(|h| h.height == 0 && h.id() != chain::GENESIS_ID) {
+            return self.stop(Stopped::Apart);
+        }
         let first = headers.first().map_or([0; 64], |h| h.prev);
         if measured.is_none() && !headers.is_empty() {
             let Some(end) = forks.end(&first) else { return self.stop(Stopped::Bad) };
@@ -708,9 +713,6 @@ impl Peer {
         let mut keys = Vec::with_capacity(headers.len());
         for h in headers {
             keys.push(end.key());
-            if h.height == 0 && h.id() != chain::GENESIS_ID {
-                return self.stop(Stopped::Apart);
-            }
             if !end.push(h, now) {
                 return self.stop(Stopped::Bad);
             }
@@ -1109,7 +1111,12 @@ mod tests {
         let mut other = blocks[0].header.clone();
         other.time += 1;
         *peer = Peer::new(forks).0;
-        let apart = Message::Headers(vec![other]);
+        let apart = Message::Headers(vec![other.clone()]);
+        assert_eq!(peer.receive(apart, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Apart));
+        // One whose block 0 follows another Monero block too, as every reset's does.
+        other.prev[0] ^= 1;
+        *peer = Peer::new(forks).0;
+        let apart = Message::Headers(vec![other, blocks[1].header.clone()]);
         assert_eq!(peer.receive(apart, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Apart));
         close(vec![a]);
     }

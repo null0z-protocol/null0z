@@ -45,18 +45,18 @@ jobs:
           (Get-Command gcc).Source; gcc --version | Select-Object -First 1
           (Get-Command cmake).Source; cmake --version | Select-Object -First 1
           cargo --version
-      - name: Build the public test network's release, as release\make.cmd builds the signed one
+      - name: Which linker, and the link of start
         shell: cmd
+        env:
+          RUSTFLAGS: --remap-path-prefix=%USERPROFILE%\.cargo=cargo
         run: |
+          where x86_64-w64-mingw32-gcc gcc ld dlltool
+          x86_64-w64-mingw32-gcc -print-prog-name=ld
+          x86_64-w64-mingw32-gcc -print-search-dirs | findstr /b libraries
+          ld --version | findstr /n "^" | findstr "^1:"
+          set | findstr /i "LIBRARY_PATH C_INCLUDE CPATH GCC_EXEC COMPILER_PATH RUSTFLAGS CARGO"
           cargo fetch --locked || exit /b 1
-          call release\make.cmd target\public-test || exit /b 1
-      - name: The hashes
-        shell: pwsh
-        run: |
-          $info = Get-Content target\release-public\null0z-testnet-1\BUILDINFO.txt
-          "### Windows release", '```', $info[0], ($info[($info.IndexOf('SHA-256'))..($info.Count - 1)]), '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
-        with:
-          name: windows
-          path: target/release-public/null0z-testnet-1/
-          if-no-files-found: error
+          cargo rustc --release --locked --offline -p start --bin start -- --print link-args -C link-arg=-Wl,--trace > linkargs.txt 2>&1
+          type linkargs.txt | findstr /i "self-contained crt2 libkernel32 libbcrypt bcryptprimitives windows_link ld.exe"
+          objdump -p target\release\start.exe | findstr "DLL Name"
+          certutil -hashfile target\release\start.exe SHA256

@@ -27,7 +27,7 @@ use tx::{Proved, Tx};
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
 /// The most RandomX machines one batch of headers may make this node build: a chain changes its key once an epoch,
 /// and merged blocks name the key of their Monero epoch, so a batch needs a few (audit #2).
-const REKEYS: usize = 8;
+pub const REKEYS: usize = 8;
 /// The most bytes of headers in one message, which merge-mined headers, each with a Monero coinbase, can reach
 /// before `BATCH` does.
 pub const HEADERS: usize = 32 << 20;
@@ -519,7 +519,59 @@ enum Stage {
     Fetching { from: Digest, marks: VecDeque<Digest>, want: VecDeque<Digest> },
 }
 
+/// A work hash to make: RandomX of `bytes` under `key`, which must meet `difficulty`.
+#[derive(Clone, Debug)]
+pub struct Asked {
+    /// The RandomX key.
+    pub key: [u8; 32],
+    /// What is hashed.
+    pub bytes: Vec<u8>,
+    /// The difficulty its header claims.
+    pub difficulty: u64,
+}
+
 impl Peer {
+    /// Whether the peer's headers are being measured: each one's work is checked as it comes.
+    #[must_use]
+    pub fn measuring(&self) -> bool {
+        matches!(self.0, Stage::Measuring(..))
+    }
+
+    /// The work hashes measuring `headers` will ask for, so they can be made beforehand, outside the chain's lock
+    /// and on several threads: none where measuring asks for none, so a chain that breaks a rule, is too deep or
+    /// is lighter than this node's, and a header this node holds, cost no RandomX here either. Asks nothing of
+    /// the peer and changes nothing: what it misses is hashed as the headers are measured.
+    #[must_use]
+    pub fn work_asked(&self, headers: &[Header], forks: &Forks, now: u64) -> Vec<Asked> {
+        let Stage::Measuring(measured, _) = &self.0 else { return vec![] };
+        let headers = timely(headers, now);
+        let first = headers.first().map_or([0; 64], |h| h.prev);
+        let start = match measured.as_deref() {
+            Some((from, end)) if end.id == first => Some((*from, end.clone())),
+            Some(_) => None,
+            None => forks.end(&first).filter(|end| !forks.deep(end)).map(|end| (first, end)),
+        };
+        let Some((from, mut end)) = start else { return vec![] };
+        let mut keys = Vec::with_capacity(headers.len());
+        for h in headers {
+            keys.push(end.key());
+            if !end.push(h, now) {
+                return vec![];
+            }
+        }
+        if !full(headers) && !heavier(&end, &from, forks) {
+            return vec![];
+        }
+        let mut asked = Vec::with_capacity(headers.len());
+        for (h, key) in headers.iter().zip(&keys).filter(|(h, _)| forks.end(&h.id()).is_none()) {
+            let _ = chain::work_of(h, key, |key, bytes| {
+                asked.push(Asked { key: *key, bytes: bytes.to_vec(), difficulty: h.difficulty });
+                [0; 32]
+            });
+        }
+        asked
+    }
+
     /// A peer that has just connected, and the question to send it.
     #[must_use]
     pub fn new(forks: &Forks) -> (Peer, Message) {
@@ -710,8 +762,7 @@ impl Peer {
         // A header too far ahead of this node's clock breaks no rule of the chain: the chain is measured up to
         // it, and the rest shows when the headers are next asked for. Its sender may be the one whose clock is
         // right.
-        let early = headers.iter().position(|h| h.time > now.saturating_add(chain::FUTURE_LIMIT));
-        let headers = &headers[..early.unwrap_or(headers.len())];
+        let headers = timely(headers, now);
         // Before the start is looked up: another block 0 also names another block before it (`GENESIS_PREV`), and
         // a peer not yet updated for a reset was banned as broken instead of left apart.
         if headers.iter().any(|h| h.height == 0 && h.id() != chain::GENESIS_ID) {
@@ -738,10 +789,7 @@ impl Peer {
                 return self.stop(Stopped::Bad);
             }
         }
-        // A chain that leaves this node's more than `forks::DEEPEST` back is worth fetching only at twice its work.
-        let heavier = end.total > forks.end(&forks.state().tip()).map_or(0, |ours| ours.total)
-            && (forks.outweighs(end.total) || !forks.end(from).is_some_and(|start| forks.far(&start)));
-        if !full(headers) && !heavier {
+        if !full(headers) && !heavier(end, from, forks) {
             return Ok(self.idle());
         }
         // A key that is not one of the last two RandomX was keyed with builds a machine again, about a second:
@@ -868,6 +916,19 @@ pub fn tip(forks: &Forks) -> Option<Message> {
 #[must_use]
 pub fn full(headers: &[Header]) -> bool {
     headers.len() == BATCH || size(headers) + chain::HEADER + 4 + chain::AUX > HEADERS
+}
+
+/// The first of `headers` that are not too far ahead of this node's clock.
+fn timely(headers: &[Header], now: u64) -> &[Header] {
+    let early = headers.iter().position(|h| h.time > now.saturating_add(chain::FUTURE_LIMIT));
+    &headers[..early.unwrap_or(headers.len())]
+}
+
+/// Whether the chain that ends in `end` and goes on from the block `from` is worth fetching: heavier than this
+/// node's, and one that leaves it more than `forks::DEEPEST` back only at twice its work.
+fn heavier(end: &chain::End, from: &Digest, forks: &Forks) -> bool {
+    end.total > forks.end(&forks.state().tip()).map_or(0, |ours| ours.total)
+        && (forks.outweighs(end.total) || !forks.end(from).is_some_and(|start| forks.far(&start)))
 }
 
 /// The first of `headers` that fit in `HEADERS` bytes.
@@ -1115,6 +1176,16 @@ mod tests {
         let (mut a, _) = node("lighter", shared.iter().chain(&short));
         let Node(forks, peer, ..) = &mut a;
         let headers = Message::Headers(rival.iter().map(|b| b.header.clone()).collect());
+        let asked = |peer: &Peer, message: &Message| match message {
+            Message::Headers(headers) => peer.work_asked(headers, forks, NOW).len(),
+            _ => unreachable!(),
+        };
+        assert_eq!(asked(peer, &headers), 0, "nor beforehand");
+        let held = Message::Headers(short.iter().map(|b| b.header.clone()).collect());
+        assert_eq!(asked(peer, &held), 0, "nor headers this node holds");
+        let mut longer = ours.clone();
+        let next = Message::Headers(mine(&mut longer, 2, 0).iter().map(|b| b.header.clone()).collect());
+        assert_eq!(asked(peer, &next), 2, "a heavier chain's are");
         let worked = |_: &[u8; 32], _: &[u8]| -> [u8; 32] { unreachable!("a lighter chain is not worked") };
         assert!(peer.receive(headers, forks, NOW, worked, |_| true, |_| None).unwrap().is_none());
         close(vec![a]);

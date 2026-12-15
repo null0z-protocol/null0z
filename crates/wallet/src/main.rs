@@ -619,7 +619,8 @@ fn waiting(ledger: &Ledger) -> Error {
     ))
 }
 
-/// Moves the first note due (`Ledger::due`), one a run, so a wallet's moves never go out together (#141); with
+/// Moves the first note due (`Ledger::due`), or re-notes the rewards due where they press (`Ledger::pressing`) or no
+/// note is due to move: one transaction a run, so a wallet's moves never go out together (#141); with
 /// `now`, every note of the pool before, the largest first, each in a transaction of its own, following the chain
 /// again after each. Returns the chain as it then stands.
 fn moved(
@@ -632,7 +633,9 @@ fn moved(
 ) -> io::Result<Followed> {
     let older = |ledger: &Ledger| ledger.movable().count();
     let mut followed = followed;
-    let runs = if now { older(&followed.0) } else { usize::from(!followed.0.due().is_empty()) };
+    // Rewards that would miss their pool go before a move, which can wait (`Ledger::pressing`).
+    let runs =
+        if now { older(&followed.0) } else { usize::from(!followed.0.pressing() && !followed.0.due().is_empty()) };
     for _ in 0..runs {
         send("move", if now { &["largest"] } else { &[] }, seed, reader, store, followed)?;
         followed = chain(reader, store, node, &[])?;
@@ -1447,7 +1450,7 @@ fn kept(reader: &Reader, store: &Path, at: &str) -> io::Result<Option<Followed>>
     let Some(ledger) = saved.as_ref().and_then(|saved| Ledger::decode(reader.viewer.clone(), saved)) else {
         return Ok(None);
     };
-    let here = at.parse::<std::net::SocketAddr>().is_ok_and(|at| at.ip().is_loopback());
+    let here = local(at);
     if !wallet::rounded(&ledger) {
         return Ok(None);
     }
@@ -1478,7 +1481,7 @@ fn beside(store: &Path) -> std::path::PathBuf {
 /// says now: a relay's key for packets is new each time it starts. `None` if the node at `at` is on this machine,
 /// whose reads no one else sees, or there are not three relays to go by.
 fn circuit(key: &Digest, store: &Path, ledger: &Ledger, at: &str) -> Option<Node<TcpStream>> {
-    if at.parse::<std::net::SocketAddr>().is_ok_and(|at| at.ip().is_loopback()) {
+    if local(at) {
         return None;
     }
     let Some(peer::Message::Relays(notices)) =
@@ -1499,6 +1502,12 @@ fn circuit(key: &Digest, store: &Path, ledger: &Ledger, at: &str) -> Option<Node
         node.path = own.iter().chain(&on).map(|notice| (keys::node_name(&notice.key), notice.route)).collect();
     })?;
     Some(node)
+}
+
+/// Whether the node at `at`, `<address>` or `<address>=<name>`, is on this machine.
+fn local(at: &str) -> bool {
+    let address = at.split('=').next().unwrap_or(at).trim();
+    address.parse::<std::net::SocketAddr>().is_ok_and(|at| at.ip().is_loopback())
 }
 
 /// Set by `wallet fee`: a paying command stops once it knows its fee.

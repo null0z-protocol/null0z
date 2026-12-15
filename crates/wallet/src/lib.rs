@@ -749,18 +749,23 @@ impl Ledger {
 
     /// The notes a move may take: in any pool before the newest, however old (no pool closes, spec: "The pool
     /// schedule"), plain, sent by no transaction of the last `PENDING` blocks, and worth more than a move's fee: a
-    /// note that cannot pay it, first among the due, stopped every move behind it (audit #161).
+    /// note that cannot pay it, first among the due, stopped every move behind it (audit #161). Not a reward that
+    /// matured after its pool was the newest, while that is the pool before: a payment spends it there, and it is
+    /// re-noted there, not moved as it was minted, `wallet move now` included.
     pub fn movable(&self) -> impl Iterator<Item = &Coin> {
         let (newest, pays) = (self.newest(), fee_at(1, 0, self.scale()).unwrap_or(u64::MAX));
         let unsent = |coin: &Owned| self.sent.iter().all(|(nullifier, _)| *nullifier != coin.nullifier);
         let plain = move |coin: &Owned| coin.note.lock.is_none() && coin.note.value > pays && unsent(coin);
-        self.notes.iter().filter(move |(coin, _)| coin.pool < newest && plain(coin))
+        let renoted = move |coin: &Owned| coin.pool + 1 == newest && late(coin);
+        self.notes.iter().filter(move |(coin, _)| coin.pool < newest && plain(coin) && !renoted(coin))
     }
 
     /// The wallet's mining rewards to pay to itself in common values (spec: "The pool schedule"):
     /// matured, in the newest pool, and each past a wait drawn for it under `nk` of up
     /// to an eighth of a period, so a wallet's re-notings come at no time a block fixes. A reward moved later shows
-    /// a block's payout to the unit; re-noted while its pool is the newest, it never moves as it was minted. At most
+    /// a block's payout to the unit; re-noted while its pool is the newest, it never moves as it was minted. One
+    /// that matured after its pool was the newest is re-noted in that pool while it is the one before, as
+    /// [`spend`] does a payment to no one of such rewards alone: those first, since their pool turns sooner. At most
     /// `RENOTED` at once, the oldest first.
     #[must_use]
     pub fn renotable(&self) -> Vec<&Coin> {
@@ -780,11 +785,28 @@ impl Ledger {
         let mut due: Vec<&Coin> = self
             .notes
             .iter()
-            .filter(|(coin, _)| coin.pool == newest && plain(coin) && reward(coin) && waited(coin))
+            .filter(|(coin, _)| coin.pool + 1 == newest && plain(coin) && late(coin) && waited(coin))
             .collect();
+        if due.is_empty() {
+            due = self
+                .notes
+                .iter()
+                .filter(|(coin, _)| coin.pool == newest && plain(coin) && reward(coin) && waited(coin))
+                .collect();
+        }
         due.sort_by_key(|(coin, _)| coin.height);
         due.truncate(RENOTED);
         due
+    }
+
+    /// Whether the rewards due to re-note go before a move that is due: a full lot of them, or any in the last
+    /// eighth of their pool's time as the newest. A move can wait, since no pool closes; a reward not re-noted by
+    /// then moves as it was minted. A wallet that mines had a move due at every run, so moves first left none
+    /// re-noted.
+    #[must_use]
+    pub fn pressing(&self) -> bool {
+        let (rewards, left) = (self.renotable().len(), money::PERIOD - self.end.height % money::PERIOD);
+        rewards == RENOTED || rewards > 0 && left <= money::PERIOD / 8
     }
 
     /// Whether `coin` is locked to this wallet under another's lock, as a swap pays: this wallet's with the
@@ -1841,6 +1863,13 @@ fn input((coin, path): &(&Owned, [Digest; DEPTH])) -> Input {
     }
 }
 
+/// Whether `coin` is a mining reward that matured after its pool was the newest, so could not be re-noted there
+/// then.
+fn late(coin: &Owned) -> bool {
+    let reward = (0u32..).take(coinbase::OUTPUTS).any(|i| coinbase::rho(coin.height, i) == coin.note.rho);
+    reward && coinbase::matures_at(coin.height) >= (u64::from(coin.pool) + 1).saturating_mul(money::PERIOD)
+}
+
 /// The most rewards one re-noting spends: the largest shape's inputs.
 pub const RENOTED: usize = 16;
 
@@ -1896,7 +1925,9 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
     coins.iter().all(|(coin, _)| coin.pool == pool).then_some(())?;
     let wanted = to.len() + 2 * usize::from(save.is_some()) + usize::from(locking.is_some());
     // A payment to no one in the newest pool, a re-noting or a shielding, takes room for every digit (`spread`).
-    let spread = wanted == 0 && t_to.is_empty() && pool == newest;
+    // So does one in the pool before of rewards that matured after it was the newest: their re-noting.
+    let renoting = pool + 1 == newest && !coins.is_empty() && coins.iter().all(|(coin, _)| late(coin));
+    let spread = wanted == 0 && t_to.is_empty() && (pool == newest || renoting);
     let (ins, outs) = shape(coins.len(), if spread { digits(change).saturating_sub(1) } else { wanted })?;
     let addresses = keys::addresses(seed, once(0).chain(coins.iter().map(|(coin, _)| coin.address)));
     let own = &addresses[0];
@@ -1926,7 +1957,7 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
         _ => return None,
     };
     let rho = |i| note::rho(&nullifiers[0], i);
-    let moving = pool < newest && change > 0 && wanted == 0 && t_to.is_empty();
+    let moving = pool < newest && change > 0 && wanted == 0 && t_to.is_empty() && !renoting;
     let moves: Vec<_> = moving.then(|| moved(change, &nullifiers[0], own, randomness)).into_iter().collect();
     let change = if moves.is_empty() { change } else { 0 };
     // The pointer goes first and the saved note next to it: the backup wallet looks for it there.
@@ -2907,6 +2938,61 @@ mod tests {
             "{:?}",
             made.iter().map(|c| c.note.value).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn a_reward_that_matures_after_its_pool_is_re_noted_in_that_pool_not_moved_as_minted() {
+        let (mut state, ours, theirs) = (state::State::default(), keys::address(&SEED, 0), keys::address(&[6; 32], 0));
+        let mut ledger = Ledger::new(Viewer::new(&SEED, 1));
+        // Ours is the block before the first of pool 1, so it matures when pool 0 is the one before.
+        for height in 1..money::PERIOD {
+            let miner = if height == money::PERIOD - 1 { &ours } else { &theirs };
+            assert!(ledger.add(block(&mut state, miner, vec![]), NOW, WORK));
+        }
+        while ledger.renotable().is_empty() {
+            assert!(ledger.newest() <= 1, "re-noted while its pool is the one before");
+            assert!(ledger.movable().next().is_none(), "not moved as minted meanwhile, by `move now` either");
+            assert!(ledger.add(block(&mut state, &theirs, vec![]), NOW, WORK));
+        }
+        let coins: Vec<Spent<'_>> = ledger.renotable().into_iter().map(|(coin, path)| (coin, *path)).collect();
+        assert_eq!((coins.len(), coins[0].0.pool), (1, 0));
+        let value = coins[0].0.note.value;
+        let fee = spread(1, value, ledger.scale()).unwrap();
+        let pay = Payment { coins: &coins, public: &[], to: &[], t_to: vec![], fee, swap: None, save: None };
+        let (mut tx, _) = spend(&SEED, pay, ledger.anchor_of(0), ledger.end.height, [2; 32]).unwrap();
+        assert!(tx.moves.is_empty() && tx.pool == 0, "its change stays in pool 0, written in common values");
+        tx.proof = vec![1];
+        let renoted = block(&mut state, &theirs, vec![tx]);
+        assert!(ledger.add(renoted, NOW, WORK), "the chain takes it");
+        let kept: u64 = ledger.notes.iter().filter(|(coin, _)| coin.pool == 0).map(|(coin, _)| coin.note.value).sum();
+        assert_eq!(kept, value - fee);
+        assert!(ledger.renotable().is_empty() && ledger.due().iter().all(|(coin, _)| !late(coin)));
+    }
+
+    #[test]
+    fn audit_205_rewards_about_to_miss_their_pool_go_before_a_move() {
+        let mut ledger = Ledger::new(Viewer::new(&SEED, 1));
+        let note = |pool, height, rho| {
+            let (r, nullifier) = (Zeroizing::new([0; 64]), rho);
+            let note = Note { value: 1_000_000, rho, memo: [0; MEMO], lock: None };
+            let owner = ledger.viewer.addresses[0].1;
+            (Owned { pool, position: 0, height, address: 0, owner, note, r, nullifier }, [[0; 64]; DEPTH])
+        };
+        let old = note(0, 1, [1; 64]);
+        let first = 2 * money::PERIOD;
+        let reward = note(2, first, coinbase::rho(first, 0));
+        let lot: Vec<_> =
+            (0..u32::try_from(coinbase::OUTPUTS).unwrap()).map(|i| note(2, first, coinbase::rho(first, i))).collect();
+        ledger.notes = vec![old, reward];
+        ledger.end.height = first + money::PERIOD - money::PERIOD / 8 - 1;
+        assert!(!ledger.due().is_empty() && ledger.renotable().len() == 1 && !ledger.pressing(), "one reward can wait");
+        ledger.end.height += 1;
+        assert!(ledger.pressing(), "in its pool's last eighth it cannot");
+        ledger.notes.pop();
+        assert!(!ledger.due().is_empty() && !ledger.pressing(), "a move alone presses nothing");
+        ledger.notes = lot;
+        ledger.end.height -= 1;
+        assert!(ledger.renotable().len() == RENOTED && ledger.pressing(), "a full lot goes at once");
     }
 
     #[test]

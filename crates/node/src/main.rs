@@ -299,12 +299,11 @@ fn main() -> io::Result<()> {
         return Err(ErrorKind::InvalidInput.into());
     }
     let mined_to = file.map(fs::read_to_string).transpose()?.map(|text| text.trim().to_string());
-    let miner = match &mined_to {
-        Some(to) => Some(node::miner(to).ok_or(ErrorKind::InvalidInput)?),
-        None => None,
-    };
-    let work = randomx::work();
+    let miner = mined_to.as_deref().map(|to| node::miner(to).ok_or(ErrorKind::InvalidInput)).transpose()?;
+    let checkers = if miner.is_some() { threads.max(1) } else { 1 }; // as many as mine, to check a peer's headers
+    let work = randomx::work_on(checkers);
     let node = Node::open(Path::new(&dir), archive, &work, proof::proves)?
+        .checking(checkers)
         .through(tor.clone())
         .unlisted(unlisted)
         .relaying(relay)
@@ -393,7 +392,7 @@ fn stopped(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Pro
     let _ = io::copy(&mut io::stdin().lock(), &mut io::sink());
     match node.stop() {
         Ok(height) => say("chain", &format!("stopped at {height}")),
-        Err(e) => say("chain", &format!("stopped; the disk failed saving the chain, which opens from the blocks: {e}")),
+        Err(e) => say("chain", &format!("stopped without saving the chain, which opens from its blocks: {e}")),
     }
     std::process::exit(0);
 }

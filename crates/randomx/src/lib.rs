@@ -82,6 +82,9 @@ impl<'a> Fast<'a> {
     }
 }
 
+/// How long a machine of [`work_on`] past the first is kept unasked.
+const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
+
 /// RandomX as a function of key and header bytes. A machine cannot move between threads, so one thread owns
 /// them and is asked: it keeps the machine of the key last used, so the program holds 256 MB and no more. Making
 /// one takes about a second, which is paid when the key changes, every `chain::EPOCH` blocks, and each time blocks
@@ -90,20 +93,43 @@ impl<'a> Fast<'a> {
 /// # Panics
 /// If the memory cannot be had.
 pub fn work() -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
+    work_on(1)
+}
+
+/// [`work`] on `threads` threads, at least one, each with a machine of its own, which callers on as many threads
+/// are answered by at once. The first keeps its machine; another lets its go after `IDLE` unasked, so the memory a
+/// batch of headers took, 256 MB a thread, is given back once it is checked.
+///
+/// # Panics
+/// If the memory cannot be had.
+pub fn work_on(threads: usize) -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
     let (ask, asked) = mpsc::channel::<([u8; 32], Vec<u8>, Sender<[u8; 32]>)>();
-    thread::spawn(move || {
-        let mut machine: Option<([u8; 32], RandomX)> = None;
-        for (key, bytes, answer) in asked {
-            if machine.as_ref().is_none_or(|(of, _)| *of != key) {
-                // The old one is let go first: the two are never held at once.
-                drop(machine.take());
-                machine = Some((key, RandomX::new(&key).expect("RandomX needs 256 MB of memory")));
+    let asked = std::sync::Arc::new(Mutex::new(asked));
+    for first in (0..threads.max(1)).map(|at| at == 0) {
+        let asked = std::sync::Arc::clone(&asked);
+        thread::spawn(move || {
+            let mut machine: Option<([u8; 32], RandomX)> = None;
+            loop {
+                let next = asked.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(IDLE);
+                let (key, bytes, answer) = match next {
+                    Ok(next) => next,
+                    Err(mpsc::RecvTimeoutError::Timeout) if !first => {
+                        drop(machine.take());
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                };
+                if machine.as_ref().is_none_or(|(of, _)| *of != key) {
+                    // The old one is let go first: the two are never held at once.
+                    drop(machine.take());
+                    machine = Some((key, RandomX::new(&key).expect("RandomX needs 256 MB of memory")));
+                }
+                let hash = machine.as_ref().and_then(|(_, machine)| machine.hash(&bytes));
+                let _ = answer.send(hash.expect("header bytes are never empty"));
             }
-            let hash = machine.as_ref().and_then(|(_, machine)| machine.hash(&bytes));
-            let hash = hash.expect("header bytes are never empty");
-            let _ = answer.send(hash);
-        }
-    });
+        });
+    }
     move |key, bytes| {
         let (answer, answered) = mpsc::channel();
         ask.send((*key, bytes.to_vec(), answer)).expect("the RandomX thread runs as long as the program");

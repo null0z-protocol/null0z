@@ -928,7 +928,8 @@ Built on protocol 15, with the Cryptographer's review of the design:
   before empties by moves, each alone. Change from the one before goes to the newest as a move. A move is from a
   pool before the newest (audit #108), so no payment escapes the three quarters of a block by moving. `wallet move` sends one note due alone, at a height drawn for it
   in the period under the wallet's `nk` from its nullifier and the newest pool's number (audit #113), and any note of an older pool at once; until it moves such a note is in no
-  balance. Unlike the second bullet below, a payment's notes stay in its pool, not the newest: a move would
+  balance. It re-notes the rewards due in its place when no note is due to move, when a full lot of 16 is due, or in
+  the last eighth of their pool's period: after that a reward moves as it was minted, while a move can wait. A reward that matures after its pool was the newest is re-noted in that pool while it is the one before, its change kept there in common values and moved later as any note, and is not moved as it was minted meanwhile; no chain rule is needed for it. Unlike the second bullet below, a payment's notes stay in its pool, not the newest: a move would
   else show the payment's amount.
 
 A wallet that keeps no spend key while it runs (`wallet serve`) moves its due notes at its next payment, when the

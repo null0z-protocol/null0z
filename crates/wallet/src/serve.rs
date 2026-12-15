@@ -16,8 +16,18 @@
 //!   before it but lose none: restoring without it shows them. Where the words are already, `restore` with this
 //!   wallet's own words (they open its store) seals them under the new passphrase, for one forgotten; other words
 //!   are `exists`.
-//! - `use-node {"node"}` → `{}`, locked or not: the node at that IP address and port is read from first, from the
-//!   next reading on, the others after it; for this computer's node once it has caught up.
+//! - `use-node {"node"}` → `{}`, locked or not: the node at that IP address and port, or `<address>=<name>` for a
+//!   node that must prove its name, is read from first, from the next reading on, then the nodes serve was started
+//!   with; an address they pin keeps its name. Without `node`, the started list again. For this computer's node
+//!   once it has caught up, and back when it stops.
+//! - `words-match {"words"}` → `{"matches"}`, locked or not: whether the words open this wallet's store, the test
+//!   `restore` makes where the words are already; nothing is written.
+//! - `relay-state {"name"}` → `{"in_force","registered","bond","until","channels","in_channels","checks":{"passed",
+//!   "judged","drawn","made","owed"},"pay_at"}`: the relay of that name (64 hex digits) as the chain read so far
+//!   has it. `in_force` the period's bond; `bond` its live bonds' coins and `until` the first block their terms end
+//!   at (`null` with none); `channels` how many it has open and `in_channels` their coins; `checks` its count this
+//!   period: checks of it passed, reported and drawn, and reports it made and owed; `pay_at` the block the period's
+//!   pay comes at.
 //! - `touch` → `{}`, sent on the person's input in the app: it keeps the wallet from locking for `IDLE` and does
 //!   nothing else.
 //! - `calls` → `{"calls":[...]}`, every call this program answers, locked or not, and `pays_public` when `send`
@@ -53,7 +63,8 @@
 //!   kept there, and never moves a note first. `"direct":true` sends it
 //!   to the node as it is when three relays cannot be drawn (audit #86); without it that is the error `relays`.
 //! - `move {"passphrase","direction":"pools"[,"now":true]}` → `{}`: the mover's step, as `wallet move` takes it, the
-//!   first note `moves` counts moved, or with none the rewards due re-noted, one transaction (spec: "The pool
+//!   first note `moves` counts moved, or the rewards due re-noted, with none or where they press
+//!   (`Ledger::pressing`), one transaction (spec: "The pool
 //!   schedule"); with `now`, as `wallet move now`, every note of an older pool, which ties the moves together. The
 //!   wallet keeps no spend key between requests, so the app asks for it now and then while `moves` is above 0 or
 //!   rewards wait, at times of its own, never with a payment.
@@ -90,9 +101,10 @@ const IDLE: Duration = Duration::from_secs(600);
 const EVERY: Duration = Duration::from_secs(10);
 /// Every call this program answers, which `calls` lists so an app asks what it may use.
 #[rustfmt::skip]
-const CALLS: [&str; 17] = [
+const CALLS: [&str; 19] = [
     "new", "restore", "unlock", "lock", "change-passphrase", "touch", "new-address", "request",
-    "balance", "activity", "addresses", "fee", "send", "move", "calls", "use-node", "pays_public",
+    "balance", "activity", "addresses", "fee", "send", "move", "calls", "use-node", "words-match", "relay-state",
+    "pays_public",
 ];
 /// The longest request, in bytes.
 const LONGEST: usize = 1 << 16;
@@ -110,6 +122,7 @@ pub fn serve(store: &Path, node: &str) -> io::Result<()> {
     let _ = SERVING.set(());
     let service = Service {
         store,
+        started: node,
         node: Mutex::new(node.to_owned()),
         words: store.with_file_name("words"),
         open: Mutex::new(None),
@@ -140,6 +153,8 @@ pub fn serve(store: &Path, node: &str) -> io::Result<()> {
 /// The wallet as the calls see it.
 struct Service<'a> {
     store: &'a Path,
+    /// The nodes it was started with, which `use-node` with none returns to.
+    started: &'a str,
     /// The nodes read from, first the one asked first; `use-node` changes it.
     node: Mutex<String>,
     /// The words sealed under the passphrase (`wallet::lock`), beside the store.
@@ -251,13 +266,26 @@ impl Service<'_> {
                 Ok(Zeroizing::new("{}".into()))
             }
             Some("new-address") => self.given(),
+            // The test `restore` makes where the words are already, alone: locked or not, nothing written.
+            Some("words-match") => {
+                let seed = wallet::seed(text("words").unwrap_or_default());
+                let matches = seed.is_some_and(|seed| self.holds(&seed));
+                Ok(Zeroizing::new(format!(r#"{{"matches":{matches}}}"#)))
+            }
             Some("use-node") => {
-                let at = text("node").and_then(|at| at.trim().parse::<std::net::SocketAddr>().ok());
-                let at = at.ok_or_else(|| wrong("address", "a node is an IP address and port"))?.to_string();
-                let mut nodes = held(&self.node);
-                let rest = nodes.split(',').filter(|node| node.trim() != at).map(str::to_owned);
-                *nodes = std::iter::once(at.clone()).chain(rest).collect::<Vec<_>>().join(",");
+                let nodes = match text("node") {
+                    Some(at) => first(self.started, at).ok_or_else(|| {
+                        wrong("address", "a node is an IP address and port, and may be followed by = and its name")
+                    })?,
+                    None => self.started.to_owned(),
+                };
+                *held(&self.node) = nodes;
                 Ok(Zeroizing::new("{}".into()))
+            }
+            Some("relay-state") => {
+                let name = text("name").and_then(crate::release::name);
+                let name = name.ok_or_else(|| wrong("name", "a relay's name is 64 hex digits"))?;
+                self.viewed(|view, _| Ok(relayed(view, &name)))
             }
             // What the person does in the app, told so the wallet stays open while they read.
             Some("touch") => Ok(Zeroizing::new("{}".into())),
@@ -443,7 +471,7 @@ impl Service<'_> {
         Ok(Zeroizing::new(format!(r#"{{"txid":"{}"}}"#, rpc::hex(&sent.map_err(|e| refused(&e))?))))
     }
 
-    /// The mover's step, as `wallet move` takes it: the first note due moved, or else the rewards due re-noted
+    /// The mover's step, as `wallet move` takes it: the first note due moved, or the rewards due re-noted
     /// (audit #162). The wallet keeps no spend key between requests, so the app asks for it.
     fn pools(&self, seed: &Seed, now: bool) -> Answer {
         let _one = held(&self.following);
@@ -656,6 +684,54 @@ fn addresses(reader: &Reader, given: u32) -> Zeroizing<String> {
     Zeroizing::new(format!(r#"{{"private":[{private}],"public":[{public}],"given":{given}}}"#))
 }
 
+/// The nodes `started` with `at` first, `<address>` or `<address>=<name>`, and each address once: an `at` without a
+/// name keeps the name the started list pins its address to, so putting a node first never drops its check. `None`
+/// if `at` is not an IP address and port, or its name not a node's.
+fn first(started: &str, at: &str) -> Option<String> {
+    let (address, name) = at.trim().split_once('=').map_or((at.trim(), None), |(at, name)| (at, Some(name)));
+    let address = address.parse::<std::net::SocketAddr>().ok()?.to_string();
+    let named = |node: &&str| node.split('=').next().is_some_and(|other| other.trim() == address);
+    let pinned = started.split(',').find(named).and_then(|node| node.split_once('=')).map(|(_, name)| name.trim());
+    let at = match name.or(pinned) {
+        Some(name) => format!("{address}={}", crate::release::hex(&crate::release::name(name)?)),
+        None => address.clone(),
+    };
+    let rest = started.split(',').filter(|node| !named(node)).map(str::trim);
+    Some(std::iter::once(at.as_str()).chain(rest).collect::<Vec<_>>().join(","))
+}
+
+/// The relay `name` as the chain read so far has it: the period's bond, its own live bonds (their sum and the
+/// first block their terms end at), its channels, its count of checks this period, and the block its pay comes at.
+fn relayed(view: &Ledger, name: &[u8; 32]) -> Zeroizing<String> {
+    let height = view.end.height;
+    let ours = view.relays.iter().filter(|bond| bond.name == *name && bond.until > height);
+    let (channels, bonds): (Vec<&wallet::Bond>, Vec<_>) = ours.partition(|bond| bond.channel);
+    let bonded: u64 = bonds.iter().map(|bond| bond.value).sum();
+    let until = bonds.iter().map(|bond| bond.until).min().map_or("null".into(), |until| until.to_string());
+    let out: u64 = channels.iter().map(|bond| bond.value).sum();
+    let registered = view.registered().any(|bond| bond.name == *name);
+    let count = view.checks.tally(name);
+    let paid_at = (height / money::WEEK + 1) * money::WEEK;
+    Zeroizing::new(format!(
+        concat!(
+            r#"{{"in_force":{},"registered":{},"bond":{},"until":{},"channels":{},"in_channels":{},"#,
+            r#""checks":{{"passed":{},"judged":{},"drawn":{},"made":{},"owed":{}}},"pay_at":{}}}"#
+        ),
+        view.bond,
+        registered,
+        bonded,
+        until,
+        channels.len(),
+        out,
+        count.passed,
+        count.judged,
+        count.drawn,
+        count.made,
+        count.owed,
+        paid_at
+    ))
+}
+
 /// An address as the app shows it: whole, and short.
 fn shown(text: &str) -> String {
     let short = format!("{}…{}", text.get(..12).unwrap_or_default(), text.get(text.len() - 8..).unwrap_or_default());
@@ -864,6 +940,7 @@ mod tests {
     fn service(store: &Path) -> Service<'_> {
         Service {
             store,
+            started: "127.0.0.1:1,5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3",
             node: Mutex::new("127.0.0.1:1".into()),
             words: store.with_file_name("words"),
             open: Mutex::new(None),
@@ -894,6 +971,13 @@ mod tests {
         let balance = rpc::parse(&asked(&service, r#"{"call":"balance"}"#).unwrap()).unwrap();
         assert_eq!(balance.get("height").number(), Some(42));
         assert!(asked(&service, r#"{"call":"balance"}"#).unwrap().ends_with(r#""reading":true}"#));
+        let relay = asked(&service, &format!(r#"{{"call":"relay-state","name":"{}"}}"#, "ab".repeat(32))).unwrap();
+        let relay = rpc::parse(&relay).unwrap();
+        assert_eq!((relay.get("in_force").number(), relay.get("bond").number()), (Some(money::BOND), Some(0)));
+        assert_eq!(
+            (relay.get("until"), relay.get("pay_at").number()),
+            (&Json::Null, Some((42 / money::WEEK + 1) * money::WEEK))
+        );
         // A view saved off a step's block is never paid from before the chain is read: no node is even asked.
         let reader = Reader::new(&seed, &store);
         assert!(kept(&reader, &store, "127.0.0.1:1").unwrap().is_none(), "block 41 is no step's");
@@ -923,6 +1007,10 @@ mod tests {
         let view = Ledger::new(Viewer::new(&seed, ADDRESSES));
         std::fs::write(&store, wallet::store(&Reader::new(&seed, &store).key, &view.encode(), [1; 12])).unwrap();
         assert_eq!(asked(&service, &restore(&wallet::words(&other), "three")), Err("exists"), "another wallet's");
+        let matched = |words: &str| asked(&service, &format!(r#"{{"call":"words-match","words":"{words}"}}"#));
+        assert_eq!(matched(&wallet::words(&seed)).as_deref(), Ok(r#"{"matches":true}"#));
+        assert_eq!(matched(&wallet::words(&other)).as_deref(), Ok(r#"{"matches":false}"#));
+        assert_eq!(matched("not words").as_deref(), Ok(r#"{"matches":false}"#));
         asked(&service, &restore(&wallet::words(&seed), "three")).unwrap();
         asked(&service, r#"{"call":"unlock","passphrase":"three"}"#).unwrap();
         let given: Vec<_> = (0..4).map(|_| asked(&service, r#"{"call":"new-address"}"#)).collect();
@@ -932,9 +1020,15 @@ mod tests {
         assert_eq!(field(r#"{"call":"addresses"}"#, "given"), Some(3));
         assert_eq!(field(r#"{"call":"unlock","passphrase":"three"}"#, "given"), Some(3));
         assert_eq!(asked(&service, r#"{"call":"use-node","node":"here"}"#), Err("address"));
+        assert_eq!(asked(&service, r#"{"call":"use-node","node":"127.0.0.1:2=nonsense"}"#), Err("address"));
+        let pinned = "5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3";
         asked(&service, r#"{"call":"use-node","node":"127.0.0.1:18552"}"#).unwrap();
-        asked(&service, r#"{"call":"use-node","node":"127.0.0.1:1"}"#).unwrap();
-        assert_eq!(*held(&service.node), "127.0.0.1:1,127.0.0.1:18552", "first, and each once");
+        assert_eq!(*held(&service.node), format!("127.0.0.1:18552,127.0.0.1:1,{pinned}"));
+        asked(&service, r#"{"call":"use-node","node":"5.180.151.214:18445"}"#).unwrap();
+        assert_eq!(*held(&service.node), format!("{pinned},127.0.0.1:1"), "first, its name kept, each once");
+        asked(&service, r#"{"call":"use-node"}"#).unwrap();
+        assert_eq!(*held(&service.node), service.started, "as it was started");
+        assert_eq!(asked(&service, r#"{"call":"relay-state","name":"x"}"#), Err("name"));
         let calls = asked(&service, r#"{"call":"calls"}"#).unwrap();
         assert!(["\"touch\"", "\"request\"", "\"pays_public\""].iter().all(|call| calls.contains(call)), "{calls}");
         std::fs::remove_dir_all(&folder).unwrap();

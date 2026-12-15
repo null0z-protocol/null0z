@@ -85,6 +85,18 @@ const ASK: u64 = 60;
 /// Provisional.
 const MERGED: usize = 8;
 
+/// How many bytes of a peer's messages its link's reader may hold ahead of their handling, before it reads more:
+/// one message more than this at most. Provisional.
+const AHEAD: usize = 1 << 20;
+/// How many of a peer's messages its link's reader may hold ahead. Provisional.
+const AHEAD_MESSAGES: usize = 1_024;
+/// How many work hashes a node remembers, about a megabyte: more than two batches of headers. Provisional.
+const REMEMBERED: usize = 8_192;
+/// How long a stop waits for the chain to save it. Provisional.
+const STOPPING: Duration = Duration::from_secs(5);
+/// How many headers to measure make a line in the log: a batch's work is a RandomX hash a header, in light mode
+/// about a sixth of a second each, so a fresh node's first batch takes minutes.
+const TOLD: usize = 100;
 /// How long a peer may take to take in what is sent to it. Provisional.
 const TAKEN: Duration = Duration::from_secs(5);
 /// One peer's part of the transactions waiting to be asked for, and of those asked for and not yet come: an
@@ -173,6 +185,11 @@ pub struct Node<W, P> {
     /// Its own number for as long as it runs, by which it knows a link to itself.
     id: u64,
     work: W,
+    /// The work hashes `work` gave a peer's headers and blocks, by key and bytes: each header comes from every peer
+    /// that is measured, and again with its block, and each costs a RandomX hash in light mode. Locked last.
+    worked: Mutex<std::collections::HashMap<Vec<u8>, [u8; 32]>>,
+    /// The threads a peer's headers' work is checked on.
+    checkers: usize,
     proof_ok: P,
     /// Payments merged for a block to come, each as a block carries it, and their merge (`docs/block.md`).
     /// Locked last, or alone.
@@ -385,6 +402,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             port,
             id,
             work,
+            worked: Mutex::default(),
+            checkers: 1,
             proof_ok,
             merged,
             old,
@@ -473,6 +492,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         self
     }
 
+    /// The node checking a peer's headers' work on `threads` threads, as many as `work` answers at once.
+    #[must_use]
+    pub fn checking(mut self, threads: usize) -> Self {
+        self.checkers = threads;
+        self
+    }
+
     /// The node making every link by the SOCKS5 proxy at `proxy`, Tor's (spec: "Network"). It then tells no
     /// peer where it takes connections, and takes no peer's word for where that peer does: over Tor both are
     /// this machine's own address, or the proxy's.
@@ -524,7 +550,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// If the disk fails.
     pub fn stop(&self) -> io::Result<u64> {
-        let mut forks = lock(&self.forks);
+        // The chain is held while a peer's headers have their work checked, minutes for a fresh node: a stop takes
+        // it within `STOPPING` or leaves it unsaved, to open from its blocks, which are on disk as they come.
+        let given = std::time::Instant::now();
+        let mut forks = loop {
+            match self.forks.try_lock() {
+                Ok(forks) => break forks,
+                Err(std::sync::TryLockError::Poisoned(poisoned)) => break poisoned.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if given.elapsed() < STOPPING => {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "a peer's headers are being checked"));
+                }
+            }
+        };
         forks.save()?;
         Ok(forks.state().height())
     }
@@ -1612,28 +1652,103 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
+    /// For headers the peer's chain is measured by: their work hashed beforehand, outside the chain's lock, and for
+    /// a batch worth a line in the log, its count and when its checking began.
+    fn measuring(&self, at: SocketAddr, peer: &Peer, message: &Message) -> Option<(usize, std::time::Instant)> {
+        let Message::Headers(headers) = message else { return None };
+        if !peer.measuring() {
+            return None;
+        }
+        let asked = peer.work_asked(headers, &lock(&self.forks), now());
+        let told = headers.len() >= TOLD;
+        if told {
+            eprintln!("checking the work of {} headers from {at}", headers.len());
+        }
+        let began = std::time::Instant::now();
+        self.hashed_before(asked);
+        told.then_some((headers.len(), began))
+    }
+
+    /// Hashes what `asked` lists into the remembered work, on `checkers` threads and outside the chain's lock, so
+    /// measuring a peer's headers under it finds each hash made. One key's after another's: merged blocks and this
+    /// chain's own are under different keys and take turns, and each change costs a thread a machine. A batch of
+    /// more than `peer::REKEYS` keys is left to the measuring. It ends at the first hash that falls short, as the
+    /// measuring does, so headers without work cost their sender the link and this node a hash a thread.
+    fn hashed_before(&self, mut asked: Vec<peer::Asked>) {
+        asked.sort_by_key(|one| one.key);
+        if asked.chunk_by(|one, next| one.key == next.key).count() > peer::REKEYS {
+            return;
+        }
+        let (next, short) = (AtomicUsize::new(0), AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            for _ in 0..self.checkers.max(1) {
+                scope.spawn(|| {
+                    while let Some(one) = asked.get(next.fetch_add(1, Relaxed)).filter(|_| !short.load(Relaxed)) {
+                        if !chain::meets(&self.remembered(&one.key, &one.bytes), one.difficulty) {
+                            short.store(true, Relaxed);
+                        }
+                    }
+                });
+            }
+        });
+    }
+
+    /// The work hash of `bytes` under `key`, computed once: the same for every peer that sends the header.
+    fn remembered(&self, key: &[u8; 32], bytes: &[u8]) -> [u8; 32] {
+        let asked = [&key[..], bytes].concat();
+        if let Some(hash) = lock(&self.worked).get(&asked) {
+            return *hash;
+        }
+        let hash = (self.work)(key, bytes);
+        let mut worked = lock(&self.worked);
+        if worked.len() >= REMEMBERED {
+            worked.clear();
+        }
+        worked.insert(asked, hash);
+        hash
+    }
+
     /// Talks to one peer until the link ends, and returns why it ended.
     fn talk(&self, mut stream: TcpStream, at: SocketAddr, connected: bool) -> io::Error {
-        let (mut peer, mut open, mut first) = match self.meet(&mut stream, at, connected) {
+        let (mut peer, open, mut first) = match self.meet(&mut stream, at, connected) {
             Ok(met) => met,
             Err(e) => return e,
         };
-        let (end, client) = loop {
-            let client = lock(&self.clients).iter().any(|(client, _)| *client == at);
-            // A panic over a peer's message ends its link like any other fault, so what follows gives its place
-            // back: unwound past here, the peer stayed counted for good (audit #136). No lock is poisoned (`lock`).
-            let heard = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                if client {
-                    self.client_said(at, &mut open, &mut stream)
-                } else {
-                    let bytes = first.take().map_or_else(|| open.receive(&mut stream), Ok)?;
-                    self.heard(at, &mut peer, &bytes)
+        // Once `meet` has set its timeouts, which on Windows a handle made before does not get. With none the link
+        // ends below, where the peer's place is given back.
+        let reading = stream.try_clone();
+        let (said, heard) = std::sync::mpsc::sync_channel(AHEAD_MESSAGES);
+        let (ahead, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let (end, client) = std::thread::scope(|scope| {
+            // The link is read on a thread of its own, so a message that takes long here, a batch of headers to
+            // check, never leaves it unread: a peer drops a link that takes in nothing for `TAKEN`.
+            scope.spawn(|| match reading {
+                Ok(reading) => read_ahead(open, reading, &said, (&ahead, &ended)),
+                Err(e) => _ = said.send(Err(e)),
+            });
+            let over = loop {
+                let client = lock(&self.clients).iter().any(|(client, _)| *client == at);
+                // A panic over a peer's message ends its link like any other fault, so what follows gives its
+                // place back: unwound past here, the peer stayed counted for good. No lock is poisoned (`lock`).
+                let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let bytes = if let Some(bytes) = first.take() {
+                        bytes
+                    } else {
+                        let bytes = heard.recv().unwrap_or_else(|_| Err(ErrorKind::BrokenPipe.into()))?;
+                        ahead.fetch_sub(bytes.len(), Relaxed);
+                        bytes
+                    };
+                    if client { self.client_said(at, &bytes) } else { self.heard(at, &mut peer, &bytes) }
+                }));
+                if let Err(e) = done.unwrap_or_else(|_| Err(ErrorKind::Other.into())) {
+                    break (e, client);
                 }
-            }));
-            if let Err(e) = heard.unwrap_or_else(|_| Err(ErrorKind::Other.into())) {
-                break (e, client);
-            }
-        };
+            };
+            ended.store(true, Relaxed);
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+            drop(heard);
+            over
+        });
         if client && end.kind() == ErrorKind::UnexpectedEof {
             eprintln!("a client's link closed");
         } else if client {
@@ -2020,15 +2135,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             _ => {}
         }
+        let checking = self.measuring(at, peer, &message);
         let mut forks = lock(&self.forks);
         let before = forks.state().tip();
         let held = |tx: &Tx| lock(&self.pool).proof(tx);
-        let reply = peer.receive(message, &mut forks, now(), &self.work, |asked| self.proven(asked), held);
+        let work = |key: &[u8; 32], bytes: &[u8]| self.remembered(key, bytes);
+        let reply = peer.receive(message, &mut forks, now(), work, |asked| self.proven(asked), held);
         let tip = if forks.state().tip() == before { None } else { peer::tip(&forks) };
         if tip.is_some() {
             lock(&self.pool).settle(forks.state());
         }
         drop(forks);
+        if let Some((count, began)) = checking {
+            let how = if reply.is_ok() { "checked" } else { "refused" };
+            eprintln!("{how} the work of {count} headers from {at} in {} s", began.elapsed().as_secs());
+        }
         match reply {
             Ok(Some(reply)) => self.send(|to| *to == at, &reply.encode()),
             // A fork too deep for this node is not the peer's fault, and it may still ask this node for blocks.
@@ -2117,9 +2238,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Waits for the next message of the client at `at` and answers it: the relays registered, its circuits' cells,
     /// its quiet. Anything else ends its link.
-    fn client_said(&self, at: SocketAddr, open: &mut Open, stream: &mut TcpStream) -> io::Result<()> {
-        let said = open.receive(stream)?;
-        let Some(message) = Message::decode(&said) else {
+    fn client_said(&self, at: SocketAddr, said: &[u8]) -> io::Result<()> {
+        let Some(message) = Message::decode(said) else {
             return Err(io::Error::new(ErrorKind::InvalidData, "not a message"));
         };
         match message {
@@ -2260,6 +2380,30 @@ pub fn met(stream: &mut TcpStream, identity: &keys::Identity, connected: bool) -
     say(identity, &mut seal, stream)?;
     let name = shown(&open.receive(stream)?, &seal).ok_or(ErrorKind::PermissionDenied)?;
     Ok((seal, open, hex(&name)))
+}
+
+/// Reads a peer's link into `said`, message by message, while what is held ahead of the handling is under `AHEAD`
+/// bytes, until the link fails, `ended` is set or no one hears: the failure is the last thing said.
+fn read_ahead(
+    mut open: Open,
+    mut reading: TcpStream,
+    said: &std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>,
+    (ahead, ended): (&AtomicUsize, &AtomicBool),
+) {
+    while !ended.load(Relaxed) {
+        if ahead.load(Relaxed) > AHEAD {
+            std::thread::sleep(Duration::from_millis(10));
+            continue;
+        }
+        let read = open.receive(&mut reading);
+        if let Ok(bytes) = &read {
+            ahead.fetch_add(bytes.len(), Relaxed);
+        }
+        let failed = read.is_err();
+        if said.send(read).is_err() || failed {
+            return;
+        }
+    }
 }
 
 /// Says who this end of a link is: its identity key and that key's signature over the link's name.
@@ -2456,6 +2600,32 @@ mod tests {
         let (at, listening) = (listener.local_addr().unwrap(), node.clone());
         thread::spawn(move || listening.listen(&listener));
         (node, at)
+    }
+
+    #[test]
+    fn headers_hashed_beforehand_go_a_key_at_a_time_and_end_at_the_first_without_work() {
+        static ASKED: Mutex<Vec<(u8, u8)>> = Mutex::new(vec![]);
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-beforehand", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let work: Work = |key, bytes| {
+            lock(&ASKED).push((key[0], bytes[0]));
+            [if bytes[0] == 9 { 0xff } else { 0 }; 32]
+        };
+        let proof_ok: ProofOk = |_| true;
+        let node: Test = Node::open(&dir, false, work, proof_ok).unwrap();
+        let before = |asked: &[(u8, u8)]| {
+            lock(&ASKED).clear();
+            let asked =
+                asked.iter().map(|&(key, byte)| peer::Asked { key: [key; 32], bytes: vec![byte], difficulty: 2 });
+            node.hashed_before(asked.collect());
+            lock(&ASKED).clone()
+        };
+        assert_eq!(before(&[(2, 1), (1, 2), (2, 3), (1, 4)]), [(1, 2), (1, 4), (2, 1), (2, 3)]);
+        assert_eq!(before(&[(1, 5), (1, 9), (1, 6), (2, 7)]), [(1, 5), (1, 9)]);
+        let keys: Vec<(u8, u8)> = (0..=u8::try_from(peer::REKEYS).unwrap()).map(|key| (key, 8)).collect();
+        assert!(before(&keys).is_empty(), "more keys than a batch may bring");
+        drop(node);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     fn mine(blocks: usize) -> Vec<Block> {

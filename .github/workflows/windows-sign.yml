@@ -1,0 +1,83 @@
+# Signs Windows programs already built and signed with the release key (Authenticode, Azure Artifact Signing, the
+# certificate profile null0z-public). It runs on a push to the branch `sign`, whose file .github/sign-files lists
+# the files, one `<url> <sha256>` a line, from public URLs only; a .zip is opened and every .exe in it signed. The
+# signing job waits for the `signing` environment's reviewer, and logs in to Azure by OIDC: no secret is stored.
+name: Windows signing
+
+on:
+  push:
+    branches: [sign]
+
+permissions:
+  contents: read
+
+jobs:
+  sign:
+    runs-on: windows-2025
+    environment: signing
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@08c6903cd8c0fde910a37f88322edcfb5dd907a8 # v5.0.0
+        with:
+          sparse-checkout: .github/sign-files
+          sparse-checkout-cone-mode: false
+          path: list
+      - name: The files, checked by their hashes
+        shell: pwsh
+        run: |
+          $in = New-Item -ItemType Directory unsigned
+          foreach ($line in Get-Content list/.github/sign-files | Where-Object { $_ -and $_ -notlike '#*' }) {
+            $url, $want = $line -split '\s+', 2
+            if ($url -notmatch '^https://' -or $want -notmatch '^[0-9a-f]{64}$') { throw "not <https url> <sha256>: $line" }
+            $name = Split-Path $url -Leaf
+            Invoke-WebRequest -Uri $url -OutFile "fetched-$name"
+            $have = (Get-FileHash "fetched-$name" -Algorithm SHA256).Hash.ToLower()
+            if ($have -ne $want) { throw "$name is $have, not $want" }
+            if ($name -like '*.zip') { Expand-Archive "fetched-$name" "unzipped-$name"; Get-ChildItem "unzipped-$name" -Recurse -Filter *.exe | Copy-Item -Destination $in }
+            else { Copy-Item "fetched-$name" (Join-Path $in $name) }
+          }
+          Get-ChildItem $in | ForEach-Object { "{0}  {1}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }
+      - name: Azure login
+        uses: azure/login@a641126d1b8aa4d1fa005f4f92df94a3a4c4c906 # v3.1.0
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      - name: Sign
+        uses: azure/artifact-signing-action@c7ab2a863ab5f9a846ddb8265964877ef296ee82 # v2.0.0
+        with:
+          endpoint: ${{ vars.SIGNING_ENDPOINT }}
+          signing-account-name: ${{ vars.SIGNING_ACCOUNT }}
+          certificate-profile-name: null0z-public
+          files-folder: ${{ github.workspace }}\unsigned
+          files-folder-filter: exe
+          file-digest: SHA256
+          timestamp-rfc3161: http://timestamp.acs.microsoft.com
+          timestamp-digest: SHA256
+          description: Null0z
+          description-url: https://null0z.org
+          exclude-environment-credential: true
+          exclude-workload-identity-credential: true
+          exclude-managed-identity-credential: true
+          exclude-shared-token-cache-credential: true
+          exclude-visual-studio-credential: true
+          exclude-visual-studio-code-credential: true
+          exclude-azure-cli-credential: false
+          exclude-azure-powershell-credential: true
+          exclude-azure-developer-cli-credential: true
+          exclude-interactive-browser-credential: true
+      - name: Check and list the signed programs
+        shell: pwsh
+        run: |
+          Get-ChildItem unsigned -Filter *.exe | ForEach-Object {
+            $s = Get-AuthenticodeSignature $_.FullName
+            if ($s.Status -ne 'Valid') { throw "$($_.Name): $($s.Status) $($s.StatusMessage)" }
+            "{0}  {1}  {2}" -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name, $s.SignerCertificate.Subject.Split(',')[0]
+          }
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: signed
+          path: unsigned/*.exe
+          if-no-files-found: error

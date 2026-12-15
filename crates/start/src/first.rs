@@ -48,7 +48,7 @@ pub fn run(home: &mut Home) -> io::Result<()> {
     };
     // A new wallet was paid nothing before this program: it reads from the release's checkpoint, and the birthday
     // is kept before the words, so words without it are the only torn state, the slow and safe one.
-    // Each wallet made here sets it anew: one left from a wallet before would hide what this one was paid (#199).
+    // Each wallet made here sets it anew: one left from a wallet before would hide what this one was paid.
     let birthday = home.file("store").with_extension("birthday");
     if new {
         fs::write(&birthday, wallet(&["birthday"], None)?.trim())?;

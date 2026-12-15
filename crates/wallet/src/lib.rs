@@ -365,7 +365,7 @@ pub fn choose<'a>(
     plain.sort_by_key(|(coin, _)| (Reverse(coin.pool), Reverse(coin.note.value)));
     // One pool's notes in a transaction, the newest pool's first, then the pool before's: a payment from that pool
     // keeps all its notes there, change included, so nothing of it shows; they move later alone, as any note there
-    // does (audit #109; #141).
+    // does.
     let mut pools: Vec<u32> = plain.iter().map(|(coin, _)| coin.pool).collect();
     pools.dedup();
     pools.into_iter().find_map(|pool| {
@@ -736,7 +736,7 @@ impl Ledger {
         let (newest, height) = (self.newest(), self.end.height);
         // A note made in its pool after that pool was the newest (a payment from the pool before keeps its notes
         // there) is drawn in the period after the one it came in: due in its own, it would move within blocks of
-        // the payment that made it and show that payment's amount beside it (audit #141).
+        // the payment that made it and show that payment's amount beside it.
         let made = money::pool_at(coin.height);
         let period = if made > coin.pool { made.saturating_add(1) } else { coin.pool.saturating_add(1) };
         if period < newest {
@@ -1332,7 +1332,7 @@ pub struct Node<S> {
     /// (`wallet --direct`), or for a hub's own transactions, a relay's already (audit #86).
     pub direct: bool,
     /// True when the wallet locks while it follows the chain, or a payment asks to go first: following stops at
-    /// the next block, so the keys it reads with go at once and not when a long read ends (audit #112).
+    /// the next block, so the keys it reads with go at once and not when a long read ends.
     pub halt: Option<fn() -> bool>,
     /// Set to each block's height as `follow` takes it, for a program that shows how far a long read has come.
     pub reached: Option<&'static std::sync::atomic::AtomicU64>,
@@ -1616,6 +1616,10 @@ impl<S: Read + Write> Node<S> {
     /// The answers to `asks`, questions about the chain, in order: from the node one by one, or through the path
     /// in one packet, whose last answers as many as fit and at least one.
     fn fetch(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
+        // Every loop of a following asks through here, so a lock stops it within one network wait.
+        if self.halt.is_some_and(|halt| halt()) {
+            return Err(ErrorKind::Interrupted.into());
+        }
         if !self.path.is_empty() {
             return self.through(asks);
         }

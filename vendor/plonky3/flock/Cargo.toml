@@ -17,6 +17,8 @@ tikv-jemallocator.workspace = true
 criterion.workspace = true
 
 [features]
+# The prover is written for rayon's iterators: without it, the serial stand-ins do not take its two-argument reduce.
+default = ["parallel"]
 parallel = ["p3-maybe-rayon/parallel"]
 # Print what the verifier does (permutations, field multiplications) in `prove_hash`.
 count = ["p3-keccak/count", "p3-binary-field/count"]

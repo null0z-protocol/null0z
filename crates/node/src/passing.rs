@@ -166,6 +166,7 @@ fn program() -> io::Result<std::path::PathBuf> {
 /// The wallet program as a command with no console of its own on Windows, so a relay the app or `start` runs
 /// opens no window for it.
 fn wallet(program: &Path) -> Command {
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut command = Command::new(program);
     // CREATE_NO_WINDOW.
     #[cfg(windows)]
@@ -191,15 +192,21 @@ fn run(
     (seed, token): (&keys::Seed, &[u8; 32]),
     say: fn(&str),
 ) -> io::Result<std::process::ExitStatus> {
+    let piped = || Stdio::piped();
     let mut child =
-        wallet(program).arg("relay-serve").args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).spawn()?;
+        wallet(program).arg("relay-serve").args(args).stdin(piped()).stdout(piped()).stderr(piped()).spawn()?;
     let mut input = child.stdin.take().ok_or(ErrorKind::BrokenPipe)?;
     let token = Zeroizing::new(crate::hex(token));
     let words = Zeroizing::new(format!("{}\n{}\n", *wallet::words(seed), *token));
     input.write_all(words.as_bytes())?;
+    // Its errors go to the node's log too, read beside its output so neither pipe fills: why it stopped shows there.
+    let errors = child.stderr.take().map(|errors| {
+        std::thread::spawn(move || BufReader::new(errors).lines().map_while(Result::ok).for_each(|line| say(&line)))
+    });
     if let Some(output) = child.stdout.take() {
         BufReader::new(output).lines().map_while(Result::ok).for_each(|line| say(&line));
     }
+    let _ = errors.map(std::thread::JoinHandle::join);
     let status = child.wait();
     drop(input);
     status

@@ -580,7 +580,7 @@ fn chosen<'a>(
         Some(coin) => (vec![*coin], wallet::fee_at(1, pays, scale).ok_or_else(too_little)?),
         None if public.is_empty() => {
             // A payment spends the two newest pools' notes, one pool a transaction, and never moves one first: a note
-            // moved just before it would be tied to it (#141).
+            // moved just before it would be tied to it.
             wallet::choose(ledger.free(), pays, amount, scale).ok_or_else(|| waiting(ledger))?
         }
         // A shielding's coins are the chain's to see: its note is written in common values, a note a digit.
@@ -1320,6 +1320,9 @@ fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr]) -> i
     let mut saved = std::fs::read(store).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
     let (work, mut most, mut behind) = (randomx::work(), None::<(Ledger, Node<TcpStream>)>, false);
     for at in nodes.split(',') {
+        if halted() {
+            return Err(Error::new(ErrorKind::Interrupted, "the wallet locked"));
+        }
         let kept = saved.as_ref().and_then(|saved| Ledger::decode(reader.viewer.clone(), saved));
         let stored = kept.is_some();
         let mut ledger = kept.unwrap_or_else(|| Ledger::born(reader.viewer.clone(), wallet::birthday(store)));
@@ -1370,12 +1373,20 @@ fn follow(
     at: &str,
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
 ) -> io::Result<Followed> {
-    let mut node = match store.and_then(|(key, store)| circuit(key, store, &ledger, at)) {
+    // Halted before a path is built, whose relays are each a network wait.
+    if halted() {
+        return Err(Error::new(ErrorKind::Interrupted, "the wallet locked"));
+    }
+    // Every link this reading goes by stops when the wallet locks, the one made when the relays do not answer too.
+    let heeding = |mut node: Node<TcpStream>| {
+        node.halt = SERVING.get().map(|()| halted as fn() -> bool);
+        node.reached = SERVING.get().map(|()| &REACHED);
+        node
+    };
+    let mut node = heeding(match store.and_then(|(key, store)| circuit(key, store, &ledger, at)) {
         Some(node) => node,
         None => connect(at)?,
-    };
-    node.halt = SERVING.get().map(|()| halted as fn() -> bool);
-    node.reached = SERVING.get().map(|()| &REACHED);
+    });
     let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let birthday = store.and_then(|(_, store)| wallet::birthday(store));
     let mut settled = node.follow(&mut ledger, now, &work);
@@ -1395,7 +1406,7 @@ fn follow(
         if settled.as_ref().is_err_and(|e| e.kind() == ErrorKind::InvalidData) {
             ledger = ledger.again(birthday);
         }
-        node = connect(at)?;
+        node = heeding(connect(at)?);
         settled = node.follow(&mut ledger, now, &work);
     }
     if stored && settled.as_ref().is_err_and(|e| e.kind() == ErrorKind::InvalidData) {

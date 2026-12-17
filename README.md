@@ -115,7 +115,7 @@ Each primitive is tested against official vectors. The proof tests take several 
 | `crates/node`, `wallet`, `channel`, `start`, `explorer` | The programs |
 | `vendor/plonky3` | The fork of Plonky3 that the proof is built on |
 | `docs` | The specification, measurements and how to run the programs |
-| `release` | The public test network's release for Windows: `Null0z.cmd` (wallet, node and miner), `Node.cmd`, `Miner.cmd`, `Wallet.cmd`, the first peers, the release key, a note, and `make.cmd`, which builds and packs it |
+| `release` | The public test network's release for Windows: `Console.cmd` (wallet, node and miner), `Node.cmd`, `Miner.cmd`, `Wallet.cmd`, the first peers, the release key, a note, and `make.cmd`, which builds and packs it |
 | `tools` | For developers: `start.cmd` and `start-public.cmd` (one click: build and run on the 5-second or the public test network), `bench` (measurement programs), `fuzz` (fuzzing targets, `cargo fuzz`), `supply-chain` (dependency audits, `cargo vet`) |
 | `.cargo`, `.github`, `.rustfmt.toml`, `.clippy.toml`, `.deny.toml` | Build settings, the Linux build and tests, code layout, lints, the dependency policy (`cargo deny`) |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | The workspace, its exact dependencies, the compiler version |

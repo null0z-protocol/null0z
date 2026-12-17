@@ -1378,8 +1378,8 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     starts.dummy[16] ^= 0x8000_0000_0000_0004;
     #[rustfmt::skip]
     let root: [u64; 8] = [
-        0x73c03c57077284b4, 0x0890359e02d27a43, 0x2488777363ef801d, 0x99ed97a25415baf5,
-        0xba2639180096e34a, 0x2c4f14865ac64ff6, 0x71bcc9c2a181df8e, 0x653e255155fae74a,
+        0x149e4275cb7a871c, 0x2d5db368b37711a3, 0x678e9e158a532a02, 0xcc4ae6a0c9c2dd5a,
+        0x3b1ded830f622d24, 0x6ec8a8e7ed8c3dff, 0x942fbb775b880420, 0x06042548c12f9280,
     ];
     #[rustfmt::skip]
     let nullifiers: [[u64; 8]; 2] = [[
@@ -1391,11 +1391,11 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     ]];
     #[rustfmt::skip]
     let leaves: [[u64; 8]; 2] = [[
-        0xb6ccd2c9fa6e050a, 0xb495ffbad1bbeeff, 0x0ee001a795ff668d, 0x78e0741ec6d79afd,
-        0x90abb29dbd80c7ad, 0xb35aa25fc987bbb5, 0x48bf908ce1b4aff1, 0x2c109bc84a54366b,
+        0x613e0ea673ecee19, 0x5fb2756b28a282bc, 0x7c86a8b1a46159c3, 0x09af0b5f9a82ff10,
+        0xd6f67e8dfe4dd525, 0xca56108300a78e7c, 0xe30cec331e229529, 0x2e40cd5d873631f1,
     ], [
-        0xa6a445e5bad6a97a, 0x3c4134de19b6dc0c, 0xb29b74ac11ae453d, 0x5f750edc524abbed,
-        0x71a12e59b1013f0b, 0x15117b1eb1a34db7, 0x4302af19fe060a51, 0x337860ed5d55826b,
+        0x5f65e1ac784f6081, 0x50c58ed22d798cab, 0x41b5901942cd650d, 0x0178f1aba183942a,
+        0x0c745ab1600f8d02, 0x8803f23312a5cf11, 0x612d69ca25106c00, 0x565aad3a782ba42c,
     ]];
     #[rustfmt::skip]
     let commitments: [[u64; 8]; 2] = [[
@@ -1473,6 +1473,8 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     let witness = made(&paid);
     assert_eq!(witness.z()[at.root.clone()], root);
     for note in 0..2 {
+        // The root the path gives, not the anchor the payment was handed.
+        assert_eq!(witness.z()[payment::root::<2>(&circuit, note)], root);
         assert_eq!(witness.z()[at.nullifiers[note].clone()], nullifiers[note]);
         assert_eq!(witness.z()[at.commitments[note].clone()], commitments[note]);
     }
@@ -1648,22 +1650,22 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     ]);
     #[rustfmt::skip]
     let (tag, under_r): ([u64; 8], [u64; 8]) = ([
-        0xe31d9069a00cc4bd, 0x1c68654fbbff9027, 0xec4290fd55e9f960, 0x297e4a7acdcf537c,
-        0xcdb98c338a48065a, 0xc50e9c46de6bafdb, 0x7dcb93f689651c59, 0xc09ed5dfa1f79219,
+        0xbe4315523c617d41, 0x2e759aeb1d91bfb5, 0x4f701d123effb40d, 0xa0af4cf79ce51ebb,
+        0x071ed1aff5d10b93, 0xc13d813cdd8c86d3, 0x93ecb48e289888ee, 0x3ef4ec546a7d7539,
     ], [
         0x70500f3ba3e1539c, 0xb4db78910999e3da, 0xb3eb7756f20c4c04, 0x191a70a2d0944c20,
         0x2f8a48fdf8f841cd, 0x4ba491f10e221e5d, 0xcd940a84c55ace1f, 0x95810f54d2716121,
     ]);
     #[rustfmt::skip]
     let locked: [[u64; 8]; 3] = [[
-        0x1cd4a4cca44d28bd, 0x6cdbcfd71f43b52e, 0x86da8648ecc6107f, 0xdcc106327fc277fe,
-        0x9b5c4ff4d6c796ab, 0x5699cc055826333c, 0x82227088962419c1, 0x5ea9bbc64910b929,
+        0xf3be874554b5ff72, 0xc2893067aa4370aa, 0x996ad63a95a57748, 0x0d85abce180376bf,
+        0xdc69b09efc357307, 0x2034bb6e051fa7d2, 0x4787280f02950aa1, 0xd176852870c793b5,
     ], [
-        0xd3f1f883d0ec0a46, 0xad8a36091b1768f3, 0xb069d6f589c9e205, 0x8e2dfe9775fc4dcb,
-        0x08e7bb6bdde14618, 0x9e8acb97ee2c0878, 0x7c6f3790e2d4afb5, 0xc16a2c27d67b5af5,
+        0xd97709bef54c4e8c, 0x22225c28e27faf1e, 0x25433b058aa86842, 0x80f3eec7c8e9687b,
+        0x7ee24fbcf1ee20a8, 0xb1d9d73130af839d, 0x302ae3a5d4728c35, 0xbea4e29e41de96d7,
     ], [
-        0x686ef93380557e4d, 0x7439dc50d7705bf2, 0x449c880729a6f4d4, 0x00ad3d65804ebfac,
-        0x9fe40c77686ce797, 0x2c12f7666b862b9e, 0x5777832fdadc8ddb, 0x195963501887b263,
+        0x022c15da97d67568, 0xe480ca879837b534, 0x644cdcce87801592, 0x761c8ece2eaeebf7,
+        0xde54eb32790c70c8, 0x5b2bd26d09e7528a, 0x8699ea05b27ec674, 0x5f620501f4b4c5bf,
     ]];
     let bytes =
         |lanes: &[u64]| -> Vec<u8> { lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect() };
@@ -1817,7 +1819,8 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
 
     let signed = payment::signed::<2>();
     // Each output's shadow commitment under BLAKE2b-512 since protocol 14: 50,783 fewer ANDs than SHA-512's.
-    assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_351_984));
+    // The move key's part of the owner tag is one more permutation an input: 38,400 ANDs each.
+    assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_428_784));
     let at = payment::statement::<2>(&signed);
     let sign = |paid: &Payment<2>, id: &[u8; 64], signature: &[u8; 4627]| {
         payment::signed_witness(&signed, paid, &blinds, &starts, id, signature)
@@ -1974,7 +1977,7 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     // A move: the first note alone to a new pool, with no signature. The circuit makes the note again, the
     // same owner tag, value and lock under `r = hash(moved, nk, nullifier)`; the prover chooses nothing of it.
     let moving = payment::moved();
-    assert_eq!((moving.k_log(), moving.num_ands()), (23, 2_953_064)); // one shadow commitment, BLAKE2b since 14
+    assert_eq!((moving.k_log(), moving.num_ands()), (23, 2_991_464)); // one shadow commitment, BLAKE2b since 14
     let moved = Payment::<1> {
         inputs: [note(0)],
         anchor: root,

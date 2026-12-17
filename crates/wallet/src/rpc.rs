@@ -9,7 +9,7 @@
 //! `listtransactions [* [count [skip]]]`. Amounts are in NLZ; a block's hash is the node's `getblockhash` of its
 //! `blockheight`. Provisional.
 
-use crate::{Reader, chain, sent};
+use crate::{Reader, chain};
 use hash::Digest;
 use keys::{Seed, TAddr};
 use rpc::{Json, coins, quote};
@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use tx::TOutput;
-use wallet::{Ledger, PENDING, Public};
+use wallet::{Ledger, Public};
 
 /// How often the wallet follows the node between calls.
 const EVERY: Duration = Duration::from_secs(10);
@@ -130,9 +130,10 @@ impl<'a> Wallet<'a> {
     fn follow(&self) -> io::Result<()> {
         let _one = lock(&self.following);
         let addrs = lock(&self.addrs).clone();
-        let (view, ..) = chain(&self.reader, self.store, self.node, &addrs)?;
+        let (view, mut node, _) = chain(&self.reader, self.store, self.node, &addrs)?;
+        let again = crate::again(&self.reader.key, self.store, &view, &mut node);
         *lock(&self.view) = view;
-        Ok(())
+        again
     }
 
     /// The result of `method` with `params`, or Bitcoin's error code and why there is none.
@@ -195,12 +196,11 @@ impl<'a> Wallet<'a> {
     /// The transparent coins at least `least` blocks deep that no waiting payment spends, largest first.
     fn spendable(&self, least: u64) -> Vec<Public> {
         let (view, sent) = (lock(&self.view), lock(&self.sent));
-        let height = view.end.height;
-        let waiting: Vec<(Digest, u32)> =
-            sent.iter().filter(|sent| sent.at + PENDING > height).flat_map(|sent| sent.coins.clone()).collect();
+        // A payment holds its coins until they are spent, by it or another: it can be mined for as long as that.
+        let waiting: Vec<(Digest, u32)> = sent.iter().flat_map(|sent| sent.coins.clone()).collect();
         let deep: HashMap<(Digest, u32), u64> =
             view.moves.iter().filter(|m| !m.spent).map(|m| ((m.tx, m.index), m.height)).collect();
-        let mut coins: Vec<Public> = (view.public.iter())
+        let mut coins: Vec<Public> = (view.loose())
             .filter(|coin| coin.bond.is_none() && !waiting.contains(&(coin.tx, coin.index)))
             .filter(|coin| deep.get(&(coin.tx, coin.index)).is_none_or(|at| depth(&view, *at) >= least))
             .cloned()
@@ -215,7 +215,7 @@ impl<'a> Wallet<'a> {
         let failed = |e: io::Error| (-4, e.to_string());
         let _one = lock(&self.following);
         let addrs = lock(&self.addrs).clone();
-        let (view, mut node, _) = chain(&self.reader, self.store, self.node, &addrs).map_err(failed)?;
+        let (view, mut node, saved) = chain(&self.reader, self.store, self.node, &addrs).map_err(failed)?;
         let (fee, height) = (wallet::fee_at(0, 0, view.scale()).unwrap_or(u64::MAX), view.end.height);
         *lock(&self.view) = view;
         let (mut spent, mut total) = (vec![], 0u64);
@@ -232,15 +232,27 @@ impl<'a> Wallet<'a> {
         let randomness = *crate::random::<32>().map_err(failed)?;
         let tx = wallet::pay(self.seed, &spent, outputs, fee, height, randomness).ok_or((-4, "not paid".into()))?;
         let id = tx.id();
-        node.send(tx, *crate::random::<32>().map_err(failed)?).map_err(failed)?;
-        sent(&node);
+        let lot = *crate::random::<32>().map_err(failed)?;
+        // Listed before it is sent, as `handed` keeps it: one that may have left is never missing here.
         let coins = spent.iter().map(|coin| (coin.tx, coin.index)).collect();
-        let mut kept = lock(&self.sent);
-        kept.push(Sent { tx: id, to, amount, fee, at: height, coins });
-        let bytes = write_sent(&kept);
-        let sealed = wallet::store(&self.reader.key, &bytes, *crate::random::<12>().map_err(failed)?);
-        std::fs::write(beside(self.store, "withdrawals"), sealed).map_err(failed)?;
-        Ok(id)
+        lock(&self.sent).push(Sent { tx: id, to, amount, fee, at: height, coins });
+        self.written().map_err(failed)?;
+        let sending = wallet::Sent::of(&tx, height);
+        let watched = (saved, addrs, lock(&self.view).bond_addrs.clone());
+        let gone = crate::handed(&self.reader, self.store, watched, (&mut node, tx, lot), height, vec![]);
+        if gone.as_ref().is_err_and(|e| e.to_string().starts_with("relays:")) {
+            lock(&self.sent).retain(|sent| sent.tx != id);
+            self.written().map_err(failed)?;
+        } else {
+            lock(&self.view).sent.push(sending);
+        }
+        gone.map_err(failed)
+    }
+
+    /// Keeps the payments made here sealed beside the store.
+    fn written(&self) -> io::Result<()> {
+        let sealed = wallet::store(&self.reader.key, &write_sent(&lock(&self.sent)), *crate::random::<12>()?);
+        std::fs::write(beside(self.store, "withdrawals"), sealed)
     }
 
     /// `gettransaction`'s answer for the transaction `id`, if it paid or spent the wallet's coins.
@@ -288,13 +300,14 @@ impl<'a> Wallet<'a> {
             let text = entry("receive", at, i128::from(m.value), Some(m.index));
             listed.push((m.height, mined(&text, &view, m.height, &m.tx)));
         }
+        let unspent: Vec<(Digest, u32)> = view.public.iter().map(|coin| (coin.tx, coin.index)).collect();
         for sent in kept.iter() {
             let height = view.moves.iter().find(|m| m.spent && m.tx == sent.tx).map(|m| m.height);
             let text = entry("send", &sent.to, -i128::from(sent.amount), Some(0));
             let text = format!(r#"{},"fee":{}}}"#, &text[..text.len() - 1], signed(-i128::from(sent.fee)));
             listed.push(match height {
                 Some(height) => (height, mined(&text, &view, height, &sent.tx)),
-                None if sent.at + PENDING > view.end.height => (u64::MAX, waiting(&text, &sent.tx)),
+                None if sent.coins.iter().all(|coin| unspent.contains(coin)) => (u64::MAX, waiting(&text, &sent.tx)),
                 None => continue,
             });
         }

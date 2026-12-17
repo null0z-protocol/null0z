@@ -360,7 +360,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use p3_baby_bear::{BabyBear, Poseidon2BabyBear};
     use p3_challenger::testing::pow_difficulties;

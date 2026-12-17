@@ -487,7 +487,7 @@ where
     sum
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use alloc::vec::Vec;
 

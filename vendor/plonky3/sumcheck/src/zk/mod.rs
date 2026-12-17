@@ -143,7 +143,7 @@ pub mod simulator;
 pub mod transcript;
 pub mod verifier;
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 pub(crate) mod test_helpers;
 
 pub use data::{

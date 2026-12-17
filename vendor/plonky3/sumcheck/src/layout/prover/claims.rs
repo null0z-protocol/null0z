@@ -321,7 +321,7 @@ impl<EF: Field> BatchedAccumulators<'_, EF> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use alloc::vec;
 

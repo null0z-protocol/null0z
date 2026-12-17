@@ -584,7 +584,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let far = if let Ok(far) = link::reached(&here, HERE) {
             far
         } else {
-            // Not under the lock, which the node's places wait on.
+            // Not under the lock, which each link the node takes waits on.
             drop(own);
             let far = link::reached(&place, CONNECT).ok()?;
             own = lock(&self.exits.own);

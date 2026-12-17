@@ -121,6 +121,8 @@ pub enum Tag {
     /// The state a wallet with no notes has at a release's checkpoint, which the release carries
     /// (`chain::CHECKPOINT`).
     State,
+    /// A relay's word that it saw a payment of these coins first, as its lasting key signs it.
+    Lock,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -391,6 +393,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Revoked  => b"revoked",
         Tag::Publish  => b"publish",
         Tag::State    => b"state",
+        Tag::Lock     => b"lock",
     }
 }
 

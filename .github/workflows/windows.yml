@@ -42,24 +42,34 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.commit }}
+          path: coin
+      - name: The app, at the commit release\app names, beside the folder coin
+        shell: cmd
+        run: |
+          set /p APP=<coin\release\app
+          git clone -q https://github.com/null0z-protocol/null0z-apps || exit /b 1
+          git -C null0z-apps checkout -q --detach %APP% || exit /b 1
       - name: The tools on the path
         shell: pwsh
+        working-directory: coin
         run: |
           (Get-Command gcc).Source; gcc --version | Select-Object -First 1
           (Get-Command cmake).Source; cmake --version | Select-Object -First 1
           cargo --version
       - name: Build the public test network's release, as release\make.cmd builds the signed one
         shell: cmd
+        working-directory: coin
         run: |
           cargo fetch --locked || exit /b 1
+          cargo fetch --locked --manifest-path ..\null0z-apps\Cargo.toml || exit /b 1
           call release\make.cmd C:\coin\target\release-win || exit /b 1
       - name: The hashes
         shell: pwsh
         run: |
-          $info = Get-Content target\release-public\null0z-testnet-1\BUILDINFO.txt
+          $info = Get-Content coin\target\release-public\null0z-testnet-1\BUILDINFO.txt
           "### Windows release", '```', $info[0], ($info[($info.IndexOf('SHA-256'))..($info.Count - 1)]), '```' | Out-File -Append -Encoding utf8 $env:GITHUB_STEP_SUMMARY
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: windows
-          path: target/release-public/null0z-testnet-1/
+          path: coin/target/release-public/null0z-testnet-1/
           if-no-files-found: error

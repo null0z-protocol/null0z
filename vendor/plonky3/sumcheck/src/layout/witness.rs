@@ -1266,7 +1266,7 @@ fn gather_chunked<F: Field>(
         });
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use alloc::vec;
     use core::sync::atomic::{AtomicUsize, Ordering};

@@ -166,8 +166,9 @@ impl Seal {
         let aad = (len | marks).to_le_bytes();
         let sealed = self.0.cipher.encrypt(&nonce, Payload { msg, aad: &aad }).map_err(|_| ErrorKind::InvalidInput)?;
         self.0.bytes += sealed.len() as u64;
-        to.write_all(&aad)?;
-        to.write_all(&sealed)?;
+        // In one write: on a TCP stream with no `nodelay`, the second of two waits a round trip for the first's
+        // acknowledgement, once for every question a wallet asks.
+        to.write_all(&[&aad[..], &sealed].concat())?;
         to.flush()
     }
 }
@@ -350,6 +351,30 @@ mod tests {
         let mut wire = vec![];
         seal.send(&mut wire, message).unwrap();
         wire
+    }
+
+    #[test]
+    fn a_message_goes_in_one_write() {
+        struct Writes(usize);
+        impl Write for Writes {
+            fn write(&mut self, b: &[u8]) -> io::Result<usize> {
+                self.0 += 1;
+                Ok(b.len())
+            }
+
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        let ((mut seal, _), _) = link();
+        for padded in [false, true] {
+            if padded {
+                seal.pad();
+            }
+            let mut to = Writes(0);
+            seal.send(&mut to, &[7; 3_000]).unwrap();
+            assert_eq!(to.0, 1, "a length written alone holds the rest back a round trip");
+        }
     }
 
     fn opened(open: &mut Open, wire: &[u8]) -> Result<Vec<u8>, ErrorKind> {

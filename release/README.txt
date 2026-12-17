@@ -2,6 +2,8 @@ Null0z (NLZ), public test network 1
 
 This is a test network. Its coins are worth nothing and it may be started again from nothing at any time.
 
+Unpack the whole zip first: the programs need each other and the file peers beside them.
+
 Before running anything, check that the files are the released ones. First, the download's SHA-256 against
 the one null0z.org gives for it. Then the signatures: each file comes with a file beside it, <file>.sig, under
 the test network's release key (its text is release/testnet-1.key in the source,
@@ -9,7 +11,7 @@ github.com/null0z-protocol/null0z, and on null0z.org). The key is built into the
 in this download cannot vouch for its own download: check with a wallet you already trust, one built from the
 source or from an earlier release you checked:
 
-    <trusted wallet> release-check node.exe wallet.exe start.exe nlz-router.exe Null0z.cmd Wallet.cmd Miner.cmd Node.cmd Browse.cmd
+    <trusted wallet> release-check null0z.exe node.exe wallet.exe start.exe nlz-router.exe Console.cmd Wallet.cmd Miner.cmd Node.cmd Browse.cmd
         README.txt peers BUILDINFO.txt
 
 It names each file the key signed, with the release's number, and stops at the first it did not: do not run
@@ -21,7 +23,8 @@ against its source as well as against the key.
 
 To run, double-click one of:
 
-    Null0z.cmd   a wallet first; a node, or a node that mines, if chosen in its list
+    null0z.exe   the app: the wallet, a node and the browser in one window
+    Console.cmd  the same by typed commands: a wallet first; a node, or a node that mines, if chosen in its list
     Wallet.cmd   the wallet alone; reads the chain from the nodes in peers, mines nothing
     Miner.cmd    mining alone, to this computer's wallet or to an address pasted the first time
     Node.cmd     a node that does not mine; a relay if the file data\relay holds its public place

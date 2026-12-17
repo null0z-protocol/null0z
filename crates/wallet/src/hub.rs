@@ -60,8 +60,8 @@ const LEEWAY: u64 = 10;
 pub const OWN: [&str; 7] =
     ["relay-serve", "relay-open", "relay-want", "relay-receive", "relay-pay", "relay-revoke", "relay-rekey"];
 
-/// Blocks before its term ends that the relay renews its bond. Provisional.
-const RENEW: u64 = 20;
+/// Blocks before its term ends that the relay renews its bond: time to post it again if the first is lost. Provisional.
+const RENEW: u64 = 2 * wallet::PENDING;
 
 /// What a relay keeps of a payment it passes, in ten floors of the chain's fee: 0.0001, what the public test
 /// network's relays ran with before it was built in. Provisional.
@@ -92,10 +92,11 @@ struct Shared {
     listening: Mutex<HashMap<Id, Line>>,
     /// The link of the payer of each hold passed on, by the hold's lock.
     paying: Mutex<HashMap<[u8; 32], Line>>,
-    /// The relay's own coins put into channels it opened and not yet seen spent. Locked after `hub`.
-    spent: Mutex<Vec<Id>>,
+    /// The relay's own coins put into transactions and not yet seen spent, each with the height it was sent at.
+    /// Locked after `hub`.
+    spent: Mutex<HashMap<Id, u64>>,
     /// The relay's transparent addresses and their indices, made once: deriving them costs SLH-DSA key generations.
-    mine: HashMap<TAddr, u32>,
+    mine: Mine,
     /// RandomX, one machine for the relay's every reading of the chain.
     work: Box<Work>,
     /// Held while a payer's channel is read from the chain's first block, one at a time.
@@ -107,6 +108,9 @@ struct Shared {
     /// What the node opens each link it passes on with, from the second line of standard input.
     token: Zeroizing<[u8; 32]>,
 }
+
+/// A relay's transparent addresses and their indices.
+type Mine = HashMap<TAddr, u32>;
 
 /// RandomX's work hash of a key and a header's bytes.
 type Work = dyn Fn(&[u8; 32], &[u8]) -> [u8; 32] + Send + Sync;
@@ -339,10 +343,7 @@ fn look(shared: &Shared) -> io::Result<()> {
         }
     }
     let (shown, height) = (std::mem::take(&mut chain.shown), chain.end.height);
-    let unspent = |id: &Id| {
-        chain.public.iter().any(|coin| (coin.tx, coin.index) == *id) || chain.relays.iter().any(|bond| bond.at == *id)
-    };
-    held(&shared.spent).retain(unspent);
+    frees(&mut held(&shared.spent), &chain);
     let place = |at: &TAddr| {
         let watched = (0u32..).zip(&chain.t_addrs).find(|(_, watched)| *watched == at)?.0;
         chain.public.iter().find(|coin| coin.address == watched).map(|coin| (coin.tx, coin.index))
@@ -420,7 +421,7 @@ fn unclosed<'a>(chain: &Ledger, outs: impl Iterator<Item = &'a Channel>) -> Vec<
 /// Once it is worth ten fees.
 fn sweep(shared: &Shared, chain: &Ledger, receivers: &[TAddr]) -> io::Result<()> {
     let mut spent = held(&shared.spent);
-    let Some((home, until, each)) = swept(&shared.seed, chain, &spent, receivers) else { return Ok(()) };
+    let Some((home, until, each)) = swept(&shared.mine, chain, &spent, receivers) else { return Ok(()) };
     let fee = tx::fee_floor(2);
     for (at, from, value) in each {
         let keys = shared.own(&chain.t_addrs[at as usize])?;
@@ -428,7 +429,7 @@ fn sweep(shared: &Shared, chain: &Ledger, receivers: &[TAddr]) -> io::Result<()>
         let tx = signed(&keys, &inputs, vec![TOutput { value, t_addr: home }], fee, None, chain.end.height)?;
         println!("{} came back to the relay: into the bond, to block {until}", coins(value));
         let _ = own_tx(&shared.node, tx, *random()?);
-        spent.extend(from);
+        spent.extend(from.into_iter().map(|id| (id, chain.end.height)));
     }
     Ok(())
 }
@@ -436,11 +437,16 @@ fn sweep(shared: &Shared, chain: &Ledger, receivers: &[TAddr]) -> io::Result<()>
 /// What [`sweep`] sends back to the bond while its term runs: the bond's address and term, and for each address
 /// the coins are at (the bond owner's, or a channel's fresh receiver in `receivers`), the coins and what reaches
 /// the bond after the fee. Nothing while the coins come to less than ten fees, which would mostly go in fees.
-fn swept(seed: &Seed, chain: &Ledger, spent: &[Id], receivers: &[TAddr]) -> Option<(TAddr, u64, Vec<Sweep>)> {
-    let ((named, until, owner), _) = bond(seed, chain, spent)?;
+fn swept(
+    mine: &Mine,
+    chain: &Ledger,
+    spent: &HashMap<Id, u64>,
+    receivers: &[TAddr],
+) -> Option<(TAddr, u64, Vec<Sweep>)> {
+    let ((named, until, owner), _) = bond(mine, chain, spent)?;
     let back = |coin: &&wallet::Public| {
         let at = chain.t_addrs.get(coin.address as usize);
-        at.is_some_and(|at| *at == owner || receivers.contains(at)) && !spent.contains(&(coin.tx, coin.index))
+        at.is_some_and(|at| *at == owner || receivers.contains(at)) && !spent.contains_key(&(coin.tx, coin.index))
     };
     let back_coins: Vec<&wallet::Public> = chain.public.iter().filter(back).collect();
     let (fee, sum) = (tx::fee_floor(2), back_coins.iter().map(|coin| coin.value).sum::<u64>());
@@ -461,8 +467,17 @@ fn swept(seed: &Seed, chain: &Ledger, spent: &[Id], receivers: &[TAddr]) -> Opti
 /// One transaction of [`sweep`]'s: the wallet's address the coins are at, the coins, and what reaches the bond.
 type Sweep = (u32, Vec<Id>, u64);
 
+/// Lets go of the coins set aside that `chain` shows spent, and of those it has not for `wallet::PENDING` blocks: their
+/// transaction is taken for lost, as at a node that stopped before it told others, and they are sent anew.
+fn frees(spent: &mut HashMap<Id, u64>, chain: &Ledger) {
+    let unspent = |id: &Id| {
+        chain.public.iter().any(|coin| (coin.tx, coin.index) == *id) || chain.relays.iter().any(|bond| bond.at == *id)
+    };
+    spent.retain(|id, sent| unspent(id) && chain.end.height < *sent + wallet::PENDING);
+}
+
 /// Keeps the relay's own bond at each look, as [`steps`] says. What is sent is set aside until the chain shows it
-/// spent. A file `return` that holds no address stops the renewing and returns nothing.
+/// spent, or for `wallet::PENDING` blocks. A file `return` that holds no address stops the renewing and returns nothing.
 fn tend(shared: &Shared, chain: &Ledger) -> io::Result<()> {
     let to = std::fs::read_to_string(shared.home.join("return")).ok();
     let mut spent = held(&shared.spent);
@@ -474,7 +489,7 @@ fn tend(shared: &Shared, chain: &Ledger) -> io::Result<()> {
         match own_tx(&shared.node, tx, *random()?) {
             Ok(()) => {
                 println!("{what}");
-                spent.extend(from.iter().map(|(id, _)| *id));
+                spent.extend(from.iter().map(|(id, _)| (*id, chain.end.height)));
             }
             Err(error) => println!("the node did not take it ({what}): {error}"),
         }
@@ -494,15 +509,15 @@ type Step = (TAddr, Vec<Coin>, Vec<TOutput>, Option<tx::Relay>, String);
 fn steps(
     chain: &Ledger,
     (float, name): (&TAddr, &[u8; 32]),
-    spent: &[Id],
+    spent: &HashMap<Id, u64>,
     to: Option<&str>,
     mine: impl Fn(&TAddr) -> bool,
 ) -> Vec<Step> {
     let height = chain.end.height;
-    let ours = |bond: &&wallet::Bond| bond.name == *name && bond.owner == *float && !spent.contains(&bond.at);
+    let ours = |bond: &&wallet::Bond| bond.name == *name && bond.owner == *float && !spent.contains_key(&bond.at);
     let bonds: Vec<&wallet::Bond> = chain.relays.iter().filter(ours).collect();
     let at = |coin: &wallet::Public| chain.t_addrs.get(coin.address as usize).copied();
-    let free = |coin: &&wallet::Public| !spent.contains(&(coin.tx, coin.index));
+    let free = |coin: &&wallet::Public| !spent.contains_key(&(coin.tx, coin.index));
     let released = |coin: &&wallet::Public| coin.bond.is_some_and(|(release, _)| release <= height);
     let entry = |coin: &wallet::Public| (((coin.tx, coin.index), coin.bond), coin.value);
     // What `float`'s key spends: the coins at it, its pay released, and its bonds whose term is out.
@@ -725,7 +740,7 @@ fn wanted(shared: &Shared, receiver: TAddr, value: u64, paid: &Digest) -> io::Re
         return Ok(Message::Refused(Refused::Busy));
     }
     let mut spent = held(&shared.spent);
-    let Some((relay, coins_free)) = bond(&shared.seed, &chain, &spent) else {
+    let Some((relay, coins_free)) = bond(&shared.mine, &chain, &spent) else {
         return Ok(Message::Refused(Refused::Amount));
     };
     let used = std::fs::read(shared.dir.join("charged")).unwrap_or_default();
@@ -746,8 +761,7 @@ fn wanted(shared: &Shared, receiver: TAddr, value: u64, paid: &Digest) -> io::Re
     if value == 0 || sum < need || until < chain.end.height.saturating_add(LEEWAY) {
         return Ok(Message::Refused(Refused::Amount));
     }
-    let keys = bond_key(&shared.seed, &owner).map(|index| keys::transparent(&shared.seed, index));
-    let keys = keys.ok_or(ErrorKind::InvalidData)?;
+    let keys = shared.own(&owner)?;
     let mut t_outputs = vec![TOutput { value, t_addr: keys::t_shared(&owner, &receiver, until) }];
     let home = coinbase::home(&named, until, &owner);
     t_outputs.extend((sum > need).then(|| TOutput { value: sum - need, t_addr: home }));
@@ -758,7 +772,7 @@ fn wanted(shared: &Shared, receiver: TAddr, value: u64, paid: &Digest) -> io::Re
     own_tx(&shared.node, tx, *random()?)?;
     let mut used = std::fs::OpenOptions::new().create(true).append(true).open(shared.dir.join("charged"))?;
     std::io::Write::write_all(&mut used, paid)?;
-    spent.extend(picked);
+    spent.extend(picked.into_iter().map(|id| (id, chain.end.height)));
     let (key, other) = (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(&keys));
     let channel = Channel { tx: id, index: 0, value, key, other, receiver, height: until, home };
     std::fs::write(shared.dir.join(name("out", &(id, 0))), wallet::channel_text(&channel))?;
@@ -775,7 +789,7 @@ fn charge(shared: &Shared, receiver: TAddr, value: u64) -> Message {
     let chain = held(&shared.chain);
     let busy = held(&shared.hub).outs.values().any(|side| side.channel.receiver == receiver);
     let spent = held(&shared.spent);
-    match bond(&shared.seed, &chain, &spent) {
+    match bond(&shared.mine, &chain, &spent) {
         _ if busy => Message::Refused(Refused::Busy),
         Some(((named, until, owner), coins))
             if value > 0 && coins.iter().map(|coin| coin.value).sum::<u64>() >= value =>
@@ -803,15 +817,17 @@ fn charge_fee() -> u64 {
 
 /// The relay this wallet's bonds hold most for, by its name, term and owner, with its bond's coins not yet spent,
 /// largest first: what the relay's channels come out of and go back into.
-fn bond<'a>(seed: &Seed, chain: &'a Ledger, spent: &[Id]) -> Option<(Relay, Vec<&'a wallet::Bond>)> {
+fn bond<'a>(mine: &Mine, chain: &'a Ledger, spent: &HashMap<Id, u64>) -> Option<(Relay, Vec<&'a wallet::Bond>)> {
     let height = chain.end.height;
-    let mine = |bond: &&wallet::Bond| bond.until > height && !bond.channel && bond_key(seed, &bond.owner).is_some();
+    // Looked up, not derived as `bond_key` does: this is asked of every relay's bond at each look at the chain.
+    let owner = |at: &TAddr| mine.get(at).is_some_and(|index| *index == 0 || wallet::BONDS.contains(index));
+    let mine = |bond: &&wallet::Bond| bond.until > height && !bond.channel && owner(&bond.owner);
     let mut relays: HashMap<Relay, Vec<&wallet::Bond>> = HashMap::new();
     for bond in chain.relays.iter().filter(mine) {
         relays.entry((bond.name, bond.until, bond.owner)).or_default().push(bond);
     }
     let (relay, mut coins) = relays.into_iter().max_by_key(|(_, coins)| coins.iter().map(|c| c.value).sum::<u64>())?;
-    coins.retain(|coin| !spent.contains(&coin.at));
+    coins.retain(|coin| !spent.contains_key(&coin.at));
     coins.sort_by_key(|coin| std::cmp::Reverse(coin.value));
     Some((relay, coins))
 }
@@ -1170,7 +1186,7 @@ struct Link {
 
 impl Link {
     fn to(hub: &str) -> io::Result<Link> {
-        let mut stream = TcpStream::connect(hub)?;
+        let mut stream = crate::reach(hub)?;
         stream.set_read_timeout(Some(ANSWER))?;
         let (mut seal, mut open) = link::connect(&mut stream, *random()?)?;
         // Said first, inside the link, so the relay's node passes it on; the node's own first word, who it is, is
@@ -1343,15 +1359,21 @@ mod tests {
         let coin = |tx, address, value| wallet::Public { tx: [tx; 64], index: 0, address, value, bond: None };
         // A close's rest at the bond owner's address, and what a payer paid at a channel's fresh receiver.
         chain.public = vec![coin(2, 0, 20 * fee), coin(3, 1, 5 * fee), coin(4, 1, 7 * fee)];
-        let (home, until, each) = swept(&seed, &chain, &[([4; 64], 0)], &[receiver]).unwrap();
+        let mine = Mine::from([(owner, wallet::BONDS.start), (receiver, 5)]);
+        // A larger bond of another relay's, and one at an address no bond of this wallet's comes back to.
+        for (tx, owner) in [(8, [9; keys::T_ADDR]), (9, receiver)] {
+            chain.relays.push(wallet::Bond { at: ([tx; 64], 0), name: [tx; 32], owner, value: 900, ..chain.relays[0] });
+        }
+        let unsent = HashMap::new();
+        let (home, until, each) = swept(&mine, &chain, &HashMap::from([(([4; 64], 0), 0)]), &[receiver]).unwrap();
         assert_eq!((home, until), (coinbase::home(&[7; 32], 100, &owner), 100), "to the bond's own address");
         assert_eq!(each, [(0, vec![([2; 64], 0)], 19 * fee), (1, vec![([3; 64], 0)], 4 * fee)], "a coin spent stays");
         chain.public.truncate(1);
         chain.public[0].value = 9 * fee;
-        assert!(swept(&seed, &chain, &[], &[receiver]).is_none(), "less than ten fees waits for more");
+        assert!(swept(&mine, &chain, &unsent, &[receiver]).is_none(), "less than ten fees waits for more");
         let (mut ended, ..) = bonded(&seed, 100);
         ended.public = vec![coin(2, 0, 20 * fee)];
-        assert!(swept(&seed, &ended, &[], &[receiver]).is_none(), "the term is out: relay-end takes it");
+        assert!(swept(&mine, &ended, &unsent, &[receiver]).is_none(), "the term is out: relay-end takes it");
     }
 
     #[test]
@@ -1442,40 +1464,50 @@ mod tests {
         (chain.end.height, chain.t_addrs) = (50, vec![float, other]);
         let coin = |tx, address, value| wallet::Public { tx: [tx; 64], index: 0, address, value, bond: None };
         chain.public = vec![coin(1, 0, chain.bond)];
-        assert!(steps(&chain, (&float, &name), &[], None, none).is_empty(), "less than a bond and a fee");
+        let unsent = HashMap::new();
+        assert!(steps(&chain, (&float, &name), &unsent, None, none).is_empty(), "less than a bond and a fee");
         chain.public.push(coin(2, 0, fee));
-        let posted = steps(&chain, (&float, &name), &[], None, none);
+        let posted = steps(&chain, (&float, &name), &unsent, None, none);
         let until = 50 + money::TERM + wallet::PENDING;
         let relay = tx::Relay { bond: 0, name, owner: float, until, receiver: None };
         assert_eq!((posted[0].0, posted[0].1.len(), posted[0].3), (float, 2, Some(relay)), "its own key owns it");
         let out = (posted[0].2[0].value, posted[0].2[0].t_addr);
         assert_eq!(out, (chain.bond, coinbase::home(&name, until, &float)), "all but the fee, at its address");
-        let sent = [([1; 64], 0), ([2; 64], 0)];
+        let (at, mut sent) = (chain.end.height, posted[0].1.iter().map(|(id, _)| (*id, chain.end.height)).collect());
+        chain.end.height = at + wallet::PENDING - 1;
+        frees(&mut sent, &chain);
         assert!(steps(&chain, (&float, &name), &sent, None, none).is_empty(), "sent: waits for the chain");
+        chain.end.height += 1;
+        frees(&mut sent, &chain);
+        assert_eq!(steps(&chain, (&float, &name), &sent, None, none)[0].1, posted[0].1, "lost: posted again");
+        chain.end.height = at;
         // The bond on the chain is renewed `RENEW` blocks before its term ends, and not sooner.
         chain.public.clear();
         let (value, at) = (chain.bond + fee, ([3; 64], 0));
         let bond = wallet::Bond { at, name, owner: float, until: 300, value, channel: false, term: 250, posted: value };
         chain.relays.push(bond);
-        assert!(steps(&chain, (&float, &name), &[], None, none).is_empty(), "the term runs");
+        assert!(steps(&chain, (&float, &name), &unsent, None, none).is_empty(), "the term runs");
         chain.end.height = 280;
-        let renewed = steps(&chain, (&float, &name), &[], None, none);
+        let renewed = steps(&chain, (&float, &name), &unsent, None, none);
         assert_eq!(renewed[0].1, [(at, Some((300, name)))]);
         assert_eq!(renewed[0].3.map(|relay| relay.until), Some(280 + money::TERM + wallet::PENDING));
         let to = wallet::t_text(&keys::t_address(&keys::transparent(&seed, 20)));
-        assert!(steps(&chain, (&float, &name), &[], Some("no address"), none).is_empty(), "a file return: no renewal");
-        assert!(steps(&chain, (&float, &name), &[], Some(&to), none).is_empty(), "returned at the term's end");
+        assert!(
+            steps(&chain, (&float, &name), &unsent, Some("no address"), none).is_empty(),
+            "a file return: no renewal"
+        );
+        assert!(steps(&chain, (&float, &name), &unsent, Some(&to), none).is_empty(), "returned at the term's end");
         chain.end.height = 300;
         chain.relays.push(wallet::Bond { at: ([4; 64], 0), channel: true, value: 5, ..bond });
-        assert!(steps(&chain, (&float, &name), &[], Some(&to), none).is_empty(), "a channel out comes back first");
+        assert!(steps(&chain, (&float, &name), &unsent, Some(&to), none).is_empty(), "a channel out comes back first");
         chain.relays.pop();
         chain.public = vec![coin(5, 0, 7 * fee), coin(6, 1, 3 * fee)];
-        let back = steps(&chain, (&float, &name), &[], Some(&to), |t_addr| *t_addr == other);
+        let back = steps(&chain, (&float, &name), &unsent, Some(&to), |t_addr| *t_addr == other);
         let paid: Vec<(TAddr, usize, u64)> = back.iter().map(|step| (step.0, step.1.len(), step.2[0].value)).collect();
         assert_eq!(paid.len(), 2, "one transaction for each key");
         assert!(paid.contains(&(float, 2, value + 6 * fee)) && paid.contains(&(other, 1, 2 * fee)), "bond and coins");
         assert!(back.iter().all(|step| step.3.is_none() && step.2[0].t_addr == wallet::t_parse(&to).unwrap()));
-        let again = steps(&chain, (&float, &name), &[], None, none);
+        let again = steps(&chain, (&float, &name), &unsent, None, none);
         assert_eq!(again[0].2[0].value, value + 6 * fee, "with the file gone, all at the address is bonded again");
     }
 

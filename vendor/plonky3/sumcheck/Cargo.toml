@@ -12,6 +12,8 @@ categories.workspace = true
 [features]
 parallel = ["p3-maybe-rayon/parallel"]
 test-util = []
+# The tests over prime fields: they need `p3-baby-bear` and `p3-koala-bear`, which this workspace does not carry.
+prime-field-tests = []
 
 [dependencies]
 p3-binary-field.workspace = true

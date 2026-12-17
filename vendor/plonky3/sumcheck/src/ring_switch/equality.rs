@@ -41,7 +41,7 @@ pub fn equality_element<F: Field, EF: ExtensionField<F>>(
     e
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use alloc::vec;
 

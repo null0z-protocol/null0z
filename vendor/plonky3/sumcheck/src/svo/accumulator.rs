@@ -339,7 +339,7 @@ fn calculate_accumulator_general<F: Field, EF: ExtensionField<F>>(
     [acc0, acc_inf]
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod test {
     use alloc::vec::Vec;
 

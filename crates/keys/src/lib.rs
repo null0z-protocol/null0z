@@ -41,6 +41,8 @@ const LINK_CONTEXT: &[u8] = b"null0z-link";
 const RELAY_CONTEXT: &[u8] = b"null0z-relay";
 /// The context of a relay's report on the relays it checked, signed with its lasting key.
 const REPORT_CONTEXT: &[u8] = b"null0z-report";
+/// The context of a relay's word on a waiting payment, signed with its lasting key.
+const LOCK_CONTEXT: &[u8] = b"null0z-lock";
 
 /// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. They
 /// never leave the wallet.
@@ -458,6 +460,12 @@ impl Identity {
         signed(REPORT_CONTEXT, &self.0, report, randomness)
     }
 
+    /// Signs the hash of a relay's word that it saw a payment first. `randomness` must be fresh.
+    #[must_use]
+    pub fn lock(&self, lock: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+        signed(LOCK_CONTEXT, &self.0, lock, randomness)
+    }
+
     /// Signs the hash of a service's descriptor, the service's identity being this key. `randomness` must be fresh.
     #[must_use]
     pub fn descriptor(&self, descriptor: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
@@ -475,6 +483,12 @@ pub fn descriptor_verify(key: &[u8; T_KEY], descriptor: &Digest, signature: &[u8
 #[must_use]
 pub fn report_verify(key: &[u8; T_KEY], report: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
     verify_as(REPORT_CONTEXT, key, report, signature)
+}
+
+/// Whether `signature` is the relay's with lasting `key` over the hash of its word on a payment.
+#[must_use]
+pub fn lock_verify(key: &[u8; T_KEY], lock: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(LOCK_CONTEXT, key, lock, signature)
 }
 
 /// Whether `signature` is the relay's with lasting `key` over the hash of its notice.

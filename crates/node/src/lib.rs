@@ -9,7 +9,8 @@
 //! in the light mode a node checks work with. That is slow, and enough for a test network.
 //!
 //! Each peer has a thread, and the chain is behind one lock, so blocks and transactions are checked one at a
-//! time. A peer that says nothing for `SILENT` is dropped, so each node says it is there every `QUIET`.
+//! time. A peer that says nothing for `SILENT` is dropped, or for `HUSHED` on a padded link, so each node says it is
+//! there every `QUIET`.
 //!
 //! Nodes find each other (provisional): a node that connects says where it takes connections itself, every node
 //! passes on each such place it had not heard of, and a node with fewer than `WANT` peers joins one it knows of.
@@ -20,6 +21,7 @@
 
 #[cfg(feature = "circuits")]
 mod circuits;
+mod locks;
 #[cfg(feature = "circuits")]
 mod probe;
 #[cfg(feature = "circuits")]
@@ -31,12 +33,13 @@ pub mod rpc;
 use chain::Header;
 use coinbase::Miner;
 use forks::{Forks, Refused};
+use hash::Digest;
 use link::{Open, Seal};
+use locks::{Coin, Locks, Payment};
 use mempool::Mempool;
 use mempool::Refused::{Clash, Fee, Invalid, Stamp};
-use peer::{Message, Notice, Peer, Stopped};
-use state::Report;
-use state::{Block, Reject, Wrong};
+use peer::{Lock, Message, Notice, Peer, Stopped};
+use state::{Block, Reject, Report, State, Wrong};
 use std::collections::VecDeque;
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -44,7 +47,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tx::{Paid, Proved, Tx};
 use zeroize::Zeroizing;
 
@@ -64,7 +67,8 @@ const GROUP: usize = 4;
 const UNTOLD: u64 = if cfg!(test) { 1 } else { 60 };
 /// The most nodes a node remembers hearing of. Provisional.
 const KNOWN: usize = 1_024;
-/// The fewest seconds between two tellings of this node's ways (audit #48).
+/// The fewest seconds between two tellings of this node's ways (audit #48). Never 0: two threads would tell them at
+/// once, and the older list could come last and stay.
 const WAYS_EVERY: u64 = if cfg!(test) { 1 } else { 10 };
 /// How many packets a transaction refused from a packet counts as (audit #4).
 const SPOILED: u32 = 10;
@@ -81,6 +85,10 @@ const DIAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 const WAIT: Duration = Duration::from_secs(30);
 /// How long a peer may say nothing before it is dropped. Provisional.
 const SILENT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 1_200 });
+/// The same of a peer on a padded link. It covers the link each second with odds of one in about ten (`COVER`), so one
+/// that is there is this quiet by chance less than once in 30 years, and a link whose path is gone, which nothing
+/// ends, holds the chain up for minutes and not for `SILENT`. Provisional.
+const HUSHED: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 180 });
 /// Seconds before a transaction asked of one peer is asked of another. Provisional.
 const ASK: u64 = 60;
 /// The most payments a miner merges for one block: about two minutes of a desktop, of the five between blocks.
@@ -104,8 +112,8 @@ const TAKEN: Duration = Duration::from_secs(5);
 /// One peer's part of the transactions waiting to be asked for, and of those asked for and not yet come: an
 /// eighth. Provisional.
 const SHARE: usize = 8;
-/// The most packets remembered as opened. Each is kept for `BACK` seconds at least, so a packet sent again within
-/// the time its answer may come is refused (audit #45); when all are younger, a new packet is dropped. Provisional:
+/// The most packets remembered as opened. Each is kept until so many came after it, and for `BACK` seconds at least,
+/// so a packet sent again is refused (audit #45, #226); when all are younger, a new packet is dropped. Provisional:
 /// to keep a node from opening any for that long, a party sends this many packets that open, about 550 a second.
 const OPENED: usize = 65_536;
 /// What is written to a peer: the key it is sealed under and the stream.
@@ -142,6 +150,8 @@ const WAYS_BACK: usize = 4_096;
 /// `BANNED` seconds (an hour on the public test network, where a home's nodes share an address and are updated at
 /// different times); below it, `FORGIVEN` points a minute fall away. Provisional.
 const FORGED: u64 = 100;
+/// Seconds between two times a peer is sent every relay's word held here.
+const WORDS: u64 = 30;
 const BROKEN: u64 = 50;
 const BAN: u64 = 100;
 const BANNED: u64 = if cfg!(feature = "public-test-network") { 3_600 } else { 86_400 };
@@ -163,6 +173,9 @@ const NOTICE: u64 = if cfg!(test) { 2 } else { 600 };
 const JOB: u64 = 30;
 /// Blocks handed out to be merge-mined that are kept, so a solution for one handed out a little earlier is taken.
 const JOBS: usize = 16;
+
+/// A relay's name and its lasting key.
+type Known = ([u8; 32], Box<[u8; keys::T_KEY]>);
 
 /// A node: its chain and the peers it is talking to. `W` is RandomX and `P` verifies a transaction's proof, both
 /// as for [`Forks::add`].
@@ -206,8 +219,8 @@ pub struct Node<W, P> {
     /// Transactions handed on to one peer and not yet heard of from another, and when each is told to all
     /// regardless. Locked alone.
     stem: Mutex<Vec<([u8; 64], u64)>>,
-    /// Transactions refused after their proof was checked, and when: sent again, each would cost a check again
-    /// (audit #44). Locked alone.
+    /// Transactions refused, and when: sent again, each would cost a check again. One the chain refuses goes by the
+    /// hash of all its bytes (`whole`), any other by its ID. Locked alone.
     refused: Mutex<VecDeque<([u8; 64], u64)>>,
     /// Payments whose own proof failed, each its ID and its proof's hash, at most `KNOWN`: what a block's merge must
     /// not pass. Locked alone.
@@ -261,12 +274,24 @@ pub struct Node<W, P> {
     identity: keys::Identity,
     /// The names of the nodes it expects at the places it was told to connect to with one. Locked alone.
     pins: Mutex<Vec<(SocketAddr, [u8; 32])>>,
+    /// The peers that are streams circuits opened to this relay's own node, each until its link ends. Locked last.
+    streams: Mutex<Vec<SocketAddr>>,
     /// Where it takes connections from anywhere, payers' links among them, if it is a relay.
     relay: Option<SocketAddr>,
     /// The wallet program that passes payments, which a payer's link is joined to, if it is a relay.
     passing: Option<passing::Passing>,
     /// The latest notice of each registered relay. Locked alone.
     notices: Mutex<Vec<Notice>>,
+    /// The relays' words on waiting public payments (`locks.rs`). Locked after `forks` and `pool`, or alone.
+    locks: Mutex<Locks>,
+    /// The lasting keys of the relays whose notices came, which their words are checked by: kept when a notice is
+    /// forgotten, while the relay is registered. Locked alone.
+    known: Mutex<Vec<Known>>,
+    /// The peers that read such a word (`peer::LOCKS`), each with whether it is to be sent all that are held, as one
+    /// just linked is, and when it last was. Locked alone.
+    reads: Mutex<Vec<(SocketAddr, bool, u64)>>,
+    /// Whether a relay's key came that was not known: words of its may have been dropped before.
+    missed: AtomicBool,
     /// The stretch this relay checks in and its checks there. Locked alone.
     checking: Mutex<(u64, Vec<Check>)>,
     /// The file that keeps the three guards this relay's probes enter by, and those: each one's name and when it was
@@ -289,6 +314,9 @@ pub struct Node<W, P> {
     /// taken only from a later notice, so a relay that is down is not offered to wallets. Kept until that later
     /// one comes. Locked last.
     gone: Mutex<VecDeque<([u8; 32], Notice)>>,
+    /// Whether a notice named a bond this chain does not hold, as every relay's may while the chain is still
+    /// behind: the peers are asked for their notices again once its last block is a late one.
+    unknown: AtomicBool,
     /// The blocks handed out to be merge-mined with Monero, newest last, each under what a Monero coinbase is to
     /// commit to, with who it pays and when it was made, newest first. Locked alone.
     jobs: Mutex<VecDeque<Job>>,
@@ -492,18 +520,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// As for [`Forks::open`].
     pub fn open(dir: &Path, archive: bool, work: W, proof_ok: P) -> io::Result<Self> {
-        // A chain this build cannot read is set aside and fetched anew, so an update never leaves a node stopped.
-        let forks = match Forks::open(dir, archive, &proof_ok) {
-            Err(e) if e.kind() == io::ErrorKind::InvalidData => {
-                let aside = forks::set_aside(dir)?;
-                eprintln!(
-                    "the chain could not be read ({e}); it is set aside in {} and fetched again",
-                    aside.display()
-                );
-                Forks::open(dir, archive, &proof_ok)?
-            }
-            forks => forks?,
-        };
+        let forks = chain_in(dir, archive, &proof_ok)?;
+        let locks = Locks::open(dir);
+        if locks.unread() {
+            eprintln!("the file locks cannot be read: as a relay, this node signs no payment for a day of blocks");
+        }
         let forks = Mutex::new(forks);
         // A line that names no place is passed over: the file is only a help to find peers sooner.
         let file = dir.join("peers");
@@ -525,6 +546,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(Node {
             identity,
             pins,
+            streams: Mutex::default(),
             forks,
             pool,
             peers,
@@ -566,6 +588,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             clients: Mutex::default(),
             most_clients: CLIENTS,
             notices,
+            locks: Mutex::new(locks),
+            known: Mutex::default(),
+            reads: Mutex::default(),
+            missed: AtomicBool::new(false),
             checking: Mutex::default(),
             #[cfg(feature = "circuits")]
             guards: (dir.join("guards"), Mutex::new(guards(dir))),
@@ -575,6 +601,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             made: Mutex::default(),
             who,
             gone,
+            unknown: AtomicBool::new(false),
             jobs: Mutex::default(),
             lone: AtomicU64::new(now()),
             newest: AtomicU32::new(peer::PROTOCOL),
@@ -787,6 +814,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 odd.1.push((who, protocol));
             }
         }
+        if protocol >= peer::LOCKS {
+            lock(&self.reads).push((at, true, 0));
+        }
         if protocol < peer::OLDEST { Err(ErrorKind::Unsupported.into()) } else { Ok(protocol >= peer::PADS) }
     }
 
@@ -853,14 +883,17 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     drop(stem);
                     for id in due.into_iter().filter(|id| lock(&self.pool).held(id).is_some()) {
                         self.tell(None, &Message::Have(id).encode());
+                        self.opens(&id);
                     }
                     self.ask();
+                    self.words();
                     if self.ways_wanted.load(Relaxed) {
                         self.ways();
                     }
                     #[cfg(feature = "circuits")]
                     self.circuited(circuit::relay::Relay::tick);
                     if self.relay.is_some() {
+                        self.sign();
                         self.check();
                     }
                 }
@@ -919,19 +952,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         at
     }
 
-    /// Whether the peer at `at` is a stream a circuit opened to this relay's own node, as `outside` took it.
-    #[cfg_attr(
-        not(feature = "circuits"),
-        expect(clippy::unused_self, reason = "a build without circuits has no streams")
-    )]
+    /// Whether the peer at `at` is a stream a circuit opened to this relay's own node.
     fn owned(&self, at: SocketAddr) -> bool {
-        #[cfg(feature = "circuits")]
-        return self.relay.is_some_and(|place| place.ip() == at.ip())
+        lock(&self.streams).contains(&at)
+    }
+
+    /// Notes the peer at `at`, as `outside` took it, if it is a stream a circuit opened to this relay's own node. Noted
+    /// as it comes and until its link ends: the circuit forgets a stream first, which would then take a peer's place.
+    #[cfg(feature = "circuits")]
+    fn mark(&self, at: SocketAddr) {
+        let own = self.relay.is_some_and(|place| place.ip() == at.ip())
             && lock(&self.exits.own).iter().any(|(_, port, _)| *port == at.port());
-        #[cfg(not(feature = "circuits"))]
-        {
-            _ = at;
-            false
+        let mut streams = lock(&self.streams);
+        if own && !streams.contains(&at) {
+            streams.push(at);
         }
     }
 
@@ -1028,6 +1062,15 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         aside.is_none_or(|time| notice.time > time) && held.is_none_or(|time| notice.time >= time)
     }
 
+    /// Whether `notice` names another relay's key for packets (`claimed`), one whose notice was set aside with its
+    /// last link among them: it keeps its key for as long as that notice would have stood, and no longer, or one that
+    /// named another's key and left would keep the other out for good.
+    fn copies(&self, notice: &Notice) -> bool {
+        let (notices, gone) = (lock(&self.notices), lock(&self.gone));
+        let aside = gone.iter().map(|(_, last)| last).filter(|last| last.time + 3 * NOTICE >= now());
+        claimed(notices.iter().chain(aside), notice)
+    }
+
     /// Takes a relay's notice, and if it is a registered relay's and a minute or more later than the one held,
     /// or under another bond, keeps it in that one's place and tells every peer but the one at `from`. Says whether it did. What is
     /// cheap to check is checked before the signature.
@@ -1046,7 +1089,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             return false;
         }
-        if !self.later(&name, &notice) || claimed(&lock(&self.notices), &notice) || !self.registered(&notice, now()) {
+        if !self.later(&name, &notice) || self.copies(&notice) || !self.registered(&notice, now()) {
+            let forks = lock(&self.forks);
+            // Not on a chain that has caught up, where a made-up notice would have every peer asked at each block.
+            if !late(&forks) && forks.state().relay(&notice.bond.0, notice.bond.1).is_none() {
+                self.unknown.store(true, Relaxed);
+            }
             return false;
         }
         let mut notices = lock(&self.notices);
@@ -1054,6 +1102,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         notices.push(notice.clone());
         lock(&self.gone).retain(|(of, _)| *of != name);
         drop(notices);
+        let registered: Vec<[u8; 32]> = lock(&self.forks).state().relays().map(|(_, name)| name).collect();
+        let mut known = lock(&self.known);
+        self.missed.fetch_or(known.iter().all(|(of, _)| *of != name), Relaxed);
+        known.retain(|(of, _)| *of != name && registered.contains(of));
+        known.push((name, notice.key.clone()));
+        drop(known);
         self.tell(from, &Message::Relay(Box::new(notice)).encode());
         true
     }
@@ -1267,7 +1321,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         who.push((at, name));
         let mut notices = lock(&self.notices);
         let aside = lock(&self.gone).iter().find(|(of, _)| *of == name).map(|(_, notice)| notice.clone());
-        if let Some(notice) = aside.filter(|notice| !claimed(&notices, notice))
+        if let Some(notice) = aside.filter(|notice| !claimed(notices.iter(), notice))
             && notices.iter().all(|n| keys::node_name(&n.key) != name)
         {
             notices.push(notice);
@@ -1485,16 +1539,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// The peer whose link proved the name `name`. Of two links, as two nodes that joined each other at once have
-    /// for a moment, the one that stays (`at`): the peer's if its number is the smaller, else this node's own. A
-    /// circuit passed on over the other ends with it.
+    /// for a moment, the one that stays (`at`): the peer's if its number is the smaller, else this node's own. With no
+    /// number said on either, the first: a peer that never said its place here is dialed again and again, and refuses
+    /// each new link. A circuit passed on over the other ends with it.
     fn next(&self, name: &route::Name) -> Option<SocketAddr> {
         let links: Vec<SocketAddr> = lock(&self.who).iter().filter(|(_, who)| who == name).map(|(at, _)| *at).collect();
         let book = lock(&self.book);
-        let smaller = |at: &&SocketAddr| {
-            book.linked.iter().any(|(peer, _, number)| peer == *at && number.is_some_and(|number| number < self.id))
-        };
-        let own = || links.iter().find(|at| book.dialed.contains(at));
-        links.iter().find(smaller).or_else(own).or(links.first()).copied()
+        let number =
+            |at: &SocketAddr| book.linked.iter().filter(|(peer, ..)| peer == at).find_map(|(.., number)| *number);
+        let smaller = links.iter().find(|at| number(at).is_some_and(|number| number < self.id));
+        smaller.or_else(|| links.iter().find(|at| number(at).is_none())).or(links.first()).copied()
     }
 
     /// The answers to the questions about the chain a wallet asked in a packet, joined as `peer::joined` has them:
@@ -1516,10 +1570,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Says whether the proof of the transaction `id` from `from` may be checked, and counts it against `PROOFS`
-    /// for this minute if so. One the node holds already costs no check; its own are always checked. One past
+    /// for this minute if so. One the node holds already costs no check, but one on its first leg here counts as not
+    /// held, as elsewhere; its own are always checked. One past
     /// the budget is let go unread and its sender kept: whoever made it sends it again.
     fn budgeted(&self, id: &[u8; 64], from: Option<SocketAddr>) -> bool {
-        if lock(&self.pool).held(id).is_some() {
+        if lock(&self.pool).held(id).is_some() && !self.stemming().contains(id) {
             return true;
         }
         let came = from.is_some_and(|from| !lock(&self.book).dialed.contains(&from));
@@ -1538,7 +1593,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Notes that the peer at `from` holds the waiting transaction `id`, to be asked for when a proof may be
     /// checked: so one that comes when the minute's proofs are spent is fetched the next minute, not lost.
     fn wait(&self, id: [u8; 64], from: SocketAddr) {
-        if self.refuses(&id) {
+        if self.refuses(&[id]) {
             return;
         }
         // One peer has a part of the places, those it was asked for and has not answered among them: it cannot
@@ -1591,12 +1646,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Notes a packet that opened here, and says whether there was room and it was not there already: the oldest
-    /// is forgotten only once it is `BACK` seconds old, so no one can push a packet out of the list and send it
-    /// again while its answer may come.
+    /// is forgotten only to make room and once it is `BACK` seconds old. A question opened again would be answered
+    /// under the same key and nonce, and two answers that differ would show by how much (audit #226).
     fn opened(&self, packet: &[u8]) -> bool {
         let (Some(first), now) = (packet.first_chunk::<32>(), now()) else { return false };
         let mut opened = lock(&self.opened);
-        while opened.front().is_some_and(|(_, when)| when + BACK <= now) || opened.len() > OPENED {
+        while opened.len() >= OPENED && opened.front().is_some_and(|(_, when)| when + BACK <= now) {
             opened.pop_front();
         }
         // Two copies that came at once on two links both passed `seen`: the second is refused here.
@@ -1627,28 +1682,33 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Takes a transaction on its first leg (`Message::Stem`), from the peer at `from` or from this node's own
     /// wallet: into the mempool, then on to this epoch's one peer, or to all if this epoch it tells all, has no
-    /// other peer, or holds too many handed on already. `holds` says whether `from` has the transaction, as a
-    /// peer that sent it has and one that handed on a packet has not: only a peer that holds it is left out.
+    /// other node for a peer, or holds too many handed on already. `holds` says whether `from` has the
+    /// transaction, as a peer that sent it has and one that handed on a packet has not: only a peer that holds
+    /// it is left out. A payment in the open that came in a packet goes to all from here: the packet's path has
+    /// hidden whose it is, and the relays sign it only once it is told.
     fn stemmed(&self, message: Message, from: Option<SocketAddr>, holds: bool) -> Result<(), mempool::Refused> {
         let bytes = message.encode();
         let Message::Stem(tx, nonce) = message else { return Ok(()) };
-        let id = tx.id();
-        if self.refuses(&id) || !self.budgeted(&id, from) {
+        let (id, ends) = (tx.id(), from.is_some() && !holds && tx.nullifiers.is_empty());
+        if self.refuses(&[id, whole(&tx)]) || !self.budgeted(&id, from) {
             // Its sender tells all of it when it hears nothing, and it is asked for then.
             return Ok(());
         }
-        self.admit(*tx, nonce)?;
+        self.admit(*tx, nonce, false)?;
         let from = from.filter(|_| holds);
         let book = lock(&self.book);
         let mut next: Vec<SocketAddr> = book.dialed.iter().filter(|at| Some(**at) != from).copied().collect();
         drop(book);
         if next.is_empty() {
-            next = lock(&self.peers).iter().map(|(at, ..)| *at).filter(|at| Some(*at) != from).collect();
+            // Not a wallet that follows the chain: it would hand it on to no one.
+            let nodes = lock(&self.nodes).clone();
+            let peers = lock(&self.peers);
+            next = peers.iter().map(|(at, ..)| *at).filter(|at| Some(*at) != from && nodes.contains(at)).collect();
         }
         next.sort_unstable();
         let (part, mut stem) = (self.part(), lock(&self.stem));
         let next = next.get(usize::try_from(part / FLUFF).unwrap_or(0) % next.len().max(1)).copied();
-        if let Some(next) = next.filter(|_| part % FLUFF != 0 && stem.len() < STEMMED) {
+        if let Some(next) = next.filter(|_| !ends && part % FLUFF != 0 && stem.len() < STEMMED) {
             let wait = EMBARGO + random::<8>().map_or(0, |more| u64::from_le_bytes(*more) % (EMBARGO + 1));
             stem.push((id, now() + wait));
             drop(stem);
@@ -1656,6 +1716,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         } else {
             drop(stem);
             self.tell(from, &Message::Have(id).encode());
+            self.opens(&id);
         }
         Ok(())
     }
@@ -1666,25 +1727,224 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let Message::Tx(tx, nonce) = message else { return Ok(()) };
         let id = tx.id();
         lock(&self.asked).retain(|(asked, ..)| *asked != id);
-        if self.refuses(&id) {
+        if self.refuses(&[id, whole(&tx)]) {
             return Ok(());
         }
         if !self.budgeted(&id, Some(from)) {
             self.wait(id, from);
             return Ok(());
         }
-        self.admit(*tx, nonce)?;
+        self.admit(*tx, nonce, true)?;
         self.brought(from);
         self.tell(Some(from), &Message::Have(id).encode());
+        if self.relay.is_some() {
+            self.sign();
+        }
         Ok(())
     }
 
-    /// Takes a transaction into the mempool, and remembers one the chain, the fee floor or a waiting transaction
-    /// refuses for `REFUSED` seconds: a peer that sends it again, or a third that sends it on, costs no second check (audit #44).
-    fn admit(&self, tx: Tx, nonce: u64) -> Result<(), mempool::Refused> {
-        let (id, light) = (tx.id(), tx.proof_hash());
+    /// Forgets the waiting transactions and the relays' words that `state`, the new tip, leaves nothing to spend.
+    fn settled(&self, state: &State) {
+        lock(&self.pool).settle(state);
+        let unspent = |coin: &Coin| state.unspent(&coin.0, coin.1).is_some();
+        lock(&self.locks).settle(state.height(), &state.bonded(), unspent);
+    }
+
+    /// Lets this relay sign the transaction `id`, whose first leg ended here, a moment after it is told to all: were
+    /// its word the first and at once, it would show where the leg ended.
+    fn opens(&self, id: &Digest) {
+        let more = random::<8>().map_or(0, |more| u64::from_le_bytes(*more) % 1_500);
+        let mut pool = lock(&self.pool);
+        pool.opens(id, Instant::now() + Duration::from_millis(1_500 + more));
+        // Held for all to see from here on, so words that name other coins count for nothing (`signed_by`).
+        if let Some(coins) = pool.spends(id) {
+            lock(&self.locks).corrects(&(*id, coins));
+        }
+    }
+
+    /// Sends the words held to each peer that is to have them all, at most every `WORDS` seconds, and asks for
+    /// theirs when some may have been dropped for a key that came since.
+    fn words(&self) {
+        let now = now();
+        let mut due = vec![];
+        for (at, wants, when) in lock(&self.reads).iter_mut().filter(|(_, wants, when)| *wants && *when + WORDS <= now)
+        {
+            (*wants, *when) = (false, now);
+            due.push(*at);
+        }
+        let all = if due.is_empty() { vec![] } else { lock(&self.locks).all() };
+        for word in all {
+            self.send(|to| due.contains(to), &Message::Lock(Box::new(Lock::clone(&word))).encode());
+        }
+        if self.missed.swap(false, Relaxed) {
+            self.send(|to| self.reads(to), &Message::GetLocks.encode());
+        }
+    }
+
+    /// Whether the peer at `at` reads relays' words.
+    fn reads(&self, at: &SocketAddr) -> bool {
+        lock(&self.reads).iter().any(|(peer, ..)| peer == at)
+    }
+
+    /// Signs, as a relay, for the waiting public payments that are the first it sees of their coins, all in one word
+    /// and at most one a second (spec: "Network", relay locks). Only once every node may know of a payment
+    /// (`Mempool::opens`): a word on one still on its first leg would show where it came in.
+    fn sign(&self) {
+        if !lock(&self.locks).rested() || !self.reads_back() {
+            return;
+        }
+        let me = keys::node_name(self.identity.key());
         let forks = lock(&self.forks);
-        let added = lock(&self.pool).add(tx, nonce, forks.state(), &self.proof_ok);
+        let state = forks.state();
+        let mut payments: Vec<Payment> = lock(&self.pool).public();
+        if payments.is_empty() || state.bonded().iter().all(|(name, _)| *name != me) {
+            return;
+        }
+        let height = state.height();
+        let last: Vec<Digest> = (height.saturating_sub(locks::DEEP - 1)..height)
+            .filter_map(|h| forks.at(usize::try_from(h).ok()?))
+            .collect();
+        let txs = |id: &Digest| {
+            forks.light(id).map_or_else(Vec::new, |block| block.txs.iter().map(Tx::id).collect::<Vec<_>>())
+        };
+        let mut locks = lock(&self.locks);
+        // Those it has no room for are signed a second later.
+        let mut room = peer::COINS;
+        payments.retain(|payment| {
+            let coins = payment.1.len();
+            let signs = coins <= room && locks.free(payment, height) && locks.deep(&payment.1, &last, txs);
+            room -= if signs { coins } else { 0 };
+            signs
+        });
+        payments.truncate(peer::PAID);
+        let Ok(lot) = random::<32>() else { return };
+        // Another thread may have signed since it was asked.
+        if payments.is_empty() || !locks.rested() || locks.sign(&payments, height).is_err() {
+            return;
+        }
+        drop(locks);
+        drop(forks);
+        let mut word = Lock { relay: me, height, payments, signature: Box::new([0; keys::T_SIGNATURE]) };
+        word.signature = Box::new(self.identity.lock(&word.signed(), *lot));
+        let _ = self.signed_by(word, None);
+    }
+
+    /// Whether this relay knows what it signed before. If its file could not be read, the height from which it signs
+    /// is set once its last block is a late one: on a chain still being fetched, the end of its words is yet to come.
+    fn reads_back(&self) -> bool {
+        if !lock(&self.locks).unread() {
+            return true;
+        }
+        let forks = lock(&self.forks);
+        let last = forks.header(&forks.state().tip()).map_or(0, |last| last.time);
+        if last + chain::WAIT >= now() {
+            let from = lock(&self.locks).bars(forks.state().height());
+            eprintln!("as a relay, this node signs payments from block {from}");
+        }
+        false
+    }
+
+    /// Takes a relay's word, for those of its payments that are new and spend coins unspent here, and tells every
+    /// other peer that reads one, if it was said lately. A payment locked and not held here is asked for: what waits
+    /// and spends its coins makes way once it has come and passed every rule ([`Mempool::replace`]), never for the
+    /// words alone. One held here on its first leg is treated as one that is not, as for `Message::Have`: a relay
+    /// further along that leg could else tell who holds it by a word that names other coins. The signature is checked
+    /// last.
+    ///
+    /// # Errors
+    /// If the signature is not the relay's: no honest node passes one on.
+    fn signed_by(&self, word: Lock, from: Option<SocketAddr>) -> io::Result<()> {
+        let hidden = self.stemming();
+        let forks = lock(&self.forks);
+        let (state, bonded) = (forks.state(), forks.state().bonded());
+        let unspent = |(_, coins): &&Payment| coins.iter().all(|(tx, index)| state.unspent(tx, *index).is_some());
+        // One held here that spends other coins than the word names: no word on it at all, and no fault of the peer's.
+        let pool = lock(&self.pool);
+        let right =
+            |(id, coins): &&Payment| hidden.contains(id) || pool.spends(id).is_none_or(|spends| spends == *coins);
+        let live: Vec<Payment> = word.payments.iter().filter(unspent).filter(right).cloned().collect();
+        drop(pool);
+        let here = state.height();
+        let holds = word.holds(here);
+        drop(forks);
+        let new = !lock(&self.locks).takes(&word.relay, word.height, &live).is_empty();
+        if !new || !holds || bonded.iter().all(|(name, _)| *name != word.relay) {
+            return Ok(());
+        }
+        let key = if word.relay == keys::node_name(self.identity.key()) {
+            Some(Box::new(*self.identity.key()))
+        } else {
+            lock(&self.known).iter().find(|(name, _)| *name == word.relay).map(|(_, key)| key.clone())
+        };
+        let Some(key) = key else { return Ok(()) };
+        if !keys::lock_verify(&key, &word.signed(), &word.signature) {
+            return from.map_or(Ok(()), |at| Err(self.blame(at, FORGED)));
+        }
+        let (relay, height, bytes) = (word.relay, word.height, Message::Lock(Box::new(word.clone())).encode());
+        // Counted once it is known to be the relay's: forgeries in its name must not use up its share.
+        let mut locks = lock(&self.locks);
+        let new = if locks.counts(&word.relay, now()) {
+            locks.add(&Arc::new(word), &bonded, |payment| live.contains(payment))
+        } else {
+            vec![]
+        };
+        let on = !new.is_empty() && locks.goes_on(&relay, height, here);
+        drop(locks);
+        if new.is_empty() {
+            return Ok(()); // It came by another link meanwhile, or all it names was locked: no node needs it.
+        }
+        for ((tx, _), locked) in new {
+            lock(&self.pool).hastens(&tx);
+            if locked && (hidden.contains(&tx) || !lock(&self.pool).locks(&tx)) {
+                // It may have been refused here for another of its coins, which makes way once this one is checked.
+                lock(&self.refused).retain(|(id, _)| *id != tx);
+                if let Some(from) = from {
+                    self.wait(tx, from);
+                }
+            }
+        }
+        self.ask();
+        if on {
+            self.send(|to| Some(*to) != from && self.reads(to), &bytes);
+        }
+        Ok(())
+    }
+
+    /// Takes a transaction into the mempool, and remembers one the chain, the fee floor or a waiting
+    /// transaction refuses for `REFUSED` seconds: a peer that sends it again, or a third that sends it on,
+    /// costs no second check (audit #44). `told` says a peer sent it as one every node may know of, which a
+    /// relay may then sign. One held here on its first leg then ends it, once the copy that came has passed
+    /// what it would at a node that does not hold it: by the time that takes, or by what becomes of a spoiled
+    /// copy, no one tells the two apart.
+    fn admit(&self, tx: Tx, nonce: u64, told: bool) -> Result<(), mempool::Refused> {
+        let (id, light, whole) = (tx.id(), tx.proof_hash(), whole(&tx));
+        let leg = told && self.stemming().contains(&id);
+        let forks = lock(&self.forks);
+        // A payment of a coin that relays have locked for another is not taken, and the one they locked takes the
+        // place of what waits, once it has passed every rule itself.
+        let this: Payment = (id, tx.t_inputs.iter().map(|input| (input.tx, input.index)).collect());
+        let mut locks = lock(&self.locks);
+        locks.corrects(&this);
+        let locked = locks.locked(&this.1, &forks.state().bonded()).map(|locked| *locked == this);
+        drop(locks);
+        let mut pool = lock(&self.pool);
+        let added = match locked {
+            Some(false) => Err(Clash),
+            _ if leg => mempool::passes(&tx, nonce, forks.state(), &self.proof_ok),
+            Some(true) => pool.replace(tx, nonce, forks.state(), &self.proof_ok),
+            None => pool.add(tx, nonce, forks.state(), &self.proof_ok),
+        };
+        let ends = leg && added.is_ok();
+        if told && (ends || !leg) {
+            pool.opens(&id, Instant::now());
+        }
+        if ends && locked.is_some() {
+            pool.locks(&id);
+        }
+        drop(pool);
+        if ends {
+            lock(&self.stem).retain(|(stemmed, _)| *stemmed != id);
+        }
         if let Err(Invalid(Reject::Proof)) = added {
             let mut known = lock(&self.false_proofs);
             if known.len() >= KNOWN {
@@ -1701,17 +1961,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             if refused.len() >= KNOWN {
                 refused.pop_front();
             }
-            refused.push_back((id, now()));
+            // The chain may refuse what the ID leaves out, the proof or a signature: by its ID, a copy of a payment
+            // with one of those spoiled would have the payment itself passed over.
+            refused.push_back((if matches!(added, Err(Invalid(_))) { whole } else { id }, now()));
         }
         added
     }
 
-    /// Whether the transaction `id` was refused after its proof was checked, within `REFUSED` seconds.
-    fn refuses(&self, id: &[u8; 64]) -> bool {
+    /// Whether the transaction that goes by one of `names`, its ID or its `whole`, was refused within `REFUSED`
+    /// seconds.
+    fn refuses(&self, names: &[[u8; 64]]) -> bool {
         let now = now();
         let mut refused = lock(&self.refused);
         refused.retain(|(_, when)| when + REFUSED > now);
-        refused.iter().any(|(gone, _)| gone == id)
+        refused.iter().any(|(gone, _)| names.contains(gone))
     }
 
     /// Merges the waiting payments that pay most, at most [`MERGED`] of them and each shape twice or more, for
@@ -1854,14 +2117,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         held.retain(|report| report.stretch + 1 >= height / money::STRETCH);
         let reports: Vec<Report> = held.iter().filter(|report| checks.count(height, report)).cloned().collect();
         drop(held);
-        // The wrongs not yet proved on this chain, each taking what its relay has held now; those too old dropped.
+        // The wrongs not yet proved on this chain, each taking what its relay has held now; those too old dropped. One
+        // with nothing to take, or dated ahead, waits: a block with it is refused, and so would every next one be.
         let mut wrongs = lock(&self.wrongs);
         wrongs.retain(|wrong| now().saturating_sub(wrong.time()) <= money::HOLD * chain::TARGET);
         let wrongs: Vec<Wrong> = wrongs
             .iter()
-            .filter(|wrong| !state.wronged(&wrong.name(), wrong.time()))
-            .take(coinbase::wrong::MOST)
+            .filter(|wrong| !state.wronged(&wrong.name(), wrong.time()) && wrong.time() <= now() + chain::FUTURE_LIMIT)
             .map(|wrong| Wrong { taken: state.held_of(&wrong.name(), height), ..wrong.clone() })
+            .filter(|wrong| wrong.taken > 0)
+            .take(coinbase::wrong::MOST)
             .collect();
         let reported = (reports.iter().map(Report::encode).chain(wrongs.iter().map(Wrong::encode)))
             .map(|bytes| 4 + bytes.len())
@@ -1909,7 +2174,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn found(&self, block: &Block, work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> io::Result<bool> {
         let mut forks = lock(&self.forks);
         let added = forks.add(block, work, now(), |asked| self.proven(asked));
-        lock(&self.pool).settle(forks.state());
+        self.settled(forks.state());
         match added {
             Ok(true) => {
                 let tip = peer::tip(&forks);
@@ -1982,20 +2247,28 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Talks to one peer until the link ends, and returns why it ended.
     fn talk(&self, mut stream: TcpStream, at: SocketAddr, connected: bool) -> io::Error {
+        #[cfg(feature = "circuits")]
+        self.mark(at);
         let (mut peer, open, mut first) = match self.meet(&mut stream, at, connected) {
             Ok(met) => met,
-            Err(e) => return e,
+            Err(e) => {
+                lock(&self.streams).retain(|peer| *peer != at);
+                // A pinned peer's name is held once it is shown, before the peer has a place: refused one, no link
+                // stands behind the name.
+                lock(&self.who).retain(|(peer, _)| *peer != at);
+                return e;
+            }
         };
         // Once `meet` has set its timeouts, which on Windows a handle made before does not get. With none the link
         // ends below, where the peer's place is given back.
         let reading = stream.try_clone();
         let (said, heard) = std::sync::mpsc::sync_channel(AHEAD_MESSAGES);
-        let (ahead, ended) = (AtomicUsize::new(0), AtomicBool::new(false));
+        let (ahead, ended, padded) = (AtomicUsize::new(0), AtomicBool::new(false), AtomicBool::new(false));
         let (end, client) = std::thread::scope(|scope| {
             // The link is read on a thread of its own, so a message that takes long here, a batch of headers to
             // check, never leaves it unread: a peer drops a link that takes in nothing for `TAKEN`.
             scope.spawn(|| match reading {
-                Ok(reading) => read_ahead(open, reading, &said, (&ahead, &ended)),
+                Ok(reading) => read_ahead(open, reading, &said, (&ahead, &ended, &padded)),
                 Err(e) => _ = said.send(Err(e)),
             });
             let over = loop {
@@ -2015,6 +2288,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 if let Err(e) = done.unwrap_or_else(|_| Err(ErrorKind::Other.into())) {
                     break (e, client);
                 }
+                // Looked up here and not by the reader, which must never wait for a link that is being written to.
+                if !padded.load(Relaxed) && self.link(at).is_some_and(|link| lock(&link).0.padded()) {
+                    padded.store(true, Relaxed);
+                }
             };
             ended.store(true, Relaxed);
             let _ = stream.shutdown(std::net::Shutdown::Both);
@@ -2033,11 +2310,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             self.lone.store(now(), Relaxed);
         }
         drop(peers);
+        lock(&self.streams).retain(|peer| *peer != at);
         lock(&self.clients).retain(|(client, _)| *client != at);
         lock(&self.routes).retain(|(peer, ..)| *peer != at);
         #[cfg(feature = "circuits")]
         self.unlinked(at);
         lock(&self.brought).retain(|(peer, _)| *peer != at);
+        lock(&self.reads).retain(|(peer, ..)| *peer != at);
         lock(&self.nodes).retain(|peer| *peer != at);
         self.left(at);
         self.ways();
@@ -2206,6 +2485,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
         }
         let (seal, mut open, first) = shaken?;
+        // Again: a stream that came by the relay's own place may have been taken before the circuit noted its port.
+        #[cfg(feature = "circuits")]
+        self.mark(at);
+        let owned = self.owned(at);
         if let (Some(passing), Some(peer::PAY)) = (&self.passing, first.as_deref()) {
             return Err(passing.join(at, stream, seal, open));
         }
@@ -2399,6 +2682,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 self.reported(*report, Some(at));
                 return Ok(());
             }
+            Message::Lock(lock) => return self.signed_by(*lock, Some(at)),
+            Message::GetLocks => {
+                self.reads_words(at);
+                return Ok(());
+            }
             Message::Client => return self.became(at),
             Message::Tx(..) | Message::Stem(..) => return self.handed_over(at, message, claims),
             Message::Routes(..) | Message::GetRoutes | Message::Packet(..) | Message::Ask(..) | Message::Back(..) => {
@@ -2442,8 +2730,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let reply = peer.receive(message, &mut forks, now(), work, |asked| self.proven(asked), held);
         let tip = if forks.state().tip() == before { None } else { peer::tip(&forks) };
         if tip.is_some() {
-            lock(&self.pool).settle(forks.state());
+            self.settled(forks.state());
         }
+        let late = late(&forks);
         drop(forks);
         if let Some((count, began)) = checking {
             let how = if reply.is_ok() { "checked" } else { "refused" };
@@ -2460,8 +2749,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if let Some(tip) = tip {
             self.brought(at);
             self.tell(Some(at), &tip.encode());
+            if late && self.unknown.swap(false, Relaxed) {
+                self.tell(None, &Message::GetRelays.encode());
+            }
         }
         Ok(())
+    }
+
+    /// Notes that the peer at `at` asked for the relays' words: it is sent new ones from then on too, as a wallet
+    /// waiting for a payment asks once.
+    fn reads_words(&self, at: SocketAddr) {
+        let mut reads = lock(&self.reads);
+        match reads.iter_mut().find(|(peer, ..)| *peer == at) {
+            Some(reader) => reader.1 = true,
+            None => reads.push((at, true, 0)),
+        }
     }
 
     /// Sends the peer at `at` the transaction `id` it asked for, if held and past its first leg: who answers for one
@@ -2470,7 +2772,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let stemming = lock(&self.stem).iter().any(|(stemmed, _)| *stemmed == id);
         let held = lock(&self.pool).held(&id).filter(|_| !stemming);
         if let Some((tx, nonce)) = held {
+            let coins: Vec<Coin> = tx.t_inputs.iter().map(|input| (input.tx, input.index)).collect();
             self.send(|to| *to == at, &Message::Tx(Box::new(tx), nonce).encode());
+            // A node that has the payment only now did not hold the relays' words on it, or dropped them.
+            let words = lock(&self.locks).of(&(id, coins)).to_vec();
+            for word in words.into_iter().filter(|_| self.reads(&at)) {
+                self.send(|to| *to == at, &Message::Lock(Box::new(Lock::clone(&word))).encode());
+            }
         }
     }
 
@@ -2509,10 +2817,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         loop {
             thread::sleep(TICK);
             let peers = lock(&self.peers);
-            let mut links: Vec<Link> =
+            // Peers alone: a client's link is not padded, and one that is not read would hold up the cover of the rest,
+            // each of which is dropped by a peer that hears nothing for `HUSHED`.
+            let links: Vec<Link> =
                 peers.iter().filter(|(at, _)| !self.owned(*at)).map(|(_, link)| link.clone()).collect();
             drop(peers);
-            links.extend(lock(&self.clients).iter().map(|(_, link)| link.clone()));
             let mut odds = vec![0; links.len()];
             if getrandom::fill(&mut odds).is_err() {
                 continue;
@@ -2645,6 +2954,11 @@ pub fn name(dir: &Path) -> io::Result<String> {
     Ok(hex(&keys::node_name(identity(dir)?.key())))
 }
 
+/// Whether the chain's last block is a late one, so that the chain has caught up with the network's.
+fn late(forks: &Forks) -> bool {
+    forks.header(&forks.state().tip()).map_or(0, |last| last.time) + chain::WAIT >= now()
+}
+
 /// The guards the file of `dir` keeps: none if it is not there, and a line that is not a guard is passed over.
 #[cfg(feature = "circuits")]
 fn guards(dir: &Path) -> Vec<Guard> {
@@ -2732,12 +3046,17 @@ fn read_ahead(
     mut open: Open,
     mut reading: TcpStream,
     said: &std::sync::mpsc::SyncSender<io::Result<Vec<u8>>>,
-    (ahead, ended): (&AtomicUsize, &AtomicBool),
+    (ahead, ended, padded): (&AtomicUsize, &AtomicBool, &AtomicBool),
 ) {
+    let mut hushed = false;
     while !ended.load(Relaxed) {
         if ahead.load(Relaxed) > AHEAD {
             std::thread::sleep(Duration::from_millis(10));
             continue;
+        }
+        if !hushed && padded.load(Relaxed) {
+            // On the handle that reads: on Windows a limit set on another one does not reach it.
+            hushed = reading.set_read_timeout(Some(HUSHED)).is_ok();
         }
         let read = open.receive(&mut reading);
         if let Ok(bytes) = &read {
@@ -2754,6 +3073,11 @@ fn read_ahead(
 fn say(identity: &keys::Identity, seal: &mut Seal, stream: &mut impl io::Write) -> io::Result<()> {
     let signature = identity.sign(seal.name(), *random()?);
     seal.send(stream, &Message::Am(Box::new(*identity.key()), Box::new(signature), peer::PROTOCOL).encode())
+}
+
+/// The hash of all of `tx`, its proof and signatures too, which its ID leaves out.
+fn whole(tx: &Tx) -> [u8; 64] {
+    hash::hash(hash::Tag::Stamp, &[&tx.encode()])
 }
 
 /// The name of the node that said `bytes` on the link, if they say who it is and the signature is its own.
@@ -2863,6 +3187,19 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
+/// The chain in `dir`, as [`Forks::open`] has it.
+fn chain_in(dir: &Path, archive: bool, proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync)) -> io::Result<Forks> {
+    // A chain this build cannot read is set aside and fetched anew, so an update never leaves a node stopped.
+    match Forks::open(dir, archive, proof_ok) {
+        Err(e) if e.kind() == io::ErrorKind::InvalidData => {
+            let aside = forks::set_aside(dir)?;
+            eprintln!("the chain could not be read ({e}); it is set aside in {} and fetched again", aside.display());
+            Forks::open(dir, archive, proof_ok)
+        }
+        forks => forks,
+    }
+}
+
 /// Whether a place a peer at `from` names is one to remember and join. A place inside a private network, or in no
 /// network at all, is kept only when a peer of the same kind names it: from a peer on the internet it would send
 /// this node knocking at addresses no one reaches from outside, which a hosting provider takes for a scan of its
@@ -2904,9 +3241,9 @@ fn public(ip: std::net::IpAddr) -> bool {
 /// to it, and packets are handed on by that key: a relay naming another's would pass its checks on the other's
 /// answers, or, once its notice came first, take the other's packets and drop them. The first to name a key keeps
 /// it; a relay's key is new each time it starts, so a copy comes after the notice it copies.
-fn claimed(notices: &[Notice], notice: &Notice) -> bool {
+fn claimed<'a>(mut notices: impl Iterator<Item = &'a Notice>, notice: &Notice) -> bool {
     let name = keys::node_name(&notice.key);
-    notices.iter().any(|n| n.route == notice.route && keys::node_name(&n.key) != name)
+    notices.any(|n| n.route == notice.route && keys::node_name(&n.key) != name)
 }
 
 #[cfg(test)]
@@ -3199,6 +3536,415 @@ mod tests {
         }
     }
 
+    /// A relay whose chain registers it and three more by equal bonds, those three's identities, and two payments
+    /// of one public coin, the only one there is.
+    fn locking(name: &str) -> (Arc<Test>, SocketAddr, [keys::Identity; 3], [Tx; 2]) {
+        let (a, at) = made(name, &[], |_| true, |node| node.relaying(Some("127.0.0.1:1".parse().unwrap())));
+        let others = [11, 12, 13].map(|seed| keys::Identity::new([seed; 32]));
+        let payer = keys::transparent(&[4; 32], 0);
+        let owner = keys::t_address(&payer);
+        let mut state = State::default();
+        let mut add = |txs: Vec<Tx>| {
+            let height = state.height();
+            let b = if height == 0 {
+                state::genesis()
+            } else {
+                let time = chain::GENESIS_TIME + height * chain::TARGET;
+                let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
+                let header = Header {
+                    aux: vec![],
+                    version: state::VERSION,
+                    height,
+                    prev: state.tip(),
+                    time,
+                    difficulty: state.difficulty(time),
+                    tree: state.tree_after(&txs).unwrap(),
+                    txs: [0; 64],
+                    nonce: 0,
+                };
+                let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height) + fees)], [1; 32]);
+                let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![] };
+                b.header.txs = b.txs_root();
+                b
+            };
+            state.apply(&b, &[0; 32], now(), |_| true).unwrap();
+            lock(&a.forks).add(&b, |_, _| [0; 32], now(), |_| true).unwrap();
+            (state.height(), state.tree().root())
+        };
+        let mut tip = (0, [0; 64]);
+        for _ in 0..20 {
+            tip = add(vec![]);
+        }
+        let until = tip.0 + money::TERM;
+        let names = others.iter().map(keys::Identity::key).chain([a.identity.key()]).map(keys::node_name);
+        let mut posts: Vec<Tx> = (10_u8..)
+            .step_by(2)
+            .zip(names)
+            .map(|(n, name)| {
+                let t_outputs = vec![tx::TOutput { value: money::BOND, t_addr: coinbase::home(&name, until, &owner) }];
+                let relay = Some(tx::Relay { bond: 0, name, owner, until, receiver: None });
+                let nullifiers = vec![[n; 64], [n + 1; 64]];
+                Tx { anchor: tip.1, nullifiers, t_outputs, relay, ..payment(&a) }
+            })
+            .collect();
+        let t_outputs = vec![tx::TOutput { value: money::COIN, t_addr: owner }];
+        posts.push(Tx { anchor: tip.1, nullifiers: vec![[90; 64], [91; 64]], t_outputs, ..payment(&a) });
+        let coin = posts[4].id();
+        add(posts);
+        for _ in 0..locks::DEEP {
+            add(vec![]);
+        }
+        assert_eq!(lock(&a.forks).state().bonded().len(), 4);
+        for other in &others {
+            lock(&a.known).push((keys::node_name(other.key()), Box::new(*other.key())));
+        }
+        let pays = |to: u8| {
+            let input = tx::TInput {
+                tx: coin,
+                index: 0,
+                key: *payer.ml_dsa.verification_key.as_ref(),
+                other: keys::t_other(&payer),
+                signature: [0; keys::T_SIGNATURE],
+                shared: None,
+                locked: None,
+                fallback: None,
+                multi: None,
+            };
+            let to = keys::t_address(&keys::transparent(&[to; 32], 0));
+            let t_outputs = vec![tx::TOutput { value: money::COIN - tx::STEP, t_addr: to }];
+            let (nullifiers, outputs, proof) = (vec![], vec![], vec![]);
+            let mut tx = Tx { nullifiers, outputs, proof, t_inputs: vec![input], t_outputs, ..payment(&a) };
+            let id = tx.id();
+            tx.t_inputs[0].signature = keys::t_sign(&payer, &id, [4; 32]);
+            tx.t_inputs[0].fallback = Some(tx::Fallback::sign(&payer, &id, [4; 32]));
+            tx
+        };
+        let both = [pays(5), pays(6)];
+        (a, at, others, both)
+    }
+
+    /// The word of the relay `by` at `height` on the payment `id` of `coins`.
+    fn word(by: &keys::Identity, height: u64, id: [u8; 64], coins: Vec<Coin>) -> Lock {
+        let signature = Box::new([0; keys::T_SIGNATURE]);
+        let mut word = Lock { relay: keys::node_name(by.key()), height, payments: vec![(id, coins)], signature };
+        word.signature = Box::new(by.lock(&word.signed(), [1; 32]));
+        word
+    }
+
+    fn named(tx: &Tx) -> Payment {
+        (tx.id(), tx.t_inputs.iter().map(|input| (input.tx, input.index)).collect())
+    }
+
+    #[test]
+    fn the_payment_relays_lock_takes_the_place_of_its_rival_once_it_has_come() {
+        let (a, _, relays, [first, rival]) = locking("locks");
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let sent = |tx: &Tx| {
+            let nonce = mempool::stamp(tx);
+            a.take(Message::Tx(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce), peer)
+        };
+        sent(&first).unwrap();
+        let words = |tx: &Tx| lock(&a.locks).of(&named(tx)).len();
+        assert_eq!(words(&first), 1, "this relay signs the first it sees, at once");
+        assert_eq!(sent(&rival), Err(Clash));
+        let (height, waits) = (a.height(), |tx: &Tx| lock(&a.pool).held(&tx.id()).is_some());
+        let (id, coins) = named(&rival);
+        a.signed_by(word(&relays[0], height, id, coins.clone()), None).unwrap();
+        a.signed_by(word(&relays[0], height, first.id(), vec![([8; 64], 0)]), None).unwrap();
+        a.signed_by(word(&relays[1], height, id, coins.clone()), None).unwrap();
+        assert!(a.refuses(&[id]), "sent again it is not looked at");
+        lock(&a.refused).clear();
+        assert_eq!(sent(&rival), Err(Clash), "two relays of four lock nothing");
+        let mut forged = word(&relays[2], height, id, coins.clone());
+        forged.height += 1;
+        assert!(a.signed_by(forged, Some(peer)).is_err(), "a height changed after signing");
+        a.signed_by(word(&relays[2], height, id, coins.clone()), None).unwrap();
+        assert_eq!((words(&rival), words(&first)), (3, 1), "a word that names other coins counts for nothing");
+        assert!(waits(&first), "the words alone put nothing out");
+        assert!(!a.refuses(&[id]), "the third word has it looked at again");
+        let mut spoiled = Tx::decode(&rival.encode()).unwrap();
+        spoiled.t_inputs[0].signature[9] ^= 1;
+        assert!(sent(&spoiled).is_err() && waits(&first), "nor does a copy that breaks a rule");
+        lock(&a.refused).clear();
+        sent(&rival).unwrap();
+        assert!(waits(&rival) && !waits(&first));
+        assert_eq!(sent(&first), Err(Clash));
+        assert_eq!(words(&rival), 3, "this relay gave its word to the other, and keeps it");
+    }
+
+    #[test]
+    fn a_wrong_of_a_relay_with_no_pay_held_stops_no_miner() {
+        use coinbase::wrong::{PLACE, ROUTE, Said};
+        let (a, _) = node("wrong-nothing", &mine(2));
+        let said = |place: u8| Said {
+            bond: ([1; 64], 0),
+            place: [place; PLACE],
+            hub: 0,
+            route: Box::new([4; ROUTE]),
+            time: now(),
+            signature: Box::new([0; peer::AM_SIGNATURE]),
+        };
+        lock(&a.wrongs).push(Wrong { key: Box::new([7; peer::AM_KEY]), said: [said(1), said(2)], taken: 0 });
+        assert!(a.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, &a.work).unwrap(), "its block is taken");
+        assert_eq!(lock(&a.wrongs).len(), 1, "it waits for pay to take");
+    }
+
+    #[test]
+    fn two_payments_of_one_coin_signed_by_two_relays_each_lock_nothing_and_a_block_settles_it() {
+        let (a, _, relays, [first, rival]) = locking("tie");
+        let blocks: Vec<Block> = (0..a.height())
+            .filter_map(|at| {
+                let forks = lock(&a.forks);
+                forks.block(&forks.at(usize::try_from(at).unwrap())?)
+            })
+            .collect();
+        let (b, _) = node("tie-rival", &blocks);
+        assert_eq!(a.height(), b.height());
+        let own = (keys::node_name(a.identity.key()), Box::new(*a.identity.key()));
+        lock(&b.known).extend(lock(&a.known).iter().cloned().chain([own]));
+        let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+        let words = |node: &Test, tx: &Tx| lock(&node.locks).of(&named(tx)).len();
+        let waits = |node: &Test, tx: &Tx| lock(&node.pool).held(&tx.id()).is_some();
+        // One node has the one first, which it signs as a relay, and the other the rival.
+        for (node, tx) in [(&a, &first), (&b, &rival)] {
+            let copy = Tx::decode(&tx.encode()).unwrap();
+            node.take(Message::Tx(Box::new(copy), mempool::stamp(tx)), peer).unwrap();
+        }
+        let word_a = Lock::clone(&lock(&a.locks).of(&named(&first))[0]);
+        let said = |relay: usize, tx: &Tx| word(&relays[relay], a.height(), tx.id(), named(tx).1);
+        for word in [word_a, said(0, &first), said(1, &rival), said(2, &rival)] {
+            a.signed_by(word.clone(), None).unwrap();
+            b.signed_by(word, None).unwrap();
+        }
+        for node in [&a, &b] {
+            let bonded = lock(&node.forks).state().bonded();
+            assert_eq!((words(node, &first), words(node, &rival)), (2, 2));
+            assert!(lock(&node.locks).locked(&named(&first).1, &bonded).is_none());
+        }
+        assert!(waits(&a, &first) && !waits(&a, &rival) && waits(&b, &rival) && !waits(&b, &first));
+        // The node that mines takes the one it has, and the other node the block, though two relays signed the rival.
+        assert!(a.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, &a.work).unwrap());
+        let block = {
+            let forks = lock(&a.forks);
+            forks.block(&forks.state().tip()).unwrap()
+        };
+        assert!(block.txs.iter().map(Tx::id).eq([first.id()]));
+        lock(&b.forks).add(&block, |_, _| [0; 32], now(), |_| true).unwrap();
+        b.settled(lock(&b.forks).state());
+        for node in [&a, &b] {
+            assert_eq!((words(node, &first), words(node, &rival)), (0, 0));
+            assert!(!waits(node, &first) && !waits(node, &rival));
+        }
+    }
+
+    #[test]
+    fn a_relay_signs_no_payment_on_its_first_leg_and_waits_where_the_leg_ends() {
+        let (a, _, relays, [tx, _]) = locking("leg");
+        let nonce = mempool::stamp(&tx);
+        let words = || lock(&a.locks).of(&named(&tx)).len();
+        a.admit(Tx::decode(&tx.encode()).unwrap(), nonce, false).unwrap();
+        a.sign();
+        assert_eq!(words(), 0, "on its first leg");
+        a.opens(&tx.id());
+        a.sign();
+        assert_eq!(words(), 0, "told to all a moment ago");
+        let start = Instant::now();
+        until(|| {
+            a.sign();
+            words() == 1
+        });
+        assert!(start.elapsed() >= Duration::from_millis(1_400));
+        // Another relay's word ends the wait.
+        let (a, _, _, [tx, _]) = locking("leg-2");
+        a.admit(Tx::decode(&tx.encode()).unwrap(), mempool::stamp(&tx), false).unwrap();
+        a.opens(&tx.id());
+        let (id, coins) = named(&tx);
+        a.signed_by(word(&relays[0], a.height(), id, coins), None).unwrap();
+        a.sign();
+        assert_eq!(lock(&a.locks).of(&named(&tx)).len(), 2);
+    }
+
+    /// Links a peer of `protocol` to the node at `at`: the link, to be kept, and all the peer hears.
+    fn hears(at: SocketAddr, protocol: u32, seed: u8) -> (TcpStream, Seal, Arc<Mutex<Vec<Message>>>) {
+        let (mut stream, mut seal, mut open) = linked(at);
+        let identity = keys::Identity::new([seed; 32]);
+        let signature = Box::new(identity.sign(seal.name(), [1; 32]));
+        seal.send(&mut stream, &Message::Am(Box::new(*identity.key()), signature, protocol).encode()).unwrap();
+        let (heard, mut reading) = (Arc::new(Mutex::new(vec![])), stream.try_clone().unwrap());
+        let keeps = heard.clone();
+        thread::spawn(move || {
+            while let Ok(bytes) = open.receive(&mut reading) {
+                lock(&keeps).extend(Message::decode(&bytes));
+            }
+        });
+        (stream, seal, heard)
+    }
+
+    #[test]
+    fn a_word_tells_no_one_which_nodes_hold_a_payment_on_its_first_leg() {
+        let says = |leg: bool| {
+            let (a, at, relays, [tx, _]) = locking(if leg { "holds" } else { "holds-not" });
+            let (id, coins) = named(&tx);
+            if leg {
+                a.admit(Tx::decode(&tx.encode()).unwrap(), mempool::stamp(&tx), false).unwrap();
+                lock(&a.stem).push((id, u64::MAX));
+            }
+            let (asked, _seal, first) = hears(at, 16, 21);
+            let (_stream, _other, second) = hears(at, 16, 22);
+            until(|| lock(&a.reads).len() == 2);
+            lock(&a.reads).iter_mut().for_each(|reader| reader.1 = false);
+            // The first names coins the payment does not spend, the others lock it.
+            let bond = lock(&a.forks).state().relays().next().unwrap().0;
+            let from = Some(asked.local_addr().unwrap());
+            a.signed_by(word(&relays[0], a.height(), id, vec![bond]), from).unwrap();
+            for relay in &relays {
+                a.signed_by(word(relay, a.height(), id, coins.clone()), from).unwrap();
+            }
+            let count = |heard: &Arc<Mutex<Vec<Message>>>| {
+                let heard = lock(heard);
+                let words = heard.iter().filter(|message| matches!(message, Message::Lock(_))).count();
+                (words, heard.iter().filter(|message| matches!(message, Message::GetTx(_))).count())
+            };
+            let all = || [count(&first), count(&second)];
+            until(|| all() == [(0, 1), (4, 0)]);
+            // Once it is told to all, the word with other coins is forgotten and no other is taken.
+            if leg {
+                a.opens(&id);
+                assert!(lock(&a.locks).of(&(id, vec![bond])).is_empty() && lock(&a.locks).of(&(id, coins)).len() == 3);
+            }
+        };
+        says(false);
+        says(true);
+    }
+
+    #[test]
+    fn a_payment_in_the_open_ends_its_first_leg_where_its_packet_opens() {
+        let (a, at, _, [tx, _]) = locking("opens");
+        // Stamped before the links are made: a test's node waits less for a silent peer than a stamp can take.
+        let (id, nonce) = (tx.id(), mempool::stamp(&tx));
+        let (chosen, _seal, first) = hears(at, 16, 21);
+        let (_stream, _other, second) = hears(at, 16, 22);
+        until(|| lock(&a.peers).len() == 2);
+        // The peer this node would hand it on to, in an epoch in which it hands on.
+        lock(&a.book).dialed.push(chosen.local_addr().unwrap());
+        let have = |heard: &Mutex<Vec<Message>>| lock(heard).iter().any(|message| matches!(message, Message::Have(_)));
+        a.stemmed(Message::Stem(Box::new(tx), nonce), Some("10.0.0.9:1".parse().unwrap()), false).unwrap();
+        until(|| have(&first) && have(&second));
+        assert!(lock(&a.stem).is_empty() && lock(&a.pool).held(&id).is_some());
+    }
+
+    #[test]
+    fn a_node_that_asks_for_a_payment_it_holds_on_its_first_leg_then_tells_of_it_as_any_other() {
+        let says = |leg: bool| {
+            let (a, at, _, [tx, _]) = locking(if leg { "goes-on" } else { "goes-on-not" });
+            let (id, nonce) = (tx.id(), mempool::stamp(&tx));
+            let copy = || Tx::decode(&tx.encode()).unwrap();
+            if leg {
+                a.admit(copy(), nonce, false).unwrap();
+                lock(&a.stem).push((id, u64::MAX));
+            }
+            let (mut stream, mut seal, first) = hears(at, 16, 21);
+            let (_stream, _other, second) = hears(at, 16, 22);
+            until(|| lock(&a.peers).len() == 2);
+            let heard = |by: &Mutex<Vec<Message>>, kind: fn(&Message) -> bool| lock(by).iter().any(kind);
+            seal.send(&mut stream, &Message::Have(id).encode()).unwrap();
+            until(|| heard(&first, |message| matches!(message, Message::GetTx(_))));
+            seal.send(&mut stream, &Message::Tx(Box::new(copy()), nonce).encode()).unwrap();
+            until(|| heard(&second, |message| matches!(message, Message::Have(_))));
+            assert!(lock(&a.stem).is_empty() && !heard(&first, |message| matches!(message, Message::Have(_))));
+            // As a relay it signs at once, and the payment is served to who asks.
+            until(|| lock(&a.locks).of(&named(&tx)).len() == 1);
+        };
+        says(false);
+        says(true);
+    }
+
+    #[test]
+    fn a_copy_of_a_payment_held_on_its_first_leg_is_checked_as_if_it_were_not_held() {
+        static CHECKED: AtomicU64 = AtomicU64::new(0);
+        let proof_ok: ProofOk = |proved| {
+            CHECKED.fetch_add(1, Relaxed);
+            matches!(proved, Proved::Tx(tx, _) if tx.proof == [1])
+        };
+        let holder = |name: &str| {
+            let (a, at) = checking(name, &mine(2), proof_ok);
+            let tx = payment(&a);
+            a.admit(Tx::decode(&tx.encode()).unwrap(), mempool::stamp(&tx), false).unwrap();
+            lock(&a.stem).push((tx.id(), u64::MAX));
+            CHECKED.store(0, Relaxed);
+            (a, at, tx)
+        };
+        let from: SocketAddr = "10.0.0.9:1".parse().unwrap();
+        // The ID does not cover the proof: a copy with another is no reason to end the leg.
+        let (a, _, mut tx) = holder("leg-spoiled");
+        tx.proof = vec![2];
+        let nonce = mempool::stamp(&tx);
+        let id = tx.id();
+        assert!(a.handed_over(from, Message::Tx(Box::new(tx), nonce), false).is_err());
+        assert!(a.banned(from) && a.stemming() == [id] && lock(&a.pool).held(&id).is_some());
+        let (a, at, tx) = holder("leg-whole");
+        let nonce = mempool::stamp(&tx);
+        let (_stream, _seal, heard) = hears(at, 16, 21);
+        until(|| lock(&a.peers).len() == 1);
+        a.handed_over(from, Message::Tx(Box::new(tx), nonce), false).unwrap();
+        until(|| lock(&heard).iter().any(|message| matches!(message, Message::Have(_))));
+        assert!(CHECKED.load(Relaxed) == 1 && a.stemming().is_empty());
+    }
+
+    #[test]
+    fn a_relay_that_cannot_read_what_it_signed_signs_nothing_for_a_day_from_the_end_of_the_chain() {
+        let (a, _, _, [tx, _]) = locking("unread");
+        a.admit(Tx::decode(&tx.encode()).unwrap(), mempool::stamp(&tx), true).unwrap();
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-unread-file", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("locks"), [0; 7]).unwrap();
+        *lock(&a.locks) = Locks::open(&dir);
+        a.sign();
+        assert!(lock(&a.locks).unread(), "its last block is an old one: the chain is still to come");
+        assert!(a.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, &a.work).unwrap());
+        a.sign();
+        a.sign();
+        assert!(!lock(&a.locks).unread() && lock(&a.locks).all().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_node_of_protocol_15_keeps_its_link_and_is_sent_no_relay_s_word() {
+        let (a, at, relays, [tx, rival]) = locking("versions");
+        let (_old, _old_seal, old) = hears(at, 15, 21);
+        let (_new, _new_seal, new) = hears(at, 16, 22);
+        until(|| lock(&a.peers).len() == 2 && lock(&a.reads).len() == 1);
+        let (id, coins) = named(&tx);
+        a.signed_by(word(&relays[0], a.height(), id, coins), None).unwrap();
+        let locks = |heard: &Mutex<Vec<Message>>| {
+            lock(heard).iter().filter(|message| matches!(message, Message::Lock(_) | Message::GetLocks)).count()
+        };
+        until(|| locks(&new) == 1);
+        let nonce = mempool::stamp(&rival);
+        a.submit(rival, nonce).unwrap();
+        let have = |heard: &Mutex<Vec<Message>>| lock(heard).iter().any(|message| matches!(message, Message::Have(_)));
+        until(|| have(&old) && have(&new));
+        assert_eq!((locks(&old), lock(&a.peers).len()), (0, 2));
+    }
+
+    #[test]
+    fn a_spoiled_copy_of_a_payment_does_not_have_the_payment_passed_over() {
+        let good = |proved: Proved<'_>| matches!(proved, Proved::Tx(tx, _) if tx.proof == [1]);
+        let (a, _) = made("spoiled", &[], good, |node| node);
+        let from = SocketAddr::from(([127, 0, 0, 1], 9));
+        let (tx, mut copy) = (payment(&a), payment(&a));
+        copy.proof = vec![2];
+        assert_eq!(copy.id(), tx.id(), "the ID leaves the proof out");
+        let nonce = mempool::stamp(&copy);
+        let sent = |tx: &Tx, nonce| a.take(Message::Tx(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce), from);
+        assert_eq!(sent(&copy, nonce), Err(Invalid(Reject::Proof)));
+        assert!(sent(&copy, nonce).is_ok() && lock(&a.proofs).1 == 1, "sent again, it costs no second check");
+        a.wait(tx.id(), from);
+        assert_eq!(lock(&a.later).len(), 1, "the payment is asked for");
+        assert_eq!(sent(&tx, mempool::stamp(&tx)), Ok(()));
+        assert!(lock(&a.pool).held(&tx.id()).is_some(), "and taken");
+    }
+
     #[test]
     fn a_merge_is_set_against_the_proofs_checked_here() {
         let (a, _) = node("agreed", &[]);
@@ -3359,6 +4105,9 @@ mod tests {
         let packet = |n: usize| [&n.to_le_bytes()[..], &[0; 24]].concat();
         assert!(!a.seen(&packet(0)) && a.opened(&packet(0)) && a.seen(&packet(0)));
         assert!(!a.opened(&packet(0)), "two copies opened at once: the second is refused");
+        lock(&a.opened)[0].1 -= 2 * BACK;
+        assert!(!a.opened(&packet(0)) && a.seen(&packet(0)), "long past BACK, while there is room");
+        lock(&a.opened)[0].1 += 2 * BACK;
         for n in 1..OPENED {
             assert!(a.opened(&packet(n)));
         }
@@ -3367,7 +4116,7 @@ mod tests {
         for entry in lock(&a.opened).iter_mut() {
             entry.1 = entry.1.saturating_sub(BACK);
         }
-        assert!(a.opened(&packet(OPENED)) && !a.seen(&packet(0)), "past BACK, the old are forgotten");
+        assert!(a.opened(&packet(OPENED)) && !a.seen(&packet(0)), "full and past BACK, the oldest makes room");
     }
 
     /// A wallet's link to the node at `at`, which reads a test chain: no release's checkpoint is on it.
@@ -3400,6 +4149,32 @@ mod tests {
     }
 
     #[test]
+    fn a_releases_checkpoint_is_made_over_every_headers_work() {
+        let blocks = mine(usize::try_from(wallet::UNDER).unwrap() + 6);
+        let (_a, at) = node("checkpoint-made", &blocks);
+        let seen: [u8; 80] = chain::monero::Seen::default().encode().try_into().unwrap();
+        // The program that makes it carries a checkpoint of its own, at block 4.
+        let link = || {
+            let mut wallet = reader(at);
+            wallet.checkpoint = Some((4, blocks[4].header.id(), seen, [0; 64]));
+            Ok(wallet)
+        };
+        // A test chain's difficulty is 1, which every hash meets: what is counted is whose work was asked for.
+        let (viewer, under) = (wallet::Viewer::new(&[9; 32], 1), chain::blob(&blocks[2].header));
+        let (worked, asked) = (AtomicU64::new(0), AtomicU64::new(0));
+        let work = |_: &[u8; 32], bytes: &[u8]| {
+            worked.fetch_add(1, Relaxed);
+            asked.fetch_add(u64::from(bytes == under), Relaxed);
+            [0; 32]
+        };
+        let (there, state) = wallet::checkpoint(link, &viewer, now, work).unwrap();
+        assert_eq!(there.end.id, blocks[5].header.id(), "the block 288 under the last");
+        assert_eq!(*state, *there.chained().encode());
+        assert_eq!(asked.into_inner(), 2, "a block under the program's checkpoint, in the whole reading and the next");
+        assert!(worked.into_inner() >= 2 * blocks.len() as u64 - wallet::UNDER - 2);
+    }
+
+    #[test]
     fn a_reading_longer_than_a_block_may_be_ahead_takes_the_blocks_mined_meanwhile() {
         let (blocks, batch) = (mine(peer::BATCH + 2), peer::BATCH as u64);
         let (_a, at) = node("long", &blocks);
@@ -3420,6 +4195,7 @@ mod tests {
     fn a_reading_that_is_stopped_goes_on_from_the_part_it_saved() {
         use wallet::{Ledger, PART, Viewer};
         static STOP: AtomicBool = AtomicBool::new(false);
+        static END: AtomicU64 = AtomicU64::new(0);
         let blocks = mine(2 * usize::try_from(PART).unwrap() + 100);
         let (_a, at) = node("part", &blocks);
         let (saved, taken) = (Arc::new(Mutex::new(vec![])), AtomicU64::new(0));
@@ -3440,9 +4216,12 @@ mod tests {
         let mut ledger = Ledger::decode(Viewer::new(&[9; 32], 1), views.last().unwrap()).unwrap();
         assert_eq!((views.len(), ledger.end.height), (2, 2 * PART + 1));
         let before = taken.load(Relaxed);
-        reader(at).follow(&mut ledger, now, work).unwrap();
+        let mut onward = reader(at);
+        onward.end = Some(&END);
+        onward.follow(&mut ledger, now, work).unwrap();
         assert_eq!(ledger.end.height, blocks.len() as u64);
         assert_eq!(taken.load(Relaxed) - before, 99, "none of the blocks read before");
+        assert_eq!(END.load(Relaxed), blocks.len() as u64, "the node's last block, told as the reading goes");
         // A reading of a chain with no more work than the store's view holds saves nothing over it.
         let (mut lesser, keeps) = (reader(at), Arc::clone(&saved));
         lesser.part = Some(Box::new(move |view: &[u8]| lock(&keeps).push(view.to_vec())));
@@ -3684,6 +4463,22 @@ mod tests {
     }
 
     #[test]
+    fn a_relay_keeps_its_key_for_packets_while_its_link_is_away() {
+        let blocks = mine(2);
+        let ((a, _), (b, b_at), (c, _)) = (node("key-a", &blocks), node("key-b", &blocks), node("key-c", &blocks));
+        noticed(&a, &b, b_at);
+        let link = SocketAddr::from(([127, 0, 0, 1], 1));
+        a.showed(link, keys::node_name(b.identity.key()));
+        let own = lock(&a.notices)[0].clone();
+        let copy = Notice { key: Box::new(*c.identity.key()), ..own.clone() };
+        assert!(a.copies(&copy) && !a.copies(&own), "while its link stands");
+        a.left(link);
+        assert!(lock(&a.notices).is_empty() && a.copies(&copy) && !a.copies(&own), "and while it is away");
+        lock(&a.gone)[0].1.time = now() - 3 * NOTICE - 1;
+        assert!(!a.copies(&copy), "not for longer than its notice would have stood");
+    }
+
+    #[test]
     fn a_relays_notice_comes_back_when_a_link_shows_its_name() {
         let blocks = mine(2);
         let ((a, _), (b, b_at)) = (node("back-a", &blocks), node("back-b", &blocks));
@@ -3748,8 +4543,8 @@ mod tests {
                 a.next(&name)
             };
             assert_eq!(taken(Some(0)), Some(theirs), "the other node refuses the link this one made");
-            assert_eq!(taken(None), Some(ours), "theirs is refused here, so never noted");
-            assert_eq!(taken(Some(u64::MAX)), Some(ours));
+            assert_eq!(taken(None), Some(links[0]), "no number said: the first stands, a later one may be refused");
+            assert_eq!(taken(Some(u64::MAX)), Some(ours), "theirs is refused here");
         }
         *lock(&a.who) = vec![(theirs, name)];
         lock(&a.book).dialed.clear();
@@ -3758,6 +4553,28 @@ mod tests {
         lock(&a.who).push((ours, name));
         assert_eq!(a.next(&name), Some(theirs), "with no number said and neither made here, the first");
         assert_eq!(a.next(&[8; 32]), None);
+    }
+
+    #[test]
+    fn a_pinned_peer_refused_a_place_after_it_showed_its_name_leaves_none() {
+        let ((a, _), (_b, b_at), (c, _)) = (node("no-place-a", &[]), node("no-place-b", &[]), node("no-place-c", &[]));
+        let dialing = a.clone();
+        thread::spawn(move || dialing.connect(&b_at.to_string()));
+        until(|| lock(&a.peers).len() == 1);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let place = format!("{}={}", listener.local_addr().unwrap(), hex(&keys::node_name(c.identity.key())));
+        let refused = thread::scope(|scope| {
+            let dial = scope.spawn(|| a.connect(&place));
+            let (mut stream, _) = listener.accept().unwrap();
+            let (mut seal, _) = link::accept(&mut stream, [1; 32]).unwrap();
+            // The last places go while the handshake runs: what it was let in by no longer holds at its end.
+            let link = lock(&a.peers)[0].1.clone();
+            lock(&a.peers).extend((1..=31).map(|port| (SocketAddr::from(([127, 0, 0, 1], port)), link.clone())));
+            say(&c.identity, &mut seal, &mut stream).unwrap();
+            dial.join().unwrap()
+        });
+        assert_eq!(refused.kind(), ErrorKind::ConnectionRefused);
+        assert_eq!(a.next(&keys::node_name(c.identity.key())), None);
     }
 
     #[test]
@@ -3815,12 +4632,15 @@ mod tests {
         until(|| lock(&c.peers).len() > PEERS - WANT);
         // Each in a line of its own: `placed` takes the same lock.
         assert_eq!(lock(&c.exits.own).len(), 64);
-        // The six ended for later ones have a peer's place until their threads see the end, and none after.
-        until(|| c.placed().iter().all(named));
+        // None has a peer's place, the six ended for later ones included.
+        let ports: Vec<u16> = held.iter().map(|(far, _)| far.local_addr().unwrap().port()).collect();
+        let apart = || c.placed().iter().all(|at| !ports.contains(&at.port()));
+        assert!(apart());
         assert!(c.own(c_at, (a_at, 69, 2)).is_some() && c.own(c_at, (a_at, 69, 3)).is_none(), "two on a circuit");
         assert_eq!(probed(&hops), Some(Passed));
         (0..70).for_each(|circuit| c.disown((a_at, circuit, 1)));
         c.disown((a_at, 69, 2));
+        assert!(apart(), "nor one its circuit forgot while its link stands");
         for (far, _) in &held {
             _ = far.shutdown(Shutdown::Both);
         }
@@ -4510,6 +5330,27 @@ mod tests {
     }
 
     #[test]
+    fn a_padded_link_that_goes_quiet_is_dropped_before_one_that_is_not_padded() {
+        let (a, a_at) = node("hushed", &[]);
+        let joined = |randomness| {
+            let mut stream = TcpStream::connect(a_at).unwrap();
+            let link = link::connect(&mut stream, randomness).unwrap();
+            let at = stream.local_addr().unwrap();
+            until(|| a.link(at).is_some());
+            (stream, link, at)
+        };
+        let (mut stream, (mut seal, _open), padded) = joined([7; 64]);
+        say(&keys::Identity::new([7; 32]), &mut seal, &mut stream).unwrap();
+        until(|| a.link(padded).is_some_and(|link| lock(&link).0.padded()));
+        // A node goes on to its questions: the shorter limit holds from what it says next.
+        let (_other, _link, plain) = joined([8; 64]);
+        seal.send(&mut stream, &Message::Quiet.encode()).unwrap();
+        until(|| a.link(padded).is_none());
+        assert!(a.link(plain).is_some(), "the one that is not padded may be quiet for longer");
+        until(|| a.link(plain).is_none());
+    }
+
+    #[test]
     fn nodes_that_join_one_node_find_each_other_and_a_node_knows_itself() {
         let ((a, a_at), (b, _), (c, _)) = (node("find-a", &[]), node("find-b", &[]), node("find-c", &[]));
         joined(&b, a_at, &b, 1);
@@ -4564,6 +5405,36 @@ mod tests {
                 let done = dialed.is_finished() || !smaller_first;
                 done && places(&small) == [large_at] && came.len() == 1 && came[0] != small_at
             });
+        }
+    }
+
+    #[test]
+    fn a_link_dialed_beside_one_that_stands_and_refused_is_never_taken() {
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-stands-c", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (work, proof_ok): (Work, ProofOk) = (|_, _| [0; 32], |_| true);
+        let mut c: Test = Node::open(&dir, false, work, proof_ok).unwrap();
+        c.id = 1;
+        let (b, b_at) = made("stands-b", &[], proof_ok, |b| Node { id: 2, ..b });
+        // c joins before it listens, so it never says where: b does not know c is linked at its place.
+        let c = Arc::new(c);
+        let joining = c.clone();
+        thread::spawn(move || joining.connect(&b_at.to_string()));
+        until(|| lock(&c.book).dialed.len() == 1 && lock(&b.who).len() == 1);
+        let (first, name) = lock(&b.who)[0];
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let (c_at, listening) = (listener.local_addr().unwrap(), c.clone());
+        thread::spawn(move || listening.listen(&listener));
+        b.learn(&[c_at], c_at);
+        // b dials it every `DIAL`, and c, the smaller number, refuses each such link once b has said its place.
+        let (mut beside, mut times, start) = (false, 0, Instant::now());
+        while times < 3 || beside {
+            let two = lock(&b.who).iter().filter(|(_, of)| *of == name).count() == 2;
+            times += u32::from(two && !beside);
+            beside = two;
+            assert_eq!(b.next(&name), Some(first), "the link that stands, not the one refused");
+            assert!(start.elapsed() < Duration::from_secs(60), "{times} links made beside it");
+            thread::sleep(Duration::from_micros(200));
         }
     }
 
@@ -4737,6 +5608,21 @@ mod tests {
     }
 
     #[test]
+    fn a_node_behind_the_chain_asks_for_the_relays_again_once_it_is_not() {
+        let blocks = mine(3);
+        let ((a, a_at), (b, b_at)) = (node("late-a", &blocks[..1]), node("late-b", &blocks));
+        let (key, route) = (Box::new(*b.identity.key()), b.route.public());
+        let signature = Box::new([0; peer::AM_SIGNATURE]);
+        let notice = Notice { key, bond: ([9; 64], 0), place: b_at, hub: 0, route, time: now(), signature };
+        assert!(!a.noticed(notice.clone(), None) && a.unknown.load(Relaxed), "its bond is in a block not held yet");
+        joined(&b, a_at, &a, 3);
+        assert!(a.unknown.load(Relaxed), "its last block is an old one still");
+        assert!(b.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, &b.work).unwrap());
+        until(|| a.height() == 4 && !a.unknown.load(Relaxed));
+        assert!(!a.noticed(notice, None) && !a.unknown.load(Relaxed), "nothing anyone makes up has it ask again");
+    }
+
+    #[test]
     fn a_notice_naming_another_relays_key_for_packets_is_refused() {
         let (a, b) = (node("first", &[]).0, node("copier", &[]).0);
         let notice = |node: &Test, route| Notice {
@@ -4749,9 +5635,9 @@ mod tests {
             signature: Box::new([0; peer::AM_SIGNATURE]),
         };
         let held = [notice(&a, a.route.public())];
-        assert!(claimed(&held, &notice(&b, a.route.public())), "the other's key");
-        assert!(!claimed(&held, &notice(&a, a.route.public())), "its own again");
-        assert!(!claimed(&held, &notice(&b, b.route.public())), "a key of its own");
+        assert!(claimed(held.iter(), &notice(&b, a.route.public())), "the other's key");
+        assert!(!claimed(held.iter(), &notice(&a, a.route.public())), "its own again");
+        assert!(!claimed(held.iter(), &notice(&b, b.route.public())), "a key of its own");
     }
 
     /// An encrypted link to the node at `at`, as a client or a node that came opens one.

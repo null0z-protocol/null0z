@@ -72,10 +72,15 @@ fn limited(place: SocketAddr, whole: Duration) -> io::Result<(TcpStream, Sender<
 
 /// The probe after its first hop is built.
 fn run(way: &Arc<Way>, events: &Receiver<Event>, hops: &[Notice; 3], from: [u8; 64], bytes: usize) -> Outcome {
-    for hop in &hops[1..] {
+    // The relay checked is named, as the report names it, and the step; the guard and the far end are not.
+    let failed = |step: &str| {
+        eprintln!("the check of relay {} failed: {step}", crate::hex(&name(&hops[1])));
+        Outcome::Failed
+    };
+    for (hop, step) in hops[1..].iter().zip(["the Extend to it", "the Extend past it"]) {
         let extended = way.layered(|client| client.extend(&name(hop), &hop.route, || way.fresh()).unwrap_or_default());
         if extended.is_err() || !next(events, |event| *event == Event::Built) {
-            return Outcome::Failed;
+            return failed(step);
         }
     }
     way.padded();
@@ -86,7 +91,7 @@ fn run(way: &Arc<Way>, events: &Receiver<Event>, hops: &[Notice; 3], from: [u8; 
         number = Some(stream);
         cells
     });
-    let Some(number) = number.filter(|_| begun.is_ok()) else { return Outcome::Failed };
+    let Some(number) = number.filter(|_| begun.is_ok()) else { return failed("the Begin") };
     let mut refused = false;
     let answered = next(events, |event| {
         refused = *event == Event::End(number);
@@ -95,7 +100,7 @@ fn run(way: &Arc<Way>, events: &Receiver<Event>, hops: &[Notice; 3], from: [u8; 
     if refused {
         return Outcome::NotRun;
     } else if !answered {
-        return Outcome::Failed;
+        return failed("the Begin");
     }
     let mut stream = Stream { way, events, number, held: vec![], ended: false };
     let read = read(&mut stream, &hops[2], from, bytes);
@@ -105,7 +110,7 @@ fn run(way: &Arc<Way>, events: &Receiver<Event>, hops: &[Notice; 3], from: [u8; 
     match read {
         Ok(()) => Outcome::Passed,
         Err(_) if ended => Outcome::NotRun,
-        Err(_) => Outcome::Failed,
+        Err(_) => failed("the read"),
     }
 }
 

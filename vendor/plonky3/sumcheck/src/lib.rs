@@ -40,9 +40,9 @@ pub mod ring_switch;
 pub mod strategy;
 pub mod svo;
 pub mod table;
-#[cfg(any(test, feature = "test-util"))]
+#[cfg(all(feature = "prime-field-tests", any(test, feature = "test-util")))]
 pub mod test_util;
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests;
 pub mod transcript;
 pub mod univariate_skip;

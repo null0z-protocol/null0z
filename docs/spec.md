@@ -137,7 +137,7 @@ user's own device. There is no delegated or third-party proving.
   `nk_cm = hash(nk_cm, nk)`, `enroll_cm = hash(enroll_cm, s)` for the enroll secret `s`, which no spend uses
   (see "A third switch"; a channel's note holds its payer's), and `move_cm = hash(move, move key)` (protocol 15):
   the move key is an ML-DSA-87 key drawn from the seed under its own label, never from the spend key, and signs
-  under its own context, `null0z-move`. No rule uses it before protocol 16, where it may only move a note to the
+  under its own context, `null0z-move`. No rule uses it before a later protocol, where it may only move a note to the
   same owner, so a running wallet can move its notes without holding the spend key (see "The pool schedule"). whoever is given the keys and `nk_cm` can check a tag and cannot spend from it, which
   a payment channel needs (`channels.md`). Committing to both keys from
   genesis lets a later proof version authorize with SLH-DSA even if ML-DSA is broken, with no new keys or addresses
@@ -928,13 +928,15 @@ Built on protocol 15, with the Cryptographer's review of the design:
   before empties by moves, each alone. Change from the one before goes to the newest as a move. A move is from a
   pool before the newest (audit #108), so no payment escapes the three quarters of a block by moving. `wallet move` sends one note due alone, at a height drawn for it
   in the period under the wallet's `nk` from its nullifier and the newest pool's number (audit #113), and any note of an older pool at once; until it moves such a note is in no
-  balance. It re-notes the rewards due in its place when no note is due to move, when a full lot of 16 is due, or in
+  balance. A note made in the pool before, as a payment's change there is, has its height drawn over what is left of the
+  period it came in, after its own block, so it moves while it can still be spent; with less than an eighth of the
+  period left, in the period after. It re-notes the rewards due in its place when no note is due to move, when a full lot of 16 is due, or in
   the last eighth of their pool's period: after that a reward moves as it was minted, while a move can wait. A reward that matures after its pool was the newest is re-noted in that pool while it is the one before, its change kept there in common values and moved later as any note, and is not moved as it was minted meanwhile; no chain rule is needed for it. Unlike the second bullet below, a payment's notes stay in its pool, not the newest: a move would
   else show the payment's amount.
 
 A wallet that keeps no spend key while it runs (`wallet serve`) moves its due notes at its next payment, when the
 key is given, each alone and before the payment (the Planner, 2026-12-14). A key that can only move notes to the
-same owner, so moves could go in the background at the drawn heights, is on protocol 16's list: the address
+same owner, so moves could go in the background at the drawn heights, is on a later protocol's list: the address
 commits to it, and the circuit opens each move to the input's owner tag (not built, not measured).
 
 Not built: the hold, free or subsidised moves (a move pays the fee floor as any payment does), joining and
@@ -1210,6 +1212,11 @@ point). Provisional. What can be traced depends on where the fault was:
     coin's own ML-KEM links, so this layer does not rest on any elliptic curve. A node does not mine a
     transaction it holds on its first leg until it is told to all (2026-12-12): a block of its own carrying one
     no other node had would show where it entered. All numbers provisional.
+    A payment that spends no note and comes out of a wallet's packet ends its leg there, and that node tells all
+    (2026-12-16): the packet's path has hidden the wallet from it, and the relays sign a payment only once it is told.
+    A node that holds a transaction on its first leg and hears of it from another asks for it, checks the copy that
+    comes and then tells the others of it and serves it, all as one that did not hold it would. One whose leg comes
+    back to a node that holds it waits there as before: told to all at once, it would show who is on the leg.
   - **Tor, first piece built** (`--tor`, `link::proxied`): the node and the wallet make every link by a SOCKS5
     proxy, names handed to it unresolved, so onion peers work; such a node names no place of its own and
     keeps none for a peer.
@@ -1624,6 +1631,44 @@ point). Provisional. What can be traced depends on where the fault was:
   tells every other peer it holds it, or hands it on alone if it came on its first leg (Dandelion++, above), and drops a sender only for no stamp, a proof
   that does not check or a transparent signature that is not the owner's, since a late or doubled transaction
   is no fault.
+- Relay locks (protocol 16; `Message::Lock`, `crates/node/src/locks.rs`): the relays confirm a waiting public payment
+  in the seconds before a block does. A relay signs the first payment it sees of a coin, and no other of that coin
+  until its word has ended. A payment is locked once the relays that signed it hold more than two thirds of the coins
+  bonded (`peer::enough`), all registered relays counted, whether up or not. No block is refused for a lock: it tells
+  the one paid, and nodes and miners hold a locked payment over one that spends the same coin.
+  - The word: the relay's name, the height it was said at, and for each of up to 256 payments its ID and the coins it
+    spends, 1,024 coins in all, none named twice. The relay's lasting key signs the network, the height and the
+    payments, under a context of its own. The coins are in it so that two words of one relay for one coin show
+    themselves, without the payments. A node compares them with the payment it holds and drops a word that names others.
+  - What a relay signs: a payment in its mempool, its proof or signatures checked, each coin six blocks deep or made
+    by a payment that was itself locked, so that no coin leaves the chain with its block. Only spends of ordinary and
+    k-of-n addresses, whose validity cannot run out: not a swap's lock or a shared address, nor a transaction that
+    spends notes or registers a relay. Of those that wait it signs the best paying that fit two blocks, which bounds
+    what a flood of cheap payments costs. All it has seen since its last word goes in one, at most one a second.
+  - Kept before sent: the coins, the payment and the height are written to the file `locks` and synced before the
+    word is signed, so a restart cannot make a relay sign a second payment of a coin. If the write fails it signs
+    nothing. If the file cannot be read it relays as before and signs nothing for 294 blocks, counted from the height
+    at which its chain has caught up.
+  - A word holds for 288 blocks after its height, and is renewed for a payment that still waits at half of that. The
+    relay signs another payment of the coin only six blocks after the word has ended, for readers a few blocks
+    behind. So an old lock is gone before another can form, and no coin is held for good.
+  - On the first leg (Dandelion++, above) a payment is not signed: the word would show where it came in. The relay
+    where the first leg ends tells its peers, and signs once another relay's word has come, or after a time drawn
+    between 1.5 and 3 seconds.
+  - A node takes a word at a height at most six blocks ahead, of a registered relay whose notice it has had, 256 of
+    one relay a minute. It passes on those that are new to it and within two blocks of its own height, 75 a minute
+    for each relay. Two nodes that link send each other the words they hold, the newest 256. A node that has a relay's
+    notice for the first time asks for the words again. It asks for all and never for one payment's, which would show
+    whose payment it is. Only a word whose signature is not the relay's counts against the peer that brought it.
+  - A locked payment a node does not hold is asked for, and takes the place of those that spend its coins once it has
+    come and passed every check, never for the words alone. It makes way for a better-paying one when the pool is full,
+    after all that are not locked; the words still hold its coins, and it is taken again when sent again.
+  - A node that holds a payment on its first leg answers a word on it as one that does not: it passes the word on and
+    asks for the payment. Else a relay further along that leg could tell who holds it, by a word that names other coins.
+  - The wallet counts the words itself, against the bonds it reads from the chain, and shows a payment coming in by
+    how many relays signed it: confirmed by the relays above two thirds, arriving below. Neither is called final. A
+    lock stops a payer who sends two payments of one coin, not one who has a miner's help. With nearly all bonds under
+    one owner, it is that owner's word.
 - Releases are dual-signed.
 
 ## Wallets (most secure mode only)
@@ -1631,7 +1676,9 @@ point). Provisional. What can be traced depends on where the fault was:
 - All proving and scanning happen locally. No third-party provers or scanners.
 - Spending (built 2026-12-08): the wallet pays from notes it holds, sends what is left back to its own first
   address, and fills inputs and outputs with notes of value 0 up to the smallest standard shape. A filler input's
-  `rho` and `r` are random. It runs the statement in the open before it spends seconds on the proof. It keeps
+  `rho` and `r` are drawn under `nk` from the first thing the payment spends and the filler's place: made again from
+  the same notes, a payment shows the same nullifiers, so two of them side by side do not tell which were real. It
+  runs the statement in the open before it spends seconds on the proof. It keeps
   the path of each note it holds and brings it up to date as every commitment arrives (one sibling changes each
   time), so a path always leads to the newest root. It chooses the fewest notes, largest first, and pays the fee
   step of the shape they take. A payment carries a memo; transparent coins go in and transparent outputs come
@@ -1650,8 +1697,13 @@ point). Provisional. What can be traced depends on where the fault was:
   so it does not show when the wallet last read) if the node's chain is at most 160 blocks past it, so the root is
   still among the last 200 anchors when it is mined; it goes by the relays from the last run, or by a node on the
   same machine, never directly for want of a path. A refusal is shown and the payment is not made again on another
-  root by itself; every other payment reads the chain first (2026-12-15, provisional). The
-  notes of a payment it sent are left alone for 24 blocks, then count as unspent again if no block spent them.
+  root by itself. Every other payment is made at the chain's end: an open wallet reads the blocks since its last
+  reading, which one under way stops for, and a command reads from the saved view on (2026-12-15, provisional). The
+  notes of a payment it sent are left alone for as long as a block can take it: until it, or another that spends one
+  of them, is mined, or its anchor has been too old for 20 blocks (`state::ANCHORS` after that pool's root is
+  another), or its pool is too old for what it does. The transparent coins a payment in the open spends wait until a
+  block spends them. Till then the wallet sends the payment again, at waits that grow with its age. It writes a
+  payment down, synced to the disk, before it sends it.
   Through relays (protocol 5, 2026-12-12, provisional): the wallet keeps the relays' notices from its last run
   beside its store, and when the node it is told of is not on the same machine it links to one of those relays
   instead, takes its notices fresh (a relay's key for packets is new each time it starts) and draws two more. Each
@@ -1880,5 +1932,6 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-13 | The treasury's coin of block h is its own at block `max(h + MATURITY, 2h)`: all of it by year 8 (protocol 15) | The economics lane's independence rule, under the owner's delegation: the treasury cannot spend its four years' share at once, so no one buying its coins early can steer the work, and it vests no faster than it was paid |
 | 2026-12-14 | The relays' share beside the treasury is 6.9% of the subsidy in era 1 (`money::RELAYS`, 69 per mille; 3.1% before), so miners keep 86.2% to block 420,000; 10% after, unchanged (protocol 15) | The owner: "Whichever is recommended", the recommendation being 6.9% for scarcity; the live test network keeps 3.1% until protocol 15's reset |
 | 2026-12-14 | A fixed block 0 (the owner: "we need a genesis block"): its header is built from constants (`state::genesis`: `chain::GENESIS_TIME`, `GENESIS_PREV`, difficulty `START`, a coinbase that pays nothing) and its ID is `chain::GENESIS_ID`; a header at height 0 joins a chain only if its ID is that one, and every node's directory starts with it. On the main network `GENESIS_PREV` will hold the ID of a Monero block at the launch, in the ID because `aux` is not; until then it is zeros. Each public test network reset writes its own time and ID (the planner, provisional) | Without it anyone could mine a chain from block 0 in private before the launch, at difficulty 1 with times in the past, and bring it out with more work; and a launch or a reset waited on one node mining alone |
-| 2026-12-14 | Padding on by default: the network's padding machines ship turned on from release 11, and links at a steady rate from protocol 16; NLZ Router's and the node's defaults follow `docs/network.md` | The owner: "yes padding on by default" |
+| 2026-12-14 | Padding on by default: the network's padding machines ship turned on from release 11, and links at a steady rate from a later protocol; NLZ Router's and the node's defaults follow `docs/network.md` | The owner: "yes padding on by default" |
 | 2026-12-14 | A tail: from block 2,940,000 (year 28), where the halving first falls below it, the subsidy is 0.3 coins a block for ever, half to the relays' pool and half to the miner (`money::TAIL`, `TAILS`); 20,835,912.5 coins before it, 21 million at block 3,486,959. It replaces the cap of 2026-12-13 for the main network's first block; the test networks never reach it | The owner: "not having it is a bad idea": under a cap the relays' pay and the miners' subsidy both go to zero, and users never pay for privacy |
+| 2026-12-16 | Relay locks, first stage (protocol 16): relays sign the first public payment they see of a coin; signed for more than two thirds of the coins bonded, it is locked and held over a rival; no block is refused | The owner: public payments confirmed by the relays in seconds, as Dash has them, in place of payment channels |

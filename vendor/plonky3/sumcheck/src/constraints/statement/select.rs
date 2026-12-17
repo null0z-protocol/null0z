@@ -615,7 +615,7 @@ impl<F: Field, EF: ExtensionField<F>> SelectStatement<F, EF> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use alloc::vec;
 

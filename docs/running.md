@@ -28,10 +28,10 @@ key's words signs with `wallet release-sign <release number> node wallet < relea
 key's public text. A build with no release key for its network (the main network today, the 5-second test
 network always) refuses every check.
 
-`release\make.cmd` makes the public test network's release for Windows under `target\release-public`: the three
-programs, `Null0z.cmd` (one click, nothing to build: it runs `start data 18445`), the file `peers` naming the
+`release\make.cmd` makes the public test network's release for Windows under `target\release-public`: the app
+(`null0z-apps` at the commit `release\app` names), the four programs, `Console.cmd` (one click, nothing to build: it runs `start data 18445`), the file `peers` naming the
 nodes to join first (`release\peers`, one a line, each as `<address>=<name>`) and a note, as a folder and a zip.
-Sign the three programs in the folder before the zip is given out.
+Sign every file in the folder before the zip is given out.
 
 `release/chain` names the public test network's current chain, one line. It changes each time the network
 starts again from nothing, so a machine that updates itself from the source knows to set its old chain aside
@@ -70,7 +70,7 @@ are shown: the passphrase only opens this file, and the words alone recover the 
 the same things by hand.
 
 One role alone: `tools\start.cmd wallet`, `miner` or `node` (in a released folder, `Wallet.cmd`, `Miner.cmd`
-and `Node.cmd` beside `Null0z.cmd`). `wallet` runs no node and mines nothing: it reads the chain from the first
+and `Node.cmd` beside `Console.cmd`). `wallet` runs no node and mines nothing: it reads the chain from the first
 node in `data\peers`, through three relays from its second run on. `miner` runs the node mining in its own window,
 with no wallet menu, to this computer's wallet or, if it has none, to an address pasted the first time (on the
 wallet, `a`). `node` runs a node that does not mine, a relay if the file `data\relay` holds the place others
@@ -257,7 +257,7 @@ wallet unshield my.store <node> /home/null0z/chain/relay.address 1.001 < my.word
 Once the address holds the period's bond (`money::BOND`, 1 NLZ on the public test network) and a fee, and no bond
 for the relay's name is live, the node posts a bond of the whole balance less the fee, for `money::TERM` blocks,
 owned by the relay's own key. Once that block is mined the relay says so to the network by itself, within ten
-seconds. About 20 blocks before the term ends it renews the bond into a new term, so the relay stands without a
+seconds. About 48 blocks before the term ends it renews the bond into a new term, so the relay stands without a
 gap. The bond pays no fee for its channels: whoever asks for a channel pays it (`relay-want`).
 `wallet relays my.store <node>` lists every relay registered once: its bond, how much of it is out in its
 channels, which wallet's it is, and where it passes payments. The bond is all a relay puts up: it splits each

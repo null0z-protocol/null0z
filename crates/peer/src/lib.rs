@@ -18,7 +18,8 @@ use forks::{Forks, Refused};
 use hash::Digest;
 use state::Block;
 use state::Report;
-use std::collections::VecDeque;
+use std::borrow::Borrow;
+use std::collections::{HashSet, VecDeque};
 use std::io::ErrorKind;
 use std::net::{Ipv6Addr, SocketAddr};
 use tx::{Proved, Tx};
@@ -69,8 +70,10 @@ const NODE: usize = coinbase::wrong::PLACE;
 /// with salted leaves; difficulty by ASERT from the first block; a new chain. 15: rewards in the open if a miner
 /// asks; the relays' pool, set aside every block; a block's own work over an 80-byte blob, the nonce at byte 39;
 /// the bond's term of half a year, its term weight, pay held a quarter, raising and renewal; forfeit for proved
-/// wrongs; a new chain.
-pub const PROTOCOL: u32 = 15;
+/// wrongs; a new chain. 16: relays sign the public payments they see (`Message::Lock`); the same chain.
+pub const PROTOCOL: u32 = 16;
+/// The first protocol whose nodes read a relay's word on a payment.
+pub const LOCKS: u32 = 16;
 /// The first protocol whose nodes read padded messages.
 pub const PADS: u32 = 3;
 /// The first protocol whose nodes read a link's new keys.
@@ -87,6 +90,11 @@ pub const PAY: &[u8] = b"null0z-pay";
 pub const AM_KEY: usize = 2592;
 /// Bytes of its signature.
 pub const AM_SIGNATURE: usize = 4627;
+
+/// The most payments one relay's word names, and the most coins they may spend together.
+pub const PAID: usize = 256;
+/// See [`PAID`].
+pub const COINS: usize = 1_024;
 
 /// The most notices one `Relays` holds.
 pub const RELAYS: usize = 64;
@@ -174,6 +182,90 @@ impl Notice {
     }
 }
 
+/// Blocks a relay's word holds for after the height it names: a day.
+pub const ENDS: u64 = 288;
+/// Blocks the height a word names may be ahead of its reader's.
+pub const AHEAD: u64 = 6;
+
+/// A transparent output: the transaction that made it and its place there.
+pub type Coin = (Digest, u32);
+/// A payment as relays sign it: its ID and the transparent outputs it spends, in its order.
+pub type Payment = (Digest, Vec<Coin>);
+
+/// A relay's word that each of these payments is the first it saw of the coins it spends (spec: "Network", relay
+/// locks). It names no key: who reads it has the relay's from its [`Notice`].
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub struct Lock {
+    /// The relay's name.
+    pub relay: [u8; 32],
+    /// The height of the chain it was said at: it holds for a day of blocks from there.
+    pub height: u64,
+    /// The payments: at least one and at most [`PAID`], spending at most [`COINS`] coins together, none of either
+    /// twice.
+    pub payments: Vec<Payment>,
+    /// The relay's lasting key's signature over [`Lock::signed`].
+    pub signature: Box<[u8; AM_SIGNATURE]>,
+}
+
+impl Lock {
+    /// What the lasting key signs: the height and the payments with their coins, and the network.
+    #[must_use]
+    pub fn signed(&self) -> Digest {
+        hash::hash(hash::Tag::Lock, &[tx::NETWORK, &self.height.to_le_bytes(), &self.listed()])
+    }
+
+    /// Whether the word holds at the height `now`. One from a height far ahead is no honest relay's.
+    #[must_use]
+    pub fn holds(&self, now: u64) -> bool {
+        self.height.saturating_add(ENDS) > now && self.height <= now.saturating_add(AHEAD)
+    }
+
+    fn listed(&self) -> Vec<u8> {
+        let coin = |(tx, index): &Coin| [&tx[..], &index.to_le_bytes()].concat();
+        let one = |(tx, coins): &Payment| {
+            let count = u16::try_from(coins.len()).unwrap_or(u16::MAX).to_le_bytes();
+            [&tx[..], &count, &coins.iter().flat_map(coin).collect::<Vec<_>>()].concat()
+        };
+        self.payments.iter().flat_map(one).collect()
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        [&self.relay[..], &self.signature[..], &self.height.to_le_bytes(), &self.listed()].concat()
+    }
+
+    fn decode(mut b: &[u8]) -> Option<Lock> {
+        let b = &mut b;
+        let (relay, signature, height) = (*tx::take(b)?, Box::new(*tx::take(b)?), u64::from_le_bytes(*tx::take(b)?));
+        let (mut payments, mut spent) = (vec![], 0);
+        let (mut paid, mut seen) = (HashSet::new(), HashSet::new());
+        while !b.is_empty() {
+            let (tx, count) = (*tx::take(b)?, usize::from(u16::from_le_bytes(*tx::take(b)?)));
+            spent += count;
+            if count == 0 || spent > COINS || payments.len() == PAID || !paid.insert(tx) {
+                return None;
+            }
+            let coins = (0..count).map(|_| Some((*tx::take(b)?, u32::from_le_bytes(*tx::take(b)?))));
+            let coins: Vec<Coin> = coins.collect::<Option<_>>()?;
+            if !coins.iter().all(|coin| seen.insert(*coin)) {
+                return None;
+            }
+            payments.push((tx, coins));
+        }
+        (!payments.is_empty()).then_some(Lock { relay, height, payments, signature })
+    }
+}
+
+/// Whether the words `by` lock a payment: their relays hold more than two thirds of the coins `bonded`, each relay
+/// with what it counts (`State::bonded`). Nodes and wallets count alike, by this.
+#[must_use]
+pub fn enough<L: Borrow<Lock>>(by: &[L], bonded: &[([u8; 32], u64)]) -> bool {
+    let coins = |said: bool| -> u128 {
+        let counts = |name: &[u8; 32]| !said || by.iter().any(|word| word.borrow().relay == *name);
+        bonded.iter().filter(|(name, _)| counts(name)).map(|(_, coins)| u128::from(*coins)).sum()
+    };
+    3 * coins(true) > 2 * coins(false)
+}
+
 /// A message between two nodes.
 pub enum Message {
     /// Asks for the headers of the receiver's active chain after the first of these blocks that is on it, or from
@@ -242,6 +334,12 @@ pub enum Message {
     Am(Box<[u8; AM_KEY]>, Box<[u8; AM_SIGNATURE]>, u32),
     /// A registered relay's notice, passed from node to node: a node that takes one new tells its peers.
     Relay(Box<Notice>),
+    /// A relay's word on waiting public payments, passed from node to node: said only to a peer of [`LOCKS`] or
+    /// later.
+    Lock(Box<Lock>),
+    /// Asks such a peer for the words it holds on payments that wait: all of them, for a word on one payment asked
+    /// for would show who waits for it.
+    GetLocks,
     /// Asks for the notices of the relays registered now, which a wallet draws its paths from.
     GetRelays,
     /// The answer: at most `RELAYS` notices.
@@ -316,6 +414,8 @@ impl Message {
             Message::GetRoutes => (16, vec![]),
             Message::Am(key, signature, protocol) => (22, [&key[..], &signature[..], &protocol.to_le_bytes()].concat()),
             Message::Relay(notice) => (23, notice.encode()),
+            Message::Lock(lock) => (34, lock.encode()),
+            Message::GetLocks => (35, vec![]),
             Message::GetRelays => (24, vec![]),
             Message::Relays(notices) => (25, notices.iter().flat_map(Notice::encode).collect()),
             Message::Routes(hops) => (17, hops.iter().flat_map(hop).collect()),
@@ -428,21 +528,11 @@ impl Message {
                     .then(|| Message::Back(u64::from_le_bytes(*id), n, chunk.to_vec()))?
             }
             28 => Message::Report(Box::new(Report::decode(body)?)),
+            35 if body.is_empty() => Message::GetLocks,
+            34 => Message::Lock(Box::new(Lock::decode(body)?)),
             #[cfg(feature = "circuits")]
             29 => Message::Cell(Box::new(body.try_into().ok()?)),
-            19 => {
-                let (mut rest, mut ways) = (body, vec![]);
-                while let Some((&count, after)) = rest.split_first() {
-                    let (way, after) = after.split_at_checked(usize::from(count) * HOP)?;
-                    ways.push(hops(way));
-                    rest = after;
-                }
-                let fits = |way: &Vec<route::Hop>| (1..=ROUTES).contains(&way.len());
-                if ways.len() > WAYS || !ways.iter().all(fits) {
-                    return None;
-                }
-                Message::Paths(ways)
-            }
+            19 => Message::Paths(paths(body)?),
             _ => return None,
         })
     }
@@ -463,6 +553,17 @@ const HOP: usize = 32 + route::KEY;
 /// A node on a path as wire bytes.
 fn hop((name, key): &route::Hop) -> Vec<u8> {
     [&name[..], key].concat()
+}
+
+/// The ways of a `Paths`, each a count and as many hops, or `None` past the limits.
+fn paths(mut rest: &[u8]) -> Option<Vec<Vec<route::Hop>>> {
+    let mut ways = vec![];
+    while let Some((&count, after)) = rest.split_first() {
+        let (way, after) = after.split_at_checked(usize::from(count) * HOP)?;
+        ways.push(hops(way));
+        rest = after;
+    }
+    (ways.len() <= WAYS && ways.iter().all(|way| (1..=ROUTES).contains(&way.len()))).then_some(ways)
 }
 
 /// The nodes on a path from wire bytes, whole `HOP`s.
@@ -952,6 +1053,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_payment_is_locked_by_more_than_two_thirds_of_the_coins_bonded() {
+        let by = |relays: &[u8]| -> Vec<Lock> {
+            let word = |relay: &u8| {
+                let signature = Box::new([0; AM_SIGNATURE]);
+                Lock { relay: [*relay; 32], height: 5, payments: vec![([1; 64], vec![([7; 64], 0)])], signature }
+            };
+            relays.iter().map(word).collect()
+        };
+        let even = [1, 2, 3, 4].map(|relay| ([relay; 32], 10));
+        assert!(enough(&by(&[1, 2, 3]), &even) && !enough(&by(&[1, 2]), &even));
+        assert!(!enough(&by(&[1, 2]), &even[..3]), "two thirds and no more");
+        let uneven = [([1; 32], 90), ([2; 32], 10), ([3; 32], 10), ([4; 32], 10)];
+        assert!(enough(&by(&[1]), &uneven) && !enough(&by(&[2, 3, 4]), &uneven), "by coins, not by relays");
+        assert!(!enough(&by(&[9]), &even) && !enough::<Lock>(&[], &[]), "one not registered, and none registered");
+    }
+
+    #[test]
+    fn a_relay_s_word_names_no_payment_and_no_coin_twice_and_holds_its_bounds() {
+        let coin = |n: u32| ([7; 64], n);
+        let word = |payments: Vec<Payment>| {
+            let lock = Lock { relay: [1; 32], height: 8, payments, signature: Box::new([4; AM_SIGNATURE]) };
+            Lock::decode(&lock.encode())
+        };
+        let id = |n: u32| -> Digest { std::array::from_fn(|i| n.to_le_bytes()[i % 4]) };
+        let count = |n: usize| u32::try_from(n).unwrap();
+        assert!(word(vec![([1; 64], vec![coin(0), coin(1)]), ([2; 64], vec![coin(2)])]).is_some());
+        assert!(word(vec![]).is_none() && word(vec![([1; 64], vec![])]).is_none(), "nothing named");
+        assert!(word(vec![([1; 64], vec![coin(0)]), ([1; 64], vec![coin(1)])]).is_none(), "a payment twice");
+        assert!(word(vec![([1; 64], vec![coin(0), coin(0)])]).is_none(), "a coin twice in one");
+        assert!(word(vec![([1; 64], vec![coin(0)]), ([2; 64], vec![coin(0)])]).is_none(), "a coin twice in two");
+        let many = |n: usize| (0..count(n)).map(|n| (id(n), vec![coin(n)])).collect::<Vec<_>>();
+        assert!(word(many(PAID)).is_some() && word(many(PAID + 1)).is_none());
+        let coins = |n: usize| vec![([1; 64], (0..count(n)).map(coin).collect())];
+        assert!(word(coins(COINS)).is_some() && word(coins(COINS + 1)).is_none());
+    }
+
+    #[test]
     fn a_node_says_its_protocol_and_one_from_before_says_none() {
         let am = Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE]), 7).encode();
         assert!(matches!(Message::decode(&am), Some(Message::Am(_, _, 7))));
@@ -1309,6 +1447,13 @@ mod tests {
             Message::Paths(vec![vec![([1; 32], [6; route::KEY])], vec![([2; 32], [7; route::KEY]); 2]]),
             Message::Ask(9, vec![1; route::SIZES[0]]),
             Message::Back(9, 3, vec![2; route::CHUNK]),
+            Message::GetLocks,
+            Message::Lock(Box::new(Lock {
+                relay: [1; 32],
+                height: 8,
+                payments: vec![(id, vec![([2; 64], 3), ([4; 64], 5)]), ([6; 64], vec![([7; 64], 0)])],
+                signature: Box::new([4; AM_SIGNATURE]),
+            })),
             Message::Report(Box::new(Report {
                 key: Box::new([3; AM_KEY]),
                 stretch: 4,

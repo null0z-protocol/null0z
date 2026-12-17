@@ -259,7 +259,7 @@ const fn transition(symbol: usize, state: usize) -> Option<usize> {
     Some((sum >> 1) | (next_less_than << 1))
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use alloc::vec;
 

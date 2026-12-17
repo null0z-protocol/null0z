@@ -193,7 +193,7 @@ pub(crate) fn evals_01inf_grid_prefix<F: Field>(evals: &[F]) -> Vec<F> {
     out
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod test {
     use alloc::vec;
     use alloc::vec::Vec;

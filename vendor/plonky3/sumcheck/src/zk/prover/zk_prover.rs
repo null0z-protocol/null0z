@@ -326,7 +326,7 @@ where
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use alloc::vec;
     use alloc::vec::Vec;

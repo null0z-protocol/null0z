@@ -393,6 +393,12 @@ impl State {
         self.registered().into_iter().map(|((at, name, ..), _)| (at, name))
     }
 
+    /// Every relay registered now, once each, with the coins it counts: what its word on a payment weighs.
+    #[must_use]
+    pub fn bonded(&self) -> Vec<([u8; 32], u64)> {
+        self.registered().into_iter().map(|((_, name, ..), coins)| (name, coins)).collect()
+    }
+
     /// Every relay registered now, once each, with the height it has been registered since without a break
     /// (`coinbase::Checks::since`). A services' directory ring takes relays registered two periods before the
     /// period, so no name is ground for a place on it once its seed is known (`docs/network.md` section 9, audit

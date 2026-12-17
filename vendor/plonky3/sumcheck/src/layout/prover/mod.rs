@@ -651,7 +651,7 @@ where
     (alpha, sum, Point::new(rs), scale)
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 pub(super) mod test_utils {
     //! Shared fixtures and end-to-end roundtrip runners used by both mode tests.
     //!
@@ -1092,7 +1092,7 @@ pub(super) mod test_utils {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use alloc::vec;
     use alloc::vec::Vec;

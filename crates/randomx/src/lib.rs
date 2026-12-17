@@ -7,6 +7,7 @@ use std::cell::RefCell;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
+use std::time::Instant;
 
 /// The flags the reference library picks for this machine, by name: `JIT` (programs compiled to machine code, about
 /// ten times the interpreter's speed), `HARD_AES` and the Argon2 instructions where the processor has them. Said in
@@ -82,13 +83,18 @@ impl<'a> Fast<'a> {
     }
 }
 
-/// How long a machine of [`work_on`] past the first is kept unasked.
+/// How long a machine of [`work_on`] is kept unasked; the first thread keeps the one it used last for good.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
+/// Machines the first thread of [`work_on`] keeps at once.
+const KEPT: usize = 2;
+
 /// RandomX as a function of key and header bytes. A machine cannot move between threads, so one thread owns
-/// them and is asked: it keeps the machine of the key last used, so the program holds 256 MB and no more. Making
-/// one takes about a second, which is paid when the key changes, every `chain::EPOCH` blocks, and each time blocks
-/// under the old key and the new are checked in turn, which only chains that part at that change ask for.
+/// them and is asked: it keeps the machines of the two keys last used, 256 MB each, and lets one go that was not
+/// asked for `IDLE`, but the one used last. Two, because a chain that is merge mined in part is read under two keys
+/// in turn, its own and Monero's: on the public test network the key changed at 917 of 2,000 blocks, and making a
+/// machine takes half a second where a hash takes 30 ms. So a program holds 512 MB while it reads and 256 MB once
+/// blocks come a minute apart.
 ///
 /// # Panics
 /// If the memory cannot be had.
@@ -96,9 +102,9 @@ pub fn work() -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
     work_on(1)
 }
 
-/// [`work`] on `threads` threads, at least one, each with a machine of its own, which callers on as many threads
-/// are answered by at once. The first keeps its machine; another lets its go after `IDLE` unasked, so the memory a
-/// batch of headers took, 256 MB a thread, is given back once it is checked.
+/// [`work`] on `threads` threads, at least one, which callers on as many threads are answered by at once. The
+/// first is [`work`]'s; each other keeps one machine and lets it go after `IDLE` unasked, so the memory a batch of
+/// headers took, 256 MB a thread and 256 MB more, is given back once it is checked.
 ///
 /// # Panics
 /// If the memory cannot be had.
@@ -108,25 +114,30 @@ pub fn work_on(threads: usize) -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
     for first in (0..threads.max(1)).map(|at| at == 0) {
         let asked = std::sync::Arc::clone(&asked);
         thread::spawn(move || {
-            let mut machine: Option<([u8; 32], RandomX)> = None;
+            // The machines kept, the one used last first, each with when it was last asked.
+            let mut machines: Vec<([u8; 32], RandomX, Instant)> = Vec::new();
             loop {
                 let next = asked.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(IDLE);
+                let mut place = 0;
+                machines.retain(|(.., last)| {
+                    place += 1;
+                    (first && place == 1) || last.elapsed() < IDLE
+                });
                 let (key, bytes, answer) = match next {
                     Ok(next) => next,
-                    Err(mpsc::RecvTimeoutError::Timeout) if !first => {
-                        drop(machine.take());
-                        continue;
-                    }
                     Err(mpsc::RecvTimeoutError::Timeout) => continue,
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 };
-                if machine.as_ref().is_none_or(|(of, _)| *of != key) {
-                    // The old one is let go first: the two are never held at once.
-                    drop(machine.take());
-                    machine = Some((key, RandomX::new(&key).expect("RandomX needs 256 MB of memory")));
+                if let Some(at) = machines.iter().position(|(of, ..)| *of == key) {
+                    machines.swap(0, at);
+                } else {
+                    // The oldest is let go first: a thread never holds one more than it keeps.
+                    machines.truncate(if first { KEPT - 1 } else { 0 });
+                    let machine = RandomX::new(&key).expect("RandomX needs 256 MB of memory");
+                    machines.insert(0, (key, machine, Instant::now()));
                 }
-                let hash = machine.as_ref().and_then(|(_, machine)| machine.hash(&bytes));
-                let _ = answer.send(hash.expect("header bytes are never empty"));
+                machines[0].2 = Instant::now();
+                let _ = answer.send(machines[0].1.hash(&bytes).expect("header bytes are never empty"));
             }
         });
     }
@@ -230,6 +241,32 @@ mod tests {
             total as f64 / 20.0,
             total as f64 / 20.0 / threads as f64
         );
+    }
+
+    #[test]
+    fn two_keys_in_turn_each_give_their_own_hash() {
+        let (work, keys) = (work(), [[1u8; 32], [2; 32], [3; 32]]);
+        let own = keys.map(|key| RandomX::new(&key).unwrap().hash(b"header").unwrap());
+        for at in [0, 1, 0, 1, 2, 1, 0] {
+            assert_eq!(work(&keys[at], b"header"), own[at]);
+        }
+    }
+
+    #[test]
+    #[ignore = "prints times: cargo test -p randomx -- --ignored --nocapture a_key_in_turn"]
+    fn a_key_in_turn_costs_this() {
+        let start = std::time::Instant::now();
+        let machine = RandomX::new(&[4; 32]).unwrap();
+        let made = start.elapsed();
+        let start = std::time::Instant::now();
+        (0..100u8).for_each(|n| assert!(machine.hash(&[n; 80]).is_some()));
+        let hash = start.elapsed() / 100;
+        let work = work();
+        let mut last = [work(&[5; 32], b"warm"), work(&[6; 32], b"warm")];
+        let start = std::time::Instant::now();
+        (0..100u8).for_each(|n| last[usize::from(n % 2)] = work(&[5 + n % 2; 32], &[n; 80]));
+        eprintln!("LIGHT a machine {made:?}, a hash {hash:?}, a hash with the key in turn {:?}", start.elapsed() / 100);
+        assert_ne!(last[0], last[1]);
     }
 
     #[test]

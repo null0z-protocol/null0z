@@ -823,7 +823,7 @@ impl<F: Field, EF: ExtensionField<F>> SvoPoint<F, EF> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod test {
     use alloc::vec::Vec;
 

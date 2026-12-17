@@ -2307,6 +2307,7 @@ mod tests {
         check::<BinaryField128>();
         check::<BinaryField16>();
         check::<p3_binary_field::Poly192>();
+        #[cfg(feature = "prime-field-tests")]
         check::<p3_baby_bear::BabyBear>();
     }
 

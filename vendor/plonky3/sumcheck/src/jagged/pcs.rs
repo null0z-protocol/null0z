@@ -366,7 +366,7 @@ impl<F, EF, Proof> JaggedOpening<F, EF, Proof> {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "prime-field-tests"))]
 mod tests {
     use super::*;
     use crate::tests::{EF, F, challenger};

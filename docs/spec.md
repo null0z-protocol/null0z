@@ -1262,11 +1262,10 @@ point). Provisional. What can be traced depends on where the fault was:
       network) `coinbase::relay_pay` pays each relay registered as the block comes what it earned by the checks
       below of its pay, as a transparent coin that no transaction made, as the treasury's is. Since protocol 15
       relay `j`, of weight `w` (its term's, 1 to 2,
-      `coinbase::weight`) and bond `b`, is paid the largest of: the launch year's taper `A w b / Σ w b`, `A` the
-      period's inflow less a 52nd for each period gone (`money::taper`); approved, `Y w min(b, B) k`, with `Y` 0.07%
+      `coinbase::weight`) and bond `b`, is paid the larger of: approved, `Y w min(b, B) k`, with `Y` 0.07%
       a period (`money::YIELD`), `B` the period's bond and `k` scaling the total down to the payout `ρ Q`; and own,
       `min(ρ Q / max(n, T_n), Y w b)`, `T_n` 600 through the launch year and rising to 6,000 over six years after it
-      (`money::relays_least`). A period pays at most `A + 2 ρ Q`, and after the launch year no coin bonded earns more
+      (`money::relays_least`). A period pays at most `2 ρ Q`, and no coin bonded earns more
       than `Y w`, 7.3% a year at the weight's cap. The bond `B` (`state::State::bond`) is paused at a fifth of the
       supply over 6,000 relays, one coin at least, through the 52 periods of the launch year, then set each period
       by the controller (`money::bond_step`): up `1 + (r − T)/(8T)` to 9/8, down to 15/16 at `T/2` and 7/8 at `T/4`,

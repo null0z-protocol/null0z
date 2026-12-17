@@ -28,7 +28,7 @@ use std::iter::{once, repeat};
 use std::net::TcpStream;
 use std::ops::Range;
 use std::path::Path;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tree::{DEPTH, Tree};
 use tx::{TInput, TOutput, Tx, take};
 use zeroize::Zeroizing;
@@ -60,6 +60,9 @@ pub const PENDING: u64 = 24;
 /// Blocks before the end of what a node gave at which the view is saved: a chain that changes its last blocks
 /// leaves the saved view good. Provisional.
 pub const SETTLED: usize = 20;
+/// Blocks between the views a long reading hands over as it goes ([`Node::part`]), a multiple of `STEP`: a
+/// reading that is stopped, by a lock or with the program, goes on from the last of them. Provisional.
+pub const PART: u64 = 5 * STEP;
 /// The view is saved only at a block whose height is a multiple of this, so the root a payment made before the
 /// chain is read names is one of few every wallet shares, and tells nothing of when the wallet last read.
 pub const STEP: u64 = 60;
@@ -722,12 +725,35 @@ impl Ledger {
         self.movable().filter(|(coin, _)| self.due_at(coin) <= self.end.height).collect()
     }
 
-    /// The height from which the notes a payment cannot spend, of pools older than the one before, are all due to
-    /// move, `None` with none: what a person waiting to spend them is told.
+    /// The height the last of the notes a payment cannot spend, of pools older than the one before, can move at,
+    /// `None` with none: what a person waiting to spend them is told. Notes move one a block, in the order they come
+    /// due, those of the pool before among them, so the time holds while the wallet stays open to move them.
     #[must_use]
     pub fn moved_by(&self) -> Option<u64> {
-        let older = self.movable().filter(|(coin, _)| coin.pool + 1 < self.newest());
-        older.map(|(coin, _)| self.due_at(coin)).max()
+        let older = |coin: &Owned| coin.pool + 1 < self.newest();
+        let mut queue: Vec<(u64, bool)> =
+            self.movable().map(|(coin, _)| (self.due_at(coin).max(self.end.height), older(coin))).collect();
+        queue.sort_by_key(|(at, _)| *at);
+        let mut free = 0;
+        let moves = queue.into_iter().map(|(at, older)| {
+            let at = at.max(free);
+            free = at + 1;
+            older.then_some(at)
+        });
+        moves.flatten().last()
+    }
+
+    /// Takes into this ledger what `kept`, the wallet's store as a payment just left it, has sent that this one does
+    /// not list yet, so the payment shows before the chain is followed again.
+    pub fn sent_since(&mut self, kept: &Ledger) {
+        let height = self.end.height;
+        let sent =
+            kept.sent.iter().filter(|(nf, at)| at + PENDING > height && self.sent.iter().all(|(of, _)| of != nf));
+        let sent: Vec<_> = sent.copied().collect();
+        self.sent.extend(sent);
+        let known = |paid: &Paid| self.paid.iter().any(|of| (of.nullifier, of.owner) == (paid.nullifier, paid.owner));
+        let paid: Vec<Paid> = kept.paid.iter().filter(|paid| paid.mined.is_none() && !known(paid)).cloned().collect();
+        self.paid.extend(paid);
     }
 
     /// The height from which `coin` is due to move (`Ledger::due`): its drawn height in the period after its
@@ -1362,7 +1388,16 @@ pub struct Node<S> {
     pub checkpoint: Option<Checkpoint>,
     /// The last height `follow` takes, if not the node's last: for `wallet checkpoint`.
     pub until: Option<u64>,
+    /// Handed the view to save every `PART` blocks of a reading, while the answer it is read from goes `SETTLED`
+    /// blocks past it: a reading that does not end leaves what it took.
+    pub part: Option<Keep>,
+    /// The work a view must pass to be handed to `part`: that of the view the store holds, or of a chain another
+    /// node gave, so a node on a chain with less work leaves the store as it is.
+    pub floor: u128,
 }
+
+/// What a reading hands a view to, to be saved: [`Node::part`].
+pub type Keep = Box<dyn Fn(&[u8]) + Send>;
 
 /// A block's height, its ID, what the chain had shown of Monero by it and the hash of the state after it:
 /// `chain::CHECKPOINT`.
@@ -1384,6 +1419,12 @@ pub fn birthday_file(store: &Path) -> std::path::PathBuf {
 #[must_use]
 pub fn birthday(store: &Path) -> Option<u64> {
     std::fs::read_to_string(birthday_file(store)).ok()?.trim().parse().ok()
+}
+
+/// The time now, in seconds since 1970: the clock a chain is followed by.
+#[must_use]
+pub fn clock() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 /// The birthday a wallet made now has: the release's checkpoint height, as no wallet this program makes was paid
@@ -1438,6 +1479,8 @@ impl<S: Read + Write> Node<S> {
             reached: None,
             checkpoint: chain::CHECKPOINT,
             until: None,
+            part: None,
+            floor: 0,
         })
     }
 
@@ -1459,8 +1502,10 @@ impl<S: Read + Write> Node<S> {
     }
 
     /// Brings `ledger` up to the node's chain, block by block from the last it took, each checked by
-    /// [`Ledger::add`] with `now` and `work`. Returns the view to save, if it took enough blocks for one: the
-    /// ledger as it was `SETTLED` blocks before the end of what the node gave last.
+    /// [`Ledger::add`] with `work` and `now`, the clock, read for each answer of headers: the first may take longer
+    /// to check than a block may be ahead of the clock, and the next holds blocks mined meanwhile. Returns the view
+    /// to save, if it took enough blocks for one: the ledger as it was `SETTLED` blocks before the end of what the
+    /// node gave last.
     ///
     /// # Errors
     /// `WouldBlock` if the node's chain does not hold the ledger's last block and is shorter than the ledger's:
@@ -1470,11 +1515,11 @@ impl<S: Read + Write> Node<S> {
     pub fn follow(
         &mut self,
         ledger: &mut Ledger,
-        now: u64,
+        now: impl Fn() -> u64,
         work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
     ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
         if let Some(checkpoint) = self.checkpoint.filter(|(height, ..)| ledger.end.height <= *height) {
-            self.bare(ledger, now, checkpoint)?;
+            self.bare(ledger, now(), checkpoint)?;
         }
         if ledger.end.height > 0 && self.behind_it(ledger)? {
             return Err(io::Error::new(ErrorKind::WouldBlock, "the node is behind this wallet's view of the chain"));
@@ -1484,7 +1529,7 @@ impl<S: Read + Write> Node<S> {
             let Some(Message::Headers(headers)) = self.fetch(&[Message::GetHeaders(vec![ledger.end.id])])?.pop() else {
                 return Err(ErrorKind::InvalidData.into());
             };
-            settled = self.bodies(ledger, &headers, now, Some(&work))?.or(settled);
+            settled = self.bodies(ledger, &headers, now(), Some(&work))?.or(settled);
             if !peer::full(&headers) || self.until.is_some_and(|until| ledger.end.height > until) {
                 return Ok(settled);
             }
@@ -1587,6 +1632,12 @@ impl<S: Read + Write> Node<S> {
                 }
                 if kept.is_some_and(|kept| headers[at].height == kept + 1) {
                     settled = Some(ledger.encode());
+                } else if let Some(part) = self.part.as_ref().filter(|_| {
+                    let under = headers[at].height.saturating_sub(1);
+                    let above = ledger.end.total > self.floor;
+                    above && under > 0 && under.is_multiple_of(PART) && kept.is_some_and(|kept| under < kept)
+                }) {
+                    part(&ledger.encode());
                 }
                 // The body comes without the header's `aux`, which the header brought and the ID leaves out.
                 let Message::Light(mut block) = answer else { return Err(ErrorKind::InvalidData.into()) };
@@ -3032,9 +3083,12 @@ mod tests {
         // Paid from pool 0 while pool 1 is the newest: its note stays in pool 0, made in period 1.
         let mut ledger = Ledger::new(Viewer::new(&SEED, 1));
         let note = Note { value: 1_000_000, rho: [3; 64], memo: [0; MEMO], lock: None };
-        let (r, nullifier, height) = (Zeroizing::new([0; 64]), [3; 64], money::PERIOD + 5);
-        let coin = Owned { pool: 0, position: 0, height, address: 0, owner: [0; 64], note, r, nullifier };
-        ledger.notes = vec![(coin, [[0; 64]; DEPTH])];
+        let coin = |n: u8| {
+            let (note, r, height) = (note.clone(), Zeroizing::new([0; 64]), money::PERIOD + 5);
+            let nullifier = [n; 64];
+            (Owned { pool: 0, position: 0, height, address: 0, owner: [0; 64], note, r, nullifier }, [[0; 64]; DEPTH])
+        };
+        ledger.notes = vec![coin(3)];
         for at in money::PERIOD..2 * money::PERIOD {
             ledger.end.height = at;
             assert!(ledger.due().is_empty() && ledger.moved_by().is_none(), "never due in the period it came in");
@@ -3044,9 +3098,33 @@ mod tests {
         assert!((2 * money::PERIOD..3 * money::PERIOD).contains(&by), "drawn in the period after");
         ledger.end.height = by;
         assert_eq!(ledger.due().len(), 1);
+        // Two more of older pools, all due at once: one moves a block, and the last is told.
+        ledger.end.height = 4 * money::PERIOD;
+        assert_eq!(ledger.moved_by(), Some(4 * money::PERIOD));
+        ledger.notes.extend([coin(4), coin(5)]);
+        assert_eq!(ledger.moved_by(), Some(4 * money::PERIOD + 2));
+        ledger.notes.truncate(1);
+        ledger.end.height = by;
         if by > 2 * money::PERIOD {
             ledger.end.height = by - 1;
             assert!(ledger.due().is_empty());
+        }
+    }
+
+    #[test]
+    fn a_payment_the_store_lists_and_the_view_does_not_is_taken_in_once() {
+        let paid = |n: u8, mined| Paid { mined, ..Paid::sent([n; 64], [n; 64], (10, 1, 99), [0; MEMO]) };
+        let (mut view, mut kept) = (Ledger::new(Viewer::new(&SEED, 1)), Ledger::new(Viewer::new(&SEED, 1)));
+        view.end.height = 100;
+        view.paid = vec![paid(1, Some(50))];
+        // The store is of an earlier block: what the view saw mined may still wait there. One payment to two of one
+        // address is listed twice.
+        kept.paid = vec![paid(1, None), paid(2, None), paid(2, None)];
+        kept.sent = vec![([1; 64], 100 - PENDING), ([2; 64], 99)];
+        for _ in 0..2 {
+            view.sent_since(&kept);
+            assert_eq!(view.paid, [paid(1, Some(50)), paid(2, None), paid(2, None)]);
+            assert_eq!(view.sent, [([2; 64], 99)], "a note sent longer ago waits no more");
         }
     }
 

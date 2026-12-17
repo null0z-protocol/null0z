@@ -21,6 +21,8 @@
 #[cfg(feature = "circuits")]
 mod circuits;
 #[cfg(feature = "circuits")]
+mod probe;
+#[cfg(feature = "circuits")]
 pub use circuits::{Limits, notice};
 pub mod p2pool;
 pub mod passing;
@@ -63,7 +65,7 @@ const UNTOLD: u64 = if cfg!(test) { 1 } else { 60 };
 /// The most nodes a node remembers hearing of. Provisional.
 const KNOWN: usize = 1_024;
 /// The fewest seconds between two tellings of this node's ways (audit #48).
-const WAYS_EVERY: u64 = if cfg!(test) { 0 } else { 10 };
+const WAYS_EVERY: u64 = if cfg!(test) { 1 } else { 10 };
 /// How many packets a transaction refused from a packet counts as (audit #4).
 const SPOILED: u32 = 10;
 /// Seconds a transaction refused after its proof was checked is not checked again (audit #44).
@@ -267,6 +269,10 @@ pub struct Node<W, P> {
     notices: Mutex<Vec<Notice>>,
     /// The stretch this relay checks in and its checks there. Locked alone.
     checking: Mutex<(u64, Vec<Check>)>,
+    /// The file that keeps the three guards this relay's probes enter by, and those: each one's name and when it was
+    /// drawn. Locked alone.
+    #[cfg(feature = "circuits")]
+    guards: (PathBuf, Mutex<Vec<Guard>>),
     /// Relays' reports that may go in the next block, for the blocks this node mines. Locked alone.
     reports: Mutex<Vec<Report>>,
     /// Relays' wrongs seen here, two notices of one key for one time, that may go in the next block. Locked alone.
@@ -277,11 +283,12 @@ pub struct Node<W, P> {
     signed: (PathBuf, Mutex<u64>),
     /// This relay's last report: its stretch, the relays it checked and how many answered. Locked alone.
     made: Mutex<(u64, usize, usize)>,
-    /// Who each peer showed it is. Locked alone, or before `gone`.
+    /// Who each peer showed it is. Locked alone, or before `notices` and `gone`.
     who: Mutex<Vec<(SocketAddr, [u8; 32])>>,
-    /// The relays whose link here ended, with the time of the last notice held for each: one of those is taken
-    /// again only from a later notice, so a relay that is down is not offered to wallets. Locked last.
-    gone: Mutex<VecDeque<([u8; 32], u64)>>,
+    /// The relays whose last link here ended, each with the notice held for it: until it links here again, it is
+    /// taken only from a later notice, so a relay that is down is not offered to wallets. Kept until that later
+    /// one comes. Locked last.
+    gone: Mutex<VecDeque<([u8; 32], Notice)>>,
     /// The blocks handed out to be merge-mined with Monero, newest last, each under what a Monero coinbase is to
     /// commit to, with who it pays and when it was made, newest first. Locked alone.
     jobs: Mutex<VecDeque<Job>>,
@@ -324,13 +331,138 @@ fn passes(next: &mut u32, n: u32) -> bool {
     due
 }
 
-/// One check a relay makes in a stretch (`coinbase::checks`): of which relay, when it is sent, the packet's number
-/// and the keys for its answer once it is, and whether the answer came.
+/// One check a relay makes in a stretch (`coinbase::checks`): of which relay; when it is sent, the packet's number
+/// and the keys for its answer once it is, and whether the answer came; or, with circuits, its probes.
 struct Check {
     name: [u8; 32],
+    #[cfg(not(feature = "circuits"))]
     at: u64,
     sent: Option<(u64, Vec<route::Back>)>,
     passed: bool,
+    #[cfg(feature = "circuits")]
+    probes: Vec<Probe>,
+}
+
+/// How a probe ended, once it has: written by its thread.
+#[cfg(feature = "circuits")]
+type Ended = Arc<Mutex<Option<probe::Outcome>>>;
+
+/// One probe of a check: the block of the stretch it is drawn for, when it starts once that block is here, whether it
+/// has, and how it ended once it has.
+#[cfg(feature = "circuits")]
+struct Probe {
+    block: u64,
+    at: Option<u64>,
+    started: bool,
+    ended: Ended,
+}
+
+/// The probes of a relay a stretch (`docs/network.md`, section 11): three passed pass the check, two failed fail it.
+#[cfg(feature = "circuits")]
+const PROBES: usize = 4;
+
+/// The blocks of a stretch a probe is drawn for, the first of them 0: by blocks, so a run of fast ones does not end the
+/// stretch before its probes are run, and not its last ones, so each has time to end.
+#[cfg(feature = "circuits")]
+const STARTS: u64 = money::STRETCH - 1 - money::STRETCH / 6;
+
+/// The most seconds a probe waits after its block, so it does not start as the block comes.
+#[cfg(feature = "circuits")]
+const AFTER: u64 = money::STRETCH * chain::TARGET / 8;
+
+/// A guard of this relay's probes: its name and when it was drawn.
+#[cfg(feature = "circuits")]
+type Guard = ([u8; 32], u64);
+
+/// How many guards this relay's probes have, and how long each is kept: a client's three and 60 days.
+#[cfg(feature = "circuits")]
+const GUARDS: usize = 3;
+#[cfg(feature = "circuits")]
+const GUARD: u64 = 60 * 86_400;
+
+/// The most seconds a probe's circuit is kept after its read, as a client keeps one it used until it is dirty.
+#[cfg(feature = "circuits")]
+const LINGER: u64 = 600;
+
+impl Check {
+    /// A check of `name` drawn now: with circuits `PROBES` probes at blocks drawn evenly over the stretch, else a
+    /// packet in its first quarter, so the answer is in before a run of fast blocks ends the stretch.
+    fn new(name: [u8; 32]) -> Check {
+        #[cfg(feature = "circuits")]
+        {
+            let probe = || Probe { block: lot(STARTS), at: None, started: false, ended: Arc::default() };
+            Check { name, sent: None, passed: false, probes: (0..PROBES).map(|_| probe()).collect() }
+        }
+        #[cfg(not(feature = "circuits"))]
+        Check { name, at: now() + lot(money::STRETCH * chain::TARGET / 4), sent: None, passed: false }
+    }
+
+    /// What the report says of it: passed, failed, or nothing when too few of its probes were run to say.
+    #[cfg(feature = "circuits")]
+    fn verdict(&self) -> Option<bool> {
+        let ended: Vec<probe::Outcome> = self.probes.iter().filter_map(|probe| *lock(&probe.ended)).collect();
+        let count = |outcome| ended.iter().filter(|ended| **ended == outcome).count();
+        if count(probe::Outcome::Passed) >= 3 {
+            Some(true)
+        } else if count(probe::Outcome::Failed) >= 2 {
+            Some(false)
+        } else {
+            None
+        }
+    }
+
+    #[cfg(not(feature = "circuits"))]
+    #[expect(clippy::unnecessary_wraps, reason = "as the probes' verdict, which may say nothing")]
+    fn verdict(&self) -> Option<bool> {
+        Some(self.passed)
+    }
+}
+
+/// The probes due now, `into` blocks into their stretch, each marked started; one that was not run is drawn a new
+/// block while its stretch has one.
+#[cfg(feature = "circuits")]
+fn due(checks: &mut [Check], into: u64) -> Vec<([u8; 32], Ended)> {
+    let (now, mut due) = (now(), vec![]);
+    for check in checks {
+        for probe in &mut check.probes {
+            let mut ended = lock(&probe.ended);
+            if *ended == Some(probe::Outcome::NotRun) && into < STARTS {
+                (*ended, probe.block, probe.at, probe.started) = (None, into + lot(STARTS - into), None, false);
+            }
+            drop(ended);
+            if into >= probe.block && *probe.at.get_or_insert_with(|| now + lot(AFTER)) <= now && !probe.started {
+                probe.started = true;
+                due.push((check.name, Arc::clone(&probe.ended)));
+            }
+        }
+    }
+    due
+}
+
+/// The bodies a probe reads: three in four a short read of 20 to 400, one in four a transfer drawn log-uniform from
+/// 100 to 10,000.
+#[cfg(feature = "circuits")]
+fn bodies() -> Option<usize> {
+    let lot = random::<8>().ok()?;
+    let short = u32::from_le_bytes([lot[0], lot[1], lot[2], lot[3]]);
+    if short % 4 != 0 {
+        return Some(20 + usize::try_from(short / 4 % 381).ok()?);
+    }
+    let even = f64::from(u32::from_le_bytes([lot[4], lot[5], lot[6], lot[7]])) / f64::from(u32::MAX);
+    #[expect(clippy::cast_possible_truncation, clippy::cast_sign_loss, reason = "from 100 to 10,000")]
+    Some((100.0 * 100f64.powf(even)).round() as usize)
+}
+
+/// A number drawn evenly below `count` from 64 bits, 0 when there is none, or no randomness.
+#[cfg(feature = "circuits")]
+fn draw(count: usize) -> usize {
+    let count = u64::try_from(count.max(1)).unwrap_or(1);
+    usize::try_from(lot(count)).unwrap_or(0)
+}
+
+/// A number of seconds, or anything else, drawn evenly below `span`.
+fn lot(span: u64) -> u64 {
+    random::<8>().map_or(0, |lot| u64::from_le_bytes(*lot) % span.max(1))
 }
 
 /// A peer, its key for packets, and its peers' such keys.
@@ -435,6 +567,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             most_clients: CLIENTS,
             notices,
             checking: Mutex::default(),
+            #[cfg(feature = "circuits")]
+            guards: (dir.join("guards"), Mutex::new(guards(dir))),
             reports: Mutex::default(),
             wrongs: Mutex::default(),
             signed: (dir.join("notice-time"), Mutex::new(noticed_at(dir))),
@@ -522,7 +656,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn dial(&self, to: &str) -> io::Result<(TcpStream, SocketAddr)> {
         let stream = match (&self.tor, to.parse::<SocketAddr>()) {
             (Some(proxy), _) => link::proxied(proxy, to)?,
-            (None, Ok(at)) => TcpStream::connect_timeout(&at, WAIT)?,
+            (None, Ok(at)) => link::reached(&at, WAIT)?,
             (None, Err(_)) => TcpStream::connect(to)?,
         };
         let at = if self.tor.is_some() { stream.local_addr()? } else { stream.peer_addr()? };
@@ -686,7 +820,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             peers.spawn(move || {
                 loop {
                     thread::sleep(DIAL);
-                    if lock(&self.peers).len() >= WANT {
+                    if self.placed().len() >= WANT {
                         continue;
                     }
                     let joined: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
@@ -718,7 +852,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     stem.retain(|(_, at)| *at > now);
                     drop(stem);
                     for id in due.into_iter().filter(|id| lock(&self.pool).held(id).is_some()) {
-                        self.send(|_| true, &Message::Have(id).encode());
+                        self.tell(None, &Message::Have(id).encode());
                     }
                     self.ask();
                     if self.ways_wanted.load(Relaxed) {
@@ -734,12 +868,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             peers.spawn(|| {
                 loop {
                     thread::sleep(QUIET);
-                    self.send(|_| true, &Message::Quiet.encode());
+                    self.tell(None, &Message::Quiet.encode());
                 }
             });
             peers.spawn(|| self.cover());
             #[cfg(feature = "circuits")]
-            if self.exits.any() {
+            if self.exits.any() || self.relay.is_some() {
                 peers.spawn(|| self.exit());
             }
             if let Some(place) = self.relay {
@@ -764,11 +898,48 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             for stream in listener.incoming().flatten() {
                 peers.spawn(move || match stream.peer_addr() {
-                    Ok(at) => self.talk(stream, at, false),
+                    Ok(at) => self.talk(stream, self.outside(at), false),
                     Err(e) => e,
                 });
             }
         });
+    }
+
+    /// Where a peer that came from `at` is taken to be: a stream a circuit opened to this relay's own node comes from
+    /// this machine, and is taken as from outside, at the relay's address, so nothing trusts it for coming from here.
+    #[cfg_attr(
+        not(feature = "circuits"),
+        expect(clippy::unused_self, reason = "a build without circuits has no streams")
+    )]
+    fn outside(&self, at: SocketAddr) -> SocketAddr {
+        #[cfg(feature = "circuits")]
+        if at.ip().is_loopback() && lock(&self.exits.own).iter().any(|(_, port, _)| *port == at.port()) {
+            return self.relay.map_or(at, |place| SocketAddr::new(place.ip(), at.port()));
+        }
+        at
+    }
+
+    /// Whether the peer at `at` is a stream a circuit opened to this relay's own node, as `outside` took it.
+    #[cfg_attr(
+        not(feature = "circuits"),
+        expect(clippy::unused_self, reason = "a build without circuits has no streams")
+    )]
+    fn owned(&self, at: SocketAddr) -> bool {
+        #[cfg(feature = "circuits")]
+        return self.relay.is_some_and(|place| place.ip() == at.ip())
+            && lock(&self.exits.own).iter().any(|(_, port, _)| *port == at.port());
+        #[cfg(not(feature = "circuits"))]
+        {
+            _ = at;
+            false
+        }
+    }
+
+    /// The peers that have one of the `PEERS` places: all but the streams circuits opened to this relay's own node,
+    /// which anyone may open unseen and which would keep every other peer out.
+    fn placed(&self) -> Vec<SocketAddr> {
+        let peers: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
+        peers.into_iter().filter(|at| !self.owned(*at)).collect()
     }
 
     /// Connects to the node at `to` and talks to it until the link ends. Returns why it ended. After the place
@@ -776,10 +947,6 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// answers does not show it is that one.
     pub fn connect(&self, to: &str) -> io::Error {
         let (to, name) = to.split_once('=').map_or((to, None), |(to, name)| (to, Some(name)));
-        let unhex = |name: &str| {
-            let byte = |i: usize| u8::from_str_radix(name.get(2 * i..2 * i + 2)?, 16).ok();
-            (name.len() == 64).then(|| (0..32).map(byte).collect::<Option<Vec<u8>>>())?.and_then(|b| b.try_into().ok())
-        };
         let Some(name): Option<Option<[u8; 32]>> = name.map_or(Some(None), |name| unhex(name).map(Some)) else {
             return ErrorKind::InvalidInput.into();
         };
@@ -850,6 +1017,17 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         fresh && bonded() && keys::notice_verify(&notice.key, &notice.signed(), &notice.signature)
     }
 
+    /// Whether `notice` of the relay `name` is later than the one held, by a minute or more or under another bond, and
+    /// later than one set aside. The first after its link ended may come within the minute: a relay started again has
+    /// another key for packets.
+    fn later(&self, name: &[u8; 32], notice: &Notice) -> bool {
+        let (notices, gone) = (lock(&self.notices), lock(&self.gone));
+        let aside = gone.iter().find(|(of, _)| of == name).map(|(_, last)| last.time);
+        let held = notices.iter().find(|n| keys::node_name(&n.key) == *name);
+        let held = held.map(|n| if aside.is_some() || n.bond != notice.bond { n.time + 1 } else { n.time + 60 });
+        aside.is_none_or(|time| notice.time > time) && held.is_none_or(|time| notice.time >= time)
+    }
+
     /// Takes a relay's notice, and if it is a registered relay's and a minute or more later than the one held,
     /// or under another bond, keeps it in that one's place and tells every peer but the one at `from`. Says whether it did. What is
     /// cheap to check is checked before the signature.
@@ -868,88 +1046,155 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             return false;
         }
-        let gone = lock(&self.gone).iter().any(|(of, time)| *of == name && notice.time <= *time);
-        let notices = lock(&self.notices);
-        let held = notices.iter().find(|n| keys::node_name(&n.key) == name).map(|n| (n.time, n.bond));
-        let taken = claimed(&notices, &notice);
-        drop(notices);
-        let same =
-            held.is_some_and(|(time, bond)| notice.time < time + 60 && (notice.time <= time || bond == notice.bond));
-        if gone || same || taken || !self.registered(&notice, now()) {
+        if !self.later(&name, &notice) || claimed(&lock(&self.notices), &notice) || !self.registered(&notice, now()) {
             return false;
         }
         let mut notices = lock(&self.notices);
         notices.retain(|n| keys::node_name(&n.key) != name);
         notices.push(notice.clone());
+        lock(&self.gone).retain(|(of, _)| *of != name);
         drop(notices);
-        self.send(|to| Some(*to) != from, &Message::Relay(Box::new(notice)).encode());
+        self.tell(from, &Message::Relay(Box::new(notice)).encode());
         true
     }
 
-    /// Makes this relay's checks (spec: "Who judges a relay down"): each relay the lot drew for it in this stretch
-    /// is sent a packet that asks for an answer, at a time drawn in the stretch's first quarter, or as soon after as
-    /// its link and notice are here; when the next stretch begins, what came is signed as a report and told to
-    /// every peer, for a miner to put in a block.
+    /// Makes this relay's checks (spec: "Who judges a relay down"): each relay the lot drew for it in this stretch is
+    /// probed by circuits at times drawn over the whole stretch (`probe`), or, in a build without circuits, sent a
+    /// packet that asks for an answer in the stretch's first quarter; when the next stretch begins, what came is
+    /// signed as a report and told to every peer, for a miner to put in a block.
     fn check(&self) {
         let me = keys::node_name(self.identity.key());
         let forks = lock(&self.forks);
         let state = forks.state();
-        let (stretch, drawn, tip) =
-            (state.height().saturating_sub(1) / money::STRETCH, state.checks().checks(&me), state.tip());
+        let last = state.height().saturating_sub(1);
+        let (stretch, drawn) = (last / money::STRETCH, state.checks().checks(&me));
+        #[cfg(not(feature = "circuits"))]
+        let tip = state.tip();
         drop(forks);
         let mut checking = lock(&self.checking);
         if checking.0 != stretch {
-            // The first quarter, so the answer is in before a run of fast blocks ends the stretch.
-            let span = money::STRETCH * chain::TARGET / 4;
-            let at = || now() + random::<8>().map_or(0, |lot| u64::from_le_bytes(*lot) % span.max(1));
-            let checks = drawn.into_iter().map(|name| Check { name, at: at(), sent: None, passed: false }).collect();
+            let checks = drawn.into_iter().map(Check::new).collect();
             let (done, checks) = std::mem::replace(&mut *checking, (stretch, checks));
             drop(checking);
-            if !checks.is_empty() {
-                self.report(done, &checks);
-            }
+            self.report(done, &checks);
             return;
         }
-        let question = peer::joined(&[Message::GetHeaders(vec![tip])]);
-        let routes: Vec<route::Hop> = lock(&self.notices).iter().map(|n| (keys::node_name(&n.key), n.route)).collect();
-        let linked = lock(&self.who).clone();
-        for check in checking.1.iter_mut().filter(|check| check.sent.is_none() && check.at <= now()) {
-            let Some(route) = routes.iter().find(|(name, _)| *name == check.name).copied() else {
-                continue;
-            };
-            // Straight to the relay when linked to it; else through another relay linked here, so a checker whose
-            // links are full does not report an honest relay as down.
-            let direct = linked.iter().find(|(_, name)| *name == check.name).map(|(at, _)| (vec![route], *at));
-            let through = || {
-                linked.iter().find_map(|(at, name)| {
-                    let via = routes.iter().find(|(other, _)| other == name && *other != check.name)?;
-                    Some((vec![*via, route], *at))
-                })
-            };
-            let (Some((path, peer)), Ok(id), Ok(seed)) = (direct.or_else(through), random::<8>(), random::<96>())
-            else {
-                continue;
-            };
-            // `wrap` asks once a node and once more.
-            let mut thirds = seed.as_chunks::<32>().0.iter().copied();
-            if let Some((packet, backs)) =
-                route::wrap(&path, &question, route::Kind::Ask, || thirds.next().unwrap_or_default())
-            {
-                let id = u64::from_le_bytes(*id);
-                check.sent = Some((id, backs));
-                self.send(|to| *to == peer, &Message::Ask(id, packet).encode());
+        #[cfg(feature = "circuits")]
+        {
+            let due = due(&mut checking.1, last % money::STRETCH);
+            drop(checking);
+            for (name, ended) in due {
+                self.probe(&name, ended);
+            }
+        }
+        #[cfg(not(feature = "circuits"))]
+        {
+            let question = peer::joined(&[Message::GetHeaders(vec![tip])]);
+            let routes: Vec<route::Hop> =
+                lock(&self.notices).iter().map(|n| (keys::node_name(&n.key), n.route)).collect();
+            let linked = lock(&self.who).clone();
+            for check in checking.1.iter_mut().filter(|check| check.sent.is_none() && check.at <= now()) {
+                let Some(route) = routes.iter().find(|(name, _)| *name == check.name).copied() else {
+                    continue;
+                };
+                // Straight to the relay when linked to it; else through another relay linked here, so a checker
+                // whose links are full does not report an honest relay as down.
+                let direct = linked.iter().find(|(_, name)| *name == check.name).map(|(at, _)| (vec![route], *at));
+                let through = || {
+                    linked.iter().find_map(|(at, name)| {
+                        let via = routes.iter().find(|(other, _)| other == name && *other != check.name)?;
+                        Some((vec![*via, route], *at))
+                    })
+                };
+                let (Some((path, peer)), Ok(id), Ok(seed)) = (direct.or_else(through), random::<8>(), random::<96>())
+                else {
+                    continue;
+                };
+                // `wrap` asks once a node and once more.
+                let mut thirds = seed.as_chunks::<32>().0.iter().copied();
+                if let Some((packet, backs)) =
+                    route::wrap(&path, &question, route::Kind::Ask, || thirds.next().unwrap_or_default())
+                {
+                    let id = u64::from_le_bytes(*id);
+                    check.sent = Some((id, backs));
+                    self.send(|to| *to == peer, &Message::Ask(id, packet).encode());
+                }
             }
         }
     }
 
+    /// Starts a probe of the relay `name` on a thread of its own, how it ended told to `ended`; one with no path or
+    /// no randomness here was not run.
+    #[cfg(feature = "circuits")]
+    fn probe(&self, name: &[u8; 32], ended: Ended) {
+        let notices = lock(&self.notices).clone();
+        let (Some(hops), Some((from, bytes)), Ok(linger)) = (self.hops(&notices, name), self.reading(), random::<8>())
+        else {
+            *lock(&ended) = Some(probe::Outcome::NotRun);
+            return;
+        };
+        let linger = Duration::from_secs(u64::from_le_bytes(*linger) % LINGER);
+        thread::spawn(move || probe::probe(&hops, from, bytes, linger, |outcome| *lock(&ended) = Some(outcome)));
+    }
+
+    /// A probe's path to the relay `checked`: one of this relay's three guards apart from it, then it, then a far end
+    /// drawn from the relays apart from both, never this relay. The guards are kept on disk, so circuits come to the
+    /// relay checked from three relays that carry clients too, and not from this one or from three more each start.
+    #[cfg(feature = "circuits")]
+    fn hops(&self, notices: &[Notice], checked: &[u8; 32]) -> Option<[Notice; 3]> {
+        let me = keys::node_name(self.identity.key());
+        let named = |name: &[u8; 32]| notices.iter().find(|n| keys::node_name(&n.key) == *name);
+        let relay = named(checked)?.clone();
+        let registered: Vec<[u8; 32]> = lock(&self.forks).state().relays().map(|(_, name)| name).collect();
+        registered.contains(checked).then_some(())?;
+        let open: Vec<[u8; 32]> = notices
+            .iter()
+            .map(|n| keys::node_name(&n.key))
+            .filter(|name| *name != me && registered.contains(name))
+            .collect();
+        let mut guards = lock(&self.guards.1);
+        if guarded(&mut guards, &registered, &open) {
+            let lines =
+                guards.iter().fold(String::new(), |all, (name, drawn)| all + &format!("{} {drawn}\n", hex(name)));
+            // If the disk fails they are kept until it stops, and drawn again after. Whole or not there, so a crash
+            // leaves no short file.
+            let new = self.guards.0.with_extension("new");
+            _ = std::fs::write(&new, lines).and_then(|()| std::fs::rename(&new, &self.guards.0));
+        }
+        let usable: Vec<&Notice> = guards.iter().filter_map(|(guard, _)| named(guard)).collect();
+        drop(guards);
+        let usable: Vec<&Notice> = usable.into_iter().filter(|guard| peer::apart(guard, &relay)).collect();
+        let guard = (*usable.get(draw(usable.len()))?).clone();
+        let far = far_end(notices, &open, &guard, &relay)?;
+        Some([guard, relay, far])
+    }
+
+    /// What a probe reads from its far end's node: the headers after a block far enough back to make the bodies drawn
+    /// by `bodies`, as a wallet catching up reads them, and those bytes.
+    #[cfg(feature = "circuits")]
+    fn reading(&self) -> Option<([u8; 64], usize)> {
+        let bytes = bodies()? * circuit::message::DATA;
+        let forks = lock(&self.forks);
+        let size = Message::Headers(vec![forks.full(&forks.state().tip())?]).encode().len();
+        let last = usize::try_from(forks.state().height()).ok()?.saturating_sub(1);
+        Some((forks.at(last.saturating_sub(bytes / size.max(1)))?, bytes))
+    }
+
     /// Signs the report of the checks of `stretch` and tells every peer.
+    /// A relay too few of whose probes were run to judge is left out, which the chain counts against this relay's
+    /// reports made and not against it.
     fn report(&self, stretch: u64, checks: &[Check]) {
+        let checked: Vec<([u8; 32], bool)> =
+            checks.iter().filter_map(|check| check.verdict().map(|passed| (check.name, passed))).collect();
         let Ok(lot) = random::<32>() else { return };
-        let checked = checks.iter().map(|check| (check.name, check.passed)).collect();
+        if checked.is_empty() {
+            return;
+        }
+        let made = (stretch, checked.len(), checked.iter().filter(|(_, passed)| *passed).count());
         let (key, signature) = (Box::new(*self.identity.key()), Box::new([0; keys::T_SIGNATURE]));
         let mut report = Report { key, stretch, checked, signature };
         report.signature = Box::new(self.identity.report(&report.signed(), *lot));
-        *lock(&self.made) = (stretch, checks.len(), checks.iter().filter(|check| check.passed).count());
+        *lock(&self.made) = made;
         self.reported(report, None);
     }
 
@@ -986,7 +1231,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         held.push(report.clone());
         drop(held);
-        self.send(|to| Some(*to) != from, &Message::Report(Box::new(report)).encode());
+        self.tell(from, &Message::Report(Box::new(report)).encode());
         true
     }
 
@@ -997,9 +1242,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 // Who the peer is: a relay's notice is held only while its link stands.
                 let seal = lock(&self.peers).iter().find(|(peer, _)| *peer == at).map(|(_, link)| link.clone());
                 let name = seal.and_then(|link| shown(&message.encode(), &lock(&link).0));
-                let mut who = lock(&self.who);
-                if let Some(name) = name.filter(|_| who.iter().all(|(peer, _)| *peer != at)) {
-                    who.push((at, name));
+                if let Some(name) = name {
+                    self.showed(at, name);
                 }
             }
             Message::Relay(notice) => _ = self.noticed(*notice, Some(at)),
@@ -1013,20 +1257,39 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
-    /// Forgets the notice of the relay at `at`, if the peer there is one: its link here ended.
+    /// Notes that the peer at `at` showed it is the node `name`. A relay whose link here ended is back with it, and so
+    /// is its notice. Of two links made at once, one may end before the other has shown whose it is.
+    fn showed(&self, at: SocketAddr, name: [u8; 32]) {
+        let mut who = lock(&self.who);
+        if who.iter().any(|(peer, _)| *peer == at) {
+            return;
+        }
+        who.push((at, name));
+        let mut notices = lock(&self.notices);
+        let aside = lock(&self.gone).iter().find(|(of, _)| *of == name).map(|(_, notice)| notice.clone());
+        if let Some(notice) = aside.filter(|notice| !claimed(&notices, notice))
+            && notices.iter().all(|n| keys::node_name(&n.key) != name)
+        {
+            notices.push(notice);
+        }
+    }
+
+    /// Sets the notice of the relay at `at` aside, if the peer there is one: its last link here ended. Two nodes that
+    /// joined each other at once have two links until one is refused, and that one takes nothing with it.
     fn left(&self, at: SocketAddr) {
         let mut who = lock(&self.who);
         let Some(name) = who.iter().find(|(peer, _)| *peer == at).map(|(_, name)| *name) else { return };
         who.retain(|(peer, _)| *peer != at);
-        drop(who);
+        let linked = who.iter().any(|(_, other)| *other == name);
         // A link to itself, which is dropped at once, does not take its own notice with it.
-        if name == keys::node_name(self.identity.key()) {
+        if linked || name == keys::node_name(self.identity.key()) {
             return;
         }
         let mut notices = lock(&self.notices);
         if let Some(notice) = notices.iter().find(|n| keys::node_name(&n.key) == name) {
             let mut gone = lock(&self.gone);
-            gone.push_front((name, notice.time));
+            gone.retain(|(of, _)| *of != name);
+            gone.push_front((name, notice.clone()));
             gone.truncate(4 * peer::RELAYS);
         }
         notices.retain(|n| keys::node_name(&n.key) != name);
@@ -1085,7 +1348,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             );
             drop(book);
             if !self.unlisted.load(Relaxed) {
-                self.send(|to| *to != from, &Message::Peers(fresh).encode());
+                self.tell(Some(from), &Message::Peers(fresh).encode());
             }
         }
     }
@@ -1102,14 +1365,15 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// they change, so each peer knows whom this node can hand a packet on to.
     fn ways(&self) {
         let now = now();
-        if now < self.ways_at.load(Relaxed) + WAYS_EVERY {
+        let last = self.ways_at.load(Relaxed);
+        // Of two threads here at once one tells them, and the other's news goes with the next telling.
+        if now < last + WAYS_EVERY || self.ways_at.compare_exchange(last, now, Relaxed, Relaxed).is_err() {
             self.ways_wanted.store(true, Relaxed);
             return;
         }
-        self.ways_at.store(now, Relaxed);
         self.ways_wanted.store(false, Relaxed);
         let peers: Vec<_> = lock(&self.routes).iter().map(|(_, hop, _)| *hop).take(peer::ROUTES - 1).collect();
-        self.send(|_| true, &Message::Routes([vec![self.hop()], peers].concat()).encode());
+        self.tell(None, &Message::Routes([vec![self.hop()], peers].concat()).encode());
     }
 
     /// This node on a path: its name and its key for packets.
@@ -1217,12 +1481,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     #[cfg(feature = "circuits")]
     fn onward(&self, name: &circuit::Name) -> Option<SocketAddr> {
         lock(&self.notices).iter().any(|notice| keys::node_name(&notice.key) == *name).then_some(())?;
-        lock(&self.who).iter().find(|(_, who)| who == name).map(|(at, _)| *at)
+        self.next(name)
     }
 
-    /// The peer whose link proved the name `name`.
+    /// The peer whose link proved the name `name`. Of two links, as two nodes that joined each other at once have
+    /// for a moment, the one that stays (`at`): the peer's if its number is the smaller, else this node's own. A
+    /// circuit passed on over the other ends with it.
     fn next(&self, name: &route::Name) -> Option<SocketAddr> {
-        lock(&self.who).iter().find(|(_, who)| who == name).map(|(at, _)| *at)
+        let links: Vec<SocketAddr> = lock(&self.who).iter().filter(|(_, who)| who == name).map(|(at, _)| *at).collect();
+        let book = lock(&self.book);
+        let smaller = |at: &&SocketAddr| {
+            book.linked.iter().any(|(peer, _, number)| peer == *at && number.is_some_and(|number| number < self.id))
+        };
+        let own = || links.iter().find(|at| book.dialed.contains(at));
+        links.iter().find(smaller).or_else(own).or(links.first()).copied()
     }
 
     /// The answers to the questions about the chain a wallet asked in a packet, joined as `peer::joined` has them:
@@ -1383,7 +1655,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             self.send(|to| *to == next, &bytes);
         } else {
             drop(stem);
-            self.send(|to| Some(*to) != from, &Message::Have(id).encode());
+            self.tell(from, &Message::Have(id).encode());
         }
         Ok(())
     }
@@ -1403,7 +1675,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         self.admit(*tx, nonce)?;
         self.brought(from);
-        self.send(|to| *to != from, &Message::Have(id).encode());
+        self.tell(Some(from), &Message::Have(id).encode());
         Ok(())
     }
 
@@ -1643,7 +1915,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 let tip = peer::tip(&forks);
                 drop(forks);
                 if let Some(tip) = tip {
-                    self.send(|_| true, &tip.encode());
+                    self.tell(None, &tip.encode());
                 }
                 Ok(true)
             }
@@ -1818,7 +2090,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Notes that the peer at `at` is a node, which a link from a wallet is not; false if its part of the network has
     /// `GROUP` nodes that came already, and the link goes. One this node chose, or on this machine, always is one.
     fn shown(&self, at: SocketAddr) -> bool {
-        if lock(&self.nodes).contains(&at) {
+        if self.owned(at) || lock(&self.nodes).contains(&at) {
             return true;
         }
         let dialed = lock(&self.book).dialed.clone();
@@ -1857,8 +2129,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         true
     }
 
-    /// Counts `points` against the address of the peer at `at`, and gives the error its link ends with.
+    /// Counts `points` against the address of the peer at `at`, and gives the error its link ends with. Never against
+    /// this relay's own address, which streams by circuits come from: one that broke a rule would end them all.
     fn blame(&self, at: SocketAddr, points: u64) -> io::Error {
+        if self.relay.is_some_and(|place| place.ip() == at.ip() && !at.ip().is_loopback()) {
+            return ErrorKind::InvalidData.into();
+        }
         let (now, mut blamed) = (now(), lock(&self.blamed));
         if !blamed.iter().any(|(ip, ..)| *ip == at.ip()) {
             if blamed.len() >= KNOWN {
@@ -1902,15 +2178,19 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             return Err(ErrorKind::PermissionDenied.into());
         }
         // Before the key exchange, which costs: a peer that came has a place only among those kept for such.
-        let peers: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
+        let peers = self.placed();
         let dialed = lock(&self.book).dialed.clone();
-        let full = !room(at, connected, &peers, &dialed) && (connected || !self.make_room(at, &peers, &dialed));
+        // A stream a circuit opened to this relay's own node has a limit of its own, not the places of peers.
+        let owned = self.owned(at);
+        let full =
+            !owned && !room(at, connected, &peers, &dialed) && (connected || !self.make_room(at, &peers, &dialed));
         // A relay that came to the end of them may still have a place for a client, apart from its peers'.
         if full && (connected || self.relay.is_none() || lock(&self.clients).len() >= self.most_clients) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
         // Handshakes with peers that came are few at once, each within `WAIT` as a whole (audit #6).
-        if !connected {
+        let counted = !connected && !owned;
+        if counted {
             let (from, mut meeting) = (group(&at), lock(&self.meeting));
             let each = meeting.iter().filter(|group| **group == from).count();
             if meeting.len() >= MEETING || each >= MEETING_EACH {
@@ -1919,7 +2199,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             meeting.push(from);
         }
         let shaken = self.shake(stream, at, connected);
-        if !connected {
+        if counted {
             let (from, mut meeting) = (group(&at), lock(&self.meeting));
             if let Some(index) = meeting.iter().position(|group| *group == from) {
                 meeting.swap_remove(index);
@@ -1946,8 +2226,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let mut peers = lock(&self.peers);
         // Many handshakes from one part of the network pass the check before them at once: it is made again
         // here, where they are counted one by one (audit #5).
-        let listed: Vec<SocketAddr> = peers.iter().map(|(at, ..)| *at).collect();
-        if peers.len() >= PEERS || !connected && !room(at, false, &listed, &dialed) {
+        let listed: Vec<SocketAddr> = peers.iter().map(|(at, ..)| *at).filter(|at| !self.owned(*at)).collect();
+        if !owned && (listed.len() >= PEERS || !connected && !room(at, false, &listed, &dialed)) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
         // What is sent to it from here on must be taken soon: a peer that reads nothing is dropped.
@@ -1971,11 +2251,25 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         self.send(|to| *to == at, &Message::GetRelays.encode());
         if connected {
             lock(&self.book).dialed.push(at);
+            self.single(at);
         }
         if connected && self.tor.is_none() {
             self.learn(&[at], at);
         }
         Ok((peer, open, first))
+    }
+
+    /// Ends the link a node with a larger number made here from the place `at` while this node's own link there was
+    /// still being made: `at` refuses one only beside a link that stands. Only links that came are ended, never one this
+    /// node chose, whatever a peer says.
+    fn single(&self, at: SocketAddr) {
+        let came = |(peer, place, id): &&(SocketAddr, SocketAddr, Option<u64>)| {
+            *peer != at && *place == at && id.is_some_and(|id| id > self.id)
+        };
+        let twice: Vec<SocketAddr> = lock(&self.book).linked.iter().filter(came).map(|(peer, ..)| *peer).collect();
+        for link in twice.into_iter().filter_map(|peer| self.link(peer)) {
+            let _ = lock(&link).1.shutdown(Shutdown::Both);
+        }
     }
 
     /// The key exchange and who each end is, all within `WAIT` from its start, however slowly the peer sends. A relay
@@ -2014,7 +2308,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     seal.steps();
                 }
             }
-            lock(&self.who).push((at, name));
+            self.showed(at, name);
         }
         let first = if connected || self.passing.is_none() { None } else { Some(open.receive(&mut until)?) };
         Ok((seal, open, first))
@@ -2029,24 +2323,29 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             book.own.push(place);
             return Err(ErrorKind::ConnectionRefused.into());
         }
-        let peers: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
         let mut book = lock(&self.book);
-        // Two nodes that joined each other at once keep one link: the one the smaller number made. A link
-        // this node is only trying to make to that place is none: the place may take no connection. A link
-        // from another node at the same place, another computer behind the same address, is another node's.
         for entry in book.linked.iter_mut().filter(|(peer, ..)| *peer == at) {
             entry.2 = Some(id);
         }
+        // One entry for each peer's own place: a peer that says `At` again and again does not grow the list (#16). One
+        // refused is noted too, so nothing is passed on over it until it ends (`next`).
+        book.linked.retain(|(peer, linked, _)| *peer != at || *linked == at);
+        book.linked.push((at, place, Some(id)));
+        let linked = book.linked.clone();
+        drop(book);
+        // Two nodes that joined each other at once keep one link: the one the smaller number made. A link
+        // this node is only trying to make to that place is none: the place may take no connection. `single` ends
+        // this one if that link comes to stand: the peers are read after the entry is made, so one of the two sees
+        // the other. A link from another node at the same place, another computer behind the same address, is
+        // another node's.
+        let peers: Vec<SocketAddr> = lock(&self.peers).iter().map(|(at, ..)| *at).collect();
         let stands = |(peer, linked, who): &(SocketAddr, SocketAddr, Option<u64>)| {
             *linked == place && *peer != at && peers.contains(peer) && who.is_none_or(|who| who == id)
         };
-        if id > self.id && book.linked.iter().any(stands) {
+        let refused = id > self.id && linked.iter().any(stands);
+        if refused {
             return Err(ErrorKind::ConnectionRefused.into());
         }
-        // One entry for each peer's own place: a peer that says `At` again and again does not grow the list (#16).
-        book.linked.retain(|(peer, linked, _)| *peer != at || *linked == at);
-        book.linked.push((at, place, Some(id)));
-        drop(book);
         self.learn(&[place], at);
         Ok(())
     }
@@ -2160,7 +2459,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         if let Some(tip) = tip {
             self.brought(at);
-            self.send(|to| *to != at, &tip.encode());
+            self.tell(Some(at), &tip.encode());
         }
         Ok(())
     }
@@ -2209,7 +2508,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let quiet = Message::Quiet.encode();
         loop {
             thread::sleep(TICK);
-            let mut links: Vec<Link> = lock(&self.peers).iter().map(|(_, link)| link.clone()).collect();
+            let peers = lock(&self.peers);
+            let mut links: Vec<Link> =
+                peers.iter().filter(|(at, _)| !self.owned(*at)).map(|(_, link)| link.clone()).collect();
+            drop(peers);
             links.extend(lock(&self.clients).iter().map(|(_, link)| link.clone()));
             let mut odds = vec![0; links.len()];
             if getrandom::fill(&mut odds).is_err() {
@@ -2222,6 +2524,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 }
             }
         }
+    }
+
+    /// Sends a message's bytes to every peer but the one at `from`, and not to the streams circuits opened to this
+    /// relay's own node: those ask for what they read, and one that read nothing would hold up every peer after it.
+    fn tell(&self, from: Option<SocketAddr>, bytes: &[u8]) {
+        self.send(|to| Some(*to) != from && !self.owned(*to), bytes);
     }
 
     /// Sends a message's bytes to the peers at the addresses `to` picks.
@@ -2337,6 +2645,42 @@ pub fn name(dir: &Path) -> io::Result<String> {
     Ok(hex(&keys::node_name(identity(dir)?.key())))
 }
 
+/// The guards the file of `dir` keeps: none if it is not there, and a line that is not a guard is passed over.
+#[cfg(feature = "circuits")]
+fn guards(dir: &Path) -> Vec<Guard> {
+    let lines = std::fs::read_to_string(dir.join("guards")).unwrap_or_default();
+    let guard = |line: &str| {
+        let (name, drawn) = line.split_once(' ')?;
+        // One drawn later than now was kept by a clock that ran fast: it is not kept longer for that.
+        Some((unhex(name)?, drawn.parse::<u64>().ok()?.min(now())))
+    };
+    lines.lines().filter_map(guard).take(GUARDS).collect()
+}
+
+/// A probe's far end drawn from `open`, the other relays registered now: one whose bond ended may have started again
+/// as a plain node, with another key than its last notice names, and its failure would count against `relay`.
+#[cfg(feature = "circuits")]
+fn far_end(notices: &[Notice], open: &[[u8; 32]], guard: &Notice, relay: &Notice) -> Option<Notice> {
+    let apart = |n: &&Notice| peer::apart(n, guard) && peer::apart(n, relay);
+    let far: Vec<&Notice> = notices.iter().filter(|n| open.contains(&keys::node_name(&n.key))).filter(apart).collect();
+    far.get(draw(far.len())).map(|notice| (*notice).clone())
+}
+
+/// Drops the guards that are over `GUARD` old or no longer `registered`, and draws others from `open` in their place.
+/// Says whether it changed them. One whose notice is not here is kept: after a start no notice is, and another drawn
+/// for each guard that is away would let whoever can stop them choose the next.
+#[cfg(feature = "circuits")]
+fn guarded(guards: &mut Vec<Guard>, registered: &[[u8; 32]], open: &[[u8; 32]]) -> bool {
+    let before = guards.clone();
+    guards.retain(|(name, drawn)| registered.contains(name) && now().saturating_sub(*drawn) < GUARD);
+    while guards.len() < GUARDS {
+        let open: Vec<_> = open.iter().filter(|name| !guards.iter().any(|(guard, _)| guard == *name)).collect();
+        let Some(drawn) = open.get(draw(open.len())) else { break };
+        guards.push((**drawn, now()));
+    }
+    *guards != before
+}
+
 /// The time of the last notice the relay in `dir` signed: 0 if it never signed one.
 fn noticed_at(dir: &Path) -> u64 {
     std::fs::read(dir.join("notice-time")).ok().and_then(|b| b.try_into().ok()).map_or(0, u64::from_le_bytes)
@@ -2428,6 +2772,12 @@ pub fn miner(text: &str) -> Option<Miner> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |hex, byte| hex + &format!("{byte:02x}"))
+}
+
+/// The name of a node `hex` gives as 64 digits.
+fn unhex(hex: &str) -> Option<[u8; 32]> {
+    let byte = |i: usize| u8::from_str_radix(hex.get(2 * i..2 * i + 2)?, 16).ok();
+    (hex.len() == 64).then(|| (0..32).map(byte).collect::<Option<Vec<u8>>>())??.try_into().ok()
 }
 
 /// Whether `message` carries a transaction that claims a locked output with its secret, which holds only below
@@ -2589,6 +2939,17 @@ mod tests {
         proof_ok: ProofOk,
         make: impl FnOnce(Test) -> Test,
     ) -> (Arc<Test>, SocketAddr) {
+        made_on(TcpListener::bind("127.0.0.1:0").unwrap(), name, blocks, proof_ok, make)
+    }
+
+    /// The same, listening on `listener`.
+    fn made_on(
+        listener: TcpListener,
+        name: &str,
+        blocks: &[Block],
+        proof_ok: ProofOk,
+        make: impl FnOnce(Test) -> Test,
+    ) -> (Arc<Test>, SocketAddr) {
         let dir = std::env::temp_dir().join(format!("coin-node-{}-{name}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let work: Work = |_, _| [0; 32];
@@ -2596,7 +2957,6 @@ mod tests {
         for b in blocks {
             lock(&node.forks).add(b, |_, _| [0; 32], now(), |_| true).unwrap();
         }
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let (at, listening) = (listener.local_addr().unwrap(), node.clone());
         thread::spawn(move || listening.listen(&listener));
         (node, at)
@@ -2717,6 +3077,7 @@ mod tests {
         assert_eq!(lock(&alone.peers).len(), 0);
     }
 
+    #[track_caller]
     fn until(done: impl Fn() -> bool) {
         let start = Instant::now();
         while !done() {
@@ -3031,7 +3392,7 @@ mod tests {
                 worked.fetch_add(1, Relaxed);
                 [0; 32]
             };
-            wallet.follow(&mut ledger, now(), work).map(|_| (ledger.end.height, worked.into_inner()))
+            wallet.follow(&mut ledger, now, work).map(|_| (ledger.end.height, worked.into_inner()))
         };
         assert_eq!(read((4, blocks[4].header.id(), seen)).unwrap(), (5, 0), "every block to the checkpoint, bare");
         assert_eq!(read((2, blocks[2].header.id(), seen)).unwrap(), (5, 2), "above it each block's work is looked at");
@@ -3039,13 +3400,65 @@ mod tests {
     }
 
     #[test]
+    fn a_reading_longer_than_a_block_may_be_ahead_takes_the_blocks_mined_meanwhile() {
+        let (blocks, batch) = (mine(peer::BATCH + 2), peer::BATCH as u64);
+        let (_a, at) = node("long", &blocks);
+        // The clock when the reading starts is at the first answer's last block; its work takes till the chain's end.
+        let (time, taken) = (|height: usize| blocks[height].header.time, AtomicU64::new(0));
+        let early = time(peer::BATCH + 1) - chain::FUTURE_LIMIT - 1;
+        let clock = || if taken.load(Relaxed) < batch - 1 { early } else { time(peer::BATCH + 1) };
+        let work = |_: &[u8; 32], _: &[u8]| {
+            taken.fetch_add(1, Relaxed);
+            [0; 32]
+        };
+        let mut ledger = wallet::Ledger::new(wallet::Viewer::new(&[9; 32], 1));
+        reader(at).follow(&mut ledger, clock, work).unwrap();
+        assert_eq!(ledger.end.height, batch + 2);
+    }
+
+    #[test]
+    fn a_reading_that_is_stopped_goes_on_from_the_part_it_saved() {
+        use wallet::{Ledger, PART, Viewer};
+        static STOP: AtomicBool = AtomicBool::new(false);
+        let blocks = mine(2 * usize::try_from(PART).unwrap() + 100);
+        let (_a, at) = node("part", &blocks);
+        let (saved, taken) = (Arc::new(Mutex::new(vec![])), AtomicU64::new(0));
+        let work = |_: &[u8; 32], _: &[u8]| {
+            // The wallet locks a little past the second part.
+            STOP.store(taken.fetch_add(1, Relaxed) == 2 * PART + 50, Relaxed);
+            [0; 32]
+        };
+        let mut wallet = reader(at);
+        wallet.halt = Some(|| STOP.load(Relaxed));
+        let keeps = Arc::clone(&saved);
+        wallet.part = Some(Box::new(move |view: &[u8]| lock(&keeps).push(view.to_vec())));
+        let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
+        assert_eq!(wallet.follow(&mut ledger, now, work).unwrap_err().kind(), ErrorKind::Interrupted);
+        // What it saved last is the chain to the second part, and a reading from it takes the rest alone.
+        STOP.store(false, Relaxed);
+        let views = std::mem::take(&mut *lock(&saved));
+        let mut ledger = Ledger::decode(Viewer::new(&[9; 32], 1), views.last().unwrap()).unwrap();
+        assert_eq!((views.len(), ledger.end.height), (2, 2 * PART + 1));
+        let before = taken.load(Relaxed);
+        reader(at).follow(&mut ledger, now, work).unwrap();
+        assert_eq!(ledger.end.height, blocks.len() as u64);
+        assert_eq!(taken.load(Relaxed) - before, 99, "none of the blocks read before");
+        // A reading of a chain with no more work than the store's view holds saves nothing over it.
+        let (mut lesser, keeps) = (reader(at), Arc::clone(&saved));
+        lesser.part = Some(Box::new(move |view: &[u8]| lock(&keeps).push(view.to_vec())));
+        lesser.floor = ledger.end.total;
+        lesser.follow(&mut Ledger::new(Viewer::new(&[9; 32], 1)), now, work).unwrap();
+        assert!(lock(&saved).is_empty());
+    }
+
+    #[test]
     fn a_node_behind_the_wallets_view_is_waited_for_not_read_again_from_the_first_block() {
         use wallet::{Ledger, Viewer};
         let blocks = mine(5);
-        let ((_a, a_at), (_b, b_at)) = (node("ahead", &blocks), node("behind", &blocks[..3]));
+        let ((_a, a_at), (_b, b_at)) = (node("ahead", &blocks), node("follows", &blocks[..3]));
         let follow = |at, ledger: &mut Ledger| {
             let mut wallet = reader(at);
-            wallet.follow(ledger, now(), |_, _| [0; 32])
+            wallet.follow(ledger, now, |_, _| [0; 32])
         };
         let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
         follow(a_at, &mut ledger).unwrap();
@@ -3070,7 +3483,7 @@ mod tests {
         let mut wallet = reader(a_at);
         wallet.path = vec![a.hop(), b.hop(), c.hop()];
         let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
-        wallet.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        wallet.follow(&mut ledger, now, |_, _| [0; 32]).unwrap();
         assert_eq!((ledger.end.height, c.height()), (5, 5));
         assert!(!lock(&a.backs).is_empty() && !lock(&b.backs).is_empty() && lock(&c.backs).is_empty());
         // A chunk under a number no way back has is dropped, and the link stays.
@@ -3092,9 +3505,10 @@ mod tests {
         let nonce = mempool::stamp(&tx);
         joined(&b, a_at, &b, 2);
         joined(&c, b_at, &c, 2);
-        // Each node says its key and its peers' keys, so the first knows the way on from the second.
-        let knows = |node: &Test, on: usize| lock(&node.routes).iter().any(|(.., on_from)| on_from.len() == on);
-        until(|| knows(&a, 2) && lock(&b.routes).len() == 2);
+        // Each node says its key and its peers' keys, so the first knows the way on from the second. The last may join
+        // the first too, and the ways are in no order.
+        let keys = [a.hop(), b.hop(), c.hop()];
+        until(|| lock(&a.routes).iter().any(|(_, hop, on)| *hop == keys[1] && on.contains(&keys[2])));
         // A wallet's part: it asks the node for the ways on, wraps for the three in turn, and sends.
         let mut stream = TcpStream::connect(a_at).unwrap();
         let (mut seal, mut open) = link::connect(&mut stream, [7; 64]).unwrap();
@@ -3104,9 +3518,9 @@ mod tests {
                 break ways;
             }
         };
-        let keys = [a.hop(), b.hop(), c.hop()];
         assert_eq!(ways[0], [keys[0]]);
-        assert!(ways[1][0] == keys[1] && ways[1][1..].contains(&keys[2]), "the second node's peers are named");
+        let on = ways.iter().find(|way| way[0] == keys[1]).expect("the way on from the second");
+        assert!(on[1..].contains(&keys[2]), "the second node's peers are named");
         let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce).encode();
         seal.send(
             &mut stream,
@@ -3149,7 +3563,6 @@ mod tests {
     }
 
     /// A notice for `node` as a relay, held by `by` as if the chain stood behind it: its keys and nothing else true.
-    #[cfg(feature = "circuits")]
     fn noticed(by: &Test, node: &Test, place: SocketAddr) {
         let key = Box::new(*node.identity.key());
         let (route, signature) = (node.route.public(), Box::new([0; peer::AM_SIGNATURE]));
@@ -3253,6 +3666,236 @@ mod tests {
         noticed(&b, &c, c_at);
         until(|| lock(&a.who).len() == 1 && lock(&b.who).len() == 2);
         ([a, b, c], a_at)
+    }
+
+    #[test]
+    fn a_relays_notice_goes_with_its_last_link_and_not_with_a_second_one() {
+        let blocks = mine(2);
+        let ((a, _), (b, b_at)) = (node("second-link-a", &blocks), node("second-link-b", &blocks));
+        noticed(&a, &b, b_at);
+        let name = keys::node_name(b.identity.key());
+        let [first, second] = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        lock(&a.who).extend([(first, name), (second, name)]);
+        a.left(second);
+        assert_eq!(lock(&a.notices).len(), 1, "the first link stands");
+        assert!(lock(&a.gone).is_empty() && a.next(&name) == Some(first));
+        a.left(first);
+        assert!(lock(&a.notices).is_empty() && lock(&a.gone).len() == 1);
+    }
+
+    #[test]
+    fn a_relays_notice_comes_back_when_a_link_shows_its_name() {
+        let blocks = mine(2);
+        let ((a, _), (b, b_at)) = (node("back-a", &blocks), node("back-b", &blocks));
+        noticed(&a, &b, b_at);
+        let name = keys::node_name(b.identity.key());
+        let [first, second, other] = [1, 2, 3].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        a.showed(first, name);
+        // The second link stands, but has not shown whose it is when the first ends.
+        a.left(first);
+        a.showed(other, [9; 32]);
+        assert!(lock(&a.notices).is_empty(), "another node's link brings nothing back");
+        a.showed(second, name);
+        assert!(lock(&a.notices).len() == 1 && a.next(&name) == Some(second));
+        // A relay started again has a later one, which is taken within the minute, once; no older one is.
+        let mut notice = lock(&a.notices)[0].clone();
+        assert!(!a.later(&name, &notice));
+        (notice.time, notice.route) = (notice.time + 1, a.route.public());
+        assert!(a.later(&name, &notice));
+        lock(&a.gone).clear();
+        assert!(!a.later(&name, &notice));
+        // A later one that came while its link was away stands.
+        a.left(second);
+        lock(&a.notices).push(notice.clone());
+        a.showed(first, name);
+        assert_eq!(*lock(&a.notices), [notice.clone()], "with its new key for packets");
+        // One whose key for packets another relay names by then stays aside.
+        a.left(first);
+        noticed(&a, &a, b_at);
+        lock(&a.notices)[0].route = notice.route;
+        a.showed(second, name);
+        assert_eq!(lock(&a.notices).len(), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "circuits")]
+    fn a_probes_far_end_is_a_relay_registered_now() {
+        let nodes = ["far-1", "far-2", "far-3", "far-4"].map(|name| node(name, &[]).0);
+        let held = node("far-holder", &[]).0;
+        for (i, relay) in (0..).zip(&nodes) {
+            noticed(&held, relay, "127.0.0.1:1".parse().unwrap());
+            lock(&held.notices)[usize::from(i)].bond.0 = [i; 64];
+        }
+        let (notices, names) = (lock(&held.notices).clone(), nodes.map(|n| keys::node_name(n.identity.key())));
+        let far =
+            |open: &[[u8; 32]]| far_end(&notices, open, &notices[0], &notices[1]).map(|n| keys::node_name(&n.key));
+        assert!((0..50).all(|_| far(&names[..3]) == Some(names[2])), "the fourth's bond ended");
+        assert_eq!(far(&names[..2]), None);
+    }
+
+    #[test]
+    fn of_two_links_to_a_node_the_one_that_stays_is_taken() {
+        let ((a, _), name, place) = (node("two-links", &mine(1)), [7; 32], SocketAddr::from(([127, 0, 0, 1], 9)));
+        let [theirs, ours] = [1, 2].map(|port| SocketAddr::from(([127, 0, 0, 1], port)));
+        for links in [[theirs, ours], [ours, theirs]] {
+            *lock(&a.who) = links.map(|at| (at, name)).to_vec();
+            let taken = |number: Option<u64>| {
+                let mut book = lock(&a.book);
+                book.dialed = vec![ours];
+                book.linked = vec![(ours, ours, None)];
+                book.linked.extend(number.map(|number| (theirs, place, Some(number))));
+                drop(book);
+                a.next(&name)
+            };
+            assert_eq!(taken(Some(0)), Some(theirs), "the other node refuses the link this one made");
+            assert_eq!(taken(None), Some(ours), "theirs is refused here, so never noted");
+            assert_eq!(taken(Some(u64::MAX)), Some(ours));
+        }
+        *lock(&a.who) = vec![(theirs, name)];
+        lock(&a.book).dialed.clear();
+        assert_eq!(a.next(&name), Some(theirs), "one link is the one");
+        lock(&a.book).linked.clear();
+        lock(&a.who).push((ours, name));
+        assert_eq!(a.next(&name), Some(theirs), "with no number said and neither made here, the first");
+        assert_eq!(a.next(&[8; 32]), None);
+    }
+
+    #[test]
+    #[cfg(feature = "circuits")]
+    fn a_probe_passes_through_a_relay_that_passes_its_cells_on_and_fails_at_one_that_does_not() {
+        use probe::Outcome::{Failed, NotRun, Passed};
+        let blocks = mine(2);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let c_at = listener.local_addr().unwrap();
+        let ((a, a_at), (b, b_at), (c, _)) = (
+            made("probe-a", &blocks, |_| true, |node| node.relaying(Some("127.0.0.1:1".parse().unwrap()))),
+            node("probe-b", &blocks),
+            made_on(listener, "probe-c", &blocks, |_| true, |node| node.relaying(Some(c_at))),
+        );
+        joined(&b, a_at, &b, 2);
+        joined(&c, b_at, &c, 2);
+        noticed(&a, &b, b_at);
+        noticed(&b, &c, c_at);
+        until(|| lock(&a.who).len() == 1 && lock(&b.who).len() == 2);
+        let notice = |node: &Test, place| {
+            let (key, route, signature) =
+                (Box::new(*node.identity.key()), node.route.public(), Box::new([0; peer::AM_SIGNATURE]));
+            Notice { key, bond: ([0; 64], 0), place, hub: 0, route, time: now(), signature }
+        };
+        let hops = [notice(&a, a_at), notice(&b, b_at), notice(&c, c_at)];
+        let from = lock(&c.forks).at(0).unwrap();
+        // Whether c's peer at a place has shown it is a or b, which may link to c again. A stream shows no name.
+        let both = [&a, &b].map(|node| keys::node_name(node.identity.key()));
+        let named = |at: &SocketAddr| lock(&c.who).iter().any(|(peer, name)| peer == at && both.contains(name));
+        let probed = |hops: &[Notice; 3]| {
+            let mut ended = None;
+            probe::probe(hops, from, 1_000, Duration::ZERO, |outcome| ended = Some(outcome));
+            ended
+        };
+        // The far end's node is read through the relay, and takes the stream as a client from outside.
+        assert_eq!(probed(&hops), Some(Passed));
+        until(|| lock(&c.exits.own).is_empty());
+        // Streams held open to the far end's node take no peer's place, keep no probe out, and one over the limit of a
+        // circuit, or ended as it opens, leaves nothing behind.
+        let held: Vec<_> = (0..70)
+            .map(|circuit| {
+                let mut far = c.own(c_at, (a_at, circuit, 1)).unwrap();
+                let (mut seal, open) = link::connect(&mut far, [1; 64]).unwrap();
+                seal.send(&mut far, &Message::GetRelays.encode()).unwrap();
+                // It says `Quiet` as a node does, so it is not dropped as silent however slow the test runs.
+                let mut out = far.try_clone().unwrap();
+                thread::spawn(move || {
+                    while seal.send(&mut out, &Message::Quiet.encode()).is_ok() {
+                        thread::sleep(QUIET);
+                    }
+                });
+                (far, open)
+            })
+            .collect();
+        until(|| lock(&c.peers).len() > PEERS - WANT);
+        // Each in a line of its own: `placed` takes the same lock.
+        assert_eq!(lock(&c.exits.own).len(), 64);
+        // The six ended for later ones have a peer's place until their threads see the end, and none after.
+        until(|| c.placed().iter().all(named));
+        assert!(c.own(c_at, (a_at, 69, 2)).is_some() && c.own(c_at, (a_at, 69, 3)).is_none(), "two on a circuit");
+        assert_eq!(probed(&hops), Some(Passed));
+        (0..70).for_each(|circuit| c.disown((a_at, circuit, 1)));
+        c.disown((a_at, 69, 2));
+        for (far, _) in &held {
+            _ = far.shutdown(Shutdown::Both);
+        }
+        until(|| lock(&c.exits.own).is_empty());
+        // With no stream left in `own`, these are all its peers.
+        until(|| c.placed().iter().all(named));
+        // A far end that refuses the stream says so through the relay checked, which is not blamed for it.
+        let other = Notice { place: "127.0.0.1:9".parse().unwrap(), ..hops[2].clone() };
+        assert_eq!(probed(&[hops[0].clone(), hops[1].clone(), other]), Some(NotRun));
+        // No guard to enter by: the relay was never asked, so the probe was not run.
+        let gone = Notice { place: "127.0.0.1:9".parse().unwrap(), ..hops[0].clone() };
+        assert_eq!(probed(&[gone, hops[1].clone(), hops[2].clone()]), Some(NotRun));
+        // A relay that does not pass the Extend on fails, whatever it answers or does not.
+        lock(&b.notices).clear();
+        assert_eq!(probed(&hops), Some(Failed));
+    }
+
+    #[test]
+    #[cfg(feature = "circuits")]
+    fn the_guards_of_probes_last_a_restart_60_days_and_their_notices_being_away() {
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-guards", std::process::id()));
+        _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let relays: Vec<[u8; 32]> = (1..=5).map(|i| [i; 32]).collect();
+        let mut kept = guards(&dir);
+        assert!(kept.is_empty(), "no file yet");
+        assert!(guarded(&mut kept, &relays, &relays) && kept.len() == GUARDS);
+        let first = kept.clone();
+        // With no notice here, as after a start, none is dropped, and none drawn for one that is away.
+        assert!(!guarded(&mut kept, &relays, &[]) && !guarded(&mut kept, &relays, &relays) && kept == first);
+        // One with no bond left is drawn again, and one 60 days old; the others stay.
+        let left: Vec<_> = relays.iter().copied().filter(|name| *name != first[0].0).collect();
+        assert!(guarded(&mut kept, &left, &left) && kept.len() == GUARDS && kept[..2] == first[1..]);
+        kept[0].1 = now() - GUARD;
+        let second = kept[1];
+        assert!(guarded(&mut kept, &left, &left) && kept.len() == GUARDS && kept[0] == second);
+        // The file gives back what was kept, none from a broken line, and none drawn later than now.
+        let line = |(name, drawn): &Guard| format!("{} {drawn}\n", hex(name));
+        let text = format!("é\n{} x\n{}{} {}\n", hex(&[9; 32]), line(&first[0]), hex(&[8; 32]), u64::MAX);
+        std::fs::write(dir.join("guards"), text).unwrap();
+        let (work, ok): (Work, ProofOk) = (|_, _| [0; 32], |_| true);
+        let node: Test = Node::open(&dir, false, work, ok).unwrap();
+        let read = lock(&node.guards.1).clone();
+        assert_eq!((read.len(), read[0], read[1].0), (2, first[0], [8; 32]));
+        assert!(read[1].1 <= now());
+        drop(node);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[cfg(feature = "circuits")]
+    fn a_check_passes_on_three_probes_passed_fails_on_two_failed_and_says_nothing_on_fewer_run() {
+        use probe::Outcome::{Failed, NotRun, Passed};
+        let verdict = |ended: [Option<probe::Outcome>; PROBES]| {
+            let check = Check::new([0; 32]);
+            for (probe, ended) in check.probes.iter().zip(ended) {
+                *lock(&probe.ended) = ended;
+            }
+            check.verdict()
+        };
+        assert_eq!(verdict([Some(Passed), Some(Passed), Some(Passed), Some(Failed)]), Some(true));
+        assert_eq!(verdict([Some(Passed), Some(Passed), Some(Failed), Some(Failed)]), Some(false));
+        assert_eq!(verdict([Some(Passed), Some(Passed), Some(Failed), Some(NotRun)]), None);
+        assert_eq!(verdict([Some(Passed), Some(Passed), None, None]), None);
+        // Its probes are drawn over the stretch's blocks, not its first alone, and none before its block is here; one not
+        // run is drawn again while a block is left to draw.
+        let late = (0..64).flat_map(|_| Check::new([0; 32]).probes).filter(|probe| probe.block >= STARTS / 2);
+        assert!(late.count() > 64, "about half of 256 start in the second half of the blocks");
+        let mut checks = [Check::new([0; 32])];
+        checks[0].probes.iter_mut().for_each(|probe| (probe.block, probe.at) = (1, Some(0)));
+        assert_eq!((due(&mut checks, 0).len(), due(&mut checks, 1).len(), due(&mut checks, 1).len()), (0, PROBES, 0));
+        checks[0].probes.iter().for_each(|probe| *lock(&probe.ended) = Some(NotRun));
+        assert!(due(&mut checks, STARTS).is_empty() && checks[0].probes[0].started, "no block left");
+        _ = due(&mut checks, STARTS - 1);
+        assert!(checks[0].probes.iter().all(|probe| lock(&probe.ended).is_none() && probe.block == STARTS - 1));
     }
 
     #[test]
@@ -3705,7 +4348,7 @@ mod tests {
 
         // A new link each time: proving is longer than a test's node waits for a silent peer.
         let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
-        link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        link(a_at).follow(&mut ledger, now, |_, _| [0; 32]).unwrap();
         assert_eq!((ledger.end.height, held(&ledger)), (a.height(), money::reward(1)));
         let (coins, fee) = wallet::choose(&ledger.notes, 1, 7, 1).unwrap();
         let pay = Payment {
@@ -3729,10 +4372,10 @@ mod tests {
         assert!(b.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, &b.work).unwrap());
 
         let (mut theirs, mut paid) = (link(b_at), Ledger::new(Viewer::new(&[6; 32], 1)));
-        theirs.follow(&mut paid, now(), |_, _| [0; 32]).unwrap();
+        theirs.follow(&mut paid, now, |_, _| [0; 32]).unwrap();
         assert_eq!(held(&paid), 7);
         until(|| a.height() == b.height());
-        link(a_at).follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        link(a_at).follow(&mut ledger, now, |_, _| [0; 32]).unwrap();
         assert_eq!(held(&ledger), money::reward(1) + money::reward(2) - 7 - fee, "from where it had got to");
     }
 
@@ -3762,7 +4405,7 @@ mod tests {
         until(|| !lock(&a.peers).is_empty());
         let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
         let link = reader(a_at);
-        { link }.follow(&mut ledger, now(), |_, _| [0; 32]).unwrap();
+        { link }.follow(&mut ledger, now, |_, _| [0; 32]).unwrap();
         let (coins, fee) = wallet::choose(&ledger.notes, 1, 7, 1).unwrap();
         let to = [(keys::address(&[6; 32], 0), 7, [0; 512])];
         let pay = Payment { coins: &coins, public: &[], to: &to, t_to: vec![], fee, swap: None, save: None };
@@ -3895,6 +4538,33 @@ mod tests {
         // A second link to the same place is not made.
         assert_eq!(comes.connect(&takes_at.to_string()).kind(), ErrorKind::AlreadyExists);
         assert_eq!(lock(&comes.peers).len(), 1);
+    }
+
+    #[test]
+    fn two_nodes_that_dial_each_other_at_once_keep_the_smaller_ones_link() {
+        let proof_ok: ProofOk = |_| true;
+        for smaller_first in [true, false] {
+            let name = |end: &str| format!("single-{smaller_first}-{end}");
+            let (small, small_at) = made(&name("small"), &[], proof_ok, |node| Node { id: 1, ..node });
+            let (large, large_at) = made(&name("large"), &[], proof_ok, |node| Node { id: 2, ..node });
+            until(|| [&small, &large].iter().all(|node| node.port.load(Relaxed) != 0));
+            let (one, other) = ((small.clone(), small_at), (large.clone(), large_at));
+            let ((first, first_at), (last, last_at)) = if smaller_first { (one, other) } else { (other, one) };
+            let number = first.id;
+            thread::spawn(move || first.connect(&last_at.to_string()));
+            // The last hears the first's place before its own link, dialed meanwhile, has a place among its peers.
+            until(|| lock(&last.book).linked.iter().any(|(.., id)| *id == Some(number)));
+            let dialed = thread::spawn(move || {
+                let (stream, at) = last.dial(&first_at.to_string()).unwrap();
+                last.talk(stream, at, true)
+            });
+            let places = |node: &Test| lock(&node.peers).iter().map(|(at, ..)| *at).collect::<Vec<_>>();
+            until(|| {
+                let came = places(&large);
+                let done = dialed.is_finished() || !smaller_first;
+                done && places(&small) == [large_at] && came.len() == 1 && came[0] != small_at
+            });
+        }
     }
 
     #[test]

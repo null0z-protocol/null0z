@@ -37,8 +37,9 @@ Sign the three programs in the folder before the zip is given out.
 starts again from nothing, so a machine that updates itself from the source knows to set its old chain aside
 then (keeping the node's `identity` and `peers` and the wallet's words). The two updaters do this:
 `tools/update.sh` for a Linux user service (`NULL0Z_ROOT`, `NULL0Z_SERVICE`) and `tools/update-miner.ps1` for a
-Windows scheduled task (`NULL0Z_ROOT`); each follows `main`, rebuilds, and sets the chain aside when
-`release/chain` changes.
+Windows scheduled task (`NULL0Z_ROOT`); each follows the tag `deployed`, which moves once the relays have passed a
+release, rebuilds, and sets the chain aside when `release/chain` changes. Clone its source at that tag:
+`git clone --branch deployed https://github.com/null0z-protocol/null0z.git src`.
 
 ## One click
 

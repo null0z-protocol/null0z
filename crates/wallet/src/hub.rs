@@ -32,7 +32,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 use tx::{TInput, TOutput, Tx};
 use wallet::{Ledger, SETTLED, Viewer};
 use zeroize::Zeroizing;
@@ -219,10 +219,7 @@ fn serve(home: &Path, at: &str, node: &str, relay: [u8; 32]) -> io::Result<()> {
     println!("{} channels pay this relay and it pays in {}; the fee is {}", hub.ins.len(), hub.outs.len(), coins(fee));
     // The chain as the relay saw it a little before the end it last followed, if it kept that: it reads on from
     // there. A hold not watched then was made after that end, so nothing was paid to it below.
-    let kept =
-        std::fs::read(dir.join("chain")).ok().and_then(|sealed| wallet::stored(&wallet::store_key(&seed), &sealed));
-    let kept = kept.and_then(|view| Ledger::decode(Viewer::new(&[0; 32], 0), &view));
-    let mut chain = kept.unwrap_or_else(|| Ledger::new(Viewer::new(&[0; 32], 0)));
+    let mut chain = viewed(&seed, &dir).unwrap_or_else(|| Ledger::new(Viewer::new(&[0; 32], 0)));
     // What comes back to the relay: at its bonds' owners, and where payers pay it.
     let owners = wallet::BONDS.map(|index| keys::t_address(&keys::transparent(&seed, index)));
     let receivers = hub.ins.values().map(|side| side.channel.receiver);
@@ -295,12 +292,30 @@ fn serve(home: &Path, at: &str, node: &str, relay: [u8; 32]) -> io::Result<()> {
     Ok(())
 }
 
+/// The view of the chain the relay saved in `dir`, if it saved one.
+fn viewed(seed: &Seed, dir: &Path) -> Option<Ledger> {
+    let view = wallet::stored(&wallet::store_key(seed), &std::fs::read(dir.join("chain")).ok()?)?;
+    Ledger::decode(Viewer::new(&[0; 32], 0), &view)
+}
+
+/// What to read on from once the node's chain left `left`: the view `kept`, or the first block if `left` was that
+/// view and got no further. The two in turn, as a node that prunes no longer has its first block to give.
+fn back(left: Ledger, kept: Option<Ledger>) -> Ledger {
+    let tried = |kept: &Ledger| (kept.end.height..=kept.end.height + 1).contains(&left.end.height);
+    let Some(mut kept) = kept.filter(|kept| !tried(kept)) else { return left.again(None) };
+    for at in left.t_addrs {
+        if !kept.t_addrs.contains(&at) {
+            kept.t_addrs.push(at);
+        }
+    }
+    kept
+}
+
 /// Follows the chain and sends it what the relay owes: closes, claims and its own holds taken back. A closed
 /// channel the chain holds nothing more of for the relay is forgotten.
 fn look(shared: &Shared) -> io::Result<()> {
     let mut chain = held(&shared.chain);
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
-    match connect(&shared.node)?.follow(&mut chain, now, &*shared.work) {
+    match connect(&shared.node)?.follow(&mut chain, wallet::clock, &*shared.work) {
         Ok(settled) => {
             // On disk goes what a long reading gave as settled, or the view taken that many blocks ago.
             let mut waiting = held(&shared.settling);
@@ -313,8 +328,13 @@ fn look(shared: &Shared) -> io::Result<()> {
             *held(&shared.looked) = Instant::now();
         }
         Err(error) => {
-            // The node's chain left the one followed: read it again from the first block.
-            *chain = std::mem::replace(&mut *chain, Ledger::new(Viewer::new(&[0; 32], 0))).again(None);
+            // Any other failure left the view at the last block it took whole, to read on from.
+            if error.kind() == ErrorKind::InvalidData {
+                let left = std::mem::replace(&mut *chain, Ledger::new(Viewer::new(&[0; 32], 0)));
+                *chain = back(left, viewed(&shared.seed, &shared.dir));
+                // The view waiting to be saved may be of the chain that was left.
+                *held(&shared.settling) = None;
+            }
             return Err(error);
         }
     }
@@ -1043,11 +1063,10 @@ fn taken(
     ledger.t_addrs.push(channel.holding(on));
     let (mut closed, mut claimed) = (false, false);
     loop {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
         // The link that followed the chain sends: it holds the registrations a path of relays is drawn from, and
         // a fresh one has none, so the close and claim were never sent (audit #142).
         let mut link = connect(node)?;
-        link.follow(&mut ledger, now, randomx::work())?;
+        link.follow(&mut ledger, wallet::clock, randomx::work())?;
         let there = ledger.public.iter().find(|coin| Some(coin.address) == watched).map(|coin| (coin.tx, coin.index));
         let height = ledger.end.height;
         if claimed && there.is_none() {
@@ -1263,6 +1282,24 @@ fn own_tx(node: &str, tx: Tx, randomness: [u8; 32]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relay_whose_chain_was_left_reads_on_from_the_view_it_kept_not_from_the_first_block() {
+        let view = |height, t_addrs: &[TAddr]| {
+            let mut view = Ledger::new(Viewer::new(&[0; 32], 0));
+            (view.end.height, view.t_addrs) = (height, t_addrs.to_vec());
+            view
+        };
+        let (bond, channel) = ([1; keys::T_ADDR], [2; keys::T_ADDR]);
+        let from = |left, kept| back(view(left, &[bond, channel]), kept).end.height;
+        let read = back(view(2_283, &[bond, channel]), Some(view(2_261, &[bond])));
+        assert_eq!(read.end.height, 2_261);
+        assert_eq!(read.t_addrs, [bond, channel], "what it watches since is watched still");
+        let kept = || Some(view(2_261, &[bond]));
+        assert_eq!((from(2_261, kept()), from(2_262, kept())), (0, 0), "the chain left the kept view too");
+        assert_eq!(from(0, kept()), 2_261, "a node that prunes has no first block to give");
+        assert_eq!(from(2_283, None), 0);
+    }
 
     #[test]
     fn the_secret_is_shown_only_for_a_hold_the_chain_still_gives() {

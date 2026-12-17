@@ -126,7 +126,7 @@ use keys::{Seed, TAddr};
 use std::io::{self, Error, ErrorKind, Read};
 use std::net::TcpStream;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use tx::TOutput;
 use wallet::{Disclosure, Ledger, Node, PENDING, Paid, Payment, Viewer, coins};
 use zeroize::Zeroizing;
@@ -1336,7 +1336,8 @@ fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr]) -> i
         if let Some(more) = t_addrs_out.get(ledger.t_addrs.len()..) {
             ledger.t_addrs.extend_from_slice(more);
         }
-        match follow(Some((&reader.key, store)), ledger, stored, at, &work) {
+        let best = most.as_ref().map_or(0, |(most, _)| most.end.total);
+        match follow(Some((&reader.key, store, best)), ledger, stored, at, &work) {
             Ok((ledger, node, settled)) if most.as_ref().is_none_or(|(most, _)| ledger.end.total > most.end.total) => {
                 if let Some(settled) = settled {
                     save(&reader.key, store, &settled)?;
@@ -1368,14 +1369,18 @@ fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr]) -> i
 /// `ledger` brought up to the chain of the node at `at`, and what of it is settled enough to save. `stored` says
 /// the ledger came from the store: then a chain that left it is read again from the first block. The chain is
 /// read through three relays when the wallet knows of them from its last run, kept beside its `store`, and the
-/// node is not on this machine.
+/// node is not on this machine. With a store the reading is saved as it goes (`Node::part`), but no part with no
+/// more work than the view it began from or than the store's third part, the work of a chain another node gave.
 fn follow(
-    store: Option<(&Digest, &Path)>,
+    store: Option<(&Digest, &Path, u128)>,
     mut ledger: Ledger,
     stored: bool,
     at: &str,
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
 ) -> io::Result<Followed> {
+    // No part of a reading is saved that has less work than the view it began from, or than `least`.
+    let floor = store.map_or(0, |(.., least)| least).max(ledger.end.total);
+    let store = store.map(|(key, store, _)| (key, store));
     // Halted before a path is built, whose relays are each a network wait.
     if halted() {
         return Err(Error::new(ErrorKind::Interrupted, "the wallet locked"));
@@ -1384,15 +1389,20 @@ fn follow(
     let heeding = |mut node: Node<TcpStream>| {
         node.halt = SERVING.get().map(|()| halted as fn() -> bool);
         node.reached = SERVING.get().map(|()| &REACHED);
+        // A long reading is saved as it goes: one stopped by a lock, or with the program, goes on from there.
+        node.floor = floor;
+        node.part = store.map(|(key, store)| {
+            let (key, store) = (Zeroizing::new(*key), store.to_path_buf());
+            Box::new(move |view: &[u8]| drop(save(&key, &store, view))) as wallet::Keep
+        });
         node
     };
     let mut node = heeding(match store.and_then(|(key, store)| circuit(key, store, &ledger, at)) {
         Some(node) => node,
         None => connect(at)?,
     });
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs());
     let birthday = store.and_then(|(_, store)| wallet::birthday(store));
-    let mut settled = node.follow(&mut ledger, now, &work);
+    let mut settled = node.follow(&mut ledger, wallet::clock, &work);
     if settled.as_ref().is_err_and(|e| e.kind() == ErrorKind::Interrupted) {
         return Err(Error::new(ErrorKind::Interrupted, "the wallet locked"));
     }
@@ -1410,7 +1420,7 @@ fn follow(
             ledger = ledger.again(birthday);
         }
         node = heeding(connect(at)?);
-        settled = node.follow(&mut ledger, now, &work);
+        settled = node.follow(&mut ledger, wallet::clock, &work);
     }
     if stored && settled.as_ref().is_err_and(|e| e.kind() == ErrorKind::InvalidData) {
         // The node's chain left the stored one below where it was saved, or a node answered what the ledger refused:
@@ -1426,7 +1436,7 @@ fn follow(
             theirs.unwrap_or_else(|e| format!("did not say ({e})"))
         );
         ledger = ledger.again(birthday);
-        settled = node.follow(&mut ledger, now, &work);
+        settled = node.follow(&mut ledger, wallet::clock, &work);
     }
     // A payment goes by relays the chain registers, as this wallet followed it, and the next run reads by them.
     node.relays = ledger.registered().copied().collect();
@@ -1541,12 +1551,11 @@ static DIRECT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// last block, which must come to the same chain-wide state or nothing is written. Writes the state to `dir/state`
 /// and prints the parts of `chain::CHECKPOINT` in hex.
 fn checkpoint(at: &str, dir: &Path) -> io::Result<()> {
-    let (work, now) =
-        (randomx::work(), SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs()));
+    let work = randomx::work();
     let read = |ledger: &mut Ledger, until| {
         let mut node = connect(at)?;
         node.until = until;
-        node.follow(ledger, now, &work).map(|_| ())
+        node.follow(ledger, wallet::clock, &work).map(|_| ())
     };
     let viewer = wallet::Viewer::new(&[0; 32], ADDRESSES);
     let mut whole = Ledger::new(viewer.clone());

@@ -14,20 +14,20 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
   if ML-DSA is broken.
 - **Encryption to a receiver:** ML-KEM-1024 (FIPS 203), then AES-256-GCM.
 - **Hashing:** SHAKE256 as TupleHash256 with a tag for each use. Every output carries a second commitment
-  under SHA-512, the fallback if SHAKE256 is broken.
+  under BLAKE2b-512, the fallback if SHAKE256 is broken.
 - **Shielded payments:** a payment publishes nullifiers, commitments, ciphertexts and one proof. The proof
   shows that the notes spent exist and belong to the spender, that the amounts balance, and that the spender's
-  ML-DSA-87 signature over the transaction verifies. It is hash-based, with a soundness error of at most 2^-192.5 classically, in the Johnson-bound regime; about 2^-96 against quantum query attacks (t^2 * eps in the quantum random-oracle model): 400 kB, about 6 s
-  to make and 0.36 s to verify for two notes in and two out.
+  ML-DSA-87 signature over the transaction verifies. It is hash-based: forging one takes about 2^256 hash queries
+  classically and about 2^129 quantum queries. For two notes in and two out it is 565 to 569 kB, takes 5.4 s to make on
+  a 16-thread desktop processor and 0.31 s to verify.
 - **Transparent pool:** optional public addresses and coins, with shielding and unshielding between the pools.
-- **Proof of work:** RandomX in light mode, 300-second blocks, ASERT difficulty (half-life 12 blocks) after LWMA-1 for the first 60.
+- **Proof of work:** RandomX, mined directly or merged with Monero, 300-second blocks, ASERT difficulty from the first
+  block.
 - **Supply:** Bitcoin's issuance schedule at 300-second blocks, 20,835,912.5 NLZ, followed by a tail of
   0.3 NLZ a block. No coins exist before the first mined block. For blocks 1 to 419,999, 6.9% of the subsidy
-  is paid to a treasury address.
-- **Block size:** 20 MB without proofs and 40 MB of proofs, about 98 payments a block. Proofs of several
-  payments can be merged into one.
-- **Payment channels:** one-way channels in the transparent pool, and a hub program that passes a payment
-  from one channel to another for a fee, without being able to take it.
+  is paid to a treasury address and 6.9% to the relays' pool, then 10% to the pool.
+- **Block size:** 20 MB without proofs and 40 MB of proofs, about 52 shielded payments a block beside about 17 moves
+  between pools. Up to four proofs of one shape can be merged into one.
 - **Wallet:** a 24-word backup, memos, savings that a second wallet can recover after a lock, and disclosure
   of single payments to a third party.
 - **Network:** links between nodes are encrypted with ML-KEM-1024 and AES-256-GCM. A wallet sends each payment
@@ -39,25 +39,20 @@ The full design is in [docs/spec.md](docs/spec.md).
 
 ## Status
 
-Null0z is under development. There is no main network. A public test network runs; its coins have no value.
+A public test network runs; its coins have no value.
 
-What runs: the node, the miner, the wallet, shielded and transparent payments, channels and the hub, proof
-merging, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
-network). On the public test network, payments have been sent through three registered relays and through
-a public hub.
+What runs: the node, the miner, the wallet, shielded and transparent payments, the relays and their pay,
+NLZ Router, the desktop app for Windows, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
+network). Planned work is on the [roadmap](https://null0z.org/technology#roadmap).
 
-The public test network's first nodes, each also a relay, are
+The public test network's first nodes, each also a relay on the same port, are
 `5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`,
 `77.216.251.212:18445=1f054ba6578664a6ce990f6e838b4fa08568ead6eefc97f11ed18c2242070029` and
 `68.164.5.219:18445=9488cda017da1892e635a222aae5f7530e86e25dd82743f212171dcac37b4c79`
-(address, then the node's name); each also runs a public hub on port 18446.
-[docs/running.md](docs/running.md) says how to join it. A server joins as node, relay and hub with one script,
-[null0z.org/setup-server.sh](https://null0z.org/setup-server.sh) (steps: [Run a server](https://null0z.org/docs#server)). Signed programs are
-not yet given out: build from source. The longer list of unbuilt parts is under
-[Open work](https://null0z.org/docs#missing) on the website.
-
-The cryptographic design and the proof system have not been reviewed by anyone outside the project. Do not
-use this software to hold value.
+(address, then the node's name).
+[docs/running.md](docs/running.md) says how to join it. A server joins as node and relay with one script,
+[null0z.org/setup-server.sh](https://null0z.org/setup-server.sh) (steps: [Run a server](https://null0z.org/docs#server)). Signed programs are on
+[Downloads](https://null0z.org/downloads).
 
 ## Building
 
@@ -131,7 +126,6 @@ Each primitive is tested against official vectors. The proof tests take several 
 - [docs/running.md](docs/running.md): running a node, mining and the wallet
 - [docs/benchmarks.md](docs/benchmarks.md): measured sizes and times
 - [docs/block.md](docs/block.md): block limits and proof merging
-- [docs/channels.md](docs/channels.md): payment channels and hubs
 - [docs/difficulty.md](docs/difficulty.md): difficulty when a large miner comes and goes
 - [docs/limits.md](docs/limits.md): what a user has to trust, what is still classical, what is not finished
 - [docs/zero-knowledge-binary.md](docs/zero-knowledge-binary.md): how the proof hides the spender's secrets
@@ -139,8 +133,8 @@ Each primitive is tested against official vectors. The proof tests take several 
 
 ## Security
 
-Report faults by opening an issue on this repository. No network with value exists, so no private channel
-is kept for reports.
+Report a fault privately, through this repository's Security tab ("Report a vulnerability"), not in an issue. Say the
+commit, what an attacker gains, and how to show it.
 
 ## License
 

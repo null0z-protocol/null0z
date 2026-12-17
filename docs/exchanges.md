@@ -70,22 +70,21 @@ RandomX hashrate for hire.
 2. Monero's rate: `monerod`'s `get_info`, its `difficulty` over 120.
 3. The attacker's rate: the largest of those not merge-mining NLZ, from the pools' published rates.
 
-Depth for the attacker's rate as a share of NLZ's, from the calculation in Bitcoin's paper (section 11), with a
-block every five minutes:
+Depth for the attacker's rate as a share of NLZ's, with a block every five minutes:
 
-| Attacker's rate over NLZ's | Chance under 0.1% | Chance under one in a million |
+| Attacker's rate over NLZ's | Chance under 0.1% | Chance under 0.01% |
 |---|---|---|
-| 0.10 | 5 blocks, 25 min | 10 blocks, 50 min |
-| 0.25 | 11 blocks, 55 min | 21 blocks, 1.8 h |
-| 0.50 | 34 blocks, 2.8 h | 69 blocks, 5.8 h |
-| 0.75 | 170 blocks, 14 h | 352 blocks, 29 h |
+| 0.10 | 6 blocks, 30 min | 8 blocks, 40 min |
+| 0.25 | 14 blocks, 70 min | 22 blocks, 1.8 h |
+| 0.50 | 72 blocks, 6 h | 120 blocks, 10 h |
+| 0.75 | none within eight days | none within eight days |
 | 1 or more | no depth is safe | no depth is safe |
 
-The table is the exact race, an attacker stamping its blocks as it mines them. An attacker mining in private
-may stamp each block one second after its parent instead: its difficulty then rises by 2^(1/36) a block and its
-work is carried by fewer, heavier blocks, the same on average and spread more widely, and that spread does not
-shrink with time (audit #148, `docs/difficulty.md`). Its chance of being ahead, measured over 20,000 to 40,000
-runs:
+Each depth holds for the calculation in Bitcoin's paper (section 11) and for three ways an attacker mining in private
+can stamp its blocks, each simulated 625,000 times or more. The worst of them stamps each block one second after the
+median of the last eleven: its difficulty rises and its work is carried by fewer, heavier blocks, the same on average
+and spread more widely. That spread does not shrink with time (`docs/difficulty.md`). The chance of being ahead after a
+longer wait, with each block stamped one second after its parent, measured over 20,000 to 40,000 runs:
 
 | Attacker's share of all the work | After 24 h | 48 h | 96 h | 192 h |
 |---|---|---|---|---|
@@ -93,9 +92,9 @@ runs:
 | 0.40 | 0.2% | 0.05% | | none in 20,000 |
 | 0.45 | 7.5% | 5.0% | 3.3% | 2.7% |
 
-The depths above rest on the larger of the two: confirmations protect against an attacker with less than 0.40 of
-the work, where a day's wait (288 blocks) covers it. Above about 0.43 of the work no number of confirmations
-brings the chance under 0.1%: no depth protects, and deposits stop.
+Confirmations protect against an attacker with less than 0.40 of the work, where a day's wait (288 blocks) covers it.
+Above about 0.43 of the work no number of confirmations brings the chance under 0.1%: no depth protects, and deposits
+stop.
 
 When the ratio reaches 1, stop crediting deposits. The rates change as pools join or leave: measure them before
 every change to the depth, and at least daily.

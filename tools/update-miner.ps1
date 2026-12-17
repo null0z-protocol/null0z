@@ -1,13 +1,14 @@
-# Keeps an unattended Windows miner of the public test network current (docs/running.md): the source at GitHub's
-# main, rebuilt on a new commit; the chain set aside when the network starts a new one (release/chain changes),
-# keeping the node's identity and peers; the miner running hidden at below-normal priority and unlisted (no peer
-# learns its address, from protocol 14). A main that is not a
-# fast-forward of the commit built is refused. Everything it does goes in update.log.
+# Keeps an unattended Windows miner of the public test network current (docs/running.md): the source at the
+# tag `deployed`, which moves once the relays have passed a release, rebuilt when it moves; the chain set aside when
+# the network starts a new one (release/chain changes), keeping the node's identity and peers; the miner running
+# hidden at below-normal priority and unlisted (no peer learns its address, from protocol 14). A commit that is not a
+# fast-forward of the one built is refused, and an older one is never gone back to. Everything it does goes in
+# update.log.
 #
-# Layout under $env:NULL0Z_ROOT (%USERPROFILE%\null0z if unset): src (a clone of the repository), bin, chain,
-# address (the address to mine to), and the empty file fast for RandomX's fast mode (2 GB a thread). Needs Git,
-# Rust (x86_64-pc-windows-gnu), WinLibs MinGW-w64 and CMake under %LOCALAPPDATA%\cmake. Run it every 10 minutes
-# and at sign-in from a scheduled task:
+# Layout under $env:NULL0Z_ROOT (%USERPROFILE%\null0z if unset): src (`git clone --branch deployed` of the
+# repository), bin, chain, address (the address to mine to), and the empty file fast for RandomX's fast mode
+# (2 GB a thread). Needs Git, Rust (x86_64-pc-windows-gnu), WinLibs MinGW-w64 and CMake under %LOCALAPPDATA%\cmake.
+# Run it every 10 minutes and at sign-in from a scheduled task:
 #   powershell.exe -NoProfile -WindowStyle Hidden -ExecutionPolicy Bypass -File <this file>
 $root = if ($env:NULL0Z_ROOT) { $env:NULL0Z_ROOT } else { Join-Path $env:USERPROFILE 'null0z' }
 $src = Join-Path $root 'src'
@@ -22,14 +23,17 @@ $env:PATH = "$env:USERPROFILE\.cargo\bin;$env:PATH"
 foreach ($d in Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Directory -Filter 'BrechtSanders.WinLibs*' -ErrorAction SilentlyContinue) { $env:PATH = "$($d.FullName)\mingw64\bin;$env:PATH" }
 foreach ($d in Get-ChildItem "$env:LOCALAPPDATA\cmake" -Directory -Filter 'cmake-*' -ErrorAction SilentlyContinue) { $env:PATH = "$($d.FullName)\bin;$env:PATH" }
 
-git -C $src fetch -q origin main
+git -C $src fetch -q --force origin refs/tags/deployed:refs/tags/deployed
 if ($LASTEXITCODE -ne 0) { Write-Log 'GitHub not reached; trying again next time' }
 $have = git -C $src rev-parse HEAD
-$want = git -C $src rev-parse origin/main
+$want = git -C $src rev-parse -q --verify 'refs/tags/deployed^{commit}'
+if ($LASTEXITCODE -ne 0) { $want = $have }
+git -C $src merge-base --is-ancestor $want $have
+if ($LASTEXITCODE -eq 0) { $want = $have }
 # Only a fast-forward is taken: a rewritten history is refused and the miner keeps its last build.
 $refused = $false
 if ($have -ne $want) {
-    git -C $src merge -q --ff-only origin/main 2>$null
+    git -C $src merge -q --ff-only $want 2>$null
     if ($LASTEXITCODE -ne 0) { $refused = $true; Write-Log "refused $($want.Substring(0, 7)): not a fast-forward of $($have.Substring(0, 7))" }
 }
 if (-not $refused -and ($have -ne $want -or -not (Test-Path (Join-Path $bin 'node.exe')))) {

@@ -580,8 +580,30 @@ blocks, 24 a period).
 
 - At a stretch's first block, the lot draws for every registered relay one of the others to check it: the checker
   is the `TupleHash256("lot"; block ID, name)` mod (relays − 1)-th of the others.
-- The checker sends the relay a packet that asks for an answer (`crates/route`) at a time of its choosing in the
-  stretch.
+- The checker probes the relay by circuits (`node`'s `probe`), 4 a stretch, each drawn evenly for one of the stretch's
+  first 69 blocks and started up to an eighth of a stretch's planned time after that block comes. Its client end
+  enters over a client's link by one of its three guards, drawn for each probe from those apart from the relay; the
+  relay checked is the middle; the far end is drawn from the relays apart from both, never the checker itself. A guard
+  is kept 60 days, in the file `guards` of the node's directory, dropped sooner only when its relay is no longer
+  registered; one that is away is kept. The stream is a chain read at the far end's own node, as a wallet reads the
+  chain: the link to that node, which must show it is the far end by its signature, then headers from far enough back
+  to make 20 to 400 bodies, or for one probe in four a transfer drawn log-uniform from 100 to 10,000. The far end's
+  node takes such a stream as a peer from outside, at most 2 a circuit and 64 at once, one more ending the oldest,
+  apart from its peers' places.
+- Each step has 30 s: the guard's link and first hop, each Extend, the stream's opening, each answer's next cell after
+  the one before; a probe has 600 s in all. A probe that ends before the Extend to the relay checked is sent was not
+  run, and is drawn again for a later block while the stretch has one. After that Extend, a refusal, a `Destroy` or
+  silence fails it, so a relay cannot choose which probes count; only the far end's own word that it ends the stream,
+  which shows the relay passed the cells on, leaves the probe not run. The circuit runs the padding machine every
+  client's runs, and is kept up to 10 minutes after its read, as a client keeps one.
+- The check passes on 3 probes passed and fails on 2 failed. With fewer run by the stretch's end, the relay is left
+  out of the report, which counts as a report not made for the checker and does not judge the relay. A build without
+  circuits still checks by a packet that asks for an answer (`crates/route`), in the stretch's first quarter.
+- Until the chain counts probes, what these checks leave open: the lot is public, so a checker can report a pass it
+  never probed for a relay it favours; the checker's guard sees a relay's address as its client and can tell that its
+  circuits are likely probes, and a far end can tell the chain reads it serves, each for its own share of the probes;
+  a relay that passes cells on slowly, each within 30 s, passes; the first position is not probed; and dropping about
+  a tenth of circuits is within the 3-of-4 rule.
 - In the next stretch it puts in a block a report: key 2,592 | stretch u64 | entries u16 | (name 32 | passed u8)
   each, at most `ENTRIES` (256) | signature 4,627. The report is signed under ML-DSA-87 with the checker's lasting key,
   context `null0z-report`.
@@ -595,9 +617,9 @@ blocks, 24 a period).
 
   A relay no check of which was reported earns nothing.
 
-**Probes** (designed to replace the packet check). A check is a circuit the relay cannot tell from a client's: the
-relay passes its cells on rather than answering them, and the far end returns a receipt the checker verifies and its
-report cites.
+**Probes counted by the chain** (designed, with a reset). A check is a circuit the relay cannot tell from a
+client's: the relay passes its cells on rather than answering them, and the far end returns a receipt the checker
+verifies and its report cites.
 
 **The draw.**
 

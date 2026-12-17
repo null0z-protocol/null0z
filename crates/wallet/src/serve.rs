@@ -44,7 +44,7 @@
 //!   `reading` is `true` from an unlock until the chain is first read, the answer then being the store's, as of
 //!   its `height`, a little under where the wallet last read (with no store, `node` until then); `private` less what is sent and not yet mined, which is `pending_out`; `ready` the part of it a
 //!   payment spends, in the two newest pools, and `ready_in` the seconds until every note of an older pool has
-//!   moved and can be spent (`null` with none); `waiting` the mining rewards not yet spendable, the first
+//!   moved and can be spent (`null` with none), if the app asks for each move as it comes due, one a block; `waiting` the mining rewards not yet spendable, the first
 //!   of them from `ripens_at` (`null` with none), the `height` from which it is; `moving` the notes of a
 //!   pool older than the one before, which are spent only once moved (spec: "The pool schedule"); `moves` the notes
 //!   the next payment moves first, each in a transaction of its own.
@@ -468,6 +468,15 @@ impl Service<'_> {
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         // A payment never moves a note first; what waits to move is the refusal's reason.
         let sent = send(command, &rest, seed, &reader, self.store, followed);
+        // The payment shows at once, not from the next following: also one whose sending ended in an error.
+        let stored = std::fs::read(self.store).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
+        let stored = stored.and_then(|saved| Ledger::decode(reader.viewer.clone(), &saved));
+        let mut open = held(&self.open);
+        let view = open.as_mut().filter(|open| Arc::ptr_eq(&open.reader, &reader)).and_then(|open| open.view.as_mut());
+        if let (Some(view), Some(stored)) = (view, stored) {
+            view.sent_since(&stored);
+        }
+        drop(open);
         Ok(Zeroizing::new(format!(r#"{{"txid":"{}"}}"#, rpc::hex(&sent.map_err(|e| refused(&e))?))))
     }
 
@@ -479,7 +488,10 @@ impl Service<'_> {
         let reader = reader.ok_or_else(|| wrong("locked", "the wallet is locked"))?;
         let nodes = held(&self.node).clone();
         let followed = chain(&reader, self.store, &nodes, &[]).map_err(|e| wrong("node", &e.to_string()))?;
-        moved(seed, &reader, self.store, &nodes, followed, now).map_err(|e| refused(&e))?;
+        let (view, ..) = moved(seed, &reader, self.store, &nodes, followed, now).map_err(|e| refused(&e))?;
+        if let Some(open) = held(&self.open).as_mut().filter(|open| Arc::ptr_eq(&open.reader, &reader)) {
+            (open.view, open.read) = (Some(view), true);
+        }
         Ok(Zeroizing::new("{}".to_owned()))
     }
 

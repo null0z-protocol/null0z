@@ -25,8 +25,8 @@ use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
 use hash::{Digest, Tag, hash};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024PublicKey};
 use std::io::{self, ErrorKind, Read, Write};
-use std::net::TcpStream;
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream};
+use std::time::{Duration, Instant};
 use zeroize::{Zeroize, Zeroizing};
 
 /// The most bytes in one message: a block with its proofs, and the byte that says it is one.
@@ -241,6 +241,24 @@ fn halves(secret: &[u8; 32], key: &[u8], sealed: &[u8]) -> (Half, Half) {
 /// How long a proxy has to answer: Tor builds a circuit first, which takes seconds and sometimes a minute.
 const PROXIED: Duration = Duration::from_secs(120);
 
+/// A connection to `at`, made within `wait`, that any handle to it ends. On Windows one made by `try_clone` just after
+/// `connect_timeout` may take the stream for one not connected, for good: its `shutdown` fails and the stream stays
+/// open. So the stream is given out once a new handle knows better, within a millisecond or two.
+///
+/// # Errors
+/// If `at` does not take the connection within `wait`, or it ends at once.
+pub fn reached(at: &SocketAddr, wait: Duration) -> io::Result<TcpStream> {
+    let (stream, start) = (TcpStream::connect_timeout(at, wait)?, Instant::now());
+    while stream.try_clone()?.peer_addr().is_err() {
+        stream.peer_addr()?;
+        if start.elapsed() > wait {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    Ok(stream)
+}
+
 /// A connection to `to`, a name or number and a port (`abc.onion:18444`), made by the SOCKS5 proxy at `proxy`
 /// (spec: "Network"): Tor's is at `127.0.0.1:9050`. The name goes to the proxy as it is, so nothing is looked up
 /// here and the far side sees the proxy's address, not this machine's. The stream is left with a read timeout.
@@ -277,6 +295,26 @@ pub fn proxied(proxy: &str, to: &str) -> io::Result<TcpStream> {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn a_stream_just_reached_is_ended_by_any_handle_to_it() {
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| {
+                    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                    let at = listener.local_addr().unwrap();
+                    for _ in 0..100 {
+                        let stream = reached(&at, Duration::from_secs(5)).unwrap();
+                        let handle = stream.try_clone().unwrap();
+                        let (mut far, _) = listener.accept().unwrap();
+                        handle.shutdown(std::net::Shutdown::Both).unwrap();
+                        far.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+                        assert_eq!(far.read(&mut [0]).unwrap(), 0, "the other end sees it");
+                    }
+                });
+            }
+        });
+    }
 
     /// One end of a stream: what it will read, and what it has written.
     struct End(Cursor<Vec<u8>>, Vec<u8>);

@@ -32,7 +32,7 @@ use peer::Message;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
-use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::net::{IpAddr, Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{Receiver, Sender, channel};
@@ -44,6 +44,12 @@ use tx::Proved;
 /// The streams an exit has open at once, and on one circuit (provisional): each takes two threads.
 const EXITS: usize = 1024;
 const EXITS_EACH: usize = 32;
+/// The streams open at once to the relay's own node, and on one circuit (provisional): chain reads and probes. One
+/// more ends the oldest, so streams held open keep nobody out.
+const OWN: usize = 64;
+const OWN_EACH: usize = 2;
+/// How long this machine's own listener may take to answer: nothing but a wrong address makes it slow.
+const HERE: Duration = Duration::from_secs(1);
 /// How long a stream waits for its place to take the connection.
 const CONNECT: Duration = Duration::from_secs(10);
 /// How long a stream's reader waits before it looks again at a window that was shut.
@@ -83,6 +89,9 @@ pub(crate) struct Exits {
     /// count against `EXITS` and `EXITS_EACH` with the open ones, or a flood of names that never resolve would make a
     /// thread each.
     opening: Mutex<HashSet<Key>>,
+    /// The streams open to the relay's own node, at most `OWN`, the oldest first: each with the port on this machine
+    /// it comes from, by which the node takes it as a client from outside (`Node::outside`), and its connection.
+    pub(crate) own: Mutex<Vec<(Key, u16, TcpStream)>>,
     /// Each link's queue of cells, every queued cell by queue and circuit, the oldest first, and the queues made.
     queues: Mutex<HashMap<SocketAddr, Queue>>,
     ledger: Arc<Mutex<Ages<Queued>>>,
@@ -227,7 +236,7 @@ impl Exits {
         let (asked, waiting, made) = (Mutex::new(asked), Mutex::new(waiting), AtomicU64::new(0));
         let meter =
             Arc::new(Meter { limits: Limits::default(), file: std::path::PathBuf::default(), state: Mutex::default() });
-        let opening = Mutex::default();
+        let (opening, own) = (Mutex::default(), Mutex::default());
         Self {
             places: vec![],
             ports: vec![],
@@ -235,6 +244,7 @@ impl Exits {
             waiting,
             writers,
             opening,
+            own,
             queues,
             ledger,
             made,
@@ -363,7 +373,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn listed(&self, place: &[u8]) -> bool {
         let Ok(place) = std::str::from_utf8(place) else { return false };
         match place.parse() {
-            Ok(at) => self.exits.places.contains(&at) || self.reaches(at),
+            Ok(at) => self.exits.places.contains(&at) || self.reaches(at) || self.relay == Some(at),
             Err(_) => place.rsplit_once(':').is_some_and(|(host, port)| {
                 !host.is_empty() && !circuit::nlz(host) && port.parse().is_ok_and(|port| self.carries(port))
             }),
@@ -483,12 +493,19 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         };
         // An address of this machine's other than the one registered is known only once reached: a link from the
         // machine to itself has one address at both ends (audit #132). A listed place may be this machine's.
-        let opened = at.iter().find_map(|at| {
-            let far = TcpStream::connect_timeout(at, CONNECT).ok()?;
-            (self.exits.places.contains(at) || !itself(&far)).then_some(far)
-        });
+        let own = place.parse().ok().filter(|at| self.relay == Some(*at));
+        let opened = own.map_or_else(
+            || {
+                at.iter().find_map(|at| {
+                    let far = link::reached(at, CONNECT).ok()?;
+                    (self.exits.places.contains(at) || !itself(&far)).then_some(far)
+                })
+            },
+            |place| self.own(place, key),
+        );
         lock(&self.exits.opening).remove(&key);
         let Some((mut far, near)) = opened.and_then(|far| far.try_clone().ok().map(|near| (far, near))) else {
+            self.disown(key);
             self.circuited(|relay| relay.end(circuit, stream));
             return;
         };
@@ -503,6 +520,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if !open {
             // The client ended it, or the circuit went, while it was being opened.
             lock(&self.exits.writers).remove(&key);
+            self.disown(key);
             _ = far.shutdown(Shutdown::Both);
             return;
         }
@@ -549,8 +567,41 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         // What it reaches is done, or the stream is gone: the client is told, if it was not the one to end it.
         lock(&self.exits.writers).remove(&key);
+        self.disown(key);
         self.circuited(|relay| relay.end(circuit, stream));
         _ = far.shutdown(Shutdown::Both);
+    }
+
+    /// A stream to this relay's own node, which a wallet reads the chain by and a probe reaches it by: to the port the
+    /// node listens at on this machine, else to its place. The port it comes from is kept before the node can take
+    /// it, so the node takes it as a client from outside, never as one of this machine's.
+    pub(crate) fn own(&self, place: SocketAddr, key: Key) -> Option<TcpStream> {
+        let mut own = lock(&self.exits.own);
+        if own.iter().filter(|((link, circuit, _), ..)| (*link, *circuit) == (key.0, key.1)).count() >= OWN_EACH {
+            return None;
+        }
+        let here = SocketAddr::new(Ipv4Addr::LOCALHOST.into(), self.port.load(Relaxed));
+        let far = if let Ok(far) = link::reached(&here, HERE) {
+            far
+        } else {
+            // Not under the lock, which the node's places wait on.
+            drop(own);
+            let far = link::reached(&place, CONNECT).ok()?;
+            own = lock(&self.exits.own);
+            far
+        };
+        let (port, held) = (far.local_addr().ok()?.port(), far.try_clone().ok()?);
+        if own.len() >= OWN {
+            // It fails only for one that is over already (`link::reached`).
+            _ = own.remove(0).2.shutdown(Shutdown::Both);
+        }
+        own.push((key, port, held));
+        Some(far)
+    }
+
+    /// The stream is over: its place among those to the relay's own node, if it had one, is free.
+    pub(crate) fn disown(&self, key: Key) {
+        lock(&self.exits.own).retain(|(stream, ..)| *stream != key);
     }
 
     /// Writes what the client sends on the stream to what it reaches, telling the table as each body goes on.

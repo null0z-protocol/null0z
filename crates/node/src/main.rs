@@ -648,6 +648,7 @@ fn about(name: &str, text: &str) {
 /// average work would pass 100% on every slow block; the chance, `1 - e^(-tries / difficulty)`, never does. Each
 /// minute the seconds a block takes this node alone go into the file `alone` of `dir`, with what a block pays its
 /// miner now and the blocks before it may be spent, for `start` to show; until the first minute's is measured, none.
+/// Every ten seconds the speed over them goes into the file `rate`, for the app's chart.
 fn report(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     tried: &AtomicU64,
@@ -658,6 +659,7 @@ fn report(
     let mut reported = (0, 0);
     let mut stall = Stall::default();
     _ = fs::remove_file(dir.join("alone"));
+    _ = fs::remove_file(dir.join("rate"));
     // The tries of this ten seconds so far, and those since the chain's last block.
     let (mut fresh, mut since) = (0_u64, 0_u64);
     for second in (1..=6 * RATE.as_secs()).cycle() {
@@ -674,6 +676,9 @@ fn report(
         let (now, shown) =
             (over(1).unwrap_or(0), |speed: Option<u64>| speed.map_or("n/a".to_owned(), |s| s.to_string()));
         most = most.max(now);
+        if second.is_multiple_of(RATE.as_secs()) {
+            _ = fs::write(dir.join("rate"), now.to_string());
+        }
         let ((difficulty, waiting, peers), height) = (node.status(), node.height());
         checked(node, &mut reported);
         let moved = std::mem::replace(&mut last, height) != height;

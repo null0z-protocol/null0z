@@ -3623,6 +3623,13 @@ mod tests {
     /// Blocks after which a test chain's first rewards have matured into the pool, so payments can come out of it.
     const FUNDED: u64 = money::MATURITY + 3;
 
+    /// The time of a test chain's block at `height`: a target after the one before once block 0 is old enough, closer
+    /// together while the chain is young, so that the longest test chain, `peer::BATCH` and a few, ends before now.
+    fn dated(height: u64) -> u64 {
+        let step = now().saturating_sub(chain::GENESIS_TIME) / (peer::BATCH as u64 + 100);
+        chain::GENESIS_TIME + height * step.clamp(1, chain::TARGET)
+    }
+
     fn mine(blocks: u64) -> Vec<Block> {
         let mut state = State::default();
         let mined = (0..blocks).map(|_| {
@@ -3637,8 +3644,8 @@ mod tests {
                 version: state::VERSION,
                 height,
                 prev: state.tip(),
-                time: chain::GENESIS_TIME + height * chain::TARGET,
-                difficulty: state.difficulty(chain::GENESIS_TIME + height * chain::TARGET),
+                time: dated(height),
+                difficulty: state.difficulty(dated(height)),
                 tree: state.tree_after(&[]).unwrap(),
                 txs: [0; 64],
                 nonce: 0,
@@ -3863,7 +3870,7 @@ mod tests {
             let b = if height == 0 {
                 state::genesis()
             } else {
-                let time = chain::GENESIS_TIME + height * chain::TARGET;
+                let time = dated(height);
                 let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
                 let header = Header {
                     aux: vec![],
@@ -4168,7 +4175,7 @@ mod tests {
         tx.nullifiers = vec![[3; 64], [4; 64]];
         let state = lock(&a.forks).state().clone();
         let height = state.height();
-        let time = chain::GENESIS_TIME + height * chain::TARGET;
+        let time = dated(height);
         let header = Header {
             aux: vec![],
             version: state::VERSION,

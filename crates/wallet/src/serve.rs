@@ -44,10 +44,11 @@
 //! - `request {"address"[,"amount"][,"memo"]}` → `{"text"}`: a payment request, `nlz:<address>?amount=<NLZ>&memo=`
 //!   (the memo's bytes but letters, digits and `-._~` as `%XX`), for a QR code; `send` and `fee` take one as `to`,
 //!   its amount and memo then the payment's, and one given beside it must be the same.
-//! - `balance` → `{"private","ready","ready_in","unlocks","moves_at","public","public_ready","waiting","ripens_at","moving","moves","pending_out",
+//! - `balance` → `{"private","private_ready","ready","ready_in","unlocks","moves_at","public","public_ready","waiting","ripens_at","moving","moves","pending_out",
 //!   "height","pays_public","reading"}`: `pays_public` is always `true`, there to say `send` takes `"from":"public"`;
-//!   `reading` is `true` from an unlock until the chain is first read, the answer then being the store's, as of
-//!   its `height`, a little under where the wallet last read (with no store, `node` until then); `private` less what is sent and not yet mined, which is `pending_out`;
+//!   `reading` is `true` from an unlock until the chain is first read, the answer then being the one of where the
+//!   wallet last read (the file `last` beside the store), or else the store's, as of its `height`, a little under
+//!   it (with no store, `node` until then); `private` less what is sent and not yet mined, which is `pending_out`, and `private_ready` the part of it a payment spends now, as `public_ready` is of `public`;
 //!   `public` the same of the public coins, and `public_ready` the part of it a payment spends now, the coins of a
 //!   payment on its way and their change left out until it is mined; `ready` the part of it a
 //!   payment spends, in the two newest pools; `unlocks` how many more unlocks it takes until every note of an
@@ -234,6 +235,10 @@ struct Open {
     view: Option<Ledger>,
     /// Whether a following ended since the unlock: until then `view` is the store's.
     read: bool,
+    /// The chain as the last following before this unlock ended, kept in the file `last` beside the store: what
+    /// `balance` and `activity` answer until this unlock's first following ends, the store's view lagging by up to
+    /// `SETTLED` and `STEP` blocks. Nothing is paid from it.
+    last: Option<Ledger>,
     /// The release's state, for a wallet with a birthday whose store holds no view yet: it answers the balance,
     /// the activity and what arrives until there is a view, and nothing that needs the chain as it is now.
     early: Option<Ledger>,
@@ -498,11 +503,16 @@ impl Service<'_> {
             Some(kept) => (Some(kept), None),
             None => (None, born(&reader, self.store)),
         };
+        let last = std::fs::read(self.store.with_extension("last")).ok();
+        let last = last.and_then(|sealed| wallet::stored(&reader.key, &sealed));
+        let last = last.and_then(|last| Ledger::decode(reader.viewer.clone(), &last));
+        let last = last.filter(|last| view.as_ref().is_none_or(|view| last.end.height > view.end.height));
         // A following stopped by the last lock ends at its next block: it has, once this is held, so clearing the
         // flag lets no read go on with the keys of before (audit #112).
         let _one = held(&self.following);
         HALT.store(false, Ordering::Relaxed);
-        *held(&self.open) = Some(Open { reader, view, early, read: false, went: false, moved: false, ready: None });
+        *held(&self.open) =
+            Some(Open { reader, view, early, last, read: false, went: false, moved: false, ready: None });
         held(&self.told).clear();
     }
 
@@ -526,7 +536,8 @@ impl Service<'_> {
     fn shown<T>(&self, then: impl FnOnce(&Ledger, &Reader) -> Result<T, Wrong>) -> Result<T, Wrong> {
         let open = held(&self.open);
         let open = open.as_ref().ok_or_else(|| wrong("locked", "the wallet is locked"))?;
-        let view = open.view.as_ref().or(open.early.as_ref());
+        let last = open.last.as_ref().filter(|_| !open.read);
+        let view = last.or(open.view.as_ref()).or(open.early.as_ref());
         then(view.ok_or_else(|| wrong("node", "the chain is not read yet"))?, &open.reader)
     }
 
@@ -799,10 +810,21 @@ impl Service<'_> {
             words.settle(height, |coin| gone.contains(coin));
         }
         let after = self.arriving(&view);
+        // What the next unlock shows until it has read the chain again, written only when a block came: a following
+        // every few seconds would wear the disk and stamp the file with each of them. One that cannot be written
+        // leaves the store's view to show.
+        let shown = held(&self.open).as_ref().and_then(|open| open.view.as_ref().map(|shown| shown.end.id));
+        if shown != Some(view.end.id) {
+            let last = random::<12>().map(|nonce| wallet::store(&reader.key, &view.encode(), *nonce));
+            if let Err(e) = last.and_then(|last| crate::replace(self.store, &self.store.with_extension("last"), &last))
+            {
+                eprintln!("{e}");
+            }
+        }
         // The first following's link is listened on; each after it is left for a payment in the open.
         let (listening, mut node) = (self.listening.swap(true, Ordering::Relaxed), Some(node));
         if let Some(open) = held(&self.open).as_mut().filter(|open| Arc::ptr_eq(&open.reader, &reader)) {
-            (open.view, open.read) = (Some(view), true);
+            (open.view, open.read, open.last) = (Some(view), true, None);
             if listening {
                 open.ready = node.take().map(|node| (Instant::now(), node));
             }
@@ -917,6 +939,11 @@ fn balance(view: &Ledger, reader: &Reader, reading: bool, used: bool, arriving: 
     // Both pools a payment spends are ready: only a note of an older pool waits to move.
     let private = all.saturating_sub(out);
     let ready = private;
+    // What a payment spends now: the notes of both pools no waiting payment spends, its change not back yet.
+    let private_ready: u64 = plain()
+        .filter(|(coin, _)| current(coin) && view.unsent(&coin.nullifier))
+        .map(|(coin, _)| coin.note.value)
+        .sum();
     // A note of an older pool moves from its drawn height on, one an unlock, and is spendable from the block after its
     // move's. This unlock still has its move if none is made and one is due.
     let by = view.moved_by();
@@ -928,7 +955,7 @@ fn balance(view: &Ledger, reader: &Reader, reading: bool, used: bool, arriving: 
     let ready_in = (unlocks == 0 && last).then_some(2 * chain::TARGET);
     let ready_in = ready_in.map_or_else(|| "null".to_owned(), |seconds| seconds.to_string());
     Zeroizing::new(format!(
-        r#"{{"private":{private},"ready":{ready},"ready_in":{ready_in},"unlocks":{unlocks},"moves_at":{moves_at},"public":{public},"public_ready":{public_ready},"waiting":{waiting},"ripens_at":{ripens_at},"moving":{moving},"moves":{moves},"pending_out":{out},"height":{height},"pays_public":true,"arriving":{},"reading":{reading}}}"#,
+        r#"{{"private":{private},"ready":{ready},"ready_in":{ready_in},"unlocks":{unlocks},"moves_at":{moves_at},"private_ready":{private_ready},"public":{public},"public_ready":{public_ready},"waiting":{waiting},"ripens_at":{ripens_at},"moving":{moving},"moves":{moves},"pending_out":{out},"height":{height},"pays_public":true,"arriving":{},"reading":{reading}}}"#,
         listed(arriving)
     ))
 }
@@ -1446,6 +1473,7 @@ mod tests {
             reader: Arc::clone(&reader),
             view: Ledger::decode(reader.viewer.clone(), &view.encode()),
             early: None,
+            last: None,
             read,
             went: true,
             moved: false,
@@ -1518,6 +1546,33 @@ mod tests {
     }
 
     #[test]
+    fn an_unlock_shows_where_the_wallet_last_read_until_it_reads_again() {
+        let folder = std::env::temp_dir().join(format!("coin-serve-last-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let store = folder.join("store");
+        let reader = Reader::new(&[4; 32], &store);
+        let at = |height| {
+            let mut view = Ledger::new(Viewer::new(&[4; 32], ADDRESSES));
+            view.end.height = height;
+            wallet::store(&reader.key, &view.encode(), [1; 12])
+        };
+        let service = service(&store);
+        let shown = || service.shown(|view, _| Ok(view.end.height)).unwrap();
+        std::fs::write(&store, at(60)).unwrap();
+        std::fs::write(store.with_extension("last"), at(97)).unwrap();
+        service.opened(&[4; 32]);
+        assert_eq!(shown(), 97, "the last reading's figures, not the store's");
+        assert!(service.viewed(|view, _| Ok(view.end.height == 60)).unwrap(), "a payment goes from the store's");
+        held(&service.open).as_mut().unwrap().read = true;
+        assert_eq!(shown(), 60, "once read, the view the reading left");
+        // One older than the store, left by a program from before, is not shown.
+        std::fs::write(store.with_extension("last"), at(40)).unwrap();
+        service.opened(&[4; 32]);
+        assert_eq!(shown(), 60);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
     fn a_move_refused_before_it_left_is_not_the_unlocks_move_and_one_that_may_have_left_is() {
         let folder = std::env::temp_dir().join(format!("coin-serve-went-{}", std::process::id()));
         std::fs::create_dir_all(&folder).unwrap();
@@ -1538,6 +1593,7 @@ mod tests {
             reader: Arc::clone(&reader),
             view: shown,
             early: None,
+            last: None,
             read: false,
             went: true,
             moved: false,
@@ -1812,6 +1868,32 @@ mod tests {
         let history = activity(&view, None, (0, 10), &[]);
         assert!(history.contains(&format!(r#""id":"{}:1""#, "03".repeat(64))) && history.contains(r#""id":"7""#));
         assert!(listed(&by).contains(r#""amount":90,"sent":true,"signed":3,"relays":4,"confirmed":true}"#));
+    }
+
+    #[test]
+    fn notes_a_waiting_payment_spends_are_not_ready() {
+        let seed = [5; 32];
+        let reader = Reader::new(&seed, &std::env::temp_dir().join(format!("coin-serve-ready-{}", std::process::id())));
+        let mut view = Ledger::new(Viewer::new(&seed, ADDRESSES));
+        view.end.height = 100;
+        let own = keys::address(&seed, 0).owner;
+        // Two notes, a payment of 1,000 and a fee of 7 on its way spending the first: only the second is ready.
+        let note = |n: u8, value| wallet::Owned {
+            pool: 0,
+            position: n.into(),
+            height: 1,
+            address: 0,
+            owner: own,
+            note: note::Note { value, rho: [n; 64], memo: [0; note::MEMO], lock: None },
+            r: Zeroizing::new([0; 64]),
+            nullifier: [n; 64],
+            returned: false,
+        };
+        view.notes = vec![(note(61, 4_100), [[0; 64]; tree::DEPTH]), (note(9, 2_500), [[0; 64]; tree::DEPTH])];
+        view.sent = vec![Sent { key: [61; 64], at: 61, pool: Some(0), ends: None, aged: None, spends: vec![[61; 64]] }];
+        view.paid = vec![Paid::sent([61; 64], [3; 64], (1_000, 7, 61), [0; note::MEMO])];
+        let ready = rpc::parse(&balance(&view, &reader, false, false, &[])).unwrap();
+        assert_eq!(["private", "private_ready"].map(|key| ready.get(key).number()), [Some(5_593), Some(2_500)]);
     }
 
     #[test]

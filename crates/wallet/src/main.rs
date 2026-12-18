@@ -258,7 +258,8 @@ fn run() -> io::Result<()> {
             if *command == "relays" {
                 relays(&followed.0, &mut followed.1)?;
             } else if *command == "relay-owners" {
-                let owners: Vec<String> = owners(&followed.0).iter().map(wallet::t_text).collect();
+                let waiting = sent_bonds(&reader.key, store);
+                let owners: Vec<String> = owners(&followed.0, &waiting).iter().map(wallet::t_text).collect();
                 println!("{}", owners.join("\n"));
             } else if *command == "move" {
                 moved(&seed, &reader, store, node, followed, rest == ["now"])?;
@@ -579,7 +580,7 @@ fn send(
     let (one, change) = if command == "shield" { shielding(seed, reader, &ledger, rest)? } else { (vec![], None) };
     let (amount, owner) = match (command, rest) {
         ("relay-bond", [word, amount]) => {
-            let (posting, owner) = bonded(&ledger, word, amount)?;
+            let (posting, owner) = bonded(&ledger, &sent_bonds(&reader.key, store), word, amount)?;
             t_to.push(TOutput { value: SIGNS, t_addr: owner });
             let value = bond.insert(posting).value;
             (value.checked_add(SIGNS).ok_or(ErrorKind::InvalidInput)?, listed(&owner))
@@ -962,13 +963,22 @@ fn listing(paid: Paid, to: &[(keys::Address, u64, [u8; note::MEMO])]) -> Vec<Pai
 
 /// The addresses a bond's changes may be signed at: those of `wallet::BONDS` that no bond names, one never used before
 /// first, so nothing ties two bonds.
-fn owners(ledger: &Ledger) -> Vec<TAddr> {
+fn owners(ledger: &Ledger, waiting: &[tx::Bond]) -> Vec<TAddr> {
     let bonds = &ledger.relays.bonds;
-    let free = ledger.bond_addrs.iter().filter(|owner| !bonds.iter().any(|(_, bond)| bond.owner == **owner));
+    let held = |owner: &TAddr| {
+        bonds.iter().any(|(_, bond)| bond.owner == *owner) || waiting.iter().any(|bond| bond.owner() == Some(*owner))
+    };
+    let free = ledger.bond_addrs.iter().filter(|owner| !held(owner));
     let used = |owner: &TAddr| ledger.signs.iter().any(|coin| ledger.signer(coin) == Some(owner));
     let mut free: Vec<TAddr> = free.copied().collect();
     free.sort_by_key(used);
     free
+}
+
+/// The bonds this wallet's transactions post or change that were sent and not seen mined: an address one of them names
+/// is held, and a relay one posts for has its bond, as much as if it were mined.
+fn sent_bonds(key: &Digest, store: &Path) -> Vec<tx::Bond> {
+    unmined(key, store).iter().filter_map(|tx| tx::Tx::decode(tx)?.bond).collect()
 }
 
 /// The word of a relay (`node --word`) in the file `word`, or `word` itself, which an app hands over as it got it.
@@ -987,7 +997,7 @@ fn claim(text: &str) -> Option<tx::Claim> {
 
 /// The bond `relay-bond` posts for the relay whose word is `word`: `amount`, whose changes the address signs that the
 /// relay named, one of [`owners`], given beside it.
-fn bonded(ledger: &Ledger, word: &str, amount: &str) -> io::Result<(wallet::Posting, TAddr)> {
+fn bonded(ledger: &Ledger, waiting: &[tx::Bond], word: &str, amount: &str) -> io::Result<(wallet::Posting, TAddr)> {
     let (claim, value) = (claimed(word)?, units(amount)?);
     let (bonds, least) = (&ledger.relays.bonds, ledger.relays.bond);
     // The chain sets the least each period; a period's end may raise it before the bond is mined.
@@ -997,7 +1007,11 @@ fn bonded(ledger: &Ledger, word: &str, amount: &str) -> io::Result<(wallet::Post
     if bonds.registered().iter().any(|(_, bond)| bond.name == claim.name()) {
         return Err(Error::other("that relay has a bond already"));
     }
-    let free = owners(ledger);
+    // One sent may be mined yet though the answer to its sending was lost: a second would be a second bond.
+    if waiting.iter().any(|bond| bond.name() == Some(claim.name())) {
+        return Err(Error::other("a bond for that relay was sent and waits for a block"));
+    }
+    let free = owners(ledger, waiting);
     if free.is_empty() {
         return Err(Error::other(format!("{} bonds are out: wait for one to end", wallet::BONDS.len())));
     }
@@ -1547,13 +1561,33 @@ mod tests {
         release::hex(&tx::Claim::new(relay, owner, chain::GENESIS_TIME + tx::Claim::LASTS / 2, [1; 32]).encode())
     }
 
-    /// A view of `seed`'s wallet in which it holds `relay`'s bond of `value`, posted at block 1.
-    fn bond(seed: &Seed, relay: &keys::Identity, value: u64) -> Ledger {
+    /// A view of `seed`'s wallet with its two first bond addresses and no bond.
+    fn unbonded(seed: &Seed) -> Ledger {
         let mut ledger = Ledger::new(wallet::Viewer::new(seed, 1));
         ledger.bond_addrs =
             (0..2).map(|i| keys::t_address(&keys::transparent(seed, wallet::BONDS.start + i))).collect();
-        let (posting, owner) = bonded(&ledger, &word(relay, &ledger.bond_addrs[0]), &coins(value)).unwrap();
+        ledger
+    }
+
+    /// A view of `seed`'s wallet in which it holds `relay`'s bond of `value`, posted at block 1.
+    fn bond(seed: &Seed, relay: &keys::Identity, value: u64) -> Ledger {
+        let mut ledger = unbonded(seed);
+        let (posting, owner) = bonded(&ledger, &[], &word(relay, &ledger.bond_addrs[0]), &coins(value)).unwrap();
         assert_eq!((posting.address, owner), (wallet::BONDS.start, ledger.bond_addrs[0]), "the one the relay named");
+        let tx = posted(seed, posting, owner);
+        let Some(tx::Bond::Post { returns, .. }) = &tx.bond else { panic!("no posting") };
+        for (index, ret) in (0..).zip(returns.iter()) {
+            let found = wallet::Viewer::new(seed, 1).scan([(0, &ret.output)]).remove(0);
+            ledger.returns.push((tx.id(), index, found));
+        }
+        ledger.signs.push(wallet::Public { tx: tx.id(), index: 0, address: wallet::BONDS.start, value: SIGNS });
+        ledger.relays.next((1, &[0; 64]), &[tx], &[], &[]).unwrap();
+        ledger
+    }
+
+    /// The transaction that posts `posting`, owned by `owner`, from a public coin.
+    fn posted(seed: &Seed, posting: wallet::Posting, owner: TAddr) -> tx::Tx {
+        let value = posting.value;
         let coin = wallet::Public { tx: [1; 64], index: 0, address: 0, value: value + SIGNS + 4 };
         let t_to = vec![TOutput { value: SIGNS, t_addr: owner }];
         let (coins, no_coins) = ([coin], []);
@@ -1567,15 +1601,18 @@ mod tests {
             save: None,
             bond: Some(posting),
         };
-        let (tx, _) = wallet::spend(seed, pay, ledger.anchor(), 1, [2; 32]).unwrap();
-        let Some(tx::Bond::Post { returns, .. }) = &tx.bond else { panic!("no posting") };
-        for (index, ret) in (0..).zip(returns.iter()) {
-            let found = wallet::Viewer::new(seed, 1).scan([(0, &ret.output)]).remove(0);
-            ledger.returns.push((tx.id(), index, found));
-        }
-        ledger.signs.push(wallet::Public { tx: tx.id(), index: 0, address: wallet::BONDS.start, value: SIGNS });
-        ledger.relays.next((1, &[0; 64]), &[tx], &[], &[]).unwrap();
-        ledger
+        wallet::spend(seed, pay, unbonded(seed).anchor(), 1, [2; 32]).unwrap().0
+    }
+
+    #[test]
+    fn a_bond_sent_and_not_mined_holds_its_relay_and_its_address() {
+        let (seed, relay) = ([3; 32], keys::Identity::new([7; 32]));
+        let ledger = unbonded(&seed);
+        let (posting, owner) = bonded(&ledger, &[], &word(&relay, &ledger.bond_addrs[0]), "1").unwrap();
+        let waiting = [posted(&seed, posting, owner).bond.unwrap()];
+        assert_eq!(owners(&ledger, &waiting), [ledger.bond_addrs[1]], "its address is held");
+        let again = bonded(&ledger, &waiting, &word(&relay, &ledger.bond_addrs[1]), "1").map(|_| ());
+        assert_eq!(again.unwrap_err().to_string(), "a bond for that relay was sent and waits for a block");
     }
 
     #[test]
@@ -1585,11 +1622,11 @@ mod tests {
         let name = release::hex(&keys::node_name(relay.key()));
         let held = ledger.bond_addrs[0];
         let (new, spare) = (word(&other, &held), word(&other, &ledger.bond_addrs[1]));
-        assert_eq!(owners(&ledger), [ledger.bond_addrs[1]], "an address holds one bond");
-        assert!(bonded(&ledger, &word(&relay, &ledger.bond_addrs[1]), "1").is_err(), "one bond a relay");
-        assert!(bonded(&ledger, &spare, "0.5").is_err(), "under the least");
-        assert!(bonded(&ledger, &new, "1").is_err(), "the relay named an address that holds a bond");
-        assert_eq!(bonded(&ledger, &spare, "1").unwrap().1, ledger.bond_addrs[1]);
+        assert_eq!(owners(&ledger, &[]), [ledger.bond_addrs[1]], "an address holds one bond");
+        assert!(bonded(&ledger, &[], &word(&relay, &ledger.bond_addrs[1]), "1").is_err(), "one bond a relay");
+        assert!(bonded(&ledger, &[], &spare, "0.5").is_err(), "under the least");
+        assert!(bonded(&ledger, &[], &new, "1").is_err(), "the relay named an address that holds a bond");
+        assert_eq!(bonded(&ledger, &[], &spare, "1").unwrap().1, ledger.bond_addrs[1]);
         let (leave, owner, coin, fee) = change(&ledger, "relay-end", &[&name]).unwrap();
         assert!(matches!(leave, tx::Bond::Leave(_)) && owner == ledger.bond_addrs[0]);
         assert_eq!((coin.value, coin.address, fee), (SIGNS, wallet::BONDS.start, tx::STEP));

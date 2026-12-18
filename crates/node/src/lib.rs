@@ -161,6 +161,8 @@ const WAYS_BACK: usize = 4_096;
 const FORGED: u64 = 100;
 /// Seconds between two times a peer is sent every relay's word held here.
 const WORDS: u64 = 30;
+/// How long a node waits for a connection to a peer's own address that the peer asked it to make (`Message::Reach`).
+const REACHED: Duration = Duration::from_secs(5);
 const BROKEN: u64 = 50;
 const BAN: u64 = 100;
 const BANNED: u64 = if cfg!(feature = "public-test-network") { 3_600 } else { 86_400 };
@@ -2653,8 +2655,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// A peer at `at` says it takes connections at `place` and is the node numbered `id` for its run: kept, unless
-    /// it is this node, or a node linked already, whose second link is refused.
+    /// it is this node, or a node linked already, whose second link is refused. A node that links by Tor keeps none:
+    /// a place its peer is seen at is no use to it.
     fn at(&self, at: SocketAddr, place: SocketAddr, id: u64) -> io::Result<()> {
+        if self.tor.is_some() {
+            return Ok(());
+        }
         if id == self.id {
             let mut book = lock(&self.book);
             book.known.retain(|known| *known != place);
@@ -2685,6 +2691,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             return Err(ErrorKind::ConnectionRefused.into());
         }
         self.learn(&[place], at);
+        Ok(())
+    }
+
+    /// Tells the peer at `at` whether a connection to its own address at `port` is taken: the check a computer makes
+    /// before it serves as a relay at that port. On the peer's own thread, for at most `REACHED`.
+    ///
+    /// # Errors
+    /// `Unsupported` for a node that links by Tor: it makes no connection of its own, and the asker tries another.
+    fn dial_back(&self, at: SocketAddr, port: u16) -> io::Result<()> {
+        if self.tor.is_some() {
+            return Err(ErrorKind::Unsupported.into());
+        }
+        let place = SocketAddr::new(at.ip(), port);
+        let open = TcpStream::connect_timeout(&place, REACHED).is_ok();
+        self.send(|to| *to == at, &Message::Reached(place, open).encode());
         Ok(())
     }
 
@@ -2749,10 +2770,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 return Ok(());
             }
             Message::Have(id) => {
-                // One still on its first leg here is asked for like one not held, and told to all only when its
-                // own wait ends: a peer further along that leg, saying `Have` to every node, would else know those
-                // before it by their telling all at once and asking nothing, and the first of them is where the
-                // payment came in (audit #138).
+                // One still on its first leg here is asked for like one not held, and told to all only when its own
+                // wait ends: a peer further along that leg, saying `Have` to every node, would else know those before
+                // it by their telling all at once and asking nothing, and the first of them is where it came in.
                 let stemming = lock(&self.stem).iter().any(|(stemmed, _)| *stemmed == id);
                 if stemming || lock(&self.pool).held(&id).is_none() {
                     self.wait(id, at);
@@ -2764,7 +2784,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 self.handed(id, at);
                 return Ok(());
             }
-            Message::At(..) if self.tor.is_some() => return Ok(()),
+            Message::Reach(port) => return self.dial_back(at, port),
             Message::At(port, id) => return self.at(at, SocketAddr::new(at.ip(), port), id),
             Message::Peers(named) => {
                 self.learn(&named, at);
@@ -5406,13 +5426,19 @@ mod tests {
         });
         let (mut other, (mut other_seal, mut other_open), other_at) = joined();
         let (began, mut slowest, big) = (Instant::now(), Duration::ZERO, vec![0; 65_536]);
-        let put = |slowest: &mut Duration| {
+        // The other peer speaks now and then too, so neither link ends for silence however slow the machine.
+        let mut said = Instant::now();
+        let mut put = |slowest: &mut Duration, seal: &mut Seal, stream: &mut TcpStream| {
             let put = Instant::now();
             a.send(|to| *to == stuck, &big);
             *slowest = (*slowest).max(put.elapsed());
+            if said.elapsed() > SILENT / 5 {
+                seal.send(stream, &Message::Quiet.encode()).unwrap();
+                said = Instant::now();
+            }
         };
         for _ in 0..200 {
-            put(&mut slowest);
+            put(&mut slowest, &mut other_seal, &mut other);
         }
         // The other peer's question is answered while the stuck one's line is full.
         other_seal.send(&mut other, &Message::GetRoutes.encode()).unwrap();
@@ -5420,7 +5446,7 @@ mod tests {
         assert!(began.elapsed() < Duration::from_secs(15), "answered after {:?}", began.elapsed());
         while a.link(stuck).is_some() {
             assert!(began.elapsed() < 3 * WRITE, "the stuck link stands after {:?}", began.elapsed());
-            put(&mut slowest);
+            put(&mut slowest, &mut other_seal, &mut other);
         }
         assert!(slowest < Duration::from_millis(100), "a handler waited {slowest:?}");
         other_seal.send(&mut other, &Message::Quiet.encode()).unwrap();
@@ -6067,6 +6093,17 @@ mod tests {
         while open.receive(&mut stream).is_ok() {}
         assert!(start.elapsed() < Duration::from_secs(4), "the link ended before the read's wait");
         assert_eq!((lock(&relay.peers).len(), lock(&relay.clients).len()), (PEERS - WANT, 1));
+    }
+
+    #[test]
+    fn a_peer_is_told_whether_its_own_address_takes_connections_at_a_port() {
+        let (_node, at, _) = serving("reach", false);
+        let mut wallet = reader(at);
+        let listening = TcpListener::bind("127.0.0.1:0").unwrap();
+        let place = listening.local_addr().unwrap();
+        assert_eq!(wallet.reach(place.port()).unwrap(), (place, true));
+        drop(listening);
+        assert_eq!(wallet.reach(place.port()).unwrap(), (place, false), "nothing listens there now");
     }
 
     #[test]

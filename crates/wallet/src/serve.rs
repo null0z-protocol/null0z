@@ -28,6 +28,11 @@
 //!   with none); `leaving` whether it is then returned and not renewed; `own` whether it is this wallet's; `checks` its
 //!   count this period: checks of it passed, reported and drawn, and reports it made and owed; `pay_at` the block the
 //!   period's pay comes at.
+//! - `relay-mine` → `{"bonds":[{"name","bond","until","leaving"}]}`: this wallet's own live bonds, each with its relay's
+//!   name, what it holds, the block its term ends at and whether it is then returned: found from the words alone.
+//! - `reach {"port"}` → `{"place","open"}`: the place nodes on the internet see this computer at, with that port, and
+//!   whether a connection each made to it there was taken, asked of two of the nodes in use and started with, none on
+//!   this computer or its network; `open` only if both say so of one place. The code `nodes` unless two answer.
 //! - `relay-owners` → `{"owners":[...]}`: the public addresses free to hold a relay's bond, one for each relay. The
 //!   relay signs the one it is given (`node --word <folder> <owner address>`), and what that prints is its word.
 //! - `relay-bond {"passphrase","word","amount"[,"direct"]}` → `{"txid"}`: posts that much of the private balance as
@@ -137,10 +142,10 @@ const TICK: Duration = Duration::from_millis(500);
 type Relays = (Bonds, Vec<([u8; 32], keys::TAddr, u64)>, u64);
 /// Every call this program answers, which `calls` lists so an app asks what it may use.
 #[rustfmt::skip]
-const CALLS: [&str; 22] = [
+const CALLS: [&str; 24] = [
     "new", "restore", "unlock", "lock", "change-passphrase", "touch", "new-address", "request",
     "balance", "activity", "addresses", "fee", "send", "move", "calls", "use-node", "words-match", "relay-state",
-    "relay-owners", "relay-bond", "relay-end", "pays_public",
+    "relay-mine", "relay-owners", "reach", "relay-bond", "relay-end", "pays_public",
 ];
 /// The longest request, in bytes.
 const LONGEST: usize = 1 << 16;
@@ -361,8 +366,17 @@ impl Service<'_> {
                 let name = name.ok_or_else(|| wrong("name", "a relay's name is 64 hex digits"))?;
                 self.viewed(|view, _| Ok(relayed(view, &name)))
             }
-            Some("relay-owners") => self.viewed(|view, _| {
-                let owners: Vec<_> = crate::owners(view).iter().map(|owner| quote(&wallet::t_text(owner))).collect();
+            Some("relay-mine") => self.viewed(|view, _| Ok(mine(view))),
+            Some("reach") => {
+                let port = request.get("port").number().and_then(|port| u16::try_from(port).ok()).filter(|p| *p > 0);
+                let port = port.ok_or_else(|| wrong("port", "a port is a number from 1 to 65535"))?;
+                let nodes = format!("{},{}", held(&self.node), self.started);
+                reached(&nodes, port).ok_or_else(|| wrong("nodes", "no node on the internet answered"))
+            }
+            Some("relay-owners") => self.viewed(|view, reader| {
+                let waiting = crate::sent_bonds(&reader.key, self.store);
+                let owners: Vec<_> =
+                    crate::owners(view, &waiting).iter().map(|owner| quote(&wallet::t_text(owner))).collect();
                 Ok(Zeroizing::new(format!(r#"{{"owners":[{}]}}"#, owners.join(","))))
             }),
             // What the person does in the app, told so the wallet stays open while they read.
@@ -1095,6 +1109,49 @@ fn first(started: &str, at: &str) -> Option<String> {
     Some(std::iter::once(at.as_str()).chain(rest).collect::<Vec<_>>().join(","))
 }
 
+/// Where nodes on the internet see this computer, with `port`, and whether a connection each made to it there was taken:
+/// asked of two of `nodes`, never one on this computer or its network, which sees it from inside. Open only if both say
+/// so of one place, so no one node decides it. `None` unless two answer.
+fn reached(nodes: &str, port: u16) -> Option<Zeroizing<String>> {
+    let mut asked = HashSet::new();
+    let answers: Vec<_> = nodes
+        .split(',')
+        .map(str::trim)
+        .filter(|at| at.split('=').next().and_then(|at| at.parse().ok()).is_some_and(outside))
+        .filter(|at| asked.insert(at.split('=').next()))
+        .filter_map(|at| connect(at).ok()?.reach(port).ok())
+        .take(2)
+        .collect();
+    let [(place, first), second] = answers[..] else { return None };
+    let open = first && second == (place, true);
+    Some(Zeroizing::new(format!(r#"{{"place":"{place}","open":{open}}}"#)))
+}
+
+/// Whether the node at `at` is out on the internet: not this computer, nor an address of a home or local network.
+fn outside(at: std::net::SocketAddr) -> bool {
+    let ip = at.ip();
+    !ip.is_loopback()
+        && !ip.is_unspecified()
+        && match ip {
+            std::net::IpAddr::V4(ip) => !ip.is_private() && !ip.is_link_local(),
+            std::net::IpAddr::V6(ip) => !ip.is_unique_local() && !ip.is_unicast_link_local(),
+        }
+}
+
+/// The wallet's own bonds, live ones, as the chain read so far has them: what a wallet read back from its words
+/// finds without being told a relay's name.
+fn mine(view: &Ledger) -> Zeroizing<String> {
+    let bonds: Vec<_> = view
+        .bonds()
+        .filter(|(_, bond)| bond.live())
+        .map(|(_, bond)| {
+            let name = crate::release::hex(&bond.name);
+            format!(r#"{{"name":"{name}","bond":{},"until":{},"leaving":{}}}"#, bond.value, bond.end, bond.leaving)
+        })
+        .collect();
+    Zeroizing::new(format!(r#"{{"bonds":[{}]}}"#, bonds.join(",")))
+}
+
 /// The relay `name` as the chain read so far has it: the period's bond, its own with its term's end, its count of checks
 /// this period, and the block its pay comes at.
 fn relayed(view: &Ledger, name: &[u8; 32]) -> Zeroizing<String> {
@@ -1430,6 +1487,12 @@ mod tests {
             (relay.get("until"), relay.get("pay_at").number()),
             (&Json::Null, Some((42 / money::WEEK + 1) * money::WEEK))
         );
+        assert_eq!(asked(&service, r#"{"call":"relay-mine"}"#).unwrap(), r#"{"bonds":[]}"#);
+        assert_eq!(asked(&service, r#"{"call":"reach","port":0}"#), Err("port"));
+        assert!(reached("127.0.0.1:1, 172.16.5.2:1=ab", 18_445).is_none(), "none asked: each is inside");
+        assert!(outside("203.0.113.7:1".parse().unwrap()) && outside("[2001:db8::1]:1".parse().unwrap()));
+        let inside = ["127.0.0.1:1", "172.16.5.2:1", "10.0.0.1:1", "[::1]:1", "[fd00::1]:1", "[fe80::1]:1"];
+        assert!(inside.iter().all(|at| !outside(at.parse().unwrap())));
         // A view saved off a step's block is never paid from before the chain is read: no node is even asked.
         let reader = Reader::new(&seed, &store);
         assert!(kept(&reader, &store, "127.0.0.1:1", None).unwrap().is_none(), "block 41 is no step's");

@@ -1868,6 +1868,18 @@ impl<S: Read + Write> Node<S> {
         Ok((follows && !peer::full(&headers)).then_some(headers.len()))
     }
 
+    /// The place the node sees this computer at, with `port`, and whether a connection the node made to it there was
+    /// taken: whether a relay at that port could be reached from outside.
+    ///
+    /// # Errors
+    /// If the stream fails or no answer comes in time: a node of a build before the question drops the link.
+    pub fn reach(&mut self, port: u16) -> io::Result<(std::net::SocketAddr, bool)> {
+        self.ask(&Message::Reach(port), |answer| match answer {
+            Message::Reached(place, open) => Some((place, open)),
+            _ => None,
+        })
+    }
+
     /// The notices of the relays registered now, as the node, or the path's last, has them.
     ///
     /// # Errors

@@ -241,7 +241,7 @@ ExecStart=/home/null0z/null0z/target/public-test/release/node /home/null0z/chain
 relay's name; scripts read it there, not from the start-up lines, which are for people.
 
 A relay holds no coins: the file `identity` in its directory is the one secret to keep. Its bond is posted from the
-private balance of a wallet on another machine, which owns it. The wallet lists the public addresses it can hold a
+private balance of a wallet, which owns it: on the same computer, as the desktop app's Relay screen does, or on another. The wallet lists the public addresses it can hold a
 bond at, one for each relay:
 
 ```
@@ -261,8 +261,8 @@ With that file beside the wallet, the bond is posted:
 wallet relay-bond my.store <node> relay.word 1 < my.words
 ```
 
-The word does not expire, so its owner may post a bond for that relay again once the old one is over. A relay that changes
-hands starts with a new `identity`.
+A word out of date is refused; `node --word` makes a new one at any time, so its owner may post a bond for that relay again
+once the old one is over. A relay that changes hands starts with a new `identity`.
 
 Once the bond's block is mined the relay says so to the network by itself, within ten seconds. `wallet relays my.store
 <node>` lists every relay registered: what its bond holds, the block its term ends at, whether it is this wallet's and
@@ -304,9 +304,10 @@ weeks before it acted, and all it changed was the relay's settings, to draw traf
 (`docs/network.md`, section 19). The rules below close that way in; the protocol's part (what an exit carries
 set on the chain by the bond's owner, revocation in one block) comes with protocol 15.
 
-- **The bond's wallet is never on the relay's machine.** `relay-bond`, `relay-end` and every other wallet command
-  run from another machine; the relay needs only its directory and its `identity`. No words, no store and no
-  backup of either are kept on it.
+- **On a server, the bond's wallet is not on the relay's machine.** `relay-bond`, `relay-end` and every other wallet
+  command run from another machine; the relay needs only its directory and its `identity`. No words, no store and no
+  backup of either are kept on it. The desktop app's Relay screen posts the bond for such a relay from the word it
+  prints.
 - **SSH by key only.** In `/etc/ssh/sshd_config`: `PasswordAuthentication no`, `KbdInteractiveAuthentication no`,
   `PermitRootLogin prohibit-password` (or `no`). Check what `sshd` actually runs with, not the file:
 

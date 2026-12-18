@@ -312,6 +312,11 @@ pub enum Message {
     At(u16, u64),
     /// Nodes that take connections, for the receiver to join: at least one, at most `NAMED`.
     Peers(Vec<SocketAddr>),
+    /// Asks the receiver to connect back to the sender's address at this port: whether a relay there could be reached.
+    /// Only the sender's own address is ever dialled, so the question aims at no one else.
+    Reach(u16),
+    /// The answer: the place the sender is seen at, with the port asked, and whether a connection to it was taken.
+    Reached(SocketAddr, bool),
     /// Who the sender is: its identity key and that key's signature over the name of the link this comes by
     /// (`link::Seal::name`). The first thing a node says on a link; one that pinned the peer's name ends the
     /// link if this is not that node's. Then the protocol it runs, absent (0) from builds before there was one.
@@ -356,6 +361,17 @@ fn refused(body: &[u8]) -> Option<Message> {
     Some(Message::Refused(*id, String::from_utf8(why.to_vec()).ok().filter(|why| why.len() == usize::from(*len))?))
 }
 
+/// A `Message::Reached` from its body: the place, then 1 if it took the connection, 0 if not.
+fn reached(body: &[u8]) -> Option<Message> {
+    let (place, open) = body.split_first_chunk::<NODE>()?;
+    let open = match open {
+        [0] => false,
+        [1] => true,
+        _ => return None,
+    };
+    Some(Message::Reached(named(place)?, open))
+}
+
 /// The longest reason a `Message::Refused` gives, its length in one byte before it.
 pub const WHY: usize = 200;
 
@@ -380,6 +396,8 @@ impl Message {
             Message::Quiet => (7, vec![]),
             Message::At(port, id) => (8, [&port.to_le_bytes()[..], &id.to_le_bytes()].concat()),
             Message::Peers(nodes) => (9, nodes.iter().flat_map(node).collect()),
+            Message::Reach(port) => (36, port.to_le_bytes().to_vec()),
+            Message::Reached(place, open) => (37, [&node(place)[..], &[u8::from(*open)]].concat()),
             Message::GetLight(id) => (10, id.to_vec()),
             Message::GetBody(id) => (32, id.to_vec()),
             Message::GetBare(ids) => (33, ids.concat()),
@@ -531,6 +549,8 @@ impl Message {
             #[cfg(feature = "circuits")]
             29 => Message::Cell(Box::new(body.try_into().ok()?)),
             19 => Message::Paths(paths(body)?),
+            36 => Message::Reach(u16::from_le_bytes(body.try_into().ok()?)),
+            37 => reached(body)?,
             _ => return None,
         })
     }
@@ -788,6 +808,8 @@ impl Peer {
                 | Message::Quiet
                 | Message::At(..)
                 | Message::Peers(_)
+                | Message::Reach(_)
+                | Message::Reached(..)
                 | Message::Am(..)
                 | Message::Relay(_)
                 | Message::Report(_)
@@ -1524,6 +1546,8 @@ mod tests {
             Message::Missing(id),
             Message::Tx(Box::new(tx), 7),
             Message::At(18_444, 7),
+            Message::Reach(18_445),
+            Message::Reached("203.0.113.7:18445".parse().unwrap(), true),
             Message::Refused([5; 64], "spends what a waiting transaction spends".into()),
             Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE]), PROTOCOL),
             Message::Peers(vec!["10.1.2.3:18444".parse().unwrap(), "[2001:db8::1]:9".parse().unwrap()]),

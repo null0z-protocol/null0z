@@ -41,7 +41,7 @@ set CFLAGS=%CFLAGS% -ffile-prefix-map=%SOURCE%=null0z
 set CXXFLAGS=%CFLAGS%
 set REMAP=--config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=%HOME_CARGO%=cargo', '--remap-path-prefix=%SOURCE%=null0z']"
 pushd "%APP%"
-cargo build --release --locked --offline --target-dir %~dp0..\%OUT%-app %REMAP% || exit /b 1
+cargo build --release --locked --offline --features %FEATURES% --target-dir %~dp0..\%OUT%-app %REMAP% || exit /b 1
 popd
 if exist %DIR% rmdir /s /q %DIR%
 mkdir %DIR%
@@ -52,7 +52,7 @@ set INFO=%DIR%\BUILDINFO.txt
 (
   echo commit %NULL0Z_COMMIT%
   echo command release\make.cmd, which runs cargo build --release --locked --offline --features %FEATURES% -p node -p wallet -p start -p router
-  echo app null0z-apps %APP_COMMIT%, built in its folder with cargo build --release --locked --offline
+  echo app null0z-apps %APP_COMMIT%, built in its folder with cargo build --release --locked --offline --features %FEATURES%
   echo paths of the crates' source written as "cargo" ^(--remap-path-prefix, -ffile-prefix-map^)
   echo profile release, settings in Cargo.toml and .cargo\config.toml at that commit
   rustc -vV

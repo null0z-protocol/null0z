@@ -41,3 +41,6 @@ randomx = { version = "0.1.0", path = "../randomx" }
 route = { version = "0.1.0", path = "../route" }
 tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes secrets when dropped
+
+[dev-dependencies]
+note = { version = "0.1.0", path = "../note" }

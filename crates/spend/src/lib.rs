@@ -170,7 +170,7 @@ mod tests {
             t_outputs: vec![],
             fee: 0,
             proof: vec![],
-            relay: None,
+            bond: None,
         };
         change(&mut tx);
         let signature = keys::sign(&keys, &tx.id(), [5; 32]);

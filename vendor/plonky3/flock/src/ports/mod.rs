@@ -29,7 +29,7 @@ use thiserror::Error;
 
 use crate::circuit::{Circuit, Port};
 use crate::skip::{K_SKIP, SKIP_SIZE, lagrange_weights};
-use crate::{Batch, Challenge, Val};
+use crate::{Batch, Challenge, Val, Wiring};
 
 /// Instances a statement chunk hashes on its own.
 const DIGEST_INSTANCES: usize = 1 << 10;
@@ -266,7 +266,8 @@ impl PublicPorts {
         mismatch.map_or(Ok(()), |instance| Err(PortsError::Mismatch { instance }))
     }
 
-    /// Bind the whole statement into the sponge, before any challenge: the circuit and the public words' digest.
+    /// Bind the whole statement into the sponge, before any challenge: the circuit, the public words' digest and
+    /// the wiring's, which carries the values its links pin. No draw then precedes a word of the statement.
     ///
     /// A batch proved on a shared commitment binds here before the commitment.
     ///
@@ -276,6 +277,7 @@ impl PublicPorts {
     pub fn bind<C: CanObserve<Val>>(
         &self,
         batch: &Batch<'_>,
+        wiring: &Wiring,
         challenger: &mut C,
     ) -> Result<(), PortsError> {
         self.check(batch)?;
@@ -283,6 +285,7 @@ impl PublicPorts {
         let mut separator = DomainSeparator::<FieldUnit<Val>>::new(VERSION, STATEMENT, pattern);
         separator.instance(batch.circuit().digest());
         separator.instance(&self.digest);
+        separator.instance(wiring.digest());
         separator.seed(challenger);
         Ok(())
     }

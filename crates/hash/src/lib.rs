@@ -64,10 +64,8 @@ pub enum Tag {
     Proof,
     /// A proof as a block commits to it: what stands where the proof has been dropped.
     Light,
-    /// What an owner tag holds of the nullifier key (`docs/channels.md`).
+    /// What an owner tag holds of the nullifier key (spec: "Keys and addresses").
     NkCm,
-    /// A transparent address two keys share (`docs/channels.md`).
-    TShared,
     /// A transparent address k of n keys sign for (spec: "Multisignature addresses").
     TMulti,
     /// A transparent address under a hash lock: its owner's with the secret, the refund's from a height.
@@ -111,10 +109,6 @@ pub enum Tag {
     Descriptor,
     /// What a service signs: the network and its descriptor.
     Service,
-    /// The seed of the wallet a relay passes payments with, from the relay's identity seed: one secret to keep.
-    Float,
-    /// The name a revoked relay's bond is moved to, from the bond's outpoint: no lasting key hashes to it.
-    Revoked,
     /// A sealed descriptor's work stamp, which a directory ranks it by: the stamp and the sealed bytes, its index
     /// among them.
     Publish,
@@ -123,6 +117,8 @@ pub enum Tag {
     State,
     /// A relay's word that it saw a payment of these coins first, as its lasting key signs it.
     Lock,
+    /// A bond's return: its kind, the posting's first input and which return, so no other note shares its `rho`.
+    Returned,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -144,8 +140,6 @@ pub enum Second {
     TAddr,
     /// The second half of what a transparent address holds beside its ML-DSA key.
     TOther,
-    /// The second half of a transparent address two keys share.
-    TShared,
     /// The second half of a transparent address k of n keys sign for.
     TMulti,
     /// The second half of a transparent address under a hash lock.
@@ -308,7 +302,6 @@ fn named(name: Second) -> [u8; 128] {
         Second::Move   => b"move2",
         Second::TAddr  => b"t_addr2",
         Second::TOther => b"t_other2",
-        Second::TShared => b"t_shared2",
         Second::TMulti => b"t_multi2",
         Second::TLocked => b"t_locked2",
     };
@@ -367,7 +360,6 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Proof => b"proof",
         Tag::Light => b"light",
         Tag::NkCm  => b"nk_cm",
-        Tag::TShared => b"t_shared",
         Tag::TMulti => b"t_multi",
         Tag::TLocked => b"t_locked",
         Tag::EnrollCm => b"enroll_cm",
@@ -389,11 +381,10 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Ring     => b"ring",
         Tag::Descriptor => b"descriptor",
         Tag::Service  => b"service",
-        Tag::Float    => b"float",
-        Tag::Revoked  => b"revoked",
         Tag::Publish  => b"publish",
         Tag::State    => b"state",
         Tag::Lock     => b"lock",
+        Tag::Returned => b"returned",
     }
 }
 

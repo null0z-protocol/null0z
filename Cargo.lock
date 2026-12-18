@@ -219,20 +219,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "channel"
-version = "0.1.0"
-dependencies = [
- "hash",
- "keys",
- "libcrux-ml-kem",
- "note",
- "spend",
- "tree",
- "tx",
- "zeroize",
-]
-
-[[package]]
 name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -465,7 +451,6 @@ dependencies = [
  "coinbase",
  "getrandom",
  "hash",
- "keys",
  "link",
  "money",
  "peer",
@@ -917,6 +902,7 @@ dependencies = [
  "link",
  "mempool",
  "money",
+ "note",
  "peer",
  "proof",
  "randomx",
@@ -1931,7 +1917,6 @@ dependencies = [
  "argon2",
  "bip39",
  "chain",
- "channel",
  "coinbase",
  "getrandom",
  "hash",

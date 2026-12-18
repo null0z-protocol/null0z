@@ -110,7 +110,7 @@ impl Taken {
         let (verifier, stated) = Verifier::of(config, batch, wiring, mask.is_some())?;
         let public = PublicPorts::default();
         let mut seen = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
-        public.bind(batch, &mut seen).ok()?;
+        public.bind(batch, wiring, &mut seen).ok()?;
         let claimed = verifier.opening.claims.len();
         let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, claimed).ok()?;
         pcs.observe(commitment, &mut seen);

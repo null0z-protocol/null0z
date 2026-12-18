@@ -1977,7 +1977,7 @@ fn opening_routes_and_their_security_are_pinned() {
         assert_eq!(after_open, after_verify);
         assert_eq!(
             pinned_digest(&(&proof, after_open)),
-            "95bb155239e73df6f128fb1eac4a8971107886a49fb194ef27c2ba01bc35962e"
+            "ff70b3623129a1899d5ee25c153dd32bf48557de5ec5418c511baada6ef36778"
         );
 
         let security = <BooleanTracePcs<EF, MyMmcs, MyMmcs> as PrescribedPointPcs<
@@ -2015,7 +2015,7 @@ fn opening_routes_and_their_security_are_pinned() {
         assert_eq!(after_open, after_verify);
         assert_eq!(
             pinned_digest(&(&proof, after_open)),
-            "f53d7dbf97b73103bc07fc16aa2051e00e51b1edccabe4aea741275bcfb58394"
+            "b92b1d2df3e3577a2f4bfd2f5731fe642faec2bfa66ef0b97392e8344de2a24d"
         );
 
         let security = <BooleanTracePcs<EF, MyMmcs, MyMmcs> as PrescribedPointPcs<
@@ -2085,7 +2085,7 @@ fn opening_routes_and_their_security_are_pinned() {
         assert_eq!(after_open, after_verify);
         assert_eq!(
             pinned_digest(&(&proof, after_open)),
-            "ed1b3579d71463fcac036a7c2926d13d7318224133b51c29628b250163d03ef6"
+            "57566af5cb54943b4760449274257c1a28dd5869fc69805225fead566bb64397"
         );
 
         let security = <BooleanTracePcs<EF, MyMmcs, MyMmcs> as PrescribedPointPcs<

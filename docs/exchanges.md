@@ -101,14 +101,15 @@ every change to the depth, and at least daily.
 
 ## Withdrawals
 
-`sendtoaddress` pays from the wallet's transparent coins, largest first, at least one block deep and not spent by
-a payment still waiting, with the change to the wallet's address 0. It takes a transparent address or a unified
-one, which it pays at its transparent receiver; a shielded address it refuses (-5). The fee is the floor, 0.00001
-NLZ, up to 16 times that as blocks fill. Each paying address signs twice, under ML-DSA-87 and SLH-DSA: about four
-seconds for a payment from one address (measured on the test network).
+`sendtoaddress` pays from the wallet's transparent coins at least one block deep and not spent by a payment still
+waiting. It spends every coin of an address together, less those worth less than their fee, from the address that pays
+with the fewest coins, or from several if none holds enough, and sends the change to an address never used. It takes a
+transparent address or a unified one, which it pays at its transparent receiver; a shielded address it refuses (-5).
+The fee is 0.00001 NLZ for each 8,000 bytes begun, one coin being 7,336 bytes, and up to 16 times that as blocks fill.
+Each paying address signs under ML-DSA-87.
 
 Coins a waiting payment spends, its change among them, leave `getbalance` until it is mined. To pay many at once,
-keep the hot wallet's balance in several coins, or wait a block between payments.
+keep the hot wallet's balance at several addresses, or wait a block between payments.
 
 ## Audits
 

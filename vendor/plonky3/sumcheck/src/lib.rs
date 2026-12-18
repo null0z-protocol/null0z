@@ -34,6 +34,7 @@ pub mod generic_degree;
 pub mod jagged;
 pub mod lagrange;
 pub mod layout;
+pub mod mask;
 pub mod prescribed_pcs;
 pub mod product_polynomial;
 pub mod ring_switch;

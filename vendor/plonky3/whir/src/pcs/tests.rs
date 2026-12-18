@@ -1965,7 +1965,7 @@ mod initial_weight {
         };
         let sum = weight.claimed_sum();
         let proof = pcs
-            .open_with_initial_weight(data, weight, &mut prover)
+            .open_with_initial_weight(data, weight, None, None, &mut prover)
             .unwrap();
 
         let weight_at = |point: &Point<EF>| weights.eval_ext::<F>(point);
@@ -1983,6 +1983,8 @@ mod initial_weight {
                 InitialWeightCheck {
                     sum,
                     eval: weight_at,
+                    cube: None,
+                    mask: None,
                 },
                 &mut verifier,
             )

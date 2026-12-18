@@ -35,14 +35,16 @@ pub const T_SIGNATURE: usize = 4_627;
 pub const CONTEXT: &[u8] = b"null0z-tx";
 /// ML-DSA context string of a transparent spend.
 const T_CONTEXT: &[u8] = b"null0z-transparent";
-/// The context of a signature over a link's name: never a transaction's.
-const LINK_CONTEXT: &[u8] = b"null0z-link";
 /// The context of a relay's notice, signed with its lasting key.
 const RELAY_CONTEXT: &[u8] = b"null0z-relay";
 /// The context of a relay's report on the relays it checked, signed with its lasting key.
 const REPORT_CONTEXT: &[u8] = b"null0z-report";
 /// The context of a relay's word on a waiting payment, signed with its lasting key.
 const LOCK_CONTEXT: &[u8] = b"null0z-lock";
+/// What a relay signs the owner of its bond under.
+const BOND_CONTEXT: &[u8] = b"null0z-bond";
+/// What a bond's owner signs the transaction that posts it under.
+const OWNER_CONTEXT: &[u8] = b"null0z-bond-owner";
 
 /// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. They
 /// never leave the wallet.
@@ -161,7 +163,7 @@ pub fn public(keys: &Spend) -> ([u8; T_KEY], [u8; 64]) {
 }
 
 /// `hash(nk_cm, nk)`: what an owner tag holds of the nullifier key. Whoever is given it with the public keys can
-/// check a tag without being able to spend from it, which a payment channel's payer must (`docs/channels.md`).
+/// check a tag without being able to spend from it.
 #[must_use]
 pub fn nk_cm(nk: &Digest) -> Digest {
     hash(Tag::NkCm, &[nk])
@@ -333,15 +335,6 @@ pub fn t_addr(ml_dsa: &[u8; T_KEY], other: &TAddr) -> TAddr {
     halves(hash(Tag::TAddr, &[&t_key(ml_dsa), other]), second(Second::TAddr, &[ml_dsa, other]))
 }
 
-/// `hash(t_shared, payer's address, receiver's address, height)`, and the same under the second hash: the
-/// transparent address of coins both must sign to spend, or the payer alone from `height` on. What a payment
-/// channel locks (`docs/channels.md`).
-#[must_use]
-pub fn t_shared(payer: &TAddr, receiver: &TAddr, height: u64) -> TAddr {
-    let of: [&[u8]; 3] = [payer, receiver, &height.to_le_bytes()];
-    halves(hash(Tag::TShared, &of), second(Second::TShared, &of))
-}
-
 /// `hash(t_multi, k, n, members' addresses)`, and the same under the second hash: the transparent address of
 /// coins any `k` of the `members` sign to spend, each with its own key (spec: "Multisignature addresses"). The
 /// order of `members` is part of it; a spend shows them all and its signers in that order.
@@ -354,7 +347,7 @@ pub fn t_multi(k: u8, members: &[TAddr]) -> TAddr {
 
 /// `hash(t_locked, owner's address, refund's address, height, lock)`, and the same under the second hash:
 /// the transparent address of coins the owner spends with the secret `lock` is the SHA-256 of, or the refund
-/// alone from `height` on. What a payment through a hub waits in (`docs/channels.md`, "Through a hub").
+/// alone from `height` on. What a swap with a chain that has no shielded notes waits in (spec: "Swaps").
 #[must_use]
 pub fn t_locked(owner: &TAddr, refund: &TAddr, height: u64, lock: &[u8; 32]) -> TAddr {
     let of: [&[u8]; 4] = [owner, refund, &height.to_le_bytes(), lock];
@@ -378,17 +371,16 @@ pub fn t_verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]
     verify_as(T_CONTEXT, ml_dsa, id, signature)
 }
 
-/// Signs a link's `name` with the keys of a transparent address, to show the other end who holds it.
-/// `randomness` must be fresh.
+/// Signs transaction `id` as the one that posts a bond of the transparent address of `keys`. `randomness` must be fresh.
 #[must_use]
-pub fn link_sign(keys: &Spend, name: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
-    sign_as(LINK_CONTEXT, keys, name, randomness)
+pub fn owner_sign(keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+    sign_as(OWNER_CONTEXT, keys, id, randomness)
 }
 
-/// Whether `signature` is `ml_dsa`'s over the link's `name`.
+/// Whether `signature` is `ml_dsa`'s over transaction `id` as the owner of the bond it posts.
 #[must_use]
-pub fn link_verify(ml_dsa: &[u8; T_KEY], name: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
-    verify_as(LINK_CONTEXT, ml_dsa, name, signature)
+pub fn owner_verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(OWNER_CONTEXT, ml_dsa, id, signature)
 }
 
 /// The context of a node's signature over a link's name.
@@ -460,6 +452,12 @@ impl Identity {
         signed(REPORT_CONTEXT, &self.0, report, randomness)
     }
 
+    /// Signs the hash of who may hold this relay's bond. `randomness` must be fresh.
+    #[must_use]
+    pub fn bond(&self, owner: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+        signed(BOND_CONTEXT, &self.0, owner, randomness)
+    }
+
     /// Signs the hash of a relay's word that it saw a payment first. `randomness` must be fresh.
     #[must_use]
     pub fn lock(&self, lock: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
@@ -479,6 +477,12 @@ pub fn descriptor_verify(key: &[u8; T_KEY], descriptor: &Digest, signature: &[u8
     verify_as(SERVICE_CONTEXT, key, descriptor, signature)
 }
 
+/// Whether `signature` is the relay's with lasting `key` over the hash of who may hold its bond.
+#[must_use]
+pub fn bond_verify(key: &[u8; T_KEY], owner: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(BOND_CONTEXT, key, owner, signature)
+}
+
 /// Whether `signature` is the relay's with lasting `key` over the hash of its report.
 #[must_use]
 pub fn report_verify(key: &[u8; T_KEY], report: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
@@ -495,14 +499,6 @@ pub fn lock_verify(key: &[u8; T_KEY], lock: &Digest, signature: &[u8; T_SIGNATUR
 #[must_use]
 pub fn notice_verify(key: &[u8; T_KEY], notice: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
     verify_as(RELAY_CONTEXT, key, notice, signature)
-}
-
-/// The address a relay's bond names beside its owner's: a hash of the relay's name that no key opens, so the
-/// owner alone takes the bond back once its term is out, and the bond stands for that relay and no other.
-#[must_use]
-pub fn relay_receiver(name: &[u8; 32]) -> TAddr {
-    let half = hash(Tag::Relay, &[name]);
-    halves(half, half)
 }
 
 /// A node's name: the first half of the hash of its identity key. What an operator gives out and a peer pins.

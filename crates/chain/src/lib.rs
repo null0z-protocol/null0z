@@ -56,7 +56,7 @@ pub const LAG: u64 = 64;
 pub const GENESIS_TIME: u64 = if cfg!(feature = "test-network") {
     2_000_000
 } else if cfg!(feature = "public-test-network") {
-    1_797_325_200 // 2026-12-15 09:00 UTC, the reset of release 9
+    1_797_600_600 // 2026-12-18 13:30 UTC, the reset of protocol 18
 } else {
     1_000_000
 };
@@ -64,10 +64,10 @@ pub const GENESIS_TIME: u64 = if cfg!(feature = "test-network") {
 /// before it. The ID is what commits, and `aux` is not in it. Zeros on the main network until the launch.
 #[rustfmt::skip]
 pub const GENESIS_PREV: Digest = if cfg!(feature = "public-test-network") {
-    // Monero block 3,828,247, 2026-12-15 05:09:29 UTC.
+    // Monero block 3,830,638, 2026-12-18 12:47:38 UTC.
     let monero: [u8; 32] = [
-        0xe3, 0xb7, 0x38, 0xa4, 0x4e, 0xc8, 0xfc, 0x57, 0x95, 0x7a, 0x63, 0x15, 0x27, 0x46, 0x14, 0xcb,
-        0x5d, 0x21, 0x54, 0xdd, 0x31, 0x9a, 0x15, 0x12, 0x4e, 0x55, 0x7b, 0xf7, 0x25, 0x68, 0x8d, 0xf6,
+        0x66, 0xf8, 0x06, 0xac, 0xdf, 0xae, 0xc4, 0x30, 0x56, 0x23, 0x08, 0xa7, 0x4b, 0x73, 0x1d, 0xfb,
+        0x3d, 0x55, 0xf6, 0x86, 0xf7, 0x2f, 0x06, 0x72, 0x76, 0x41, 0x54, 0xa5, 0xdb, 0xc1, 0xd9, 0x6a,
     ];
     let mut prev = [0; 64];
     let mut at = 0;
@@ -91,10 +91,10 @@ pub const GENESIS_ID: Digest = if cfg!(feature = "test-network") {
     ]
 } else if cfg!(feature = "public-test-network") {
     [
-        0x43, 0xa9, 0x73, 0x15, 0x9f, 0x6b, 0xf8, 0xa0, 0xfb, 0xa9, 0xed, 0x17, 0xba, 0xd0, 0x7b, 0x67,
-        0xde, 0x50, 0x7c, 0x72, 0x3f, 0xb0, 0x30, 0x72, 0x0d, 0x58, 0xb3, 0x46, 0x86, 0x8d, 0x97, 0x36,
-        0xd7, 0x86, 0xd1, 0x6a, 0xba, 0x87, 0xd8, 0x8d, 0x1b, 0xb9, 0x72, 0x71, 0xdc, 0x61, 0x75, 0x9e,
-        0xbf, 0x5f, 0x70, 0x11, 0xc8, 0x0c, 0x91, 0xaf, 0x9e, 0x5f, 0xd9, 0x1b, 0x5d, 0x5d, 0xb0, 0xa2,
+        0xaa, 0xb5, 0x3e, 0xce, 0xc0, 0x17, 0x3c, 0x1b, 0x23, 0x8a, 0x69, 0xe9, 0xe9, 0xc1, 0xff, 0x79,
+        0x8a, 0x91, 0x5e, 0xad, 0xc9, 0xe0, 0x70, 0xa9, 0x3c, 0x40, 0x18, 0x49, 0x5b, 0xb9, 0x3d, 0x03,
+        0xff, 0xd0, 0x4a, 0x8f, 0x57, 0xac, 0x56, 0xc3, 0xab, 0x73, 0x42, 0x16, 0xb0, 0xad, 0x28, 0x66,
+        0x44, 0x54, 0xd7, 0x7e, 0xb0, 0xcc, 0xb4, 0x74, 0xd3, 0x27, 0x2f, 0x19, 0x26, 0x10, 0x9b, 0xef,
     ]
 } else {
     [
@@ -112,30 +112,7 @@ pub const GENESIS_ID: Digest = if cfg!(feature = "test-network") {
 /// The program it runs is trusted already. At least 288 blocks under the tip when the release is made, as deep as a
 /// node reorganizes by itself (a day on the main network; `wallet checkpoint` makes it); none for a chain no release
 /// has seen that far. Provisional.
-pub const CHECKPOINT: Option<(u64, Digest, [u8; monero::Seen::LEN], Digest)> = if cfg!(feature = "public-test-network")
-{
-    // Release 15, on the public test network's chain begun 2026-12-15.
-    Some((
-        2655,
-        [
-            188, 147, 79, 142, 187, 70, 58, 41, 227, 103, 79, 246, 161, 181, 16, 36, 61, 7, 70, 160, 233, 228, 110,
-            232, 129, 196, 70, 38, 48, 109, 183, 170, 191, 192, 34, 42, 249, 217, 128, 26, 87, 37, 223, 14, 66, 180,
-            147, 159, 191, 97, 242, 110, 90, 222, 179, 113, 127, 217, 25, 25, 151, 180, 59, 167,
-        ],
-        [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 145, 1, 33, 107, 0, 0, 0, 0, 232, 3, 57, 21, 222, 200, 122, 229, 4, 93, 178, 51, 215, 75, 148,
-            205, 92, 161, 142, 197, 127, 155, 241, 6, 7, 108, 148, 107, 10, 1, 184, 206,
-        ],
-        [
-            174, 44, 164, 52, 116, 50, 89, 186, 183, 121, 105, 147, 118, 72, 58, 145, 201, 84, 66, 245, 64, 109, 73,
-            57, 152, 221, 115, 99, 47, 92, 59, 104, 215, 107, 107, 85, 72, 62, 45, 222, 108, 106, 220, 242, 24, 249,
-            185, 70, 225, 40, 85, 171, 241, 227, 134, 21, 253, 5, 32, 250, 90, 211, 103, 16,
-        ],
-    ))
-} else {
-    None
-};
+pub const CHECKPOINT: Option<(u64, Digest, [u8; monero::Seen::LEN], Digest)> = None;
 
 /// Bytes of a header on the wire with nothing in `aux`.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8 + 2;

@@ -141,7 +141,9 @@ fn a_prover_whose_witness_breaks_the_statement_is_rejected() {
     public.values[5 * public.stride + 1] ^= 1 << 17;
 
     let mut ch = sponge();
-    public.bind(&batch, &mut ch).unwrap();
+    public
+        .bind(&batch, &crate::Wiring::default(), &mut ch)
+        .unwrap();
     let pcs = WitnessPcs::new(batch.log_n(), &config.pcs).unwrap();
     let (commitment, data) = pcs.commit(w.z().to_vec(), &mut ch).unwrap();
     let (zerocheck, claims) = zerocheck::prove(&batch, &w, config.pow_bits, &mut ch);

@@ -10,6 +10,7 @@ workspace = true
 
 [dependencies]
 hash = { version = "0.1.0", path = "../hash" }
+money = { version = "0.1.0", path = "../money" }
 state = { version = "0.1.0", path = "../state" }
 tx = { version = "0.1.0", path = "../tx" }
 
@@ -17,5 +18,4 @@ tx = { version = "0.1.0", path = "../tx" }
 chain = { path = "../chain" }
 coinbase = { path = "../coinbase" }
 keys = { path = "../keys" }
-money = { path = "../money" }
 note = { path = "../note" }

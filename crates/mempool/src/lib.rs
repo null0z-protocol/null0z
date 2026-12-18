@@ -14,17 +14,51 @@ use hash::{Digest, Tag, hash};
 use state::{Reject, State};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{self, AtomicU64};
 use std::time::Instant;
 use tx::{Proved, Tx};
 
 /// Leading zero bits a stamp's hash must have: about a million hashes, a second beside a proof that takes six.
 pub const STAMP: u32 = if cfg!(test) { 4 } else { 20 };
 /// Most bytes of transactions held: two blocks' worth of proofs.
-const ROOM: usize = if cfg!(test) { 16_000 } else { 2 * tx::PROOFS };
+const ROOM: usize = if cfg!(test) { 250_000 } else { 2 * tx::PROOFS };
 /// Most bytes of transparent parts held, the same share of `ROOM` as a block's transparent room is of the block: a
 /// transparent payment at the floor pays fifteen times a shielded one's fee a byte, so without a share of its own
 /// a flood of them at the floor took the whole pool from shielded payments (audit #69).
 const T_ROOM: usize = ROOM / (tx::BLOCK / tx::TRANSPARENT);
+/// Most bytes held of payments that leave the shielded pools: on a day when little more may leave, those waiting to
+/// would else push out the ones that leave nothing.
+const L_ROOM: usize = ROOM / 4;
+
+/// What a block has room for.
+#[derive(Clone, Copy)]
+pub struct Room {
+    /// Bytes of it beside the proofs.
+    pub block: usize,
+    /// Bytes of proofs.
+    pub proofs: usize,
+    /// Bytes of transparent parts.
+    pub transparent: usize,
+    /// Coins that may leave the shielded pools in it (`State::leaving`).
+    pub leaving: u64,
+    /// Whether it keeps a part for transactions that move notes (`money::keeps_room`).
+    pub keeps: bool,
+}
+
+impl Room {
+    /// A whole block's, the next on `state`, that pays `minted` new coins to notes.
+    #[must_use]
+    pub fn of(state: &State, minted: u64) -> Room {
+        let (left, most, _) = state.leaving(minted);
+        Room {
+            block: tx::BLOCK,
+            proofs: tx::PROOFS,
+            transparent: tx::TRANSPARENT,
+            leaving: most.saturating_sub(left),
+            keeps: money::keeps_room(state.height()),
+        }
+    }
+}
 
 /// Why a transaction was not taken.
 #[derive(Debug, PartialEq, Eq)]
@@ -33,13 +67,15 @@ pub enum Refused {
     Stamp,
     /// Its fee is below the floor for its shape.
     Fee,
-    /// It is waiting already, spends what a waiting transaction spends, or registers the relay one registers for
-    /// another owner.
+    /// It is waiting already, spends what a waiting transaction spends, or bonds the relay one bonds.
     Clash,
     /// The chain would refuse it in the next block, for this reason. Its sender is to be dropped.
     Invalid(Reject),
-    /// The pool is full of transactions that pay at least as much per byte.
+    /// The pool is full of transactions that pay at least as much per byte, or its share for those that leave the
+    /// shielded pools of ones that pay as much for each coin.
     Full,
+    /// More would leave the shielded pools by it than any window lets out (`money::most_room`).
+    Window,
 }
 
 /// The waiting transactions. None spends what another spends.
@@ -61,6 +97,8 @@ struct Held {
     /// The total of its transparent inputs its proof was checked under: an input's value can change with the
     /// chain (a relay's pay), so the proof holds for this total alone.
     t_in: u64,
+    /// What it takes out of the shielded pools (`state::leaves`).
+    leaves: u64,
     /// Whether relays have locked it: it makes way for a better-paying one after all that are not.
     locked: bool,
     /// From when a relay may sign it: none while only the nodes of its first leg may know of it.
@@ -73,13 +111,39 @@ impl Held {
         let paid = |a: &Held, b: &Held| u128::from(a.tx.fee) * b.size as u128;
         paid(self, other).cmp(&paid(other, self))
     }
+
+    /// How what this pays per coin that leaves the shielded pools compares with what `other` pays.
+    fn leaving_rate(&self, other: &Held) -> Ordering {
+        let paid = |a: &Held, b: &Held| u128::from(a.tx.fee) * u128::from(b.leaves);
+        paid(self, other).cmp(&paid(other, self))
+    }
 }
 
-/// The nonce that stamps `tx` for relay: found by trying, about 2^`STAMP` hashes.
+/// The nonce that stamps `tx` for relay, found by trying about 2^`STAMP` hashes on every core at once: the
+/// smallest, as one core trying them in order finds it. On one core the wait was chance and took up to six seconds
+/// of a payment.
 #[must_use]
 pub fn stamp(tx: &Tx) -> u64 {
     let whole = hash(Tag::Stamp, &[&tx.encode()]);
-    (0..u64::MAX).find(|nonce| stamped(&whole, *nonce)).unwrap_or_default()
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get() as u64);
+    let found = AtomicU64::new(u64::MAX);
+    std::thread::scope(|scope| {
+        for first in 0..threads {
+            let (whole, found) = (&whole, &found);
+            // Each core tries every `threads`th nonce, and stops once a smaller one stamps.
+            scope.spawn(move || {
+                let mut nonce = first;
+                while nonce < found.load(atomic::Ordering::Relaxed) {
+                    if stamped(whole, nonce) {
+                        found.fetch_min(nonce, atomic::Ordering::Relaxed);
+                    }
+                    let Some(next) = nonce.checked_add(threads) else { break };
+                    nonce = next;
+                }
+            });
+        }
+    });
+    found.into_inner()
 }
 
 /// Whether `tx` passes the rules [`Mempool::add`] has for it alone, at what they cost there: for a copy of one that
@@ -89,7 +153,7 @@ pub fn stamp(tx: &Tx) -> u64 {
 /// The first rule it breaks.
 pub fn passes(tx: &Tx, nonce: u64, state: &State, proof_ok: impl Fn(Proved<'_>) -> bool) -> Result<(), Refused> {
     check(stamped(&hash(Tag::Stamp, &[&tx.encode()]), nonce), Refused::Stamp)?;
-    check(tx.fee >= tx::fee_floor(tx.outputs.len()), Refused::Fee)?;
+    check(tx.fee >= tx.floor(), Refused::Fee)?;
     state.admits(tx, proof_ok).map(drop).map_err(Refused::Invalid)
 }
 
@@ -118,19 +182,27 @@ impl Mempool {
     ) -> Result<(), Refused> {
         let wire = tx.encode();
         check(stamped(&hash(Tag::Stamp, &[&wire]), nonce), Refused::Stamp)?;
-        check(tx.fee >= tx::fee_floor(tx.outputs.len()), Refused::Fee)?;
+        check(tx.fee >= tx.floor(), Refused::Fee)?;
         let clash = tx.nullifiers.iter().any(|nf| self.nullifiers.contains(nf))
             || tx.t_inputs.iter().any(|input| self.t_spent.contains(&(input.tx, input.index)))
             || self.txs.values().any(|held| rivals(&held.tx, &tx));
         check(!clash && !self.txs.contains_key(&tx.id()), Refused::Clash)?;
         // Whether it would fit is decided before its proof is checked, which costs (audit #44).
-        let mut new = Held { tx, nonce, size: wire.len(), t_in: 0, locked: false, open: None };
-        let mut cheapest: Vec<(&Digest, &Held)> = self.txs.iter().filter(|(_, held)| new.rate(held).is_gt()).collect();
+        let t_in = tx.t_inputs.iter().filter_map(|input| state.unspent(&input.tx, input.index)).map(|(value, _)| value);
+        let leaves = state::leaves(&tx, t_in.fold(0, u64::saturating_add));
+        check(leaves <= money::most_room(state.height()), Refused::Window)?;
+        let mut new = Held { tx, nonce, size: wire.len(), t_in: 0, leaves, locked: false, open: None };
+        let mut out =
+            self.crowded(&new, Room::of(state, money::reward(state.height())).leaving).ok_or(Refused::Full)?;
+        let mut cheapest: Vec<(&Digest, &Held)> =
+            self.txs.iter().filter(|(id, held)| !out.contains(id) && new.rate(held).is_gt()).collect();
         // Those relays have locked last, but they do: locked ones at the floor could else keep the pool shut. The
         // relays' words still hold the coins of one put out.
         cheapest.sort_by(|(_, a), (_, b)| a.locked.cmp(&b.locked).then(a.rate(b)));
-        let mut over = (self.bytes + new.size).saturating_sub(ROOM);
-        let (mut t_over, mut out) = ((self.transparent + new.tx.transparent()).saturating_sub(T_ROOM), vec![]);
+        let freed = |of: fn(&Held) -> usize| out.iter().map(|id| of(&self.txs[id])).sum::<usize>();
+        let mut over = (self.bytes + new.size).saturating_sub(ROOM + freed(|held| held.size));
+        let t_freed = freed(|held| held.tx.transparent());
+        let mut t_over = (self.transparent + new.tx.transparent()).saturating_sub(T_ROOM + t_freed);
         for (id, held) in cheapest {
             let t = held.tx.transparent();
             if over == 0 && (t_over == 0 || t == 0) {
@@ -149,6 +221,27 @@ impl Mempool {
         }
         self.put(new);
         Ok(())
+    }
+
+    /// The payments put out for `new` to wait among those that leave the shielded pools, none if it does not leave them:
+    /// the last in order when they are more than `L_ROOM`, or `None` if that is `new` itself. First come those the next
+    /// block would take in the `leaving` coins it has room for, then the rest: by what each pays per coin alone,
+    /// payments too large to fit could hold every place and keep out all that would.
+    fn crowded(&self, new: &Held, leaving: u64) -> Option<Vec<Digest>> {
+        if new.leaves == 0 {
+            return Some(vec![]);
+        }
+        let held = self.txs.iter().filter(|(_, held)| held.leaves > 0).map(|(id, held)| (Some(*id), held));
+        let mut order: Vec<(Option<Digest>, &Held)> = held.chain([(None, new)]).collect();
+        order.sort_by(|(_, a), (_, b)| b.leaving_rate(a));
+        let (mut fit, rest) = split(order, leaving, |(_, held)| held.leaves);
+        fit.extend(rest);
+        let mut bytes = 0;
+        let over = fit.iter().skip_while(|(_, held)| {
+            bytes += held.size;
+            bytes <= L_ROOM
+        });
+        over.map(|(id, _)| *id).collect()
     }
 
     /// As [`Mempool::add`], for a payment relays have locked: what waits here and spends the same transparent coins
@@ -192,15 +285,15 @@ impl Mempool {
     }
 
     /// The waiting payments that spend only coins of ordinary and k-of-n addresses, which no height can make
-    /// unspendable, and register no relay, which the registry's rules could refuse later: each with its ID and
+    /// unspendable, and neither post nor change a bond, which the registry's rules could refuse later: each with its ID and
     /// those coins, the best paying per byte that two blocks have room for and every node may know of: what relays
     /// sign (spec: "Network", relay locks).
     #[must_use]
     pub fn public(&self) -> Vec<(Digest, Vec<(Digest, u32)>)> {
         let open = |(_, held): &(&Digest, &Held)| {
-            let Tx { t_inputs, nullifiers, relay, .. } = &held.tx;
-            let plain = t_inputs.iter().all(|input| input.shared.is_none() && input.locked.is_none());
-            plain && !t_inputs.is_empty() && nullifiers.is_empty() && relay.is_none()
+            let Tx { t_inputs, nullifiers, bond, .. } = &held.tx;
+            let plain = t_inputs.iter().all(|input| input.locked.is_none());
+            plain && !t_inputs.is_empty() && nullifiers.is_empty() && bond.is_none()
         };
         let mut best: Vec<_> = self.txs.iter().filter(open).collect();
         best.sort_by(|(_, a), (_, b)| b.rate(a));
@@ -258,15 +351,32 @@ impl Mempool {
         pruned.pruned() && self.txs.get(&pruned.id()).is_some_and(light)
     }
 
-    /// Transactions for the next block, the best paying per byte first, in at most `room` bytes of block and
-    /// `proofs` bytes of proofs beside it and `transparent` bytes of transparent parts (`tx::BLOCK`, `tx::PROOFS`,
-    /// `tx::TRANSPARENT`, less what a merge carried beside them takes), those that move no note in
-    /// `tx::UNMOVED` and their proofs in `tx::UNMOVED_PROOFS`.
+    /// How many transactions wait.
     #[must_use]
-    pub fn template(&self, mut room: usize, mut proofs: usize, mut transparent: usize) -> Vec<&Tx> {
-        let mut best: Vec<&Held> = self.txs.values().collect();
+    pub fn waiting(&self) -> usize {
+        self.txs.len()
+    }
+
+    /// What the waiting transaction `id` takes out of the shielded pools, nothing if it does not wait here.
+    #[must_use]
+    pub fn leaves(&self, id: &Digest) -> u64 {
+        self.txs.get(id).map_or(0, |held| held.leaves)
+    }
+
+    /// Transactions for the next block, the best paying per byte first, in the `room` it has, less what a merge carried
+    /// beside them takes. Of those that leave the shielded pools the ones that pay most for each coin that fit what may
+    /// leave; one that does not is passed over, and no room is held for it. If the block keeps a part for moves, those
+    /// that move no note stay in `tx::UNMOVED` and their proofs in `tx::UNMOVED_PROOFS`.
+    #[must_use]
+    pub fn template(&self, room: Room) -> Vec<&Tx> {
+        let Room { block: mut room, mut proofs, mut transparent, leaving, keeps } = room;
+        let (mut leave, stay): (Vec<&Held>, Vec<&Held>) = self.txs.values().partition(|held| held.leaves > 0);
+        leave.sort_by(|a, b| b.leaving_rate(a));
+        let mut best = split(leave, leaving, |held| held.leaves).0;
+        best.extend(stay);
         best.sort_by(|a, b| b.rate(a));
-        let (mut unmoved, mut unmoved_proofs) = (tx::UNMOVED, tx::UNMOVED_PROOFS);
+        let (mut unmoved, mut unmoved_proofs) =
+            if keeps { (tx::UNMOVED, tx::UNMOVED_PROOFS) } else { (usize::MAX, usize::MAX) };
         let fits = |held: &&Held| {
             let (beside, t) = (held.tx.beside(), held.tx.transparent());
             let size = 4 + held.size - beside;
@@ -316,10 +426,21 @@ impl Mempool {
     }
 }
 
-/// Whether `a` and `b` register one relay under two owners. The chain would take either and no block holds both, so
-/// with both waiting every block made of them would be refused.
+/// `all` in two: those that fit `room` together, taken in their order and one that does not passed over, and the rest.
+/// `takes` is what each takes of it.
+fn split<T>(all: Vec<T>, mut room: u64, takes: impl Fn(&T) -> u64) -> (Vec<T>, Vec<T>) {
+    all.into_iter().partition(|one| {
+        let left = room.checked_sub(takes(one));
+        room = left.unwrap_or(room);
+        left.is_some()
+    })
+}
+
+/// Whether `a` and `b` bond one relay, by a posting or another relay's word in its place, whoever their owners are. The
+/// chain would take either and no block holds both, so with both waiting every block made of them would be refused.
 fn rivals(a: &Tx, b: &Tx) -> bool {
-    a.relay.as_ref().zip(b.relay.as_ref()).is_some_and(|(a, b)| a.name == b.name && a.owner != b.owner)
+    let named = |tx: &Tx| tx.bond.as_ref().and_then(tx::Bond::name);
+    named(a).is_some_and(|name| named(b) == Some(name))
 }
 
 fn check(holds: bool, otherwise: Refused) -> Result<(), Refused> {
@@ -333,18 +454,23 @@ mod tests {
     use state::Block;
     use tx::STEP;
 
-    /// A chain of two blocks, so there is an anchor to name and a reward for fees to come out of.
+    static MINER: std::sync::LazyLock<keys::Address> = std::sync::LazyLock::new(|| keys::address(&[9; 32], 0));
+
+    /// A chain whose first rewards have matured, so there is an anchor to name and coins for fees to come out of.
     fn chain() -> State {
         let mut state = State::default();
-        apply(&mut state, vec![]);
-        apply(&mut state, vec![]);
+        (0..money::MATURITY + 5).for_each(|_| apply(&mut state, vec![]));
         state
     }
+
+    /// Room for anything.
+    const ALL: Room =
+        Room { block: usize::MAX, proofs: usize::MAX, transparent: tx::TRANSPARENT, leaving: u64::MAX, keeps: false };
 
     fn apply(state: &mut State, txs: Vec<Tx>) {
         let height = state.height();
         let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
-        let coinbase = coinbase::pay(height, &[(keys::address(&[9; 32], 0), money::reward(height) + fees)], [1; 32]);
+        let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height) + fees)], [1; 32]);
         let header = chain::Header {
             aux: vec![],
             version: state::VERSION,
@@ -378,25 +504,47 @@ mod tests {
             t_outputs: vec![],
             fee,
             proof: vec![1],
-            relay: None,
+            bond: None,
         }
     }
 
     #[test]
-    fn two_owners_do_not_wait_to_register_one_relay() {
+    fn two_bonds_of_one_relay_do_not_wait_together() {
         let (state, mut pool) = (chain(), Mempool::default());
-        let until = state.height() + money::TERM;
-        let registers = |n: u8, name: u8, owner: u8| {
-            let (name, owner) = ([name; 32], [owner; keys::T_ADDR]);
-            let t_addr = keys::t_shared(&owner, &keys::relay_receiver(&name), until);
-            let t_outputs = vec![tx::TOutput { value: money::BOND, t_addr }];
-            let relay = Some(tx::Relay { bond: 0, name, owner, until, receiver: None });
-            Tx { t_outputs, relay, ..spend(&state, n, 2 * STEP) }
+        let owners = [0, 1].map(|index| keys::transparent(&[1; 32], index));
+        let posts = |n: u8, relay: u8, owner: usize| {
+            let (mut tx, owner) = (spend(&state, n, 2 * STEP), &owners[owner]);
+            let returns = [0, 1].map(|index| {
+                let rho = tx::Bond::rho(&tx, index).unwrap();
+                let note = Note { value: money::BOND, rho, memo: [0; note::MEMO], lock: None };
+                let (output, inner, inner2) = note::seal(&note, &keys::address(&[2; 32], 0), [index; 32]);
+                tx::Minted { value: money::BOND, inner, inner2, output }
+            });
+            let claim = tx::Claim::new(
+                &keys::Identity::new([relay; 32]),
+                &keys::t_address(owner),
+                chain::GENESIS_TIME + tx::Claim::LASTS / 2,
+                [1; 32],
+            );
+            tx.bond = Some(tx::Bond::post(claim, owner, returns));
+            tx.fee = tx.fee.max(tx.floor());
+            tx.own(owner, [2; 32]);
+            tx
         };
-        assert_eq!(add(&mut pool, &state, &registers(1, 7, 1)), Ok(()));
-        assert_eq!(add(&mut pool, &state, &registers(2, 7, 2)), Err(Refused::Clash), "no block holds both");
-        assert_eq!(add(&mut pool, &state, &registers(3, 7, 1)), Ok(()), "its own owner's");
-        assert_eq!(add(&mut pool, &state, &registers(4, 8, 2)), Ok(()), "another relay");
+        // A copy with another signature has the same ID, and does not keep the real one out.
+        let mut spoiled = posts(1, 7, 0);
+        if let Some(tx::Bond::Post { signature, .. }) = &mut spoiled.bond {
+            signature[9] ^= 1;
+        }
+        assert_eq!(spoiled.id(), posts(1, 7, 0).id());
+        assert_eq!(add(&mut pool, &state, &spoiled), Err(Refused::Invalid(Reject::Signature)));
+        assert_eq!(add(&mut pool, &state, &posts(1, 7, 0)), Ok(()));
+        assert_eq!(add(&mut pool, &state, &posts(2, 7, 1)), Err(Refused::Clash), "another owner's");
+        assert_eq!(add(&mut pool, &state, &posts(3, 7, 0)), Err(Refused::Clash), "its own owner's");
+        assert_eq!(add(&mut pool, &state, &posts(4, 8, 1)), Ok(()), "another relay");
+        let txs: Vec<Tx> = pool.template(ALL).into_iter().map(copy).collect();
+        assert_eq!(txs.len(), 2);
+        apply(&mut state.clone(), txs);
     }
 
     fn copy(tx: &Tx) -> Tx {
@@ -405,6 +553,16 @@ mod tests {
 
     fn add(pool: &mut Mempool, state: &State, tx: &Tx) -> Result<(), Refused> {
         pool.add(copy(tx), stamp(tx), state, |_| true)
+    }
+
+    #[test]
+    fn the_stamp_found_on_every_core_is_the_smallest_one_core_finds() {
+        let state = chain();
+        for value in 1..9 {
+            let tx = spend(&state, 1, value * STEP);
+            let whole = hash(Tag::Stamp, &[&tx.encode()]);
+            assert_eq!(stamp(&tx), (0..u64::MAX).find(|nonce| stamped(&whole, *nonce)).unwrap());
+        }
     }
 
     #[test]
@@ -440,62 +598,97 @@ mod tests {
         }
         let size = 4 + txs[0].encode().len();
         let fees = |txs: Vec<&Tx>| txs.iter().map(|tx| tx.fee / STEP).collect::<Vec<_>>();
-        assert_eq!(fees(pool.template(3 * size, usize::MAX, tx::TRANSPARENT)), [3, 2, 1]);
-        assert_eq!(fees(pool.template(2 * size, usize::MAX, tx::TRANSPARENT)), [3, 2]);
-        assert_eq!(fees(pool.template(size - 1, usize::MAX, tx::TRANSPARENT)), []);
+        assert_eq!(fees(pool.template(Room { block: 3 * size, ..ALL })), [3, 2, 1]);
+        assert_eq!(fees(pool.template(Room { block: 2 * size, ..ALL })), [3, 2]);
+        assert_eq!(fees(pool.template(Room { block: size - 1, ..ALL })), []);
 
-        apply(&mut state, pool.template(2 * size, usize::MAX, tx::TRANSPARENT).into_iter().map(copy).collect());
+        apply(&mut state, pool.template(Room { block: 2 * size, ..ALL }).into_iter().map(copy).collect());
         pool.settle(&state);
-        assert_eq!(fees(pool.template(usize::MAX, usize::MAX, tx::TRANSPARENT)), [1]);
+        assert_eq!(fees(pool.template(ALL)), [1]);
         assert_eq!(add(&mut pool, &state, &txs[1]), Err(Refused::Invalid(Reject::Spent)));
     }
 
     #[test]
     fn a_full_pool_drops_the_worst_paying_for_a_better_one() {
         let (mut pool, state) = (Mempool::default(), chain());
+        // Each a tenth of a floor above the last, all within what a fee may be and not count as coins that leave.
+        let at = |tenths: u64| STEP + tenths * STEP / 10;
         let held = ROOM / spend(&state, 0, STEP).encode().len();
         for n in 0..held {
             let n = u8::try_from(n).unwrap();
-            add(&mut pool, &state, &spend(&state, n, STEP * (2 + u64::from(n)))).unwrap();
+            add(&mut pool, &state, &spend(&state, n, at(2 + u64::from(n)))).unwrap();
         }
-        assert_eq!(
-            add(&mut pool, &state, &spend(&state, 50, 2 * STEP)),
-            Err(Refused::Full),
-            "no better than the worst"
-        );
-        assert_eq!(add(&mut pool, &state, &spend(&state, 50, 3 * STEP)), Ok(()));
-        let fees: Vec<u64> =
-            pool.template(usize::MAX, usize::MAX, tx::TRANSPARENT).iter().map(|tx| tx.fee / STEP).collect();
+        assert_eq!(add(&mut pool, &state, &spend(&state, 50, at(2))), Err(Refused::Full), "no better than the worst");
+        assert_eq!(add(&mut pool, &state, &spend(&state, 50, at(3))), Ok(()));
+        let fees: Vec<u64> = pool.template(ALL).iter().map(|tx| (tx.fee - STEP) * 10 / STEP).collect();
         assert!(!fees.contains(&2) && fees.len() == held, "the worst made way: {fees:?}");
-        let best = spend(&state, 0, 90 * STEP);
+        let best = spend(&state, 0, at(90));
         assert_eq!(add(&mut pool, &state, &best), Ok(()), "what it spent is free again");
         // Relays lock all but the best: it makes way first, and the locked ones, the worst of them first, after it.
         let ids: Vec<Digest> = pool.txs.keys().filter(|id| **id != best.id()).copied().collect();
         assert!(ids.iter().all(|id| pool.locks(id)));
-        assert_eq!(add(&mut pool, &state, &spend(&state, 51, 2 * STEP)), Err(Refused::Full));
-        assert_eq!(add(&mut pool, &state, &spend(&state, 51, 91 * STEP)), Ok(()));
+        assert_eq!(add(&mut pool, &state, &spend(&state, 51, at(2))), Err(Refused::Full));
+        assert_eq!(add(&mut pool, &state, &spend(&state, 51, at(91))), Ok(()));
         assert!(!pool.txs.contains_key(&best.id()) && ids.iter().all(|id| pool.txs.contains_key(id)));
-        assert!(pool.locks(&spend(&state, 51, 91 * STEP).id()));
-        assert_eq!(add(&mut pool, &state, &spend(&state, 52, 90 * STEP)), Ok(()), "locked ones keep no pool shut");
+        assert!(pool.locks(&spend(&state, 51, at(91)).id()));
+        assert_eq!(add(&mut pool, &state, &spend(&state, 52, at(90))), Ok(()), "locked ones keep no pool shut");
         assert_eq!(ids.iter().filter(|id| pool.txs.contains_key(*id)).count(), ids.len() - 1);
+    }
+
+    #[test]
+    fn payments_that_leave_wait_in_a_share_of_their_own_and_go_by_what_they_pay_per_coin() {
+        let (mut pool, state) = (Mempool::default(), chain());
+        let room = Room::of(&state, money::reward(state.height()));
+        // `value` leaves; 79 more outputs of nothing make it large.
+        let out = |n: u8, fee: u64, value: u64| {
+            let mut tx = spend(&state, n, fee);
+            tx.t_outputs = (0..80).map(|_| tx::TOutput { value: 0, t_addr: [n; keys::T_ADDR] }).collect();
+            tx.t_outputs[0].value = value;
+            tx
+        };
+        let never = out(1, 9 * STEP, money::most_room(state.height()) + 1);
+        assert_eq!(add(&mut pool, &state, &never), Err(Refused::Window), "no window lets it out");
+        // Payments that can not go in the next block, at a high rate, until they fill the share.
+        let held = L_ROOM / out(1, STEP, 1).encode().len();
+        let large = |n: u8| out(n, 9_000_000 * STEP, room.leaving + 1);
+        for n in 0..held {
+            assert_eq!(add(&mut pool, &state, &large(u8::try_from(n).unwrap())), Ok(()));
+        }
+        assert_eq!(add(&mut pool, &state, &large(40)), Err(Refused::Full), "no better than those held");
+        assert!(pool.template(room).is_empty(), "none fits");
+        assert_eq!(add(&mut pool, &state, &spend(&state, 41, STEP)), Ok(()), "one that leaves nothing has the rest");
+        // One that fits takes a place at a lower rate, and is in the template.
+        let fits = out(42, STEP, room.leaving);
+        assert_eq!(add(&mut pool, &state, &fits), Ok(()));
+        let ids = |txs: Vec<&Tx>| txs.into_iter().map(Tx::id).collect::<Vec<_>>();
+        assert!(pool.waiting() == held + 1 && pool.leaves(&fits.id()) == room.leaving);
+        assert!(pool.template(room).len() == 2 && ids(pool.template(room)).contains(&fits.id()));
+        // Per coin, not per byte: the same fee on half the coins goes first, and the other no longer fits beside it.
+        let half = out(43, STEP, room.leaving / 2);
+        assert_eq!(add(&mut pool, &state, &half), Ok(()));
+        let next = ids(pool.template(room));
+        assert!(next.len() == 2 && next.contains(&half.id()) && !next.contains(&fits.id()));
     }
 
     #[test]
     fn transparent_parts_fill_their_share_of_the_pool_and_no_more() {
         // Audit #69: a flood of transparent payments at the floor, each paying more a byte than a shielded one,
-        // took the whole pool. Here unshielding spends with 40 transparent outputs, two of which pass the share.
+        // took the whole pool. Here unshielding spends with 800 transparent outputs, two of which pass the share.
         let (mut pool, state) = (Mempool::default(), chain());
         let open = |n: u8, fee: u64| {
             let mut tx = spend(&state, n, fee);
-            tx.t_outputs = (0..40).map(|_| tx::TOutput { value: 1, t_addr: [n; keys::T_ADDR] }).collect();
+            tx.t_outputs = (0..800).map(|_| tx::TOutput { value: 1, t_addr: [n; keys::T_ADDR] }).collect();
             tx
         };
         assert!(2 * open(1, STEP).transparent() > T_ROOM && open(1, STEP).transparent() <= T_ROOM);
-        assert_eq!(add(&mut pool, &state, &open(1, 2 * STEP)), Ok(()));
-        assert_eq!(add(&mut pool, &state, &open(2, 2 * STEP)), Err(Refused::Full), "no better than the one held");
-        assert_eq!(add(&mut pool, &state, &open(3, 3 * STEP)), Ok(()), "a better one takes its place");
-        assert_eq!(pool.template(usize::MAX, usize::MAX, tx::TRANSPARENT).len(), 1);
+        // 44,800 public bytes: six steps of the floor.
+        let floor = open(1, 0).floor();
+        assert_eq!(floor, 6 * STEP);
+        assert_eq!(add(&mut pool, &state, &open(1, floor + STEP)), Ok(()));
+        assert_eq!(add(&mut pool, &state, &open(2, floor + STEP)), Err(Refused::Full), "no better than the one held");
+        assert_eq!(add(&mut pool, &state, &open(3, floor + 2 * STEP)), Ok(()), "a better one takes its place");
+        assert_eq!(pool.template(ALL).len(), 1);
         assert_eq!(add(&mut pool, &state, &spend(&state, 4, STEP)), Ok(()), "a shielded one at the floor still fits");
-        assert_eq!(pool.template(usize::MAX, usize::MAX, tx::TRANSPARENT).len(), 2);
+        assert_eq!(pool.template(ALL).len(), 2);
     }
 }

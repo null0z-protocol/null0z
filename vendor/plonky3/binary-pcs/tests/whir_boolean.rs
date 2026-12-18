@@ -742,6 +742,7 @@ fn unread_final_sumcheck_data_is_refused_by_the_opening() {
     tampered.opening.whir.final_sumcheck = Some(SumcheckData {
         polynomial_evaluations: vec![[EF::ONE, EF::TWO]],
         pow_witnesses: vec![],
+        mask_sum: None,
     });
     let mut verifier_chal = challenger();
     pcs.observe_commitment(&commitment, &mut verifier_chal);

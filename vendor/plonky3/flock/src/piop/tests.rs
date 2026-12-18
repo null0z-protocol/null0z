@@ -91,7 +91,9 @@ impl Shared {
 
         // Statement, commitment, PIOP, then one opening of both claims.
         let mut ch = sponge();
-        public.bind(&batch, &mut ch).unwrap();
+        public
+            .bind(&batch, &crate::Wiring::default(), &mut ch)
+            .unwrap();
         let (root, data) = pcs.commit(words, &mut ch).unwrap();
         let placement = Placement {
             commitment: &pcs,
@@ -140,7 +142,8 @@ impl Shared {
     ) -> Result<(), VerificationError> {
         let batch = Batch::new(&self.circuit, self.log_instances).unwrap();
         let mut ch = sponge();
-        self.public.bind(&batch, &mut ch)?;
+        self.public
+            .bind(&batch, &crate::Wiring::default(), &mut ch)?;
         self.pcs.observe(&self.root, &mut ch);
         let placement = Placement {
             commitment: &self.pcs,

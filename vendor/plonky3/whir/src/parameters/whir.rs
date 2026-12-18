@@ -1,5 +1,6 @@
 //! Derived WHIR protocol configuration computed from user-facing parameters.
 
+use alloc::vec;
 use alloc::vec::Vec;
 use core::marker::PhantomData;
 use core::ops::Deref;
@@ -9,6 +10,7 @@ use p3_field::{ExtensionField, Field, TwoAdicField};
 use p3_security::ErrorBits;
 use thiserror::Error;
 
+use super::hidden::{Hidden, Oracle};
 use super::{FoldingFactor, FoldingFactorError, ProtocolParameters, SecurityAssumption};
 use crate::domain::WhirDomain;
 
@@ -156,6 +158,17 @@ pub enum WhirConfigError {
     /// A difficulty that wide cannot be sampled, so grinding at it panics.
     #[error("derived proof-of-work of {bits} bits does not fit a {field_bits}-bit base field")]
     PowBitsExceedField { bits: usize, field_bits: usize },
+    /// A hidden oracle's seeds leave its domain no redundancy, or the seeds settle on no schedule.
+    #[error("the hidden oracles' seeds do not fit their domains")]
+    HiddenDoesNotFit,
+    /// A hidden round would draw more out-of-domain samples than its one pad hides.
+    #[error("hidden round {round} would draw {samples} out-of-domain samples, one pad hides one")]
+    HiddenSamples {
+        /// The round.
+        round: usize,
+        /// The samples its budget asks for.
+        samples: usize,
+    },
 }
 
 /// Derived configuration for a single intermediate WHIR round.
@@ -261,6 +274,8 @@ where
     pub(crate) final_sumcheck_rounds: usize,
     /// PoW bits for the final folding sumcheck.
     pub(crate) final_folding_pow_bits: usize,
+    /// The later oracles' seeds, when the opening is hidden (`hiding`).
+    pub(crate) hidden: Option<Hidden>,
     /// Phantom marker for the extension field type.
     _extension_field: PhantomData<EF>,
     /// Phantom marker for the base field type.
@@ -365,6 +380,101 @@ where
 /// Mirrors the query-count derivation, which rounds up for the same reason.
 fn ceil_pow_bits(gap: f64) -> usize {
     libm::ceil(gap) as usize
+}
+
+/// Field size, in bits, that every per-element error is priced against.
+///
+///     BabyBear^4: |EF| < 2^124  ->  bit length 124  ->  priced at 123
+///
+/// The bit length of the order rounds log_2(|EF|) up, so one bit less is a lower bound.
+///
+/// Johnson drops one more bit, the reserve the security report takes off each proximity gap.
+///
+/// Its other terms, priced one bit lower than the report needs, only gain slack.
+fn priced_bits<EF: Field>(params: &ProtocolParameters) -> usize {
+    (EF::bits() - 1).saturating_sub(usize::from(
+        params.soundness_type == SecurityAssumption::JohnsonBound,
+    ))
+}
+
+/// One intermediate round's budget: queries on the old codeword at `old_rate`, then out-of-domain samples and
+/// the fold's grinding against the new one, `num_variables` at `new_rate`, and the grinding the query phase needs.
+///
+/// Returns the queries, the samples, the query phase's grinding and the fold's.
+fn round_budget(
+    params: &ProtocolParameters,
+    field_size_bits: usize,
+    old_rate: usize,
+    new_rate: usize,
+    num_variables: usize,
+) -> Result<(usize, usize, usize, usize), WhirConfigError> {
+    // PoW contributes an independent additive term to security,
+    // so the algebraic protocol only needs to cover the remainder.
+    let protocol_security_level = params.security_level.saturating_sub(params.pow_bits);
+
+    // Queries use the *old* rate; OOD and folding use the *new* rate.
+    let num_queries = params
+        .soundness_type
+        .queries(protocol_security_level, old_rate);
+    let ood_samples = params
+        .soundness_type
+        .determine_ood_samples(
+            params.security_level,
+            num_variables,
+            new_rate,
+            field_size_bits,
+        )
+        .ok_or(WhirConfigError::OodSamplesInfeasible {
+            security_level: params.security_level,
+            field_size_bits,
+        })?;
+
+    // Two error sources bound the STIR round:
+    //   - query_error: (1 - delta)^num_queries proximity test.
+    //   - combination_error: random linear combination of OOD + queries.
+    // Either failure breaks the round, so the two probabilities add (WHIR, Theorem 5.2).
+    let query_error = params.soundness_type.queries_error(old_rate, num_queries);
+    let combination_error = params.soundness_type.queries_combination_error(
+        field_size_bits,
+        num_variables,
+        new_rate,
+        ood_samples,
+        num_queries,
+    );
+
+    // PoW bridges the gap between the target and the summed error.
+    //
+    //     bits:        a, b
+    //     probability: 2^-a + 2^-b
+    //     total bits:  -log_2(2^-a + 2^-b), at most min(a, b)
+    let round_error = ErrorBits::sum(&[
+        ErrorBits::from_log2(query_error),
+        ErrorBits::from_log2(combination_error),
+    ])
+    .bits();
+    let pow_bits = 0_f64.max(params.security_level as f64 - round_error);
+    let folding_pow_bits = params.soundness_type.folding_pow_bits(
+        params.security_level,
+        field_size_bits,
+        num_variables,
+        new_rate,
+    );
+    Ok((
+        num_queries,
+        ood_samples,
+        ceil_pow_bits(pow_bits),
+        ceil_pow_bits(folding_pow_bits),
+    ))
+}
+
+/// The final query phase's budget at the last codeword's rate: its queries and the grinding that covers the gap
+/// between the target and their error.
+fn final_budget(params: &ProtocolParameters, rate: usize) -> (usize, usize) {
+    let protocol_security_level = params.security_level.saturating_sub(params.pow_bits);
+    let queries = params.soundness_type.queries(protocol_security_level, rate);
+    let pow_bits = 0_f64
+        .max(params.security_level as f64 - params.soundness_type.queries_error(rate, queries));
+    (queries, ceil_pow_bits(pow_bits))
 }
 
 /// Reject a proof-of-work difficulty the base field cannot grind.
@@ -528,12 +638,6 @@ where
             .folding_factor
             .compute_folding_schedule(num_variables)?;
 
-        // PoW contributes an independent additive term to security,
-        // so the algebraic protocol only needs to cover the remainder.
-        let protocol_security_level = whir_parameters
-            .security_level
-            .saturating_sub(whir_parameters.pow_bits);
-
         // Field size, in bits, that every per-element error is priced against.
         //
         //     BabyBear^4: |EF| < 2^124  ->  bit length 124  ->  priced at 123
@@ -543,9 +647,7 @@ where
         // Johnson drops one more bit, the reserve the security report takes off each proximity gap.
         //
         // Its other terms, priced one bit lower than the report needs, only gain slack.
-        let field_size_bits = (EF::bits() - 1).saturating_sub(usize::from(
-            whir_parameters.soundness_type == SecurityAssumption::JohnsonBound,
-        ));
+        let field_size_bits = priced_bits::<EF>(&whir_parameters);
 
         // Mutable state that evolves as we derive per-round parameters.
         let mut log_inv_rate = whir_parameters.starting_log_inv_rate;
@@ -678,68 +780,21 @@ where
             }
             let rs_reduction_factor = log_inv_rate + folding_factor - next_rate;
 
-            // Queries use the *old* rate; OOD and folding use the *new* rate.
-            // Number of STIR proximity queries at the current (old) rate.
-            let num_queries = whir_parameters
-                .soundness_type
-                .queries(protocol_security_level, log_inv_rate);
-
-            // OOD samples needed at the post-fold (new) rate.
-            let ood_samples = whir_parameters
-                .soundness_type
-                .determine_ood_samples(
-                    whir_parameters.security_level,
-                    num_variables,
-                    next_rate,
-                    field_size_bits,
-                )
-                .ok_or(WhirConfigError::OodSamplesInfeasible {
-                    security_level: whir_parameters.security_level,
-                    field_size_bits,
-                })?;
-
-            // Two error sources bound the STIR round:
-            //   - query_error: (1 - delta)^num_queries proximity test.
-            //   - combination_error: random linear combination of OOD + queries.
-            // Either failure breaks the round, so the two probabilities add (WHIR, Theorem 5.2).
-            let query_error = whir_parameters
-                .soundness_type
-                .queries_error(log_inv_rate, num_queries);
-            let combination_error = whir_parameters.soundness_type.queries_combination_error(
+            let (num_queries, ood_samples, pow_bits, folding_pow_bits) = round_budget(
+                &whir_parameters,
                 field_size_bits,
-                num_variables,
+                log_inv_rate,
                 next_rate,
-                ood_samples,
-                num_queries,
-            );
-
-            // PoW bridges the gap between the target and the summed error.
-            //
-            //     bits:        a, b
-            //     probability: 2^-a + 2^-b
-            //     total bits:  -log_2(2^-a + 2^-b), at most min(a, b)
-            let round_error = ErrorBits::sum(&[
-                ErrorBits::from_log2(query_error),
-                ErrorBits::from_log2(combination_error),
-            ])
-            .bits();
-            let pow_bits = 0_f64.max(whir_parameters.security_level as f64 - round_error);
-
-            // PoW difficulty for the folding sumcheck at the new rate.
-            let folding_pow_bits = whir_parameters.soundness_type.folding_pow_bits(
-                whir_parameters.security_level,
-                field_size_bits,
                 num_variables,
-                next_rate,
-            );
+            )?;
 
             let next_folding_factor = folding_schedule[round + 1];
 
             let log_folded_domain_size = domain_size.ilog2() as usize - folding_factor;
 
             round_parameters.push(RoundConfig {
-                pow_bits: ceil_pow_bits(pow_bits),
-                folding_pow_bits: ceil_pow_bits(folding_pow_bits),
+                pow_bits,
+                folding_pow_bits,
                 num_queries,
                 ood_samples,
                 num_variables,
@@ -759,19 +814,7 @@ where
         // Phase 5: Final round parameters.
         // ---------------------------------------------------------------
 
-        // Final proximity queries at the last accumulated rate.
-        let final_queries = whir_parameters
-            .soundness_type
-            .queries(protocol_security_level, log_inv_rate);
-
-        // PoW for the final query phase: covers the gap between the
-        // target and the query error at the final rate.
-        let final_pow_bits = 0_f64.max(
-            whir_parameters.security_level as f64
-                - whir_parameters
-                    .soundness_type
-                    .queries_error(log_inv_rate, final_queries),
-        );
+        let (final_queries, final_pow_bits) = final_budget(&whir_parameters, log_inv_rate);
 
         // The final folding sumcheck error is bounded by 1/|F|,
         // so PoW = max(0, security_level - (field_size - 1)).
@@ -796,10 +839,11 @@ where
             folding_schedule,
             terminal: TerminalBudget {
                 num_queries: final_queries,
-                pow_bits: ceil_pow_bits(final_pow_bits),
+                pow_bits: final_pow_bits,
             },
             final_sumcheck_rounds,
             final_folding_pow_bits: ceil_pow_bits(final_folding_pow_bits),
+            hidden: None,
             _extension_field: PhantomData,
             _base_field: PhantomData,
             _challenger: PhantomData,
@@ -910,13 +954,15 @@ where
 
     /// Returns how many bits the RS domain shrinks by at the given round.
     pub fn rs_reduction_factor(&self, round: usize) -> usize {
-        let previous_log_inv_rate = if round == 0 {
-            self.params.starting_log_inv_rate
+        // Each domain is its oracle's cube times its rate; a hidden oracle's cube is not the fold's alone.
+        let previous = if round == 0 {
+            self.num_variables + self.params.starting_log_inv_rate
         } else {
-            self.round_parameters[round - 1].log_inv_rate
+            let previous = &self.round_parameters[round - 1];
+            previous.num_variables + previous.log_inv_rate
         };
-        previous_log_inv_rate + self.round_folding_factor(round)
-            - self.round_parameters[round].log_inv_rate
+        let next = &self.round_parameters[round];
+        previous - (next.num_variables + next.log_inv_rate)
     }
 
     /// Returns the log2 size of the largest FFT
@@ -931,6 +977,127 @@ where
     /// Returns false if any value exceeds the limit.
     pub fn check_pow_bits(&self) -> bool {
         self.max_pow_bits() <= self.params.pow_bits
+    }
+
+    /// The same schedule with its later oracles hidden (`super::hidden`): each carries its seed, its round's mask
+    /// and a pad beside the folded word, on the domain it had. Its cube is then larger, so every budget after the
+    /// first fold is taken at the rate the cube leaves on that domain, which is at most the true rate; and each
+    /// oracle's seed covers the queries made to it, so the seeds and the budgets are settled together.
+    ///
+    /// # Errors
+    ///
+    /// The seeds leave a domain no redundancy, or the grinding budget does not cover the new difficulties.
+    pub fn hiding(mut self) -> Result<Self, WhirConfigError> {
+        if self.hidden.is_some() {
+            return Ok(self);
+        }
+        let field_size_bits = priced_bits::<EF>(&self.params);
+        let rounds = self.round_parameters.len();
+        // The last word comes from a later oracle.
+        if rounds == 0 {
+            return Err(WhirConfigError::HiddenDoesNotFit);
+        }
+        // Each later oracle keeps its domain: its cube times its rate.
+        let domains: Vec<usize> = (self.round_parameters.iter())
+            .map(|round| round.num_variables + round.log_inv_rate)
+            .collect();
+        let mut hidden = Hidden {
+            seeds: vec![2; rounds],
+        };
+        // The seeds only grow with the queries, and the queries with the seeds, so this settles.
+        for _ in 0..64 {
+            let oracles = self.oracles_of(&hidden);
+            let mut old_rate = self.params.starting_log_inv_rate;
+            for (round, (oracle, &domain)) in oracles.iter().zip(&domains).enumerate() {
+                let new_rate = (domain.checked_sub(oracle.vars()))
+                    .filter(|&rate| rate > 0)
+                    .ok_or(WhirConfigError::HiddenDoesNotFit)?;
+                let (num_queries, ood_samples, pow_bits, folding_pow_bits) = round_budget(
+                    &self.params,
+                    field_size_bits,
+                    old_rate,
+                    new_rate,
+                    oracle.vars(),
+                )?;
+                // One pad hides one out-of-domain answer (eprint 2026/391, Lemma 9.4 with t_ood = 1): with two, a
+                // combination of the answers would cancel the pad and speak of the word alone.
+                if ood_samples > 1 {
+                    return Err(WhirConfigError::HiddenSamples {
+                        round,
+                        samples: ood_samples,
+                    });
+                }
+                let params = &mut self.round_parameters[round];
+                (
+                    params.num_queries,
+                    params.ood_samples,
+                    params.pow_bits,
+                    params.folding_pow_bits,
+                ) = (num_queries, ood_samples, pow_bits, folding_pow_bits);
+                (params.num_variables, params.log_inv_rate) = (oracle.vars(), new_rate);
+                old_rate = new_rate;
+            }
+            let (num_queries, pow_bits) = final_budget(&self.params, old_rate);
+            self.terminal = TerminalBudget {
+                num_queries,
+                pow_bits,
+            };
+            // Oracle `i` is queried by the round after its own, the last by the final phase; its seed covers those
+            // cells and its mask, and is a multiple of every fold after its own.
+            let queries = (self.round_parameters.iter().skip(1))
+                .map(|round| round.num_queries)
+                .chain([self.terminal.num_queries]);
+            let seeds: Vec<usize> = queries
+                .enumerate()
+                .map(|(i, queries)| {
+                    let later: usize = self.folding_schedule[i + 2..=rounds].iter().sum();
+                    (queries + 2).next_multiple_of(1 << later)
+                })
+                .collect();
+            if seeds == hidden.seeds {
+                self.hidden = Some(hidden);
+                // The last word is sent whole, so no sumcheck closes the run.
+                (self.final_sumcheck_rounds, self.final_folding_pow_bits) = (0, 0);
+                let required = self.max_pow_bits();
+                if required > self.params.pow_bits {
+                    return Err(WhirConfigError::PowBitsExceedBudget {
+                        required,
+                        budget: self.params.pow_bits,
+                    });
+                }
+                return Ok(self);
+            }
+            hidden.seeds = seeds;
+        }
+        Err(WhirConfigError::HiddenDoesNotFit)
+    }
+
+    /// The later oracles' seeds, when the opening is hidden.
+    #[must_use]
+    pub const fn hidden(&self) -> Option<&Hidden> {
+        self.hidden.as_ref()
+    }
+
+    /// The later oracles of a hidden opening, in order; none when it is not hidden.
+    #[must_use]
+    pub fn oracles(&self) -> Vec<Oracle> {
+        self.hidden
+            .as_ref()
+            .map_or_else(Vec::new, |hidden| self.oracles_of(hidden))
+    }
+
+    /// Variables of the word round `round`'s queries read, a hidden opening's: the fold of the oracle it opens.
+    pub(crate) fn message_vars(&self, round: usize) -> usize {
+        round.checked_sub(1).map_or_else(
+            || self.num_variables - self.folding_schedule[0],
+            |before| self.oracles()[before].vars() - self.folding_schedule[round],
+        )
+    }
+
+    /// The later oracles under these seeds: the first carries the first fold's word.
+    fn oracles_of(&self, hidden: &Hidden) -> Vec<Oracle> {
+        let first = 1 << (self.num_variables - self.folding_schedule[0]);
+        hidden.oracles(first, &self.folding_schedule[1..])
     }
 
     /// Largest proof-of-work difficulty (in bits) demanded by any phase.

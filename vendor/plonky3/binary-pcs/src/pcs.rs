@@ -618,6 +618,7 @@ where
                 let round_data = SumcheckData {
                     polynomial_evaluations: vec![proof.sumcheck.polynomial_evaluations()[r]],
                     pow_witnesses: Vec::new(),
+                    mask_sum: None,
                 };
                 // A rejection leaves the driver mid-description, so release it first.
                 let round_point = match transcript.fold_batch(|ch| {

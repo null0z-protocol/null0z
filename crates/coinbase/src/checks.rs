@@ -83,9 +83,6 @@ pub struct Checks {
     tally: BTreeMap<Name, Count>,
     /// The least each relay held as a block of the period came ([`Checks::hold`]).
     least: BTreeMap<Name, u64>,
-    /// The height each relay has been registered since, with no block between unregistered (audit #153): a name
-    /// that falls under what it must keep, even for one block, starts again. Not cleared with the period.
-    since: BTreeMap<Name, u64>,
 }
 
 /// A relay's count of a period: what its pay follows ([`Checks::earned`]).
@@ -178,18 +175,14 @@ impl Checks {
         self.tally.get(name).copied().unwrap_or_default()
     }
 
-    /// Takes `registered`, the relays registered as a block comes with what each counts (`crate::registered`), after
+    /// Takes `registered`, each relay registered as a block comes with what it counts ([`crate::Bonds::counts`]), after
     /// [`Checks::take`] of block `height`: each one's least of the period is what it counts now if that is less, and
     /// a relay not registered now counts nothing. A relay registered after the period's first block counts nothing
     /// in it: starting from what it brought, a name registered for a period's last block and freed through a channel
     /// after it counted as a relay that held its bond all period, in the bond's controller and in the total the
-    /// others' pay is scaled by (audit #151). Pay and the bond's controller follow the least ([`crate::bonds`]).
-    pub fn hold(&mut self, height: u64, registered: &[(crate::Registration, u64)]) {
-        let now: BTreeMap<Name, u64> = registered.iter().map(|((_, name, ..), value)| (*name, *value)).collect();
-        self.since.retain(|name, _| now.contains_key(name));
-        for name in now.keys() {
-            self.since.entry(*name).or_insert(height);
-        }
+    /// others' pay is scaled by. Pay and the bond's controller follow the least ([`crate::counted`]).
+    pub fn hold(&mut self, height: u64, registered: &[(Name, u64)]) {
+        let now: BTreeMap<Name, u64> = registered.iter().copied().collect();
         for (name, least) in &mut self.least {
             *least = (*least).min(now.get(name).copied().unwrap_or(0));
         }
@@ -197,13 +190,6 @@ impl Checks {
         for (name, value) in now {
             self.least.entry(name).or_insert(if first { value } else { 0 });
         }
-    }
-
-    /// The height the relay `name` has been registered since without a break, if it is registered: what a services'
-    /// directory ring goes by, so a name kept dormant under its bond cannot be raised onto it at once (audit #153).
-    #[must_use]
-    pub fn since(&self, name: &Name) -> Option<u64> {
-        self.since.get(name).copied()
     }
 
     /// The least the relay `name` counted as each block of the period came ([`Checks::hold`]); nothing if it was not
@@ -245,8 +231,6 @@ impl Checks {
         }
         b.extend((self.least.len() as u64).to_le_bytes());
         self.least.iter().for_each(|(name, least)| b.extend([&name[..], &least.to_le_bytes()].concat()));
-        b.extend((self.since.len() as u64).to_le_bytes());
-        self.since.iter().for_each(|(name, since)| b.extend([&name[..], &since.to_le_bytes()].concat()));
         b
     }
 
@@ -267,8 +251,7 @@ impl Checks {
         };
         let tally = (0..number(b)?).map(|_| Some((*take(b)?, count(b)?))).collect::<Option<_>>()?;
         let least = (0..number(b)?).map(|_| Some((*take(b)?, number(b)?))).collect::<Option<_>>()?;
-        let since = (0..number(b)?).map(|_| Some((*take(b)?, number(b)?))).collect::<Option<_>>()?;
-        Some(Checks { due, drawn, tally, least, since })
+        Some(Checks { due, drawn, tally, least })
     }
 }
 
@@ -365,26 +348,20 @@ mod tests {
         checks.tally.insert(nb, count(s, s, s, s / 2, s));
         assert_eq!((checks.earned(&na, 700), checks.earned(&nb, 700)), (700, 700 * (s / 2) / s));
         // Two relays at the floor's bond, past the launch year, the pool large: each is paid its yield, b less half.
-        let (b, w) = (money::BOND, crate::weight(money::TERM));
-        let bonds = [(([1; 64], 0), na, [1; keys::T_ADDR], w, b), (([2; 64], 0), nb, [2; keys::T_ADDR], w, b)];
+        let b = money::BOND;
+        let bonds = [([1; 64], na, b), ([2; 64], nb, b)];
         let (height, pool) = (60 * money::WEEK, 1_000_000 * money::COIN);
         let (paid, kept) = crate::relay_pay(height, pool, b, &bonds, &checks);
-        let values: Vec<_> = paid.iter().map(|((_, out), name)| (out.value, *name)).collect();
+        let values: Vec<_> = paid.iter().map(|(_, name, value)| (*value, *name)).collect();
         let full = b * money::YIELD / 1_000_000;
         assert_eq!(values, [(full, na), (checks.earned(&nb, full), nb)], "own's cap: the yield of each one's bond");
         assert_eq!(kept, pool - full - checks.earned(&nb, full), "what is not earned stays in the pool");
-        // A small pool: approved, shrunk to the payout and split by weight times bond.
+        // A small pool: approved, shrunk to the payout and split by bond.
         let small = 2_000;
         let (paid, _) = crate::relay_pay(height, small, b, &bonds, &checks);
-        let values: Vec<u64> = paid.iter().map(|((_, out), _)| out.value).collect();
+        let values: Vec<u64> = paid.iter().map(|(.., value)| *value).collect();
         let part = money::payout(small, height) / 2;
         assert_eq!(values, [part, checks.earned(&nb, part)], "the payout of a small pool, split");
-        // A year's bond weighs 2: twice the part.
-        let year = [bonds[0], (bonds[1].0, nb, bonds[1].2, crate::weight(3 * money::TERM), b)];
-        let (paid, _) = crate::relay_pay(height, 3 * small, b, &year, &checks);
-        let values: Vec<u64> = paid.iter().map(|((_, out), _)| out.value).collect();
-        let all = money::payout(3 * small, height);
-        assert_eq!(values, [all / 3, checks.earned(&nb, all * 2 / 3)], "a third and two thirds of the payout");
         // At 90% a relay earns all; below, its share. A bond held a third of the period is paid a third (#127).
         checks.tally.insert(na, count(4, 10, s, 0, 0));
         checks.tally.insert(nb, count(9, 10, s, 0, 0));
@@ -397,7 +374,7 @@ mod tests {
 
     #[test]
     fn a_relay_counts_the_least_it_held_through_the_period() {
-        let relay = |name: u8, value: u64| ((([0; 64], 0), [name; 32], 0, [0; keys::T_ADDR], 0, 0), value);
+        let relay = |name: u8, value: u64| ([name; 32], value);
         let (a, b) = ([1; 32], [2; 32]);
         let mut checks = Checks::default();
         checks.turn(1, &[0; 64], &[]);
@@ -413,23 +390,6 @@ mod tests {
         checks.turn(money::WEEK + 1, &[0; 64], &[]);
         checks.hold(money::WEEK + 1, &[relay(1, 20), relay(2, 9)]);
         assert_eq!((checks.least(&a), checks.least(&b)), (20, 9), "a new period starts from what each holds");
-    }
-
-    #[test]
-    fn audit_153_a_relay_is_registered_since_its_last_break() {
-        let relay = |name: u8| ((([0; 64], 0), [name; 32], 0, [0; keys::T_ADDR], 0, 0), 1);
-        let (a, b) = ([1; 32], [2; 32]);
-        let mut checks = Checks::default();
-        checks.hold(5, &[relay(1)]);
-        checks.hold(6, &[relay(1), relay(2)]);
-        checks.turn(money::WEEK + 1, &[0; 64], &[]);
-        checks.hold(money::WEEK + 1, &[relay(1), relay(2)]);
-        assert_eq!((checks.since(&a), checks.since(&b)), (Some(5), Some(6)), "kept through a new period");
-        checks.hold(money::WEEK + 2, &[relay(2)]);
-        assert_eq!(checks.since(&a), None, "a block under what it must keep is a break");
-        checks.hold(money::WEEK + 3, &[relay(1), relay(2)]);
-        assert_eq!(checks.since(&a), Some(money::WEEK + 3), "and it starts again from the block it returns");
-        assert_eq!(Checks::decode(&mut &checks.encode()[..]), Some(checks.clone()));
     }
 
     #[test]
@@ -451,22 +411,20 @@ mod tests {
     }
 
     /// Theorem 10 of the economics as the economics model runs it: to year 10 at 10, 100, 600
-    /// and 6,000 relays, half at the launch year's last bond with weight 1, half at four times it with weight 2, the
-    /// bond paused through the launch year and stepped after it, every relay earning its whole pay. The pool never
-    /// pays more than it holds, nor `2 ρ Q`; no coin bonded earns more than `Y w`; and the small relays' pay holds
-    /// across the year's end.
+    /// and 6,000 relays, half at the launch year's last bond, half at four times it, the bond paused through the launch
+    /// year and stepped after it, every relay earning its whole pay. The pool never pays more than it holds, nor
+    /// `2 ρ Q`; no coin bonded earns more than `Y`; and the small relays' pay holds across the year's end.
     #[test]
     fn the_relays_pool_never_pays_more_than_it_holds_or_its_payout_in_integers() {
         let inflow = |w: u64| ((w - 1) * money::WEEK + 1..=w * money::WEEK).map(money::relay_share).sum::<u64>();
         for relays in [10u64, 100, 600, 6_000] {
             let (mut checks, mut pool, mut bond, mut seen) = (Checks::default(), 0u64, money::BOND, vec![]);
-            let mut bonds: Vec<crate::Bond> = (0..relays)
+            let mut bonds: Vec<crate::Counted> = (0..relays)
                 .map(|i| {
                     let name = hash::hash(hash::Tag::Relay, &[&i.to_le_bytes()])[..32].try_into().unwrap();
                     let s = STRETCHES;
                     checks.tally.insert(name, Count { passed: s, judged: s, drawn: s, made: s, owed: s });
-                    let term = if i < relays / 2 { money::TERM } else { 2 * money::TERM };
-                    (([1; 64], 0), name, [2; keys::T_ADDR], crate::weight(term), 0)
+                    ([1; 64], name, 0)
                 })
                 .collect();
             for w in 1..=10 * 52 {
@@ -475,30 +433,30 @@ mod tests {
                 if w <= money::LAUNCH {
                     // Relays hold the bond of the period they joined in; here, the launch year's, as it ends.
                     for (i, relay) in (0..).zip(&mut bonds) {
-                        relay.4 = if i < relays / 2 { bond } else { 4 * bond };
+                        relay.2 = if i < relays / 2 { bond } else { 4 * bond };
                     }
                 }
                 let (paid, kept) = crate::relay_pay(height, pool, bond, &bonds, &checks);
-                let total: u64 = paid.iter().map(|((_, out), _)| out.value).sum();
+                let total: u64 = paid.iter().map(|(.., value)| value).sum();
                 let most = money::payout(pool, height) * 2 + relays;
                 assert!(total <= most && kept == pool - total, "{relays} relays, period {w}");
-                for (((_, out), _), relay) in paid.iter().zip(&bonds) {
-                    let cap = u128::from(money::YIELD) * u128::from(relay.3) * u128::from(relay.4) / 1_000_000_000;
-                    assert!(u128::from(out.value) <= cap, "{relays} relays, period {w}: at most Y w a coin");
+                for ((.., value), relay) in paid.iter().zip(&bonds) {
+                    let cap = u128::from(money::YIELD) * u128::from(relay.2) / 1_000_000;
+                    assert!(u128::from(*value) <= cap, "{relays} relays, period {w}: at most Y a coin");
                 }
                 if w <= money::LAUNCH {
                     // The launch year pays by own's rule and nothing else, at 600 relays least.
-                    let y = |w: u64, b: u64| u128::from(money::YIELD) * u128::from(w) * u128::from(b) / 1_000_000_000;
+                    let y = |b: u64| u128::from(money::YIELD) * u128::from(b) / 1_000_000;
                     let payout = u128::from(money::payout(pool, height));
-                    let approved: u128 = bonds.iter().map(|relay| y(relay.3, relay.4.min(bond))).sum();
+                    let approved: u128 = bonds.iter().map(|relay| y(relay.2.min(bond))).sum();
                     let share = payout / u128::from(relays.max(600));
-                    for (((_, out), _), relay) in paid.iter().zip(&bonds) {
-                        let floor = y(relay.3, relay.4.min(bond)) * payout.min(approved) / approved.max(1);
-                        assert_eq!(u128::from(out.value), floor.max(share.min(y(relay.3, relay.4))), "period {w}");
+                    for ((.., value), relay) in paid.iter().zip(&bonds) {
+                        let floor = y(relay.2.min(bond)) * payout.min(approved) / approved.max(1);
+                        assert_eq!(u128::from(*value), floor.max(share.min(y(relay.2))), "period {w}");
                     }
                 }
                 if (52..=54).contains(&w) {
-                    seen.push(paid[0].0.1.value);
+                    seen.push(paid[0].2);
                 }
                 bond = crate::next_bond(height, bond, &bonds);
                 pool = kept;
@@ -508,8 +466,10 @@ mod tests {
             // period's bond is set as it starts, from the supply before it, so the last is 51/52 of the model's. At
             // 6,000 the pool's payout binds, and pay rises with the pool.
             assert!(seen.windows(2).all(|two| two[0].abs_diff(two[1]) * 50 <= two[0]), "{relays}: {seen:?}");
+            // The test networks' periods are shorter, and the bond of a year of them another.
             if relays <= 600 {
-                assert!(seen.iter().all(|v| *v == seen[0]) && seen[0] / (money::COIN / 10_000) == 599, "{relays}");
+                assert!(seen.iter().all(|v| *v == seen[0]), "{relays}: {seen:?}");
+                assert!(money::WEEK != 2_016 || seen[0] / (money::COIN / 10_000) == 599, "{relays}");
             }
         }
     }

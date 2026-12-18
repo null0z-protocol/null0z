@@ -41,6 +41,7 @@ use p3_multilinear_util::point::Point;
 use p3_multilinear_util::poly::Poly;
 use p3_security::multilinear::{bit_ring_switch_claim_batching_term, bit_ring_switch_tensors_term};
 use p3_sumcheck::layout::{Layout, SuffixProver, Table};
+use p3_sumcheck::mask::Mask;
 use p3_sumcheck::ring_switch::bits::{
     BitPacking, BitPackingView, BitRingSwitch, BitRingSwitchClaims, SuffixTensors,
 };
@@ -142,6 +143,10 @@ pub struct BooleanWhirPcs<F: Field, EF: ExtensionField<F>, Dft, MT, Challenger> 
     inner: BooleanWhirProver<F, EF, Dft, MT, Challenger>,
     /// Variables the bit witness has, which is the packing's plus the absorbed ones.
     num_variables: usize,
+    /// A weighted claim that leaves a low block of the packing out, and the block's variables.
+    cut: Option<(usize, usize)>,
+    /// Whether the first fold is masked by the rows' own coefficients (`p3_sumcheck::mask`).
+    mask: bool,
 }
 
 impl<F, EF, Dft, MT, Challenger> BooleanWhirPcs<F, EF, Dft, MT, Challenger>
@@ -172,7 +177,25 @@ where
         Ok(Self {
             inner,
             num_variables,
+            cut: None,
+            mask: false,
         })
+    }
+
+    /// The same commitment, weighted claim `claim` of every opening reading the packing with its lowest
+    /// `2^low` elements at zero: what a prover hides there, no such claim shows.
+    #[must_use]
+    pub const fn leaving_out(mut self, claim: usize, low: usize) -> Self {
+        self.cut = Some((claim, low));
+        self
+    }
+
+    /// The same commitment with its first fold masked by each row's coefficients from
+    /// [`Self::first_mask_at`] (`p3_sumcheck::mask`), which the committer fills.
+    #[must_use]
+    pub const fn masking(mut self) -> Self {
+        self.mask = true;
+        self
     }
 
     /// Variables the committed bit witness has, so `2^n` bits in all.
@@ -293,6 +316,18 @@ where
         + CanSampleUniformBits<F>
         + CanObserve<MT::Commitment>,
 {
+    /// The same commitment opened in zero knowledge: its first fold masked as [`Self::masking`], every later
+    /// oracle hiding the folded word, and the last word sent under a mask (eprint 2026/391, parts 6 and 7).
+    ///
+    /// # Errors
+    ///
+    /// The schedule leaves no room for the hidden oracles.
+    pub fn hiding(mut self) -> Result<Self, BooleanWhirError> {
+        self.mask = true;
+        self.inner = self.inner.hiding().map_err(BooleanWhirError::Commit)?;
+        Ok(self)
+    }
+
     /// The grinding the opening asks: the bits of each round's queries then of the terminal test's, and the most
     /// any run of folds asks.
     #[must_use]
@@ -311,6 +346,13 @@ where
                 .max()
                 .unwrap_or(0),
         )
+    }
+
+    /// The row coefficient the first fold's mask begins at: past one seed coefficient for each leaf the first
+    /// round opens.
+    #[must_use]
+    pub fn first_mask_at(&self) -> usize {
+        self.schedule().1[0]
     }
 
     /// The opening's schedule: the variables each run of folds binds (the first, then the one after each
@@ -562,8 +604,40 @@ where
     where
         Challenger: CanObserve<MT::Commitment>,
     {
+        self.open_hidden_deferred(prover_data, openings, suffix_tensors, None, challenger)
+    }
+
+    /// As [`Self::open_weighted_deferred`], with the uniform draws a hidden opening ([`Self::hiding`]) masks its
+    /// later oracles with.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open_weighted_deferred`].
+    ///
+    /// # Panics
+    ///
+    /// A hidden opening without draws.
+    #[allow(clippy::type_complexity)]
+    pub fn open_hidden_deferred(
+        &self,
+        prover_data: BooleanWhirData<F, EF, MT>,
+        openings: &[WeightedOpening<EF>],
+        suffix_tensors: &[Option<&SuffixTensors<EF, F>>],
+        random: Option<&mut dyn FnMut() -> EF>,
+        challenger: &mut Challenger,
+    ) -> Result<(Vec<EF>, BooleanWhirDeferredProof<F, EF, MT>), BooleanWhirError>
+    where
+        Challenger: CanObserve<MT::Commitment>,
+    {
         let claims = self.weighted_claims(openings.iter())?;
         let depth = self.inner.round_folding_factor(0);
+        let mask = self.mask.then(|| {
+            let poly = prover_data.table(0).poly(0);
+            let table = poly.as_slice();
+            Mask::read::<F>(1 << depth, self.first_mask_at(), |row, at| {
+                table[(at << depth) + row]
+            })
+        });
         let (reduction, weight) = tracing::info_span!("bit ring switch")
             .in_scope(|| {
                 claims.prove_deferred(
@@ -582,7 +656,7 @@ where
             .collect();
         let opening = self
             .inner
-            .open_with_initial_weight(prover_data, weight, challenger)
+            .open_with_initial_weight(prover_data, weight, mask, random, challenger)
             .map_err(BooleanWhirError::Commit)?;
         Ok((values, BooleanWhirDeferredProof { reduction, opening }))
     }
@@ -610,20 +684,37 @@ where
             .verify_deferred(&proof.reduction, &values, challenger)
             .map_err(BooleanWhirError::ReductionProof)?;
         let shapes = [TableShape::new(self.inner.num_variables(), 1)];
-        // The point always names the packing's variables, so a refusal only fails the check.
-        let weight_at = |point: &Point<EF>| closing.weight_at(point).unwrap_or(EF::ZERO);
-        self.inner
-            .verify_with_initial_weight(
-                commitment,
-                &proof.opening,
-                &shapes,
-                InitialWeightCheck {
-                    sum: closing.claimed_sum(),
-                    eval: &weight_at,
-                },
-                challenger,
-            )
-            .map_err(BooleanWhirError::Opening)
+        // The configuration fixes where the weight is read, so no proof reaches a refusal here; one is still the
+        // proof's refusal, never a weight of zero that would drop a claim.
+        let refused = core::cell::Cell::new(None);
+        let weight_at = |point: &Point<EF>| {
+            closing.weight_at(point).unwrap_or_else(|e| {
+                refused.set(Some(e));
+                EF::ZERO
+            })
+        };
+        let weights_on = |head: usize, tail: &[EF]| {
+            closing.weights_on(head, tail).unwrap_or_else(|e| {
+                refused.set(Some(e));
+                alloc::vec![EF::ZERO; 1 << head]
+            })
+        };
+        let opened = self.inner.verify_with_initial_weight(
+            commitment,
+            &proof.opening,
+            &shapes,
+            InitialWeightCheck {
+                sum: closing.claimed_sum(),
+                eval: &weight_at,
+                cube: Some(&weights_on),
+                mask: self.mask.then(|| self.first_mask_at()),
+            },
+            challenger,
+        );
+        if let Some(e) = refused.take() {
+            return Err(BooleanWhirError::Reduction(e));
+        }
+        opened.map_err(BooleanWhirError::Opening)
     }
 
     /// Check one proof against every weighted claim.
@@ -707,7 +798,11 @@ where
                     .map_err(BooleanWhirError::Reduction)
             })
             .collect::<Result<Vec<_>, _>>()?;
-        BitRingSwitchClaims::new(reductions).map_err(BooleanWhirError::Reduction)
+        let claims = BitRingSwitchClaims::new(reductions);
+        self.cut
+            .iter()
+            .fold(claims, |claims, &(claim, low)| claims?.cut(claim, low))
+            .map_err(BooleanWhirError::Reduction)
     }
 
     /// Check one proof against the readings it claims at every opening.

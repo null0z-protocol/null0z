@@ -11,8 +11,6 @@ workspace = true
 [features]
 # Circuits through relays (`docs/network.md`): the cell as a message. Off until a protocol number is set for it.
 circuits = ["dep:circuit"]
-# The public test network: its launch guards, the project's servers (`launch`).
-public-test-network = []
 
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }

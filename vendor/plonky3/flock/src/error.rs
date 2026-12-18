@@ -33,6 +33,30 @@ pub enum ProvingError {
         /// Variables the first round of the opening folds.
         first_folding: usize,
     },
+    /// A hidden proof was asked for a circuit whose table has no room past its own words for the block: the
+    /// low block, the filler and the mask's region.
+    #[error("the block of 2^{low} words has no room in the {room} bits past the circuit's")]
+    NoRoom {
+        /// The block's words, as a power of two.
+        low: usize,
+        /// The bits of an instance past the circuit's useful ones.
+        room: usize,
+    },
+    /// A hidden proof was asked for a circuit whose first kind has no cube of free words to hide the linear
+    /// check's slice with the zerocheck's last values.
+    #[error("a cube of 2^{log_words} free words is too small to hide the linear check's slice")]
+    NoCube {
+        /// The cube's words, as a power of two.
+        log_words: usize,
+    },
+    /// A hidden proof was asked for a circuit with fewer copies of the random gates' part than it must hold.
+    #[error("2^{log_copies} copies of the random gates are fewer than the 2^{wanted} asked for")]
+    FewGates {
+        /// The copies the circuit holds, as a power of two; zero for none.
+        log_copies: usize,
+        /// The copies the configuration asks for, as a power of two.
+        wanted: usize,
+    },
     /// The prover's own masked zerocheck does not replay.
     #[error(transparent)]
     Zerocheck(#[from] ZerocheckError),
@@ -63,4 +87,7 @@ pub enum VerificationError {
     /// The mask's values do not account for what the zerocheck left.
     #[error("the mask does not account for the zerocheck")]
     Mask,
+    /// The circuit's shape is one no hidden proof is made for.
+    #[error("no hidden proof is made for a circuit of this shape")]
+    Shape,
 }

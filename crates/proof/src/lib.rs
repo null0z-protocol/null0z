@@ -54,6 +54,7 @@ fn starts() -> Starts {
 fn hiding() -> (FlockConfig, usize) {
     let mut config = FlockConfig::default();
     (config.pcs.first_folding, config.pcs.security_bits, config.pcs.log_inv_rate) = (FOLD, BITS, RATE);
+    config.random_gates = blind::LOG_COPIES;
     (config, hidden::kind_log_bits(&config))
 }
 
@@ -151,7 +152,7 @@ fn proven<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Optio
         Zeroizing::new(payment::signed_witness(&circuit, &paid, &blinds, &starts(), &tx.id(), &witness.signature));
     let (padded, wiring) = (circuit.padded(log_bits), wiring::<N>(&circuit, log_bits, tx, t_in));
     let batch = Batch::new(&padded, 0).ok()?;
-    let mut made = made.padded(&circuit, log_bits, random);
+    let mut made = made.padded(&circuit, log_bits, &mut random);
     if failed.get() {
         made.zeroize(); // the witness, padded, is the payment's secrets in the clear
         return None;
@@ -159,9 +160,13 @@ fn proven<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Optio
     // The hiding tree's salts come from the operating system and panic if it gives none (their generator cannot
     // fail by its type): no proof then, as for the masks (audit #76).
     let committed = catch_unwind(AssertUnwindSafe(|| {
-        hidden::prove(&config, &batch, &PublicPorts::default(), &wiring, made, &mut sponge())
+        hidden::prove(&config, &batch, &PublicPorts::default(), &wiring, made, &mut sponge(), random)
     }));
     let proof = committed.ok()?.ok()?;
+    // The low block's words were drawn after the check above.
+    if failed.get() {
+        return None;
+    }
     postcard::to_allocvec(&proof).ok()
 }
 
@@ -304,7 +309,7 @@ mod tests {
             t_outputs: vec![],
             fee: 5,
             proof: vec![],
-            relay: None,
+            bond: None,
         };
         let signature = keys::sign(&keys, &tx.id(), [5; 32]);
         let input = |i: usize| spend::Input {
@@ -527,9 +532,10 @@ mod tests {
             let time = Instant::now();
             assert!(checks(&tx, 0));
             eprintln!(
-                "PAYMENT of {notes}: proved in {proved:?}, checked in {:?}, {} bytes",
+                "PAYMENT of {notes}: proved in {proved:?}, checked in {:?}, {} bytes, {} with the transaction",
                 time.elapsed(),
-                tx.proof.len()
+                tx.proof.len(),
+                tx.encode().len()
             );
             tx.fee += 1;
             assert!(!checks(&tx, 0));
@@ -545,7 +551,12 @@ mod tests {
         let proved = time.elapsed();
         let time = Instant::now();
         assert!(checks(&tx, 0));
-        eprintln!("PAYMENT proved in {proved:?}, checked in {:?}, {} bytes", time.elapsed(), tx.proof.len());
+        eprintln!(
+            "PAYMENT proved in {proved:?}, checked in {:?}, {} bytes, {} with the transaction",
+            time.elapsed(),
+            tx.proof.len(),
+            tx.encode().len()
+        );
         // Invariant: the proof is of this transaction alone. Another value brought in, another nullifier, another
         // commitment or a changed proof is refused.
         assert!(!checks(&tx, 1));
@@ -620,5 +631,37 @@ mod tests {
         let (tx, mut witness) = spent(2);
         witness.outputs[0].value += 1;
         assert!(prove(&tx, 0, &witness).is_none());
+    }
+
+    /// The prover's limits are on in the coin's build: a circuit too small for its random words to cover is
+    /// refused, and the verifier refuses by the same rule. The prover's rank test switches the limits off
+    /// (`p3-flock`'s feature `blind`); a build that took that feature in fails here.
+    #[test]
+    fn a_shape_under_the_provers_limits_is_refused() {
+        use p3_flock::{Builder, ProvingError, Witness};
+
+        let mut c = Builder::new(&[64, 64], &[64]);
+        let (x, y) = (c.input(0).to_vec(), c.input(1).to_vec());
+        for (bit, wire) in c.and_word(&x, &y).iter().copied().enumerate() {
+            c.output(0, bit, wire);
+        }
+        let kind = c.finish();
+        let rows = vec![vec![3u64, 5]; 1 << 11];
+        let witness = Witness::generate(&kind, 11, &rows, &rows[0], |row, words| words.copy_from_slice(row)).padded(
+            &kind,
+            0,
+            || 7,
+        );
+        let small = kind.padded(0);
+        let refused = hidden::prove(
+            &FlockConfig::default(),
+            &Batch::new(&small, 11).unwrap(),
+            &PublicPorts::default(),
+            &Wiring::default(),
+            witness,
+            &mut FlockChallenger::from_hasher(Vec::new(), Shake256Hash),
+            || 7,
+        );
+        assert!(matches!(refused, Err(ProvingError::TooSmall { .. })));
     }
 }

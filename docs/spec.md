@@ -45,9 +45,10 @@ user's own device. There is no delegated or third-party proving.
   open, to one transparent
   address fixed in the rules (`coinbase::TREASURY`), as a transparent coin every node makes for the block
   without any transaction (`coinbase::treasury`); what the treasury receives is public, and what it then does
-  with coins it shields is as private as anyone's. The coin of block h is made at block `max(h + 200, 2h)`
-  (`coinbase::vested`, protocol 15): a block of year 2 pays a coin the treasury may spend in year 4, and the whole
-  treasury vests by year 8, no faster than it was paid. No coin exists before block 1.
+  with coins it shields is as private as anyone's. The share of block h is two coins (`coinbase::vested`,
+  protocol 15): half at block h + 200, as a reward matures, and the rest, with an odd unit, a year on, at
+  h + `YEAR`, a quarter of the four years' blocks (105,000), so the whole treasury is its own by year 5. No coin
+  exists before block 1.
 - Difficulty recalculated every block, so a small new chain cannot stall. Timestamps must be later than the median
   of the previous 11 blocks and no more than two targets ahead of a node's clock (since 2026-12-11). Since
   protocol 14 the difficulty is ASERT (Bitcoin Cash's aserti3-2d, absolute form; `chain::difficulty`) anchored as
@@ -385,8 +386,9 @@ primitive. The coin should notice each, bound it, and switch. Beyond the switche
    treat the spend as proof of the break: wallets warn at once, and the matching fallback switches on at a
    set number of blocks later with no release needed. This is the fastest adaptation there is, since it waits
    on no person. The reward grows with the subsidy so that claiming stays worth more than hiding.
-2. **Both keys at once.** Since protocol 14 transparent spends are signed under ML-DSA-87 and SLH-DSA, both
-   required; a payment channel's cooperative close under ML-DSA-87. A spend so needs both (about 37.5 KB an input), so a silent break of one scheme steals nothing there. In the shielded
+2. **Both keys at once.** A spend of a k-of-n address, one of one among them, is signed under ML-DSA-87 and SLH-DSA,
+   both required (about 37.5 KB a signer), so a silent break of one scheme steals nothing there. Every other
+   transparent spend is signed under ML-DSA-87, and under both from a height a release names. In the shielded
    pool it would need SLH-DSA verified in the circuit, which is not sized.
 3. **Loss bounded by time.** Already here: a pool and turnstile per proof version, the weekly pool close,
    the 90-day stop of old software. To add: a ceiling on what the tripwire's fallback period lets leave a
@@ -470,21 +472,22 @@ coin. The model is Zcash's: two pools, coins move between them in the open.
 - A transparent input names the output it spends (transaction ID 64 B, index 4 B) and carries the ML-DSA-87 public
   key (2,592 B), what the address holds beside it (48 B) and a signature over the transaction ID (4,627 B),
   context string "null0z-transparent": 7,336 bytes.
-- Transparent spends are signed under ML-DSA-87 and SLH-DSA, both required; a payment channel's cooperative
-  close under ML-DSA-87 (protocol 14; owner's decision 2026-12-13). Every key that signs
-  for a transparent input signs twice: with ML-DSA, and with the SLH-DSA key its address has held unseen. The
-  input also carries that key (64 B), the enroll secret's two commitments (128 B), which with the key open
-  what the address holds beside the ML-DSA key, and the SLH-DSA-SHAKE-256s signature over the transaction ID
-  (29,792 B): 29,984 bytes more a key (`tx::Fallback`), carried once a transaction by the first input the key
-  signs; a later input it signs carries none (`TInput::authorized_after`), so a spend has one form. A spend so needs a break of both schemes. A one-input,
-  two-output transparent payment is 37,556 bytes (7,572 before), so a block's 4 MB of transparent room holds 106
-  of them; the shielded room is apart and unchanged by this.
-  Measured: 3.8 s to sign, 6.6 ms to check; a wallet signs once an address, whatever the number of its coins.
-  The one exception is a channel's close that both keys sign (`Shared::second`): it carries ML-DSA alone and
-  refuses a second leave, since every payment in a channel signs its close and seconds a payment would end
-  instant payments. A break of ML-DSA could forge the closes of channels still open; a channel's refund, a
-  hub's claim and a bond's spend are ordinary spends and need both. Not built: the shielded pool's SLH-DSA
-  proof version.
+- A spend of an ordinary transparent address is signed under ML-DSA-87 alone. It shows `other`, the hash that holds
+  the address's SLH-DSA key and its enroll secret, and neither of them. A one-input, two-output payment is 7,572
+  bytes, so a block's 4 MB of transparent room holds 537 of them.
+- From `tx::BOTH_FROM`, a height a release names if ML-DSA is in doubt, such a spend carries both signatures: the
+  input shows the SLH-DSA key (64 B), the enroll secret's two commitments (128 B), which with the key open `other`,
+  and the SLH-DSA-SHAKE-256s signature over the transaction ID (29,792 B): 29,984 bytes more a key
+  (`tx::Fallback`), carried once a transaction by the first input the key signs (`TInput::authorized_after`). Below
+  that height a spend that carries one is refused, so a spend has one form at each height. No coin moves at the
+  switch: every address has committed to both keys from the start. Not built: the shielded pool's SLH-DSA proof
+  version.
+- A spend of a k-of-n address carries both signatures of every signer at every height. One of one is such an address,
+  for savings and large sums.
+- Whoever can forge ML-DSA-87 can take the coins of an address whose key a spend has shown. So a wallet spends every
+  coin of an address together, up to 128 in a transaction, less those worth less than a step of the fee, and sends
+  the change to an address of a range kept for change (`wallet::CHANGE`), the next one each time, fewer than 32 past
+  the last one mined (`wallet::AHEAD`), so a wallet read back from its words finds them all.
 - One transaction format. A transaction may have transparent inputs and outputs, shielded ones, or both:
   - Transparent only: no proof. Inputs = outputs + fee, checked by every node directly.
   - Shielding (transparent in, notes out) and unshielding (notes in, transparent out): the proof's balance takes
@@ -508,9 +511,9 @@ Rules that keep the shielded pool the main one (where this differs from Zcash):
 - Coinbase is shielded only. Every coin is born hidden and reaches a transparent address only by a deliberate
   unshielding. (Zcash began the other way round: coinbase had to be transparent.)
 - At most 4,000,000 bytes of a block (a fifth, out of the 20 MB, not added to it; the owner's decision
-  2026-12-13, a tenth before) may be transparent inputs and outputs: 106 one-input transparent payments a block
-  since protocol 14 (37,556 bytes each, both signatures; 264 in 2 MB before), enough for exchange deposits and
-  withdrawals, too little to become the everyday rail. The other nine tenths can only be filled by shielded transactions.
+  2026-12-13, a tenth before) may be transparent inputs and outputs: 527 one-input transparent payments a block
+  since protocol 18 (7,577 bytes each, one signature; 106 at 37,561 bytes with both signatures from protocol 14),
+  enough for exchange deposits and withdrawals, too little to become the everyday rail. The other nine tenths can only be filled by shielded transactions.
 - No discount for giving up privacy: a transaction with a transparent input or output pays at least the fee of
   the smallest shielded shape, whatever its size (relay rule, with the fee steps).
 - One shielded pool from genesis, entered and left only through these public crossings, with standard shapes
@@ -618,10 +621,9 @@ wrapped coins, which needs no further change to the rules (no vault or bridge is
 - *The ID* names the input's address, not who signs: members sign one after another, in any order and on
   separate machines, and one signature serves every coin of the address the transaction spends.
 - *Cost.* An input is 7,419 bytes, 128 more for each member and 7,348 more for each signer after the first,
-  and since protocol 14 each signer's SLH-DSA leave, 29,984 bytes, once a transaction: a one-coin spend of
+  and each signer's SLH-DSA leave, 29,984 bytes, once a transaction: a one-coin spend of
   2 of 3 is 75,119 bytes, 5 of 9 is 187,883, 16 of 16 is 599,431. Checking is `k` ML-DSA-87 and `k` SLH-DSA
-  verifications. A block's transparent room (4 MB) holds 21 one-coin spends of 5 of 9. A wallet pays the fee floor for each
-  8,192 bytes of such a spend (provisional, a wallet rule).
+  verifications. A block's transparent room (4 MB) holds 21 one-coin spends of 5 of 9. It pays the fee floor of its size.
 - *Activation:* from `tx::MULTI_FROM`, block 1,000 on the public test network and from the first block
   elsewhere. A coin may be paid to such an address before; it can be spent from then on.
 - *Wallet:* `multi-address` makes the address from the members' public addresses, `multi-spend` writes the
@@ -802,17 +804,15 @@ payments, not transactions.
 - Transparent and shielded room are apart. Shielded: the proofs' own 40 MB beside the block, unchanged by the
   signatures. Transparent: 4 MB a block since protocol 14 (`tx::TRANSPARENT`, the owner's decision 2026-12-13;
   2 MB before), out of the block's 20 MB without proofs; shielded transactions without their proofs are a few
-  kilobytes each, so the 16 MB left for them is not what bounds them. A key's SLH-DSA leave (29,984 bytes) is
-  carried once a transaction, by the first input it signs:
+  kilobytes each, so the 16 MB left for them is not what bounds them. Where a key's SLH-DSA leave
+  (29,984 bytes) is asked for, it is carried once a transaction, by the first input the key signs:
 
   | Transaction | Bytes | In a block (4 MB) |
   |---|---|---|
-  | Payment, 1 input, 2 outputs (264 a block in 2 MB before 14) | 37,556 | 106 |
-  | Payment, 4 inputs of one address, 2 outputs | 59,564 | 67 |
-  | Channel open, 1 input | 37,556 | 106 |
-  | Channel's cooperative close, 2 outputs (ML-DSA-87 alone) | 14,895 | 268 |
-  | The same with 8 holds | 15,343 | 260 |
-  | Refund or hub claim, 1 output | 37,500 | 106 |
+  | Payment, 1 input, 2 outputs | 7,577 | 527 |
+  | Payment, 4 inputs, 2 outputs | 29,585 | 135 |
+  | Payment, 1 input, 2 outputs, with both signatures | 37,561 | 106 |
+  | Claim or refund of a locked output, 1 output | 7,604 | 535 |
 
 - Wallets batch: an exchange, pool or merchant paying many people uses one 16-output transaction. At 4.4 to 6.1 MB
   a proof and 20 MB blocks, a day's 288 blocks hold about 1,150 two-output transactions, or about 860 of sixteen
@@ -904,35 +904,40 @@ it shows nothing until the pool runs short, and until then the forger can take o
 - Limit of all three: a forger need not leave the pool. Forged notes can be paid to someone inside it, in a
   swap for another coin, and the loss then falls on whoever leaves last. The fund above is for that.
 
-#### The pool schedule (proposed 2026-12-09; its core built on protocol 15, 2026-12-14, provisional)
+#### The pool schedule (one pool per proof version since protocol 18, provisional)
 
-Built on protocol 15, with the Cryptographer's review of the design:
+Protocol 18 keeps one shielded pool for each version of the proof, a new one only at a height a release names
+(decided 2026-12-15). It replaces protocol 15's pool a period.
 
-- A pool a period: `money::PERIOD` blocks (2,016; 120 on the public test network, so a pool's life is seen in a
-  day; 20 on the test network), `money::pool_at(height)` the newest. Each pool has its own tree; the header's
-  `tree` is `tree::over`, a hash (tag `pools`) of every pool's root in order, the newest's from its first block.
-- A transaction names its pool (`Tx.pool`, in the ID; 0 when nothing is shielded). Its anchor is a root of that
-  pool: one of the last `ANCHORS` blocks left, or the pool's root now, which no block's age ends, so a note in
-  an old pool can always be spent. Its notes go into its pool's tree.
-- The newest pool and the one before take any transaction. An older one takes no transparent input or output
-  and no relay (`Reject::Aged`): its notes leave by moves and the fee, and a note paid into it has to move again.
+- `money::OPENINGS`: for each pool after the first, two heights `(opens, sealed)`; empty on the main and public test
+  networks. `money::pool_at(height)` is the number of openings at or under `height`, the newest pool. Each pool has
+  its own tree; the header's `tree` is `tree::over`, a hash (tag `pools`) of every pool's root in order.
+- A transaction names its pool (`Tx.pool`, in the ID; 0 when nothing is shielded) and an anchor of that pool, and
+  its notes go into that pool's tree. From `opens` both pools take any transaction. From `sealed` the old pool
+  takes only moves out (`money::sealed`), at the root it had when sealed, and its outputs enter no tree.
+- `money::STOPS`: heights from which until which no transaction with a shielded part is valid, in any pool
+  (`Reject::Stopped`); empty. Transparent payments, mining, the relays' pay and the bonds go on.
 - A move (`Tx.moves`, at most 16, in the ID) is a note made in the open as a reward is (`tx::Minted`: value,
   `inner`, `inner2`, sealed note), its `rho` `tx::moved_rho(nf[0], i)`, past every output's. It goes into the
   newest pool's tree, its value counts in the statement's `t_out`, so the proof is unchanged, and anyone opens
-  both commitments to its value (`Reject::Move`). Its amount shows.
+  both commitments to its value (`Reject::Move`). Its amount shows. Before the first opening no move is valid.
 - Every pool's balance is kept (`State::pools`), each transaction checked in the block's order: a spend that
-  would take its pool below zero is invalid (`Reject::Pool`), the forgery's proof. A reward counts in the pool
-  it is mined in and goes into that pool's tree when it matures.
-- Transactions that move nothing take at most three quarters of a block beside their proofs (`tx::UNMOVED`).
-- The wallet pays from the two newest pools, one pool a transaction, the newest first (audit #109): the one
-  before empties by moves, each alone. Change from the one before goes to the newest as a move. A move is from a
-  pool before the newest (audit #108), so no payment escapes the three quarters of a block by moving. `wallet move` sends one note due alone, at a height drawn for it
-  in the period under the wallet's `nk` from its nullifier and the newest pool's number (audit #113), and any note of an older pool at once; until it moves such a note is in no
-  balance. A note made in the pool before, as a payment's change there is, has its height drawn over what is left of the
-  period it came in, after its own block, so it moves while it can still be spent; with less than an eighth of the
-  period left, in the period after. It re-notes the rewards due in its place when no note is due to move, when a full lot of 16 is due, or in
-  the last eighth of their pool's period: after that a reward moves as it was minted, while a move can wait. A reward that matures after its pool was the newest is re-noted in that pool while it is the one before, its change kept there in common values and moved later as any note, and is not moved as it was minted meanwhile; no chain rule is needed for it. Unlike the second bullet below, a payment's notes stay in its pool, not the newest: a move would
-  else show the payment's amount.
+  would take its pool below zero is invalid (`Reject::Pool`), the forgery's proof. A reward, and a bond's return,
+  enters the pool that is newest when it comes due, value and commitment together.
+- The limit on leaving: the chain is cut in windows of `money::WINDOW` blocks (288) from block 0. By block `k` of a
+  window, what has left the shielded pools is at most `start * LEAVES / 1,000 * (288 + k) / 576` plus the shielded
+  rewards minted in the window so far, `start` the pools' balance as the window began and `LEAVES` 20 (1,000 on the
+  test networks). What leaves is a transaction's transparent outputs and bond less its own transparent inputs, and
+  its fee above 16 floors (`state::FREE`). Over it, a transaction waits for a later block (`Reject::Window`).
+- Transactions that move nothing take at most three quarters of a block beside their proofs (`tx::UNMOVED`), only
+  from each `opens` until a year after its `sealed` (`money::keeps_room`).
+- The wallet: with no opening named nothing moves, and every payment is from the one pool. From `opens` it pays
+  from the newest pool first, one pool a transaction, and each note of the old pool moves alone at a height drawn
+  under `nk` from its nullifier between `opens` and `sealed`, over a `PERIOD` at least, so an opening sealed at once
+  does not move every wallet's notes in one block (audit #113); one made in the old pool after `opens`,
+  as a payment's change there is, is drawn over what is left before `sealed`, or in the `PERIOD` after with less
+  than an eighth of `PERIOD` left. A note of a sealed pool is in no balance until it moves; `wallet move now` moves
+  them all at once, which ties them together. A payment's notes stay in its pool: a move would show its amount.
 
 A wallet that keeps no spend key while it runs (`wallet serve`) moves its due notes at its next payment, when the
 key is given, each alone and before the payment (the Planner, 2026-12-14). A key that can only move notes to the
@@ -1079,13 +1084,10 @@ point). Provisional. What can be traced depends on where the fault was:
   origin, see Disclosure). Notes that carried where their value entered would let all of it be followed, at the
   same large cost to the circuit. Without either, the remedy stays a new proof version and the turnstile.
 - Forged signatures. A key cannot be copied without its secret; what a break of ML-DSA would allow is signing as
-  someone else. In the transparent pool spends are signed under ML-DSA-87 and SLH-DSA, both required, and a channel's
-  cooperative close under ML-DSA-87
-  (protocol 14), so it needs a break of both. The close is the exception, said plainly: after a break of ML-DSA-87
-  a thief who has both of a channel's ML-DSA keys (shown when it is funded and in every claim) can sign a close that
-  sends the channel's coins where he likes, until the channel is closed. A close's input may follow an ordinary input
-  of the same key in one transaction (audit #74). In the shielded pool the owner tag commits to both keys for the same
-  switch.
+  someone else. In the transparent pool a thief with a break of ML-DSA-87 could spend from any address whose key
+  a spend has shown, until the height from which both signatures are required; an address never spent from shows only
+  a hash. A k-of-n address needs a break of both schemes at every height. In the shielded pool the owner
+  tag commits to both keys for the same switch.
 
 ## Consensus
 
@@ -1366,6 +1368,25 @@ point). Provisional. What can be traced depends on where the fault was:
           stake against many false relays and, since a relay always runs a hub, the hub's money.
         - *Terms.* One rule for every relay: at least 1,000 NLZ (200 on the public test network) locked at
           least 30 days (`money::TERM`). A longer term or a larger stake earns nothing more.
+        - *The bond as the chain holds it (protocol 17; provisional).* In place of "One bond" below. A bond is an
+          entry of the state (`coinbase::Bonds`), no output and no one's coin. A posting carries the relay's
+          word, the owner's ML-DSA-87 key with what its address holds beside it, two returns and the owner's
+          signature. The relay's word is its lasting key, a time and its signature, under the context
+          `null0z-bond`, over the hash of the network's name, the owner's address and that time: the relay's name
+          is worked out from that key, so nobody posts for a relay that did not name them. A posting or a renaming
+          carrying the word goes in only while the chain's last block is no later than the time and the time is no
+          more than a week past it (`tx::Claim::fresh`; protocol 18), so an owner a relay named once cannot take
+          its name back whenever it is free. `node --word` signs a time six days on. The owner's signature is over the transaction's ID, under the context
+          `null0z-bond-owner`; the ID covers the whole posting but that signature, so a word or a posting read in
+          the chain is of no use in another transaction. It is checked, and a block's header commits to it, as an
+          input's signature is. The returns are notes sealed to the owner's wallet at the value posted, which
+          the chain mints when the bond ends, at what it then holds: the bond first, and the pay of its last
+          `money::HOLD` blocks that much later, less what a proved wrong took. The owner's changes (no renewal at
+          the term's end, another relay's word in the first one's place, the relay registered no longer) are
+          transactions that spend a coin at the owner's address, whose signature is the owner's. A bond ends on a
+          period's end, and is renewed for `money::TERM` unless its owner said otherwise, its value is under the
+          bond in force, or the relay was judged in its last period and passed no check. A relay has one bond at
+          a time.
         - *One bond (protocol 11, the owner's decision, 2026-12-12).* The bond is the only money a relay puts
           up, and its hub works from it. The bond's address (`coinbase::home`: its owner's, from the end of
           its term) holds it, and every coin that comes to that address is the bond's: the relay's pay held
@@ -1607,8 +1628,9 @@ point). Provisional. What can be traced depends on where the fault was:
 - The waiting transactions (`crates/mempool`), checked cheapest rule first. The stamp: a nonce that gives
   `hash(stamp, hash(stamp, transaction bytes), nonce)` 20 leading zero bits, over the proof too, so one stamp
   cannot carry many forged proofs. The fee floor: 1,000 units (0.00001 coin; the owner's number, 2026-12-12, for
-  miners and relays alike) for 2 outputs, twice that for 4,
-  eight times for 16, and the 2-output floor for a transaction with nothing shielded. Of two transactions that
+  miners and relays alike) for 2 outputs, twice that for 4, eight times for 16, the 2-output floor for a transaction
+  with nothing shielded, and no less than 1,000 units for each 8,000 bytes begun of its transparent part
+  (`tx::fee_floor`), so a payment of one coin in the open pays 1,000 and the room of a block 500,000. Of two transactions that
   spend the same thing the first seen stays; there is no replacing by fee. A node holds ten blocks' worth, and
   when full drops the transactions paying least per byte for one paying more. A block template takes the best
   paying per byte first. A wallet pays the floor while blocks are under half full and more as they fill, as
@@ -1634,7 +1656,9 @@ point). Provisional. What can be traced depends on where the fault was:
 - Relay locks (protocol 16; `Message::Lock`, `crates/node/src/locks.rs`): the relays confirm a waiting public payment
   in the seconds before a block does. A relay signs the first payment it sees of a coin, and no other of that coin
   until its word has ended. A payment is locked once the relays that signed it hold more than two thirds of the coins
-  bonded (`peer::enough`), all registered relays counted, whether up or not. No block is refused for a lock: it tells
+  bonded (`peer::enough`), all registered relays counted, whether up or not. A relay's count there is the lesser of what
+  its bond was posted with and what the chain holds for it now (`coinbase::Bonds::counts`), so pay added to a bond
+  weighs once it is renewed. No block is refused for a lock: it tells
   the one paid, and nodes and miners hold a locked payment over one that spends the same coin.
   - The word: the relay's name, the height it was said at, and for each of up to 256 payments its ID and the coins it
     spends, 1,024 coins in all, none named twice. The relay's lasting key signs the network, the height and the
@@ -1935,3 +1959,5 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-14 | Padding on by default: the network's padding machines ship turned on from release 11, and links at a steady rate from a later protocol; NLZ Router's and the node's defaults follow `docs/network.md` | The owner: "yes padding on by default" |
 | 2026-12-14 | A tail: from block 2,940,000 (year 28), where the halving first falls below it, the subsidy is 0.3 coins a block for ever, half to the relays' pool and half to the miner (`money::TAIL`, `TAILS`); 20,835,912.5 coins before it, 21 million at block 3,486,959. It replaces the cap of 2026-12-13 for the main network's first block; the test networks never reach it | The owner: "not having it is a bad idea": under a cap the relays' pay and the miners' subsidy both go to zero, and users never pay for privacy |
 | 2026-12-16 | Relay locks, first stage (protocol 16): relays sign the first public payment they see of a coin; signed for more than two thirds of the coins bonded, it is locked and held over a rival; no block is refused | The owner: public payments confirmed by the relays in seconds, as Dash has them, in place of payment channels |
+| 2026-12-16 | From protocol 18 the chain holds a relay's bond as an entry of its state, not as an output; the relay signs which address may own its bond (context `null0z-bond`), and the owner signs the posting over the transaction's ID (context `null0z-bond-owner`); payment channels are gone with the bond's outputs (provisional) | No fee or coin joins a bond from outside and no rule needs an address of its own for it. Without the relay's word anyone could take a relay's name; without the owner's signature whoever read that word in the chain could post with it, the returns sealed to themselves |
+| 2026-12-18 | The treasury's share of block h is two coins: half its own at h + MATURITY, the rest at h + `YEAR` (`money::YEAR`, `HALVING / 4`, 105,000 blocks), all by year 5. It replaces `max(h + MATURITY, 2h)` and year 8 (protocol 15, the launch release) | The owner: "8 years just seem long, i have no issue with 1 year for half of it", and yes to the rule |

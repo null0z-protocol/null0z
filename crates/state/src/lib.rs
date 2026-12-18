@@ -1,5 +1,5 @@
 //! The chain's state and the one function that changes it, `apply` (spec: "Blocks", "Consensus", "Coinbase",
-//! "Proof versions"). A block is checked against every rule before anything changes, so a rejected block leaves the
+//! "One pool", "Proof versions"). A block is checked against every rule before anything changes, so a rejected block leaves the
 //! state as it was.
 //!
 //! Transparent coins (spec: "Transparent pool") are a public set of unspent outputs. A transparent input must spend
@@ -12,15 +12,16 @@
 //! the height that switches transparent spends to SLH-DSA.
 
 use chain::Header;
+use coinbase::bonds::{Held, Return};
 pub use coinbase::checks::Report;
 pub use coinbase::wrong::Wrong;
-use coinbase::{Checks, Coinbase};
+use coinbase::{Bonds, Checks, Coinbase, Registry};
 use hash::{Digest, Tag, hash};
 use keys::TAddr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tree::Tree;
-use tx::{Paid, Proved, Tx};
+use tx::{Entry, Paid, Proved, Tx};
 
 mod saved;
 
@@ -199,9 +200,14 @@ pub enum Reject {
     /// A transaction names an anchor that is neither one of its pool's last `ANCHORS` block-end roots nor that
     /// pool's root now, or a pool that has not begun.
     Anchor,
-    /// A transaction in a pool older than the one before the newest that does more than move its notes out: no
-    /// transparent inputs or outputs there, no relay (spec: "The pool schedule").
+    /// A transaction in a sealed pool that does other than move its notes out: at least one move, no transparent inputs
+    /// or outputs, no bond (spec: "One pool").
     Aged,
+    /// A shielded transaction in a stop (`money::STOPS`).
+    Stopped,
+    /// More would have left the shielded pools in this window than its blocks so far let out (`money::room`). What
+    /// does not fit in this block may fit in a later one.
+    Window,
     /// A moved note whose commitments do not open to its value, or a move from the newest pool.
     Move,
     /// A nullifier already spent, or spent twice in this block.
@@ -230,11 +236,25 @@ pub enum Reject {
     Full,
     /// `Header.tree` is not the tree's root after this block.
     Tree,
-    /// A relay registered with an output that is not at its address or holds nothing, or locked for less than
-    /// `money::TERM`; or a bond split before its term into less than it held, less the fee.
+    /// A bond posted below the bond in force, or under a name a live one has; or a change of a bond that is not the
+    /// chain's, or without a coin of its owner's spent (`coinbase::Bonds::admits`).
     Relay,
     /// A wrong that proves nothing, is too old, was proved before, or takes back other than the relay's pay held.
     Wrong,
+    /// A block that carries a merge while [`MERGES`] is off.
+    Merged,
+}
+
+/// Whether a block may carry a merge. Not until a level of the merge's circuit verifies its own merges: until then a
+/// block that carries one is refused before anything of the merge is read, and its payments carry their own proofs.
+pub const MERGES: bool = false;
+
+/// The rule of [`MERGES`], first of a block's body, for whoever keeps a block before it is applied.
+///
+/// # Errors
+/// [`Reject::Merged`] for a block that carries a merge while merging is off.
+pub fn unmerged(block: &Block) -> Result<(), Reject> {
+    check(MERGES || block.merge.is_empty(), Reject::Merged)
 }
 
 /// What [`State::undo`] needs to take a block back off the tip: what the block replaced, spent and made.
@@ -243,6 +263,7 @@ pub struct Undo {
     /// Each tree the block changed as it was before, or none for a pool it began.
     trees: Vec<(u32, Option<Tree>)>,
     pools: Vec<u64>,
+    window: Window,
     relay_pool: u64,
     bond: u64,
     checks: Checks,
@@ -252,44 +273,77 @@ pub struct Undo {
     spent: HashSet<Digest>,
     t_spent: Vec<((Digest, u32), (u64, TAddr))>,
     t_made: Vec<(Digest, u32)>,
-    r_spent: Vec<((Digest, u32), Registered)>,
-    r_made: Vec<(Digest, u32)>,
-    h_spent: Vec<((Digest, u32), Held)>,
-    h_made: Vec<(Digest, u32)>,
+    bonds: Vec<(Entry, Option<Held>)>,
+    returned: Vec<Return>,
     wronged: Vec<Wronged>,
 }
-
-/// A relay's pay as the state holds it until its release (`coinbase::pay_at`): the relay's name and the height
-/// from which its owner opens it.
-pub type Held = ([u8; 32], u64);
 
 /// A wrong proved: the relay's name and the time of its notices.
 type Wronged = ([u8; 32], u64);
 
-/// A transparent coin as the state holds it, by where it is.
-type Coin = ((Digest, u32), (u64, TAddr));
-
-/// A registered relay as the state keeps it, under its bond: its name, the height its term ends, the address its
-/// bond comes back to, which its pay goes to, its term, and the bond its registration had to post
-/// (`coinbase::kept`).
-pub type Registered = ([u8; 32], u64, TAddr, u64, u64);
-
-/// A height, the commitments of the rewards that mature there, and the miners' coins in the open that do.
-type Maturing = (u64, Vec<Digest>, Vec<((Digest, u32), (u64, TAddr))>);
-
-/// What `coinbase` leaves to mature: its notes' commitments and its coins in the open, at the height they are due.
-fn maturing(coinbase: &coinbase::Coinbase) -> Maturing {
-    let rewards = coinbase.rewards.iter().map(|r| r.output.cm).collect();
-    let public = coinbase::public(coinbase).into_iter().map(|(at, out)| (at, (out.value, out.t_addr)));
-    (coinbase::matures_at(coinbase.height), rewards, public.collect())
+/// What a block's coinbase leaves to mature.
+#[derive(Clone, PartialEq, Eq)]
+struct Maturing {
+    /// The height it is due at.
+    at: u64,
+    /// The commitments of its notes, which enter the pool that is newest then.
+    notes: Vec<Digest>,
+    /// What those notes hold together, which enters that pool with them.
+    value: u64,
+    /// The miners' coins in the open.
+    coins: Vec<((Digest, u32), (u64, TAddr))>,
 }
+
+impl Maturing {
+    fn of(coinbase: &Coinbase) -> Maturing {
+        let coins = coinbase::public(coinbase).into_iter().map(|(at, out)| (at, (out.value, out.t_addr)));
+        Maturing {
+            at: coinbase::matures_at(coinbase.height),
+            notes: coinbase.rewards.iter().map(|reward| reward.output.cm).collect(),
+            value: noted(coinbase),
+            coins: coins.collect(),
+        }
+    }
+}
+
+/// What the notes of `coinbase` hold together, at most what `coinbase::valid` allows.
+fn noted(coinbase: &Coinbase) -> u64 {
+    coinbase.rewards.iter().map(|reward| reward.value).fold(0, u64::saturating_add)
+}
+
+/// The window of the limit on leaving the shielded pools that the last block is in (spec: "The limit on leaving").
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Window {
+    /// What the pools held together as it began.
+    start: u64,
+    /// The new coins its blocks paid to notes.
+    minted: u64,
+    /// What has left the pools in it ([`leaves`]).
+    left: u64,
+}
+
+/// What `tx` takes out of the shielded pools as the limit on leaving counts it: its transparent outputs, the bond it
+/// posts and its fee above `FREE` floors of its shape, less its own transparent inputs, `t_in`. Not its moves, which
+/// stay in a pool. A fee above that counts, or a miner could pay itself forged coins as one.
+#[must_use]
+pub fn leaves(tx: &Tx, t_in: u64) -> u64 {
+    if !tx.shielded() {
+        return 0;
+    }
+    let moved = tx.moves.iter().map(|made| made.value).sum::<u64>(); // part of `t_out`
+    let fee = tx.fee.saturating_sub(FREE * tx.floor());
+    (tx.t_out() - moved + fee).saturating_sub(t_in) // `Tx::decode` checked that they fit together
+}
+
+/// The floors of its shape a transaction's fee may come to without counting as leaving: the most a wallet pays.
+const FREE: u64 = 16;
 
 /// Everything a validating node keeps (spec: "Blocks").
 #[derive(Clone, PartialEq, Eq)]
 pub struct State {
     height: u64,
     tip: Digest,
-    /// Each pool's tree, the first pool's first (spec: "The pool schedule").
+    /// Each pool's tree, the first pool's first (spec: "One pool").
     trees: Vec<Tree>,
     /// The roots each of the last `ANCHORS` blocks left, of the pools it changed and the newest.
     anchors: VecDeque<Vec<(u32, Digest)>>,
@@ -300,12 +354,9 @@ pub struct State {
     history: VecDeque<(u64, u64)>,
     /// What each pool holds, by public accounting.
     pools: Vec<u64>,
+    window: Window,
     unspent: HashMap<(Digest, u32), (u64, TAddr)>,
-    relays: HashMap<(Digest, u32), Registered>,
-    relay_pool: u64,
-    bond: u64,
-    checks: Checks,
-    held: HashMap<(Digest, u32), Held>,
+    relays: Registry,
     wronged: HashSet<Wronged>,
 }
 
@@ -322,12 +373,9 @@ impl Default for State {
             anchor: (0, 0),
             history: VecDeque::new(),
             pools: vec![0],
+            window: Window::default(),
             unspent: HashMap::new(),
-            relays: HashMap::new(),
-            relay_pool: 0,
-            bond: money::BOND,
-            checks: Checks::default(),
-            held: HashMap::new(),
+            relays: Registry::default(),
             wronged: HashSet::new(),
         }
     }
@@ -359,18 +407,36 @@ impl State {
         self.trees.get(pool as usize)
     }
 
-    /// Coins the shielded pools hold together, by public accounting: rewards and transparent coins paid in, fees
-    /// and transparent coins paid out.
+    /// Coins the shielded pools hold together, by public accounting: matured rewards, bonds returned and transparent
+    /// coins paid in, fees, bonds posted and transparent coins paid out.
     #[must_use]
     pub fn pool(&self) -> u64 {
         self.pools.iter().sum() // each below the supply
     }
 
-    /// What each pool holds, the first pool's first: a pool three periods old holds what was lost or forgotten,
-    /// and a fall below zero is a forgery refused (spec: "The pool schedule").
+    /// What each pool holds, the first pool's first: a fall below zero is a forgery refused (spec: "One pool").
     #[must_use]
     pub fn pools(&self) -> &[u64] {
         &self.pools
+    }
+
+    /// The limit on leaving as the next block comes: what has left the shielded pools in its window, the most that may
+    /// have by its end if it pays `minted` new coins to notes, and the height the window after it begins at.
+    #[must_use]
+    pub fn leaving(&self, minted: u64) -> (u64, u64, u64) {
+        let window = self.window_at(minted);
+        (window.left, self.room(&window), (self.height / money::WINDOW + 1) * money::WINDOW)
+    }
+
+    /// The window the next block is in, with `minted` new coins of its own.
+    fn window_at(&self, minted: u64) -> Window {
+        let begins = self.height.is_multiple_of(money::WINDOW);
+        let before = if begins { Window { start: self.pool(), ..Window::default() } } else { self.window };
+        Window { minted: before.minted.saturating_add(minted), ..before }
+    }
+
+    fn room(&self, window: &Window) -> u64 {
+        money::room(self.height, window.start, window.minted)
     }
 
     /// The value and `t_addr` of transparent output `index` of transaction `tx`, if it is unspent.
@@ -379,61 +445,36 @@ impl State {
         self.unspent.get(&(*tx, index)).copied()
     }
 
-    /// The relay whose bond or channel is transparent output `index` of transaction `tx`, and the coins it holds,
-    /// while it counts: unspent, its term not out, and the relay registered (`coinbase::registered`).
+    /// The relays' bonds (`coinbase::bonds`).
     #[must_use]
-    pub fn relay(&self, tx: &Digest, index: u32) -> Option<([u8; 32], u64)> {
-        let &(name, ..) = self.relays.get(&(*tx, index)).filter(|(_, until, ..)| *until > self.height)?;
-        let registered = self.registered().iter().any(|(relay, _)| relay.1 == name);
-        registered.then_some((name, self.unspent(tx, index)?.0))
+    pub fn bonds(&self) -> &Bonds {
+        &self.relays.bonds
     }
 
-    /// Every relay registered now, once each, by the output it is reckoned from (`coinbase::registered`).
-    pub fn relays(&self) -> impl Iterator<Item = ((Digest, u32), [u8; 32])> {
-        self.registered().into_iter().map(|((at, name, ..), _)| (at, name))
-    }
-
-    /// Every relay registered now, once each, with the coins it counts: what its word on a payment weighs.
+    /// Every relay registered now, once each, with the coins it counts (`coinbase::Held::counts`): what its word on a
+    /// payment weighs.
     #[must_use]
     pub fn bonded(&self) -> Vec<([u8; 32], u64)> {
-        self.registered().into_iter().map(|((_, name, ..), coins)| (name, coins)).collect()
-    }
-
-    /// Every relay registered now, once each, with the height it has been registered since without a break
-    /// (`coinbase::Checks::since`). A services' directory ring takes relays registered two periods before the
-    /// period, so no name is ground for a place on it once its seed is known (`docs/network.md` section 9, audit
-    /// #153). A renewal keeps it, for the name is never unregistered; a rekey is a new name, a new place on the ring,
-    /// and starts it; so does a name that fell under what it must keep, for one block or a term.
-    pub fn relays_since(&self) -> impl Iterator<Item = ([u8; 32], u64)> {
-        self.relays().map(|(_, name)| (name, self.checks.since(&name).unwrap_or(self.height)))
-    }
-
-    /// The relays registered as the next block comes, each with what it counts: its bond's coins and its channels'.
-    fn registered(&self) -> Vec<(coinbase::Registration, u64)> {
-        let held = |(at, &(name, until, owner, term, posted)): (&(Digest, u32), &Registered)| {
-            let &(value, t_addr) = self.unspent.get(at)?;
-            Some(((*at, name, until, owner, term, posted), value, t_addr == coinbase::home(&name, until, &owner)))
-        };
-        coinbase::registered(self.height, self.relays.iter().filter_map(held))
+        self.relays.bonds.counts()
     }
 
     /// The bond a relay is registered with in this period: paused through the launch year, then set by the
     /// controller each period (`money::bond_step`; protocol 15).
     #[must_use]
     pub fn bond(&self) -> u64 {
-        self.bond
+        self.relays.bond
     }
 
     /// Coins set aside for the relays and not yet paid to them (spec: "How a relay is paid").
     #[must_use]
     pub fn relay_pool(&self) -> u64 {
-        self.relay_pool
+        self.relays.pool
     }
 
     /// Who checks whom in this stretch and each relay's count of the period (`coinbase::checks`).
     #[must_use]
     pub fn checks(&self) -> &Checks {
-        &self.checks
+        &self.relays.checks
     }
 
     /// Coins the transparent pool holds: the total of the unspent outputs.
@@ -450,8 +491,8 @@ impl State {
     }
 
     /// The root `Header.tree` must carry for a block with `txs` at the next height: over every pool's tree, with
-    /// the rewards that mature there added to the pool they were mined in, each transaction's notes to its pool and
-    /// its moves to the newest. `None` if they do not fit a tree.
+    /// the rewards that mature there and the bonds the last block returned added to the newest, then each transaction's
+    /// notes to its pool, unless that is sealed, and its moves to the newest. `None` if they do not fit a tree.
     #[must_use]
     pub fn tree_after(&self, txs: &[Tx]) -> Option<Digest> {
         self.grown(txs).map(|grown| self.roots(&grown))
@@ -465,16 +506,21 @@ impl State {
             let tree = grown.entry(pool).or_insert_with(|| self.trees.get(pool as usize).cloned().unwrap_or_default());
             tree.append(*cm).is_some()
         };
-        let matured = self.maturing.front().filter(|(at, ..)| *at == self.height);
-        let mined = money::pool_at(self.height.saturating_sub(money::MATURITY));
-        let mut fits = matured.is_none_or(|(_, cms, _)| cms.iter().all(|cm| add(mined, cm)));
+        let mut fits = self.due().is_none_or(|due| due.notes.iter().all(|cm| add(newest, cm)));
+        fits &= self.relays.returned.iter().all(|ret| add(ret.pool, &ret.cm));
         for tx in txs {
-            fits &= tx.outputs.iter().all(|out| add(tx.pool, &out.cm));
+            // The outputs of a transaction out of a sealed pool are worth nothing: the proof's shape has them.
+            fits &= money::sealed(tx.pool, self.height) || tx.outputs.iter().all(|out| add(tx.pool, &out.cm));
             fits &= tx.moves.iter().all(|made| add(newest, &made.output.cm));
         }
         // The newest is in the root from its first block, changed or not.
         grown.entry(newest).or_insert_with(|| self.trees.get(newest as usize).cloned().unwrap_or_default());
         fits.then_some(grown)
+    }
+
+    /// What matures in the next block.
+    fn due(&self) -> Option<&Maturing> {
+        self.maturing.front().filter(|due| due.at == self.height)
     }
 
     /// The root over every pool's tree, those in `grown` as they are there.
@@ -487,13 +533,14 @@ impl State {
     }
 
     /// Whether `tx`'s anchor is a root of its pool: one of the last `ANCHORS` blocks left, or the pool's root now,
-    /// which stays good for as long as the pool is not paid into, so a note in an old pool can always be moved.
+    /// which stays good for as long as the pool is not paid into. Of a sealed pool only that one is good, so every move
+    /// out of it names the same, and no pool closes.
     fn anchored(&self, tx: &Tx) -> bool {
         let named = |roots: &Vec<(u32, Digest)>| roots.contains(&(tx.pool, tx.anchor));
         let begun = tx.pool <= money::pool_at(self.height);
         // A pool begun with no block in it yet has the empty tree's root.
         let now = self.trees.get(tx.pool as usize).map_or_else(|| Tree::default().root(), Tree::root) == tx.anchor;
-        begun && (now || self.anchors.iter().any(named))
+        begun && (now || !money::sealed(tx.pool, self.height) && self.anchors.iter().any(named))
     }
 
     /// Whether `tx` could be in the next block as far as it alone goes: nothing it spends is spent, its anchor is
@@ -518,61 +565,26 @@ impl State {
     fn admitted(&self, tx: &Tx, proof_ok: impl Fn(Proved<'_>) -> bool, verify: bool) -> Result<u64, Reject> {
         check(tx.nullifiers.iter().all(|nf| !self.spent.contains(nf)), Reject::Spent)?;
         check(tx.not_before <= self.height, Reject::Early)?;
+        check(!tx.shielded() || !money::stopped(self.height), Reject::Stopped)?;
         let (id, mut t_in) = (tx.id(), 0u64);
-        // A bond spent before its term: its owner alone splits a channel off it (the owner's decision,
-        // 2026-12-12: a relay has one bond, and its hub's channels come out of it and go back into it).
-        let (mut split, mut taken) = (None, 0u64);
+        let mut spends = BTreeSet::new();
         for (i, input) in tx.t_inputs.iter().enumerate() {
             let &(value, t_addr) = self.unspent.get(&(input.tx, input.index)).ok_or(Reject::Unspent)?;
-            let at = (input.tx, input.index);
-            let bond = self.relays.get(&at).filter(|r| r.1 > self.height && coinbase::home(&r.0, r.1, &r.2) == t_addr);
-            let bond = bond.map(|&(name, until, owner, ..)| (name, until, owner));
-            check(bond.is_none() || split.is_none_or(|split| Some(split) == bond), Reject::Relay)?;
-            let not_before = bond.map_or(tx.not_before, |r| r.1);
             let before = &tx.t_inputs[..i];
-            let authorized = input.authorized_after(before, &t_addr, &id, not_before, self.height, verify);
+            let authorized = input.authorized_after(before, &t_addr, &id, tx.not_before, self.height, verify);
             check(authorized, Reject::Signature)?;
-            if let Some(bond) = bond {
-                (split, taken) = (Some(bond), taken + value);
-            }
+            spends.insert(t_addr);
             t_in = t_in.checked_add(value).ok_or(Reject::Balance)?;
         }
-        let splits = |relay: &tx::Relay| split == Some((relay.name, relay.until, relay.owner));
-        // A renewal spends the bond into a new one of the same relay and owner whose term ends no sooner, so the
-        // relay stands without a gap and the bond is never free before its term ends (the owner's decision,
-        // 2026-12-13, protocol 15). Raising a bond in place is a split whose output at the bond's address holds more.
-        // A rekey is the same under a new name (`rekeys`).
-        let renews = |relay: &tx::Relay| split.is_some_and(|from| coinbase::carries(from, relay));
-        let rekey = |relay: &tx::Relay| split.is_some_and(|from| rekeys(from, relay));
-        if let Some(relay) = &tx.relay {
-            let bond = &tx.t_outputs[usize::from(relay.bond)]; // `Tx::decode` checked that it is there
-            let term = relay.until >= self.height.saturating_add(money::TERM) || splits(relay) || rekey(relay);
-            // Anything but a split or a rekey posts a whole bond in one output: a relay starts from a whole bond, and
-            // its channels come only out of one (`coinbase::registered`). A rekey keeps what its bond had to post.
-            let whole = splits(relay) || rekey(relay) || relay.receiver.is_none() && bond.value >= self.bond;
-            check(relay.bonds(bond) && term && whole, Reject::Relay)?;
-            // A name registered is its owner's while its term runs: a bond posted for it under another owner would
-            // be the output whose term ends last, and take the relay's pay (audit #115).
-            let others = |r: &Registered| r.0 == relay.name && r.1 > self.height && r.2 != relay.owner;
-            check(!self.relays.values().any(others), Reject::Relay)?;
-        }
-        // What a split takes from the bond stays with it, less the fee: at the bond's address, or in the channel. The
-        // bond pays at most the most a wallet pays (16 floors), or a miner's own transaction would free a bond before
-        // its term as fee to itself (audit #84).
-        if let Some((name, until, owner)) = split {
-            let home = coinbase::home(&name, until, &owner);
-            let channel =
-                tx.relay.as_ref().filter(|relay| splits(relay) || renews(relay)).map(|relay| usize::from(relay.bond));
-            let kept = (0..).zip(&tx.t_outputs).filter(|(i, out)| out.t_addr == home || Some(*i) == channel);
-            let fee = tx.fee.min(16 * tx::fee_floor(tx.outputs.len()));
-            check(kept.map(|(_, out)| out.value).sum::<u64>() + fee >= taken, Reject::Relay)?;
-            check(!tx.relay.as_ref().is_some_and(rekey) || self.leaves(tx, &name, &owner), Reject::Relay)?;
-        }
+        check(!verify || tx.bond.as_ref().is_none_or(|bond| bond.signed(&id)), Reject::Signature)?;
+        // A relay's word is judged by the last block's time, as a block's transactions are judged by the chain before it.
+        let last = self.history.back().map_or(chain::GENESIS_TIME, |&(time, _)| time);
+        let bond = |bond| self.relays.bonds.admits(bond, (self.relays.bond, last), |owner| spends.contains(owner));
+        check(tx.bond.as_ref().is_none_or(bond), Reject::Relay)?;
         if tx.shielded() {
+            let open = tx.moves.is_empty() || !tx.t_inputs.is_empty() || !tx.t_outputs.is_empty() || tx.bond.is_some();
+            check(!open || !money::sealed(tx.pool, self.height), Reject::Aged)?;
             check(self.anchored(tx), Reject::Anchor)?;
-            // A pool older than the one before only lets notes move out, and the fee (the Cryptographer's review).
-            let moves_only = tx.t_inputs.is_empty() && tx.t_outputs.is_empty() && tx.relay.is_none();
-            check(tx.pool.saturating_add(1) >= money::pool_at(self.height) || moves_only, Reject::Aged)?;
             let opens = tx.moves.iter().zip(0u32..).all(|(made, i)| made.opens(&tx::moved_rho(&tx.nullifiers[0], i)));
             // A move leaves a pool before the newest: one within the newest would let any payment carry a move
             // of one unit and so take the room `tx::UNMOVED` keeps for moves (audit #108).
@@ -584,107 +596,10 @@ impl State {
         Ok(t_in)
     }
 
-    /// Whether `tx`, a rekey of the relay `name` under `owner`, leaves nothing of it registered: it spends every coin at
-    /// the name's bond addresses whose term runs and pays none back to one, or what stayed there would keep the old
-    /// name a relay (`docs/network.md`, section 19).
-    fn leaves(&self, tx: &Tx, name: &[u8; 32], owner: &TAddr) -> bool {
-        let ours = |r: &&Registered| r.0 == *name && r.2 == *owner;
-        let homes: Vec<TAddr> = self.relays.values().filter(ours).map(|r| coinbase::home(&r.0, r.1, &r.2)).collect();
-        let held = |(at, r): &(&(Digest, u32), &Registered)| {
-            ours(r) && r.1 > self.height && self.unspent.get(at).is_some_and(|coin| homes.contains(&coin.1))
-        };
-        let spent = |(at, _): (&(Digest, u32), _)| tx.t_inputs.iter().any(|input| (input.tx, input.index) == *at);
-        self.relays.iter().filter(held).all(spent) && tx.t_outputs.iter().all(|out| !homes.contains(&out.t_addr))
-    }
-
-    /// Registers the output `tx` names for `relay` in a block at `height` that spent the registered outputs `spent`,
-    /// and returns where it is. A registration and a renewal post the bond in force; a split keeps what its bond
-    /// was posted at, and its term; a rekey of the bond `rekeyed` keeps what it was posted at, and its term starts
-    /// again, as a registration's does (`docs/network.md` P2).
-    fn registers(
-        &mut self,
-        tx: &Tx,
-        relay: &tx::Relay,
-        height: u64,
-        spent: &[((Digest, u32), Registered)],
-        rekeyed: Option<&Registered>,
-    ) -> (Digest, u32) {
-        let at = (tx.id(), u32::from(relay.bond));
-        let fresh = |posted| (relay.until.saturating_sub(height), posted);
-        let (term, posted) = match rekeyed {
-            Some(from) => fresh(from.4),
-            None => split_of(tx, relay, spent).unwrap_or_else(|| fresh(self.bond)),
-        };
-        self.relays.insert(at, (relay.name, relay.until, relay.owner, term, posted));
-        at
-    }
-
-    /// Takes the outputs of `txs`, in a block at `height`, into the unspent coins and `t_made`, and into the relays:
-    /// each registration, then what came to a bond's address but `paid`, the relays' pay. `r_spent` is the relays'
-    /// outputs the block spent, `t_spent` the coins it spent, and `r_spent` gains every output of a name a rekey
-    /// ended. Returns the outputs it registered.
-    fn made(
-        &mut self,
-        txs: &[Tx],
-        height: u64,
-        r_spent: &mut Vec<((Digest, u32), Registered)>,
-        t_spent: &[Coin],
-        t_made: &mut Vec<(Digest, u32)>,
-        paid: &[(Digest, u32)],
-    ) -> Vec<(Digest, u32)> {
-        let at_home = |(at, r): &&((Digest, u32), Registered)| {
-            t_spent.iter().any(|(spent, (_, t_addr))| spent == at && *t_addr == coinbase::home(&r.0, r.1, &r.2))
-        };
-        let bonds: Vec<_> = r_spent.iter().filter(at_home).copied().collect();
-        let (mut r_made, mut rekeyed) = (Vec::new(), Vec::new());
-        for tx in txs {
-            let id = tx.id();
-            t_made.extend((0u32..).zip(&tx.t_outputs).map(|(i, _)| (id, i)));
-            if let Some(relay) = &tx.relay {
-                let from = rekeyed_by(tx, relay, &bonds);
-                r_made.push(self.registers(tx, relay, height, r_spent, from));
-                rekeyed.extend(from.copied());
-            }
-            self.unspent.extend((0u32..).zip(&tx.t_outputs).map(|(i, out)| ((id, i), (out.value, out.t_addr))));
-        }
-        // A rekeyed name ends with its channels: one closing back to its bond's address would register it again.
-        let ended = |r: &Registered| rekeyed.iter().any(|from: &Registered| (from.0, from.2) == (r.0, r.2));
-        r_spent.extend(self.relays.extract_if(|at, r| ended(r) && !r_made.contains(at)));
-        let live: Vec<_> = r_spent.iter().filter(|(_, r)| !ended(r)).copied().collect();
-        r_made.extend(self.homed(t_made.iter().filter(|at| !paid.contains(at)), &live));
-        r_made
-    }
-
-    /// Registers each of `made` that came to a bond's address with that bond (`coinbase::home`), a bond spent in
-    /// the same block too: raised in place, its address holds it again. Returns those it registered.
-    fn homed<'a>(
-        &mut self,
-        made: impl Iterator<Item = &'a (Digest, u32)>,
-        spent: &[((Digest, u32), Registered)],
-    ) -> Vec<(Digest, u32)> {
-        // One address may hold bonds registered at different heights, each with its own term and posted: the coin
-        // carries the strictest (`strictest`), the same on every node whatever order its tables give them in.
-        let mut homes: HashMap<TAddr, Registered> = HashMap::new();
-        for r in spent.iter().map(|(_, r)| r).chain(self.relays.values()) {
-            let held = homes.entry(coinbase::home(&r.0, r.1, &r.2)).or_insert(*r);
-            *held = strictest(*held, *r);
-        }
-        let mut registered = Vec::new();
-        for at in made {
-            let bond = self.unspent.get(at).and_then(|(_, t_addr)| homes.get(t_addr));
-            if let Some(bond) = bond.filter(|_| !self.relays.contains_key(at)) {
-                self.relays.insert(*at, *bond);
-                registered.push(*at);
-            }
-        }
-        registered
-    }
-
-    /// What `block`'s wrongs take back from the relays' held pay, if each holds: at most `wrong::MOST`, of
-    /// different relays, none proved before, each within `money::HOLD` blocks' time of the block, and each taking
-    /// what its relay has held. The signatures last.
-    fn taken(&self, block: &Block) -> Result<u64, Reject> {
-        let (h, mut names, mut taken) = (&block.header, HashSet::new(), 0u64);
+    /// Checks `block`'s wrongs: at most `wrong::MOST`, of different relays, none proved before, each within
+    /// `money::HOLD` blocks' time of the block, and each taking what its relay has held. The signatures last.
+    fn proved(&self, block: &Block) -> Result<(), Reject> {
+        let (h, mut names) = (&block.header, HashSet::new());
         check(block.wrongs.len() <= coinbase::wrong::MOST, Reject::Wrong)?;
         for wrong in &block.wrongs {
             // Bounded from both sides by the block's time: a pair held back cannot take pay earned long after the
@@ -695,51 +610,16 @@ impl State {
             let new = !self.wronged.contains(&(wrong.name(), wrong.time())) && names.insert(wrong.name());
             // A wrong takes something, or any key's notices would grow `wronged` by `MOST` a block for nothing (audit
             // #85); one that takes all a relay holds leaves the next nothing to take until it is paid again.
-            let held = self.held_of(&wrong.name(), h.height);
+            let held = self.relays.bonds.owed(&wrong.name(), h.height);
             check(recent && new && held > 0 && wrong.taken == held, Reject::Wrong)?;
-            taken += wrong.taken; // each below the supply
         }
-        check(block.wrongs.iter().all(Wrong::proved), Reject::Wrong)?;
-        Ok(taken)
-    }
-
-    /// The pay of the relay `name` still held as block `height` comes: what a wrong of it takes back.
-    #[must_use]
-    pub fn held_of(&self, name: &[u8; 32], height: u64) -> u64 {
-        let held = self.held.iter().filter(|(_, (of, release))| of == name && *release > height);
-        held.filter_map(|(at, _)| self.unspent.get(at)).map(|(value, _)| value).sum()
+        check(block.wrongs.iter().all(Wrong::proved), Reject::Wrong)
     }
 
     /// Whether a wrong of the relay `name` with notices of `time` is proved on this chain already.
     #[must_use]
     pub fn wronged(&self, name: &[u8; 32], time: u64) -> bool {
         self.wronged.contains(&(*name, time))
-    }
-
-    /// Takes the pay still held of each relay `block` proves a wrong of out of the unspent coins, into `spent` and
-    /// `held`, for the undo. Returns the wrongs, now proved.
-    fn forfeit(&mut self, block: &Block, spent: &mut Vec<Coin>, held: &mut Vec<((Digest, u32), Held)>) -> Vec<Wronged> {
-        let height = block.header.height;
-        let proved: Vec<Wronged> = block.wrongs.iter().map(|wrong| (wrong.name(), wrong.time())).collect();
-        let taken: Vec<(Digest, u32)> = self
-            .held
-            .iter()
-            .filter(|(_, (name, release))| *release > height && proved.iter().any(|(of, _)| of == name))
-            .map(|(at, _)| *at)
-            .collect();
-        for at in taken {
-            held.extend(self.held.remove(&at).map(|pay| (at, pay)));
-            spent.extend(self.unspent.remove(&at).map(|coin| (at, coin)));
-        }
-        self.wronged.extend(&proved);
-        proved
-    }
-
-    /// Sets the bond after block `height`, the relays `bonds` registered as it came (`coinbase::next_bond`), and
-    /// returns the bond before it.
-    fn stepped(&mut self, height: u64, bonds: &[coinbase::Bond]) -> u64 {
-        let next = coinbase::next_bond(height, self.bond, bonds);
-        std::mem::replace(&mut self.bond, next)
     }
 
     /// The pools' balances with the `newest` among them, a new pool's at nothing.
@@ -753,14 +633,20 @@ impl State {
     /// before, or none for a pool the block began, and the block's roots that fell out of the anchors.
     #[allow(clippy::type_complexity)]
     fn planted(&mut self, grown: BTreeMap<u32, Tree>) -> (Vec<(u32, Option<Tree>)>, Option<Vec<(u32, Digest)>>) {
-        self.anchors.push_back(grown.iter().map(|(pool, tree)| (*pool, tree.root())).collect());
+        // The root a changed pool had until this block too: one quiet for longer than `ANCHORS` has no block among the
+        // last that left it, so of two moves made at that root the first mined would void the second.
+        let roots = grown.iter().flat_map(|(pool, tree)| {
+            let until = self.trees.get(*pool as usize).map(Tree::root).filter(|root| *root != tree.root());
+            [until, Some(tree.root())].into_iter().flatten().map(|root| (*pool, root))
+        });
+        self.anchors.push_back(roots.collect());
         let anchor = if self.anchors.len() > ANCHORS { self.anchors.pop_front() } else { None };
         let mut before = Vec::new();
         for (pool, tree) in grown {
             if let Some(old) = self.trees.get_mut(pool as usize) {
                 before.push((pool, Some(std::mem::replace(old, tree))));
             } else {
-                // Pools begin in order: one a period, each from its first block.
+                // Pools begin in order, one at a height, each from the block it opens at (`money::OPENINGS`).
                 self.trees.resize_with(pool as usize, Tree::default);
                 self.trees.push(tree);
                 before.push((pool, None));
@@ -772,7 +658,11 @@ impl State {
     /// Takes the tip block off again, given what applying it returned. Only the latest `Undo` fits.
     pub fn undo(&mut self, undo: Undo) {
         self.height -= 1;
-        (self.tip, self.pools, self.relay_pool) = (undo.tip, undo.pools, undo.relay_pool);
+        (self.tip, self.pools, self.window) = (undo.tip, undo.pools, undo.window);
+        // The block the difficulty is anchored to taken off: no anchor until another takes its place.
+        if self.height == chain::ANCHOR {
+            self.anchor = (0, 0);
+        }
         for (pool, tree) in undo.trees.into_iter().rev() {
             match tree {
                 Some(tree) => self.trees[pool as usize] = tree,
@@ -781,7 +671,6 @@ impl State {
                 }
             }
         }
-        (self.checks, self.bond) = (undo.checks, undo.bond);
         self.maturing.pop_back();
         undo.matured.into_iter().for_each(|x| self.maturing.push_front(x));
         self.anchors.pop_back();
@@ -796,14 +685,9 @@ impl State {
             self.unspent.remove(outpoint);
         }
         self.unspent.extend(undo.t_spent);
-        for bond in &undo.r_made {
-            self.relays.remove(bond);
-        }
-        self.relays.extend(undo.r_spent);
-        for pay in &undo.h_made {
-            self.held.remove(pay);
-        }
-        self.held.extend(undo.h_spent);
+        self.relays.bonds.undo(undo.bonds);
+        (self.relays.pool, self.relays.bond) = (undo.relay_pool, undo.bond);
+        (self.relays.checks, self.relays.returned) = (undo.checks, undo.returned);
         for wrong in &undo.wronged {
             self.wronged.remove(wrong);
         }
@@ -833,16 +717,18 @@ impl State {
         check(chain::time_ok(h.time, &times, now), Reject::Time)?;
         check(h.difficulty == self.difficulty(h.time), Reject::Difficulty)?;
         check(chain::meets(work, h.difficulty), Reject::Work)?;
+        unmerged(block)?;
         check(fits(block), Reject::Size)?;
         let merged = !block.merge.is_empty();
         check(block.rooted(), Reject::Txs)?;
-        check(one_owner(&block.txs), Reject::Relay)?;
+        check(Bonds::apart(&block.txs), Reject::Relay)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
-        // The coins spent in one order on every node: what a registered output carries is read from them.
         let (newest, mut spent, mut t_spent) = (money::pool_at(h.height), HashSet::new(), BTreeSet::new());
         let mut pools = self.pools_with(newest);
+        // New coins alone make room, not the fees a reward carries, which were in the pools.
+        let mut window = self.window_at(noted(&block.coinbase).min(money::reward(h.height)));
         // In a merged block a shielded transaction with its proof's hash where the proof was is the merge's; one
         // with a proof of its own is checked by it. Both once every cheaper rule has held.
         let (mut shielded, mut own) = (Vec::new(), Vec::new());
@@ -856,15 +742,16 @@ impl State {
             check(tx.t_inputs.iter().all(|input| t_spent.insert((input.tx, input.index))), Reject::Unspent)?;
             if tx.shielded() {
                 paid_in(&mut pools, tx, t_in, newest)?;
+                window.left = window.left.saturating_add(leaves(tx, t_in));
             }
         }
-        // The relays registered as the block comes: whom a period's end pays.
-        let registered = self.registered();
+        check(window.left <= self.room(&window), Reject::Window)?;
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;
         check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees), Reject::Coinbase)?;
-        // The rewards' notes count in the pool they are mined in from now; those in the open are transparent coins.
-        let noted = block.coinbase.rewards.iter().map(|reward| reward.value); // what `valid` confirmed
-        pools[newest as usize] = noted.fold(pools[newest as usize], u64::saturating_add); // below the supply
+        // What enters the newest pool's tree with this block enters its balance: the rewards that mature and the bonds
+        // the last block returned. Until then they are in no pool.
+        let entering = self.relays.returned.iter().map(|ret| ret.value).chain(self.due().map(|due| due.value));
+        pools[newest as usize] = entering.fold(pools[newest as usize], u64::saturating_add); // below the supply
 
         let grown = self.grown(&block.txs).ok_or(Reject::Full)?;
         check(h.tree == self.roots(&grown), Reject::Tree)?;
@@ -872,39 +759,32 @@ impl State {
         // (audit #14).
         check(!merged || proof_ok(Proved::Merge(&shielded, &block.merge)), Reject::Proof)?;
         check(all_hold(&own, &proof_ok), Reject::Proof)?;
-        let (mut checks, names): (_, Vec<_>) = (self.checks.clone(), registered.iter().map(|(r, _)| r.1).collect());
-        check(checks.take(h.height, &h.id(), &names, &block.reports), Reject::Report)?;
-        // Pay follows the least each relay counted through the period, this block's coming the last of it.
-        checks.hold(h.height, &registered);
-        let bonds = coinbase::bonds(h.height, &registered, &checks);
-        let taken = self.taken(block)?;
+        let (id, mut relays) = (h.id(), self.relays.clone());
+        self.proved(block)?;
+        let changed = relays.next((h.height, &id), &block.txs, &block.reports, &block.wrongs).ok_or(Reject::Report)?;
 
-        let matured = self.maturing.pop_front_if(|(at, ..)| *at == h.height);
-        self.maturing.push_back(maturing(&block.coinbase));
+        let matured = self.maturing.pop_front_if(|due| due.at == h.height);
+        self.maturing.push_back(Maturing::of(&block.coinbase));
         self.spent.extend(&spent);
-        let mut r_spent: Vec<_> = t_spent.iter().filter_map(|at| Some((*at, self.relays.remove(at)?))).collect();
-        let mut h_spent: Vec<_> = t_spent.iter().filter_map(|at| Some((*at, self.held.remove(at)?))).collect();
-        let mut t_spent: Vec<_> = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
-        let wronged = self.forfeit(block, &mut t_spent, &mut h_spent);
-        // The treasury's coin that vests here, which no transaction makes (`coinbase::vested`).
+        let t_spent: Vec<_> = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
+        let wronged: Vec<Wronged> = block.wrongs.iter().map(|wrong| (wrong.name(), wrong.time())).collect();
+        self.wronged.extend(&wronged);
+        // The treasury's coins that vest here, which no transaction makes (`coinbase::vested`).
         let mut t_made: Vec<(Digest, u32)> = Vec::new();
         // And miners' rewards in the open that mature here (`coinbase::public`), spendable from the next block.
-        let treasury = coinbase::vested(h.height).map(|(at, coin)| (at, (coin.value, coin.t_addr)));
-        for (at, coin) in treasury.into_iter().chain(matured.iter().flat_map(|(_, _, coins)| coins.iter().copied())) {
+        let treasury = coinbase::vested(h.height).into_iter().map(|(at, coin)| (at, (coin.value, coin.t_addr)));
+        for (at, coin) in treasury.into_iter().chain(matured.iter().flat_map(|due| due.coins.iter().copied())) {
             t_made.push(at);
             self.unspent.insert(at, coin);
         }
-        // The relays' pay, at a period's end, which no transaction makes either (`coinbase::relay_pay`).
-        let pool_in = self.relay_pool + money::relay_share(h.height) + taken; // below the supply
-        let (pay, relay_pool) = coinbase::relay_pay(h.height, pool_in, self.bond, &bonds, &checks);
-        // Pay is no part of a bond, even where its address happens to be one's; it is held until its release.
-        let paid: Vec<(Digest, u32)> = pay.iter().map(|((at, _), _)| *at).collect();
-        for ((at, coin), name) in pay {
-            t_made.push(at);
-            self.unspent.insert(at, (coin.value, coin.t_addr));
-            self.held.insert(at, (name, h.height + money::HOLD));
+        for tx in &block.txs {
+            let id = tx.id();
+            for (at, out) in (0u32..).map(|i| (id, i)).zip(&tx.t_outputs) {
+                t_made.push(at);
+                self.unspent.insert(at, (out.value, out.t_addr));
+            }
         }
-        let r_made = self.made(&block.txs, h.height, &mut r_spent, &t_spent, &mut t_made, &paid);
+        let before = std::mem::replace(&mut self.relays, relays);
         let (trees, anchor) = self.planted(grown);
         self.history.push_back((h.time, h.difficulty));
         let past = if self.history.len() > chain::MEDIAN_OF { self.history.pop_front() } else { None };
@@ -912,22 +792,21 @@ impl State {
         self.genesis = if h.height == 0 { h.time } else { self.genesis };
         self.anchor = if h.height == chain::ANCHOR { (h.time, h.difficulty) } else { self.anchor };
         let undo = Undo {
-            tip: std::mem::replace(&mut self.tip, h.id()),
+            tip: std::mem::replace(&mut self.tip, id),
             trees,
             pools: std::mem::replace(&mut self.pools, pools),
-            relay_pool: std::mem::replace(&mut self.relay_pool, relay_pool),
-            bond: self.stepped(h.height, &bonds),
-            checks: std::mem::replace(&mut self.checks, checks),
+            window: std::mem::replace(&mut self.window, window),
+            relay_pool: before.pool,
+            bond: before.bond,
+            checks: before.checks,
             anchor,
             past,
             matured,
             spent,
             t_spent,
             t_made,
-            r_spent,
-            r_made,
-            h_spent,
-            h_made: paid,
+            bonds: changed.before,
+            returned: before.returned,
             wronged,
         };
         self.height += 1;
@@ -936,8 +815,8 @@ impl State {
 }
 
 /// Whether `block` keeps to its sizes: `tx::BLOCK` beside the proofs, `tx::PROOFS` of them, and `tx::UNMOVED` for
-/// the transactions that move nothing, and `tx::UNMOVED_PROOFS` of their proofs, so a flood of payments cannot hold
-/// an old pool's notes back.
+/// the transactions that move nothing, and `tx::UNMOVED_PROOFS` of their proofs, while an older pool's notes are to
+/// move (`money::keeps_room`), so a flood of payments cannot hold them back.
 fn fits(block: &Block) -> bool {
     let parts = block.parts(false);
     let whole = chain::HEADER + parts.iter().map(|part| 4 + part.len()).sum::<usize>();
@@ -947,8 +826,7 @@ fn fits(block: &Block) -> bool {
         .fold((0, 0), |(bytes, proofs), (tx, part)| (bytes + 4 + part.len() - tx.beside(), proofs + tx.beside()));
     whole - proofs <= tx::BLOCK
         && proofs <= tx::PROOFS
-        && unmoved <= tx::UNMOVED
-        && unmoved_proofs <= tx::UNMOVED_PROOFS
+        && (!money::keeps_room(block.header.height) || unmoved <= tx::UNMOVED && unmoved_proofs <= tx::UNMOVED_PROOFS)
 }
 
 /// Takes shielded `tx` into the pools' balances. The proof shows notes in + `t_in` = notes out + `t_out` + fee,
@@ -965,43 +843,6 @@ fn paid_in(pools: &mut [u64], tx: &Tx, t_in: u64, newest: u32) -> Result<(), Rej
 
 fn check(holds: bool, otherwise: Reject) -> Result<(), Reject> {
     if holds { Ok(()) } else { Err(otherwise) }
-}
-
-/// Whether no two of `txs` register one relay's name under different owners: `admitted` judges each against the
-/// chain before the block, and cannot see the other (audit #115).
-fn one_owner(txs: &[Tx]) -> bool {
-    let mut owners = HashMap::new();
-    txs.iter().filter_map(|tx| tx.relay.as_ref()).all(|r| *owners.entry(r.name).or_insert(r.owner) == r.owner)
-}
-
-/// Whether `relay` rekeys the bond `from` (its name, term's end and owner): carries it on under a new name
-/// (`coinbase::carries`), so the old one is registered no longer from the next block.
-fn rekeys(from: ([u8; 32], u64, TAddr), relay: &tx::Relay) -> bool {
-    coinbase::carries(from, relay) && relay.name != from.0
-}
-
-/// The bond among `bonds`, bonds `tx` spends at their own addresses, that `tx` rekeys for `relay`, if it rekeys one.
-fn rekeyed_by<'a>(tx: &Tx, relay: &tx::Relay, bonds: &'a [((Digest, u32), Registered)]) -> Option<&'a Registered> {
-    let spends = |at: &(Digest, u32)| tx.t_inputs.iter().any(|input| (input.tx, input.index) == *at);
-    let rekeyed = bonds.iter().filter(|(at, r)| spends(at) && rekeys((r.0, r.1, r.2), relay)).map(|(_, r)| r);
-    rekeyed.max_by_key(|r| (r.4, r.3))
-}
-
-/// Of two registrations of one bond's address, the one that had to post more, then the one of the longer term:
-/// what an output that comes of both carries. Two whole bonds posted for one name and term at different heights
-/// differ in both, and taking whichever a table gave first set nodes apart (audit #171).
-fn strictest(a: Registered, b: Registered) -> Registered {
-    if (b.4, b.3) > (a.4, a.3) { b } else { a }
-}
-
-/// The term of the bond `tx` registers for `relay` and what it had to post, when it is split off one it spends, a
-/// channel or a bond raised in place: that bond's, so its weight does not shorten as the term runs and what it must
-/// keep does not move with the bond in force.
-fn split_of(tx: &Tx, relay: &tx::Relay, spent: &[((Digest, u32), Registered)]) -> Option<(u64, u64)> {
-    let bond = |(at, r): &((Digest, u32), Registered)| {
-        tx.t_inputs.iter().any(|input| (input.tx, input.index) == *at) && (r.0, r.1) == (relay.name, relay.until)
-    };
-    spent.iter().filter(|spent| bond(spent)).map(|(_, r)| (r.3, r.4)).max_by_key(|(term, posted)| (*posted, *term))
 }
 
 #[cfg(test)]
@@ -1024,22 +865,36 @@ mod tests {
 
     /// The transparent coins of `state` that transactions made: all of them but the treasury's.
     fn open(state: &State) -> u64 {
-        state.transparent() - (0..state.height()).filter_map(coinbase::vested).map(|(_, coin)| coin.value).sum::<u64>()
+        state.transparent() - (0..state.height()).flat_map(coinbase::vested).map(|(_, coin)| coin.value).sum::<u64>()
+    }
+
+    /// Blocks after which the rewards of the first two that pay are in the pool, for payments to come out of.
+    const PAID: u64 = money::MATURITY + 3;
+
+    /// What the pools hold with the rewards that have yet to mature into them.
+    fn inside(state: &State) -> u64 {
+        state.pool() + state.maturing.iter().map(|due| due.value).sum::<u64>()
+    }
+
+    /// What `state`'s miners were paid, less fees.
+    fn mined(state: &State) -> u64 {
+        (0..state.height()).map(subsidy).sum()
     }
 
     #[test]
-    fn a_merged_block_is_proven_by_its_merge_alone() {
+    fn a_block_that_carries_a_merge_is_refused_before_the_merge_is_read() {
+        use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
         let mut state = State::default();
-        for _ in 0..2 {
-            let b = block(&state, vec![]);
-            state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
-        }
-        // Two payments and what is transparent between them: the merge is asked of the two, in their order.
-        let mut txs = vec![spend(&state, [[1; 64], [2; 64]], 1), spend(&state, [[3; 64], [4; 64]], 2)];
+        grow(&mut state, PAID);
+        // Two payments: the merge is asked of the two, in their order.
+        let txs = vec![spend(&state, [[1; 64], [2; 64]], 1), spend(&state, [[3; 64], [4; 64]], 2)];
         let ids: Vec<Digest> = txs.iter().map(Tx::id).collect();
-        let asked = |asked: Proved<'_>| match asked {
-            Proved::Merge(paid, merge) => merge == [7; 100] && paid.iter().map(|(tx, _)| tx.id()).eq(ids.clone()),
-            Proved::Tx(..) => false,
+        // A check that passes the merge of the two, and counts what it is asked.
+        let asked = AtomicUsize::new(0);
+        let merge_ok = |proved: Proved<'_>| {
+            asked.fetch_add(1, Relaxed);
+            matches!(proved, Proved::Merge(paid, merge)
+                if merge == [7; 100] && paid.iter().map(|(tx, _)| tx.id()).eq(ids.iter().copied()))
         };
         let merged = |txs: &[Tx], merge: Vec<u8>| {
             let mut b = block(&state, txs.iter().map(|tx| Tx::decode(&tx.encode()).unwrap()).collect());
@@ -1047,54 +902,47 @@ mod tests {
             b.header.txs = b.txs_root();
             b
         };
-        // Invariant: a merged block's payment that keeps a proof is checked by it, and here it is a bad one.
-        let own = merged(&txs, vec![7; 100]);
-        assert_eq!(state.clone().apply(&own, &WORK, own.header.time, asked).err(), Some(Reject::Proof));
-        for tx in &mut txs {
+        let mut pruned: Vec<Tx> = txs.iter().map(|tx| Tx::decode(&tx.encode()).unwrap()).collect();
+        for tx in &mut pruned {
             tx.proof = vec![9; 64];
         }
-        // Invariant: without a merge, a payment whose proof is only a hash proves nothing.
-        let bare = merged(&txs, vec![]);
-        assert_eq!(state.clone().apply(&bare, &WORK, bare.header.time, asked).err(), Some(Reject::Proof));
-        let other = merged(&txs, vec![8; 100]);
-        assert_eq!(state.clone().apply(&other, &WORK, other.header.time, asked).err(), Some(Reject::Proof));
-        let good = merged(&txs, vec![7; 100]);
-        // Invariant: the header commits to the merge, and a block is still its header's with the merge as its hash.
-        let mut swapped = merged(&txs, vec![7; 100]);
-        swapped.merge = vec![8; 100];
-        assert_eq!(state.clone().apply(&swapped, &WORK, good.header.time, asked).err(), Some(Reject::Txs));
+        // Invariant: a block every other rule takes, its merge one the check passes, is refused for its merge, in
+        // every form it travels in: whole, light, and with a merge made after it was mined.
+        let good = merged(&pruned, vec![7; 100]);
         let light = Block::decode(&good.light()).unwrap();
         assert_eq!((light.merge.len(), light.txs_root()), (64, good.header.txs));
-        assert_eq!(Block::decode(&good.encode()).unwrap().merge, good.merge);
-        // Invariant: a block mined with its proofs is still its header's with a merge made later in their place,
-        // and only a merge of its payments will do.
-        let mut late = merged(&txs, vec![]);
-        late.merge = vec![8; 100];
-        assert_eq!(state.clone().apply(&late, &WORK, late.header.time, asked).err(), Some(Reject::Proof));
+        let mut late = merged(&pruned, vec![]);
         late.merge = vec![7; 100];
-        assert_eq!(late.header.id(), bare.header.id());
-        assert!(Block::decode(&late.light()).unwrap().rooted(), "and so it is with the merge as its hash");
-        state.clone().apply(&late, &WORK, late.header.time, asked).unwrap();
-        state.apply(&good, &WORK, good.header.time, asked).unwrap();
+        assert!(
+            Block::decode(&late.light()).unwrap().rooted() && late.header.id() == merged(&pruned, vec![]).header.id()
+        );
+        for b in [&good, &light, &late] {
+            assert_eq!(state.clone().apply(b, &WORK, b.header.time, merge_ok).err(), Some(Reject::Merged));
+        }
+        assert_eq!(asked.load(Relaxed), 0, "nothing of a merge is checked");
+        // The same payments with their own proofs and no merge: the block is taken.
+        let own = merged(&txs, vec![]);
+        state.apply(&own, &WORK, own.header.time, |proved| matches!(proved, Proved::Tx(..))).unwrap();
     }
 
     #[test]
-    fn the_treasury_s_coin_vests_at_twice_its_height_and_the_supply_is_the_subsidies() {
+    fn the_treasury_s_first_half_vests_as_a_reward_matures_and_the_supply_is_the_subsidies() {
         let mut state = State::default();
-        let ((id, index), coin) = coinbase::treasury(2).unwrap();
-        grow(&mut state, coinbase::vests(2));
+        let ((id, index), coin) = coinbase::treasury(2, 0).unwrap();
+        grow(&mut state, coinbase::vests(2, 0));
         assert_eq!(state.unspent(&id, index), None, "not before it vests");
         let b = block(&state, vec![]);
         let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
-        assert_eq!(state.unspent(&id, index), Some((money::treasury(2), coin.t_addr)));
+        assert_eq!(state.unspent(&id, index), Some((money::treasury(2) / 2, coin.t_addr)));
+        assert_eq!(state.unspent(&id, 1), None, "the second half waits a year");
         let paid: u64 = (1..state.height()).map(money::treasury).sum();
-        let vested: u64 = (0..state.height()).filter_map(coinbase::vested).map(|(_, coin)| coin.value).sum();
-        assert_eq!((state.transparent(), vested), (2 * money::treasury(1), 2 * money::treasury(1)));
-        let held = state.pool() + state.transparent() + state.relay_pool() + paid - vested;
+        let vested: u64 = (0..state.height()).flat_map(coinbase::vested).map(|(_, coin)| coin.value).sum();
+        assert_eq!((state.transparent(), vested), (2 * (money::treasury(1) / 2), 2 * (money::treasury(1) / 2)));
+        let held = inside(&state) + state.transparent() + state.relay_pool() + paid - vested;
         assert_eq!(held, (1..state.height()).map(money::subsidy).sum::<u64>(), "the rest waits to vest");
         // Invariant: a block taken off takes its coin with it.
         state.undo(undo);
-        assert_eq!((state.unspent(&id, index), state.transparent()), (None, money::treasury(1)));
+        assert_eq!((state.unspent(&id, index), state.transparent()), (None, money::treasury(1) / 2));
     }
 
     #[test]
@@ -1151,17 +999,24 @@ mod tests {
     }
 
     #[test]
-    fn payments_that_move_nothing_carry_at_most_three_quarters_of_a_blocks_proofs() {
+    fn payments_that_move_nothing_leave_a_quarter_of_a_blocks_proofs_while_an_older_pools_notes_move() {
         // An unmerged block fills its proofs long before its bytes: a quarter of them stays for moves (E16).
         let state = State::default();
         let paying = |n: u8, proof: usize| {
-            let mut tx = spend(&state, [[n; 64], [n + 100; 64]], tx::fee_floor(2));
+            let mut tx = spend(&state, [[n; 64], [n + 100; 64]], tx::fee_floor(2, 0));
             tx.proof = vec![1; 64 + proof];
             tx
         };
         let half = tx::UNMOVED_PROOFS / 2;
-        assert!(fits(&block(&state, vec![paying(1, half), paying(2, half)])));
-        assert!(!fits(&block(&state, vec![paying(1, half), paying(2, half + 1)])));
+        let fit = |height, last| {
+            let mut b = block(&state, vec![paying(1, half), paying(2, last)]);
+            b.header.height = height;
+            fits(&b)
+        };
+        assert!(fit(0, half + 1), "with one pool payments have the whole block");
+        for &(opens, _) in money::OPENINGS {
+            assert!(fit(opens - 1, half) && fit(opens, half) && !fit(opens, half + 1));
+        }
     }
 
     fn apply(state: &mut State, b: &Block) -> Result<(), Reject> {
@@ -1188,7 +1043,7 @@ mod tests {
             anchor: state.tree().root(),
             not_before: state.height(),
             reveal: [0; 32],
-            pool: 0,
+            pool: money::pool_at(state.height()),
             moves: vec![],
             nullifiers: nullifiers.to_vec(),
             outputs: vec![send(&note(nullifiers[0][0]), &to, [3; 32]), send(&note(nullifiers[1][0]), &to, [3; 32])],
@@ -1196,7 +1051,7 @@ mod tests {
             t_outputs: vec![],
             fee,
             proof: vec![1],
-            relay: None,
+            bond: None,
         }
     }
 
@@ -1225,7 +1080,6 @@ mod tests {
             key: *keys.ml_dsa.verification_key.as_ref(),
             other: keys::t_other(keys),
             signature: [0; keys::T_SIGNATURE],
-            shared: None,
             locked: None,
             fallback: None,
             multi: None,
@@ -1242,13 +1096,11 @@ mod tests {
         tx
     }
 
-    /// Signs every input of `tx` with both of `keys`' keys, as a block wants them since protocol 14.
+    /// Signs every input of `tx` with `keys`' ML-DSA key.
     fn sign(tx: &mut Tx, keys: &keys::Spend) {
         let id = tx.id();
-        let (signature, leave) = (keys::t_sign(keys, &id, [4; 32]), tx::Fallback::sign(keys, &id, [4; 32]));
-        for (i, input) in tx.t_inputs.iter_mut().enumerate() {
-            (input.signature, input.fallback) = (signature, (i == 0).then(|| leave.clone()));
-        }
+        let signature = keys::t_sign(keys, &id, [4; 32]);
+        tx.t_inputs.iter_mut().for_each(|input| input.signature = signature);
     }
 
     /// Checks in which the relay `name` alone passed every check of a whole period and made every report it owed,
@@ -1259,31 +1111,48 @@ mod tests {
         Checks::decode(&mut &[&[0; 16][..], &one, &name, &s, &held, &[0; 8]].concat()[..]).unwrap()
     }
 
-    /// Grows `state` past the next period's first block and gives the relay `name` a whole period's checks passed
-    /// there, with the least it has counted since that block: a relay counts from the first period it is registered
-    /// all through (audit #151).
-    fn into_next(state: &mut State, name: [u8; 32]) {
-        let left = state.height().next_multiple_of(money::WEEK) + 2 - state.height();
-        grow(state, left);
-        state.checks = passed(name, state.checks.least(&name));
+    /// The word of the relay of seed `relay` that address 0 may hold its bond.
+    fn claim(relay: [u8; 32]) -> tx::Claim {
+        tx::Claim::new(
+            &keys::Identity::new(relay),
+            &keys::t_address(t_keys(0)),
+            chain::GENESIS_TIME + tx::Claim::LASTS / 2,
+            [1; 32],
+        )
     }
 
-    /// The close of the channel at `channel`, shared by address 0 and address 1 to `until`, into `outs`, both keys
-    /// signing: as a relay closes a channel it split off to its own second key.
-    fn closed(state: &State, channel: (Digest, u32), until: u64, outs: Vec<tx::TOutput>) -> Tx {
-        let mut tx = pay(state, &[channel], outs, 1);
-        let (id, receiver) = (tx.id(), t_keys(1));
-        let theirs =
-            (*receiver.ml_dsa.verification_key.as_ref(), keys::t_other(receiver), keys::t_sign(receiver, &id, [4; 32]));
-        let shared = tx::Shared { height: until, receiver: keys::t_address(receiver), second: Some(Box::new(theirs)) };
-        (tx.t_inputs[0].shared, tx.t_inputs[0].fallback) = (Some(shared), None);
+    /// `tx` with the posting of a bond of `value` for the relay of seed `relay`, owned and signed by address 0.
+    fn posts(mut tx: Tx, relay: [u8; 32], value: u64) -> Tx {
+        let returns = [0, 1].map(|index| {
+            let note = Note { value, rho: tx::Bond::rho(&tx, index).unwrap(), memo: [0; note::MEMO], lock: None };
+            let (output, inner, inner2) = note::seal(&note, &MINER_ADDRESS, [index; 32]);
+            tx::Minted { value, inner, inner2, output }
+        });
+        tx.bond = Some(tx::Bond::post(claim(relay), t_keys(0), returns));
+        tx.own(t_keys(0), [2; 32]);
         tx
+    }
+
+    /// Takes a block of `txs` and checks what must hold after every one: the state saved opens the same, the block
+    /// undone gives back the state before it, and the supply is the subsidies, all of it somewhere.
+    fn taken(state: &mut State, txs: Vec<Tx>) {
+        let (b, before) = (block(state, txs), state.clone());
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        assert!(State::decode(&state.encode()).as_ref() == Some(&*state), "saved at {}", b.header.height);
+        let mut undone = state.clone();
+        undone.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(undone == before, "undone at {}", b.header.height);
+        let due = state.relays.returned.iter().map(|ret| ret.value).sum::<u64>();
+        let vesting = (0..state.height()).map(money::treasury).sum::<u64>()
+            - (0..state.height()).flat_map(coinbase::vested).map(|(_, coin)| coin.value).sum::<u64>();
+        let held = inside(state) + state.transparent() + state.relay_pool() + state.bonds().total() + due + vesting;
+        assert_eq!(held, (0..state.height()).map(money::subsidy).sum::<u64>(), "the supply at {}", b.header.height);
     }
 
     /// A chain with 100 transparent coins at address 0, in output 0 of the returned transaction.
     fn funded() -> (State, Digest) {
         let mut state = State::default();
-        grow(&mut state, 2);
+        grow(&mut state, PAID);
         let tx = unshield(&state, 1, vec![pays(100, 0)], 5);
         let id = tx.id();
         next(&mut state, vec![tx]).unwrap();
@@ -1293,14 +1162,13 @@ mod tests {
     #[test]
     fn coins_cross_between_the_pools_in_the_open() {
         let (mut state, id) = funded();
-        let mined = subsidy(1) + subsidy(2);
-        assert_eq!((open(&state), state.pool()), (100, mined - 100), "fees stay with the miner's notes");
+        assert_eq!((open(&state), inside(&state)), (100, mined(&state) - 100), "fees stay with the miner's notes");
         assert_eq!(state.unspent(&id, 0), Some((100, keys::t_address(t_keys(0)))));
 
         let pay_tx = pay(&state, &[(id, 0)], vec![pays(60, 1), pays(30, 0)], 10);
         let paid = pay_tx.id();
         next(&mut state, vec![pay_tx]).unwrap();
-        assert_eq!((open(&state), state.pool()), (90, mined + subsidy(3) - 90));
+        assert_eq!((open(&state), inside(&state)), (90, mined(&state) - 90));
         assert_eq!(state.unspent(&id, 0), None);
         assert_eq!(state.unspent(&paid, 1).unwrap().0, 30);
 
@@ -1315,7 +1183,7 @@ mod tests {
             Some(Reject::Proof)
         );
         state.apply(&b, &WORK, b.header.time, |asked| matches!(asked, Proved::Tx(_, 30))).unwrap();
-        assert_eq!((open(&state), state.pool()), (60, mined + subsidy(3) + subsidy(4) - 60));
+        assert_eq!((open(&state), inside(&state)), (60, mined(&state) - 60));
     }
 
     #[test]
@@ -1351,7 +1219,7 @@ mod tests {
     #[test]
     fn a_block_holds_a_fifth_in_transparent_bytes() {
         let mut state = State::default();
-        grow(&mut state, 2);
+        grow(&mut state, PAID);
         let before = state.clone();
         let outputs = |nullifier| unshield(&before, nullifier, (0..60_000).map(|_| pays(0, 0)).collect(), 0);
         assert!(2 * outputs(1).transparent() > tx::TRANSPARENT);
@@ -1398,12 +1266,12 @@ mod tests {
     #[test]
     fn a_block_has_a_size_limit() {
         let mut state = State::default();
-        grow(&mut state, 2);
-        // Proofs have a limit of their own, beside the block's: for payments that move nothing, three quarters of it.
+        grow(&mut state, PAID);
+        // Proofs have a limit of their own, beside the block's.
         let big = |nf| Tx { proof: vec![1; tx::PROOFS / 8], ..spend(&state, [[nf; 64], [nf + 1; 64]], 0) };
         let many = |count: u8| (0..count).map(|at| big(1 + 2 * at)).collect::<Vec<_>>();
-        assert_eq!(next(&mut state.clone(), many(7)), Err(Reject::Size));
-        next(&mut state.clone(), many(6)).unwrap();
+        assert_eq!(next(&mut state.clone(), many(9)), Err(Reject::Size));
+        next(&mut state.clone(), many(8)).unwrap();
     }
 
     #[test]
@@ -1421,94 +1289,139 @@ mod tests {
     }
 
     #[test]
-    fn relay_design_1_2_a_bond_registers_the_relay_and_its_pay_accrues_into_it() {
-        fn refused(state: &State, tx: Tx) -> Reject {
-            next(&mut state.clone(), vec![tx]).unwrap_err()
+    fn a_bond_is_posted_paid_and_returned_in_two_notes_each_in_the_tree_a_block_after_it_is_minted() {
+        fn refused(state: &State, txs: Vec<Tx>) -> Reject {
+            next(&mut state.clone(), txs).unwrap_err()
         }
-        let mut state = State::default();
-        grow(&mut state, 50);
-        let (name, owner) = ([7; 32], keys::t_address(t_keys(0)));
-        let until = state.height() + money::TERM;
-        let bond = |until| keys::t_shared(&owner, &keys::relay_receiver(&name), until);
-        let register = |state: &State, value, until, t_addr| {
-            let relay = tx::Relay { bond: 0, name, owner, until, receiver: None };
-            Tx { relay: Some(relay), ..unshield(state, 1, vec![tx::TOutput { value, t_addr }], 1) }
+        let (mut state, coin) = funded();
+        let (name, other) = ([7; 32], [8; 32]);
+        let post = |state: &State, nf, name, value| posts(unshield(state, nf, vec![], 1), name, value);
+        assert_eq!(refused(&state, vec![post(&state, 3, name, money::BOND - 1)]), Reject::Relay, "too little");
+        let twice = vec![post(&state, 3, name, money::BOND), post(&state, 5, name, money::BOND)];
+        assert_eq!(refused(&state, twice), Reject::Relay, "two of one name in a block");
+        // What another makes of a posting anyone can read: with the returns sealed to themselves, which they can only sign
+        // as themselves; as such, whom the relay did not name; and the whole of it under a payment of their own.
+        let posting = post(&state, 3, name, money::BOND);
+        let Some(tx::Bond::Post { signature: read, .. }) = &posting.bond else { panic!("no posting") };
+        let read = read.clone();
+        let copies = |state: &State| {
+            let mut copies = [0, 1, 2].map(|_| post(state, 11, name, state.bond()));
+            copies[0].own(t_keys(1), [2; 32]);
+            if let Some(tx::Bond::Post { key, other, .. }) = &mut copies[1].bond {
+                (**key, *other) = (*t_keys(1).ml_dsa.verification_key.as_ref(), keys::t_other(t_keys(1)));
+            }
+            copies[1].own(t_keys(1), [2; 32]);
+            if let Some(tx::Bond::Post { signature, .. }) = &mut copies[2].bond {
+                signature.clone_from(&read);
+            }
+            copies.map(|copy| refused(state, vec![copy]))
         };
-        assert_eq!(refused(&state, register(&state, 0, until, bond(until))), Reject::Relay, "empty");
-        assert_eq!(refused(&state, register(&state, money::BOND, until - 1, bond(until - 1))), Reject::Relay, "short");
-        assert_eq!(refused(&state, register(&state, money::BOND, until, pays(0, 0).t_addr)), Reject::Relay, "free");
-        let tx = register(&state, money::BOND, until, bond(until));
-        let (id, before, b) = (tx.id(), state.clone(), block(&state, vec![tx]));
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
-        assert_eq!(state.relay(&id, 0), Some((name, money::BOND)));
-        assert_eq!(state.relays().collect::<Vec<_>>(), [((id, 0), name)]);
-        assert!(State::decode(&state.encode()) == Some(state.clone()));
-        let mut undone = state.clone();
-        undone.undo(Undo::decode(&undo.encode()).unwrap());
-        assert!(undone == before && undone.relay(&id, 0).is_none());
-        // The name is its owner's while its term runs: a bond for it under another owner, whose later term would
-        // make it the output the relay's pay is reckoned from, is refused, in a later block or the same (audit #115).
-        let other = keys::t_address(t_keys(1));
-        let taking = |state: &State| {
-            let (until, receiver) = (until + 1, keys::relay_receiver(&name));
-            let out = tx::TOutput { value: money::BOND, t_addr: keys::t_shared(&other, &receiver, until) };
-            let relay = tx::Relay { bond: 0, name, owner: other, until, receiver: None };
-            Tx { relay: Some(relay), ..unshield(state, 3, vec![out], 1) }
+        assert_eq!(copies(&state), [Reject::Signature, Reject::Relay, Reject::Signature], "while it waits");
+        let (at, posted) = (posting.id(), state.height());
+        taken(&mut state, vec![posting]);
+        assert_eq!(
+            state.bonds().registered().iter().map(|(at, held)| (*at, held.name)).collect::<Vec<_>>(),
+            [(at, keys::node_name(keys::Identity::new(name).key()))]
+        );
+        assert_eq!(refused(&state, vec![post(&state, 5, name, money::BOND)]), Reject::Relay, "the name is taken");
+        // From coins in the open too, whose return is sealed under the first coin it spends.
+        let rich = unshield(&state, 5, vec![pays(money::BOND + 1, 0)], 1);
+        let from = (rich.id(), 0);
+        taken(&mut state, vec![rich]);
+        let mut open = posts(pay(&state, &[from], vec![], 1), other, money::BOND);
+        sign(&mut open, t_keys(0));
+        let open_at = open.id();
+        taken(&mut state, vec![open]);
+
+        // The owner's changes are signed by a coin of theirs the transaction spends.
+        let leave = |state: &State, nf| Tx { bond: Some(tx::Bond::Leave(at)), ..unshield(state, nf, vec![], 1) };
+        assert_eq!(refused(&state, vec![leave(&state, 7)]), Reject::Relay, "no coin of the owner's");
+        let moved = pay(&state, &[(coin, 0)], vec![pays(49, 0), pays(50, 1)], 1);
+        let coins = moved.id();
+        taken(&mut state, vec![moved]);
+        let changed = |state: &State, keys, coin: ((Digest, u32), u64), bond| {
+            let mut tx = pay(state, &[coin.0], vec![], coin.1);
+            let t = t_keys(keys);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = (*t.ml_dsa.verification_key.as_ref(), keys::t_other(t));
+            tx.bond = Some(bond);
+            sign(&mut tx, t);
+            tx
         };
-        assert_eq!(refused(&state, taking(&state)), Reject::Relay, "another owner's bond for the name");
-        let both = vec![register(&before, money::BOND, until, bond(until)), taking(&before)];
-        assert_eq!(next(&mut before.clone(), both).unwrap_err(), Reject::Relay, "nor in one block");
-        next(&mut before.clone(), vec![taking(&before)]).unwrap();
-        // Every block sets aside the relays' share, a relay registered or not (protocol 15); a period's end pays at
-        // most a 200th of the pool.
-        let (end, share) = (before.height().next_multiple_of(money::WEEK), money::relay_share(1));
+        let theirs = changed(&state, 1, ((coins, 1), 50), tx::Bond::Revoke(at));
+        assert_eq!(refused(&state, vec![theirs]), Reject::Relay, "another's coin");
+        let own = |bond| changed(&state, 0, ((coins, 0), 49), bond);
+        assert_eq!(refused(&state, vec![own(tx::Bond::Rename(at, claim(other)))]), Reject::Relay, "a name taken");
+        assert_eq!(refused(&state, vec![own(tx::Bond::Leave([1; 64]))]), Reject::Relay, "no bond of the chain's");
+        let tx = own(tx::Bond::Leave(at));
+        taken(&mut state, vec![tx]);
+
+        // Every block sets aside the relays' share, a relay registered or not; pay goes into the bond at a period's end.
+        let period = state.height().next_multiple_of(money::WEEK);
+        let left = period - state.height();
+        grow(&mut state, left);
+        assert_eq!(state.relay_pool(), (0..period).map(money::relay_share).sum::<u64>(), "nobody checked, nobody paid");
+        state.relays.checks = passed(claim(name).name(), money::BOND); // as if registered all through the period
+        taken(&mut state, vec![]);
+        let paid = money::YIELD * money::BOND / 1_000_000;
+        let held = |state: &State, at| state.bonds().get(&at).map(|held| (held.value, held.counts(), held.returning));
+        assert_eq!(held(&state, at), Some((money::BOND + paid, money::BOND, false)));
+
+        // To the end of the term, where it is returned: minted there, and in the tree and its pool a block later, after
+        // the reward that matures and before the block's own notes.
+        let end = (posted + money::TERM).next_multiple_of(money::WEEK);
         let left = end - state.height();
         grow(&mut state, left);
-        assert_eq!(state.relay_pool(), (end - 1) * share);
-        // The only relay: no one checks it, so it has earned nothing and the pool keeps its pay (audit #65).
-        let mut unchecked = state.clone();
-        grow(&mut unchecked, 1);
-        assert_eq!(unchecked.relay_pool(), end * share);
-        state.checks = passed(name, money::BOND); // as if registered all through the period
-        grow(&mut state, 1);
-        // A bond of the floor's coin at the least term: its yield, which a pool this large pays in full (protocol 15).
-        let paid = money::YIELD * money::BOND / 1_000_000;
-        let held = coinbase::pay_at(&name, &owner, end);
-        assert_eq!(held, bond(end + money::HOLD), "the owner's a quarter after it is earned, whatever the term");
-        let at = [&end.to_le_bytes()[..], &id, &0u32.to_le_bytes(), &paid.to_le_bytes(), &held[..]];
-        let pay = hash::hash(hash::Tag::RelayPay, &at);
-        assert_eq!(state.unspent(&pay, 0), Some((paid, held)), "out of the pool when earned");
-        assert_eq!(state.relay(&pay, 0), None, "and no part of the bond");
-        assert_eq!(state.relay_pool(), end * share - paid, "the rest stays");
-        let left = until - state.height();
+        taken(&mut state, vec![]);
+        assert_eq!(held(&state, at), Some((0, 0, true)));
+        // The other's term ends in the same block, and its owner did not leave: it is returned only if it holds less than
+        // the bond in force by then.
+        let short = state.bond() > money::BOND;
+        assert!(held(&state, open_at).is_some_and(|(.., returning)| returning == short));
+        let mut value: Vec<u64> = state.relays.returned.iter().map(|ret| ret.value).collect();
+        value.sort_unstable();
+        let all = if short { vec![money::BOND, money::BOND + paid] } else { vec![money::BOND + paid] };
+        assert_eq!(value, all, "no pay of the last 13 periods, so all of it");
+        let before = state.clone();
+        let tx = spend(&state, [[9; 64], [10; 64]], 1);
+        let notes = [tx.outputs[0].cm, tx.outputs[1].cm];
+        let mut tree = before.tree().clone();
+        let reward = &before.due().unwrap().notes;
+        for cm in reward.iter().chain(before.relays.returned.iter().map(|ret| &ret.cm)).chain(&notes) {
+            tree.append(*cm).unwrap();
+        }
+        taken(&mut state, vec![tx]);
+        assert_eq!(state.tree().root(), tree.root());
+        assert_eq!(state.relays.returned, []);
+        let left = end + money::HOLD - state.height();
         grow(&mut state, left);
-        assert_eq!(state.relay(&id, 0), None, "its term is out");
+        taken(&mut state, vec![]);
+        assert_eq!(held(&state, at), None, "gone with its second return");
+        assert!(state.relays.returned.is_empty(), "which held nothing");
+        assert_eq!(copies(&state), [Reject::Signature, Reject::Relay, Reject::Signature], "nor once the name is free");
     }
 
     #[test]
     fn a_proved_wrong_takes_the_pay_still_held_back_into_the_pool_once() {
         use coinbase::wrong::{PLACE, ROUTE, Said};
         let relay = keys::Identity::new([9; 32]);
-        let (name, owner) = (keys::node_name(relay.key()), keys::t_address(t_keys(0)));
+        let name = keys::node_name(relay.key());
         let mut state = State::default();
-        grow(&mut state, 50);
-        let until = state.height() + money::TERM;
-        let bond = tx::TOutput { value: money::BOND, t_addr: coinbase::home(&name, until, &owner) };
-        let tx = unshield(&state, 1, vec![bond], 1);
-        next(&mut state, vec![Tx { relay: Some(tx::Relay { bond: 0, name, owner, until, receiver: None }), ..tx }])
-            .unwrap();
+        grow(&mut state, PAID);
+        let posting = posts(unshield(&state, 1, vec![], 1), [9; 32], money::BOND);
+        taken(&mut state, vec![posting]);
         // Paid at the period's end as if it passed every check, and held a quarter.
         let left = state.height().next_multiple_of(money::WEEK) - state.height();
         grow(&mut state, left);
-        state.checks = passed(name, money::BOND);
+        state.relays.checks = passed(name, money::BOND);
         grow(&mut state, 1);
-        let held = state.held_of(&name, state.height());
-        assert!(held > 0);
+        let owed = |state: &State| state.bonds().owed(&name, state.height());
+        let held = owed(&state);
+        assert!(held > 0 && state.bonds().total() == money::BOND + held);
         let at = time(state.height());
-        let said = |hub: u16, time: u64| {
-            let (bond, place, route) = (([1; 64], 0), [2; PLACE], Box::new([4; ROUTE]));
-            let signature = Box::new(relay.notice(&coinbase::wrong::signed(&bond, &place, hub, &route, time), [5; 32]));
-            Said { bond, place, hub, route, time, signature }
+        let said = |route: u8, time: u64| {
+            let (bond, place, route) = ([1; 64], [2; PLACE], Box::new([route; ROUTE]));
+            let signature = Box::new(relay.notice(&coinbase::wrong::signed(&bond, &place, &route, time), [5; 32]));
+            Said { bond, place, route, time, signature }
         };
         let wrong = |taken, time| Wrong { key: Box::new(*relay.key()), said: [said(1, time), said(2, time)], taken };
         let with = |state: &State, wrongs: Vec<Wrong>| {
@@ -1521,12 +1434,12 @@ mod tests {
         assert_eq!(refused(&state, vec![wrong(held - 1, at)]), Reject::Wrong, "taking less than is held");
         assert_eq!(refused(&state, vec![wrong(held, at + chain::FUTURE_LIMIT + 1)]), Reject::Wrong, "dated ahead");
         let mut forged = wrong(held, at);
-        forged.said[1].hub = 3;
+        *forged.said[1].route = [3; ROUTE];
         assert_eq!(refused(&state, vec![forged]), Reject::Wrong, "a notice changed after signing");
         assert_eq!(refused(&state, vec![wrong(held, at), wrong(held, at - 1)]), Reject::Wrong, "one relay twice");
         let (before, pool, b) = (state.clone(), state.relay_pool(), with(&state, vec![wrong(held, at)]));
         let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
-        assert_eq!(state.held_of(&name, state.height()), 0, "taken");
+        assert_eq!((owed(&state), state.bonds().total()), (0, money::BOND), "taken, and the bond left whole");
         assert_eq!(state.relay_pool(), pool + money::relay_share(b.header.height) + held, "back into the pool");
         assert!(state.wronged(&name, at));
         assert_eq!(refused(&state, vec![wrong(0, at)]), Reject::Wrong, "once each");
@@ -1537,396 +1450,9 @@ mod tests {
     }
 
     #[test]
-    fn relay_design_3_the_hub_opens_each_channel_out_of_the_bond() {
-        let mut state = State::default();
-        grow(&mut state, 50);
-        let (name, owner, receiver) = ([9; 32], keys::t_address(t_keys(0)), keys::t_address(t_keys(1)));
-        let until = state.height() + money::TERM;
-        let home = coinbase::home(&name, until, &owner);
-        let relay = tx::Relay { bond: 0, name, owner, until, receiver: None };
-        let tx = unshield(&state, 1, vec![tx::TOutput { value: money::BOND, t_addr: home }], 1);
-        let tx = Tx { relay: Some(relay), ..tx };
-        let bond = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        let tx = unshield(&state, 3, vec![tx::TOutput { value: 500, t_addr: home }], 1);
-        let gift = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        assert_eq!(state.relay(&gift.0, 0), Some((name, 500)), "what comes to the bond's address is the bond's");
-        let split = |state: &State, back: Vec<tx::TOutput>| {
-            let channel = tx::TOutput { value: money::BOND / 2, t_addr: keys::t_shared(&owner, &receiver, until) };
-            let mut tx = pay(state, &[bond, gift], std::iter::once(channel).chain(back).collect(), 1);
-            for input in &mut tx.t_inputs {
-                let receiver = keys::relay_receiver(&name);
-                input.shared = Some(tx::Shared { height: until, receiver, second: None });
-            }
-            tx.relay = Some(tx::Relay { receiver: Some(receiver), ..relay });
-            sign(&mut tx, t_keys(0));
-            tx
-        };
-        let rest = money::BOND / 2 + 500 - 1;
-        let refused = |back| next(&mut state.clone(), vec![split(&state, back)]).unwrap_err();
-        let out = |value, t_addr| tx::TOutput { value, t_addr };
-        assert_eq!(refused(vec![out(rest, owner)]), Reject::Relay, "taken out of the bond");
-        assert_eq!(refused(vec![out(rest - 1, home), out(1, owner)]), Reject::Relay, "a coin taken out");
-        let tx = split(&state, vec![out(rest, home)]);
-        let id = tx.id();
-        next(&mut state, vec![tx]).unwrap();
-        assert_eq!(state.relay(&id, 0), Some((name, money::BOND / 2)), "the channel");
-        assert_eq!(state.relay(&id, 1), Some((name, rest)), "the bond, less the fee");
-        assert_eq!(state.relays().count(), 1, "one relay");
-    }
-
-    #[test]
-    fn a_bond_is_raised_in_place_and_renewed_into_a_new_term_and_never_freed_before_its_end() {
-        let mut state = State::default();
-        grow(&mut state, 50);
-        let (name, owner) = ([6; 32], keys::t_address(t_keys(0)));
-        let until = state.height() + money::TERM;
-        let home = coinbase::home(&name, until, &owner);
-        let relay = tx::Relay { bond: 0, name, owner, until, receiver: None };
-        let tx = unshield(&state, 1, vec![tx::TOutput { value: money::BOND, t_addr: home }], 1);
-        let tx = Tx { relay: Some(relay), ..tx };
-        let bond = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        let posted = state.height();
-        assert_eq!(
-            state.relays_since().collect::<Vec<_>>(),
-            [(name, posted)],
-            "registered since the block it was posted"
-        );
-        let tx = unshield(&state, 3, vec![tx::TOutput { value: 5, t_addr: keys::t_address(t_keys(0)) }], 1);
-        let more = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        // The owner spends the bond alone before its term, as a split does.
-        let spend = |state: &State, inputs: &[(Digest, u32)], outs: Vec<tx::TOutput>, relay: Option<tx::Relay>| {
-            let mut tx = pay(state, inputs, outs, 1);
-            let receiver = keys::relay_receiver(&name);
-            tx.t_inputs[0].shared = Some(tx::Shared { height: until, receiver, second: None });
-            tx.relay = relay;
-            sign(&mut tx, t_keys(0));
-            tx
-        };
-        let out = |value, t_addr| tx::TOutput { value, t_addr };
-        let refused = |state: &State, tx| next(&mut state.clone(), vec![tx]).unwrap_err();
-        assert_eq!(
-            refused(&state, spend(&state, &[bond], vec![out(money::BOND - 1, owner)], None)),
-            Reject::Relay,
-            "freed"
-        );
-        let mut as_fee = spend(&state, &[bond], vec![out(money::BOND / 2, home)], None);
-        as_fee.fee = money::BOND / 2 + 4;
-        sign(&mut as_fee, t_keys(0));
-        assert_eq!(refused(&state, as_fee), Reject::Relay, "freed as fee to a miner (audit #84)");
-        // Raised in place: more at the same address, the same term, its weight kept.
-        let raised = spend(&state, &[bond, more], vec![out(money::BOND + 4, home)], None);
-        let bond = (raised.id(), 0);
-        next(&mut state, vec![raised]).unwrap();
-        assert_eq!(state.relay(&bond.0, 0), Some((name, money::BOND + 4)), "raised");
-        assert_eq!(state.relays[&bond].3, money::TERM, "the term chosen when it was posted");
-        // Renewed: into a new bond whose term ends a year on, weighing 2 from its first block.
-        let later = state.height() + 2 * money::TERM;
-        let new = coinbase::home(&name, later, &owner);
-        let renew = |until, to| Some(tx::Relay { until, ..relay }).map(|r| (r, to));
-        let (r, to) = renew(until - 1, coinbase::home(&name, until - 1, &owner)).unwrap();
-        assert_eq!(
-            refused(&state, spend(&state, &[bond], vec![out(money::BOND + 3, to)], Some(r))),
-            Reject::Relay,
-            "sooner"
-        );
-        let other = tx::Relay { owner: keys::t_address(t_keys(1)), until: later, ..relay };
-        let elsewhere = coinbase::home(&name, later, &other.owner);
-        let tx = spend(&state, &[bond], vec![out(money::BOND + 3, elsewhere)], Some(other));
-        assert_eq!(refused(&state, tx), Reject::Relay, "to another owner");
-        let (r, to) = renew(later, new).unwrap();
-        let tx = spend(&state, &[bond], vec![out(money::BOND + 3, to)], Some(r));
-        let renewed = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        assert_eq!(state.relay(&renewed.0, 0), Some((name, money::BOND + 3)), "the relay stands without a gap");
-        let term = state.relays[&renewed].3;
-        assert!(term >= 2 * money::TERM - 1 && coinbase::weight(term) == 2_000, "a year's weight");
-        assert_eq!(
-            state.relays_since().collect::<Vec<_>>(),
-            [(name, posted)],
-            "a renewal keeps the name's first height"
-        );
-    }
-
-    #[test]
-    fn relay_design_1_3_a_whole_bond_stays_a_relay_through_its_splits() {
-        let mut state = State::default();
-        grow(&mut state, 50);
-        let (name, owner, receiver) = ([8; 32], keys::t_address(t_keys(0)), keys::t_address(t_keys(1)));
-        let until = state.height() + money::TERM + 2;
-        let bond = tx::Relay { bond: 0, name, owner, until, receiver: None };
-        let home = coinbase::home(&name, until, &owner);
-        let post = |state: &State, relay: tx::Relay, value, t_addr| Tx {
-            relay: Some(relay),
-            ..unshield(state, 1, vec![tx::TOutput { value, t_addr }], 1)
-        };
-        let half = post(&state, bond, money::BOND / 2, home);
-        assert_eq!(next(&mut state.clone(), vec![half]), Err(Reject::Relay), "half a bond");
-        let channel = tx::Relay { receiver: Some(receiver), ..bond };
-        let alone = post(&state, channel, money::BOND, keys::t_shared(&owner, &receiver, until));
-        assert_eq!(next(&mut state.clone(), vec![alone]), Err(Reject::Relay), "a channel out of no bond");
-        let tx = post(&state, bond, money::BOND, home);
-        let mut from = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        // A split puts `opened` in a channel and leaves the rest at the bond's address, less a fee of one.
-        let split = |state: &State, from: (Digest, u32), opened: u64| {
-            let left = state.relay(&from.0, from.1).unwrap().1 - opened - 1;
-            let out = |value, t_addr| tx::TOutput { value, t_addr };
-            let outputs = vec![out(opened, keys::t_shared(&owner, &receiver, until)), out(left, home)];
-            let mut tx = pay(state, &[from], outputs, 1);
-            for input in &mut tx.t_inputs {
-                let receiver = keys::relay_receiver(&name);
-                input.shared = Some(tx::Shared { height: until, receiver, second: None });
-            }
-            tx.relay = Some(channel);
-            sign(&mut tx, t_keys(0));
-            tx
-        };
-        // Each split pays its fee out of the bond, which then holds less than a whole bond: still the relay.
-        for _ in 0..2 {
-            let tx = split(&state, from, money::BOND / 40);
-            from = (tx.id(), 1);
-            next(&mut state, vec![tx]).unwrap();
-            assert_eq!(state.relays().count(), 1, "a split with its fee keeps the relay");
-        }
-        // Audit #149 as the owner decided it (release 9): what the relay's own channels hold counts with its bond's
-        // address while they are open, so a relay with nearly all its bond in channels stays registered and is paid
-        // on the whole.
-        let (held, kept) = (state.relay(&from.0, from.1).unwrap().1, coinbase::kept(state.relays[&from].4));
-        assert_eq!(kept, money::BOND / 2, "what it had to post is kept through its splits");
-        let tx = split(&state, from, held - 2);
-        let channel = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        let counted = money::BOND - 3;
-        let counts = |state: &State| state.registered().iter().map(|(_, counted)| *counted).collect::<Vec<_>>();
-        assert_eq!(counts(&state), [counted], "one coin at its address, the rest in its channels, less three fees");
-        into_next(&mut state, name);
-        grow(&mut state, money::WEEK - 1);
-        let whole = money::YIELD * coinbase::weight(state.relays[&channel].3) * counted / 1_000_000_000;
-        assert_eq!(state.held_of(&name, state.height()), whole, "paid on the whole");
-        // Its channel to its own second key closed, those coins count no more from that block: the coin at its
-        // bond's address and the two small channels are under half.
-        let close = closed(&state, channel, until, vec![tx::TOutput { value: held - 3, t_addr: owner }]);
-        next(&mut state, vec![close]).unwrap();
-        assert_eq!(state.relays().count(), 0, "closed to itself, it is no relay");
-    }
-
-    #[test]
-    fn a_channel_a_payer_opens_to_a_relay_is_no_part_of_its_bond() {
-        let mut state = State::default();
-        grow(&mut state, 50);
-        let (name, owner, payer) = ([7; 32], keys::t_address(t_keys(0)), keys::t_address(t_keys(1)));
-        let until = state.height() + money::TERM;
-        let (outs, relay) = bond_of(name, until, money::BOND);
-        let tx = Tx { relay, ..unshield(&state, 1, outs, 1) };
-        next(&mut state, vec![tx]).unwrap();
-        // A payer's channel to the relay, and coins paid to the address a channel of the relay's own would have.
-        let out = |t_addr| tx::TOutput { value: money::BOND, t_addr };
-        let outs = vec![out(keys::t_shared(&payer, &owner, until)), out(keys::t_shared(&owner, &payer, until))];
-        let tx = unshield(&state, 3, outs, 1);
-        let id = tx.id();
-        next(&mut state, vec![tx]).unwrap();
-        assert_eq!((state.relay(&id, 0), state.relay(&id, 1)), (None, None));
-        assert_eq!(state.registered().iter().map(|(_, counted)| *counted).collect::<Vec<_>>(), [money::BOND]);
-    }
-
-    #[test]
-    fn a_bond_raised_for_a_periods_last_block_earns_on_the_half_held_through_it() {
-        let mut state = State::default();
-        grow(&mut state, 50);
-        let (name, owner, receiver) = ([6; 32], keys::t_address(t_keys(0)), keys::t_address(t_keys(1)));
-        let until = state.height() + money::TERM;
-        let (home, out) = (coinbase::home(&name, until, &owner), |value, t_addr| tx::TOutput { value, t_addr });
-        let (outs, relay) = bond_of(name, until, money::BOND);
-        let tx = Tx { relay, ..unshield(&state, 1, outs, 1) };
-        let bond = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        // Half taken out through a channel to its own second key, split off and closed at once.
-        let opened = out(money::BOND / 2 - 2, keys::t_shared(&owner, &receiver, until));
-        let mut split = pay(&state, &[bond], vec![opened, out(money::BOND / 2 + 1, home)], 1);
-        let shared = tx::Shared { height: until, receiver: keys::relay_receiver(&name), second: None };
-        (split.t_inputs[0].shared, split.relay) =
-            (Some(shared), Some(tx::Relay { receiver: Some(receiver), ..relay.unwrap() }));
-        sign(&mut split, t_keys(0));
-        let channel = (split.id(), 0);
-        next(&mut state, vec![split]).unwrap();
-        let close = closed(&state, channel, until, vec![out(money::BOND / 2 - 3, owner)]);
-        next(&mut state, vec![close]).unwrap();
-        let half = money::BOND / 2 + 1;
-        let counts = |state: &State| state.registered().iter().map(|(_, counted)| *counted).collect::<Vec<_>>();
-        assert_eq!(counts(&state), [half], "half held, and still the relay");
-        let coin = unshield(&state, 3, vec![pays(money::BOND / 2 + 1, 0)], 1);
-        let coin = (coin.id(), next(&mut state, vec![coin]).map(|()| 0).unwrap());
-        into_next(&mut state, name);
-        // The other half brought back for the period's last block.
-        let end = state.height().next_multiple_of(money::WEEK);
-        let left = end - 1 - state.height();
-        grow(&mut state, left);
-        let raised = pay(&state, &[coin], vec![out(money::BOND / 2, home)], 1);
-        next(&mut state, vec![raised]).unwrap();
-        assert_eq!(counts(&state), [half + money::BOND / 2], "as the period's last block comes");
-        grow(&mut state, 1);
-        assert_eq!(state.held_of(&name, state.height()), money::YIELD * half / 1_000_000, "paid on the half");
-    }
-
-    /// The bond of the relay `[5; 32]` at address 0 to `until`, with a coin that came to its address, a channel split
-    /// off it and another owner's relay `[3; 32]`, some blocks on and the bond in force moved since it was posted.
-    /// Returns the bond's two coins at its address, what they hold together, and `until`.
-    fn rekeyable() -> (State, [(Digest, u32); 2], u64, u64) {
-        let mut state = State::default();
-        grow(&mut state, 50);
-        let (name, owner, receiver) = ([5; 32], keys::t_address(t_keys(0)), keys::t_address(t_keys(1)));
-        let until = state.height() + money::TERM;
-        let home = coinbase::home(&name, until, &owner);
-        let post = |state: &State, nf, relay: tx::Relay| {
-            let to = coinbase::home(&relay.name, relay.until, &relay.owner);
-            Tx { relay: Some(relay), ..unshield(state, nf, vec![tx::TOutput { value: money::BOND, t_addr: to }], 1) }
-        };
-        let tx = post(&state, 1, tx::Relay { bond: 0, name, owner, until, receiver: None });
-        let bond = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        let tx = unshield(&state, 3, vec![tx::TOutput { value: 500, t_addr: home }], 1);
-        let gift = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        let other = tx::Relay { bond: 0, name: [3; 32], owner: receiver, until: until + 10, receiver: None };
-        let other = post(&state, 5, other);
-        next(&mut state, vec![other]).unwrap();
-        let channel = tx::TOutput { value: 1_000, t_addr: keys::t_shared(&owner, &receiver, until) };
-        let rest = tx::TOutput { value: money::BOND - 1_001, t_addr: home };
-        let relay = Some(tx::Relay { bond: 0, name, owner, until, receiver: Some(receiver) });
-        let tx = rekeyed(&state, &[bond], (name, until), vec![channel, rest], relay, t_keys(0));
-        let bond = (tx.id(), 1);
-        next(&mut state, vec![tx]).unwrap();
-        grow(&mut state, 5);
-        state.bond = 2 * money::BOND;
-        (state, [bond, gift], money::BOND - 1_001 + 500, until)
-    }
-
-    /// A spend of the bond coins `from` of the relay `old` to the term's end `until` by the key `keys`, before its
-    /// term, as a split, a renewal or a rekey is, into `outs` for `relay`.
-    fn rekeyed(
-        state: &State,
-        from: &[(Digest, u32)],
-        (old, until): ([u8; 32], u64),
-        outs: Vec<tx::TOutput>,
-        relay: Option<tx::Relay>,
-        keys: &keys::Spend,
-    ) -> Tx {
-        let mut tx = pay(state, from, outs, 1);
-        for input in &mut tx.t_inputs {
-            input.shared = Some(tx::Shared { height: until, receiver: keys::relay_receiver(&old), second: None });
-        }
-        tx.relay = relay;
-        sign(&mut tx, keys);
-        tx
-    }
-
-    /// A bond of `value` for the relay `name` to `until` under address 0, and its registration.
-    #[test]
-    fn audit_171_a_coin_come_home_to_two_bonds_carries_the_stricter_on_every_node() {
-        let mut state = State::default();
-        grow(&mut state, 50);
-        let (name, until) = ([4; 32], state.height() + money::TERM + 10);
-        let (outs, relay) = bond_of(name, until, money::BOND);
-        let longer = until - state.height();
-        let bond = Tx { relay, ..unshield(&state, 1, outs, 1) };
-        next(&mut state, vec![bond]).unwrap();
-        grow(&mut state, 5);
-        // A second whole bond for the same name and term's end, posted later: its term is shorter.
-        let (outs, relay) = bond_of(name, until, money::BOND);
-        let bond = Tx { relay, ..unshield(&state, 3, outs, 1) };
-        next(&mut state, vec![bond]).unwrap();
-        let home = coinbase::home(&name, until, &keys::t_address(t_keys(0)));
-        for nullifier in [5, 7, 9, 11] {
-            let coin = unshield(&state, nullifier, vec![tx::TOutput { value: 1, t_addr: home }], 1);
-            let at = (coin.id(), 0);
-            next(&mut state, vec![coin]).unwrap();
-            assert_eq!(state.relays[&at].3, longer, "the longer term, whichever its table gave first");
-        }
-    }
-
-    fn bond_of(name: [u8; 32], until: u64, value: u64) -> (Vec<tx::TOutput>, Option<tx::Relay>) {
-        let owner = keys::t_address(t_keys(0));
-        let out = tx::TOutput { value, t_addr: coinbase::home(&name, until, &owner) };
-        (vec![out], Some(tx::Relay { bond: 0, name, owner, until, receiver: None }))
-    }
-
-    #[test]
-    fn relay_design_h3_a_rekey_is_the_owner_s_alone_and_takes_the_whole_bond_on() {
-        let (state, both, all, until) = rekeyable();
-        let (old, owner) = (([5; 32], until), keys::t_address(t_keys(0)));
-        let refused = |tx| next(&mut state.clone(), vec![tx]).unwrap_err();
-        let (outs, relay) = bond_of([4; 32], until, all - 1);
-        let tx = rekeyed(&state, &both, old, outs, relay, t_keys(1));
-        assert_eq!(refused(tx), Reject::Signature, "anyone but the owner, the relay's own key among them");
-        let (outs, relay) = bond_of([4; 32], until, money::BOND - 1_002);
-        let tx = rekeyed(&state, &both[..1], old, outs, relay, t_keys(0));
-        assert_eq!(refused(tx), Reject::Relay, "a coin left at the old name's address keeps it a relay");
-        let (mut outs, relay) = bond_of([4; 32], until, all - 2);
-        outs.push(tx::TOutput { value: 1, t_addr: coinbase::home(&old.0, until, &owner) });
-        assert_eq!(refused(rekeyed(&state, &both, old, outs, relay, t_keys(0))), Reject::Relay, "nor one paid back");
-        let (mut outs, relay) = bond_of([4; 32], until, all - 2);
-        outs.push(tx::TOutput { value: 1, t_addr: owner });
-        assert_eq!(refused(rekeyed(&state, &both, old, outs, relay, t_keys(0))), Reject::Relay, "a coin taken out");
-        let (outs, relay) = bond_of([4; 32], until - 1, all - 1);
-        assert_eq!(refused(rekeyed(&state, &both, old, outs, relay, t_keys(0))), Reject::Relay, "sooner");
-        let (outs, relay) = bond_of([3; 32], until, all - 1);
-        let tx = rekeyed(&state, &both, old, outs, relay, t_keys(0));
-        assert_eq!(refused(tx), Reject::Relay, "to a name another owner holds");
-    }
-
-    #[test]
-    fn relay_design_h3_the_owner_rekeys_or_revokes_a_relay_from_the_next_block() {
-        let (mut state, both, all, until) = rekeyable();
-        let (name, owner, new) = ([5; 32], keys::t_address(t_keys(0)), [4; 32]);
-        // From the next block the old name is no relay, its channel no part of one, and a coin paid to its address in
-        // the same block not its bond; the new name keeps what the bond had to post, and its term starts again.
-        let (outs, relay) = bond_of(new, until, all - 1);
-        let tx = rekeyed(&state, &both, (name, until), outs, relay, t_keys(0));
-        let (at, height, before) = ((tx.id(), 0), state.height(), state.clone());
-        let late = unshield(&state, 7, vec![tx::TOutput { value: 9, t_addr: coinbase::home(&name, until, &owner) }], 1);
-        let late_id = late.id();
-        let b = block(&state, vec![tx, late]);
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
-        assert_eq!(state.relays().map(|(_, name)| name).collect::<Vec<_>>(), [[3; 32], new]);
-        assert!(!state.relays.values().any(|r| r.0 == name), "the old name and its channel are gone");
-        assert_eq!(state.relay(&late_id, 0), None);
-        assert_eq!((state.relays[&at].3, state.relays[&at].4), (until - height, money::BOND));
-        let since = state.relays_since().find(|(relay, _)| *relay == new).map(|(_, since)| since);
-        assert_eq!(since, Some(state.height()), "a new name is registered from the rekey, a new place on the ring");
-        assert!(State::decode(&state.encode()) == Some(state.clone()));
-        let mut undone = state.clone();
-        undone.undo(Undo::decode(&undo.encode()).unwrap());
-        assert!(undone == before);
-        // Revoked: moved to a name no lasting key hashes to, so no node signs for it; its coins stay a bond to the
-        // term's end.
-        let dead = coinbase::revoked(&at);
-        let (outs, relay) = bond_of(dead, until, all - 2);
-        let tx = rekeyed(&state, &[at], (new, until), outs, relay, t_keys(0));
-        let at = (tx.id(), 0);
-        next(&mut state, vec![tx]).unwrap();
-        assert!(state.relays().count() == 2 && state.relays().any(|(_, of)| of == dead) && dead != new);
-        assert_eq!(state.unspent(&at.0, 0), Some((all - 2, coinbase::home(&dead, until, &owner))));
-        let freed =
-            rekeyed(&state, &[at], (dead, until), vec![tx::TOutput { value: all - 3, t_addr: owner }], None, t_keys(0));
-        assert_eq!(next(&mut state.clone(), vec![freed]), Err(Reject::Relay), "not freed before its term");
-        // And the owner moves it again, to a real name.
-        let (outs, relay) = bond_of([2; 32], until, all - 3);
-        let tx = rekeyed(&state, &[at], (dead, until), outs, relay, t_keys(0));
-        next(&mut state, vec![tx]).unwrap();
-        assert_eq!(state.relays().map(|(_, name)| name).collect::<Vec<_>>(), [[2; 32], [3; 32]]);
-        let left = until - state.height();
-        grow(&mut state, left);
-        assert_eq!(state.relays().map(|(_, name)| name).collect::<Vec<_>>(), [[3; 32]], "its term is out");
-    }
-
-    #[test]
     fn a_block_goes_over_the_wire_and_back() {
         let mut state = State::default();
-        grow(&mut state, 2);
+        grow(&mut state, PAID);
         let b = block(&state, vec![spend(&state, [[1; 64], [2; 64]], 0)]);
         let bytes = b.encode();
         let back = Block::decode(&bytes).unwrap();
@@ -1939,12 +1465,12 @@ mod tests {
     #[test]
     fn unshielding_cannot_take_more_than_the_pool_holds() {
         let mut state = State::default();
-        grow(&mut state, 2);
+        grow(&mut state, PAID);
         let all = state.pool();
         assert_eq!(next(&mut state.clone(), vec![unshield(&state, 1, vec![pays(all, 0)], 1)]), Err(Reject::Pool));
         let most = unshield(&state, 1, vec![pays(all - 1, 0)], 1);
         next(&mut state, vec![most]).unwrap();
-        assert_eq!((open(&state), state.pool()), (all - 1, subsidy(3) + 1));
+        assert_eq!((open(&state), inside(&state)), (all - 1, mined(&state) - (all - 1)));
     }
 
     #[test]
@@ -1952,7 +1478,7 @@ mod tests {
         let mut state = State::default();
         grow(&mut state, 3);
         assert_eq!(state.height(), 3);
-        assert_eq!(state.pool(), subsidy(1) + subsidy(2));
+        assert_eq!(inside(&state), subsidy(1) + subsidy(2));
     }
 
     #[test]
@@ -2008,10 +1534,13 @@ mod tests {
     #[test]
     fn nullifiers_are_spent_once() {
         let mut state = State::default();
-        grow(&mut state, 2);
+        grow(&mut state, PAID);
         let tx = spend(&state, [[1; 64], [2; 64]], 10);
+        // The same block without it: where rewards mature soon, one joins the tree here.
+        let mut beside = state.clone();
+        next(&mut beside, vec![]).unwrap();
         next(&mut state, vec![tx]).unwrap();
-        assert_eq!(state.tree().size(), 2);
+        assert_eq!(state.tree().size(), beside.tree().size() + 2);
         let again = spend(&state, [[2; 64], [3; 64]], 10);
         assert_eq!(next(&mut state, vec![again]), Err(Reject::Spent));
         let (a, b) = (spend(&state, [[4; 64], [5; 64]], 1), spend(&state, [[5; 64], [6; 64]], 1));
@@ -2021,7 +1550,7 @@ mod tests {
     #[test]
     fn transaction_rules() {
         let mut state = State::default();
-        grow(&mut state, 2);
+        grow(&mut state, PAID);
         let mut old_anchor = spend(&state, [[1; 64], [2; 64]], 1);
         old_anchor.anchor = [7; 64];
         assert_eq!(next(&mut state, vec![old_anchor]), Err(Reject::Anchor));
@@ -2043,50 +1572,151 @@ mod tests {
         tx
     }
 
+    /// Why the next block on `state` with `tx` alone is refused, if it is.
+    fn refusal(state: &State, tx: Tx) -> Option<Reject> {
+        next(&mut state.clone(), vec![tx]).err()
+    }
+
+    fn copy(tx: &Tx) -> Tx {
+        Tx::decode(&tx.encode()).unwrap()
+    }
+
+    /// Only with the test network's openings: the list is empty elsewhere.
     #[test]
-    fn a_pool_a_period_each_with_its_tree_and_balance() {
-        let (mut state, period) = (State::default(), money::PERIOD);
-        grow(&mut state, period);
-        let first: u64 = (0..period).map(subsidy).sum();
+    fn a_pool_opens_beside_the_first_and_seals_it_and_its_notes_move_out_at_the_frozen_root() {
+        let Some(&(opens, sealed)) = money::OPENINGS.first() else { return };
+        let mut state = State::default();
+        // From a pool in the open: a payment of 3 with a fee of 1.
+        let paying = |state: &State, pool, nf| {
+            let mut tx = moving(state, pool, nf, 0, 1);
+            (tx.moves, tx.t_outputs) = (vec![], vec![pays(3, 0)]);
+            tx
+        };
+        grow(&mut state, opens - 1);
+        let within = |state: &State| moving(state, money::pool_at(state.height()), 1, 5, 1);
+        assert_eq!(refusal(&state, within(&state)), Some(Reject::Move), "no moves with one pool");
+        taken(&mut state, vec![]);
+        let (first, size) = (state.pools()[0], state.tree_of(0).unwrap().size());
         assert_eq!(state.pools(), [first]);
-        let before = state.clone();
-        let b = block(&state, vec![]);
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
-        assert_eq!(state.pools(), [first, subsidy(period)], "a new pool, its first reward in it");
-        assert!(State::decode(&state.encode()).is_some_and(|read| read == state), "saved with every pool");
-        state.undo(undo);
-        assert!(state == before, "a block that began a pool is taken off whole");
-        grow(&mut state, 1);
-        // The pool before still pays and is paid in the open; its anchor is its root now.
-        let mut paid = moving(&state, 0, 1, 5, 1);
-        (paid.moves, paid.t_outputs) = (vec![], vec![pays(3, 0)]);
-        next(&mut state, vec![paid]).unwrap();
-        grow(&mut state, period);
-        // Two periods on, pool 0 is old: only moves and the fee leave it, though notes still come to it.
-        let mut out = moving(&state, 0, 3, 5, 1);
-        out.t_outputs = vec![pays(3, 0)];
-        assert_eq!(next(&mut state.clone(), vec![out]), Err(Reject::Aged));
-        let mut wrong = moving(&state, 0, 3, 5, 1);
+        taken(&mut state, vec![]);
+        // What matures goes to the newest pool, value and commitment, not the one it was mined in.
+        assert_eq!(state.pools(), [first, subsidy(opens - money::MATURITY)]);
+        assert_eq!((state.tree_of(0).unwrap().size(), state.tree_of(1).unwrap().size()), (size, 1));
+        assert_eq!(refusal(&state, within(&state)), Some(Reject::Move), "none within the newest pool");
+        // Both pay, each into its own tree, and notes of the first move to the second.
+        let (one, two, three) = (paying(&state, 0, 1), paying(&state, 1, 3), moving(&state, 0, 5, 7, 1));
+        taken(&mut state, vec![one, two, three]);
+        assert_eq!((state.pools()[0], state.tree_of(0).unwrap().size()), (first - 4 - 8, size + 4));
+        assert_eq!(state.tree_of(1).unwrap().size(), 2 + 2 + 1, "two rewards, a payment's notes and the move's");
+
+        let left = sealed - 1 - state.height();
+        grow(&mut state, left);
+        let (late, early) = (paying(&state, 0, 7), moving(&state, 0, 9, 5, 1));
+        taken(&mut state, vec![copy(&late)]);
+        assert_eq!(state.height(), sealed);
+        assert_eq!(refusal(&state, paying(&state, 0, 11)), Some(Reject::Aged), "sealed, it takes no payment");
+        assert_eq!(refusal(&state, spend_of(&state, 0, 11)), Some(Reject::Aged), "nor one between notes");
+        let mut open = moving(&state, 0, 11, 5, 1);
+        open.t_outputs = vec![pays(3, 0)];
+        assert_eq!(refusal(&state, open), Some(Reject::Aged), "nor a move that pays in the open");
+        assert_eq!(refusal(&state, early), Some(Reject::Anchor), "the root of a block before is not the frozen one");
+        let mut wrong = moving(&state, 0, 11, 5, 1);
         wrong.moves[0].value = 6;
-        assert_eq!(next(&mut state.clone(), vec![wrong]), Err(Reject::Move), "a move opens to its value");
-        let here = money::pool_at(state.height());
-        let within = moving(&state, here, 5, 1, 1);
-        assert_eq!(next(&mut state.clone(), vec![within]), Err(Reject::Move), "no move within the newest pool");
+        assert_eq!(refusal(&state, wrong), Some(Reject::Move), "a move opens to its value");
         let held = state.pools()[0];
-        let greedy = moving(&state, 0, 3, held, 1);
-        assert_eq!(next(&mut state.clone(), vec![greedy]), Err(Reject::Pool), "no pool goes below zero");
-        let newest = state.pools()[2];
-        let out = moving(&state, 0, 3, held - 1, 1);
-        next(&mut state, vec![out]).unwrap();
-        let reward = subsidy(state.height() - 1) + 1;
-        assert_eq!((state.pools()[0], state.pools()[2]), (0, newest + held - 1 + reward));
-        assert_eq!(state.tree_of(2).unwrap().size(), 1, "the moved note in the newest tree");
+        assert_eq!(refusal(&state, moving(&state, 0, 11, held, 1)), Some(Reject::Pool), "no pool goes below zero");
+        let (frozen, second) = (state.tree_of(0).unwrap().clone(), moving(&state, 0, 13, held - 11, 1));
+        let first = moving(&state, 0, 11, 9, 1);
+        taken(&mut state, vec![first]);
+        assert!(state.tree_of(0) == Some(&frozen), "its outputs are in no tree");
+        taken(&mut state, vec![second]);
+        assert!(state.pools()[0] == 0 && state.tree_of(0) == Some(&frozen), "every move out names one root");
+    }
+
+    /// A payment from `pool` to notes of that pool.
+    fn spend_of(state: &State, pool: u32, nf: u8) -> Tx {
+        Tx { moves: vec![], ..moving(state, pool, nf, 0, 1) }
+    }
+
+    /// Only with the test network's stop, which ends where the next pool opens and seals the one before at once.
+    #[test]
+    fn in_a_stop_nothing_shielded_is_taken_and_the_rest_goes_on() {
+        let Some(&(from, until)) = money::STOPS.first() else { return };
+        assert_eq!(money::OPENINGS[1], (until, until));
+        let (mut state, coin) = funded();
+        let left = from - 1 - state.height();
+        grow(&mut state, left);
+        let last = spend(&state, [[1; 64], [9; 64]], 1);
+        taken(&mut state, vec![last]);
+        let refused = |state: &State| {
+            let shields = {
+                let mut tx = pay(state, &[(coin, 0)], vec![], 1);
+                let notes = spend(state, [[21; 64], [22; 64]], 1);
+                (tx.nullifiers, tx.outputs, tx.proof) = (notes.nullifiers, notes.outputs, notes.proof);
+                tx
+            };
+            let posting = posts(unshield(state, 25, vec![], 1), [7; 32], state.bond());
+            let all = [spend(state, [[23; 64], [24; 64]], 1), moving(state, 0, 23, 5, 1), shields, posting];
+            all.map(|tx| refusal(state, tx))
+        };
+        let stopped = || [const { Some(Reject::Stopped) }; 4];
+        assert_eq!(refused(&state), stopped());
+        let open = pay(&state, &[(coin, 0)], vec![pays(90, 0)], 10);
+        taken(&mut state.clone(), vec![open]);
+        while state.height() < until - 1 {
+            taken(&mut state, vec![]);
+        }
+        assert_eq!(refused(&state), stopped());
+        taken(&mut state, vec![]);
+        assert_eq!(refusal(&state, spend_of(&state, 1, 23)), Some(Reject::Aged), "the pool of the stop is sealed");
+        let (move_out, fresh) = (moving(&state, 1, 23, 5, 1), spend(&state, [[27; 64], [28; 64]], 1));
+        assert_eq!(fresh.pool, 2);
+        taken(&mut state, vec![move_out]);
+        taken(&mut state, vec![fresh]);
+    }
+
+    #[test]
+    fn no_more_leaves_in_a_window_than_its_blocks_have_let_out() {
+        let mut state = State::default();
+        grow(&mut state, money::WINDOW);
+        let (held, new) = (state.pool(), subsidy(money::WINDOW));
+        let room = money::room(money::WINDOW, held, new);
+        assert_eq!(state.leaving(new), (0, room, 2 * money::WINDOW));
+        let free = FREE * tx::fee_floor(2, 0);
+        let out = |state: &State, nf, value| unshield(state, nf, vec![pays(value, 0)], free);
+        assert_eq!(refusal(&state, out(&state, 1, room + 1)), Some(Reject::Window));
+        assert_eq!(refusal(&state, unshield(&state, 1, vec![pays(room, 0)], free + 1)), Some(Reject::Window));
+        // Two that fit apart and not together, whichever comes first.
+        let two = |a: u8, b: u8| -> Vec<Tx> {
+            [(a, room / 2 + 1), (b, room / 2)].map(|(nf, value)| out(&state, nf, value)).into()
+        };
+        let mut both = two(1, 3);
+        both[1].t_outputs[0].value += room % 2;
+        assert_eq!(next(&mut state.clone(), both), Err(Reject::Window));
+        let exactly = out(&state, 1, room);
+        taken(&mut state, vec![exactly]);
+        // The next block opens a little more, its own new coins among it; a bond counts, and coins shielded do not.
+        let (left, room, _) = state.leaving(new);
+        let step = room - left;
+        assert!(step >= new && step < held);
+        assert_eq!(refusal(&state, out(&state, 3, step + 1)), Some(Reject::Window));
+        let bond = posts(unshield(&state, 3, vec![pays(step - state.bond() + 1, 0)], 1), [7; 32], state.bond());
+        assert_eq!(refusal(&state, bond), Some(Reject::Window));
+        let within = out(&state, 3, step);
+        taken(&mut state, vec![within]);
+        assert_eq!(state.leaving(new).0, left + step);
+        // The next window begins from what is held then.
+        while state.height() < 2 * money::WINDOW {
+            next(&mut state, vec![]).unwrap();
+        }
+        assert_eq!(state.leaving(new), (0, money::room(2 * money::WINDOW, state.pool(), new), 3 * money::WINDOW));
+        taken(&mut state, vec![]);
     }
 
     #[test]
     fn the_pool_cannot_pay_out_more_than_it_holds() {
         let mut state = State::default();
-        grow(&mut state, 2);
+        grow(&mut state, PAID);
         let forged = spend(&state, [[1; 64], [2; 64]], state.pool() + 1);
         assert_eq!(next(&mut state, vec![forged]), Err(Reject::Pool));
         let honest = spend(&state, [[1; 64], [2; 64]], state.pool());

@@ -707,7 +707,8 @@ impl Chain {
         let height = forks.state().height();
         let at = |height: u64| forks.at(usize::try_from(height).ok()?);
         let recent = (height.saturating_sub(service::RECENT)..height).filter_map(at).collect();
-        let relays: Vec<([u8; 32], u64)> = forks.state().relays_since().collect();
+        let relays: Vec<([u8; 32], u64)> =
+            forks.state().bonds().registered().iter().map(|(_, bond)| (bond.name, bond.since)).collect();
         // A period's ring: the relays registered two whole periods before it, so no name was ground for a place once
         // its seed was known (audit #153). Its seed is the ID of the block 12 before it.
         let ring = |period: u64| {
@@ -744,14 +745,10 @@ fn write(
         };
         let Some((circuit, bytes)) = next else { break };
         meter.send(bytes.len());
-        let sent = {
-            let (seal, stream) = &mut *lock(link);
-            let sent = seal.send(stream, &bytes).is_ok();
-            if !sent {
-                _ = stream.shutdown(Shutdown::Both);
-            }
-            sent
-        };
+        let sent = link.write(&bytes).is_ok();
+        if !sent {
+            link.end();
+        }
         lock(ledger).pop((number, at, circuit), 1);
         if !sent {
             break;

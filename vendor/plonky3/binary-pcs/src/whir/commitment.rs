@@ -7,7 +7,7 @@ use p3_binary_field::TowerLevel;
 use p3_challenger::fs::TranscriptField;
 use p3_challenger::{CanObserve, CanSampleUniformBits, FieldChallenger, GrindingChallenger};
 use p3_commit::Mmcs;
-use p3_field::{ExtensionField, Field};
+use p3_field::{BasedVectorSpace, ExtensionField, Field};
 use p3_multilinear_util::poly::Poly;
 use p3_sumcheck::ring_switch::bits::{BitRingSwitch, BitTensor, SuffixTensors};
 use p3_whir::WhirDomain;
@@ -165,6 +165,55 @@ where
         })
     }
 
+    /// The same commitment, claim `claim` of every opening reading the bits with the lowest `2^low` words at
+    /// zero.
+    #[must_use]
+    pub fn leaving_out(mut self, claim: usize, low: usize) -> Self {
+        self.inner = self.inner.leaving_out(claim, low);
+        self
+    }
+
+    /// The same commitment with its first fold masked (`p3_sumcheck::mask`): the committer fills each row's mask
+    /// with [`Self::mask`].
+    #[must_use]
+    pub fn masking(mut self) -> Self {
+        self.inner = self.inner.masking();
+        self
+    }
+
+    /// The same commitment opened in zero knowledge (`BooleanWhirPcs::hiding`): the committer fills the first
+    /// fold's mask with [`Self::mask`], and [`Self::open_hidden`] masks the rest.
+    ///
+    /// # Errors
+    ///
+    /// The schedule leaves no room for the hidden oracles.
+    pub fn hiding(mut self) -> Result<Self, CommitmentError> {
+        self.inner = self.inner.hiding()?;
+        Ok(self)
+    }
+
+    /// Fill the first fold's mask into the words to be committed: `2 (k + 1)` elements `rho_i` of two
+    /// extension elements each, drawn by `random`, and row `b`'s coefficients from
+    /// [`BooleanWhirPcs::first_mask_at`] the sum of the `rho_i` whose variables `X_(i+1) .. X_k` are all one at
+    /// `b` (eprint 2026/391, Construction 6.4).
+    pub fn mask(&self, words: &mut [u64], mut random: impl FnMut() -> u64) {
+        let (k, at, width) = (
+            self.first_folding(),
+            self.inner.first_mask_at(),
+            2 * <EF as BasedVectorSpace<F>>::DIMENSION,
+        );
+        let rho: Vec<Vec<u64>> = (0..=k)
+            .map(|_| (0..width).map(|_| random()).collect())
+            .collect();
+        for row in 0..1usize << k {
+            for j in 0..width {
+                words[((at + j) << k) + row] = (0..=k)
+                    .filter(|&i| row >> i == (1 << (k - i)) - 1)
+                    .fold(0, |sum, i| sum ^ rho[i][j]);
+            }
+        }
+    }
+
     /// Variables the committed bits have, so `2^n` bits in all.
     #[must_use]
     pub const fn num_variables(&self) -> usize {
@@ -297,6 +346,22 @@ where
         splits: &[Option<&SuffixTensors<EF, F>>],
         challenger: &mut Ch,
     ) -> Result<BooleanWhirDeferredProof<F, EF, MT>, CommitmentError> {
+        self.open_hidden(data, claims, splits, None, challenger)
+    }
+
+    /// As [`Self::open`], with the uniform draws a hidden opening ([`Self::hiding`]) masks its later oracles with.
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::open`].
+    pub fn open_hidden(
+        &self,
+        data: BooleanWhirData<F, EF, MT>,
+        claims: &[WeightedClaim<EF>],
+        splits: &[Option<&SuffixTensors<EF, F>>],
+        random: Option<&mut dyn FnMut() -> EF>,
+        challenger: &mut Ch,
+    ) -> Result<BooleanWhirDeferredProof<F, EF, MT>, CommitmentError> {
         self.check_arity(claims)?;
         let openings = claims
             .iter()
@@ -304,7 +369,7 @@ where
             .collect::<Vec<_>>();
         let (values, proof) = self
             .inner
-            .open_weighted_deferred(data, &openings, splits, challenger)?;
+            .open_hidden_deferred(data, &openings, splits, random, challenger)?;
         if let Some(index) = values
             .iter()
             .zip(claims)
@@ -377,7 +442,7 @@ mod tests {
     use p3_keccak::Keccak256Hash;
     use p3_multilinear_util::point::Point;
     use p3_sumcheck::ring_switch::bits::BitPacking;
-    use p3_whir::WhirConfigError;
+    use p3_whir::{QueryOpenings, WhirConfigError};
     use proptest::prelude::*;
     use rand::rngs::SmallRng;
     use rand::{Rng, RngExt, SeedableRng};
@@ -500,6 +565,308 @@ mod tests {
         &[Kind::Mle, Kind::Quirky, Kind::Region(2)],
         &[Kind::Region(0), Kind::Mle, Kind::Region(1), Kind::Quirky],
     ];
+
+    /// A claim that leaves the low block out is the claim on the words with the block at zero, whatever the
+    /// block holds, and is no proof of the claim on all the words nor of a cut of another size.
+    #[test]
+    fn a_claim_that_leaves_the_low_block_out_does_not_read_it() {
+        const LOW: usize = 5;
+        let mut rng = SmallRng::seed_from_u64(11);
+        let pcs = |low: Option<usize>| {
+            let pcs = keccak64::witness_commitment(N, &CommitmentParams::default(), 2).unwrap();
+            match low {
+                Some(low) => pcs.leaving_out(1, low),
+                None => pcs,
+            }
+        };
+        let mut words: Vec<u64> = (0..1 << (N - 6)).map(|_| rng.next_u64()).collect();
+        let openings: Vec<_> = (0..2)
+            .map(|_| WeightedOpening {
+                high: point(&mut rng, N - 6),
+                low_weights: (0..64).map(|_| rng.random()).collect(),
+            })
+            .collect();
+        let mut zeroed = words.clone();
+        zeroed[..1 << LOW].fill(0);
+        let whole = reference(&words, &openings[0]);
+        let cut = reference(&zeroed, &openings[1]);
+        assert_ne!(cut, reference(&words, &openings[1]));
+
+        for round in 0..2 {
+            let claims = [
+                WeightedClaim {
+                    opening: openings[0].clone(),
+                    value: reference(&words, &openings[0]),
+                },
+                WeightedClaim {
+                    opening: openings[1].clone(),
+                    value: cut,
+                },
+            ];
+            let commitment = pcs(Some(LOW));
+            let mut challenger = sponge();
+            let (root, data) = commitment.commit(words.clone(), &mut challenger).unwrap();
+            let proof = commitment
+                .open(data, &claims, &[], &mut challenger)
+                .unwrap();
+            let verify = |commitment: &WitnessCommitment| {
+                let mut challenger = sponge();
+                commitment.observe(&root, &mut challenger);
+                commitment.verify(&root, &claims, &proof, &mut challenger)
+            };
+            verify(&commitment).unwrap();
+            assert!(verify(&pcs(None)).is_err());
+            assert!(verify(&pcs(Some(LOW + 1))).is_err());
+            assert!(verify(&pcs(Some(LOW - 1))).is_err());
+            // Other words in the block: the cut claim's value stands, the whole one's moves.
+            assert_eq!(round == 0, claims[0].value == whole);
+            for word in &mut words[..1 << LOW] {
+                *word = rng.next_u64();
+            }
+        }
+    }
+
+    /// A masked first fold batches every claim the opening carries under the mask's challenge: two claims,
+    /// one of them cut, prove and verify, and a verifier that does not mask refuses.
+    #[test]
+    fn a_masked_first_fold_batches_several_claims() {
+        const N: usize = 22;
+        const LOW: usize = 14;
+        let mut rng = SmallRng::seed_from_u64(12);
+        let pcs = || {
+            keccak64::witness_commitment(N, &CommitmentParams::default(), 2)
+                .unwrap()
+                .leaving_out(1, LOW)
+        };
+        let commitment = pcs().masking();
+        let mut words: Vec<u64> = (0..1 << (N - 6)).map(|_| rng.next_u64()).collect();
+        commitment.mask(&mut words, || rng.next_u64());
+        let (k, at) = (commitment.first_folding(), commitment.inner.first_mask_at());
+        assert!((at + 10) << k <= 1 << LOW, "the mask lies in the block");
+        let openings: Vec<_> = (0..2)
+            .map(|_| WeightedOpening {
+                high: point(&mut rng, N - 6),
+                low_weights: (0..64).map(|_| rng.random()).collect(),
+            })
+            .collect();
+        let mut zeroed = words.clone();
+        zeroed[..1 << LOW].fill(0);
+        let claims = [
+            WeightedClaim {
+                opening: openings[0].clone(),
+                value: reference(&words, &openings[0]),
+            },
+            WeightedClaim {
+                opening: openings[1].clone(),
+                value: reference(&zeroed, &openings[1]),
+            },
+        ];
+        let mut challenger = sponge();
+        let (root, data) = commitment.commit(words, &mut challenger).unwrap();
+        let proof = commitment
+            .open(data, &claims, &[], &mut challenger)
+            .unwrap();
+        let verify = |commitment: &WitnessCommitment| {
+            let mut challenger = sponge();
+            commitment.observe(&root, &mut challenger);
+            commitment.verify(&root, &claims, &proof, &mut challenger)
+        };
+        verify(&commitment).unwrap();
+        assert!(verify(&pcs()).is_err());
+    }
+
+    /// A hidden opening (eprint 2026/391, parts 6 and 7) of two claims, one of them cut, proves and verifies; a
+    /// changed last word, weight of its mask or out-of-domain answer is refused, and so is the proof by a verifier
+    /// that does not hide.
+    #[test]
+    fn a_hidden_opening_proves_and_verifies() {
+        const N: usize = 22;
+        const LOW: usize = 14;
+        let mut rng = SmallRng::seed_from_u64(13);
+        let pcs = || {
+            keccak64::witness_commitment(N, &CommitmentParams::default(), 2)
+                .unwrap()
+                .leaving_out(1, LOW)
+        };
+        let commitment = pcs().hiding().unwrap();
+        let mut words: Vec<u64> = (0..1 << (N - 6)).map(|_| rng.next_u64()).collect();
+        commitment.mask(&mut words, || rng.next_u64());
+        let openings: Vec<_> = (0..2)
+            .map(|_| WeightedOpening {
+                high: point(&mut rng, N - 6),
+                low_weights: (0..64).map(|_| rng.random()).collect(),
+            })
+            .collect();
+        let mut zeroed = words.clone();
+        zeroed[..1 << LOW].fill(0);
+        let claims = [
+            WeightedClaim {
+                opening: openings[0].clone(),
+                value: reference(&words, &openings[0]),
+            },
+            WeightedClaim {
+                opening: openings[1].clone(),
+                value: reference(&zeroed, &openings[1]),
+            },
+        ];
+        let mut challenger = sponge();
+        let (root, data) = commitment.commit(words, &mut challenger).unwrap();
+        let mut draw = || -> Poly192 { rng.random() };
+        let proof = commitment
+            .open_hidden(data, &claims, &[], Some(&mut draw), &mut challenger)
+            .unwrap();
+        let verify = |commitment: &WitnessCommitment, proof: &OpeningProof| {
+            let mut challenger = sponge();
+            commitment.observe(&root, &mut challenger);
+            commitment.verify(&root, &claims, proof, &mut challenger)
+        };
+        verify(&commitment, &proof).unwrap();
+        assert!(verify(&pcs().masking(), &proof).is_err());
+
+        let mut changed = proof.clone();
+        changed.opening.final_mask.as_mut().unwrap().word[0] += Poly192::ONE;
+        assert!(verify(&commitment, &changed).is_err());
+        let mut changed = proof.clone();
+        changed.opening.final_mask.as_mut().unwrap().sum += Poly192::ONE;
+        assert!(verify(&commitment, &changed).is_err());
+        let mut changed = proof.clone();
+        changed.opening.rounds[0].ood_answers[0] += Poly192::ONE;
+        assert!(verify(&commitment, &changed).is_err());
+        // The mask's own cell, last in one opened leaf of the last oracle.
+        let mut changed = proof.clone();
+        match &mut changed.opening.final_openings {
+            QueryOpenings::Extension(opened) => *opened.rows[0].last_mut().unwrap() += Poly192::ONE,
+            QueryOpenings::Base(_) => panic!("the last oracle's leaves are extension elements"),
+        }
+        assert!(verify(&commitment, &changed).is_err());
+        // Leaves without the mask's cell, as wide as the fold.
+        let mut changed = proof.clone();
+        match &mut changed.opening.final_openings {
+            QueryOpenings::Extension(opened) => opened
+                .rows
+                .iter_mut()
+                .for_each(|row| row.truncate(row.len() - 1)),
+            QueryOpenings::Base(_) => panic!("the last oracle's leaves are extension elements"),
+        }
+        assert!(verify(&commitment, &changed).is_err());
+        // The mask sum of a fold after the first: each round's sumcheck folds its own oracle.
+        let mut changed = proof;
+        *changed
+            .opening
+            .rounds
+            .last_mut()
+            .unwrap()
+            .sumcheck
+            .mask_sum
+            .as_mut()
+            .unwrap() += Poly192::ONE;
+        assert!(verify(&commitment, &changed).is_err());
+    }
+
+    /// The dense word folded at `gamma`, its low bits first.
+    fn folded(word: &[Poly192], gamma: &[Poly192]) -> Vec<Poly192> {
+        let eq = |x: usize| -> Poly192 {
+            (gamma.iter().enumerate())
+                .map(|(j, &g)| if x >> j & 1 == 1 { g } else { Poly192::ONE - g })
+                .product()
+        };
+        (word.chunks(1 << gamma.len()))
+            .map(|group| group.iter().enumerate().map(|(x, &w)| eq(x) * w).sum())
+            .collect()
+    }
+
+    /// The hidden verifier's weights, carried as families and entries through two folds, are the dense weights
+    /// folded at the same challenges; one past the word is refused.
+    #[test]
+    fn hidden_weights_fold_as_the_dense_weights_do() {
+        use p3_whir::pcs::hidden::{Tensor, Weights};
+        let mut rng = SmallRng::seed_from_u64(7);
+        for _ in 0..20 {
+            let (k1, k2, n) = (rng.random_range(1..4), rng.random_range(1..4), 11);
+            let step = 1 << (k1 + k2);
+            let (mut weights, mut dense) = (Weights::default(), vec![Poly192::ZERO; 1 << n]);
+            for _ in 0..4 {
+                let bits = rng.random_range(1..7);
+                let point: Vec<Poly192> = (0..bits).map(|_| rng.random()).collect();
+                let tensor = if rng.random() {
+                    Tensor::Eq(point)
+                } else {
+                    Tensor::Powers(point)
+                };
+                // Lengths not multiples of the folds, so cut groups occur.
+                let len: usize = rng.random_range(1..=1 << bits);
+                let offset = step * rng.random_range(0..(1 << n) / step - len.div_ceil(step));
+                let scale: Poly192 = rng.random();
+                for (x, weight) in tensor.table(len).into_iter().enumerate() {
+                    assert_eq!(weight, tensor.at(x));
+                    dense[offset + x] += scale * weight;
+                }
+                weights.family(tensor, offset, len, scale);
+            }
+            for _ in 0..3 {
+                let (position, weight): (usize, Poly192) =
+                    (rng.random_range(0..1 << n), rng.random());
+                dense[position] += weight;
+                weights.entry(position, weight);
+            }
+            for k in [k1, k2] {
+                let gamma: Vec<Poly192> = (0..k).map(|_| rng.random()).collect();
+                weights.fold(&gamma);
+                dense = folded(&dense, &gamma);
+            }
+            assert_eq!(weights.table(dense.len()), Some(dense.clone()));
+            weights.entry(dense.len(), Poly192::ONE);
+            assert_eq!(weights.table(dense.len()), None);
+        }
+    }
+
+    /// One pad hides one out-of-domain answer: a schedule asking more of a hidden round is refused. A 64-bit challenge
+    /// field asks for more at these levels.
+    #[test]
+    fn a_hidden_round_draws_at_most_one_out_of_domain_sample() {
+        use p3_whir::parameters::{
+            FoldingFactor, ProtocolParameters, SecurityAssumption, WhirConfig,
+        };
+        let mut refused = false;
+        for soundness_type in [
+            SecurityAssumption::UniqueDecoding,
+            SecurityAssumption::JohnsonBound,
+        ] {
+            for (security_level, pow_bits) in [(32, 20), (48, 40), (64, 60), (100, 60)] {
+                let params = ProtocolParameters {
+                    security_level,
+                    pow_bits,
+                    round_log_inv_rates: vec![],
+                    folding_factor: FoldingFactor::ConstantFromSecondRound(4, 4),
+                    soundness_type,
+                    starting_log_inv_rate: 2,
+                };
+                let domain = crate::whir::BinaryWhirDomain::<Poly64>::default();
+                let Ok(config) =
+                    WhirConfig::<Poly64, Poly64, Challenger>::new_with_domain(20, params, &domain)
+                else {
+                    continue;
+                };
+                match config.hiding() {
+                    Ok(config) => assert!(
+                        config
+                            .round_parameters()
+                            .iter()
+                            .all(|round| round.ood_samples <= 1)
+                    ),
+                    Err(WhirConfigError::HiddenSamples { samples, .. }) => {
+                        assert!(samples > 1);
+                        refused = true;
+                    }
+                    Err(_) => {}
+                }
+            }
+        }
+        assert!(
+            refused,
+            "some schedule here asks two samples of a hidden round"
+        );
+    }
 
     #[test]
     fn mixed_claims_on_one_commitment_verify() {

@@ -18,7 +18,6 @@ getrandom = "=0.4.3" # the operating system's randomness, for the link's key exc
 chain = { version = "0.1.0", path = "../chain" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
-keys = { version = "0.1.0", path = "../keys" }
 link = { version = "0.1.0", path = "../link" }
 money = { version = "0.1.0", path = "../money" }
 peer = { version = "0.1.0", path = "../peer" }

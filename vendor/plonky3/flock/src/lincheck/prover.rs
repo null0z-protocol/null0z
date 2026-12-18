@@ -58,9 +58,35 @@ pub fn prove_bits<C>(
 where
     C: CanObserve<Val> + CanSample<Val>,
 {
-    let (proof, claim, mut folded) = run(batch, z, claims, public, wiring, challenger, false);
-    p3_util::wipe(&mut folded);
+    let (proof, claim, _) = prove_masked(batch, z, claims, public, wiring, &[], challenger);
     (proof, claim)
+}
+
+/// [`prove_bits`], with `masks` added to what the rounds send: two values a round, `q(0)`'s then `q(inf)`'s.
+/// Also the rounds' challenges, which fix what the masks leave of the last check (`left_weights`).
+///
+/// The claim is the plain one; the verifier is left with the masks' sum under those weights to account for.
+///
+/// # Panics
+///
+/// - The witness, the claims, the public words or the wiring are not the batch's.
+/// - The masks are neither empty nor two for each round.
+pub fn prove_masked<C>(
+    batch: &Batch<'_>,
+    z: &[u64],
+    claims: &ZerocheckClaims,
+    public: &PublicPorts,
+    wiring: &Wiring,
+    masks: &[Challenge],
+    challenger: &mut C,
+) -> (LincheckProof, QuirkyClaim, Vec<Challenge>)
+where
+    C: CanObserve<Val> + CanSample<Val>,
+{
+    let (proof, claim, mut folded, point) =
+        run(batch, z, claims, public, wiring, challenger, false, masks);
+    p3_util::wipe(&mut folded);
+    (proof, claim, point)
 }
 
 /// As [`prove`] over the witness bits alone, also returning them folded over the instances: at the instance
@@ -83,10 +109,12 @@ pub fn prove_folded<C>(
 where
     C: CanObserve<Val> + CanSample<Val>,
 {
-    run(batch, z, claims, public, wiring, challenger, true)
+    let (proof, claim, folded, _) = run(batch, z, claims, public, wiring, challenger, true, &[]);
+    (proof, claim, folded)
 }
 
-/// The lincheck, with the folded witness if it is to be `kept`.
+/// The lincheck, with the folded witness if it is to be `kept`, and the rounds' challenges.
+#[allow(clippy::too_many_arguments)]
 fn run<C>(
     batch: &Batch<'_>,
     z: &[u64],
@@ -95,7 +123,8 @@ fn run<C>(
     wiring: &Wiring,
     challenger: &mut C,
     kept: bool,
-) -> (LincheckProof, QuirkyClaim, Vec<Challenge>)
+    masks: &[Challenge],
+) -> (LincheckProof, QuirkyClaim, Vec<Challenge>, Vec<Challenge>)
 where
     C: CanObserve<Val> + CanSample<Val>,
 {
@@ -121,6 +150,10 @@ where
     let alpha_sq = alpha.square();
 
     let rounds = shape.rounds();
+    assert!(
+        masks.is_empty() || masks.len() == 2 * rounds,
+        "two masks a round"
+    );
     // One large composite instance: the first rounds without the tables.
     let early = (!kept && outer.is_empty() && !circuit.parts().is_empty() && rounds > EARLY + 1)
         .then(|| {
@@ -227,8 +260,12 @@ where
         for t in 0..rounds {
             let (q1, q_inf) = next;
             let q0 = running + q1;
-            messages.push([q0, q_inf]);
-            let r = transcript.round([q0, q_inf]);
+            // The tables go on with the true values; what is sent carries the round's masks.
+            let sent = masks
+                .get(2 * t..2 * t + 2)
+                .map_or([q0, q_inf], |mask| [q0 + mask[0], q_inf + mask[1]]);
+            messages.push(sent);
+            let r = transcript.round(sent);
             running = extrapolate_01inf(q0, q1, q_inf, r);
             point.push(r);
             match (&early, &mut linked, &mut sumcheck) {
@@ -264,5 +301,6 @@ where
         },
         claim,
         folded,
+        point,
     )
 }

@@ -26,10 +26,10 @@ use p3_challenger::fs::TranscriptError;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 
-pub use self::prover::{prove, prove_bits, prove_folded};
+pub use self::prover::{prove, prove_bits, prove_folded, prove_masked};
 pub(crate) use self::sumcheck::ProductSumcheck;
 pub(crate) use self::verifier::eq_at;
-pub use self::verifier::{Settling, reduce, verify};
+pub use self::verifier::{Settling, left_weights, reduce, reduce_masked, verify, verify_masked};
 
 /// The words a batch's linear check binds before its claims, which a circuit that replays it takes.
 #[must_use]
@@ -39,6 +39,16 @@ pub fn header(
     wiring: &crate::wiring::Wiring,
 ) -> alloc::vec::Vec<u64> {
     transcript::LincheckShape::new(batch, public, wiring).header()
+}
+
+/// The rounds of a batch's linear check: its sumcheck's variables past the skip.
+#[must_use]
+pub fn rounds(
+    batch: &crate::Batch<'_>,
+    public: &crate::ports::PublicPorts,
+    wiring: &crate::wiring::Wiring,
+) -> usize {
+    transcript::LincheckShape::new(batch, public, wiring).rounds()
 }
 
 /// [`header`] of `unpinned` pinned by these constants (`Wiring::pinned`), the links not copied.

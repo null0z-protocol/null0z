@@ -2,6 +2,9 @@
 
 mod adapter;
 pub(crate) mod committer;
+/// The weights a hidden opening's verifier carries; public for the tests of the crates above.
+#[doc(hidden)]
+pub mod hidden;
 pub mod proof;
 pub mod prover;
 mod security;

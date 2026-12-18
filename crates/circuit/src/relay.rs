@@ -160,6 +160,11 @@ impl<L: Copy + Ord + Hash> Relay<L> {
         }
     }
 
+    /// Takes `keys` as its onion key: new circuits are made under it, those there are go on.
+    pub fn rekey(&mut self, keys: Keys) {
+        self.keys = keys;
+    }
+
     /// How many circuits pass through it.
     #[must_use]
     pub fn len(&self) -> usize {

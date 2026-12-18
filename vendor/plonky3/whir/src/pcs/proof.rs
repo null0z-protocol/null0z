@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 /// Complete WHIR proof.
 #[derive(Serialize, Deserialize, Clone)]
 #[serde(bound(
-    serialize = "F: Serialize, EF: Serialize, MT::MultiProof: Serialize",
-    deserialize = "F: Deserialize<'de>, EF: Deserialize<'de>, MT::MultiProof: Deserialize<'de>"
+    serialize = "F: Serialize, EF: Serialize, MT::Commitment: Serialize, MT::MultiProof: Serialize",
+    deserialize = "F: Deserialize<'de>, EF: Deserialize<'de>, MT::Commitment: Deserialize<'de>, MT::MultiProof: Deserialize<'de>"
 ))]
 pub struct WhirProof<F: Send + Sync + Clone, EF, MT: Mmcs<F>> {
     /// Initial OOD evaluations.
@@ -29,6 +29,18 @@ pub struct WhirProof<F: Send + Sync + Clone, EF, MT: Mmcs<F>> {
     pub final_openings: QueryOpenings<F, EF, MT::MultiProof>,
     /// Final sumcheck data (if `final_sumcheck_rounds > 0`).
     pub final_sumcheck: Option<SumcheckData<F, EF>>,
+    /// A hidden opening's last mask and word (eprint 2026/391, Construction 7.2), in place of `final_poly`.
+    pub final_mask: Option<FinalMask<EF>>,
+}
+
+/// The mask a hidden opening's last word is sent under. Its codeword is the last column of the last oracle's leaves,
+/// opened with them at the final queries.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct FinalMask<EF> {
+    /// The claims' weight on the mask.
+    pub sum: EF,
+    /// The last word plus the mixing challenge times the mask's word, as long as the last oracle's fold.
+    pub word: Vec<EF>,
 }
 
 /// Public opening proof produced by the WHIR PCS adapter.

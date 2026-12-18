@@ -91,11 +91,13 @@ statement's witnesses, then for uniform `p` the view is uniform on a set that is
 and that set is what the simulator draws from. The pad is read by no gate and no link, so it adds nothing the
 verifier's checks forbid.
 
-**The zerocheck's last values.** `Az(r)` moves by `Σ s_i·eq(r, i)` over the random gates, and likewise `Bz(r)`
-and `Cz(r)`. Each sum is uniform in GF(2^320) when the weights `eq(r, i)` of its gates span the field over
-GF(2). For gates that fill 32 bit places of a subcube with 6 free index bits, or all 64 places with 5, the
-weights span the field for all but `2^-191.9` of the challenges. The part's layout gives each of the three
-values such a block, so the three are uniform together for all but `3·2^-191.9`.
+**The zerocheck's last values.** `Az(r)` moves by `Σ s_i·eq(r, i)` over the random gates' left factors, and
+likewise `Bz(r)` over their right factors; `Cz(r)` by the input rows of the factors and of the pad. Each gate has a
+zero factor, `s·0` or `0·t`, so its product is zero whatever the drawn bits are, and the three values are linear in
+them: no product of drawn bits enters `Cz(r)`. Each sum is uniform in GF(2^320) when the weights `eq(r, i)` of its
+words span the field over GF(2). For words that fill 32 bit places of a subcube with 6 free index bits, or all 64
+places with 5, the weights span the field for all but `2^-191.9` of the challenges. The part's layout gives each of
+the three such a block, so the three are uniform together for all but `3·2^-191.9`.
 
 **The hashes.** With a salt of twice the digest's length, the digest of an unopened leaf is, in the
 random-oracle model, a uniform string independent of the leaf's cells, against a distinguisher with any number
@@ -117,7 +119,7 @@ from the hash the model replaces.
 |---|---|
 | The masked values are uniform | Proven: a one-time pad on disjoint words |
 | The hashes hide, classically and against quantum queries | Proven in the random-oracle model, from the two cited theorems, at the salt length used |
-| The random gates' weights span the field | Proven for the layout of `gadgets/blind.rs`: aligned blocks, sixteen copies |
+| The random gates' weights span the field | Proven for the layout of `gadgets/blind.rs`: aligned blocks, 256 copies; the span tested at the payment's own layout |
 | The pad's image covers the witness's in the linear view | Measured on small instances; not proven for all challenges or at the payment's size |
 
 The last row rests on measurement. `zk_rank.rs` proves a small circuit many times with the challenges held

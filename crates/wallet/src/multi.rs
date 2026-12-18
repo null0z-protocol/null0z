@@ -8,9 +8,6 @@ use std::io::{self, Error, ErrorKind};
 use tx::{Multi, TInput, TOutput, Tx};
 use wallet::{Ledger, Viewer, coins};
 
-/// Bytes a fee step pays for: a payment from one plain address is about this size. Provisional.
-const STEP_BYTES: usize = 8_192;
-
 /// Runs the command `command`, one of this file's, on the arguments after it.
 pub fn command(command: &str, rest: &[&str]) -> io::Result<()> {
     match (command, rest) {
@@ -47,8 +44,8 @@ fn multi(file: &str) -> io::Result<Multi> {
 }
 
 /// Writes to `file` a spend, not yet signed, of every coin at the address in `multi` that pays `amount` to the
-/// address in `to` and the rest back to the address. Needs no words. The fee is the floor for each
-/// `STEP_BYTES` the signed transaction will take.
+/// address in `to` and the rest back to the address. Needs no words. The fee is the floor for
+/// the public bytes the signed transaction will take.
 fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io::Result<()> {
     let (multi, to) = (multi(multi_file)?, t_address(to)?);
     let address = multi.address();
@@ -62,7 +59,6 @@ fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io:
         key: [0; keys::T_KEY],
         other: [0; keys::T_ADDR],
         signature: [0; keys::T_SIGNATURE],
-        shared: None,
         locked: None,
         fallback: None,
         multi: Some(Multi { k: multi.k, members: multi.members.clone(), signers: vec![] }),
@@ -80,14 +76,14 @@ fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io:
         t_outputs: vec![TOutput { value: amount, t_addr: to }, TOutput { value: 0, t_addr: address }],
         fee: 0,
         proof: vec![],
-        relay: None,
+        bond: None,
     };
     // Each input will carry `k - 1` signers more than it does now, each with its key and signature.
     let signer = 1 + keys::T_KEY + keys::T_ADDR + keys::T_SIGNATURE + tx::FALLBACK;
     // Each signer's SLH-DSA leave is carried once, by the first input.
     let signers =
         tx.t_inputs.len() * (usize::from(multi.k) - 1) * (signer - tx::FALLBACK) + usize::from(multi.k) * tx::FALLBACK;
-    tx.fee = tx::fee_floor(2) * (tx.encode().len() + signers).div_ceil(STEP_BYTES) as u64;
+    tx.fee = tx::fee_floor(0, tx.transparent() + signers);
     let change = held.checked_sub(amount).and_then(|left| left.checked_sub(tx.fee));
     let Some(change) = change.filter(|_| !tx.t_inputs.is_empty()) else {
         return Err(Error::other(format!("the address holds {}", coins(held))));

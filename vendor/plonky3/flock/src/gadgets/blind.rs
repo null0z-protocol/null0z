@@ -6,25 +6,25 @@
 //! right, and the input rows of `s` and `t`, which move the output's. The zeros are a free input the prover
 //! leaves at zero; any value of it satisfies the gates.
 //!
-//! The part also holds the random words no gate reads that the lincheck needs (point 1): it ends at the witness's
-//! values at one point, a slice per bit, and the random words beside the witness in the commitment are not in
-//! those. They are 320 bits a bit place and the rounds before them 40 words more: the 512 words of
-//! `2^LOG_COPIES` parts are enough in number. Not in place: the rank test shows the lincheck still outside unless the words sit on
-//! both sides of every index bit its rounds split on, which this part does not yet do. A part is kept no larger
-//! than a tree node, the order a composite circuit wants.
+//! The part also holds random words no gate reads, whose input rows move the output's value apart from the gates.
+//! What makes the three values uniform together is where these rows lie, not how many there are: each kind of row
+//! fills aligned blocks of whole words across the copies, so its weights at the zerocheck's point span the
+//! challenge field for all but a negligible set of points (the coin's `docs/zero-knowledge-binary.md`, "The
+//! zerocheck's last values"; tested at the payment's layout in `hidden.rs`). A part is kept no larger than a
+//! tree node, the order a composite circuit wants.
 
 use super::Gadget;
 use crate::circuit::{Builder, Circuit};
 use zeroize::Zeroize;
 
-/// Words of random bits on each side: 384 gates, the challenge field's 320 bits and a margin.
+/// Words of random bits on each side: whole words, so each kind of gate fills aligned blocks across the copies.
 pub const WORDS: usize = 6;
 
 /// Random words no gate reads, in one part.
 pub const PAD: usize = 32;
 
 /// Parts in an instance of a hidden circuit, as a power of two.
-pub const LOG_COPIES: usize = 4;
+pub const LOG_COPIES: usize = 8;
 
 /// The random bits of one part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

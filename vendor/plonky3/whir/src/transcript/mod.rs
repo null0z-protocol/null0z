@@ -151,6 +151,15 @@ const FINAL_QUERY_INDICES: &str = "final_query_indices";
 /// Container label of the fold that closes the run.
 const FINAL_FOLD: &str = "final_fold";
 
+/// Step label of the scalar a hidden opening's out-of-domain answer takes of the pad.
+const OOD_PAD: &str = "ood_pad";
+
+/// Step label of the claims' weight on a hidden opening's last mask (eprint 2026/391, Construction 7.2).
+const FINAL_MASK_SUM: &str = "final_mask_sum";
+
+/// Step label of the challenge that adds the last word to its mask.
+const FINAL_MIX: &str = "final_mix";
+
 /// Sponge alphabet of a challenger that speaks the base field natively.
 pub type Alphabet<F> = FieldUnit<F>;
 
@@ -159,6 +168,11 @@ pub type Alphabet<F> = FieldUnit<F>;
 /// The name is compared locally when a closer meets its opener.
 /// It never reaches the pattern fingerprint.
 struct Sumcheck;
+
+/// A drawn scalar that must not be zero: zero, drawn with probability `1 / |E|`, is read as one.
+fn nonzero<EF: Field>(scalar: EF) -> EF {
+    if scalar.is_zero() { EF::ONE } else { scalar }
+}
 
 /// Number of index draws a query phase actually makes.
 ///
@@ -406,6 +420,8 @@ pub struct WhirRoundShape {
     pub sumcheck: SumcheckShape,
     /// Log-inverse rate of the codeword committed by this round.
     pub log_inv_rate: usize,
+    /// Whether each out-of-domain answer takes a drawn scalar of a pad (a hidden opening).
+    pub pad: bool,
 }
 
 impl WhirRoundShape {
@@ -431,6 +447,14 @@ impl WhirRoundShape {
                 OOD_POINT,
                 Length::Scalar,
             ));
+            if self.pad {
+                steps.push(Interaction::algebra::<F, EF>(
+                    Hierarchy::Atomic,
+                    Kind::Challenge,
+                    OOD_PAD,
+                    Length::Scalar,
+                ));
+            }
             steps.push(Interaction::algebra::<F, EF>(
                 Hierarchy::Atomic,
                 Kind::Message,
@@ -466,7 +490,7 @@ impl WhirRoundShape {
     /// Number of steps this round contributes.
     const fn step_count(&self) -> usize {
         // Commitment, batching challenge, and the two bracket markers.
-        4 + 2 * self.ood_samples
+        4 + (2 + self.pad as usize) * self.ood_samples
             + if self.query_pow_bits > 0 { 1 } else { 0 }
             + if self.stratified_queries {
                 self.query_summand_depths.len()
@@ -526,6 +550,8 @@ pub struct WhirShape {
     pub folding_factor: FoldingFactor,
     /// Stable identity of the evaluation code and selector map.
     pub domain_id: Vec<u8>,
+    /// A hidden opening's later seeds (`crate::parameters::Hidden`); empty when the opening is not hidden.
+    pub hidden_seeds: Vec<usize>,
 }
 
 impl WhirShape {
@@ -565,6 +591,7 @@ impl WhirShape {
                         pow_bits: params.folding_pow_bits,
                     },
                     log_inv_rate: params.log_inv_rate,
+                    pad: config.hidden.is_some(),
                 }
             })
             .collect();
@@ -574,6 +601,16 @@ impl WhirShape {
         let final_folded = final_config.domain_size >> final_config.folding_factor;
 
         let final_query_draws = query_draws(final_folded, config.terminal.num_queries);
+        // A hidden opening sends its last word whole, masked (Construction 7.2), and has no closing rounds.
+        let hidden = config.hidden.as_ref();
+        let final_poly_len = config
+            .oracles()
+            .last()
+            .map_or(1 << final_config.num_variables, |last| last.folded());
+        let final_sumcheck = SumcheckShape {
+            rounds: config.final_sumcheck_rounds,
+            pow_bits: config.final_folding_pow_bits,
+        };
         Self {
             num_variables: config.num_variables,
             commitment_ood_samples: config.commitment_ood_samples,
@@ -585,22 +622,20 @@ impl WhirShape {
                 pow_bits: config.starting_folding_pow_bits,
             },
             rounds,
-            final_poly_len: 1 << final_config.num_variables,
+            final_poly_len,
             final_pow_bits: config.terminal.pow_bits,
             final_query_draws,
             final_index_bits: log2_strict_usize(final_folded),
             final_query_summand_depths: query_summand_depths(final_query_draws),
             stratified_queries: config.stratified_queries,
-            final_sumcheck: SumcheckShape {
-                rounds: config.final_sumcheck_rounds,
-                pow_bits: config.final_folding_pow_bits,
-            },
+            final_sumcheck,
             security_level: config.security_level,
             pow_budget: config.pow_bits,
             starting_log_inv_rate: config.starting_log_inv_rate,
             soundness_type: config.soundness_type,
             folding_factor: config.folding_factor.clone(),
             domain_id: config.domain_id.clone(),
+            hidden_seeds: hidden.map_or_else(Vec::new, |hidden| hidden.seeds.clone()),
         }
     }
 
@@ -667,7 +702,7 @@ impl WhirShape {
                 .iter()
                 .map(WhirRoundShape::step_count)
                 .sum::<usize>()
-            + 5;
+            + 8;
         let mut steps = Vec::with_capacity(capacity);
 
         // The delegate draws the claim-batching challenge, so the bracket covers it.
@@ -675,6 +710,23 @@ impl WhirShape {
 
         for round in &self.rounds {
             round.extend::<F, EF>(&mut steps);
+        }
+
+        // A hidden opening sends the last mask's weight and draws the factor that adds it to the last word; the mask
+        // is committed beside the last oracle.
+        if !self.hidden_seeds.is_empty() {
+            steps.push(Interaction::algebra::<F, EF>(
+                Hierarchy::Atomic,
+                Kind::Message,
+                FINAL_MASK_SUM,
+                Length::Scalar,
+            ));
+            steps.push(Interaction::algebra::<F, EF>(
+                Hierarchy::Atomic,
+                Kind::Challenge,
+                FINAL_MIX,
+                Length::Scalar,
+            ));
         }
 
         // The final polynomial is sent in full, so it is one fixed-length step.
@@ -761,6 +813,12 @@ impl WhirShape {
         // Every delegated phase, in the order the run plays them.
         self.initial_sumcheck.bind(&mut separator);
         self.final_sumcheck.bind(&mut separator);
+
+        // A hidden opening's layout: each later oracle's seed.
+        push_u64(&mut separator, self.hidden_seeds.len());
+        for &seed in &self.hidden_seeds {
+            push_u64(&mut separator, seed);
+        }
 
         // Each round commits at its own rate, and the rate sets that round's distance.
         push_u64(&mut separator, self.rounds.len());
@@ -928,6 +986,29 @@ where
             .into_inner()
     }
 
+    /// Draw the scalar an out-of-domain answer takes of a hidden oracle's pad: never zero.
+    pub fn ood_pad(&mut self) -> EF {
+        nonzero(
+            self.state
+                .challenge_extension::<F, EF, FieldToFieldCodec<F>>(OOD_PAD)
+                .into_inner(),
+        )
+    }
+
+    /// Bind the claims' weight on the last mask.
+    pub fn final_mask_sum(&mut self, sum: EF) {
+        let _bound = self
+            .state
+            .observe_extension::<F, EF, FieldToFieldCodec<F>>(FINAL_MASK_SUM, &sum);
+    }
+
+    /// Draw the factor the last word is added to its mask under.
+    pub fn final_mix(&mut self) -> EF {
+        self.state
+            .challenge_extension::<F, EF, FieldToFieldCodec<F>>(FINAL_MIX)
+            .into_inner()
+    }
+
     /// Bind the final polynomial, sent in the clear.
     ///
     /// # Panics
@@ -1067,6 +1148,29 @@ where
     pub fn round_batching(&mut self) -> EF {
         self.state
             .challenge_extension::<F, EF, FieldToFieldCodec<F>>(ROUND_BATCHING)
+            .into_inner()
+    }
+
+    /// Draw the scalar an out-of-domain answer takes of a hidden oracle's pad: never zero.
+    pub fn ood_pad(&mut self) -> EF {
+        nonzero(
+            self.state
+                .challenge_extension::<F, EF, FieldToFieldCodec<F>>(OOD_PAD)
+                .into_inner(),
+        )
+    }
+
+    /// Bind the claims' weight on the last mask.
+    pub fn final_mask_sum(&mut self, sum: EF) {
+        let _bound = self
+            .state
+            .observe_extension::<F, EF, FieldToFieldCodec<F>>(FINAL_MASK_SUM, &sum);
+    }
+
+    /// Draw the factor the last word is added to its mask under.
+    pub fn final_mix(&mut self) -> EF {
+        self.state
+            .challenge_extension::<F, EF, FieldToFieldCodec<F>>(FINAL_MIX)
             .into_inner()
     }
 

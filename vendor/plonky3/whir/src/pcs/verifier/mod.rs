@@ -26,6 +26,7 @@ use crate::pcs::proof::{QueryOpenings, WhirProof};
 use crate::transcript::{WhirShape, WhirVerifierTranscript};
 
 pub mod errors;
+mod hidden;
 
 /// An extra initial weight a verifier closes: its claimed sum, and its extension at a point.
 #[derive(Clone, Copy)]
@@ -35,6 +36,12 @@ pub struct InitialWeightCheck<'a, EF> {
     pub sum: EF,
     /// The weight's multilinear extension at a point, in natural variable order.
     pub eval: &'a dyn Fn(&Point<EF>) -> EF,
+    /// The same at the `2^head` points whose first `head` coordinates are Boolean, bit `i` of the index the `i`th,
+    /// and whose rest is the tail given, when the weight can read them together: a hidden opening reads its last
+    /// word's positions so.
+    pub cube: Option<&'a dyn Fn(usize, &[EF]) -> Vec<EF>>,
+    /// The row coefficient the first fold's mask begins at, when it has one (`p3_sumcheck::mask`).
+    pub mask: Option<usize>,
 }
 
 /// Replays a WHIR opening proof against a public commitment and the
@@ -257,8 +264,22 @@ where
         //
         //     final rounds = 0 -> prover writes None, verifier reads nothing -> pin it here
         //     final rounds > 0 -> the closing fold replays the data          -> the replay binds it
-        if self.final_sumcheck_rounds == 0 && proof.final_sumcheck.is_some() {
+        if (self.final_sumcheck_rounds == 0 || self.hidden().is_some())
+            && proof.final_sumcheck.is_some()
+        {
             return Err(VerifierError::UnexpectedFinalSumcheck);
+        }
+        // A hidden opening's last word travels under its mask; an open one's does not.
+        if self.hidden().is_some() != proof.final_mask.is_some()
+            || self.hidden().is_some() == proof.final_poly.is_some()
+        {
+            return Err(VerifierError::FinalMaskMismatch);
+        }
+        // Only a hidden opening masks its later folds.
+        if (proof.rounds.iter())
+            .any(|round| round.sumcheck.mask_sum.is_some() != self.hidden().is_some())
+        {
+            return Err(VerifierError::MaskMismatch);
         }
 
         // One driver spans the whole run, so the description is walked exactly once.
@@ -309,6 +330,12 @@ where
         // Initial sumcheck rounds == first-round folding factor.
         // `verify_rounds` rejects a proof that carries the wrong number of rounds.
         let mut weight_scale = EF::ZERO;
+        // Without a mask the claims are taken whole.
+        let mut epsilon = EF::ONE;
+        let mask = weight.as_ref().and_then(|weight| weight.mask);
+        if mask.is_some() != proof.initial_sumcheck.mask_sum.is_some() {
+            return Err(VerifierError::MaskMismatch);
+        }
         let (constraint, mut claimed_eval, folding_randomness) =
             transcript.delegate_initial_fold(|challenger| {
                 let alpha = layout.batching_challenge(challenger);
@@ -319,6 +346,12 @@ where
                 if let Some(weight) = weight {
                     weight_scale = layout.extra_weight_scale(alpha);
                     claimed_eval += weight_scale * weight.sum;
+                }
+                // The mask's sum comes before its challenge, which every claim then takes.
+                if let Some(mask_sum) = proof.initial_sumcheck.mask_sum {
+                    epsilon =
+                        p3_sumcheck::mask::verifier_mask::<Challenger, F, EF>(challenger, mask_sum);
+                    claimed_eval = mask_sum + epsilon * claimed_eval;
                 }
                 let randomness = proof.initial_sumcheck.verify_rounds(
                     challenger,
@@ -331,6 +364,68 @@ where
             });
         constraints.push(constraint);
         round_folding_randomness.push(folding_randomness?);
+
+        // A hidden opening carries the first fold's claims to the last word as one family.
+        if self.hidden().is_some() {
+            // The layout binds the low variables first.
+            if mask.is_none() || self.variable_order != VariableOrder::Suffix {
+                return Err(VerifierError::MaskMismatch);
+            }
+            let gamma = round_folding_randomness[0].clone();
+            let order = self.variable_order;
+            // The first fold's claims at the `2^bits` points that follow `point` with Boolean coordinates, bit `j` of
+            // the index the `j`th of them.
+            let first_on = |point: &[EF], bits: usize| -> Vec<EF> {
+                // The weight's order reverses this one: its head is these bits, the last first.
+                let cube = weight.as_ref().and_then(|weight| weight.cube).map(|cube| {
+                    let tail: Vec<EF> = gamma
+                        .as_slice()
+                        .iter()
+                        .chain(point)
+                        .rev()
+                        .copied()
+                        .collect();
+                    cube(bits, &tail)
+                });
+                (0..1usize << bits)
+                    .map(|y| {
+                        let ones =
+                            (0..bits).map(|j| if y >> j & 1 == 1 { EF::ONE } else { EF::ZERO });
+                        let rest: Vec<EF> = point.iter().copied().chain(ones).collect();
+                        let full =
+                            Point::new(gamma.as_slice().iter().chain(&rest).copied().collect());
+                        let mut first = order.eval_constraints_poly(&constraints[..1], &full);
+                        if let Some(weight) = weight {
+                            first += weight_scale
+                                * cube.as_ref().map_or_else(
+                                    || (weight.eval)(&full.reversed()),
+                                    |cube| {
+                                        cube[(0..bits)
+                                            .fold(0, |z, j| z | (y >> j & 1) << (bits - 1 - j))]
+                                    },
+                                );
+                        }
+                        let mut value = epsilon * first;
+                        if let Some(at) = mask {
+                            value += p3_sumcheck::mask::Mask::weight_at::<F>(
+                                at,
+                                gamma.as_slice(),
+                                &rest,
+                            );
+                        }
+                        value
+                    })
+                    .collect()
+            };
+            return self.replay_hidden(
+                proof,
+                transcript,
+                parsed_commitment,
+                claimed_eval,
+                gamma.clone(),
+                &first_on,
+            );
+        }
 
         // Verify each intermediate round.
         for round_index in 0..self.n_rounds() {
@@ -455,16 +550,23 @@ where
                 .collect(),
         );
 
-        // Evaluate the constraint polynomial at the folding point.
-        let mut evaluation_of_weights = self
-            .variable_order
-            .eval_constraints_poly(&constraints, &folding_randomness);
+        // Evaluate the constraint polynomial at the folding point: the first fold's claims under `epsilon`, and the
+        // mask's value at its folding point, read from the folded word.
+        let order = self.variable_order;
+        let mut first = order.eval_constraints_poly(&constraints[..1], &folding_randomness);
         if let Some(weight) = weight {
             // Each round binds its variables in the binding order, so the natural point is read back.
             let reversed = (self.variable_order == VariableOrder::Suffix)
                 .then(|| folding_randomness.reversed());
-            evaluation_of_weights +=
-                weight_scale * (weight.eval)(reversed.as_ref().unwrap_or(&folding_randomness));
+            first += weight_scale * (weight.eval)(reversed.as_ref().unwrap_or(&folding_randomness));
+        }
+        let mut evaluation_of_weights =
+            order.eval_constraints_poly(&constraints[1..], &folding_randomness) + epsilon * first;
+        if let Some(at) = mask {
+            let (gamma, rest) = folding_randomness
+                .as_slice()
+                .split_at(self.round_folding_factor(0));
+            evaluation_of_weights += p3_sumcheck::mask::Mask::weight_at::<F>(at, gamma, rest);
         }
 
         // Final consistency check: claimed_eval == weight * f(r).

@@ -7,6 +7,8 @@
 pub const COIN: u64 = 100_000_000;
 /// Blocks between halvings: about four years of 300-second blocks.
 pub const HALVING: u64 = 420_000;
+/// A year of blocks, a quarter of the treasury's four: what the second half of a treasury coin waits.
+pub const YEAR: u64 = HALVING / 4;
 /// Blocks before a coinbase may be spent: about 16.7 hours. 2 on the test network, 20 on the public one.
 pub const MATURITY: u64 = if cfg!(feature = "test-network") {
     2
@@ -91,19 +93,19 @@ pub const TERM: u64 = 26 * WEEK;
 /// back; evidence of a wrong is admissible as long.
 pub const HOLD: u64 = 13 * WEEK;
 
-/// Blocks in a relay's pay period: a week, 2,016; nine minutes on the public test network, so its four-hour term
-/// holds 26 as the main network's half year will; 20 blocks on the test network, so a payout is seen soon.
+/// Blocks in a relay's pay period: a week, 2,016; 388 on the public test network, six and a half hours, so that a
+/// term, 26 of them, is a week there; 20 blocks on the test network, so a payout is seen soon.
 /// Provisional.
 pub const WEEK: u64 = if cfg!(feature = "test-network") {
     20
 } else if cfg!(feature = "public-test-network") {
-    9
+    388
 } else {
     2_016
 };
 
-/// Blocks a shielded pool is the newest for (spec: "The pool schedule"): a week, 2,016; two hours on the public
-/// test network, 120, so a pool's life can be watched in a day (the owner, 2026-12-14); 20 on the test network.
+/// The least span a wallet's moves out of an old pool are drawn over (spec: "The pool schedule"): a week, 2,016; two
+/// hours on the public test network, 120; 20 on the test network.
 pub const PERIOD: u64 = if cfg!(feature = "test-network") {
     20
 } else if cfg!(feature = "public-test-network") {
@@ -112,20 +114,78 @@ pub const PERIOD: u64 = if cfg!(feature = "test-network") {
     2_016
 };
 
-/// The pool block `height` makes new notes in: one a period, from 0.
+/// The shielded pools after the first (spec: "One pool"): for each the height it opens at, from which new notes are made
+/// in it, and the height the pool before it is sealed from, the same or later. One pool for each version of the proof:
+/// only a release adds to the list, and it is empty on a chain whose proof has not changed. The test network has a
+/// planned change and one made in an emergency, after a stop.
+pub const OPENINGS: &[(u64, u64)] = if cfg!(feature = "test-network") { &[(300, 360), (520, 520)] } else { &[] };
+
+/// The stops (spec: "One pool"), each from its first height to the one before its second: no transaction with a
+/// shielded part is taken in them, so nothing a faulty proof lets through is. Only a release adds to the list.
+pub const STOPS: &[(u64, u64)] = if cfg!(feature = "test-network") { &[(500, 520)] } else { &[] };
+
+/// The pool block `height` makes new notes in, the newest: the first is 0.
 #[must_use]
 pub fn pool_at(height: u64) -> u32 {
-    u32::try_from(height / PERIOD).unwrap_or(u32::MAX)
+    u32::try_from(OPENINGS.iter().filter(|(opens, _)| *opens <= height).count()).unwrap_or(u32::MAX)
+}
+
+/// Whether `pool` is sealed at block `height`: its notes may only move to the newest, and its tree grows no more.
+#[must_use]
+pub fn sealed(pool: u32, height: u64) -> bool {
+    OPENINGS.get(pool as usize).is_some_and(|(_, sealed)| *sealed <= height)
+}
+
+/// Whether block `height` is in a stop.
+#[must_use]
+pub fn stopped(height: u64) -> bool {
+    STOPS.iter().any(|(from, until)| (*from..*until).contains(&height))
+}
+
+/// How many blocks after a pool is sealed a part of each block is still kept for moves out of it: a year. Provisional,
+/// and named with each opening.
+const KEPT_ROOM: u64 = 105_120;
+
+/// Whether block `height` keeps a part of itself for moves: from each opening until `KEPT_ROOM` blocks after the
+/// sealing that goes with it. Payments have the whole block otherwise.
+#[must_use]
+pub fn keeps_room(height: u64) -> bool {
+    OPENINGS.iter().any(|(opens, sealed)| (*opens..sealed.saturating_add(KEPT_ROOM)).contains(&height))
+}
+
+/// Blocks in a window of the limit on leaving the shielded pools, a day (spec: "The limit on leaving").
+pub const WINDOW: u64 = 288;
+
+/// The most that leaves the shielded pools in a window, in thousandths of what they hold as it begins, beside its new
+/// coins: 2%. All of it on the test networks, so a test is not held up.
+pub const LEAVES: u64 = if cfg!(any(feature = "test-network", feature = "public-test-network")) { 1_000 } else { 20 };
+
+/// The most that has left the shielded pools by block `height`, in its window that began with `start` in them and has
+/// paid `minted` new coins into them so far, that block's too: half of the window's share from its first block on,
+/// the rest evenly, so no one takes a day's room in one block.
+#[must_use]
+pub fn room(height: u64, start: u64, minted: u64) -> u64 {
+    let opened = u128::from(WINDOW + height % WINDOW + 1);
+    let share = u128::from(start) * u128::from(LEAVES) * opened / (2_000 * u128::from(WINDOW));
+    u64::try_from(share).unwrap_or(u64::MAX).saturating_add(minted) // at most `start` and `minted`
+}
+
+/// More than any window lets out of the shielded pools at block `height`: its share of all the coins there are, and a
+/// whole window's subsidy.
+#[must_use]
+pub fn most_room(height: u64) -> u64 {
+    let share = u64::try_from(u128::from(supply(height)) * u128::from(LEAVES) / 1_000).unwrap_or(u64::MAX);
+    share.saturating_add(WINDOW * subsidy(height))
 }
 
 /// Blocks in a stretch, in which each registered relay is checked once by another the lot draws (spec: "Who
-/// judges a relay down"): 24 a period, seven hours; three blocks on the public test network, three a period, since
-/// a check needs a block or more to be sent, answered and reported; four a period on the test network.
+/// judges a relay down"): 24 a period, seven hours; 16 blocks on the public test network, 24 a period there too, and some of 25;
+/// four a period on the test network.
 /// Provisional.
 pub const STRETCH: u64 = if cfg!(feature = "test-network") {
     5
 } else if cfg!(feature = "public-test-network") {
-    3
+    16
 } else {
     WEEK / 24
 };
@@ -209,6 +269,41 @@ mod tests {
     use super::*;
 
     /// All coins paid up to, not including, block `end`, a halving era at a time.
+
+    #[test]
+    fn pools_open_in_order_and_a_stop_ends_where_it_says() {
+        assert!(OPENINGS.iter().all(|(opens, sealed)| opens <= sealed));
+        assert!(
+            OPENINGS.windows(2).all(|two| two[0].0 < two[1].0 && two[0].1 <= two[1].1),
+            "one at a height, in order"
+        );
+        assert_eq!((pool_at(0), sealed(0, 0), stopped(0), keeps_room(0)), (0, false, false, false));
+        for (pool, &(opens, seals)) in (0u32..).zip(OPENINGS) {
+            assert_eq!((pool_at(opens - 1), pool_at(opens)), (pool, pool + 1));
+            assert_eq!((sealed(pool, seals - 1), sealed(pool, seals)), (false, true));
+            assert!(!sealed(pool + 1, seals) && keeps_room(opens) && keeps_room(seals));
+        }
+        for &(from, until) in STOPS {
+            assert_eq!([from - 1, from, until - 1, until].map(stopped), [false, true, true, false]);
+        }
+        assert_eq!(pool_at(u64::MAX) as usize, OPENINGS.len());
+    }
+
+    #[test]
+    fn half_of_a_windows_room_opens_at_once_and_the_rest_evenly() {
+        let start = 1_000_000 * COIN;
+        let whole = start / 1_000 * LEAVES;
+        for window in [0, 7 * WINDOW] {
+            assert_eq!(room(window, start, 0), whole / 576 * 289 + whole % 576 * 289 / 576);
+            assert_eq!(
+                room(window + WINDOW - 1, start, 5),
+                whole + 5,
+                "all of it in the last block, and what was mined"
+            );
+        }
+        assert!((1..WINDOW).all(|k| room(k, start, 0) > room(k - 1, start, 0)));
+        assert_eq!((room(0, 0, 9), room(1, u64::MAX, u64::MAX)), (9, u64::MAX), "no sum runs over");
+    }
 
     #[test]
     fn halvings() {

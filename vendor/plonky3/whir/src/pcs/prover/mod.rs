@@ -1,3 +1,5 @@
+mod hidden;
+
 use alloc::sync::Arc;
 use alloc::vec;
 use alloc::vec::Vec;
@@ -170,6 +172,16 @@ where
         }
     }
 
+    /// The same prover with every fold after the first hidden (`WhirConfig::hiding`).
+    ///
+    /// # Errors
+    ///
+    /// The schedule leaves no room for the hidden oracles.
+    pub fn hiding(mut self) -> Result<Self, WhirConfigError> {
+        self.config = self.config.hiding()?;
+        Ok(self)
+    }
+
     /// Execute the full WHIR proving protocol.
     ///
     /// Performs multi-round sumcheck-based polynomial folding,
@@ -227,6 +239,7 @@ where
             num_claims,
             prover_data,
             num_opening_claims,
+            None,
             |initial_sumcheck, challenger| {
                 layout.into_sumcheck(initial_sumcheck, starting_folding_pow_bits, challenger)
             },
@@ -243,6 +256,8 @@ where
     /// - `prover_data`: Merkle prover data behind the initial commitment.
     /// - `num_opening_claims`: opening claims the caller bound before this run.
     /// - `initial_fold`: plays the initial fold inside its delegation bracket.
+    /// - `random`: uniform draws for the masks, which a hidden opening needs.
+    #[allow(clippy::too_many_arguments)]
     fn prove_from(
         &self,
         initial_ood_answers: Vec<EF>,
@@ -250,6 +265,7 @@ where
         num_claims: usize,
         prover_data: Arc<MT::ProverData<DenseMatrix<F>>>,
         num_opening_claims: usize,
+        random: Option<&mut dyn FnMut() -> EF>,
         initial_fold: impl FnOnce(
             &mut SumcheckData<F, EF>,
             &mut Challenger,
@@ -282,18 +298,57 @@ where
 
         // Build one round proof per intermediate folding round.
         let mut rounds = Vec::with_capacity(self.n_rounds());
-        for round_index in 0..self.n_rounds() {
-            rounds.push(self.round(
-                round_index,
-                &mut transcript,
-                &mut round_state,
-                variable_order,
-            ));
-        }
+        let oracles = self.oracles();
+        let (final_poly, final_pow_witness, final_openings, final_sumcheck, final_mask) =
+            if let Some(last) = oracles.last() {
+                let random = random.expect("a hidden opening draws its masks");
+                assert_eq!(
+                    variable_order,
+                    VariableOrder::Suffix,
+                    "a hidden layout binds the low variables first"
+                );
+                // The last mask's word `g`, one entry a row of the last oracle and past its fold zero, is drawn from
+                // `random`, the operating system's randomness and never the transcript, before the last oracle's root
+                // is observed; it is committed beside that oracle's rows (Construction 7.2).
+                let mut g = EF::zero_vec(1 << (last.vars() - last.fold));
+                for cell in &mut g[..last.folded()] {
+                    *cell = random();
+                }
+                for (round_index, oracle) in oracles.iter().enumerate() {
+                    let beside = (round_index + 1 == oracles.len()).then_some(g.as_slice());
+                    rounds.push(self.hidden_round(
+                        round_index,
+                        oracle,
+                        &mut transcript,
+                        &mut round_state,
+                        &mut *random,
+                        beside,
+                    ));
+                }
+                let (pow_witness, openings, mask) =
+                    self.hidden_final(last, &mut transcript, &mut round_state, g);
+                (None, pow_witness, openings, None, Some(mask))
+            } else {
+                for round_index in 0..self.n_rounds() {
+                    rounds.push(self.round(
+                        round_index,
+                        &mut transcript,
+                        &mut round_state,
+                        variable_order,
+                    ));
+                }
 
-        // Final round: send the polynomial in the clear, open the last queries.
-        let (final_poly, final_pow_witness, final_openings, final_sumcheck) =
-            self.final_round(self.n_rounds(), &mut transcript, &mut round_state);
+                // Final round: send the polynomial in the clear, open the last queries.
+                let (final_poly, final_pow_witness, final_openings, final_sumcheck) =
+                    self.final_round(self.n_rounds(), &mut transcript, &mut round_state);
+                (
+                    final_poly,
+                    final_pow_witness,
+                    final_openings,
+                    final_sumcheck,
+                    None,
+                )
+            };
 
         // Require that every described step was played.
         transcript.finish();
@@ -308,6 +363,7 @@ where
             final_pow_witness,
             final_openings,
             final_sumcheck,
+            final_mask,
         })
     }
 
@@ -561,12 +617,22 @@ where
     /// # Errors
     ///
     /// The schedule refuses the claim count.
+    ///
+    /// # Panics
+    ///
+    /// A hidden opening (`WhirConfig::hiding`) without a first mask or without randomness.
     pub fn open_with_initial_weight<W: InitialWeight<EF>>(
         &self,
         mut prover_data: WhirProverData<F, EF, MT, SuffixProver<F, EF>>,
         weight: W,
+        mask: Option<p3_sumcheck::mask::Mask<EF>>,
+        random: Option<&mut dyn FnMut() -> EF>,
         challenger: &mut Challenger,
     ) -> Result<WhirProof<F, EF, MT>, WhirConfigError> {
+        assert!(
+            self.hidden().is_none() || mask.is_some(),
+            "a hidden opening masks its first fold"
+        );
         let initial_ood_answers = tracing::info_span!("ood claims").in_scope(|| {
             (0..self.commitment_ood_samples)
                 .map(|_| prover_data.layout.add_virtual_eval(challenger))
@@ -583,8 +649,15 @@ where
             num_claims,
             prover_data.merkle_data,
             0,
+            random,
             |initial_sumcheck, challenger| {
-                layout.into_sumcheck_with_weight(weight, initial_sumcheck, pow_bits, challenger)
+                layout.into_sumcheck_with_weight(
+                    weight,
+                    mask,
+                    initial_sumcheck,
+                    pow_bits,
+                    challenger,
+                )
             },
         )
     }

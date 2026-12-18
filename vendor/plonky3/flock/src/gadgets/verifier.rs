@@ -84,12 +84,12 @@ impl Verifier {
         masked: bool,
     ) -> Option<(Self, Stated)> {
         let claims = if masked {
-            crate::hidden::claim_shapes(batch).to_vec()
+            crate::hidden::claim_shapes(config, batch).ok()?.to_vec()
         } else {
             alloc::vec![alloc::vec![None; batch.log_n().checked_sub(6)?]]
         };
         let widths: Vec<usize> = claims.iter().map(Vec::len).collect();
-        let stated = Stated::new(config, batch, &widths)?;
+        let stated = Stated::new(config, batch, wiring, &widths)?;
         let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, claims.len()).ok()?;
         let linear = lincheck::header(batch, &PublicPorts::default(), wiring).len();
         let sumchecks = Sumchecks {
@@ -469,12 +469,19 @@ pub struct Stated {
 }
 
 impl Stated {
-    /// Of a proof of `batch` with no public words that opens claims of `claims` coordinates each.
+    /// Of a proof of `batch` under `wiring` with no public words that opens claims of `claims` coordinates each.
     #[must_use]
-    pub fn new(config: &FlockConfig, batch: &Batch<'_>, claims: &[usize]) -> Option<Self> {
+    pub fn new(
+        config: &FlockConfig,
+        batch: &Batch<'_>,
+        wiring: &Wiring,
+        claims: &[usize],
+    ) -> Option<Self> {
         // The commitment is bound under words of its own before its root: any root shows them.
         let mut bound = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
-        PublicPorts::default().bind(batch, &mut bound).ok()?;
+        PublicPorts::default()
+            .bind(batch, wiring, &mut bound)
+            .ok()?;
         let pcs = keccak320::witness_commitment(batch.log_n(), &config.pcs, claims.len()).ok()?;
         pcs.observe(
             &p3_symmetric::MerkleCap::new(alloc::vec![[0; DIGEST]]),

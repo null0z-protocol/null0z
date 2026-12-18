@@ -20,9 +20,13 @@ use keys::{Address, TAddr};
 use note::Note;
 use tx::TOutput;
 
+pub mod bonds;
 pub mod checks;
+pub mod registry;
 pub mod wrong;
+pub use bonds::Bonds;
 pub use checks::Checks;
+pub use registry::Registry;
 
 /// The treasury's transparent address. PLACEHOLDER: this is address 0 of the wallet whose seed is 32 bytes of `0x69`,
 /// which anyone can spend from. Before any network whose coins have value it is replaced by the treasury's real
@@ -156,137 +160,66 @@ pub fn valid(coinbase: &Coinbase, fees: u64) -> bool {
     coinbase.rewards.len() + coinbase.public.len() <= OUTPUTS && due.is_some() && paid == due && opens && held
 }
 
-/// An output registered for a relay, a bond or a channel its hub opened: where it is, the relay's name, the height
-/// its term ends, the address it comes back to, the term chosen when its bond was posted, in blocks, and the bond
-/// its registration had to post.
-pub type Registration = ((Digest, u32), [u8; 32], u64, TAddr, u64, u64);
-
-/// The relays registered at `height` among `outputs`, the registry's unspent outputs, each with its coins and
-/// whether they are at its bond's own address ([`home`]) and not in a channel. A relay starts from a whole bond, the
-/// period's bond in one output (`state`), and stays registered while what it counts is at least half of what its
-/// registration had to post ([`kept`]). It counts every output the registry holds for its name: those at its bond's
-/// address and the channels split off them, whole while they are open, for a bond is the relay's in its entirety
-/// when its channels use it (the owner's decision, release 9). A channel a payer opened to the relay, a hold's locked
-/// output and whatever a close pays elsewhere than the bond's address are no output of the registry, and a channel
-/// stops counting at its close, though the relay may hold its receiver's key and close it when it likes (audits
-/// #126, #149). Its pay and its count in the bond's controller follow the least it counted in the period
-/// (`Checks::hold`, [`bonds`]).
-/// Each relay is given once, in order of name, by the output at its bond's address whose term ends last (the first
-/// by place of those), which its pay is reckoned from, with what it counts.
-#[must_use]
-pub fn registered(
-    height: u64,
-    outputs: impl IntoIterator<Item = (Registration, u64, bool)>,
-) -> Vec<(Registration, u64)> {
-    let mut names: std::collections::BTreeMap<[u8; 32], (u64, Registration, bool)> = std::collections::BTreeMap::new();
-    for (output, value, bonded) in outputs.into_iter().filter(|((_, _, until, ..), ..)| *until > height) {
-        let (counted, first, first_bonded) = names.entry(output.1).or_insert((0, output, bonded));
-        *counted = counted.saturating_add(value);
-        let later = (output.2, std::cmp::Reverse(output.0)) > (first.2, std::cmp::Reverse(first.0));
-        if (bonded, later) > (*first_bonded, false) || bonded == *first_bonded && later {
-            (*first, *first_bonded) = (output, bonded);
-        }
-    }
-    names
-        .into_values()
-        .filter(|(counted, first, _)| *counted >= kept(first.5))
-        .map(|(counted, first, _)| (first, counted))
-        .collect()
-}
-
-/// The least a relay counts ([`registered`]) to stay registered, where its registration had to post `posted`: half
-/// of it, so the bond is held for the term and not lent for a block (audit #149). Set when the relay registers and
-/// when it renews, and moved by nothing else: a bond raised in place or a floor that rose keeps it.
-#[must_use]
-pub const fn kept(posted: u64) -> u64 {
-    posted / 2
-}
-
-/// The address of the bond of the relay `name` under `owner` and the term ending at `until`, which the owner alone
-/// opens, from the term's end, or before it to split a channel off, raise the bond or renew it (`state`). Coins
-/// that come to it are the bond's: what the hub's channels bring back. A relay's pay is held at one of these too,
-/// with `until` its release ([`pay_at`]).
-#[must_use]
-pub fn home(name: &[u8; 32], until: u64, owner: &TAddr) -> TAddr {
-    keys::t_shared(owner, &keys::relay_receiver(name), until)
-}
-
-/// Whether `relay`, the registration of a transaction that spends the bond `from` (its name, term's end and owner)
-/// before its term, carries that bond on: under the same owner, as a bond and not a channel, its term ending no
-/// sooner (`state`). Under the same name it is a renewal. Under another it is a rekey (`docs/network.md`, section 19):
-/// the old name is registered no longer from the next block, with its channels, and the new one keeps what the bond
-/// had to post while its term starts again. The spend is the bond owner's alone, ML-DSA-87 and SLH-DSA both, and the
-/// outpoint it spends cannot be spent again, so the relay's own key never suffices and no rekey is replayed. To
-/// [`revoked`] it is a revocation. A relay's pay and tally go by name: what the old name earned in the period follows
-/// the rules as they are, and the new name earns from its registration (provisional).
-#[must_use]
-pub fn carries((_, until, owner): ([u8; 32], u64, TAddr), relay: &tx::Relay) -> bool {
-    relay.receiver.is_none() && relay.owner == owner && relay.until >= until
-}
-
-/// The name a revocation moves the bond at `outpoint` to (`docs/network.md`, section 19): no lasting key hashes to it
-/// (`keys::node_name`), so no node signs a notice or a report for it, and its coins stay a bond at that name's
-/// address ([`home`]) to the term's end. Its owner may move it again to a real name.
-#[must_use]
-pub fn revoked(outpoint: &(Digest, u32)) -> [u8; 32] {
-    // The network's name too, so the name a revocation on one network gives is no name on another.
-    let digest = hash(Tag::Revoked, &[tx::NETWORK, &outpoint.0, &outpoint.1.to_le_bytes()]);
-    std::array::from_fn(|i| digest[i])
-}
-
 /// A transparent coin no transaction made, as an input names it and as it is.
 pub type Made = ((Digest, u32), TOutput);
 
+/// A registered relay as the period's pay and the bond's controller count it: its entry, its name and the least it
+/// counted in the period ([`counted`]).
+pub type Counted = (tx::Entry, checks::Name, u64);
+
+/// The relays `bonds` registers as a block comes, each with the least it counted as each block of the period came
+/// (`checks`, after [`Checks::hold`] of the block), not what it counts at the end, so a period's pay is earned on
+/// coins held through it.
+#[must_use]
+pub fn counted(bonds: &Bonds, checks: &Checks) -> Vec<Counted> {
+    bonds.registered().into_iter().map(|(at, held)| (at, held.name, checks.least(&held.name))).collect()
+}
+
 /// The relays' pay at block `height` out of `pool`, the coins set aside for them, with `bond` the bond of the period
 /// (spec: "How a relay is paid"; protocol 15). At the end
-/// of each period (`money::WEEK`) relay `j`, of weight `w` and bond `b`, is paid the larger of:
-/// - approved, `Y w min(b, B) k`, `Y` the yield (`money::YIELD`) and `k` scaling the total down to the payout `ρ Q`
+/// of each period (`money::WEEK`) relay `j`, of bond `b`, is paid the larger of:
+/// - approved, `Y min(b, B) k`, `Y` the yield (`money::YIELD`) and `k` scaling the total down to the payout `ρ Q`
 ///   (`money::payout`) where it falls short;
-/// - own, `min(ρ Q / max(n, T_n), Y w b)`, `T_n` the least relays (`money::relays_least`).
+/// - own, `min(ρ Q / max(n, T_n), Y b)`, `T_n` the least relays (`money::relays_least`).
 ///
-/// So the total is at most `2 ρ Q`, and pay per coin bonded at most `Y w`. The launch year's taper waits on its
-/// review. Each relay
-/// is paid what it earned ([`Checks::earned`]) of its pay, at the address `bonds` names for it ([`pay_at`]), never
-/// more than the pool holds. Like the treasury's, each coin is made by no transaction: its id is a hash of the
-/// height, the bond, the value and the address, so the id fixes the value even where a reorganization changes the
-/// pay (protocol 13). What is not earned stays in the pool. Returns the coins, each with the name of the relay
-/// paid, and what the pool keeps.
+/// So the total is at most `2 ρ Q`, and pay per coin bonded at most `Y`. Each relay is paid what it earned
+/// ([`Checks::earned`]) of its pay, into its entry ([`Bonds::next`]), never more than the pool holds. What is not
+/// earned stays in the pool. Returns each entry's pay with the name that earned it, and what the pool keeps.
 #[must_use]
 pub fn relay_pay(
     height: u64,
     pool: u64,
     bond: u64,
-    bonds: &[Bond],
+    relays: &[Counted],
     checks: &Checks,
-) -> (Vec<(Made, checks::Name)>, u64) {
+) -> (Vec<(tx::Entry, checks::Name, u64)>, u64) {
     if height == 0 || !height.is_multiple_of(money::WEEK) {
         return (vec![], pool);
     }
     let period = height / money::WEEK;
-    let (payout, n) = (u128::from(money::payout(pool, height)), bonds.len() as u128);
-    let yields = |w: u64, b: u64| u128::from(money::YIELD) * u128::from(w) * u128::from(b) / 1_000_000_000;
-    let approved: u128 = bonds.iter().map(|relay| yields(relay.3, relay.4.min(bond))).sum();
+    let (payout, n) = (u128::from(money::payout(pool, height)), relays.len() as u128);
+    let yields = |b: u64| u128::from(money::YIELD) * u128::from(b) / 1_000_000;
+    let approved: u128 = relays.iter().map(|relay| yields(relay.2.min(bond))).sum();
     let share = payout / n.max(u128::from(money::relays_least(period)));
-    let pay = |&(_, _, _, w, b): &Bond| {
-        let approved = yields(w, b.min(bond)) * payout.min(approved) / approved.max(1);
-        u64::try_from(approved.max(share.min(yields(w, b)))).unwrap_or(u64::MAX)
+    let pay = |b: u64| {
+        let approved = yields(b.min(bond)) * payout.min(approved) / approved.max(1);
+        u64::try_from(approved.max(share.min(yields(b)))).unwrap_or(u64::MAX)
     };
     let mut left = pool;
-    let mut coin = |relay @ ((tx, index), name, to, ..): &Bond| {
-        let value = checks.earned(name, pay(relay)).min(left);
+    let mut paid = |&(at, name, b): &Counted| {
+        let value = checks.earned(&name, pay(b)).min(left);
         left -= value;
-        let at = [&height.to_le_bytes()[..], tx, &index.to_le_bytes(), &value.to_le_bytes(), &to[..]];
-        (value > 0).then(|| (((hash(Tag::RelayPay, &at), 0), TOutput { value, t_addr: *to }), *name))
+        (value > 0).then_some((at, name, value))
     };
-    let made: Vec<_> = bonds.iter().filter_map(&mut coin).collect();
+    let made: Vec<_> = relays.iter().filter_map(&mut paid).collect();
     (made, left)
 }
 
 /// The bond after block `height`, `bond` before it: at a period's end, paused at `money::bond_paused` through the
-/// launch year, then stepped by the relays `bonds` registered, each counting what it holds over the bond, one at
+/// launch year, then stepped by the registered `relays`, each counting what it holds over the bond, one at
 /// most (`money::bond_step`; protocol 15).
 #[must_use]
-pub fn next_bond(height: u64, bond: u64, bonds: &[Bond]) -> u64 {
+pub fn next_bond(height: u64, bond: u64, relays: &[Counted]) -> u64 {
     if height == 0 || !height.is_multiple_of(money::WEEK) {
         return bond;
     }
@@ -294,68 +227,35 @@ pub fn next_bond(height: u64, bond: u64, bonds: &[Bond]) -> u64 {
         return money::bond_paused(height);
     }
     let full = |b: u64| u64::try_from(u128::from(b) * 1_000 / u128::from(bond)).unwrap_or(u64::MAX).min(1_000);
-    money::bond_step(height, bond, bonds.iter().map(|relay| full(relay.4)).sum())
+    money::bond_step(height, bond, relays.iter().map(|relay| full(relay.2)).sum())
 }
 
-/// A registered relay as its pay names it: its bond, its name, the address it is paid at, its weight in thousandths
-/// ([`weight`]) and the least it counted in the period ([`bonds`]).
-pub type Bond = ((Digest, u32), checks::Name, TAddr, u64, u64);
-
-/// The relays `registered` as block `height` comes, as it pays them ([`relay_pay`]) and the bond's controller counts
-/// them ([`next_bond`]): each with the least it counted as each block of the period came (`checks`, after
-/// [`Checks::hold`] of the block), not what it counts at the end, so a period's pay is earned on coins held through
-/// it.
+/// Half `half` (0 or 1) of the treasury's share of block `height`, if the block has one: the transaction id and
+/// index a transparent input names it by, and the output. The first half is the share rounded down, the second the
+/// rest. No transaction made it, so its id is a hash of the height under a tag of its own; it is the same on every
+/// chain that reaches the height, so a reorganization cannot take it back.
 #[must_use]
-pub fn bonds(height: u64, registered: &[(Registration, u64)], checks: &Checks) -> Vec<Bond> {
-    let bond = |(relay, _): &(Registration, u64)| {
-        (relay.0, relay.1, pay_at(&relay.1, &relay.3, height), weight(relay.4), checks.least(&relay.1))
-    };
-    registered.iter().map(bond).collect()
+pub fn treasury(height: u64, half: u32) -> Option<((Digest, u32), TOutput)> {
+    let (id, share) = (hash(Tag::Treasury, &[&height.to_le_bytes()]), money::treasury(height));
+    let value = if half == 0 { share / 2 } else { share - share / 2 };
+    (value > 0 && half < 2).then_some(((id, half), TOutput { value, t_addr: TREASURY }))
 }
 
-/// Where block `height` pays the relay `name` whose bond comes back to `owner`: an address the owner alone opens
-/// `money::HOLD` blocks on (the owner's decision, 2026-12-13, protocol 15). The pay leaves the pool when it is
-/// earned and waits a quarter, whatever the bond's term, so a wrong proved within it takes the pay back.
+/// The treasury's coins that become its own at block `height`: half of each block's share at `vests(h, 0)`, as a
+/// reward matures, and the other half a year on, at `vests(h, 1)`, so the whole treasury is its own by year 5
+/// (protocol 15; spec, decisions log 2026-12-18). Each keeps the id of the block that paid it.
 #[must_use]
-pub fn pay_at(name: &[u8; 32], owner: &TAddr, height: u64) -> TAddr {
-    home(name, height.saturating_add(money::HOLD), owner)
+pub fn vested(height: u64) -> Vec<((Digest, u32), TOutput)> {
+    let first = height.checked_sub(money::MATURITY).and_then(|h| treasury(h, 0));
+    let second = height.checked_sub(money::YEAR).and_then(|h| treasury(h, 1));
+    first.into_iter().chain(second).collect()
 }
 
-/// A relay's term weight for a bond posted for `term` blocks, in thousandths: 1,000 at the least term
-/// (`money::TERM`), 2,000 at twice it and longer, the term chosen and not its age, so a year's bond weighs 2 from its
-/// first period.
+/// The height at which half `half` of the treasury's share of block `height` is its own: `money::MATURITY` blocks on
+/// for the first, `money::YEAR` for the second.
 #[must_use]
-pub fn weight(term: u64) -> u64 {
-    1_000 * term.clamp(money::TERM, 2 * money::TERM) / money::TERM
-}
-
-/// The treasury's coin of block `height`, if the block has one: the transaction id and index a transparent input
-/// names it by, and the output. No transaction made it, so its id is a hash of the height under a tag of its own;
-/// it is the same on every chain that reaches the height, so a reorganization cannot take it back.
-#[must_use]
-pub fn treasury(height: u64) -> Option<((Digest, u32), TOutput)> {
-    let (id, value) = (hash(Tag::Treasury, &[&height.to_le_bytes()]), money::treasury(height));
-    (value > 0).then_some(((id, 0), TOutput { value, t_addr: TREASURY }))
-}
-
-/// The treasury's coin that becomes its own at block `height`, if one does: that of block `h` at `vests(h)`, so
-/// the whole treasury vests by year 8, as fast as it was paid (protocol 15; spec, decisions log 2026-12-13). The
-/// coin keeps the id of the block that paid it.
-#[must_use]
-pub fn vested(height: u64) -> Option<((Digest, u32), TOutput)> {
-    let paid = if height <= 2 * money::MATURITY {
-        height.checked_sub(money::MATURITY).filter(|h| *h > 0)
-    } else {
-        height.is_multiple_of(2).then_some(height / 2)
-    };
-    treasury(paid?)
-}
-
-/// The height at which the treasury's coin of block `height` is its own: `money::MATURITY` blocks on, or twice its
-/// height, whichever is later.
-#[must_use]
-pub fn vests(height: u64) -> u64 {
-    height.saturating_add(money::MATURITY).max(height.saturating_mul(2))
+pub fn vests(height: u64, half: u32) -> u64 {
+    height.saturating_add(if half == 0 { money::MATURITY } else { money::YEAR })
 }
 
 /// The `rho` of coinbase output `index` at `height`. Its parts differ in number from a transaction output's
@@ -458,12 +358,13 @@ mod tests {
 
     #[test]
     fn the_treasury_has_its_share_and_the_miner_the_rest() {
-        let ((id, index), coin) = treasury(HEIGHT).unwrap();
-        assert_eq!((index, coin.value, coin.t_addr), (0, share(HEIGHT), TREASURY));
+        let ((id, index), coin) = treasury(HEIGHT, 1).unwrap();
+        assert_eq!((index, coin.value, coin.t_addr), (1, share(HEIGHT) - share(HEIGHT) / 2, TREASURY));
         assert_eq!(TREASURY, keys::t_address(&keys::transparent(&[0x69; 32], 0)), "the placeholder's wallet");
-        assert_ne!(id, treasury(HEIGHT + 1).unwrap().0.0, "a coin of its own each block");
+        assert_ne!(id, treasury(HEIGHT + 1, 1).unwrap().0.0, "coins of its own each block");
         assert!(!valid(&pay(HEIGHT, &[(miner(), money::subsidy(HEIGHT))], [1; 32]), 0), "the miner takes it all");
-        assert!(treasury(0).is_none() && treasury(money::HALVING).is_none(), "nothing at genesis or after four years");
+        let none = |height| (0..2).all(|half| treasury(height, half).is_none());
+        assert!(none(0) && none(money::HALVING), "nothing at genesis or after four years");
         let after = money::HALVING;
         assert!(
             valid(&pay(after, &[(miner(), money::subsidy(after) / 1_000 * 900)], [1; 32]), 0),
@@ -476,17 +377,26 @@ mod tests {
         assert_ne!(rho(HEIGHT, 0), note::rho(&[0; 64], 0));
         assert_ne!(rho(HEIGHT, 0), rho(HEIGHT, 1));
         assert_eq!(matures_at(HEIGHT), HEIGHT + money::MATURITY);
-        // The treasury's coin of block h vests at the later of h + MATURITY and 2h, and each vests once.
-        let m = money::MATURITY;
-        assert_eq!((vests(1), vests(m), vests(m + 1), vests(419_999)), (1 + m, 2 * m, 2 * m + 2, 839_998));
-        let paid: Vec<u64> = (0..4 * m + 10)
-            .filter_map(vested)
-            .map(|((id, _), _)| id)
-            .map(|id| (1..4 * m).find(|h| treasury(*h).is_some_and(|((own, _), _)| own == id)).unwrap())
-            .collect();
-        assert_eq!(paid, (1..=2 * m + 4).collect::<Vec<_>>(), "every block's coin, in order, once");
-        assert!((1..4 * m).all(|h| vested(vests(h)).map(|(at, _)| at) == treasury(h).map(|(at, _)| at)));
-        assert_eq!(vested(839_998).map(|(_, coin)| coin.value), Some(money::treasury(419_999)));
-        assert!(vested(840_000).is_none());
+        // Each block's share is two coins: half when a reward matures, the rest a year on; each vests once, and
+        // the two make the share, an odd unit in the second.
+        let (m, year) = (money::MATURITY, money::YEAR);
+        assert_eq!((vests(1, 0), vests(1, 1), vests(419_999, 1)), (1 + m, 1 + year, 419_999 + year));
+        for h in [1, 2, m, year - 1, year, 419_999] {
+            let share = money::treasury(h);
+            let halves: Vec<u64> = (0..2).filter_map(|half| treasury(h, half)).map(|(_, coin)| coin.value).collect();
+            assert_eq!((halves.iter().sum::<u64>(), halves[1] - halves[0]), (share, share % 2));
+            for half in 0..2 {
+                let at = treasury(h, half).map(|(at, _)| at);
+                assert!(vested(vests(h, half)).iter().any(|(own, _)| Some(*own) == at));
+            }
+        }
+        assert!(treasury(0, 0).is_none() && treasury(1, 2).is_none(), "genesis pays nothing; two halves");
+        let first: usize = (0..=m + 3).map(|h| vested(h).len()).sum();
+        assert_eq!(first, 3, "the first halves of blocks 1 to 3, the second a year on");
+        assert_eq!(vested(year).len(), 1, "block 0 paid nothing");
+        assert_eq!(vested(year + 1).len(), 2);
+        let (share, last) = (money::treasury(419_999), 419_999 + year);
+        assert_eq!(vested(last).iter().map(|(_, coin)| coin.value).collect::<Vec<_>>(), [share - share / 2]);
+        assert!(vested(last + 1).is_empty(), "all by year 5");
     }
 }

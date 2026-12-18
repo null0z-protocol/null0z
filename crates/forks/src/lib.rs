@@ -111,6 +111,34 @@ pub struct Forks {
     undos: VecDeque<Undo>,
     /// The state's height at the last snapshot.
     saved: u64,
+    /// Whether the caller writes the snapshots ([`Forks::save_aside`]), not [`Forks::add`].
+    aside: bool,
+}
+
+/// A snapshot made in memory by [`Forks::snapshot`], for its caller to write with the forks let go.
+pub struct Snapshot {
+    /// The file's parts in order: its start, the state, then the undos and headers.
+    parts: [Vec<u8>; 3],
+    dir: PathBuf,
+    /// The floor it was made at, and the first file of proofs written after it.
+    floor: u64,
+    proofs: u32,
+}
+
+impl Snapshot {
+    /// Writes the snapshot beside the old one and renames it over it, so a crash leaves one of the two whole.
+    ///
+    /// # Errors
+    /// If the disk fails: the snapshot before stays whole.
+    pub fn write(&self) -> io::Result<()> {
+        let new = self.dir.join("snapshot.new");
+        let mut file = File::create(&new)?;
+        for part in &self.parts {
+            file.write_all(part)?;
+        }
+        file.sync_all()?;
+        fs::rename(new, self.dir.join("snapshot"))
+    }
 }
 
 struct Known {
@@ -166,8 +194,23 @@ impl Forks {
             known.aux = Some(auxes.append(&std::mem::take(&mut known.header.aux))?);
         }
         let (dir, saved, shed, low) = (dir.to_path_buf(), state.height(), 0, usize::MAX);
-        let mut forks =
-            Forks { dir, archive, state, store, proofs, merges, auxes, late, shed, low, blocks, active, undos, saved };
+        let mut forks = Forks {
+            dir,
+            archive,
+            state,
+            store,
+            proofs,
+            merges,
+            auxes,
+            late,
+            shed,
+            low,
+            blocks,
+            active,
+            undos,
+            saved,
+            aside: false,
+        };
         for at in records {
             let (block, work) = forks.read(at, true)?;
             if let Err(Refused::Disk(kind)) = forks.take(&block, |_, _| work, Some(at), u64::MAX, &proof_ok) {
@@ -414,10 +457,24 @@ impl Forks {
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
     ) -> Result<bool, Refused> {
         let changed = self.take(block, work, None, now, &proof_ok)?;
-        if self.state.height() >= self.saved + EVERY {
+        if !self.aside && self.due() {
             self.save().map_err(|e| Refused::Disk(e.kind()))?;
         }
         Ok(changed)
+    }
+
+    /// Leaves the snapshots every `EVERY` blocks to the caller, who writes them with the forks let go when
+    /// [`Forks::due`] says one is (a node, whose chain is locked while a snapshot is written). The first is due
+    /// `early` blocks (at most `EVERY`) sooner, so nodes that started together do not all write at one height.
+    pub fn save_aside(&mut self, early: u64) {
+        self.aside = true;
+        self.saved = self.saved.saturating_sub(early % EVERY);
+    }
+
+    /// Whether a snapshot is due: `EVERY` blocks since the last.
+    #[must_use]
+    pub fn due(&self) -> bool {
+        self.state.height() >= self.saved + EVERY
     }
 
     /// `add`, for a block that is already in the block files if `at` says where.
@@ -433,6 +490,7 @@ impl Forks {
         if self.blocks.contains_key(&id) {
             return Ok(false);
         }
+        state::unmerged(block).map_err(Refused::Invalid)?;
         let (total, key, seen) = self.fits(&header, now)?;
         let work = chain::work_of(&header, &key, work).filter(|work| chain::meets(work, header.difficulty));
         let work = work.ok_or(Refused::Work)?;
@@ -673,21 +731,27 @@ impl Forks {
     /// # Errors
     /// If the disk fails: the snapshot before stays whole.
     pub fn save(&mut self) -> io::Result<()> {
+        let snapshot = self.snapshot()?;
+        snapshot.write()?;
+        self.saved(&snapshot)
+    }
+
+    /// The snapshot [`Forks::save`] writes, made in memory for the caller to write ([`Snapshot::write`]) and hand
+    /// back to [`Forks::saved`]. Headers of side branches below the floor are dropped, and blocks that arrive from now
+    /// on go to a new file, which is where opening starts reading.
+    ///
+    /// # Errors
+    /// If a new block file cannot be made.
+    pub fn snapshot(&mut self) -> io::Result<Snapshot> {
         let (from, proofs, floor, active) = (self.store.turn()?, self.proofs.turn()?, self.floor(), &self.active);
         let on_chain =
             |id: &Digest, h: &Header| usize::try_from(h.height).is_ok_and(|height| active.get(height) == Some(id));
         let archive = self.archive;
         self.blocks.retain(|id, known| archive || known.header.height >= floor || on_chain(id, &known.header));
 
-        // Written beside the old snapshot and renamed over it, so a crash leaves one of the two whole; and piece
-        // by piece, so the state, which is most of it, is in memory once more and not twice.
-        let new = self.dir.join("snapshot.new");
-        let mut file = File::create(&new)?;
+        // In parts, so the state, which is most of it, is in memory once more and not twice.
         let state = self.state.encode();
         let start = [&NEW.to_le_bytes()[..], &from.to_le_bytes(), &(state.len() as u64).to_le_bytes()].concat();
-        file.write_all(&start)?;
-        file.write_all(&state)?;
-        drop(state);
         let mut b = (self.undos.len() as u64).to_le_bytes().to_vec();
         for undo in self.undos.iter().map(Undo::encode) {
             b.extend((undo.len() as u64).to_le_bytes());
@@ -701,23 +765,31 @@ impl Forks {
             );
             b.extend([&has[..], &seen.encode()].concat());
         }
-        file.write_all(&b)?;
-        file.sync_all()?;
-        fs::rename(new, self.dir.join("snapshot"))?;
         self.saved = self.state.height();
+        Ok(Snapshot { parts: [start, state, b], dir: self.dir.clone(), floor, proofs })
+    }
 
-        if !self.archive {
-            let needed = self.blocks.values().filter(|known| known.header.height >= floor);
-            self.store.keep(&needed.map(|known| known.at.0).collect())?;
-            // The proofs of side branches above the floor stay too, so a switch onto one within `KEEP` blocks
-            // needs no archive node (audit #41).
-            let side =
-                self.blocks.iter().filter(|(id, known)| known.header.height >= floor && !on_chain(id, &known.header));
-            let files = side.filter_map(|(_, known)| self.store.read(known.at).ok()?.get(32..36)?.try_into().ok());
-            let kept = files.map(u32::from_le_bytes).chain([proofs - 1]).collect();
-            self.proofs.keep(&kept)?;
+    /// Drops, once `snapshot` is written, what a node no longer needs: block files with nothing at or above its
+    /// floor, and the proofs of every block before it.
+    ///
+    /// # Errors
+    /// If a file cannot be deleted.
+    pub fn saved(&mut self, snapshot: &Snapshot) -> io::Result<()> {
+        if self.archive {
+            return Ok(());
         }
-        Ok(())
+        let (floor, proofs, active) = (snapshot.floor, snapshot.proofs, &self.active);
+        let on_chain =
+            |id: &Digest, h: &Header| usize::try_from(h.height).is_ok_and(|height| active.get(height) == Some(id));
+        let needed = self.blocks.values().filter(|known| known.header.height >= floor);
+        self.store.keep(&needed.map(|known| known.at.0).collect())?;
+        // The proofs of side branches above the floor stay too, so a switch onto one within `KEEP` blocks
+        // needs no archive node.
+        let side =
+            self.blocks.iter().filter(|(id, known)| known.header.height >= floor && !on_chain(id, &known.header));
+        let files = side.filter_map(|(_, known)| self.store.read(known.at).ok()?.get(32..36)?.try_into().ok());
+        let kept = files.map(u32::from_le_bytes).chain([proofs - 1]).collect();
+        self.proofs.keep(&kept)
     }
 }
 
@@ -750,10 +822,10 @@ const NEW: u32 = u32::MAX;
 pub type Traced = Vec<(u64, Digest)>;
 
 /// What a snapshot holds: the block file to read on from, the state, the undo data and the known blocks.
-type Snapshot = (u32, State, VecDeque<Undo>, HashMap<Digest, Known>);
+type Opened = (u32, State, VecDeque<Undo>, HashMap<Digest, Known>);
 
 /// Reads the snapshot `Forks::save` wrote.
-fn snapshot(mut b: &[u8]) -> Option<Snapshot> {
+fn snapshot(mut b: &[u8]) -> Option<Opened> {
     let b = &mut b;
     let mut from = u32::from_le_bytes(*take(b)?);
     let new = from == NEW;
@@ -871,7 +943,7 @@ mod tests {
             t_outputs: vec![],
             fee: 0,
             proof: vec![proof],
-            relay: None,
+            bond: None,
         }
     }
 
@@ -985,6 +1057,30 @@ mod tests {
     }
 
     #[test]
+    fn a_snapshot_left_aside_is_written_by_the_caller_and_read_back() {
+        let dir = dir("aside");
+        let (mut forks, mut ours) = start(&dir, 2);
+        forks.save_aside(2);
+        let blocks = mine(&mut ours, usize::try_from(EVERY).unwrap() - 2, 0);
+        let written = || fs::metadata(dir.join("snapshot")).and_then(|file| file.modified()).ok();
+        let before = written();
+        for b in blocks {
+            assert_eq!(add(&mut forks, &b), Ok(true));
+        }
+        assert!(forks.due() && written() == before, "due, and not written by `add`");
+        let snapshot = forks.snapshot().unwrap();
+        assert!(!forks.due());
+        for b in mine(&mut ours, 1, 0) {
+            assert_eq!(add(&mut forks, &b), Ok(true), "a block comes while the snapshot is written");
+        }
+        snapshot.write().unwrap();
+        forks.saved(&snapshot).unwrap();
+        drop(forks);
+        assert!(*open(&dir).state() == ours, "read back from the snapshot and the block after it");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn a_heavier_chain_with_a_bad_block_is_refused_and_ours_put_back() {
         let dir = dir("bad-block");
         let (mut forks, mut ours) = start(&dir, 2);
@@ -1093,44 +1189,21 @@ mod tests {
         state.apply(&first, &WORK, NOW, |_| true).unwrap();
         add(&mut forks, &first).unwrap();
         assert!(forks.block(&first.header.id()).unwrap().encode() == first.encode(), "held whole at first");
-        // A merged block is held whole too, its merge with its proofs; one whose merge is only a hash is not taken.
+        // A block that carries a merge is refused before it is kept, whole or light: nothing of it is stored.
         let pruned = |proof| Tx { proof: vec![proof; 64], ..spend(&state, proof) };
         let mut merged = with(&state, 0, 0, vec![pruned(2), pruned(3)]);
         merged.merge = vec![7; 100];
         merged.header.txs = merged.txs_root();
-        assert_eq!(add(&mut forks, &Block::decode(&merged.light()).unwrap()), Err(Refused::Header));
-        state.apply(&merged, &WORK, NOW, |_| true).unwrap();
-        add(&mut forks, &merged).unwrap();
-        assert!(forks.block(&merged.header.id()).unwrap().encode() == merged.encode(), "its merge with its proofs");
-        // A block of three payments, and a merge made of it later.
+        let kept = stored(&dir);
+        for b in [&merged, &Block::decode(&merged.light()).unwrap()] {
+            assert_eq!(add(&mut forks, b), Err(Refused::Invalid(Reject::Merged)));
+        }
+        assert!(stored(&dir) == kept && forks.header(&merged.header.id()).is_none());
+        // A block of three payments, held whole until its proofs go.
         let second = with(&state, 0, 0, vec![spend(&state, 4), spend(&state, 5), spend(&state, 6)]);
         state.apply(&second, &WORK, NOW, |_| true).unwrap();
         add(&mut forks, &second).unwrap();
         let mut rival = state.clone();
-        let (at, held, of) = forks.unmerged(2).unwrap();
-        assert_eq!((at, &of[..]), (4, &[0, 1, 2][..]), "the block of one payment is passed over: it keeps its proof");
-        forks.merged(held, &of, &[2; 100]).unwrap();
-        assert!(forks.unmerged(0).is_none());
-        let late = forks.block(&second.header.id()).unwrap();
-        assert_eq!((late.header.id(), &late.merge), (second.header.id(), &vec![2; 100]), "the same block");
-        assert!(late.txs.iter().all(Tx::pruned));
-        // Its light form shows the merge, so a node that asks for it takes the block whole (audit #39).
-        assert_eq!(forks.light(&second.header.id()).unwrap().merge.len(), 64);
-        // A node that never saw the proofs takes the block with its merge, and not with a false one: that is not
-        // kept under the block's ID, where it would stand in the way of the true one (audit #14, #40).
-        let (other, mut theirs) = (dir.with_extension("late"), State::default());
-        let mut fresh = open(&other);
-        for b in mine(&mut theirs, 2, 0).iter().chain([&first, &merged]) {
-            add(&mut fresh, b).unwrap();
-        }
-        let only = |asked: Proved<'_>| !matches!(asked, Proved::Merge(_, merge) if merge != [2; 100]);
-        let mut false_merge = Block::decode(&late.encode()).unwrap();
-        false_merge.merge = vec![3; 100];
-        assert!(matches!(fresh.add(&false_merge, |_, _| WORK, NOW, only), Err(Refused::Header)));
-        assert!(fresh.header(&late.header.id()).is_none());
-        fresh.add(&late, |_, _| WORK, NOW, only).unwrap();
-        assert!(*fresh.state() == state);
-        fs::remove_dir_all(&other).unwrap();
         let days = usize::try_from(2 * EVERY).unwrap();
         for b in mine(&mut state, days, 0) {
             add(&mut forks, &b).unwrap();
@@ -1138,14 +1211,13 @@ mod tests {
         assert!(forks.block(&first.header.id()).is_none(), "its proofs went with the second snapshot");
         let light = forks.light(&first.header.id()).unwrap();
         assert!(light.encode() == first.light() && light.txs_root() == first.header.txs, "the rest is its header's");
-        // Its merge was made before its proofs went, so it is still held whole.
-        assert!(forks.block(&second.header.id()).unwrap().encode() == late.encode());
+        assert!(forks.block(&second.header.id()).is_none(), "and the second's");
         // A rival chain with more work takes the old one off and is refused: the old one goes back without proofs.
         let mut blocks = mine(&mut rival, days, 1);
         blocks.push(block(&rival, 1, 1));
         assert_eq!(forks.reorganized(), None);
         let refused: Vec<_> = blocks.iter().map(|b| add(&mut forks, b)).collect();
-        assert!(forks.reorganized().is_some() && forks.reorganized().is_none(), "a merging node is sent back once");
+        assert!(forks.reorganized().is_some() && forks.reorganized().is_none(), "sent back once");
         assert_eq!(refused.last(), Some(&Err(Refused::Invalid(Reject::Coinbase))));
         assert!(*forks.state() == state);
         fs::remove_dir_all(&dir).unwrap();

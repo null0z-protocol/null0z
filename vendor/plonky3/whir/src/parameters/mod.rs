@@ -4,9 +4,11 @@ use alloc::vec::Vec;
 use core::fmt::Display;
 
 mod folding;
+pub mod hidden;
 pub mod whir;
 
 pub use folding::{FoldingFactor, FoldingFactorError};
+pub use hidden::{Hidden, Oracle};
 pub use p3_security::whir::SecurityAssumption;
 pub use whir::{RoundConfig, TerminalBudget, WhirConfig, WhirConfigError};
 

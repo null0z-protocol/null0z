@@ -107,6 +107,27 @@ use crate::strategy::{Basis, FromTable, IntoTranscriptField, ReprSumcheckProver,
 pub struct BitRingSwitchClaims<F, EF = F> {
     /// One reduction per claim, in the order the claims are bound.
     reductions: Vec<BitRingSwitch<F, EF>>,
+    /// The low blocks claims leave out, in the order they were asked.
+    cuts: Vec<Cut<F, EF>>,
+}
+
+/// A low block one claim leaves out: the slots whose leading coordinates are all zero.
+///
+/// The claim at `r = (r_up, r_low)` then weighs slot `w` by
+///
+/// ```text
+///     eq(r, w) - scale * eq((0, r_low), w)      scale = prod_i (1 - r_up[i])
+/// ```
+///
+/// which is zero inside the block and `eq(r, w)` outside it. The claim sends one element, of this weight.
+#[derive(Clone, Debug)]
+struct Cut<F, EF> {
+    /// The claim that leaves the block out.
+    claim: usize,
+    /// The claim at `(0, r_low)`, under the same weights.
+    block: BitRingSwitch<F, EF>,
+    /// `prod_i (1 - r_up[i])`.
+    scale: EF,
 }
 
 /// What one claim of a batch sends: its tensor element, and its successor elements.
@@ -175,7 +196,45 @@ impl<F: TowerLevel, EF: BitCoordinates + ExtensionField<F>> BitRingSwitchClaims<
                 actual: other.num_variables(),
             });
         }
-        Ok(Self { reductions })
+        Ok(Self {
+            reductions,
+            cuts: Vec::new(),
+        })
+    }
+
+    /// The same batch with claim `claim` leaving out the block of the `low` trailing coordinates.
+    ///
+    /// # Errors
+    ///
+    /// The claim is not there, carries no weights of its own, or the block is the whole packing.
+    pub fn cut(mut self, claim: usize, low: usize) -> Result<Self, BitRingSwitchError> {
+        let refused = BitRingSwitchError::Cut { claim, low };
+        let Some(reduction) = self.reductions.get(claim) else {
+            return Err(refused);
+        };
+        let (Some(weights), Some(up)) = (
+            reduction.low_weights(),
+            self.num_variables().checked_sub(low).filter(|&up| up > 0),
+        ) else {
+            return Err(refused);
+        };
+        let (r_up, r_low) = reduction.high().split_at(up);
+        let scale = r_up.iter().map(|&r| EF::ONE - r).product();
+        let point = Point::new([&EF::zero_vec(up), r_low].concat());
+        let block = BitRingSwitch::with_low_weights(&point, weights)?;
+        self.cuts.push(Cut {
+            claim,
+            block,
+            scale,
+        });
+        Ok(self)
+    }
+
+    /// Every reduction a weight is made of: the claims, then the blocks they leave out.
+    fn terms(&self) -> impl Iterator<Item = &BitRingSwitch<F, EF>> {
+        self.reductions
+            .iter()
+            .chain(self.cuts.iter().map(|cut| &cut.block))
     }
 
     /// The claims, in the order they are bound.
@@ -273,7 +332,20 @@ where
                     .batch_drawn(&draws.batching_point, alpha)
                     .expect("the transcript draws what every claim's kind batches with")
             })
+            .chain(self.cuts.iter().map(|cut| {
+                cut.block
+                    .batch_scaled(&draws.batching_point, cut.scale)
+                    .expect("a block carries weights and no successor")
+            }))
             .collect()
+    }
+
+    /// `lambda^i` for each claim, then each block's under its claim's.
+    fn term_weights(&self, lambda: EF) -> Vec<EF> {
+        let mut weights = claim_weights(lambda, self.reductions.len());
+        let blocks: Vec<EF> = self.cuts.iter().map(|cut| weights[cut.claim]).collect();
+        weights.extend(blocks);
+        weights
     }
 
     /// Reduce every claim to one claim about the packing, at one point.
@@ -289,7 +361,7 @@ where
     ///
     /// # Panics
     ///
-    /// Panics unless the packing has the variables the evaluation points leave.
+    /// Panics unless the packing has the variables the evaluation points leave, or if a claim has a cut.
     pub fn prove<R, Challenger, S>(
         &self,
         packing: &BitPacking<F, S>,
@@ -302,6 +374,10 @@ where
         Challenger: FieldChallenger<F> + GrindingChallenger<Witness = F>,
         S: Borrow<[F]>,
     {
+        assert!(
+            self.cuts.is_empty(),
+            "a batch with a cut is proven deferred"
+        );
         // A batch of one is the one-claim reduction, its compact rounds included.
         if let [reduction] = self.reductions.as_slice() {
             let (proof, point, value) = reduction.prove::<R, _, _>(packing, challenger);
@@ -422,6 +498,9 @@ where
             .find(|&count| count != expected)
         {
             return Err(BitRingSwitchProofError::ClaimCount { expected, actual });
+        }
+        if !self.cuts.is_empty() {
+            return Err(BitRingSwitchError::CutRounds.into());
         }
 
         // A batch of one replays the one-claim reduction it was proved with.
@@ -546,31 +625,41 @@ where
             return Err(BitRingSwitchError::DeferredSuccessor);
         }
 
-        // Each claim's banks, from the caller where it holds them, from the packing otherwise.
+        // Each claim's banks, from the caller where it holds them, from the packing otherwise; then each
+        // block's, which no caller holds.
         let banks = self
-            .reductions
-            .iter()
+            .terms()
             .enumerate()
             .map(
                 |(index, reduction)| match suffix_tensors.get(index).copied().flatten() {
-                    Some(tensors) if tensors.depth() == depth => tensors.banks().to_vec(),
+                    Some(tensors) if tensors.depth() == depth && index < self.reductions.len() => {
+                        tensors.banks().to_vec()
+                    }
                     _ => reduction.suffix_bank_tensors(packing, depth),
                 },
             )
             .collect::<Vec<_>>();
-        let claims = self
+        let total = |reduction: &BitRingSwitch<F, EF>, banks: &Vec<BitTensor<EF, F>>| {
+            let tail = &reduction.high()[num_variables - depth..];
+            let split = SuffixTensors::new(banks.clone()).expect("a power of two banks");
+            split.total(tail)
+        };
+        let mut claims = self
             .reductions
             .iter()
             .zip(&banks)
-            .map(|(reduction, banks)| {
-                let tail = &reduction.high()[num_variables - depth..];
-                let split = SuffixTensors::new(banks.clone()).expect("a power of two banks");
-                ClaimElements {
-                    tensor: split.total(tail),
-                    successor: None,
-                }
+            .map(|(reduction, banks)| ClaimElements {
+                tensor: total(reduction, banks),
+                successor: None,
             })
             .collect::<Vec<_>>();
+        // A claim with a cut sends its element less the block's, scaled on the first leg.
+        for (cut, banks) in self.cuts.iter().zip(&banks[self.reductions.len()..]) {
+            let block = total(&cut.block, banks);
+            claims[cut.claim]
+                .tensor
+                .add_scaled_columns(&block, cut.scale);
+        }
 
         let mut transcript = BitRingSwitchClaimsProverTranscript::<Challenger, F, EF>::new(
             challenger,
@@ -580,7 +669,7 @@ where
         transcript.finish();
 
         let batches = self.batches(&draws);
-        let weights = claim_weights(draws.lambda, self.reductions.len());
+        let weights = self.term_weights(draws.lambda);
         let sum = Self::batched_sum(&batches, &claims, &weights);
         let weight = DeferredWeight::new(batches, &banks, &weights, sum);
         Ok((BitRingSwitchDeferredProof { claims }, weight))
@@ -649,7 +738,7 @@ where
         transcript.finish();
 
         let batches = self.batches(&draws);
-        let weights = claim_weights(draws.lambda, self.reductions.len());
+        let weights = self.term_weights(draws.lambda);
         let sum = Self::batched_sum(&batches, &proof.claims, &weights);
         Ok(DeferredClosing::new(self, batches, weights, sum))
     }
@@ -683,6 +772,9 @@ where
     }
 
     /// `sum_i lambda^i * sigma_i`, the sum the shared rounds start from.
+    ///
+    /// A claim with a cut sent one element for its whole weight, so its rows under the claim's own stage are
+    /// the claim's and the block's sums together: the blocks' stages, which follow the claims', are not read.
     fn batched_sum(
         batches: &[BitRingSwitchBatch<'_, F, EF>],
         claims: &[ClaimElements<F, EF>],
@@ -716,7 +808,7 @@ where
         r_prime: &Point<EF>,
     ) -> Result<EF, BitRingSwitchError> {
         let mut closing = EF::ZERO;
-        for ((reduction, batch), &weight) in self.reductions.iter().zip(batches).zip(weights) {
+        for ((reduction, batch), &weight) in self.terms().zip(batches).zip(weights) {
             // The point names every coordinate the shared prefix leaves to this claim.
             //
             // Checked before the split below.
@@ -735,6 +827,51 @@ where
             let gate = boolean_equality(&reduction.high()[prefix..prefix + own], selected);
             let inside = batch.closing_weight(&Point::new(rest.to_vec()))?;
             closing += weight * gate * inside;
+        }
+        Ok(closing)
+    }
+
+    /// [`Self::closing_weight`] at the `2^head` points whose first `head` coordinates are Boolean, bit `i` of the
+    /// point's index the `i`th, and whose rest is `tail`.
+    ///
+    /// A claim's slot address fixes its first coordinates: where they cover the head, one point of the cube lies in
+    /// the slot; where they do not, the claim's own weight is read on the head left.
+    pub(super) fn closing_weights(
+        &self,
+        batches: &[BitRingSwitchBatch<'_, F, EF>],
+        weights: &[EF],
+        prefix: usize,
+        head: usize,
+        tail: &[EF],
+    ) -> Result<Vec<EF>, BitRingSwitchError> {
+        let mut closing = alloc::vec![EF::ZERO; 1 << head];
+        for ((reduction, batch), &weight) in self.terms().zip(batches).zip(weights) {
+            let actual = prefix + head + tail.len();
+            if actual != reduction.num_variables() {
+                return Err(BitRingSwitchError::WidthMismatch {
+                    expected: reduction.num_variables(),
+                    actual,
+                });
+            }
+            let own = reduction.fixed_prefix().0 - prefix;
+            let bits = &reduction.high()[prefix..prefix + own];
+            let at: usize = (0..own.min(head))
+                .filter(|&i| bits[i] == EF::ONE)
+                .map(|i| 1 << i)
+                .sum();
+            if own >= head {
+                let gate = boolean_equality(&bits[head..], &tail[..own - head]);
+                let inside = batch.closing_weight(&Point::new(tail[own - head..].to_vec()))?;
+                closing[at] += weight * gate * inside;
+            } else {
+                for (z, inside) in batch
+                    .closing_weights(head - own, tail)?
+                    .into_iter()
+                    .enumerate()
+                {
+                    closing[at | z << own] += weight * inside;
+                }
+            }
         }
         Ok(closing)
     }

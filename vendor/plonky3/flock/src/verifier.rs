@@ -44,7 +44,7 @@ pub fn verify_wired(
     challenger: &mut FlockChallenger,
 ) -> Result<(), VerificationError> {
     // Bind the statement, then the commitment, where the prover did.
-    public.bind(batch, challenger)?;
+    public.bind(batch, wiring, challenger)?;
     let pcs = keccak320::plain_commitment(batch.log_n(), &config.pcs, 1)?;
     pcs.observe(&proof.commitment, challenger);
 

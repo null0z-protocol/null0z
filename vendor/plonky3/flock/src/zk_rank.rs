@@ -8,7 +8,8 @@
 //! Env: `PAD` (words of unread random bits an instance), `GATES` (words of random gates of each kind an instance),
 //! `LOGN` (instances, as a power of two), `SEC` (the commitment's level), `FOLD` (variables a round folds), `FIRST` (those the first round folds, if not the same),
 //! `ONLY` (the view's sections to keep, a bit each in the order of `view`), `MASKS` (1: one mask for all statements),
-//! `WIDE` (the bits a padded instance is widened to with free words, as a power of two).
+//! `WIDE` (the bits a padded instance is widened to with free words, as a power of two), `OTHERS` (1: with
+//! `GATESEED`, other witnesses are checked against the span too).
 
 use alloc::string::String;
 use alloc::vec;
@@ -40,7 +41,7 @@ struct Shape {
 }
 
 impl Shape {
-    fn words(&self) -> usize {
+    const fn words(&self) -> usize {
         2 + self.pad + 3 * self.gates
     }
 
@@ -70,11 +71,13 @@ impl Shape {
         c.finish()
     }
 
-    /// An instance's input words: the statement's part from `real`, the random part from `random`.
-    fn row(&self, real: &mut SmallRng, random: &mut SmallRng) -> Vec<u64> {
+    /// An instance's input words: the statement's part from `real`, the unread words from `random`, the
+    /// gates' random words from `gates`.
+    fn row(&self, real: &mut SmallRng, random: &mut SmallRng, gates: &mut SmallRng) -> Vec<u64> {
         let mut row = vec![0; self.words()];
         row[..2].fill_with(|| real.next_u64());
-        row[2..2 + self.pad + 2 * self.gates].fill_with(|| random.next_u64());
+        row[2..2 + self.pad].fill_with(|| random.next_u64());
+        row[2 + self.pad..2 + self.pad + 2 * self.gates].fill_with(|| gates.next_u64());
         row
     }
 }
@@ -96,7 +99,8 @@ fn view(proof: &HiddenProof) -> Vec<(&'static str, Vec<u64>)> {
     }
     let whir = &proof.opening.opening;
     // The last round's value at zero and the region's value follow from the rest and the zerocheck's remainder,
-    // which the verifier has: they are left out.
+    // which the verifier has: they are left out. So is the second half's sum under the cover's weights, which
+    // follows from the cover's sum and the words the opening shows for the cover's claim.
     let (last, rounds) = proof.mask_rounds.split_last().unwrap();
     let mask = (&proof.cover_sum, &proof.mask_first, rounds, &last[1]);
     let mut parts = vec![
@@ -109,18 +113,29 @@ fn view(proof: &HiddenProof) -> Vec<(&'static str, Vec<u64>)> {
             "whir sumcheck",
             bits(&whir.initial_sumcheck.polynomial_evaluations),
         ),
-        ("whir last word", bits(&whir.final_poly)),
+        // In a hidden opening the last word is sent under its mask, with the mask's sum.
+        (
+            "whir last word",
+            bits(&(&whir.final_poly, &whir.final_mask)),
+        ),
         ("last cells", rows(&whir.final_openings)),
         ("mask sumcheck", bits(&mask)),
+        ("zerocheck rounds", bits(&proof.zerocheck.rounds)),
+        // Each hidden sumcheck's mask's sum.
+        ("whir mask sums", bits(&whir.initial_sumcheck.mask_sum)),
+        // The skip round's values on Lambda, each under a mask value of its own.
+        ("zerocheck round 1", bits(&proof.zerocheck.round1)),
     ];
     if let Some(sumcheck) = &whir.final_sumcheck {
         parts[5].1.extend(bits(&sumcheck.polynomial_evaluations));
+        parts[10].1.extend(bits(&sumcheck.mask_sum));
     }
     for (at, round) in whir.rounds.iter().enumerate() {
         parts[4].1.extend(bits(&round.ood_answers));
         parts[5]
             .1
             .extend(bits(&round.sumcheck.polynomial_evaluations));
+        parts[10].1.extend(bits(&round.sumcheck.mask_sum));
         parts.push((
             [
                 "cells of round 0",
@@ -192,46 +207,64 @@ fn zk_rank() {
         pad: env("PAD", 4),
         gates: env("GATES", 2),
     };
-    let (log_n, circuit) = (env("LOGN", 6), shape.circuit());
+    // Three quarters of the table are the statement's copies: the last quarter is the low block's room.
+    let (log_n, kind) = (env("LOGN", 6), shape.circuit());
+    let circuit = Circuit::composite(vec![(kind.clone(), log_n), (kind.clone(), log_n - 1)]);
     let wide = env("WIDE", 0);
     let padded = circuit.padded(wide);
-    let batch = Batch::new(&padded, log_n).unwrap();
+    let batch = Batch::new(&padded, 0).unwrap();
     let mut config = FlockConfig::default();
     (config.pcs.security_bits, config.pcs.query_grinding) = (env("SEC", 8), 0);
     (config.pcs.first_folding, config.pcs.folding) =
         (env("FIRST", env("FOLD", 6)), env("FOLD", 4).min(4));
     config.pcs.first_reduction = config.pcs.first_reduction.min(config.pcs.first_folding);
-    // The mask's words are the statement's side; every other free word is random.
-    let mask: alloc::collections::BTreeSet<usize> = hidden::mask_words(&batch).collect();
-    let free = circuit.padded_free(wide);
+    // The mask's words, in the block the prover draws, are the statement's side; every other drawn word is
+    // random.
+    let mask: alloc::collections::BTreeSet<usize> = hidden::mask_words(&config, &batch)
+        .unwrap()
+        .into_iter()
+        .collect();
+    // GATESEED: the random gates' words drawn once from this seed and kept for every proof, so that every
+    // message, the zerocheck's rounds too, is affine in the other random bits. RANDMASK=1: the mask's words are
+    // random bits as well.
+    let gate_seed = std::env::var("GATESEED")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok());
+    let random_mask = env("RANDMASK", 0) == 1;
     let prove = |real: u64, random: u64| {
         let (mut real, mut random) = (
             SmallRng::seed_from_u64(real),
             SmallRng::seed_from_u64(random),
         );
-        let rows: Vec<Vec<u64>> = (0..1 << log_n)
-            .map(|_| shape.row(&mut real, &mut random))
-            .collect();
-        let witness = Witness::generate(&circuit, log_n, &rows, &rows[0], |row, words| {
-            words.copy_from_slice(row)
-        });
+        let gates = gate_seed.map_or_else(|| random.next_u64(), |seed| seed ^ 0x5eed);
+        let mut gates = SmallRng::seed_from_u64(gates);
+        let mut copies = |log: usize| {
+            let rows: Vec<Vec<u64>> = (0..1 << log)
+                .map(|_| shape.row(&mut real, &mut random, &mut gates))
+                .collect();
+            Witness::generate(&kind, log, &rows, &rows[0], |row, words| {
+                words.copy_from_slice(row);
+            })
+        };
+        let witness = Witness::composite(&circuit, &[copies(log_n), copies(log_n - 1)]);
         // MASKS=1: every statement has the same mask, so the zerocheck's remainder, which the verifier
         // has and the mask's sumcheck with the region's opened value gives back, is the same too.
         let mut fixed = SmallRng::seed_from_u64(7);
         let same = env("MASKS", 0) == 1;
-        // The free words are filled an instance at a time, in order.
-        let (words, mut drawn) = (1usize << (padded.k_log() - 6), 0);
-        let witness = witness.padded(&circuit, wide, || {
-            let word = drawn / free.len() * words + free[drawn % free.len()];
+        let witness = witness.padded(&circuit, wide, || random.next_u64());
+        // The block is drawn a committed word at a time, in order.
+        let mut drawn = 0;
+        let mut block = || {
+            let word = drawn;
             drawn += 1;
-            if !mask.contains(&word) {
+            if !mask.contains(&word) || random_mask {
                 random.next_u64()
             } else if same {
                 fixed.next_u64()
             } else {
                 real.next_u64()
             }
-        });
+        };
         BLIND.store(1, Relaxed);
         let mut challenger = FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
         let proof = hidden::prove(
@@ -241,6 +274,7 @@ fn zk_rank() {
             &crate::Wiring::default(),
             witness,
             &mut challenger,
+            &mut block,
         )
         .unwrap();
         BLIND.store(0, Relaxed);
@@ -265,10 +299,8 @@ fn zk_rank() {
     };
     let width: usize = names.iter().map(|(_, words)| 64 * words).sum();
     println!(
-        "witness 2^{} bits, {} random; view {width} bits: {names:?}",
-        batch.log_n(),
-        (64 * (shape.pad + 2 * shape.gates) << log_n) + (1usize << (batch.log_n() - 1))
-            - 64 * mask.len()
+        "witness 2^{} bits; view {width} bits: {names:?}",
+        batch.log_n()
     );
 
     // The random bits alone, until 64 draws in a row add nothing.
@@ -285,6 +317,48 @@ fn zk_rank() {
         }
     }
     println!("rank on the random bits: {rank} (after {seed} proofs)");
+    if gate_seed.is_some() {
+        // The gates fixed, two values of the challenge field stay fixed with them: Bz and Az + Cz at the
+        // zerocheck's point. The rest of what stays fixed is what the verifier's checks tie together.
+        // Each section's own rank, the span projected on it: what a section lacks alone, apart from what ties it
+        // to another. And the last rows the queries opened, told apart: a repeated row is no relation of its own.
+        let mut from = 0;
+        for (name, words) in &names {
+            let mut part = Span::default();
+            let rank = span
+                .0
+                .iter()
+                .flatten()
+                .filter(|row| part.add(row[from..from + words].to_vec()))
+                .count();
+            println!("section {name}: {} bits, rank {rank}", 64 * words);
+            from += words;
+        }
+        if let Some((_, cells)) = base.iter().find(|(name, _)| *name == "last cells") {
+            let rows: alloc::collections::BTreeSet<&[u64]> = cells.chunks(17 * 5).collect();
+            println!(
+                "last rows: {} opened, {} distinct",
+                cells.len() / (17 * 5),
+                rows.len()
+            );
+        }
+        // Bz and Az + Cz at the zerocheck's point, when the ends are kept.
+        let ends = if env("ONLY", usize::MAX) & 1 == 1 {
+            2 * 320
+        } else {
+            0
+        };
+        let full = width - ends;
+        println!(
+            "gates fixed: rank {rank} of {full} ({} short)",
+            full as isize - rank as isize
+        );
+        // OTHERS=1: other witnesses under the same gates are checked against the span as well, so a shortfall is
+        // told apart: a combination fixed for every witness is a public relation, one that moves with it is not.
+        if env("OTHERS", 0) == 0 {
+            return;
+        }
+    }
 
     // Other statements, with other random bits: what they show outside that span, by section.
     let mut outside = vec![0usize; names.len()];

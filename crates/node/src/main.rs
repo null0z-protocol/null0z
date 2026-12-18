@@ -1,10 +1,7 @@
 //! The node program (spec: "Network", "Consensus"). `node --name <directory>` prints the node's name, what peers
 //! pin and a relay is registered by, from the identity in the directory (made the first time), for scripts to
-//! read; the start-up lines are for people and may change. `node --revoke <directory> [node]` ends the registration
-//! of the relay whose identity is in the directory from the next block, and `node --rekey <directory> <new name or
-//! identity file> [node]` moves its bond to another relay's name, each by the relay's own wallet, the bond's owner,
-//! against the node at that place (this machine's at the network's port by default; `docs/network.md`, section 19).
-//! Otherwise
+//! read; the start-up lines are for people and may change. `node --word <directory> <owner address>` prints the relay's
+//! word that the owner at that public address may hold its bond, which `wallet relay-bond` posts it with. Otherwise
 //! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place> [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
@@ -14,16 +11,14 @@
 //! one 2 GB dataset they share, and 2 MB each (built in about half a minute, again when the key changes): for a machine with the
 //! memory to spare. What it prints is a log, each line with the time (UTC) and what the line is about, and every
 //! ten seconds a mining node says how fast it mines and where the chain is. With `--archive` it keeps every block for
+//! While a block that carries a merge is refused (`state::MERGES`, off), `--merge` says so and does nothing.
 //! With `--merge` a mining node also merges the waiting payments, for its blocks to carry one proof in place of
 //! theirs (`docs/block.md`): every core for about 16 seconds a payment, and gigabytes of memory; and a node that keeps
 //! every block merges the old ones and deletes their proofs. With `--unlisted` it tells no peer where it listens, so no node passes its address on: for a computer at home. With `--tor` every link it makes goes by the SOCKS5 proxy
 //! at that address, Tor's, and a peer may be named by an onion address. With `--mergers` the merging is done by the
 //! machines at those addresses, each running `merger`, a job each at a time. With `--relay` it is a relay at that
-//! place, its address on the internet, and passes payments between channels at the same place, with a wallet of its
-//! own whose seed comes from its identity (`passing.rs`): it writes that wallet's public address to the file
-//! `relay.address`, and once the address holds a bond and a fee it posts the bond for its name and renews it. A file
-//! `return` holding an address stops the renewing: at the term's end the bond and what it earned go there. Once
-//! the bond is on the chain the relay says so to the network every ten minutes and links to every other relay, and
+//! place, its address on the internet: once a bond for its name is on the chain, posted from its owner's own wallet
+//! (`wallet relay-bond`), it says so to the network every ten minutes and links to every other relay, and
 //! wallets send payments by it. With `--exits`,
 //! in a build with the feature `circuits`, circuits that end at the relay may open streams to those places, and to
 //! no other (`docs/network.md`). A shielded transaction is taken if its
@@ -40,10 +35,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tx::Proved;
 
-/// The port a node of this network listens at, as `start` runs one: where `--revoke` and `--rekey` find it.
-const PORT: u16 = if cfg!(feature = "public-test-network") { 18445 } else { 18444 };
-
-/// Where a relay takes connections, payers' too.
+/// Where a relay takes connections.
 type Relay = SocketAddr;
 
 /// Tor's `ReducedExitPolicy` (0.4.9.18, `src/core/or/policies.c`) less what `docs/network.md` section 8 leaves out:
@@ -111,7 +103,7 @@ fn bytes(text: &str) -> Option<u64> {
     number.parse::<u64>().ok()?.checked_mul(1024u64.pow(step))
 }
 
-/// The place `--relay <place>` names, where it passes payments too, what
+/// The place `--relay <place>` names, what
 /// `--exits` opens to circuits ending at the relay, places and ports, where `--notice` serves the exit's page, and
 /// the relay's limits. The page is served from here on.
 fn relaying(rest: &mut Vec<String>) -> io::Result<(Option<Relay>, Exits, Limits)> {
@@ -212,23 +204,20 @@ fn mining(rest: &[String]) -> io::Result<(Option<&String>, usize, bool, &[String
 }
 
 /// The node's directory, the address it listens on and the rest of its arguments; `None` when it was asked only
-/// for its help, version or name, which are printed, or to revoke or rekey its relay, which is done.
+/// for its help, version, name or word to an owner, which are printed.
 fn called() -> io::Result<Option<(String, String, Vec<String>)>> {
     let mut args = std::env::args().skip(1);
     match (std::env::args().nth(1).as_deref(), std::env::args().nth(2)) {
         (Some("--help" | "-h" | "help"), _) => writeln!(io::stdout(), "{HELP}")?,
         (Some("--version"), _) => version()?,
-        (Some("--name"), Some(dir)) => writeln!(io::stdout(), "{}", node::name(Path::new(&dir))?)?,
-        (Some(flag @ ("--revoke" | "--rekey")), Some(dir)) => {
-            // The new name first for a rekey, then the node, by default this machine's at the network's port.
-            let mut rest = args.skip(2);
-            let new = if flag == "--rekey" { Some(rest.next().ok_or(ErrorKind::InvalidInput)?) } else { None };
-            let at = rest.next().unwrap_or_else(|| format!("127.0.0.1:{PORT}"));
-            let status = node::passing::rekey(Path::new(&dir), &at, new.as_deref())?;
-            if !status.success() {
-                return Err(io::Error::other(format!("the wallet program ended with {status}")));
-            }
+        (Some("--word"), Some(dir)) => {
+            let owner = std::env::args().nth(3).unwrap_or_default();
+            let word = node::word(Path::new(&dir), &owner)?;
+            let word =
+                word.ok_or_else(|| io::Error::other("the owner is a public address, from wallet relay-owners"))?;
+            writeln!(io::stdout(), "{word}")?;
         }
+        (Some("--name"), Some(dir)) => writeln!(io::stdout(), "{}", node::name(Path::new(&dir))?)?,
         _ => {
             let (Some(dir), Some(at)) = (args.next(), args.next()) else {
                 eprintln!(
@@ -255,22 +244,22 @@ Settings, in this order:
   --tor <proxy>             every link through Tor's SOCKS5 proxy at that address
   --unlisted                tell no peer where this node listens: for a computer at home
   --until-input-ends        save the chain and stop when standard input closes: for a program that runs the node
-  --relay <place>           be a relay at that public address, once a bond for its name is on the chain;
-                            it passes payments there too, from the address it writes to relay.address;
+  --relay <place>           be a relay at that public address, once a bond for its name is on the chain
+                            (wallet relay-bond, from your own wallet);
                             then --exits <places>, --notice <place>, --bandwidth <rate>[,<burst>],
                             --accounting <amount>, --queues <amount>, --clients <number>
   --p2pool <place>          answer P2Pool's merge-mining calls there, paying --mine's address when P2Pool names none
   --rpc <place>             the exchange interface
   --archive                 keep every block
-  --merge                   merge the waiting payments' proofs; --mergers <address>,... has other machines do it
+  --merge                   merge the waiting payments' proofs, once blocks may carry a merge (not yet);
+                            --mergers <address>,... has other machines do it
   --mine <file>             mine, paying the address in the file (wallet address writes it);
                             --threads <number> for more threads, --fast for RandomX's fast mode (2 GB more)
 Other forms:
   node --name <folder>      print this node's name, what peers pin
-  node --revoke <folder> [node]
-                            end this relay's registration at the next block: its bond moves to a name no key holds
-  node --rekey <folder> <new name or identity file> [node]
-                            move this relay's bond to a rebuilt host's name; that host keeps this identity as float
+  node --word <folder> <owner address>
+                            print this relay's word that its bond may be held at that address, one of
+                            wallet relay-owners: wallet relay-bond takes it from a file
   node --version            print the build and the protocol
 Ctrl+C stops it, or closing its input with --until-input-ends. docs/running.md says more.
 example: node chain 0.0.0.0:18444 --unlisted --mine my.addr 5.180.151.214:18445";
@@ -288,7 +277,7 @@ fn main() -> io::Result<()> {
     // Where P2Pool asks for blocks to merge-mine with Monero, and where an exchange asks under Bitcoin's names.
     let (p2pool, rpc) = (local(&mut rest, "--p2pool")?, local(&mut rest, "--rpc")?);
     let mut flag = |flag: &str| rest.first().is_some_and(|first| first == flag).then(|| rest.remove(0)).is_some();
-    let (archive, merging) = (flag("--archive"), flag("--merge"));
+    let (archive, merging) = (flag("--archive"), flag("--merge") && merging_on());
     // The machines that merge for this one, if any: each does one job at a time.
     let mergers = valued(&mut rest, "--mergers");
     let mergers: Vec<String> = mergers.iter().flat_map(|list| list.split(',')).map(String::from).collect();
@@ -307,7 +296,6 @@ fn main() -> io::Result<()> {
         .through(tor.clone())
         .unlisted(unlisted)
         .relaying(relay)
-        .passing(relay.map(|_| node::passing::Passing::new()).transpose()?)
         .serving(limits.3.unwrap_or(node::CLIENTS));
     #[cfg(feature = "circuits")]
     let node = node
@@ -340,8 +328,9 @@ fn main() -> io::Result<()> {
         about("REWARDS TO", &rewarded(miner));
     }
     about("TIMES", "UTC");
-    if let Some(passing) = node.passes() {
-        start_passing(Path::new(&dir), passing, listener.local_addr()?, node.period_bond())?;
+    if relay.is_some() {
+        // Read by the setup scripts: the wording stays.
+        say("relay", &format!("the bond in force is now {} NLZ", wallet::coins(node.period_bond())));
     }
     let (tried, named) = (AtomicU64::new(0), !peers.is_empty());
     let dataset = randomx::Dataset::default(); // fast mode's, one for every mining thread
@@ -395,16 +384,6 @@ fn stopped(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Pro
         Err(e) => say("chain", &format!("stopped without saving the chain, which opens from its blocks: {e}")),
     }
     std::process::exit(0);
-}
-
-/// Starts passing payments, as a relay does, following the node on this machine, which listens at `here`; `bond`
-/// is the period's bond, in units.
-fn start_passing(dir: &Path, passing: &node::passing::Passing, here: SocketAddr, bond: u64) -> io::Result<()> {
-    let ip = if here.ip().is_unspecified() { [127, 0, 0, 1].into() } else { here.ip() };
-    let address = node::passing::start(dir, passing, SocketAddr::new(ip, here.port()), |line| say("relay", line))?;
-    // Read by the setup scripts: the wording stays.
-    say("relay", &format!("passes payments from {address}; the bond in force is now {} NLZ", wallet::coins(bond)));
-    Ok(())
 }
 
 /// How long after a link to a peer named ends it is tried again.
@@ -469,6 +448,15 @@ fn merges<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool 
             (merged, _) => say("miner", &format!("merged {merged} payments for the next block")),
         }
     }
+}
+
+/// Whether `--merge` can merge: while a block that carries a merge is refused (`state::MERGES`), no merge is made
+/// and no merger is built, and the log says so.
+fn merging_on() -> bool {
+    if !state::MERGES {
+        say("merge", "merging is off: a block that carries a merge is refused, so none is made");
+    }
+    state::MERGES
 }
 
 /// Takes a job to the first of the mergers `free` that has none, waiting for one, and brings its part back.
@@ -592,7 +580,7 @@ fn linked(
     peers: &[String],
 ) -> io::Result<()> {
     if let Some(place) = relay {
-        about("RELAY", &format!("{place}, passing payments there too"));
+        about("RELAY", &place.to_string());
     }
     for exit in &exits.0 {
         let open = if inside(exit) { ", inside: open to every client of the network" } else { "" };
@@ -787,7 +775,7 @@ fn version() -> io::Result<()> {
         t_outputs: vec![],
         fee: 0,
         proof: vec![],
-        relay: None,
+        bond: None,
     };
     let refused = !proof::proves(Proved::Tx(&unproven, 0));
     println!("node of {network}, protocol {}, commit {commit}", peer::PROTOCOL);

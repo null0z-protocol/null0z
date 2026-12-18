@@ -35,9 +35,12 @@ Measured: 512 kB for two payments, 545 kB for four: about 15 kB for each payment
 
 Cheap before dear; the first rule broken refuses the block and changes nothing.
 
+0. **No merge** (`state::unmerged`), before it is stored and first of the body's rules: while `state::MERGES` is
+   off, a block that carries a merge is refused before anything of the merge is read, and its payments carry
+   their own proofs. The merge's rules below wait for it.
 1. **Before it is stored** (`Forks::take`): the parent is known; height, difficulty and time are what the
    parent's chain requires; the proof of work meets the difficulty (one RandomX hash); at most 148,000,000
-   bytes (20,000,000 without the proofs and 128,000,000 of proofs, each limit checked in step 2's rules); it has what proves it (a merge, or every proof, not their hashes).
+   bytes (20,000,000 without the proofs and 128,000,000 of proofs, each limit checked in step 2's rules); it has what proves it (every proof, not their hashes; a merge in their place once `state::MERGES` is on).
 2. `version`, `height`, `prev`, `time`, `difficulty`, the work again.
 3. Size. `txs` is the hash of what the block holds. Transparent bytes within their share.
 4. Each transaction in order: in a merged block a shielded one carries no proof of its own; its nullifiers

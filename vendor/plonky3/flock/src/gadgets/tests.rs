@@ -1776,6 +1776,7 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         &hidden_wiring,
         hidden_witness,
         &mut sponge(),
+        || 7,
     )
     .unwrap();
     crate::hidden::verify(
@@ -1820,7 +1821,8 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     let signed = payment::signed::<2>();
     // Each output's shadow commitment under BLAKE2b-512 since protocol 14: 50,783 fewer ANDs than SHA-512's.
     // The move key's part of the owner tag is one more permutation an input: 38,400 ANDs each.
-    assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_428_784));
+    // The random gates are 256 parts an instance: 768 ANDs a part.
+    assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_613_104));
     let at = payment::statement::<2>(&signed);
     let sign = |paid: &Payment<2>, id: &[u8; 64], signature: &[u8; 4627]| {
         payment::signed_witness(&signed, paid, &blinds, &starts, id, signature)
@@ -1931,6 +1933,7 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         &hidden_wiring,
         hidden_witness,
         &mut sponge(),
+        || 7,
     )
     .unwrap();
     crate::hidden::verify(
@@ -1977,7 +1980,7 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     // A move: the first note alone to a new pool, with no signature. The circuit makes the note again, the
     // same owner tag, value and lock under `r = hash(moved, nk, nullifier)`; the prover chooses nothing of it.
     let moving = payment::moved();
-    assert_eq!((moving.k_log(), moving.num_ands()), (23, 2_991_464)); // one shadow commitment, BLAKE2b since 14
+    assert_eq!((moving.k_log(), moving.num_ands()), (23, 3_175_784)); // one shadow commitment, BLAKE2b since 14
     let moved = Payment::<1> {
         inputs: [note(0)],
         anchor: root,
@@ -2032,29 +2035,25 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
             .is_some()
     );
 
-    // And hidden, as a wallet would send it.
+    // Hidden, a move's table has too little room past its parts for the block that holds the mask's region:
+    // the prover refuses it, as it refuses every shape the block does not fit.
     let padded = moving.padded(log_bits);
     let hidden_batch = Batch::new(&padded, 0).unwrap();
     let hidden_witness = remake(&moved, &starts).padded(&moving, log_bits, || rng.next_u64());
     let hidden_wiring = wiring.padded(&moving, log_bits);
-    let proof = crate::hidden::prove(
+    let refused = crate::hidden::prove(
         &hiding,
         &hidden_batch,
         &public,
         &hidden_wiring,
         hidden_witness,
         &mut sponge(),
-    )
-    .unwrap();
-    crate::hidden::verify(
-        &hiding,
-        &hidden_batch,
-        &public,
-        &hidden_wiring,
-        &proof,
-        &mut sponge(),
-    )
-    .unwrap();
+        || 7,
+    );
+    assert!(matches!(
+        refused,
+        Err(crate::ProvingError::NoRoom { low: 16, .. })
+    ));
 }
 
 /// A payment balances only as integers: a sum that wraps 64 bits is not a balance.
@@ -2646,8 +2645,16 @@ fn a_hidden_proof_of_one_instance_the_size_of_a_signed_payment() {
     std::eprintln!("bits 2^{}, gates {}", padded.k_log(), circuit.num_ands());
     let sponge = || FlockChallenger::from_hasher(Vec::new(), Shake256Hash);
     let time = std::time::Instant::now();
-    let proof =
-        crate::hidden::prove(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
+    let proof = crate::hidden::prove(
+        &config,
+        &batch,
+        &public,
+        &wiring,
+        witness,
+        &mut sponge(),
+        || 7,
+    )
+    .unwrap();
     std::eprintln!(
         "proved in {:?}, {} bytes",
         time.elapsed(),
@@ -2734,6 +2741,7 @@ fn a_signature_of_the_coins_passes_the_check_and_no_other() {
         &hidden_wiring,
         hidden_witness,
         &mut sponge(),
+        || 7,
     )
     .unwrap();
     crate::hidden::verify(
@@ -4004,6 +4012,7 @@ fn the_folds_rounds_run_as_the_verifier_runs_them() {
         let data = SumcheckData::<Poly64, Poly320> {
             polynomial_evaluations: messages.iter().map(|pair| pair.map(of)).collect(),
             pow_witnesses: Vec::new(),
+            mask_sum: None,
         };
         let mut transcript = FlockChallenger::from_hasher(before.to_vec(), Shake256Hash);
         let mut claim = of(start);

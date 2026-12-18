@@ -30,6 +30,7 @@ use crate::layout::transcript::{
     VirtualProverTranscript, VirtualShape, prover_batching_challenge,
 };
 use crate::layout::{InitialWeight, LayoutStrategy, Table, Witness};
+use crate::mask::Mask;
 use crate::strategy::{Basis, SumcheckProver, VariableOrder};
 use crate::table::{OpeningEvals, OpeningRequest, TableShape};
 use crate::transcript::{ProverTranscript, SumcheckShape};
@@ -579,25 +580,29 @@ where
     L: Layout<F, EF>,
     Ch: FieldChallenger<F> + GrindingChallenger<Witness = F>,
 {
-    let (alpha, sum, rs, _) = preprocess_with(layout, None, sumcheck_data, pow_bits, challenger);
+    let (alpha, sum, rs, _, _) =
+        preprocess_with(layout, None, None, sumcheck_data, pow_bits, challenger);
     (alpha, sum, rs)
 }
 
-/// As [`preprocess`], each round also measuring an extra weight under the next batching power.
+/// As [`preprocess`], each round also measuring an extra weight under the next batching power, and, with a mask,
+/// the rounds those of the mask plus `epsilon` times the claims (`crate::mask`).
 ///
 /// # Returns
 ///
 /// - Batching challenge that weights the recorded openings.
-/// - Running claimed sum after the preprocessing rounds, the extra weight's share included.
+/// - Running claimed sum after the preprocessing rounds, the extra weight's and the mask's shares included.
 /// - Folding challenges, in sampling order.
 /// - The power of the batching challenge the extra weight takes.
+/// - `epsilon`, the claims' factor: one without a mask.
 fn preprocess_with<F, EF, L, Ch>(
     layout: &L,
     mut weight: Option<&mut dyn InitialWeight<EF>>,
+    mut mask: Option<&mut Mask<EF>>,
     sumcheck_data: &mut SumcheckData<F, EF>,
     pow_bits: usize,
     challenger: &mut Ch,
-) -> (EF, EF, Point<EF>, EF)
+) -> (EF, EF, Point<EF>, EF, EF)
 where
     F: TranscriptField,
     EF: ExtensionField<F>,
@@ -625,6 +630,16 @@ where
     if let Some(weight) = weight.as_deref() {
         sum += scale * weight.claimed_sum();
     }
+    // The mask's sum is sent before its challenge, which every claim then takes.
+    let epsilon = mask.as_deref().map_or(EF::ONE, |mask| {
+        let (mask_sum, epsilon) = (
+            mask.sum(),
+            crate::mask::prover_mask::<Ch, F, EF>(challenger, mask.sum()),
+        );
+        sumcheck_data.mask_sum = Some(mask_sum);
+        sum = mask_sum + epsilon * sum;
+        epsilon
+    });
     let mut rs = Vec::new();
 
     // One driver spans the whole preprocessing batch, so the description is walked exactly once.
@@ -638,17 +653,24 @@ where
             c0 += scale * w0;
             c_inf += scale * w_inf;
         }
+        if let Some(mask) = mask.as_deref() {
+            let (m0, m_inf) = mask.round();
+            (c0, c_inf) = (m0 + epsilon * c0, m_inf + epsilon * c_inf);
+        }
 
         // Observe coefficients, sample r, extrapolate the running sum.
         let r = sumcheck_data.observe_and_sample(&mut transcript, c0, c_inf);
         sum = extrapolate_01inf(c0, sum - c0, c_inf, r);
+        if let Some(mask) = mask.as_deref_mut() {
+            mask.fold(r);
+        }
         rs.push(r);
     }
 
     // Require that every described step was played.
     transcript.finish();
 
-    (alpha, sum, Point::new(rs), scale)
+    (alpha, sum, Point::new(rs), scale, epsilon)
 }
 
 #[cfg(all(test, feature = "prime-field-tests"))]

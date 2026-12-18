@@ -617,9 +617,8 @@ mod tests {
     fn a_relay_counts_if_most_nodes_asked_know_it() {
         let notice = |n: u8, time: u64| Notice {
             key: Box::new(std::array::from_fn(|_| n)),
-            bond: ([n; 64], 0),
+            bond: [n; 64],
             place: SocketAddr::from(([10, n, 0, 1], 18445)),
-            hub: 18446,
             route: std::array::from_fn(|_| 0),
             time,
             signature: Box::new(std::array::from_fn(|_| 0)),

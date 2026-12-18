@@ -18,6 +18,7 @@ use crate::layout::prover::{
 };
 use crate::layout::witness::{Table, column_slots};
 use crate::layout::{InitialWeight, LayoutStrategy, Witness};
+use crate::mask::Mask;
 use crate::product_polynomial::ProductPolynomial;
 use crate::strategy::{IntoTranscriptField, ReprSumcheckProver, SumcheckProver, VariableOrder};
 use crate::svo::{SvoPoint, calculate_accumulators_batch};
@@ -462,9 +463,11 @@ fn residual_prover<F: Field, EF: ExtensionField<F>>(
 }
 
 impl<F: Field, EF: ExtensionField<F>> SuffixProver<F, EF> {
-    /// As [`Layout::into_sumcheck`], the preprocessing rounds also proving an extra weight.
+    /// As [`Layout::into_sumcheck`], the preprocessing rounds also proving an extra weight, and masked by `mask`
+    /// when there is one.
     ///
-    /// The weight takes the batching power after every recorded claim, the last variable first.
+    /// The weight takes the batching power after every recorded claim, the last variable first. With a mask the
+    /// folded claim is the mask's at the folding point plus `epsilon` times the claims' (`crate::mask`).
     ///
     /// # Returns
     ///
@@ -474,6 +477,7 @@ impl<F: Field, EF: ExtensionField<F>> SuffixProver<F, EF> {
     pub fn into_sumcheck_with_weight<W, Ch>(
         mut self,
         mut weight: W,
+        mut mask: Option<Mask<EF>>,
         sumcheck_data: &mut SumcheckData<F, EF>,
         pow_bits: usize,
         challenger: &mut Ch,
@@ -483,9 +487,10 @@ impl<F: Field, EF: ExtensionField<F>> SuffixProver<F, EF> {
         W: InitialWeight<EF>,
         Ch: FieldChallenger<F> + GrindingChallenger<Witness = F>,
     {
-        let (alpha, sum, rs, scale) = preprocess_with(
+        let (alpha, sum, rs, scale, epsilon) = preprocess_with(
             &self,
             Some(&mut weight),
+            mask.as_mut(),
             sumcheck_data,
             pow_bits,
             challenger,
@@ -498,7 +503,15 @@ impl<F: Field, EF: ExtensionField<F>> SuffixProver<F, EF> {
             .as_mut_slice()
             .par_iter_mut()
             .zip(extra.as_slice().par_iter())
-            .for_each(|(weight, &extra)| *weight += scale * extra);
+            .for_each(|(weight, &extra)| *weight = epsilon * (*weight + scale * extra));
+        if let Some(mask) = mask {
+            let folded = weights.as_mut_slice();
+            for (coefficient, weight) in
+                Mask::folded_weights::<F>(mask.at, mask.width, rs.as_slice())
+            {
+                folded[coefficient] += weight;
+            }
+        }
         // The committed tables end here: what is left of them is their fold.
         self.claims.tables.iter_mut().for_each(Table::wipe);
         (residual_prover(compressed, weights, sum), rs)

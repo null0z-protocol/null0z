@@ -242,6 +242,7 @@ impl Wiring {
     ///
     /// A block larger than the batch, or a link naming a slot or word that does not exist.
     pub fn check(&self, batch: &Batch<'_>) -> Result<(), WiringError> {
+        // This also holds the linear check to at most as many rounds as the hidden proof's region has masks for.
         if self.log_block > batch.log_instances() {
             return Err(WiringError::BlockSize {
                 log_block: self.log_block,

@@ -4,8 +4,7 @@
 //! relay no longer among those most nodes list, for 20 days, or `ExcludeNodes` naming it. Being down is no reason:
 //! a party that can cut a client's link to its guard would otherwise make it draw again, and again, until it draws
 //! one of the party's. The time a guard was drawn is kept moved back by up to a tenth of its term, so the file does
-//! not say when the client first ran. While the launch rule holds (`peer::launch`) a guard is drawn from the launch
-//! guards alone and any other is dropped, so a client whose launch guards do not answer stops (fails closed).
+//! not say when the client first ran.
 
 use std::collections::HashSet;
 use std::fs;
@@ -74,8 +73,6 @@ pub fn kept(mut guards: Vec<Guard>, notices: &[Notice], excluded: &[[u8; 32]], n
     guards.retain(|guard| {
         let why = if excluded.contains(&guard.name) {
             "ExcludeNodes names it"
-        } else if peer::launch::on(now) && !peer::launch::listed(&guard.name) {
-            "it is not a launch guard"
         } else if now >= guard.added.saturating_add(TERM) {
             "its 60 days are out"
         } else if now >= guard.listed.saturating_add(UNLISTED) {
@@ -97,14 +94,7 @@ pub fn kept(mut guards: Vec<Guard>, notices: &[Notice], excluded: &[[u8; 32]], n
             break;
         }
         let lot = u64::from_le_bytes(random());
-        let drawn = if peer::launch::on(now) {
-            let names: Vec<[u8; 32]> = open.iter().map(|notice| keys::node_name(&notice.key)).collect();
-            let Some(name) = peer::launch::drawn(&names, lot) else { break };
-            let Some(drawn) = open.iter().find(|notice| keys::node_name(&notice.key) == name) else { break };
-            *drawn
-        } else {
-            open[usize::try_from(lot % open.len() as u64).unwrap_or_default()]
-        };
+        let drawn = open[usize::try_from(lot % open.len() as u64).unwrap_or_default()];
         let back = u64::from_le_bytes(random()) % (TERM / 10);
         guards.push(Guard { name: keys::node_name(&drawn.key), added: now.saturating_sub(back), listed: now });
         log::say(Info, "a guard was drawn");
@@ -147,9 +137,8 @@ mod tests {
     fn relay(key: u8, ip: [u8; 4]) -> Notice {
         Notice {
             key: Box::new(std::array::from_fn(|_| key)),
-            bond: ([key; 64], 0),
+            bond: [key; 64],
             place: SocketAddr::from((ip, 18445)),
-            hub: 18446,
             route: std::array::from_fn(|_| key),
             time: NOW,
             signature: Box::new(std::array::from_fn(|_| key)),
@@ -190,17 +179,6 @@ mod tests {
         let excluded = kept(guards.clone(), &notices, &[first], NOW + DAY);
         assert!(excluded.iter().all(|guard| guard.name != first));
         assert_eq!(excluded.len(), KEPT);
-    }
-
-    #[test]
-    fn while_the_launch_rule_holds_only_launch_guards_are_kept_or_drawn() {
-        let during = peer::launch::END - DAY;
-        if !peer::launch::on(during) {
-            return;
-        }
-        let guards = kept(Vec::new(), &relays(), &[], NOW);
-        assert_eq!(guards.len(), KEPT);
-        assert_eq!(kept(guards, &relays(), &[], during), Vec::new());
     }
 
     #[test]

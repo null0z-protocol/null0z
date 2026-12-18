@@ -18,6 +18,21 @@ pub enum VerifierError {
     #[error("Merkle proof verification failed at position {position}: {reason}")]
     MerkleProofInvalid { position: usize, reason: String },
 
+    /// The first fold carries a mask's sum where none is due, or none where one is.
+    #[error("the first fold's mask does not match the opening's")]
+    MaskMismatch,
+
+    /// A hidden opening's last mask is missing, or an open one carries it.
+    #[error("the last word's mask does not match the opening's")]
+    FinalMaskMismatch,
+
+    /// A claim's weight lies past the last word: the schedule does not fit the layout.
+    #[error("a claim's weight lies past the last word of {len} entries")]
+    WeightOutsideWord {
+        /// The last word's length.
+        len: usize,
+    },
+
     /// Sumcheck polynomial evaluation mismatch.
     #[error("Sumcheck verification failed at round {round}: expected {expected}, got {actual}")]
     SumcheckFailed {

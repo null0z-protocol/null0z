@@ -5,6 +5,9 @@ ML-KEM-1024; streams over them; services at addresses that are keys; and the coi
 randomness and its relays' pay. It builds on `crates/route` (packets wrapped for three relays), the relays registered
 by bond with their notices, and the relays' checks (spec, "Network").
 
+**Scope.** On this network payments and a wallet's questions about the chain travel as packets: sections 1, 2, 11 and 12. The other
+sections specify browsing and services, which are off.
+
 | Part | State |
 |---|---|
 | Handshake, layer, cells, messages, a relay's circuit table (`crates/circuit`) | Built |
@@ -12,10 +15,11 @@ by bond with their notices, and the relays' checks (spec, "Network").
 | NLZ Router (`nlz-router`): SOCKS5 and HTTP `CONNECT` (sections 16 and 17) | Built |
 | Circuit padding: machine 1 and a relay's padding budget | Built |
 | Machine 3 (the middle's side built, not yet asked for by clients), FRONT | Designed |
-| Daily onion keys, declared families, steady-rate links | Designed |
-| Relay checks by packets that ask for an answer, counted by the chain for pay (section 11) | Built |
+| Daily onion keys; a private payment's waits, and cover from relays and wallets (section 12) | Built |
+| Declared families, steady-rate links | Designed |
+| Relay checks by what wallets send, counted by the chain for pay (section 11) | Built |
 | Directory ring and its messages (section 9) | Built |
-| Services' introduction and rendezvous (section 9); probe checks and weights (section 11) | Designed |
+| Services' introduction and rendezvous (section 9) | Designed |
 | `.nlz` names on the chain; relays with no address of their own; QUIC; hole punching; static sites | Proposals |
 
 ## 1. What the network is for, and what it does not hide
@@ -49,8 +53,8 @@ proof of work, and from notices signed by keys the chain names.
 - **Relays.** A relay is a registration in the chain's state: a bond, the relay's lasting key (ML-DSA-87) and its
   term.
 - **Onion keys.** A relay's onion key (ML-KEM-1024) is in its notice, signed by its lasting key; `crates/route` and
-  the circuits share it. A relay makes a new onion key every 24 hours and signs a notice for it, keeps the old key
-  one more day for circuits built from older notices, then wipes it. A client takes an onion key only from a notice
+  the circuits share it. A relay makes a new onion key every 24 hours and at each start, signs a notice for it, and opens
+  packets under the old one for two hours more, for senders that read an older notice. A client takes an onion key only from a notice
   whose name the chain registered, never on a peer's word.
 - **Settled registrations.** A notice counts only for a bond 12 blocks deep, so the registry a path is drawn from
   survives a short reorganization. The chain's consensus is part of the anonymity system.
@@ -68,9 +72,9 @@ proof of work, and from notices signed by keys the chain names.
 4. **Families.** No two relays of one family on a path.
    - *Declared.* A relay's notice may carry a signature by a family key; relays whose notices are signed by one
      family key are one family (as Tor's Happy Families). One key covers any number of relays.
-   - *Seen on the chain.* Relays bonded from one owner's address, or whose bonds were paid from the same
-     transparent coins, are one family whether declared or not.
-   - *The limit.* An operator who declares nothing and bonds from shielded coins cannot be named as a family; the
+   - *Seen on the chain.* Nothing: a bond is posted out of the shielded pool, each with an owner's address of its own, so the
+     chain does not show which bonds are one operator's.
+   - *The limit.* An operator who declares nothing cannot be named as a family; the
      /16 rule, the weight caps and the cost of its bonds bound it. Grouping relays by behaviour (failing together,
      the same hours up) is a hint a client may use, never a chain rule: it can be faked both ways.
 5. **Guards.** A client keeps its first hop (a guard) for 60 days. It lists three guards and uses the first that
@@ -580,30 +584,29 @@ blocks, 24 a period).
 
 - At a stretch's first block, the lot draws for every registered relay one of the others to check it: the checker
   is the `TupleHash256("lot"; block ID, name)` mod (relays − 1)-th of the others.
-- The checker probes the relay by circuits (`node`'s `probe`), 4 a stretch, each drawn evenly for one of the stretch's
-  first 69 blocks and started up to an eighth of a stretch's planned time after that block comes. Its client end
-  enters over a client's link by one of its three guards, drawn for each probe from those apart from the relay; the
-  relay checked is the middle; the far end is drawn from the relays apart from both, never the checker itself. A guard
-  is kept 60 days, in the file `guards` of the node's directory, dropped sooner only when its relay is no longer
-  registered; one that is away is kept. The stream is a chain read at the far end's own node, as a wallet reads the
-  chain: the link to that node, which must show it is the far end by its signature, then headers from far enough back
-  to make 20 to 400 bodies, or for one probe in four a transfer drawn log-uniform from 100 to 10,000. The far end's
-  node takes such a stream as a peer from outside, at most 2 a circuit and 64 at once, one more ending the oldest,
-  apart from its peers' places.
-- Each step has 30 s: the guard's link and first hop, each Extend, the stream's opening, each answer's next cell after
-  the one before; a probe has 600 s in all. A probe that ends before the Extend to the relay checked is sent was not
-  run, and is drawn again for a later block while the stretch has one. After that Extend, a refusal, a `Destroy` or
-  silence fails it, so a relay cannot choose which probes count; only the far end's own word that it ends the stream,
-  which shows the relay passed the cells on, leaves the probe not run. The circuit runs the padding machine every
-  client's runs, and is kept up to 10 minutes after its read, as a client keeps one.
-- The check passes on 3 probes passed and fails on 2 failed. With fewer run by the stretch's end, the relay is left
-  out of the report, which counts as a report not made for the checker and does not judge the relay. A build without
-  circuits still checks by a packet that asks for an answer (`crates/route`), in the stretch's first quarter.
-- Until the chain counts probes, what these checks leave open: the lot is public, so a checker can report a pass it
-  never probed for a relay it favours; the checker's guard sees a relay's address as its client and can tell that its
-  circuits are likely probes, and a far end can tell the chain reads it serves, each for its own share of the probes;
-  a relay that passes cells on slowly, each within 30 s, passes; the first position is not probed; and dropping about
-  a tenth of circuits is within the 3-of-4 rule.
+- The checker tries three kinds of what wallets send, since a relay can tell them apart and could drop one. Each is sent
+  over a client's link by one of the checker's three guards, so no relay it passes learns that a checker sent it. A
+  guard is kept 60 days, in the file `guards` of the node's directory, and dropped sooner only when its relay is no
+  longer registered.
+  - **A question** about the chain, by the guard, the relay checked and one more, the last two in either order: the headers
+    after a block as far back as a wallet may be behind, few often and many seldom, then one of those blocks. The
+    answer is held against the checker's own chain, but for its last 10 blocks. A wrong answer fails the relay
+    checked only where it was the path's last.
+  - **A private payment's packet**, in its size and with its waits (section 12): the guard, the relay checked, one more, and home to
+    the checker. The cover a relay sends goes the same way.
+  - **A public payment's packet**, with no waits: 64 KiB, or 1 MiB in one check of five.
+- The first try of a question and of a public packet starts at a block of the stretch drawn evenly and up to an eighth of a
+  stretch after it. Private packets are sent twice from the start, since their waits leave no time for a second once the
+  first is lost. A packet passes if it is home by its waits and 60 seconds more.
+- A try that failed is made once more, by another guard and another last relay where there are others, so one relay that
+  only helps cannot fail the one checked. A kind that failed twice fails the relay; all three passed pass it; anything
+  else leaves it out of the report, which counts as a report not made for the checker and does not judge the relay. A
+  try that ended before the relay checked was asked, or by a fault of the last relay's, was not run and is drawn again.
+  Where there are too few relays for a way home, the question alone is judged by.
+- The checks of a stretch are judged five eighths into the next, when the last private packet is home.
+- What these checks leave open: the lot is public, so a checker can report a pass it never tried for a relay it favours; a
+  relay that passes packets on late, each within the time allowed, passes; and the first place on a path is not
+  checked: a relay that refuses clients there drives them off.
 - In the next stretch it puts in a block a report: key 2,592 | stretch u64 | entries u16 | (name 32 | passed u8)
   each, at most `ENTRIES` (256) | signature 4,627. The report is signed under ML-DSA-87 with the checker's lasting key,
   context `null0z-report`.
@@ -617,110 +620,6 @@ blocks, 24 a period).
 
   A relay no check of which was reported earns nothing.
 
-**Probes counted by the chain** (designed, with a reset). A check is a circuit the relay cannot tell from a
-client's: the relay passes its cells on rather than answering them, and the far end returns a receipt the checker
-verifies and its report cites.
-
-**The draw.**
-
-- Each relay commits, in its first report of a period, to the end `h_n` of a hash chain
-  `h_{i-1} = TupleHash256("lot"; h_i)` over a secret seed of its own, and reveals `h_{n-s}` in its report of
-  stretch `s`.
-- The stretch's seed is `TupleHash256("lot"; the ID of the block 10 before the stretch, every checker reveal in
-  reports at least 10 blocks deep at that block)`. A miner that can steer `b` bits of it, by withholding its block or
-  its own reveal, raises the chances in "The bound" by at most `2^b`. No delay function is used.
-- Checker C's lot for relay R is `v = TupleHash256("lot"; h_{n-s}, the stretch's seed, name_R)`. C probes R when
-  `v < T`, with `T` set so each relay is drawn by 12 checkers a stretch on average. No one knows C's draws before its
-  reveal; anyone can then check the reveal against the commitment and the draw against the block.
-- Of the checkers drawn for R, the `k` = 5 with the lowest `v` are counted. With fewer than five (0.76% of
-  stretches), the stretch counts neither for nor against R.
-- **Withholding.** A report that leaves out a relay its seed draws is invalid, and each omission is a failed duty of
-  the checker. A withheld slot stays one of the five and is filled with the stretch's median of all relays' scores,
-  so withholding moves R only toward the middle. A later reveal fixes every earlier draw of the period, so a report
-  held back is found; sending none costs at least a failed duty.
-
-**Positions probed.** A position is paid only if it can be probed as real use:
-
-| Position | Probe | Paid |
-|---|---|---|
-| Middle | C's relay, R, X | Yes |
-| Rendezvous | C's client end reaches C's own service through R | Yes |
-| Last hop to a relay's node | None: R holds the chain and could answer alone | No |
-| First (guard) | None: R sees the probe come from a listed relay address | No |
-| Introduction point, descriptor directory, exit | None | No |
-
-A relay that refuses clients as a guard keeps its pay; its clients' path-bias count drives them off.
-
-**The middle probe.** C's client end, inside C's relay, builds a circuit through that relay, R, and a third relay X
-drawn evenly as a client draws a hop. R sees a relay-to-relay circuit, as for any client's middle hop. C sends bodies
-sealed for X: a request of 1 to 4 bodies, then 20 to 400 more at a client's pace. One probe in four is a transfer:
-after the request, as fast as the window allows, a number of bodies drawn log-uniform from 100 to 10,000; first body
-to last Sendme is its throughput. Every other probe gives a latency, first body to first Sendme. Each probe starts at
-a time drawn evenly over the stretch from C's seed. Every drawn checker runs 4 probes of R a stretch (about 12
-checkers, since none knows whether its lot is among the five lowest), about 20 GB a month a relay with far ends and
-first hops. A probe tests one relay; a failure never blames a whole path.
-
-**The rendezvous probe.** C runs a real service with its own descriptor. Its client end picks R as the rendezvous and
-goes through one of the service's introduction points; the service's circuit to R is built after the introduction
-arrives; paths are those of section 9, with C's own relay never next to R; traffic goes both ways, shaped as streams.
-Bodies cross R under a hop only C's two ends hold, so R cannot make them up.
-
-**The receipt.** Both parts come from the far end and pass R twice: in a middle probe, X's half of the Extend
-handshake, whose confirmation hashes secrets only X and C hold; and the Sendmes (X's, or C's own end-to-end in a
-rendezvous probe), each carrying `Layer::digest`, a hash of the running hash of every body the hop opened and of the
-layer's next key. A probe passes when the confirmation comes within 30 s of the Extend and each Sendme within 30 s of
-the last body it acknowledges, so a slow uplink lowers R's throughput and does not fail it. A probe the checker could
-not run (its relay down, no path) is reported not run: the slot takes the stretch's median, and it counts as no
-report made for the checker's pay.
-
-**Blame by pair.** C's report lists each probe with its X (2 bytes, the relay's place in the registry) and whether
-it passed. After the stretch every relay's far-end pass rate is known from all reports. A probe through R to an X
-whose far-end rate is below the median of all far ends is left out of R's count; a far-end failure behind a middle
-whose middle rate is below the median is left out of X's.
-
-**The score.** R's score for the stretch is `m × e^FAR`: `m` is the median of its five counted checkers' shares of
-middle probes passed, `e` its pass rate as a far end over all reports. `FAR` = 1, so dropping as a far end costs
-about one part in as many relays as there are for each relay dropped behind. No power of the score is taken.
-
-**The report.** C's report of a stretch carries its reveal (and in the period's first, the commitment) and, for each
-R drawn, the probes with their X, which passed, the transfers' throughput, and the least time from C's `Create` to
-R's `Created` (data only, unpaid). It is signed with C's lasting key (ML-DSA-87, context `null0z-report`) and carried
-in a block of the next stretch. Anyone can recompute which probes were due; what came back is C's signed word.
-
-**Pay.**
-
-- A score at 90% of the stretch's median score or more earns full pay; below, pay falls linearly to nothing at zero.
-  The band absorbs honest spread and a few bad far ends, and is set from the spread measured on the test network.
-- A relay whose median counted transfer is under 50 kB/s fails the stretch for pay, judged only on three counted
-  transfers or more.
-- A relay's pay of a period is scaled by the reports it made of those it owed, whole at 90% or more. A relay of which
-  no check was reported earns nothing.
-- Deregistration counts the same probes after the pair rule, slots not run left out.
-
-**Weight.** R's path weight (section 2) is the median of its five checkers' throughputs, lowered by its latency
-against the median relay's, capped at 4 times the median relay's; one /16 group's weights are capped at 5% of all.
-
-**The bound.** Moving a median of five takes three of the five. For a party with a share `f` of the relays:
-
-| f | 5% | 10% | 20% | 30% |
-|---|---|---|---|---|
-| Three or more of R's five checkers | 0.12% | 0.86% | 5.8% | 16% |
-| Pay a median relay keeps, framed by far ends | 100% | 100% | 89% | 78% |
-
-The first row is the share of stretches in which the party can frame or pass a chosen relay. As far ends,
-dropping only R's circuits lowers R's pass share by about `f`, for pay of `(1 - f) / 0.9` of full when below 1; the
-same holds for X framed by middles. Above 30% a party controls this as it would control paths.
-
-**Not checked.** Content (only X opens a probe's bodies). Two relays of one owner as C's first hop and R, which see a
-relay-to-relay circuit: `f` of the time. One machine under many names behind forwarders: it gains no pay for each
-coin bonded and each name costs a bond, but it weakens the /16 cap, which weight by bond and families bound.
-
-**What probes put in consensus:** the commitment and reveals; the stretch's seed; the five lowest lots, the withheld
-slot's median and the omission rule; the pair rule both ways and `m × e^FAR`; the median band; the weights and their
-caps. Already in consensus: route layers bound to the relay's name (a `route` layer's secret hashes the relay's name
-with its onion key, as `circuit::handshake::joined` does, the next hop found by the name its link proved; a notice whose
-route key another relay's notice holds is refused).
-
 ## 12. Packets and circuits, side by side
 
 `crates/route`'s packets carry one ML-KEM-1024 ciphertext for each hop, as every post-quantum successor of Sphinx
@@ -730,7 +629,7 @@ right cost for a payment, sent once and able to wait, but not for every packet o
 circuit: one handshake a hop, then cells under symmetric keys alone (HORNET, Tor).
 
 Both use the one onion key a relay has: packets for a payment's slow first leg, circuits for streams and services.
-Both bind the relay's name into each hop's secret (section 11). A packet's rules:
+Both bind the relay's name into each hop's secret, hashed with its onion key. A packet's rules:
 
 - **Kind and size bound.** Each layer's head is sealed with the packet's kind (one-way or asking for an answer) and
   its size as associated data. Every hop pads to the size the sender chose, so a packet padded, trimmed or passed on
@@ -738,10 +637,43 @@ Both bind the relay's name into each hop's secret (section 11). A packet's rules
 - **Answers once, in order.** A way back passes chunk `n` only if it is the next it expects, and is dropped after
   `CHUNKS` chunks or at `BACK` (120 s). Only the sender opens the first chunk, which gives the length; a chunk past it,
   or a number twice, makes the wallet drop the path.
-- **Replays.** A node remembers each packet that opened, by the first 32 bytes of its layer's sealed secret, for at
-  least `BACK`, up to 65,536; when all are younger a new packet is dropped, so none is opened twice.
+- **Replays.** A node remembers each packet a key opened, by the first 32 bytes of its layer's sealed secret, for as long
+  as it holds that key, so none is opened twice. A key that has opened 65,536 opens no more and is turned at once, the
+  node signing a new notice: forgetting the oldest would let a recorded packet open again once a flood pushed it out.
+  A flood of about 550 packets a second turns a node's key each two minutes: it costs the flooder that traffic and
+  the node its keys' turns, and opens nothing twice.
 - **Not closed:** a last node and an entry working together can signal by the number and timing of chunks, as in
   Tor.
+
+### A private payment waits at each relay
+
+The sender draws a wait for each of the path's three relays and writes it in that relay's layer: exponential with a mean of 120
+seconds, all three drawn again while one is over 600 seconds or they come to more than 1,320. A relay reads its own wait alone and holds the
+packet that long among the others it holds, so a watcher of its links cannot tell which packet that came is the one that leaves. The
+last relay then tells every peer of the payment at once: the waits have done what a slow first leg is for. A question, and a payment in the
+open, has no wait.
+
+A relay holds at most 512 packets: 128 from all clients together, of those 8 from one address and 16 from one part of the network (section 2), and
+128 from one relay. Past a bound a new packet is refused, and a client is told so; none held is let go early to make room, or whoever fills a
+relay could push a payment out alone. A wallet whose first relay refuses it, or cannot be reached, offers it to another, three in all:
+it is the same transaction, taken by the chain once. A first relay reached tells it is full only after the packet has come, so one
+that says so and keeps it sends it on beside the second; it had the sender's address and the payment already. A packet whose next relay has no link is tried for 120 seconds more. What a relay holds
+is in memory: one that stops loses it, and the wallet sends the same payment again by other relays, but not before the 1,320 seconds the
+first three may hold it have passed, so no second first relay sees it while the first copy may still be on its way.
+
+Measured on a private test chain of four relays on one machine: a private payment mined 7 minutes 25 seconds after it was sent, an
+unshielding 3 minutes 8 seconds after; a payment in the open 1 to 41 seconds after.
+
+### Cover
+
+Packets that hold no payment travel among those that do, in a private payment's size and with its waits, so that a packet's coming
+says little.
+
+- **From relays:** one a minute on average from each, at random times, by one of its guards, two relays drawn as a wallet
+  draws them, and home. A check's private packet (section 11) is one more of the same form. None is sent while too few relays
+  are up for the way home.
+- **From wallets:** one each 10 minutes on average while the app runs, locked or not, three relays deep. The last finds nothing
+  it can read and drops it. A payment goes at once, beside them.
 
 ## 13. What the coin does for the network, and the network for the coin
 
@@ -776,10 +708,7 @@ first byte 0.5 to 0.7 s; a stream 0.33 to 3.2 MB/s; a relay 100 to 485 MB of mem
    client's redraws. A guard is replaced when the chain says so (weight under a quarter of the median two periods
    running, notice lapsed, bond gone), or when down or failing path bias at most once a week; a third failure in the
    week leaves the client without circuits, and it says so.
-4. **Launch guards** (`peer::launch`): until 2027-12-14 00:00 UTC guards and the wallet's first relay come from a list
-   in the signed release, drawn by operator evenly; a client with none usable fails closed. One operator's relays are
-   kin and never two hops of a path (`peer::apart` also keeps one bond and one /16 to a path). The wallet reads the
-   end by `chain::End::earliest`, the router by its clock.
+4. **Apart:** no two hops of a path share a relay's name or a /16 (/32 for IPv6) (`peer::apart`).
 5. **Cells** of 1,014 bytes in 1,024-byte messages; a handshake of 4 cells out and 2 back a hop.
 6. **`TCP_NODELAY`** on every node link, so a message of several cells does not wait a round trip on each link.
 7. **Circuits built ahead**, so a stream waits for a Begin, not a build.
@@ -807,8 +736,7 @@ testing. A `public-test-network` build needs no exit or nodes: that network's se
   the latest of their notices of it. A node that leaves out more than a quarter of the relays most others list is
   named and not counted, and three must be left (three asked and two left on the `public-test-network` build). That a
   bond is on the chain is the nodes' word: the client follows no chain.
-- **Path.** Three relays, none twice, no two in one /16 (loopback excepted), none bonded in the same transaction as
-  another. The exit is named, since a notice does not yet list its places (section 8); the middle is drawn afresh for
+- **Path.** Three relays, none twice, no two in one /16 (loopback excepted). The exit is named, since a notice does not yet list its places (section 8); the middle is drawn afresh for
   each circuit.
 - **Guards.** Three guards, drawn evenly from the relays that count and apart from each other, are kept in the file
   `state` (`Guard <name> added=<time> listed=<time>`), the draw time moved back up to six days so the file does not
@@ -948,14 +876,14 @@ registered relays (name, bond, term, height registered); a client checks the hea
 its path from any node. A phone checks headers from a checkpoint in its release and a sample after it. Limit: a
 party with most of the work can lie about the registry.
 
-**Sybil relays.** One bond a relay; families are read from how bonds were paid (section 2); no /16 holds over 5% of
+**Sybil relays.** One bond a relay; families are declared (section 2); no /16 holds over 5% of
 the weight. Weight comes from probes, at most 4 times the median (section 11) and a fixed multiple of the bond, so
 share of paths is bounded by share of coins bonded; new relays ramp in (below). Limit: a party that bonds and waits
 loses only the use of its coins.
 
 **Guards.** A client draws its guard evenly among aged relays whose bond has been held two whole periods and whose
-term runs 60 days past the draw, keeps it 60 days, and never replaces it for being down; below 50 aged relays the
-launch guards (`peer::launch`) stand in. Services keep vanguards-lite (section 9). Limit: no full vanguards. The
+term runs 60 days past the draw, keeps it 60 days, and never replaces it for being down; below 50 aged relays it is
+drawn evenly among relays whose bond has been held two whole periods, one operator and one /16 counting once. Services keep vanguards-lite (section 9). Limit: no full vanguards. The
 directory ring is seeded by the ID of the block 12 before each period, and holds a relay only after two whole
 periods of bond (section 2).
 
@@ -998,9 +926,9 @@ address. Limit: a flood from many addresses meets only the relay's capacity.
   mined, narrowing at once. No exit lists for every address a port whose protocol does not authenticate its server
   on first contact (SSH, Telnet, plaintext mail and chat, RDP); port 80 is allowed. The owner's wallet reports
   changes; clients have `WarnPlaintextPorts` and `RejectPlaintextPorts`.
-- A rekey (`wallet relay-rekey`), signed by the bond's owner, moves the whole bond to a new name of the same owner,
-  term ending no sooner; from the next block the old name and its channels leave the registry, and the new one
-  starts at age 0. A revocation (`relay-revoke`) rekeys to `coinbase::revoked`, which no key matches.
+- A rekey (`wallet relay-rekey`), signed by the bond's owner, gives the bond to a new name, its term unchanged; from that
+  block the old name is out of the registry, and the new one starts at age 0. A revocation (`relay-revoke`) ends the
+  registration at once and leaves the bond to come back at its term's end; a rekey after it registers a rebuilt host.
 - Limit: whoever holds a host reads and drops what that relay handles, as a hostile relay does.
 
 ### Removing bad relays
@@ -1017,8 +945,8 @@ No one holds a key to remove a relay.
   deregistered. Path weight is `min(1, (age + 1) / 8) × w`; from 50 aged relays, ramping ones together hold at most a
   tenth of the aged weight, scaled alike. Checkers are drawn by ramp; probes ignore it.
 - **Surge bond.** The `j`-th new registration in the last 2,016 blocks posts at least `B · 2^(j/J)` (`chain::pow2`),
-  `J = max(50, R/10)`, `R` the controller's live relay count. A relay stays registered while its bond address holds
-  half of what it posted.
+  `J = max(50, R/10)`, `R` the controller's live relay count. A relay stays registered to its term's end, and on
+  while its bond then holds the least bond.
 - **Exclusion lists.** `ExcludeList <https URL> <key hash>` follows a signed list (ML-DSA-87, expiry within 30
   days) fetched over a circuit every 6 hours. All lists together exclude at most a fifth of guard and of exit weight
   and leave 3 exits; a listed guard is replaced at most once in 30 days.

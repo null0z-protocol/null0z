@@ -1767,6 +1767,60 @@ impl<F: Field, EF: ExtensionField<F>> SumcheckProver<F, EF> {
 
         Point::new(challenges)
     }
+
+    /// Runs one fold's rounds under a mask (`crate::mask`): the prover sends the mask's sum, the verifier draws
+    /// `epsilon`, the claim becomes `mu + epsilon S`, and the rounds are those of `U + epsilon h`. The weights end
+    /// with the mask's entries on the folded word, so the claim is the pair's inner product again.
+    ///
+    /// # Returns
+    ///
+    /// The challenges, and `epsilon`.
+    ///
+    /// # Panics
+    ///
+    /// The mask's rows are not the fold's.
+    #[tracing::instrument(skip_all, level = "debug")]
+    pub fn masked_rounds<Challenger>(
+        &mut self,
+        sumcheck_data: &mut SumcheckData<F, EF>,
+        challenger: &mut Challenger,
+        folding_factor: usize,
+        pow_bits: usize,
+        mut mask: crate::mask::Mask<EF>,
+    ) -> (Point<EF>, EF)
+    where
+        F: TranscriptField,
+        Challenger: FieldChallenger<F> + GrindingChallenger<Witness = F>,
+    {
+        let mask_sum = mask.sum();
+        sumcheck_data.mask_sum = Some(mask_sum);
+        let epsilon = crate::mask::prover_mask::<Challenger, F, EF>(challenger, mask_sum);
+        self.scale_weights_and_claim(epsilon);
+
+        let mut challenges = Vec::with_capacity(folding_factor);
+        let shape = SumcheckShape::new(folding_factor, pow_bits, Basis::Evaluation);
+        let mut transcript = ProverTranscript::<Challenger, F, EF>::new(challenger, shape);
+        for _ in 0..folding_factor {
+            let (c_a, c_inf) = self.measure_round();
+            let (m_a, m_inf) = mask.round();
+            let r = sumcheck_data.observe_and_sample(&mut transcript, m_a + c_a, m_inf + c_inf);
+            self.sum = Basis::Evaluation.reduce_claim(c_a, c_inf, r, self.sum);
+            mask.fold(r);
+            challenges.push(r);
+            self.hold(r);
+        }
+        transcript.finish();
+
+        // The mask's value at the challenges is its linear form on the folded word.
+        let mut delta = alloc::vec![EF::ZERO; 1 << self.num_variables()];
+        for (coefficient, weight) in
+            crate::mask::Mask::folded_weights::<F>(mask.at, mask.width, &challenges)
+        {
+            delta[coefficient] += weight;
+        }
+        self.accumulate_claim(&delta, mask.value());
+        (Point::new(challenges), epsilon)
+    }
 }
 
 #[cfg(all(test, feature = "prime-field-tests"))]

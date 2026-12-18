@@ -8,7 +8,7 @@
 //!
 //! Neither side proves who it is here, so this alone stops someone listening, not someone in the middle. A link
 //! has a name, the hash of what was sent to open it, which differs on the two sides of one in the middle: an
-//! end that signs it shows the other who it is (`Seal::name`; a hub and those it pays do).
+//! end that signs it shows the other who it is (`Seal::name`).
 //!
 //! Padding (2026-12-11, protocol 3): once a sender knows the other end reads it ([`Seal::pad`]), each message is
 //! sealed with its length in front and zeros after, to a size of 512 bytes times a power of two up to 1 MiB and a

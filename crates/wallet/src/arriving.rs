@@ -130,7 +130,6 @@ mod tests {
             key: [0; T_KEY],
             other: [0; keys::T_ADDR],
             signature: [0; keys::T_SIGNATURE],
-            shared: None,
             locked: None,
             fallback: None,
             multi: None,
@@ -148,7 +147,7 @@ mod tests {
             t_outputs: vec![TOutput { value, t_addr: to }, TOutput { value: 5, t_addr: [8; keys::T_ADDR] }],
             fee: 0,
             proof: vec![],
-            relay: None,
+            bond: None,
         }
     }
 

@@ -4,10 +4,10 @@
 //! input as for every command that spends. The wallet follows the node every `EVERY`, and again before it pays.
 //!
 //! `getnewaddress` (the next transparent address, the wallet's from then on), `getbalance [* [minconf]]`,
-//! `getreceivedbyaddress <address> [minconf]`, `sendtoaddress <address> <amount>` (transparent coins, largest
-//! first, to a transparent or unified address; the change to address 0), `gettransaction <txid>` and
-//! `listtransactions [* [count [skip]]]`. Amounts are in NLZ; a block's hash is the node's `getblockhash` of its
-//! `blockheight`. Provisional.
+//! `getreceivedbyaddress <address> [minconf]`, `sendtoaddress <address> <amount>` (transparent coins, every
+//! one of an address together, to a transparent or unified address; the change to an address never used),
+//! `gettransaction <txid>` and `listtransactions [* [count [skip]]]`. Amounts are in NLZ; a block's hash is the
+//! node's `getblockhash` of its `blockheight`. Provisional.
 
 use crate::{Reader, chain};
 use hash::Digest;
@@ -101,7 +101,7 @@ impl<'a> Wallet<'a> {
     /// The wallet with every address it gave out, its payments, and the chain as the node has it now.
     fn open(seed: &'a Seed, store: &'a Path, node: &'a str) -> io::Result<Wallet<'a>> {
         let reader = Reader::new(seed, store);
-        let (view, ..) = chain(&reader, store, node, &[])?;
+        let (view, ..) = crate::whole(seed, &reader, store, node)?;
         let mut addrs = view.t_addrs.clone();
         let given = std::fs::read_to_string(beside(store, "issued")).map_or(Ok(0), |text| text.trim().parse());
         let given: usize = given.map_err(|_| Error::other("the file of addresses given out is not a count"))?;
@@ -185,7 +185,7 @@ impl<'a> Wallet<'a> {
     /// The next transparent address, watched from now on, and the count given out kept beside the store.
     fn new_address(&self) -> io::Result<String> {
         let mut addrs = lock(&self.addrs);
-        // After every address the store watches too: a hub on the same store takes them from there (audit #96).
+        // After every address the store watches too: another program on the same store takes them from there.
         let index = u32::try_from(addrs.len().max(lock(&self.view).t_addrs.len())).map_err(Error::other)?;
         let t_addr = keys::t_address(&keys::transparent(self.seed, index));
         std::fs::write(beside(self.store, "issued"), (index + 1).to_string())?;
@@ -201,7 +201,7 @@ impl<'a> Wallet<'a> {
         let deep: HashMap<(Digest, u32), u64> =
             view.moves.iter().filter(|m| !m.spent).map(|m| ((m.tx, m.index), m.height)).collect();
         let mut coins: Vec<Public> = (view.loose())
-            .filter(|coin| coin.bond.is_none() && !waiting.contains(&(coin.tx, coin.index)))
+            .filter(|coin| !waiting.contains(&(coin.tx, coin.index)))
             .filter(|coin| deep.get(&(coin.tx, coin.index)).is_none_or(|at| depth(&view, *at) >= least))
             .cloned()
             .collect();
@@ -209,28 +209,27 @@ impl<'a> Wallet<'a> {
         coins
     }
 
-    /// Pays `amount` to `to` from the transparent coins, largest first, with the change to address 0: the
-    /// transaction's ID once the node has it.
+    /// Pays `amount` to `to` from the transparent coins, with the change to an address never
+    /// used: the transaction's ID once the node has it.
     fn pay(&self, to: TAddr, amount: u64) -> Result<Digest, (i32, String)> {
         let failed = |e: io::Error| (-4, e.to_string());
         let _one = lock(&self.following);
         let addrs = lock(&self.addrs).clone();
         let (view, mut node, saved) = chain(&self.reader, self.store, self.node, &addrs).map_err(failed)?;
-        let (fee, height) = (wallet::fee_at(0, 0, view.scale()).unwrap_or(u64::MAX), view.end.height);
+        let (scale, height) = (view.scale(), view.end.height);
         *lock(&self.view) = view;
-        let (mut spent, mut total) = (vec![], 0u64);
-        for coin in self.spendable(1) {
-            if total >= amount.saturating_add(fee) {
-                break;
-            }
-            total += coin.value;
-            spent.push(coin);
-        }
-        let change = total.checked_sub(amount.saturating_add(fee)).ok_or((-6, "Insufficient funds".into()))?;
+        let chosen = wallet::gather(&self.spendable(1), amount, height, scale);
+        let (spent, fee) = chosen.ok_or((-6, "Insufficient funds".into()))?;
+        let change = wallet::total(&spent).ok_or((-4, "not paid".into()))? - amount - fee;
         let mut outputs = vec![TOutput { value: amount, t_addr: to }];
-        outputs.extend((change > 0).then(|| TOutput { value: change, t_addr: addrs[0] }));
+        if change > 0 {
+            let view = lock(&self.view);
+            // `handed` keeps it in the store before sending: a program started again gives the next address.
+            outputs.push(TOutput { value: change, t_addr: self.reader.fresh(self.seed, &view).map_err(failed)? });
+        }
         let randomness = *crate::random::<32>().map_err(failed)?;
-        let tx = wallet::pay(self.seed, &spent, outputs, fee, height, randomness).ok_or((-4, "not paid".into()))?;
+        let tx =
+            wallet::pay(self.seed, &spent, outputs, None, fee, height, randomness).ok_or((-4, "not paid".into()))?;
         let id = tx.id();
         let lot = *crate::random::<32>().map_err(failed)?;
         // Listed before it is sent, as `handed` keeps it: one that may have left is never missing here.
@@ -239,7 +238,8 @@ impl<'a> Wallet<'a> {
         self.written().map_err(failed)?;
         let sending = wallet::Sent::of(&tx, height);
         let watched = (saved, addrs, lock(&self.view).bond_addrs.clone());
-        let gone = crate::handed(&self.reader, self.store, watched, (&mut node, tx, lot), height, vec![]);
+        let nonce = mempool::stamp(&tx);
+        let gone = crate::handed(&self.reader, self.store, watched, (&mut node, tx, nonce, lot), height, vec![]);
         if gone.as_ref().is_err_and(|e| e.to_string().starts_with("relays:")) {
             lock(&self.sent).retain(|sent| sent.tx != id);
             self.written().map_err(failed)?;
@@ -265,7 +265,7 @@ impl<'a> Wallet<'a> {
         }
         let height = moves.first().map(|m| m.height);
         let net: i128 = moves.iter().map(|m| if m.spent { -i128::from(m.value) } else { i128::from(m.value) }).sum();
-        // The view's own list: a hub on the same store may have added addresses after this server's (audit #96).
+        // The view's own list: another program on the same store may have added addresses after this server's.
         let mut details: Vec<String> = (moves.iter())
             .filter(|m| !m.spent && ours.is_none())
             .filter_map(|m| {

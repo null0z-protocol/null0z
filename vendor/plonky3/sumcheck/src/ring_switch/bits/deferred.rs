@@ -256,6 +256,17 @@ where
         self.claims
             .closing_weight(&self.batches, &self.weights, 0, point)
     }
+
+    /// [`Self::weight_at`] at the `2^head` points whose first `head` coordinates are Boolean, bit `i` of the
+    /// point's index the `i`th, and whose rest is `tail`: the tail's part is formed once for all of them.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the head and the tail name the packing's variables.
+    pub fn weights_on(&self, head: usize, tail: &[EF]) -> Result<Vec<EF>, BitRingSwitchError> {
+        self.claims
+            .closing_weights(&self.batches, &self.weights, 0, head, tail)
+    }
 }
 
 /// The trailing coordinates of every claim's element must fit the packing.
@@ -380,6 +391,33 @@ mod tests {
         // The closing weight is the dense weight's extension at any point.
         let point = Point::<EF>::rand(&mut rng, packing.num_variables());
         assert_eq!(closing.weight_at(&point).unwrap(), dense.eval_base(&point));
+        on_cubes_point_by_point(&closing, packing.num_variables(), &mut rng);
+    }
+
+    /// The weights on a subcube are the weights at its points, read one by one, for every head that fits.
+    fn on_cubes_point_by_point(
+        closing: &DeferredClosing<'_, EF, EF>,
+        n: usize,
+        rng: &mut SmallRng,
+    ) {
+        for head in 0..=n.min(6) {
+            let tail: Vec<EF> = (0..n - head).map(|_| rng.random()).collect();
+            let each: Vec<EF> = (0..1usize << head)
+                .map(|y| {
+                    let ones = (0..head).map(|i| if y >> i & 1 == 1 { EF::ONE } else { EF::ZERO });
+                    closing
+                        .weight_at(&Point::new(ones.chain(tail.iter().copied()).collect()))
+                        .unwrap()
+                })
+                .collect();
+            assert_eq!(
+                closing.weights_on(head, &tail).unwrap(),
+                each,
+                "head {head}"
+            );
+        }
+        // A head and tail that do not name the packing's variables are refused.
+        assert!(closing.weights_on(0, &[]).is_err());
     }
 
     #[test]
@@ -465,6 +503,117 @@ mod tests {
                 expected: n,
                 actual: 0,
             })
+        );
+    }
+
+    /// A claim that leaves a low block out weighs nothing there, reads the packing outside it, and its one
+    /// element closes the first fold as the dense weight does.
+    #[test]
+    fn a_cut_claim_weighs_nothing_on_its_block() {
+        const LOW: usize = 4;
+        let mut rng = SmallRng::seed_from_u64(7);
+        let witness: Vec<u8> = (0..1 << 10).map(|_| rng.random()).collect();
+        let packing = BitPacking::<EF>::new(&witness).unwrap();
+        let n = packing.num_variables();
+        let absorbed = BitRingSwitch::<EF>::ABSORBED;
+        let weighted = |rng: &mut SmallRng| {
+            let low: Vec<EF> = (0..1 << absorbed).map(|_| rng.random()).collect();
+            BitRingSwitch::<EF>::with_low_weights(&Point::rand(rng, n), &low).unwrap()
+        };
+        let plain = [weighted(&mut rng), weighted(&mut rng)];
+        let claims = BitRingSwitchClaims::new(plain.to_vec())
+            .unwrap()
+            .cut(1, LOW)
+            .unwrap();
+
+        let (proof, mut weight) = claims
+            .prove_deferred(&packing, &[], DEPTH, &mut challenger())
+            .unwrap();
+        let values = readings(&claims, &proof);
+        let closing = claims
+            .verify_deferred(&proof, &values, &mut challenger())
+            .unwrap();
+
+        // The cut claim reads the packing with the block's slots at zero; the other claim reads it whole.
+        let block = 1usize << LOW;
+        let outside = |reduction: &BitRingSwitch<EF>, from: usize| -> EF {
+            let eq = Poly::new_from_point(reduction.high(), EF::ONE);
+            let low = reduction.low_weights().unwrap();
+            (from..1 << n)
+                .map(|slot| {
+                    let bits = Coefficients::of(packing.poly().as_slice()[slot]);
+                    let read: EF = (0..1 << absorbed)
+                        .filter(|&v| bits.get(v))
+                        .map(|v| low[v])
+                        .sum();
+                    eq.as_slice()[slot] * read
+                })
+                .sum()
+        };
+        assert_eq!(values, [outside(&plain[0], 0), outside(&plain[1], block)]);
+
+        // The dense combined weight: each claim's table, and the block's on the block's slots.
+        let mut dense = Poly::<EF>::zero(n);
+        let mut cut_alone = Poly::<EF>::zero(n);
+        for (index, (batch, &scale)) in closing.batches.iter().zip(&closing.weights).enumerate() {
+            for (slot, &value) in batch.weights().as_slice().iter().enumerate() {
+                dense.as_mut_slice()[slot] += scale * value;
+                if index > 0 {
+                    cut_alone.as_mut_slice()[slot] += value;
+                }
+            }
+        }
+        assert_eq!(closing.batches[2].weights().as_slice().len(), block);
+        assert!(cut_alone.as_slice()[..block].iter().all(|&w| w == EF::ZERO));
+        assert!(cut_alone.as_slice()[block..].iter().any(|&w| w != EF::ZERO));
+
+        let mut evals = Poly::new(packing.poly().as_slice().to_vec());
+        let inner: EF = evals
+            .as_slice()
+            .iter()
+            .zip(dense.as_slice())
+            .map(|(&a, &b)| a * b)
+            .sum();
+        assert_eq!(closing.claimed_sum(), inner);
+        assert_eq!(weight.claimed_sum(), inner);
+
+        let mut challenges = Vec::new();
+        let mut folded = dense.clone();
+        for _ in 0..DEPTH {
+            let message =
+                VariableOrder::Suffix.sumcheck_coefficients(evals.as_slice(), folded.as_slice());
+            assert_eq!(weight.round(&challenges), (message.c_a, message.c_inf));
+            let r: EF = rng.random();
+            VariableOrder::Suffix.fix_var(&mut evals, r);
+            VariableOrder::Suffix.fix_var(&mut folded, r);
+            challenges.push(r);
+        }
+        assert_eq!(weight.into_folded(&challenges), folded);
+        let point = Point::<EF>::rand(&mut rng, n);
+        assert_eq!(closing.weight_at(&point).unwrap(), dense.eval_base(&point));
+        on_cubes_point_by_point(&closing, n, &mut rng);
+
+        // The same proof does not pass for the uncut claims, nor a cut of another size.
+        let uncut = BitRingSwitchClaims::new(plain.to_vec()).unwrap();
+        assert!(
+            uncut
+                .verify_deferred(&proof, &values, &mut challenger())
+                .is_ok()
+        );
+        let other = uncut.clone().cut(1, LOW + 1).unwrap();
+        let other = other
+            .verify_deferred(&proof, &values, &mut challenger())
+            .unwrap();
+        let uncut = uncut
+            .verify_deferred(&proof, &values, &mut challenger())
+            .unwrap();
+        assert_ne!(
+            other.weight_at(&point).unwrap(),
+            closing.weight_at(&point).unwrap()
+        );
+        assert_ne!(
+            uncut.weight_at(&point).unwrap(),
+            closing.weight_at(&point).unwrap()
         );
     }
 }

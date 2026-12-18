@@ -55,7 +55,6 @@ pub struct Settling {
 ///
 /// A point, round or slice count or a wiring that does not fit, or a final value the circuit, the public words
 /// or the links miss.
-#[instrument(skip_all, name = "lincheck verify", fields(log_n = batch.log_n()))]
 pub fn verify<C>(
     batch: &Batch<'_>,
     claims: &ZerocheckClaims,
@@ -64,6 +63,33 @@ pub fn verify<C>(
     proof: &LincheckProof,
     challenger: &mut C,
 ) -> Result<QuirkyClaim, LincheckError>
+where
+    C: CanObserve<Val> + CanSample<Val>,
+{
+    let zero = Challenge::ZERO;
+    verify_masked(batch, claims, public, wiring, proof, zero, challenger).map(|(claim, _)| claim)
+}
+
+/// [`verify`] of rounds sent with masks added (`prove_masked`): `left` is what the masks leave of the last
+/// check, taken off before it. Also the rounds' challenges, which fix the masks' weights in `left`
+/// ([`left_weights`]).
+///
+/// The proof holds when the masks, weighed so, sum to `left`: the caller must show that. The last check alone
+/// shows nothing, since any rounds pass it for some `left`.
+///
+/// # Errors
+///
+/// As [`verify`].
+#[instrument(skip_all, name = "lincheck verify", fields(log_n = batch.log_n()))]
+pub fn verify_masked<C>(
+    batch: &Batch<'_>,
+    claims: &ZerocheckClaims,
+    public: &PublicPorts,
+    wiring: &Wiring,
+    proof: &LincheckProof,
+    left: Challenge,
+    challenger: &mut C,
+) -> Result<(QuirkyClaim, Vec<Challenge>), LincheckError>
 where
     C: CanObserve<Val> + CanSample<Val>,
 {
@@ -86,7 +112,9 @@ where
             links.as_ref(),
         )
     };
-    let (claim, settling) = reduce(batch, claims, public, wiring, proof, challenger, target)?;
+    let (claim, settling) = reduce_masked(
+        batch, claims, public, wiring, proof, left, challenger, target,
+    )?;
     if settling.expected
         != settling.terminal(
             batch,
@@ -97,7 +125,7 @@ where
     {
         return Err(LincheckError::FinalCheck);
     }
-    Ok(claim)
+    Ok((claim, settling.point))
 }
 
 /// The public words' sum and the links' constants, as the sumcheck's target takes them.
@@ -139,6 +167,32 @@ pub fn reduce<C>(
     public: &PublicPorts,
     wiring: &Wiring,
     proof: &LincheckProof,
+    challenger: &mut C,
+    target: impl FnOnce(&[Challenge], &[Challenge], Challenge) -> Challenge,
+) -> Result<(QuirkyClaim, Settling), LincheckError>
+where
+    C: CanObserve<Val> + CanSample<Val>,
+{
+    let zero = Challenge::ZERO;
+    reduce_masked(
+        batch, claims, public, wiring, proof, zero, challenger, target,
+    )
+}
+
+/// [`reduce`] of rounds sent with masks added: `left`, what the masks leave, is taken off what the settling
+/// must come to. As in [`verify_masked`], the caller must show `left` is the masks' sum.
+///
+/// # Errors
+///
+/// As [`reduce`].
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_masked<C>(
+    batch: &Batch<'_>,
+    claims: &ZerocheckClaims,
+    public: &PublicPorts,
+    wiring: &Wiring,
+    proof: &LincheckProof,
+    left: Challenge,
     challenger: &mut C,
     target: impl FnOnce(&[Challenge], &[Challenge], Challenge) -> Challenge,
 ) -> Result<(QuirkyClaim, Settling), LincheckError>
@@ -191,9 +245,26 @@ where
         point,
         slices: proof.slices.clone(),
         target,
-        expected: running,
+        expected: running + left,
     };
     Ok((claim, settling))
+}
+
+/// The weight of each mask in what masked rounds leave, in the masks' order, from the rounds' challenges.
+///
+/// A round's rule is `c' = a + r c + (r + r^2) b` for the values `a`, `b` sent and the running value `c`, linear
+/// in the three: a mask on `a` stays in every later running value times the later challenges, one on `b` times
+/// `r + r^2` besides.
+#[must_use]
+pub fn left_weights(point: &[Challenge]) -> Vec<Challenge> {
+    let mut weights = Challenge::zero_vec(2 * point.len());
+    let mut later = Challenge::ONE;
+    for (round, &r) in point.iter().enumerate().rev() {
+        weights[2 * round] = later;
+        weights[2 * round + 1] = (r + r.square()) * later;
+        later *= r;
+    }
+    weights
 }
 
 impl Settling {

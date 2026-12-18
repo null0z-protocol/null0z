@@ -13,6 +13,9 @@ pub struct FlockConfig {
     pub pcs: PcsParams,
     /// Grinding bits before every zerocheck challenge.
     pub pow_bits: usize,
+    /// Copies, as a power of two, of the random gates' part a hidden proof's circuit must hold: they hide the
+    /// zerocheck's three last values (`gadgets::blind`). Zero asks for none.
+    pub random_gates: usize,
 }
 
 /// WHIR parameters of the bit commitment.

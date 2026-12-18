@@ -50,7 +50,7 @@ pub fn prove_wired(
     challenger: &mut FlockChallenger,
 ) -> Result<FlockProof, ProvingError> {
     // The statement first, so every challenge depends on it.
-    public.bind(batch, challenger)?;
+    public.bind(batch, wiring, challenger)?;
 
     // Then the commitment, so every challenge depends on the witness.
     let pcs = keccak320::plain_commitment(batch.log_n(), &config.pcs, 1)?;

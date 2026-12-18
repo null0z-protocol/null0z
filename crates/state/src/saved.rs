@@ -1,15 +1,16 @@
 //! A state and an undo as bytes, for a node to save and read back (spec: "Blocks").
 //!
 //! The bytes are the node's own, not a peer's: decoding checks that they parse and that none are left over, not
-//! that the state is one a chain could reach. Every list is its length as a `u64`, then its items. The registered
-//! relays, the relays' pool and the checks come last, then the relays' pay held and the wrongs proved.
+//! that the state is one a chain could reach. Every list is its length as a `u64`, then its items. The relays' registry
+//! comes last, then the wrongs proved.
 
-use super::{Held, Maturing, Registered, State, Undo};
-use coinbase::Checks;
+use super::{Maturing, State, Undo, Window};
+use coinbase::bonds::{Held, Return, read, written};
+use coinbase::{Checks, Registry};
 use hash::Digest;
 use keys::TAddr;
 use tree::Tree;
-use tx::take;
+use tx::{Entry, take};
 
 /// A transparent output and the value and `t_addr` it holds.
 type Coin = ((Digest, u32), (u64, TAddr));
@@ -20,6 +21,7 @@ impl State {
     pub fn encode(&self) -> Vec<u8> {
         let mut b = [&self.height.to_le_bytes()[..], &self.tip].concat();
         list(&mut b, self.pools.iter().copied(), number_put);
+        window(&mut b, self.window);
         list(&mut b, &self.trees, tree);
         b.extend(self.genesis.to_le_bytes());
         b.extend([self.anchor.0.to_le_bytes(), self.anchor.1.to_le_bytes()].concat());
@@ -28,11 +30,7 @@ impl State {
         list(&mut b, &self.maturing, matured);
         list(&mut b, &self.history, pair);
         list(&mut b, &self.unspent, coin);
-        list(&mut b, &self.relays, relay);
-        b.extend(self.relay_pool.to_le_bytes());
-        b.extend(self.bond.to_le_bytes());
-        b.extend(self.checks.encode());
-        list(&mut b, &self.held, held);
+        b.extend(self.relays.encode());
         list(&mut b, &self.wronged, wronged);
         b
     }
@@ -45,6 +43,7 @@ impl State {
             height: number(b)?,
             tip: *take(b)?,
             pools: listed(b, number)?,
+            window: read_window(b)?,
             trees: listed(b, read_tree)?,
             genesis: number(b)?,
             anchor: (number(b)?, number(b)?),
@@ -53,11 +52,7 @@ impl State {
             maturing: listed(b, read_matured)?,
             history: listed(b, read_pair)?,
             unspent: listed(b, read_coin)?,
-            relays: listed(b, read_relay)?,
-            relay_pool: number(b)?,
-            bond: number(b)?,
-            checks: Checks::decode(b)?,
-            held: listed(b, read_held)?,
+            relays: Registry::decode(b)?,
             wronged: listed(b, read_wronged)?,
         };
         b.is_empty().then_some(state)
@@ -70,6 +65,7 @@ impl Undo {
     pub fn encode(&self) -> Vec<u8> {
         let mut b = self.tip.to_vec();
         list(&mut b, self.pools.iter().copied(), number_put);
+        window(&mut b, self.window);
         list(&mut b, &self.trees, changed);
         list(&mut b, &self.anchor, roots);
         list(&mut b, &self.past, pair);
@@ -77,13 +73,11 @@ impl Undo {
         list(&mut b, &self.spent, digest);
         list(&mut b, self.t_spent.iter().map(|(at, holds)| (at, holds)), coin);
         list(&mut b, &self.t_made, point);
-        list(&mut b, self.r_spent.iter().map(|(at, of)| (at, of)), relay);
-        list(&mut b, &self.r_made, point);
+        list(&mut b, &self.bonds, bond);
+        list(&mut b, &self.returned, |b, ret| b.extend(ret.encode()));
         b.extend(self.relay_pool.to_le_bytes());
         b.extend(self.bond.to_le_bytes());
         b.extend(self.checks.encode());
-        list(&mut b, self.h_spent.iter().map(|(at, pay)| (at, pay)), held);
-        list(&mut b, &self.h_made, point);
         list(&mut b, &self.wronged, wronged);
         b
     }
@@ -95,6 +89,7 @@ impl Undo {
         let undo = Undo {
             tip: *take(b)?,
             pools: listed(b, number)?,
+            window: read_window(b)?,
             trees: listed(b, read_changed)?,
             anchor: maybe(b, read_roots)?.pop(),
             past: maybe(b, read_pair)?.pop(),
@@ -102,13 +97,11 @@ impl Undo {
             spent: listed(b, read_digest)?,
             t_spent: listed(b, read_coin)?,
             t_made: listed(b, read_point)?,
-            r_spent: listed(b, read_relay)?,
-            r_made: listed(b, read_point)?,
+            bonds: listed(b, read_bond)?,
+            returned: listed(b, Return::decode)?,
             relay_pool: number(b)?,
             bond: number(b)?,
             checks: Checks::decode(b)?,
-            h_spent: listed(b, read_held)?,
-            h_made: listed(b, read_point)?,
             wronged: listed(b, read_wronged)?,
         };
         b.is_empty().then_some(undo)
@@ -136,6 +129,14 @@ fn digest(b: &mut Vec<u8>, d: &Digest) {
 
 fn number_put(b: &mut Vec<u8>, n: u64) {
     b.extend(n.to_le_bytes());
+}
+
+fn window(b: &mut Vec<u8>, window: Window) {
+    b.extend([window.start, window.minted, window.left].map(u64::to_le_bytes).as_flattened());
+}
+
+fn read_window(b: &mut &[u8]) -> Option<Window> {
+    Some(Window { start: number(b)?, minted: number(b)?, left: number(b)? })
 }
 
 fn tree(b: &mut Vec<u8>, tree: &Tree) {
@@ -169,10 +170,10 @@ fn pair(b: &mut Vec<u8>, (x, y): &(u64, u64)) {
     b.extend([x.to_le_bytes(), y.to_le_bytes()].concat());
 }
 
-fn matured(b: &mut Vec<u8>, (height, cms, coins): &Maturing) {
-    b.extend(height.to_le_bytes());
-    list(b, cms, digest);
-    list(b, coins.iter().map(|(at, coin)| (at, coin)), coin);
+fn matured(b: &mut Vec<u8>, due: &Maturing) {
+    b.extend([due.at, due.value].map(u64::to_le_bytes).as_flattened());
+    list(b, &due.notes, digest);
+    list(b, due.coins.iter().map(|(at, coin)| (at, coin)), coin);
 }
 
 fn point(b: &mut Vec<u8>, (tx, index): &(Digest, u32)) {
@@ -184,23 +185,14 @@ fn coin(b: &mut Vec<u8>, (at, (value, t_addr)): (&(Digest, u32), &(u64, TAddr)))
     b.extend([&value.to_le_bytes()[..], t_addr].concat());
 }
 
-fn relay(b: &mut Vec<u8>, (at, (name, until, owner, term, posted)): (&(Digest, u32), &Registered)) {
-    point(b, at);
-    b.extend([&name[..], &until.to_le_bytes(), owner].concat());
-    b.extend([term.to_le_bytes(), posted.to_le_bytes()].concat());
+/// An entry and what it was before a block, or none for one the block posted.
+fn bond(b: &mut Vec<u8>, (at, before): &(Entry, Option<Held>)) {
+    b.extend(at);
+    list(b, before.iter().map(|held| (at, held)), |b, (at, held)| b.extend(written(at, held)));
 }
 
-fn read_relay(b: &mut &[u8]) -> Option<((Digest, u32), Registered)> {
-    Some((read_point(b)?, (*take(b)?, number(b)?, *take(b)?, number(b)?, number(b)?)))
-}
-
-fn held(b: &mut Vec<u8>, (at, (name, release)): (&(Digest, u32), &Held)) {
-    point(b, at);
-    b.extend([&name[..], &release.to_le_bytes()].concat());
-}
-
-fn read_held(b: &mut &[u8]) -> Option<((Digest, u32), Held)> {
-    Some((read_point(b)?, (*take(b)?, number(b)?)))
+fn read_bond(b: &mut &[u8]) -> Option<(Entry, Option<Held>)> {
+    Some((*take(b)?, maybe(b, read)?.pop().map(|(_, held)| held)))
 }
 
 fn wronged(b: &mut Vec<u8>, (name, time): &([u8; 32], u64)) {
@@ -224,7 +216,8 @@ fn read_pair(b: &mut &[u8]) -> Option<(u64, u64)> {
 }
 
 fn read_matured(b: &mut &[u8]) -> Option<Maturing> {
-    Some((number(b)?, listed(b, read_digest)?, listed(b, read_coin)?))
+    let (at, value) = (number(b)?, number(b)?);
+    Some(Maturing { at, value, notes: listed(b, read_digest)?, coins: listed(b, read_coin)? })
 }
 
 fn read_point(b: &mut &[u8]) -> Option<(Digest, u32)> {

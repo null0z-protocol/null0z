@@ -555,6 +555,34 @@ impl<F: TowerLevel, EF: BitCoordinates + ExtensionField<F>> BitRingSwitch<F, EF>
         )
     }
 
+    /// The second stage of a claim on a low block that another claim leaves out.
+    ///
+    /// The block's weight is `scale * eq`, and the batching reads the coordinates of that product:
+    ///
+    /// ```text
+    ///     sum_u eq(u, r_batch) * coordinate u of (scale * x)  =  sum_u w_u * coordinate u of x
+    ///     w_u = sum_u' eq(u', r_batch) * coordinate u' of (scale * beta_u)
+    /// ```
+    ///
+    /// So the stage is the plain one with the weights `w_u`, and everything read off them follows.
+    pub(super) fn batch_scaled(
+        &self,
+        r_batch: &Point<EF>,
+        scale: EF,
+    ) -> Result<BitRingSwitchBatch<'_, F, EF>, BitRingSwitchError> {
+        let mut batch = self.batch(r_batch)?;
+        let sums = CoordinateSums::<EF, EF>::new(batch.coordinate_weights());
+        let moved: Vec<EF> = (0..Coefficients::<EF>::DIMENSION)
+            .map(|coordinate| {
+                let mut basis = Coefficients::<EF>::zero();
+                basis.set(coordinate);
+                sums.sum(scale * basis.element())
+            })
+            .collect();
+        batch.eq_batch.as_mut_slice()[..moved.len()].copy_from_slice(&moved);
+        Ok(batch)
+    }
+
     /// The second stage over either kind of reduction, once its kind is checked.
     fn batch_stage(
         &self,
@@ -1126,13 +1154,22 @@ impl<F: TowerLevel, EF: BitCoordinates + ExtensionField<F>> BitRingSwitch<F, EF>
     ///
     /// Panics unless the reduction sends successor elements.
     fn successor_elements(&self, r_prime: &Point<EF>) -> (BitTensor<EF, EF>, BitTensor<EF, EF>) {
+        self.successor_elements_from(0, r_prime.as_slice())
+    }
+
+    /// [`Self::successor_elements`] on the coordinates past the first `skip` selector coordinates, at `r_tail`.
+    fn successor_elements_from(
+        &self,
+        skip: usize,
+        r_tail: &[EF],
+    ) -> (BitTensor<EF, EF>, BitTensor<EF, EF>) {
         let kept = self
             .kept_row_variables()
             .expect("only a reduction sending successor elements closes on them");
         let (prefix, _) = self.fixed_prefix();
-        let rest = &self.high()[prefix..];
+        let rest = &self.high()[prefix + skip..];
         let (selector, rho) = rest.split_at(rest.len() - kept);
-        let (r_selector, r_rows) = r_prime.as_slice().split_at(r_prime.num_variables() - kept);
+        let (r_selector, r_rows) = r_tail.split_at(r_tail.len() - kept);
 
         let mut carry = BitTensor::successor_element(rho, r_rows);
         let mut last = BitTensor::exterior_product(
@@ -1499,6 +1536,59 @@ impl<F: TowerLevel, EF: BitCoordinates + ExtensionField<F>> BitRingSwitchBatch<'
         }))
     }
 
+    /// [`Self::closing_weight`] at the `2^head` points whose first `head` coordinates are Boolean, bit `i` of the
+    /// point's index the `i`th, and whose rest is `tail`.
+    ///
+    /// # Algorithm
+    ///
+    /// At a Boolean coordinate the factor `1 + a ⊗ 1 + 1 ⊗ b` is `a ⊗ 1` at `b = 1` and `(1 + a) ⊗ 1` at `b = 0`, an
+    /// element of the first leg. So the tail's elements are formed once, and each point scales them by the product
+    /// of its head's factors: one column scaling a point and element, in place of one factor a coordinate.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error unless the head and the tail name the reduction's variables.
+    pub fn closing_weights(&self, head: usize, tail: &[EF]) -> Result<Vec<EF>, BitRingSwitchError> {
+        let (prefix, _) = self.reduction.fixed_prefix();
+        self.reduction.check_width(prefix + head + tail.len())?;
+        let high = &self.reduction.high()[prefix..];
+        // The successor elements read the kept rows apart: a head reaching them is taken point by point.
+        let kept = self.alpha.and_then(|_| self.reduction.kept_row_variables());
+        if kept.is_some_and(|kept| head + kept > high.len()) {
+            return (0..1usize << head)
+                .map(|y| {
+                    let head = (0..head).map(|i| if y >> i & 1 == 1 { EF::ONE } else { EF::ZERO });
+                    self.closing_weight(&Point::new(head.chain(tail.iter().copied()).collect()))
+                })
+                .collect();
+        }
+        let (heads, rest) = high.split_at(head);
+        let mut equality = BitTensor::one();
+        for (&a, &b) in rest.iter().zip(tail) {
+            equality.mul_equality_factor(a, b);
+        }
+        let successor = self
+            .alpha
+            .map(|alpha| (alpha, self.reduction.successor_elements_from(head, tail)));
+        Ok((0..1usize << head)
+            .map(|y| {
+                let scale: EF = (heads.iter().enumerate())
+                    .map(|(i, &a)| if y >> i & 1 == 1 { a } else { EF::ONE + a })
+                    .product();
+                let scaled = |element: &BitTensor<EF, EF>| {
+                    let mut element = element.clone();
+                    element.scale_columns(scale);
+                    element
+                };
+                let mut weight = self.batch_rows(&scaled(&equality));
+                if let Some((alpha, (carry, last))) = &successor {
+                    weight += self.successor_rows(*alpha, &scaled(carry), &scaled(last));
+                }
+                weight
+            })
+            .collect())
+    }
+
     /// The rows of an element, batched against the batching challenge.
     ///
     /// Both ends of the sumcheck are this operation on a different element.
@@ -1604,6 +1694,17 @@ pub enum BitRingSwitchError {
         /// Coordinates the packing keeps.
         num_variables: usize,
     },
+    /// A cut was asked of a claim that is not there or carries no weights, or of a block as large as the packing.
+    #[error("claim {claim} cannot leave out a block of {low} variables")]
+    Cut {
+        /// The claim named.
+        claim: usize,
+        /// The block's variables.
+        low: usize,
+    },
+    /// A batch with a cut was asked for its own rounds.
+    #[error("a batch with a cut is proven deferred")]
+    CutRounds,
 }
 
 /// The two elements a successor view adds when its rows outrun one packed element.
@@ -4340,6 +4441,25 @@ mod tests {
             batch.closing_weight(&r_prime).unwrap(),
             weights.eval_base(&r_prime)
         );
+
+        // On a subcube the weights are the weights at its points, the head among the selectors or reaching the kept
+        // rows alike.
+        let n = reduction.num_variables();
+        for head in 0..=n {
+            let tail: Vec<EF> = (0..n - head).map(|_| rng.random()).collect();
+            let each: Vec<EF> = (0..1usize << head)
+                .map(|y| {
+                    let ones = (0..head).map(|i| if y >> i & 1 == 1 { EF::ONE } else { EF::ZERO });
+                    let point = Point::new(ones.chain(tail.iter().copied()).collect());
+                    weights.eval_base(&point)
+                })
+                .collect();
+            assert_eq!(
+                batch.closing_weights(head, &tail).unwrap(),
+                each,
+                "head {head}"
+            );
+        }
     }
 
     #[test]

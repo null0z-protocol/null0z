@@ -109,7 +109,7 @@ where
                 format!(r#"{{"isvalid":true,"address":{address},"isscript":false,"unified":{unified}}}"#)
             }))
         }
-        Some("estimatesmartfee") => Ok(format!(r#"{{"feerate":{},"blocks":1}}"#, coins(tx::fee_floor(2)))),
+        Some("estimatesmartfee") => Ok(format!(r#"{{"feerate":{},"blocks":1}}"#, coins(tx::fee_floor(2, 0)))),
         Some("getmempoolinfo") => Ok(format!(r#"{{"loaded":true,"size":{waiting}}}"#)),
         Some("getconnectioncount") => Ok(peers.to_string()),
         // Hashes a block takes over the seconds it is meant to take, as Monero's difficulty counts them: what an

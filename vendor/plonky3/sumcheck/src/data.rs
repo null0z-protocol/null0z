@@ -32,6 +32,9 @@ pub struct SumcheckData<F, EF> {
     /// PoW witnesses for each sumcheck round
     /// Length: folding_factor
     pub pow_witnesses: Vec<F>,
+
+    /// The sum of the rounds' mask, sent before them (`crate::mask`), when they have one.
+    pub mask_sum: Option<EF>,
 }
 
 impl<F, EF> SumcheckData<F, EF> {

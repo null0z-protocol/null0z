@@ -135,3 +135,45 @@ where
 
     info_span!("commit_matrix").in_scope(|| extension_mmcs.commit_matrix(encoded))
 }
+
+/// [`commit_extension`] in the suffix order with one column more, `beside`, one entry a row: leaf `i` holds the
+/// message's row `i` and `beside`'s codeword at `i`, each column encoded alone as the message's are.
+#[allow(clippy::type_complexity)]
+pub(crate) fn commit_extension_beside<F, EF, Dft, MT>(
+    dft: &Dft,
+    extension_mmcs: &ExtensionMmcs<F, EF, MT>,
+    message: &[EF],
+    beside: &[EF],
+    folding: usize,
+    log_inv_rate: usize,
+) -> (
+    MT::Commitment,
+    <MT as Mmcs<F>>::ProverData<FlatMatrixView<F, EF, DenseMatrix<EF>>>,
+)
+where
+    F: Field,
+    EF: ExtensionField<F>,
+    Dft: WhirDomain<F, EF>,
+    MT: Mmcs<F>,
+{
+    let width = 1 << folding;
+    assert_eq!(
+        message.len(),
+        beside.len() << folding,
+        "one entry beside each row"
+    );
+    let mut rows = EF::zero_vec(message.len() + beside.len());
+    for ((row, chunk), &entry) in rows
+        .chunks_mut(width + 1)
+        .zip(message.chunks(width))
+        .zip(beside)
+    {
+        row[..width].copy_from_slice(chunk);
+        row[width] = entry;
+    }
+    let encoded = dft
+        .encode_extension_batch_borrowed(RowMajorMatrixView::new(&rows, width + 1), log_inv_rate);
+    // The rows are the last oracle's word and the last mask.
+    p3_util::wipe(&mut rows);
+    extension_mmcs.commit_matrix(encoded)
+}

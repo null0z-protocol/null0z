@@ -11,16 +11,14 @@
 //! `link`; who is joined, for how long, and which transactions are passed on are `node`'s. Not here yet: a pruned
 //! node fetching a chain that branches off below the blocks it has (`Stopped::Deep`).
 
-pub mod launch;
-
 use chain::{End, HEADER, Header};
 use forks::{Forks, Refused};
-use hash::Digest;
+use hash::{Digest, Tag, hash};
 use state::Block;
 use state::Report;
 use std::borrow::Borrow;
 use std::collections::{HashSet, VecDeque};
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
 use std::net::{Ipv6Addr, SocketAddr};
 use tx::{Proved, Tx};
 
@@ -70,21 +68,20 @@ const NODE: usize = coinbase::wrong::PLACE;
 /// with salted leaves; difficulty by ASERT from the first block; a new chain. 15: rewards in the open if a miner
 /// asks; the relays' pool, set aside every block; a block's own work over an 80-byte blob, the nonce at byte 39;
 /// the bond's term of half a year, its term weight, pay held a quarter, raising and renewal; forfeit for proved
-/// wrongs; a new chain. 16: relays sign the public payments they see (`Message::Lock`); the same chain.
-pub const PROTOCOL: u32 = 16;
+/// wrongs; a new chain. 16: relays sign the public payments they see (`Message::Lock`); the same chain. 17: the
+/// proof's opening hidden and random gates in its circuit; the treasury's share in two halves, the second a year on;
+/// a new chain. 18: a relay's bond is an entry of the chain's state, posted out of the shielded pool, and comes back
+/// to it as notes the chain makes (`tx::Bond`); payment channels are gone; a new chain.
+pub const PROTOCOL: u32 = 18;
 /// The first protocol whose nodes read a relay's word on a payment.
 pub const LOCKS: u32 = 16;
 /// The first protocol whose nodes read padded messages.
 pub const PADS: u32 = 3;
 /// The first protocol whose nodes read a link's new keys.
 pub const STEPS: u32 = 6;
-/// The oldest protocol this node still speaks: 15, whose chain started again. A node of 14 is refused at once
+/// The oldest protocol this node still speaks: 18, whose chain started again. An older node is refused at once
 /// rather than parted from by work its chain does not have.
-pub const OLDEST: u32 = 15;
-
-/// The first message a wallet sends on a link to a relay's port to pay through it, in place of a node's `Am`: no
-/// message decodes from it, and inside the link a watcher cannot tell it from a peer's first word.
-pub const PAY: &[u8] = b"null0z-pay";
+pub const OLDEST: u32 = 18;
 
 /// Bytes of a node's identity key, an ML-DSA-87 key.
 pub const AM_KEY: usize = 2592;
@@ -101,20 +98,16 @@ pub const RELAYS: usize = 64;
 
 /// A registered relay's word of where it is and which key opens the layers wrapped for it, signed with its
 /// lasting key (spec: "Network", relays registered on the chain). Whoever reads it checks the signature, that the
-/// key's name is the one the chain registered with `bond`, and that the bond is unspent and its term not out: a
+/// key's name is the one the chain registers with `bond`: a
 /// node cannot make up a relay, and needs no one's word for which keys are relays'.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub struct Notice {
     /// The relay's lasting key: its name is the first half of this key's hash.
     pub key: Box<[u8; AM_KEY]>,
-    /// The transparent output that is its bond: a transaction's ID and the output's index.
-    pub bond: (Digest, u32),
+    /// Its bond on the chain, by the transaction that posted it.
+    pub bond: tx::Entry,
     /// Where it takes connections.
     pub place: SocketAddr,
-    /// The port of its hub, at the same address: a relay always runs a hub (the owner's decision, 2026-12-12),
-    /// which opens channels to receivers and passes payments. Since release 9 the place's own port: a payer's
-    /// link opens there with [`PAY`].
-    pub hub: u16,
     /// The key that opens layers wrapped for it, new each time it starts (`crates/route`).
     pub route: [u8; route::KEY],
     /// When it said so, in seconds since 1970: of two notices of one relay the later stands.
@@ -123,20 +116,18 @@ pub struct Notice {
     pub signature: Box<[u8; AM_SIGNATURE]>,
 }
 
-/// Whether two relays may share a path: not one relay, not bonded in one transaction (two bonds paid together are
-/// one owner's, the one family a client can see without the chain), not two launch guards of one operator
-/// (`launch::kin`), not in one part of the network but on this machine's own addresses.
+/// Whether two relays may share a path: not one relay, not in one part of the network but on this machine's own
+/// addresses.
 #[must_use]
 pub fn apart(a: &Notice, b: &Notice) -> bool {
     let (one, two) = (keys::node_name(&a.key), keys::node_name(&b.key));
-    one != two
-        && a.bond.0 != b.bond.0
-        && !launch::kin(&one, &two)
-        && (a.place.ip().is_loopback() || group(&a.place) != group(&b.place))
+    one != two && (a.place.ip().is_loopback() || group(&a.place) != group(&b.place))
 }
 
 /// The part of the network a place is in: the first half of an IPv4 address, the first quarter of an IPv6 one.
-fn group(at: &SocketAddr) -> Vec<u8> {
+/// Two relays in one part are near (`apart`).
+#[must_use]
+pub fn group(at: &SocketAddr) -> Vec<u8> {
     match at.ip() {
         std::net::IpAddr::V4(ip) => ip.octets()[..2].to_vec(),
         std::net::IpAddr::V6(ip) => ip.octets()[..4].to_vec(),
@@ -145,39 +136,32 @@ fn group(at: &SocketAddr) -> Vec<u8> {
 
 impl Notice {
     /// Bytes on the wire.
-    const LEN: usize = AM_KEY + 64 + 4 + NODE + 2 + route::KEY + 8 + AM_SIGNATURE;
-
-    /// Where its hub takes connections.
-    #[must_use]
-    pub fn hub(&self) -> SocketAddr {
-        SocketAddr::new(self.place.ip(), self.hub)
-    }
+    const LEN: usize = AM_KEY + 64 + NODE + route::KEY + 8 + AM_SIGNATURE;
 
     /// What the lasting key signs: everything but the key and the signature, and the network.
     #[must_use]
     pub fn signed(&self) -> Digest {
-        coinbase::wrong::signed(&self.bond, &node(&self.place), self.hub, &self.route, self.time)
+        coinbase::wrong::signed(&self.bond, &node(&self.place), &self.route, self.time)
     }
 
     /// What it said, as a proved wrong carries it (`coinbase::wrong`).
     #[must_use]
     pub fn said(&self) -> coinbase::wrong::Said {
-        let (bond, place, hub, time) = (self.bond, node(&self.place), self.hub, self.time);
-        coinbase::wrong::Said { bond, place, hub, route: Box::new(self.route), time, signature: self.signature.clone() }
+        let (bond, place, time) = (self.bond, node(&self.place), self.time);
+        coinbase::wrong::Said { bond, place, route: Box::new(self.route), time, signature: self.signature.clone() }
     }
 
     fn encode(&self) -> Vec<u8> {
-        let (index, hub, time) = (self.bond.1.to_le_bytes(), self.hub.to_le_bytes(), self.time.to_le_bytes());
-        let place = node(&self.place);
-        [&self.key[..], &self.bond.0, &index, &place, &hub, &self.route, &time, &self.signature[..]].concat()
+        let (place, time) = (node(&self.place), self.time.to_le_bytes());
+        [&self.key[..], &self.bond, &place, &self.route, &time, &self.signature[..]].concat()
     }
 
     fn decode(mut b: &[u8]) -> Option<Notice> {
         let b = &mut b;
-        let (key, tx, index) = (Box::new(*tx::take(b)?), *tx::take(b)?, u32::from_le_bytes(*tx::take(b)?));
-        let (place, hub) = (named(tx::take(b)?)?, u16::from_le_bytes(*tx::take(b)?));
-        let (route, time, signature) = (*tx::take(b)?, u64::from_le_bytes(*tx::take(b)?), Box::new(*tx::take(b)?));
-        let notice = Notice { key, bond: (tx, index), place, hub, route, time, signature };
+        let (key, bond) = (Box::new(*tx::take(b)?), *tx::take(b)?);
+        let (place, route) = (named(tx::take(b)?)?, *tx::take(b)?);
+        let (time, signature) = (u64::from_le_bytes(*tx::take(b)?), Box::new(*tx::take(b)?));
+        let notice = Notice { key, bond, place, route, time, signature };
         b.is_empty().then_some(notice)
     }
 }
@@ -439,6 +423,20 @@ impl Message {
             }
         };
         [&[kind][..], &body].concat()
+    }
+
+    /// Whether wire bytes are the route's: paths, packets, their questions and answers, and circuits' cells. A node
+    /// takes these apart from the chain's messages, so a packet never waits behind a block being checked.
+    #[must_use]
+    pub fn routing(b: &[u8]) -> bool {
+        matches!(b.first(), Some(16 | 17 | 18 | 26 | 27 | 29))
+    }
+
+    /// Whether wire bytes say who a link's far end is (`Am`, `Client`): the route's messages that follow one wait
+    /// for it, as they are read by the name it proves and the kind of link it makes.
+    #[must_use]
+    pub fn naming(b: &[u8]) -> bool {
+        matches!(b.first(), Some(22 | 30))
     }
 
     /// A message from wire bytes, or `None` unless every byte is used and it is within the limits.
@@ -821,6 +819,35 @@ impl Peer {
         }
     }
 
+    /// The whole block `message` brings, as [`Peer::receive`] would take it in: a block asked for, or a light one
+    /// whose proofs are held or have come. For its proofs to be checked before the chain is locked; `None` for
+    /// any other message, or one `receive` would refuse before its proofs.
+    #[must_use]
+    pub fn coming(&self, message: &Message, held: impl Fn(&Tx) -> Option<Vec<u8>>) -> Option<Block> {
+        let Stage::Fetching { want, .. } = &self.0 else { return None };
+        let wanted = |block: &Block| want.front() == Some(&block.header.id());
+        match message {
+            Message::Block(block) if wanted(block) => Block::decode(&block.encode()),
+            Message::Light(block) if wanted(block) && block.merge.is_empty() => {
+                let mut block = Block::decode(&block.encode())?;
+                for tx in block.txs.iter_mut().filter(|tx| tx.pruned()) {
+                    tx.proof = held(tx)?;
+                }
+                Some(block)
+            }
+            Message::Proofs(id, proofs) => {
+                let (block, lacking) = self.3.as_ref().filter(|(block, _)| block.header.id() == *id)?;
+                let mut block = Block::decode(&block.encode())?;
+                for (at, proof) in lacking.iter().zip(proofs) {
+                    let tx = block.txs.get_mut(usize::try_from(*at).ok()?)?;
+                    (tx.proof == hash::hash(hash::Tag::Light, &[proof])).then(|| tx.proof.clone_from(proof))?;
+                }
+                (proofs.len() == lacking.len()).then_some(block)
+            }
+            _ => None,
+        }
+    }
+
     /// Takes in the block that was asked for and asks for the next.
     fn add(
         &mut self,
@@ -989,6 +1016,71 @@ pub fn parted(mut bytes: &[u8]) -> Option<Vec<Message>> {
     bytes.is_empty().then_some(messages)
 }
 
+/// Questions on their way through a path's relays, and what came back of their answers.
+pub struct Asking {
+    id: u64,
+    asks: usize,
+    backs: Vec<route::Back>,
+    chunks: Vec<(u32, Vec<u8>)>,
+    all: Option<usize>,
+}
+
+impl Asking {
+    /// `asks` wrapped for `path`, and the message that carries them to its first relay. `lot` must be fresh and secret.
+    /// `None` if a key of the path is none, or the questions are too long.
+    #[must_use]
+    pub fn new(path: &[route::Hop], asks: &[Message], lot: &Digest) -> Option<(Self, Message)> {
+        let mut count = 0_u8;
+        let fresh = || {
+            count += 1;
+            std::array::from_fn(|i| hash(Tag::Route, &[&lot[..], &[count]])[i])
+        };
+        let (packet, backs) = route::wrap(path, &[], &joined(asks), route::Kind::Ask, fresh)?;
+        let id = u64::from_le_bytes(std::array::from_fn(|i| lot[i]));
+        Some((Self { id, asks: asks.len(), backs, chunks: vec![], all: None }, Message::Ask(id, packet)))
+    }
+
+    /// The number the questions went under, which each chunk of their answer carries.
+    #[must_use]
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// Whether a chunk of the answer came.
+    #[must_use]
+    pub fn begun(&self) -> bool {
+        !self.chunks.is_empty()
+    }
+
+    /// Takes what the first relay said, and gives the answers once they are whole: as many as were asked or the first
+    /// of them, and one at least. `Err` if it is no answer an honest path sends, a chunk past its length or one number
+    /// twice, and the path is then dropped rather than waited on.
+    ///
+    /// # Errors
+    /// `InvalidData`, as above.
+    pub fn take(&mut self, said: Message) -> io::Result<Option<Vec<Message>>> {
+        let Message::Back(id, n, chunk) = said else { return Ok(None) };
+        if id != self.id {
+            return Ok(None);
+        }
+        self.all = self.all.or_else(|| route::chunks(&self.backs, &chunk));
+        if self.all.is_some_and(|all| usize::try_from(n).map_or(true, |n| n >= all))
+            || self.chunks.iter().any(|(m, _)| *m == n)
+        {
+            return Err(ErrorKind::InvalidData.into());
+        }
+        self.chunks.push((n, chunk));
+        if self.chunks.len() < self.all.ok_or(ErrorKind::InvalidData)? {
+            return Ok(None);
+        }
+        let answers = route::read(&self.backs, &self.chunks).and_then(|bytes| parted(&bytes));
+        answers
+            .filter(|answers| !answers.is_empty() && answers.len() <= self.asks)
+            .map(Some)
+            .ok_or(ErrorKind::InvalidData.into())
+    }
+}
+
 /// The answer to a question about the chain that needs no conversation: `GetBlock` or one a wallet reads by
 /// ([`Message::read`]).
 #[must_use]
@@ -1097,11 +1189,6 @@ mod tests {
         assert!(matches!(Message::decode(before), Some(Message::Am(_, _, 0))), "a build from before is protocol 0");
         assert!(Message::decode(&am[..am.len() - 1]).is_none());
         assert!(Message::decode(&[&am[..], &[0]].concat()).is_none());
-    }
-
-    #[test]
-    fn a_payer_s_first_word_is_no_message() {
-        assert!(Message::decode(PAY).is_none());
     }
 
     #[test]
@@ -1231,7 +1318,7 @@ mod tests {
             t_outputs: vec![],
             fee: 0,
             proof: vec![7; 100],
-            relay: None,
+            bond: None,
         };
         let mut next = mine(&mut chain.clone(), 1, 0).remove(0);
         (next.header.tree, next.txs) = (chain.tree_after(std::slice::from_ref(&paid)).unwrap(), vec![paid]);
@@ -1416,13 +1503,12 @@ mod tests {
             t_outputs: vec![],
             fee: 0,
             proof: vec![1],
-            relay: None,
+            bond: None,
         };
         let notice = Notice {
             key: Box::new([3; AM_KEY]),
-            bond: ([5; 64], 1),
+            bond: [5; 64],
             place: "10.1.2.3:18444".parse().unwrap(),
-            hub: 18446,
             route: [6; route::KEY],
             time: 9,
             signature: Box::new([4; AM_SIGNATURE]),
@@ -1495,21 +1581,19 @@ mod tests {
     }
 
     #[test]
-    fn relays_of_one_bond_or_one_part_of_the_network_are_not_apart() {
-        let relay = |key: u8, bond: u8, place: &str| Notice {
+    fn relays_of_one_part_of_the_network_are_not_apart() {
+        let relay = |key: u8, place: &str| Notice {
             key: Box::new([key; AM_KEY]),
-            bond: ([bond; 64], 0),
+            bond: [key; 64],
             place: place.parse().unwrap(),
-            hub: 0,
             route: [0; route::KEY],
             time: 0,
             signature: Box::new([0; AM_SIGNATURE]),
         };
-        let one = relay(1, 1, "5.180.151.214:18445");
-        assert!(apart(&one, &relay(2, 2, "77.216.251.212:18445")));
+        let one = relay(1, "5.180.151.214:18445");
+        assert!(apart(&one, &relay(2, "77.216.251.212:18445")));
         assert!(!apart(&one, &one), "one relay");
-        assert!(!apart(&one, &relay(2, 1, "77.216.251.212:18445")), "bonded together");
-        assert!(!apart(&one, &relay(2, 2, "5.180.9.9:18445")), "one /16");
-        assert!(apart(&relay(1, 1, "127.0.0.1:1"), &relay(2, 2, "127.0.0.1:2")), "this machine's own addresses");
+        assert!(!apart(&one, &relay(2, "5.180.9.9:18445")), "one /16");
+        assert!(apart(&relay(1, "127.0.0.1:1"), &relay(2, "127.0.0.1:2")), "this machine's own addresses");
     }
 }

@@ -12,7 +12,7 @@ use std::net::{TcpListener, TcpStream};
 use std::time::Duration;
 use tx::Proved;
 
-/// How long a whole request may take to arrive, not each read (audit #135).
+/// How long a whole request may take to arrive, not each read.
 const SLOW: Duration = Duration::from_secs(10);
 
 /// Answers `P2Pool` at `listener`, one connection at a time, until the listener fails. `own` is the address a block

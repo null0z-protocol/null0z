@@ -213,7 +213,7 @@ mod tests {
 
     #[test]
     #[ignore = "2 GB and 2 MB a thread: THREADS=4 cargo test --release -p randomx -- --ignored hashes_a_second"]
-    #[allow(clippy::cast_precision_loss)] // hashes counted far below 2^52
+    #[expect(clippy::cast_precision_loss, reason = "hashes counted far below 2^52")]
     fn hashes_a_second_in_fast_mode() {
         let threads: usize = std::env::var("THREADS").map_or(1, |n| n.parse().unwrap());
         let dataset = Dataset::default();

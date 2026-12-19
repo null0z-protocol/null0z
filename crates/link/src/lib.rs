@@ -67,7 +67,7 @@ struct Half {
 /// If the stream fails.
 pub fn connect(stream: &mut (impl Read + Write), randomness: [u8; 64]) -> io::Result<(Seal, Open)> {
     // The seed and the private key are wiped on every way out: read later from memory, either opens a recorded
-    // link from its start (audit #129).
+    // link from its start.
     let randomness = Zeroizing::new(randomness);
     let (private, public) = mlkem1024::generate_key_pair(*randomness).into_parts();
     let private = Wiped(private);
@@ -460,7 +460,7 @@ mod tests {
             changed[bit / 8] ^= 1 << (bit % 8);
             assert_eq!(opened(&mut their_open, &changed), Err(ErrorKind::InvalidData));
         }
-        // The padded mark is under the tag (audit #19): taken off, the padding would read as the message.
+        // The padded mark is under the tag: taken off, the padding would read as the message.
         let ((mut seal, _), (_, mut their_open)) = link();
         seal.pad();
         let mut changed = sealed(&mut seal, b"first");

@@ -3,7 +3,7 @@
 //! running programs. Amounts are in coins, as `2.5` is. `wallet --tor <proxy> <command>...` makes every link to a
 //! node by the SOCKS5 proxy at that address, Tor's, so it never learns where the wallet is.
 //! A payment goes by three relays the chain registers, drawn by the wallet; with fewer it is not sent, unless
-//! `wallet --direct <command>...` asks for it to go to the node as it is (audit #86).
+//! `wallet --direct <command>...` asks for it to go to the node as it is.
 //!
 //! - `wallet new` prints 24 new words.
 //! - `wallet lock` prints the words sealed under a passphrase, to keep on a disk in their place: it reads the
@@ -32,7 +32,7 @@
 //! - `wallet renew <store> <node> <file> <place>` saves the wallet's saved note at that place again, with a new
 //!   lock. `balance` says when one is due.
 //! - `wallet move <store> <node> [now]` moves the first note due to the newest pool, one a run (spec: "The pool
-//!   schedule"; audit #141), and `start` runs it every few minutes; with `now`, every note of the pool before at
+//!   schedule"), and `start` runs it every few minutes; with `now`, every note of the pool before at
 //!   once, which shows they and the payment after them are one wallet's. A note in a pool older than the one
 //!   before counts in no balance until it moves. A payment spends notes of the newest pool, or else of the pool
 //!   before, one pool a payment, its change staying in that pool.
@@ -52,7 +52,7 @@
 //! - `wallet relay-revoke <store> <node> <relay name>` ends the registration of that relay from the block after it is
 //!   mined, wherever its key is; the bond stays locked to its term's end. `wallet relay-rekey <store> <node>
 //!   <relay name> <new relay's word>` moves the bond to another relay instead, a rebuilt host's, which named the
-//!   address the bond is held at (`wallet relays` shows it); also from a revoked one (`docs/network.md`, section 19).
+//!   address the bond is held at (`wallet relays` shows it); also from a revoked one (`docs/network.md`, section 7).
 //! - `wallet relays <store> <node>` lists the relays registered and this wallet's bonds.
 //!
 //! - `wallet multi-address <k> <multi file> <member address file>...` makes the address any `k` of the members
@@ -344,7 +344,7 @@ fn held(command: &str, rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Resul
             let shown = note.and_then(|(coin, _)| Disclosure::of(seed, coin));
             println!("{}", *shown.ok_or_else(|| Error::other("no plain note at that place"))?.text());
         }
-        // The places as `received` shows them, the last left out; change was not received (audit #22).
+        // The places as `received` shows them, the last left out; change was not received.
         ("report", [from, to]) => {
             let received = ledger.notes.iter().map(|(coin, _)| coin).filter(|coin| !ledger.change(coin));
             print!("{}", *wallet::report(seed, received, &(number(from)?..number(to)?)));
@@ -532,7 +532,7 @@ fn waiting(ledger: &Ledger) -> Error {
     ))
 }
 
-/// Moves the first note due (`Ledger::due`): one transaction a run, so a wallet's moves never go out together (#141); with
+/// Moves the first note due (`Ledger::due`): one transaction a run, so a wallet's moves never go out together; with
 /// `now`, every note of the pool before, the largest first, each in a transaction of its own, following the chain
 /// again after each. Returns the chain as it then stands.
 fn moved(
@@ -765,7 +765,8 @@ fn again(key: &Digest, store: &Path, ledger: &Ledger, node: &mut Node<TcpStream>
         }
         let height = ledger.end.height;
         let mut resent = RESENT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let last = resent.iter().rev().find(|(of, _)| *of == key).map_or(at, |(_, last)| *last);
+        let before = resent.iter().rev().find(|(of, _)| *of == key).map(|(_, last)| *last);
+        let last = before.unwrap_or(at);
         // A private payment may be held by its three relays for up to `route::HELD` seconds: sent again before that, a
         // second copy would go by other relays while the first still waits, and show its sender to another first relay.
         let wait = if tx.shielded() { AGAIN.max(u64::from(route::HELD).div_ceil(chain::TARGET) + 1) } else { AGAIN };
@@ -774,7 +775,25 @@ fn again(key: &Digest, store: &Path, ledger: &Ledger, node: &mut Node<TcpStream>
             resent.push((key, height));
             drop(resent);
             say(&format!("a payment sent at block {at} is not mined: sending it again"));
-            if let Err(e) = node.send(tx, *random()?) {
+            // From its second sending again on it goes by the reserve, the first kept relay being maybe what drops it;
+            // never by none kept, which would draw a fourth.
+            let (lot, firsts) = (random()?, node.firsts.clone());
+            let reserve = before.is_some() && firsts.len() > 1;
+            if reserve {
+                node.firsts.remove(0);
+            }
+            let mut sent = node.send(tx, *lot);
+            node.firsts = firsts;
+            // With the reserves down it goes by the first once more, which saw it from here already: it shows it
+            // nothing new, and the payment is not held up for as long as they are down.
+            // Its own randomness: a packet wrapped twice from one seed would repeat the first's inner layers.
+            if reserve
+                && sent.is_err()
+                && let (Some(tx), Ok(lot)) = (tx::Tx::decode(bytes), random::<32>())
+            {
+                sent = node.send(tx, *lot);
+            }
+            if let Err(e) = sent {
                 say(&format!("not sent again: {e}"));
             }
         }
@@ -1227,7 +1246,7 @@ fn whole(seed: &Seed, reader: &Reader, store: &Path, nodes: &str) -> io::Result<
 /// The transparent addresses watched are at least the first of `t_addrs`, all of them if the program gave more out.
 fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr]) -> io::Result<Followed> {
     let mut saved = std::fs::read(store).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
-    let (work, mut most, mut behind) = (randomx::work(), None::<(Ledger, Node<TcpStream>)>, false);
+    let (work, mut most, mut behind, mut short) = (randomx::work(), None::<(Ledger, Node<TcpStream>)>, false, false);
     for at in nodes.split(',') {
         if halted() {
             return Err(Error::new(ErrorKind::Interrupted, "the wallet locked"));
@@ -1255,7 +1274,8 @@ fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr]) -> i
             }
             ledger.change_addrs = change;
         }
-        let best = most.as_ref().map_or(0, |(most, _)| most.end.total);
+        // Nothing below the release's work is saved, nor below a chain another node gave.
+        let best = most.as_ref().map_or(chain::WORK, |(most, _)| most.end.total);
         match follow(Some((&reader.key, store, best)), ledger, stored, at, &work) {
             Ok((ledger, node, settled)) if most.as_ref().is_none_or(|(most, _)| ledger.end.total > most.end.total) => {
                 if let Some(settled) = settled {
@@ -1271,6 +1291,7 @@ fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr]) -> i
             Err(e) if e.kind() == ErrorKind::Interrupted => return Err(e),
             Err(e) => {
                 behind |= e.kind() == ErrorKind::WouldBlock;
+                short |= e.to_string() == SHORT;
                 eprintln!("{at}: {e}");
             }
         }
@@ -1278,6 +1299,8 @@ fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr]) -> i
     // Every node behind the store is waited for: the store stays as it is, and the next reading asks again.
     let failed = if behind {
         Error::new(ErrorKind::WouldBlock, "every node is behind this wallet")
+    } else if short {
+        Error::other(format!("every node that answered has {SHORT}"))
     } else {
         Error::other("no node gave a chain")
     };
@@ -1317,7 +1340,7 @@ fn follow(
         });
         node
     };
-    let mut node = heeding(match store.and_then(|(key, store)| circuit(key, store, &ledger, at)) {
+    let mut node = heeding(match store.and_then(|(key, store)| by_relays(key, store, &ledger, at)) {
         Some(node) => node,
         None => connect(at)?,
     });
@@ -1334,7 +1357,7 @@ fn follow(
     }
     if !node.path.is_empty() && settled.is_err() {
         eprintln!("the relays did not answer: reading the chain from {at} itself");
-        // A block the ledger refused may have half changed it: it is read again from the first block (audit #94).
+        // A block the ledger refused may have half changed it: it is read again from the first block.
         // Any other failure left it at the last block it took whole.
         if settled.as_ref().is_err_and(|e| e.kind() == ErrorKind::InvalidData) {
             ledger = ledger.again(birthday);
@@ -1358,6 +1381,9 @@ fn follow(
         ledger = ledger.again(birthday);
         settled = node.follow(&mut ledger, wallet::clock, &work);
     }
+    if settled.is_ok() {
+        enough(&ledger, chain::WORK)?;
+    }
     // A payment goes by relays the chain registers, as this wallet followed it, and the next run reads by them.
     node.relays = ledger.relays.bonds.clone();
     (node.since, node.height) = (ledger.since(), ledger.end.height);
@@ -1367,7 +1393,48 @@ fn follow(
         let notices = peer::Message::Relays(node.notices.clone()).encode();
         std::fs::write(beside(store), wallet::store(key, &notices, *random()?))?;
     }
+    if let Some((key, store)) = store {
+        let (backed, read) = (wallet::backed(node.notices.clone(), &node.relays), firsts(key, store));
+        let now = wallet::clock();
+        let kept = wallet::kept_firsts(read.clone(), &backed, &node.since, node.height, now, &*random::<32>()?);
+        // Written only when they change, about once in 60 days, and whole or not at all: a file left empty would
+        // draw three new ones, which only the chain may cause.
+        if kept != read {
+            let bytes: Vec<u8> =
+                kept.iter().flat_map(|(name, drawn)| [&name[..], &drawn.to_le_bytes()].concat()).collect();
+            let (file, new) = (rpc::beside(store, "firsts"), rpc::beside(store, "firsts.new"));
+            let mut written = std::fs::File::create(&new)?;
+            io::Write::write_all(&mut written, &wallet::store(key, &bytes, *random()?))?;
+            written.sync_all()?;
+            drop(written);
+            std::fs::rename(new, file)?;
+        }
+        node.firsts = kept.iter().map(|(name, _)| *name).collect();
+    }
     Ok((ledger, node, settled?))
+}
+
+/// What a node's chain below the release's work is said to have.
+const SHORT: &str = "a chain with less work than this release saw";
+
+/// Refuses a chain with less total work than `least`, the release's (`chain::WORK`): forged after the checkpoint,
+/// however well it reads, and none of it is believed, its relays included.
+fn enough(ledger: &Ledger, least: u128) -> io::Result<()> {
+    if ledger.end.total < least {
+        return Err(Error::new(ErrorKind::InvalidData, SHORT));
+    }
+    Ok(())
+}
+
+/// The first relays the wallet keeps (`wallet::kept_firsts`), sealed beside `store`: none if there are none yet, as for a
+/// wallet read back from its words.
+fn firsts(key: &Digest, store: &Path) -> Vec<([u8; 32], u64)> {
+    let file = std::fs::read(rpc::beside(store, "firsts")).ok();
+    let bytes = file.and_then(|sealed| wallet::stored(key, &sealed)).unwrap_or_default();
+    let one = |kept: &[u8; 40]| {
+        (std::array::from_fn(|at| kept[at]), u64::from_le_bytes(std::array::from_fn(|at| kept[32 + at])))
+    };
+    bytes.as_chunks::<40>().0.iter().map(one).collect()
 }
 
 /// A view to pay by without the chain being read from the store on, and a link to the node at `at` (spec: "Wallets"),
@@ -1392,7 +1459,7 @@ fn kept(reader: &Reader, store: &Path, at: &str, open: Option<Ledger>) -> io::Re
     };
     // Each part's time on standard error, which the app may time: where a payment's wait goes is measured.
     let started = std::time::Instant::now();
-    let mut node = match circuit(&reader.key, store, &ledger, at) {
+    let mut node = match by_relays(&reader.key, store, &ledger, at) {
         Some(node) => node,
         None if local(at) => connect(at)?,
         None => return Ok(None),
@@ -1409,6 +1476,8 @@ fn kept(reader: &Reader, store: &Path, at: &str, open: Option<Ledger>) -> io::Re
         node.follow(&mut ledger, wallet::clock, randomx::work())?;
         eprintln!("{behind} blocks followed in {:.2} s", followed.elapsed().as_secs_f64());
     }
+    // A store an earlier release saved holds no floor of this one's.
+    enough(&ledger, chain::WORK)?;
     node.relays = ledger.relays.bonds.clone();
     (node.since, node.height) = (ledger.since(), ledger.end.height);
     node.proxy = TOR.get().cloned();
@@ -1428,7 +1497,7 @@ fn beside(store: &Path) -> std::path::PathBuf {
 /// A link to one of the relays the last run knew of, the questions to go by it and two more drawn from what it
 /// says now: a relay's key for packets is new each time it starts. `None` if the node at `at` is on this machine,
 /// whose reads no one else sees, or there are not three relays to go by.
-fn circuit(key: &Digest, store: &Path, ledger: &Ledger, at: &str) -> Option<Node<TcpStream>> {
+fn by_relays(key: &Digest, store: &Path, ledger: &Ledger, at: &str) -> Option<Node<TcpStream>> {
     if local(at) {
         return None;
     }
@@ -1440,9 +1509,19 @@ fn circuit(key: &Digest, store: &Path, ledger: &Ledger, at: &str) -> Option<Node
     let (relays, lot) = (&ledger.relays.bonds, random::<32>().ok()?);
     // The first relay sees this computer's address: one aged on the chain (`wallet::first`).
     let registered = ledger.since();
-    let first = wallet::first(wallet::backed(notices, relays), &registered, ledger.end.height, &lot);
-    let first = first.into_iter().next()?;
-    let mut node = connect(&first.place.to_string()).ok()?;
+    let kept: Vec<_> = firsts(key, store).iter().map(|(name, _)| *name).collect();
+    // The next kept relay only when one is not reached, as a payment's.
+    let mut tried = vec![];
+    let (first, mut node) = loop {
+        let mut open = wallet::backed(notices.clone(), relays);
+        open.retain(|notice| !tried.contains(&keys::node_name(&notice.key)));
+        let first = wallet::first(open, &kept, &registered, ledger.end.height, &lot).into_iter().next()?;
+        match connect(&first.place.to_string()) {
+            Ok(node) => break (first, node),
+            Err(_) if tried.len() + 1 < wallet::FIRSTS => tried.push(keys::node_name(&first.key)),
+            Err(_) => return None,
+        }
+    };
     #[cfg(feature = "ask-times")]
     let stood = wallet::unix();
     let name = keys::node_name(&first.key);
@@ -1474,7 +1553,7 @@ fn local(at: &str) -> bool {
 static DRY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// Set by `wallet serve`, whose standard output is its answers alone.
 static SERVING: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-/// Set by `wallet serve` when it locks: a chain being followed stops at its next block (audit #112).
+/// Set by `wallet serve` when it locks: a chain being followed stops at its next block.
 static HALT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// Set by `wallet serve` while a payment waits for a reading under way to stop: it is made from a view at hand, and
 /// the reading starts again after it.
@@ -1498,18 +1577,20 @@ static TOR: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 static ASKED: std::sync::OnceLock<()> = std::sync::OnceLock::new();
 /// `pay`'s memo read from standard input.
 static MEMO: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-/// Set by `--direct` (audit #86).
+/// Set by `--direct`.
 static DIRECT: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 
 /// Makes a release's checkpoint from the node at `at`, as `wallet::checkpoint` does: writes the state to `dir/state`
-/// and prints the parts of `chain::CHECKPOINT` in hex, or writes nothing.
+/// and prints the parts of `chain::CHECKPOINT` in hex and the work at the chain's last block (`chain::WORK`), or
+/// writes nothing.
 fn checkpoint(at: &str, dir: &Path) -> io::Result<()> {
     let viewer = wallet::Viewer::new(&[0; 32], ADDRESSES);
-    let (there, state) = wallet::checkpoint(|| connect(at), &viewer, wallet::clock, randomx::work())?;
+    let (there, work, state) = wallet::checkpoint(|| connect(at), &viewer, wallet::clock, randomx::work())?;
     std::fs::write(dir.join("state"), &*state)?;
     let (id, seen) = (release::hex(&there.end.id), release::hex(&there.end.monero().encode()));
     let height = there.end.height - 1;
-    println!("height {height}\nid {id}\nseen {seen}\nstate {}", release::hex(&hash::hash(hash::Tag::State, &[&state])));
+    let state = release::hex(&hash::hash(hash::Tag::State, &[&state]));
+    println!("height {height}\nid {id}\nseen {seen}\nstate {state}\nwork {work}");
     Ok(())
 }
 
@@ -1523,7 +1604,7 @@ fn reach(at: &str) -> io::Result<TcpStream> {
 
 /// The link to the node at `at`.
 fn connect(at: &str) -> io::Result<Node<TcpStream>> {
-    // A node named as `<address>=<name>` must be that node (audit #56).
+    // A node named as `<address>=<name>` must be that node.
     let (at, name) = match at.split_once('=') {
         Some((at, name)) => (at, Some(release::name(name).ok_or_else(|| Error::other("not a node's name"))?)),
         None => (at, None),
@@ -1549,6 +1630,16 @@ fn random<const N: usize>() -> io::Result<Zeroizing<[u8; N]>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chain with less work than the release saw is refused, whatever else it holds; one with as much is taken.
+    #[test]
+    fn a_chain_below_the_release_s_work_is_not_believed() {
+        let mut ledger = Ledger::new(wallet::Viewer::new(&[0; 32], 1));
+        ledger.end.total = 1_000;
+        let refused = enough(&ledger, 1_001).unwrap_err();
+        assert_eq!((refused.kind(), refused.to_string()), (ErrorKind::InvalidData, SHORT.into()));
+        assert!(enough(&ledger, 1_000).is_ok() && enough(&ledger, 999).is_ok());
+    }
 
     #[test]
     fn a_memo_writes_no_line_of_its_own() {

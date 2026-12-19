@@ -184,7 +184,7 @@ pub fn request(
 /// The most bytes of a request: a Monero block with its coinbase and the hashes of its transactions, in hex.
 const BODY: usize = 8 << 20;
 /// How long a whole request may take to arrive: the server answers one at a time, so a caller sending a byte at a
-/// time must not hold it (audit #95).
+/// time must not hold it.
 const SLOW: Duration = Duration::from_secs(10);
 /// How deep JSON values may nest in a request: `P2Pool`'s go two deep.
 const DEPTH: usize = 8;
@@ -241,7 +241,7 @@ fn answer(
 }
 
 /// A stream read until a moment: each read waits only for what is left of the time, so a caller sending a byte
-/// at a time cannot hold the reader past it (audit #95, #135).
+/// at a time cannot hold the reader past it.
 pub struct Until<'a> {
     stream: &'a TcpStream,
     end: Instant,

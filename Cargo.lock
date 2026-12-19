@@ -40,20 +40,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "aes-gcm-siv"
-version = "0.12.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "4c32325128cb24de2a2d14d92da7569dae7073f9e47334521d494747fa94d902"
-dependencies = [
- "aead",
- "aes",
- "cipher",
- "ctr",
- "ctutils",
- "polyval",
-]
-
-[[package]]
 name = "aho-corasick"
 version = "1.1.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -227,17 +213,6 @@ dependencies = [
  "block-buffer",
  "crypto-common",
  "inout",
-]
-
-[[package]]
-name = "circuit"
-version = "0.1.0"
-dependencies = [
- "aes",
- "ctr",
- "hash",
- "libcrux-ml-kem",
- "zeroize",
 ]
 
 [[package]]
@@ -893,7 +868,6 @@ name = "node"
 version = "0.1.0"
 dependencies = [
  "chain",
- "circuit",
  "coinbase",
  "forks",
  "getrandom",
@@ -908,7 +882,6 @@ dependencies = [
  "randomx",
  "route",
  "rpc",
- "service",
  "state",
  "tx",
  "wallet",
@@ -1299,7 +1272,6 @@ name = "peer"
 version = "0.1.0"
 dependencies = [
  "chain",
- "circuit",
  "coinbase",
  "forks",
  "hash",
@@ -1534,19 +1506,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "router"
-version = "0.1.0"
-dependencies = [
- "circuit",
- "getrandom",
- "keys",
- "link",
- "peer",
- "tx",
- "zeroize",
-]
-
-[[package]]
 name = "rpc"
 version = "0.1.0"
 dependencies = [
@@ -1613,18 +1572,6 @@ dependencies = [
  "serde",
  "serde_core",
  "zmij",
-]
-
-[[package]]
-name = "service"
-version = "0.1.0"
-dependencies = [
- "aes-gcm-siv",
- "chain",
- "circuit",
- "hash",
- "keys",
- "tx",
 ]
 
 [[package]]

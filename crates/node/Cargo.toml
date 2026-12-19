@@ -11,19 +11,15 @@ workspace = true
 [features]
 # A test network: blocks every 5 seconds and rewards spendable after 2, so a payment can be tried in a minute.
 # Its blocks are not the real network's, whose nodes refuse them.
-test-network = ["chain/test-network", "money/test-network", "service?/test-network"]
+test-network = ["chain/test-network", "money/test-network"]
 # The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
 # own, so its transactions are no other network's.
-public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network", "service?/public-test-network"]
-# Circuits through relays (`docs/network.md`): a relay passes cells on. Off until a protocol number is set for it.
-circuits = ["dep:circuit", "dep:service", "peer/circuits"]
-# The privacy tests' trace of cell times (`circuit::trace`), for a test network of one's own.
-privacy-tests = ["circuit?/privacy-tests"]
+public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network"]
+# The privacy tests' trace of packet times (`trace`), for a test network of one's own; no release or server has it.
+privacy-tests = []
 
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }
-circuit = { version = "0.1.0", path = "../circuit", optional = true }
-service = { version = "0.1.0", path = "../service", optional = true }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }

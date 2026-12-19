@@ -44,6 +44,11 @@
 //!   takes `"from":"public"`: what an app asks before it shows what needs one. A program without it answers `call`.
 //! - `unlock {"passphrase"}` → `{"addresses","given"}`, `given` as `addresses` gives it; `lock` → `{}`; `change-passphrase {"passphrase","new"}` → `{}`
 //!   seals the words under `new`.
+//! - `aside` → `{"name"}`: locks, then moves every file of the wallet into a new folder beside them, `aside-` and the
+//!   seconds since 1970 (one more for each such folder there already), the words last, so `new` and `restore` find
+//!   room for another; a move cut short is undone, nothing is deleted. `asides` → `{"asides":[{"name","time"}]}`,
+//!   oldest first. `back {"name"}` → `{}` moves that folder's files back, the words last, and removes it once empty;
+//!   only while none of the wallet's files is here (`exists`), and the wallet stays locked.
 //! - `new-address` → `{"index","private":{"whole","short"},"public":{...}}`: the next address not given out, 1 to 3
 //!   (0 is the wallet's own), private and public of one index; `addresses` once all are.
 //! - `request {"address"[,"amount"][,"memo"]}` → `{"text"}`: a payment request, `nlz:<address>?amount=<NLZ>&memo=`
@@ -78,7 +83,7 @@
 //!   waits for as it begins, `{"id":n,"event":"reading"|"chain"|"proving"|"sending"}`: the reading under way, the
 //!   chain's last blocks, the proof, the relays. A payment spends the newest pool's notes, or else the pool before's, one pool a payment and its change
 //!   kept there, and never moves a note first. `"direct":true` sends it
-//!   to the node as it is when three relays cannot be drawn (audit #86); without it that is the error `relays`.
+//!   to the node as it is when three relays cannot be drawn; without it that is the error `relays`.
 //! - `move {"passphrase","direction":"pools"[,"now":true]}` → `{}`: the mover's step, as `wallet move` takes it, the
 //!   first note `moves` counts moved, one transaction an unlock, a later call doing nothing (spec: "The pool
 //!   schedule"); with `now`, as `wallet move now`, every note of an older pool, which ties the moves together. The
@@ -96,7 +101,8 @@
 //!
 //! Amounts are whole units, 10^-8 NLZ. Error codes: `locked`, `passphrase`, `words`, `funds`, `moving` (the two
 //! newest pools hold too little until older notes move), `processor` (an arm64 processor without PMULL, the one
-//! line before the program ends), `address`, `addresses`, `amount`, `memo`, `relays`, `waits`, `node`, `exists`, `call`.
+//! line before the program ends), `address`, `addresses`, `amount`, `memo`, `relays`, `waits`, `node`, `exists`, `name`, `port`,
+//! `nodes`, `call`.
 //! `waits` is `send`'s or `move`'s when the payment may have left and the node or relay did not say it has it: the
 //! wallet lists it, keeps what it spends and sends it again, so asking for it again would pay twice.
 //! When standard input closes the process wipes what it holds and ends at once, a following under way or not.
@@ -138,12 +144,13 @@ const FRESH: Duration = Duration::from_secs(60);
 const COVER: Duration = Duration::from_secs(600);
 /// How often [`Service::watch`] looks.
 const TICK: Duration = Duration::from_millis(500);
-/// The relays as `cover` draws them: the bonds, each relay's name, owner and height registered, and the chain's height.
-type Relays = (Bonds, Vec<([u8; 32], keys::TAddr, u64)>, u64);
+/// The relays as `cover` draws them: the bonds, each relay's name, owner and height registered, the chain's height and
+/// the first relays the wallet keeps.
+type Relays = (Bonds, Vec<([u8; 32], keys::TAddr, u64)>, u64, Vec<[u8; 32]>);
 /// Every call this program answers, which `calls` lists so an app asks what it may use.
 #[rustfmt::skip]
-const CALLS: [&str; 24] = [
-    "new", "restore", "unlock", "lock", "change-passphrase", "touch", "new-address", "request",
+const CALLS: [&str; 27] = [
+    "new", "restore", "unlock", "lock", "change-passphrase", "touch", "new-address", "request", "aside", "asides", "back",
     "balance", "activity", "addresses", "fee", "send", "move", "calls", "use-node", "words-match", "relay-state",
     "relay-mine", "relay-owners", "reach", "relay-bond", "relay-end", "pays_public",
 ];
@@ -287,7 +294,7 @@ impl Service<'_> {
                 continue;
             };
             // Only what the person does keeps the wallet open: an app that reads the balance on a timer would
-            // otherwise keep it open for good (audit #110).
+            // otherwise keep it open for good.
             if !matches!(request.get("call").text(), Some("balance" | "activity" | "addresses")) {
                 *held(&self.last) = Instant::now();
             }
@@ -338,6 +345,9 @@ impl Service<'_> {
                 self.shut();
                 Ok(Zeroizing::new("{}".into()))
             }
+            Some("aside") => self.aside(),
+            Some("asides") => asides(self.store),
+            Some("back") => self.back(text("name").unwrap_or_default()),
             Some("change-passphrase") => {
                 let seed = self.seed(passphrase()?)?;
                 let new = text("new").map(str::trim).filter(|new| !new.is_empty());
@@ -461,6 +471,71 @@ impl Service<'_> {
         Ok(ok)
     }
 
+    /// Every file this program keeps for the wallet, the words last: what `aside` and `back` move.
+    fn files(&self) -> [PathBuf; 11] {
+        let store = self.store;
+        [
+            store.to_path_buf(),
+            store.with_extension("new"),
+            wallet::birthday_file(store),
+            store.with_extension("given"),
+            store.with_extension("last"),
+            store.with_extension("sent"),
+            crate::beside(store),
+            crate::rpc::beside(store, "firsts"),
+            crate::rpc::beside(store, "firsts.new"),
+            self.words.with_extension("new"),
+            self.words.clone(),
+        ]
+    }
+
+    /// Locks the wallet and moves its files into a new folder beside them: the folder's name.
+    fn aside(&self) -> Answer {
+        self.shut();
+        // A payment in the open from the last following's view holds `writing` alone while it keeps what it sent.
+        let (_one, _write) = (held(&self.following), held(&self.writing));
+        let here: Vec<_> = self.files().into_iter().filter(|file| file.exists()).collect();
+        if here.is_empty() {
+            return Err(wrong("words", "no wallet here"));
+        }
+        let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
+        let mut time = since.map_or(0, |since| since.as_secs());
+        let folder = loop {
+            let folder = self.store.with_file_name(format!("aside-{time}"));
+            match std::fs::create_dir(&folder) {
+                Ok(()) => break folder,
+                Err(e) if e.kind() == ErrorKind::AlreadyExists => time += 1,
+                Err(e) => return Err(failed(&e)),
+            }
+        };
+        let moves: Vec<_> = here.into_iter().map(|file| (file.clone(), folder.join(named(&file)))).collect();
+        if let Err(e) = carried(&moves) {
+            let _ = std::fs::remove_dir(&folder);
+            return Err(e);
+        }
+        Ok(Zeroizing::new(format!(r#"{{"name":"aside-{time}"}}"#)))
+    }
+
+    /// Moves the files of the folder `name` that `aside` made back beside the store, locked, where none of them is.
+    fn back(&self, name: &str) -> Answer {
+        aside_time(name).ok_or_else(|| wrong("name", "not a folder aside made"))?;
+        self.shut();
+        let (_one, _write) = (held(&self.following), held(&self.writing));
+        let files = self.files();
+        if files.iter().any(|file| file.exists()) {
+            return Err(wrong("exists", "a wallet is here: set it aside first"));
+        }
+        let folder = self.store.with_file_name(name);
+        let moves: Vec<_> = files.into_iter().map(|file| (folder.join(named(&file)), file)).collect();
+        let moves: Vec<_> = moves.into_iter().filter(|(from, _)| from.exists()).collect();
+        if moves.is_empty() {
+            return Err(wrong("name", "no wallet in that folder"));
+        }
+        carried(&moves)?;
+        let _ = std::fs::remove_dir(&folder);
+        Ok(Zeroizing::new("{}".into()))
+    }
+
     /// Seals `seed` under `passphrase` in the `words` file, synced before it takes the name, so a crash leaves the
     /// words whole or as they were.
     fn sealed(&self, seed: &Seed, passphrase: &str) -> Result<(), Wrong> {
@@ -522,7 +597,7 @@ impl Service<'_> {
         let last = last.and_then(|last| Ledger::decode(reader.viewer.clone(), &last));
         let last = last.filter(|last| view.as_ref().is_none_or(|view| last.end.height > view.end.height));
         // A following stopped by the last lock ends at its next block: it has, once this is held, so clearing the
-        // flag lets no read go on with the keys of before (audit #112).
+        // flag lets no read go on with the keys of before.
         let _one = held(&self.following);
         HALT.store(false, Ordering::Relaxed);
         *held(&self.open) =
@@ -530,7 +605,7 @@ impl Service<'_> {
         held(&self.told).clear();
     }
 
-    /// Wipes what reading takes, and stops a following under way, which holds a copy of it (audit #112):
+    /// Wipes what reading takes, and stops a following under way, which holds a copy of it:
     /// whether the wallet was open.
     fn shut(&self) -> bool {
         HALT.store(true, Ordering::Relaxed);
@@ -694,7 +769,8 @@ impl Service<'_> {
         stored.sent.iter().any(|sent| sent.at >= height && before.iter().all(|of| of.key != sent.key))
     }
 
-    /// The mover's step, as `wallet move` takes it: the first note due moved (audit #162). The wallet keeps no spend key between requests, so the app asks for it.
+    /// The mover's step, as `wallet move` takes it: the first note due moved. The wallet keeps no spend key
+    /// between requests, so the app asks for it.
     fn pools(&self, seed: &Seed, now: bool) -> Answer {
         let (_one, _write) = (held(&self.following), held(&self.writing));
         let reader = held(&self.open).as_ref().map(|open| Arc::clone(&open.reader));
@@ -722,7 +798,7 @@ impl Service<'_> {
     /// Follows the node every `EVERY`, and at once after an unlock; locks after `IDLE` with no request but reads.
     fn watch(&self) {
         // What was followed last is kept as a weak pointer, and a following under way stops at its next block
-        // when the wallet locks (`shut`), so a lock wipes the keys at once (audit #112).
+        // when the wallet locks (`shut`), so a lock wipes the keys at once.
         let (mut last, mut seen) = (None::<Instant>, Weak::<Reader>::new());
         while !self.done.load(Ordering::Relaxed) {
             std::thread::sleep(TICK);
@@ -746,13 +822,13 @@ impl Service<'_> {
     /// Sends a packet that holds no payment, on a thread of its own: it takes a few seconds. One that does not go is
     /// let go: the next is soon.
     fn cover(&self) {
-        let Some((relays, since, height)) = held(&self.relays).clone() else { return };
+        let Some((relays, since, height, kept)) = held(&self.relays).clone() else { return };
         let nodes = held(&self.node).clone();
         std::thread::spawn(move || {
             // Asked anew, since a relay's key for packets is another each day.
             let notices = nodes.split(',').find_map(|at| connect(at).ok()?.notices().ok())?;
             let proxy = TOR.get().map(String::as_str);
-            wallet::cover(notices, &relays, &since, height, &*random().ok()?, proxy).ok()
+            wallet::cover(notices, &relays, &kept, &since, height, &*random().ok()?, proxy).ok()
         });
     }
 
@@ -814,7 +890,7 @@ impl Service<'_> {
         // From here the store is written.
         let _write = held(&self.writing);
         self.sent_again(&reader, &mut view, &mut node);
-        *held(&self.relays) = Some((view.relays.bonds.clone(), view.since(), view.end.height));
+        *held(&self.relays) = Some((view.relays.bonds.clone(), view.since(), view.end.height, node.firsts.clone()));
         let height = view.end.height;
         let before = self.arriving(&view);
         {
@@ -1387,6 +1463,45 @@ fn ended(e: &io::Error, went: bool) -> Wrong {
     }
 }
 
+/// The folders `aside` made beside `store`, oldest first, with their times.
+fn asides(store: &Path) -> Answer {
+    let folder = store.parent().filter(|folder| !folder.as_os_str().is_empty()).unwrap_or(Path::new("."));
+    let mut times: Vec<u64> = std::fs::read_dir(folder)
+        .map_err(|e| failed(&e))?
+        .filter_map(|entry| {
+            let entry = entry.ok()?;
+            entry.file_type().ok()?.is_dir().then(|| aside_time(entry.file_name().to_str()?))?
+        })
+        .collect();
+    times.sort_unstable();
+    let listed: Vec<_> = times.iter().map(|time| format!(r#"{{"name":"aside-{time}","time":{time}}}"#)).collect();
+    Ok(Zeroizing::new(format!(r#"{{"asides":[{}]}}"#, listed.join(","))))
+}
+
+/// The time in the name of a folder `aside` made, `aside-` and the seconds written plainly: nothing else is one.
+fn aside_time(name: &str) -> Option<u64> {
+    let time = name.strip_prefix("aside-")?;
+    time.parse().ok().filter(|parsed: &u64| parsed.to_string() == time)
+}
+
+/// A file's own name, without its folder.
+fn named(file: &Path) -> &std::ffi::OsStr {
+    file.file_name().unwrap_or_default()
+}
+
+/// Renames each file to its pair, in order: if one fails, those renamed go back and the error is the answer.
+fn carried(moves: &[(PathBuf, PathBuf)]) -> Result<(), Wrong> {
+    for (done, (from, to)) in moves.iter().enumerate() {
+        if let Err(e) = std::fs::rename(from, to) {
+            for (from, to) in moves[..done].iter().rev() {
+                let _ = std::fs::rename(to, from);
+            }
+            return Err(failed(&e));
+        }
+    }
+    Ok(())
+}
+
 /// An error of the operating system's, as an answer's.
 fn failed(e: &io::Error) -> Wrong {
     ("node", e.to_string())
@@ -1769,6 +1884,44 @@ mod tests {
         asked(&service, &format!(r#"{{"call":"restore","words":"{}","passphrase":"one"}}"#, *words)).unwrap();
         assert_eq!(wallet::birthday(&store), None, "a birthday from a wallet before");
         assert_eq!(Ledger::born(Viewer::new(&[3; 32], 1), wallet::birthday(&store)).end.height, 0);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn a_wallet_set_aside_leaves_room_for_another_and_comes_back_whole() {
+        let folder = std::env::temp_dir().join(format!("coin-serve-aside-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let store = folder.join("store");
+        let service = service(&store);
+        let name =
+            |answer: Result<String, _>| rpc::parse(&answer.unwrap()).unwrap().get("name").text().unwrap().to_owned();
+        assert_eq!(asked(&service, r#"{"call":"aside"}"#), Err("words"), "nothing to set aside");
+        asked(&service, r#"{"call":"new","passphrase":"one"}"#).unwrap();
+        asked(&service, r#"{"call":"new-address"}"#).unwrap();
+        std::fs::write(&store, "the view").unwrap();
+        let one = name(asked(&service, r#"{"call":"aside"}"#));
+        assert!(service.files().iter().all(|file| !file.exists()), "every file moved");
+        assert_eq!(asked(&service, r#"{"call":"balance"}"#), Err("locked"));
+        assert_eq!(asked(&service, r#"{"call":"unlock","passphrase":"one"}"#), Err("words"));
+        let back = |name: &str| asked(&service, &format!(r#"{{"call":"back","name":"{name}"}}"#));
+        assert_eq!(back("aside-5"), Err("name"), "no wallet in a folder not there");
+        asked(&service, r#"{"call":"new","passphrase":"two"}"#).unwrap();
+        assert_eq!(back(&one), Err("exists"), "never over another wallet");
+        let two = name(asked(&service, r#"{"call":"aside"}"#));
+        assert_ne!(one, two);
+        let listed = asked(&service, r#"{"call":"asides"}"#).unwrap();
+        assert!(listed.contains(&format!(r#""name":"{one}""#)) && listed.contains(&format!(r#""name":"{two}""#)));
+        assert_eq!(back("../aside-1"), Err("name"));
+        assert_eq!(back("aside-01"), Err("name"));
+        back(&one).unwrap();
+        assert!(!folder.join(&one).exists(), "the emptied folder is gone");
+        assert_eq!(asked(&service, r#"{"call":"balance"}"#), Err("locked"), "back, it stays locked");
+        assert_eq!(
+            asked(&service, r#"{"call":"unlock","passphrase":"one"}"#).as_deref(),
+            Ok(r#"{"addresses":4,"given":1}"#)
+        );
+        assert_eq!(std::fs::read(&store).unwrap(), b"the view");
+        assert_eq!(back(&two), Err("exists"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

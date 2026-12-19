@@ -37,8 +37,8 @@ cargo vet --locked
 The servers' build is not part of the default build, so check it too:
 
 ```
-cargo clippy -p node -p router --all-targets --features node/circuits,node/public-test-network,router/public-test-network -- -D warnings
-cargo test -p node -p router --features node/circuits,node/public-test-network,router/public-test-network -- --test-threads=1
+cargo clippy -p node --all-targets --features node/public-test-network -- -D warnings
+cargo test -p node --features node/public-test-network -- --test-threads=1
 ```
 
 The proof's crates take about 10 GB to compile and the full tests need more than 16 GB in parallel. On a

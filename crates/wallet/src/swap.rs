@@ -73,7 +73,7 @@ pub fn made<'a>(command: &str, rest: &[&str], ledger: &'a Ledger) -> io::Result<
                 return Err(Error::other("that secret does not open a note locked to this wallet at that place"));
             }
             // A claim shows the secret. Too near the refund's height, the payer can take the note back and the
-            // other chain's coins with the secret too, so it is not made (audit #90).
+            // other chain's coins with the secret too, so it is not made.
             let refund = coin.note.lock.as_ref().map_or(0, |lock| lock.height);
             if ledger.end.height.saturating_add(MARGIN) >= refund {
                 return Err(Error::other(format!(
@@ -94,8 +94,8 @@ pub fn made<'a>(command: &str, rest: &[&str], ledger: &'a Ledger) -> io::Result<
     }
 }
 
-/// The fewest blocks a claim must leave before the refund's height, for it to be mined in time (audit #90;
-/// provisional): an hour at five minutes a block.
+/// The fewest blocks a claim must leave before the refund's height, for it to be mined in time
+/// (provisional): an hour at five minutes a block.
 pub const MARGIN: u64 = 12;
 
 /// The order of a swap's two timelocks, printed with each lock made.
@@ -152,7 +152,7 @@ fn htlc(chain: &str, lock: &str, claim: &str, refund: &str, locktime: u32) -> io
             println!("refund to  0x{}", hex(&refund));
             println!("timelock   {locktime}  (Unix seconds: the refund opens then)");
             println!("preimage   bytes32  (exactly 32 bytes, as this chain's secret is)");
-            // Audit #10: a contract whose claim takes `bytes` lets the side that made the lock claim there with a
+            // A contract whose claim takes `bytes` lets the side that made the lock claim there with a
             // longer preimage of the same hash, which opens nothing here, and take its note back after the height.
             println!("Lock the coins only in an HTLC contract whose claim takes a bytes32 preimage, never `bytes`;");
             println!("the claim shows the secret there.");

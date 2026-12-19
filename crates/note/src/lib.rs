@@ -72,7 +72,7 @@ pub struct Output {
 }
 
 /// Seals `note` to `to`. `randomness` should be fresh and secret. The ML-KEM seed also hashes the whole note and the
-/// owner tag (audit #27): `rho` alone repeats, in each payment of a shielded channel and each rebuilt transaction,
+/// owner tag: `rho` alone repeats, in each payment of a shielded channel and each rebuilt transaction,
 /// so a repeated `randomness` would reuse a GCM key and nonce on two notes; with them, it repeats only for the same
 /// note to the same address, which seals to the same bytes.
 #[must_use]
@@ -338,7 +338,7 @@ mod tests {
         other.rho = rho(&[3; 64], 1);
         let (a, b) = (send(&note(), &to, [4; 32]), send(&other, &to, [4; 32]));
         assert_ne!(a.kem.as_slice(), b.kem.as_slice());
-        // Audit #27: the same `rho` with another value or memo, as a channel's payments have, or to another address.
+        // The same `rho` with another value or memo, as a channel's payments have, or to another address.
         let mut more = note();
         more.value += 1;
         let c = send(&more, &to, [4; 32]);

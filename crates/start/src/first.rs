@@ -134,7 +134,7 @@ fn restored() -> io::Result<String> {
     }
 }
 
-/// A passphrase the person chooses, typed twice the same and at least `LEAST` characters (audit #59): a typing
+/// A passphrase the person chooses, typed twice the same and at least `LEAST` characters: a typing
 /// error in the one passphrase that opens the words would lock the person out.
 pub fn chosen() -> io::Result<String> {
     loop {

@@ -15,6 +15,10 @@ use zeroize::{Zeroize, Zeroizing};
 
 pub mod merge;
 
+// A test feature of the prover's fork, which feature unification could turn on in a node's build unseen: it lets
+// SHAKE256 answer from a counter and lowers the parameter checks, so no proof built or checked under it means anything.
+const _: () = assert!(!p3_keccak::BLINDED, "the prover's test feature `blind` is on");
+
 /// Bits the commitment's opening is proven to (protocol 14; 192 before): a soundness error of at most 2^-256
 /// classically, in the Johnson-bound regime; O(t^2 * 2^-256) for t quantum queries in the quantum random-oracle
 /// model (Chiesa, Manohar, Spooner 2019, Theorem 8.6).
@@ -158,7 +162,7 @@ fn proven<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Optio
         return None;
     }
     // The hiding tree's salts come from the operating system and panic if it gives none (their generator cannot
-    // fail by its type): no proof then, as for the masks (audit #76).
+    // fail by its type): no proof then, as for the masks.
     let committed = catch_unwind(AssertUnwindSafe(|| {
         hidden::prove(&config, &batch, &PublicPorts::default(), &wiring, made, &mut sponge(), random)
     }));
@@ -572,6 +576,23 @@ mod tests {
         tx.fee += 1;
         assert!(!checks(&tx, 0));
         tx.fee -= 1;
+        // The rest of what it pins: the anchor, the swap's secret, the height lock, coins paid in the open (here a
+        // unit of the fee moved to them, so the sums still balance) and the id, here changed through a sealed note.
+        tx.anchor[0] ^= 1;
+        assert!(!checks(&tx, 0));
+        tx.anchor[0] ^= 1;
+        tx.reveal[0] ^= 1;
+        assert!(!checks(&tx, 0));
+        tx.reveal[0] ^= 1;
+        tx.not_before += 1;
+        assert!(!checks(&tx, 0));
+        tx.not_before -= 1;
+        (tx.fee, tx.t_outputs) = (tx.fee - 1, vec![tx::TOutput { value: 1, t_addr: [7; keys::T_ADDR] }]);
+        assert!(!checks(&tx, 0));
+        (tx.fee, tx.t_outputs) = (tx.fee + 1, vec![]);
+        tx.outputs[0].sealed[0] ^= 1;
+        assert!(!checks(&tx, 0));
+        tx.outputs[0].sealed[0] ^= 1;
         assert!(checks(&tx, 0));
         let middle = tx.proof.len() / 2;
         tx.proof[middle] ^= 1;

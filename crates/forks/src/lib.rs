@@ -42,8 +42,8 @@ pub const KEEP: usize = if cfg!(test) { 12 } else { 2_016 };
 const EVERY: u64 = if cfg!(test) { 5 } else { 288 };
 
 /// How far below its tip a chain may branch off and this node still take it by itself when it has more work: a day
-/// of blocks. A longer private chain is how a miner with most of the work rewrites history (`docs/difficulty.md`,
-/// #148); a node that refuses it keeps its own, and its operator, who sees the other chain's tip, decides.
+/// of blocks. A longer private chain is how a miner with most of the work rewrites history (`docs/difficulty.md`);
+/// a node that refuses it keeps its own, and its operator, who sees the other chain's tip, decides.
 /// Provisional (release 9).
 pub const DEEPEST: u64 = if cfg!(test) { 40 } else { 288 };
 
@@ -75,7 +75,7 @@ fn unproven(block: &Block) -> bool {
 
 /// Whether a block held with a merge made after it was mined has a merge of the proofs it stands for. Anyone can
 /// attach a merge to an honest block, and one kept under the block's ID would be blamed on the peer that later
-/// brings the block it waits for, so it is checked before it is kept (audit #14, #40). A merge made later is of
+/// brings the block it waits for, so it is checked before it is kept. A merge made later is of
 /// payments no transparent coin pays into.
 fn late_holds(block: &Block, proof_ok: &impl Fn(Proved<'_>) -> bool) -> bool {
     if block.merge.is_empty() || block.header.txs == block.txs_root() {
@@ -97,7 +97,7 @@ pub struct Forks {
     /// holds once the merge stands for those it is of. Never deleted: this is what an old block is checked by.
     merges: Store,
     /// Each known header's `aux`, the Monero block a merged block carries: up to `chain::AUX` bytes a header, kept
-    /// here and not in memory (audit #42).
+    /// here and not in memory.
     auxes: Store,
     /// Where each block's merge is in `merges`.
     late: HashMap<Digest, At>,
@@ -265,7 +265,7 @@ impl Forks {
     pub fn light(&self, id: &Digest) -> Option<Block> {
         let at = self.blocks.get(id)?.at;
         // A merge made later shows as its hash, so who asks takes the block whole: the proofs it stands for are
-        // held as their hashes alone (audit #39).
+        // held as their hashes alone.
         if self.late.contains_key(id) {
             return Block::decode(&self.read(at, true).ok()?.0.light());
         }
@@ -333,7 +333,7 @@ impl Forks {
 
     /// The transactions of the active chain whose proof `proof_ok` refuses, each as its height and ID, and those
     /// it cannot judge: a merge proved them and their own proofs are gone, so a fault in the merge is not traced
-    /// here (audit #50). Handed a verifier with a fault mended, it finds every transaction that got in through
+    /// here. Handed a verifier with a fault mended, it finds every transaction that got in through
     /// the fault. `None` if a block of the chain is no longer held: only an archive node can trace.
     #[must_use]
     pub fn forged(&self, proof_ok: impl Fn(&Tx, u64) -> bool) -> Option<(Traced, Traced)> {
@@ -399,13 +399,15 @@ impl Forks {
     }
 
     /// Blocks of the active chain that tell a peer where this node is: the last, then back by 1, 2, 4 and so on,
-    /// then the first.
+    /// with the block `DEEPEST` back among them, then the first. A peer's headers start at the first it holds, and
+    /// the chain they make is judged deep from there (`far`): without that block a fork 256 to 287 back was met at
+    /// 511 and left, though `take` takes it.
     #[must_use]
     pub fn locator(&self) -> Vec<Digest> {
-        let (mut ids, mut back) = (vec![], 0);
+        let (mut ids, mut back, deepest) = (vec![], 0, usize::try_from(DEEPEST).unwrap_or(usize::MAX));
         while back < self.active.len() {
             ids.push(self.active[self.active.len() - 1 - back]);
-            back = back * 2 + 1;
+            back = if back < deepest && back * 2 + 1 > deepest { deepest } else { back * 2 + 1 };
         }
         ids.extend(self.active.first().filter(|first| ids.last() != Some(first)));
         ids
@@ -413,7 +415,7 @@ impl Forks {
 
     /// Up to `most` headers of the active chain, read until they pass `room` bytes: those after the first block of
     /// `locator` that is on it, or from the chain's first block if none is. The reading stops there, so a question
-    /// costs no more of the disk than its answer holds (audit #134).
+    /// costs no more of the disk than its answer holds.
     #[must_use]
     pub fn after(&self, locator: &[Digest], most: usize, room: usize) -> Vec<Header> {
         let from = self.past(locator);
@@ -529,7 +531,7 @@ impl Forks {
     }
 
     /// Whether a chain that goes on from `end` branches off below the blocks this node keeps: it takes it only
-    /// from the disk, and a peer's headers for it are not worth a RandomX hash (audit #2).
+    /// from the disk, and a peer's headers for it are not worth a RandomX hash.
     #[must_use]
     pub fn deep(&self, end: &End) -> bool {
         !self.archive && end.height < self.floor()
@@ -544,7 +546,7 @@ impl Forks {
     /// Whether a chain of `total` work is taken though it leaves the active one more than `DEEPEST` back: it has
     /// twice the active chain's work from the first block. A miner with most of the work cannot double a chain's
     /// whole work in a private one; a node that was first shown a cheap chain of `DEEPEST` blocks leaves it for
-    /// the real one (audit #150).
+    /// the real one.
     #[must_use]
     pub fn outweighs(&self, total: u128) -> bool {
         total / 2 >= self.active.last().map_or(0, |id| self.blocks[id].total)
@@ -574,7 +576,7 @@ impl Forks {
 
     /// Whether the chain ending at block `id` reaches back into blocks this node has dropped, so its end would be
     /// measured with a short past or a key of zeros: a header on it is then `Deep`, to be fetched from an archive
-    /// node, not refused as breaking a rule and its sender blamed (audit #51).
+    /// node, not refused as breaking a rule and its sender blamed.
     fn cut(&self, id: &Digest) -> bool {
         let Some(last) = self.blocks.get(id) else { return false };
         let mut at = id;
@@ -614,7 +616,7 @@ impl Forks {
             }
             at = known.header.prev;
         };
-        // Blocks that come in below where `shed` and a merging node have reached are looked at again (audit #43).
+        // Blocks that come in below where `shed` and a merging node have reached are looked at again.
         if fork < self.active.len() {
             (self.shed, self.low) = (self.shed.min(fork), self.low.min(fork));
         }
@@ -624,7 +626,7 @@ impl Forks {
         }
         let old: Vec<Digest> = self.active.drain(fork..).rev().collect();
         if deep {
-            // A failure here (the disk, the clock) leaves the old chain to put back, not a shorter one (audit #52).
+            // A failure here (the disk, the clock) leaves the old chain to put back, not a shorter one.
             if let Err(why) = self.again(now) {
                 let _ = self.extend(old.iter().rev(), now, &|_| true, false);
                 return Err(why);
@@ -636,7 +638,7 @@ impl Forks {
         self.undo(self.active.len() - fork);
         self.active.truncate(fork);
         // Only a block that breaks a rule is forgotten, and those built on it: one not read from the disk, or
-        // whose proofs are dropped, is still the block its header names (audit #52).
+        // whose proofs are dropped, is still the block its header names.
         if matches!(why, Refused::Invalid(_)) {
             let built_on_it = branch.iter().position(|id| *id == bad).map_or(0, |at| at + 1);
             self.forget(&branch[..built_on_it]);
@@ -699,7 +701,7 @@ impl Forks {
         let (work, file, start) = (take(&mut b).copied(), take(&mut b).copied(), take(&mut b).copied());
         let block = Block::decode(b).zip(work).zip(file.zip(start));
         let ((mut block, work), (file, start)) = block.ok_or(ErrorKind::InvalidData)?;
-        // Without its proofs, the block is read alone (audit #38): its proofs record may be tens of megabytes.
+        // Without its proofs, the block is read alone: its proofs record may be tens of megabytes.
         if !proofs {
             return Ok((block, work));
         }
@@ -1353,6 +1355,13 @@ mod tests {
             refused |= add(&mut all, &b) == Err(Refused::Deep);
         }
         assert!(refused && *all.state() == ours, "heavier, but it branches off more than DEEPEST back");
+        // A fork at most DEEPEST back is met no deeper than that, so a peer's chain from it is not judged far.
+        let height = |id: &Digest| all.end(id).unwrap().height;
+        let locator = all.locator();
+        assert!(locator.windows(2).all(|two| height(&two[0]) > height(&two[1])), "from the last block down");
+        let met = |depth: u64| locator.iter().find(|id| ours.height() - height(id) >= depth).unwrap();
+        assert!((1..=DEEPEST).all(|depth| !all.far(&all.end(met(depth)).unwrap())));
+        assert!(all.far(&all.end(met(DEEPEST + 1)).unwrap()), "and one deeper is far");
         fs::remove_dir_all(&archive).unwrap();
     }
 }

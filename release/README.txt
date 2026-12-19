@@ -11,7 +11,7 @@ github.com/null0z-protocol/null0z, and on null0z.org). The key is built into the
 in this download cannot vouch for its own download: check with a wallet you already trust, one built from the
 source or from an earlier release you checked:
 
-    <trusted wallet> release-check null0z.exe node.exe wallet.exe start.exe nlz-router.exe Console.cmd Wallet.cmd Miner.cmd Node.cmd Browse.cmd
+    <trusted wallet> release-check null0z.exe node.exe wallet.exe start.exe Console.cmd Wallet.cmd Miner.cmd Node.cmd
         README.txt peers BUILDINFO.txt
 
 It names each file the key signed, with the release's number, and stops at the first it did not: do not run
@@ -23,12 +23,11 @@ against its source as well as against the key.
 
 To run, double-click one of:
 
-    null0z.exe   the app: the wallet, a node and the browser in one window
+    null0z.exe   the app: the wallet and a node in one window
     Console.cmd  the same by typed commands: a wallet first; a node, or a node that mines, if chosen in its list
     Wallet.cmd   the wallet alone; reads the chain from the nodes in peers, mines nothing
     Miner.cmd    mining alone, to this computer's wallet or to an address pasted the first time
     Node.cmd     a node that does not mine; a relay if the file data\relay holds its public place
-    Browse.cmd   a browser whose sites are reached through three relays (nlz-router), in a profile of its own
 
 The first run makes a wallet or restores one from its 24 words. A new wallet's words are shown once and three of
 them are typed back. Write them down: nothing else recovers the wallet.

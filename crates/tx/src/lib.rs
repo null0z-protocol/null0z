@@ -29,7 +29,7 @@ pub const VERSION: u16 = 1;
 /// The largest proof a transaction may carry: 1 MiB, about 1.8 times the largest measured (594 kB, 16 notes in and
 /// 16 out at 256 bits). A proof's bytes grow up to 24 times as they decode, so a node spends at most about 24 MB on
 /// one, where the bound before, what let the largest transaction fit a block when proofs counted in `BLOCK`, let one
-/// take 0.5 GB (protocol 15, audit #35).
+/// take 0.5 GB (protocol 15).
 pub const MAX_PROOF: usize = 1 << 20;
 /// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: a fifth of a block (the
 /// owner's decision 2026-12-13, protocol 14; a tenth before), so the shielded pool stays the main one. Out of the
@@ -236,7 +236,7 @@ impl TInput {
     /// key's second leave is carried once a transaction, by the first input it signs, and a later input it
     /// signs carries none, so a spend of many coins from one address signs with SLH-DSA once. Without `verify`
     /// every rule but the signatures themselves, for an input whose signatures were verified under this `id` and
-    /// address already: they depend on nothing else (audit #69).
+    /// address already: they depend on nothing else.
     #[must_use]
     pub fn authorized_after(
         &self,
@@ -1230,7 +1230,7 @@ mod tests {
             (0..2).all(|i| tx.t_inputs[i].authorized_after(&tx.t_inputs[..i], &t_addr, &id, 0, BOTH_FROM, true))
         };
         assert!(ok(&tx), "the second coin rides on the first's leave");
-        // Without verifying, the signatures alone go unchecked (audit #69): a pool's recheck at a new tip.
+        // Without verifying, the signatures alone go unchecked: a pool's recheck at a new tip.
         let mut spoiled = Tx::decode(&tx.encode()).unwrap();
         spoiled.t_inputs[0].signature[0] ^= 1;
         let unverified = |tx: &Tx, t_addr: &TAddr| {

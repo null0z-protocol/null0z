@@ -282,27 +282,16 @@ A relay whose link to a node ends is forgotten by that node until the relay sign
 stops is soon no longer offered to wallets. A payment already wrapped for one that stopped is lost on the way
 and sent again by the wallet the next time it runs: two blocks or more later in the open, and for a private
 payment once its relays can hold it no longer, 22 minutes. A first relay that is full or out of reach is passed
-over at once for another.
-
-A relay may be an exit to the open web with `--exits reduced` (the default policy: Tor's reduced exit policy less
-clear-text logins and the ports abuse comes by, `docs/network.md` section 8) or its own ports and ranges, `--exits
-80,443,8000-8100`; private addresses and the relay's own are never reached by port. `--notice 0.0.0.0:80` serves
-the page that tells whoever looks at the address that it is an exit. An exit's address is the one abuse reports go
-to: run one only on a server whose host allows it, never at home.
-
-A relay on a connection with a cap, a home one most of all, can limit what it sends for circuits, with amounts as
-Tor writes them, after `--exits` and `--notice` if it has them: `--bandwidth 2MB,4MB` (2 MB a second, bursts of 4 MB),
-`--accounting 500GB` (in a calendar month, UTC; past it the relay takes no new circuits until the month ends) and
-`--queues 128MB` (what its queues of cells hold; 256 MB unless given). The node's first lines say each limit it
-runs under.
+over at once for the next of the three the wallet keeps (the file `<store>.firsts`, sealed; `docs/network.md`,
+section 4).
 
 ### Keeping a relay's machine (the least an operator does)
 
 A relay's machine taken over is a relay in someone else's hands. In October 2026 more than 300 of Tor's exit
 relays were taken over this way: one password, used for SSH, for `sudo` and for a backup, let an attacker in
 weeks before it acted, and all it changed was the relay's settings, to draw traffic it could intercept
-(`docs/network.md`, section 19). The rules below close that way in; the protocol's part (what an exit carries
-set on the chain by the bond's owner, revocation in one block) comes with protocol 15.
+(`docs/network.md`, section 7). The rules below close that way in; the protocol's part, revocation in one block, comes
+with protocol 15.
 
 - **On a server, the bond's wallet is not on the relay's machine.** `relay-bond`, `relay-end` and every other wallet
   command run from another machine; the relay needs only its directory and its `identity`. No words, no store and no

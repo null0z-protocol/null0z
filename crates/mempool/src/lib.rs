@@ -24,7 +24,7 @@ pub const STAMP: u32 = if cfg!(test) { 4 } else { 20 };
 const ROOM: usize = if cfg!(test) { 250_000 } else { 2 * tx::PROOFS };
 /// Most bytes of transparent parts held, the same share of `ROOM` as a block's transparent room is of the block: a
 /// transparent payment at the floor pays fifteen times a shielded one's fee a byte, so without a share of its own
-/// a flood of them at the floor took the whole pool from shielded payments (audit #69).
+/// a flood of them at the floor took the whole pool from shielded payments.
 const T_ROOM: usize = ROOM / (tx::BLOCK / tx::TRANSPARENT);
 /// Most bytes held of payments that leave the shielded pools: on a day when little more may leave, those waiting to
 /// would else push out the ones that leave nothing.
@@ -187,7 +187,7 @@ impl Mempool {
             || tx.t_inputs.iter().any(|input| self.t_spent.contains(&(input.tx, input.index)))
             || self.txs.values().any(|held| rivals(&held.tx, &tx));
         check(!clash && !self.txs.contains_key(&tx.id()), Refused::Clash)?;
-        // Whether it would fit is decided before its proof is checked, which costs (audit #44).
+        // Whether it would fit is decided before its proof is checked, which costs.
         let t_in = tx.t_inputs.iter().filter_map(|input| state.unspent(&input.tx, input.index)).map(|(value, _)| value);
         let leaves = state::leaves(&tx, t_in.fold(0, u64::saturating_add));
         check(leaves <= money::most_room(state.height()), Refused::Window)?;
@@ -672,7 +672,7 @@ mod tests {
 
     #[test]
     fn transparent_parts_fill_their_share_of_the_pool_and_no_more() {
-        // Audit #69: a flood of transparent payments at the floor, each paying more a byte than a shielded one,
+        // A flood of transparent payments at the floor, each paying more a byte than a shielded one,
         // took the whole pool. Here unshielding spends with 800 transparent outputs, two of which pass the share.
         let (mut pool, state) = (Mempool::default(), chain());
         let open = |n: u8, fee: u64| {

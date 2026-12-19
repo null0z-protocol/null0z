@@ -102,7 +102,7 @@ fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io:
 }
 
 /// Shows what the spend in `file` pays, and the code that signs it: a member signs only a spend it has seen
-/// (audit #11), not whatever file a coordinator hands it.
+///, not whatever file a coordinator hands it.
 fn show(file: &str) -> io::Result<()> {
     let tx = read(file)?;
     let back = tx.t_inputs.first().and_then(|input| input.multi.as_ref()).map(Multi::address);
@@ -117,7 +117,7 @@ fn show(file: &str) -> io::Result<()> {
 }
 
 /// The code that names a spend when a member signs it: the first 16 bytes of its ID, in hex, so a coordinator
-/// cannot find a second spend with the same code (2^64 work, not 2^32: audit #97).
+/// cannot find a second spend with the same code (2^64 work, not 2^32:).
 fn code(tx: &Tx) -> String {
     super::release::hex(&tx.id()[..16])
 }
@@ -178,7 +178,7 @@ fn send(node: &str, file: &str) -> io::Result<()> {
     if short || tx.t_inputs.iter().any(|input| input.key == [0; keys::T_KEY]) {
         return Err(Error::other("not yet signed by enough members"));
     }
-    // The link follows the chain first: a path of relays is drawn from the registrations it shows (audit #142).
+    // The link follows the chain first: a path of relays is drawn from the registrations it shows.
     let (_, mut link, _) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
     link.send(tx, *random()?)?;
     println!("sent; the chain takes it from block {} on", tx::MULTI_FROM);

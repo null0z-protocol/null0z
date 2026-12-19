@@ -2,7 +2,7 @@
 //! pin and a relay is registered by, from the identity in the directory (made the first time), for scripts to
 //! read; the start-up lines are for people and may change. `node --word <directory> <owner address>` prints the relay's
 //! word that the owner at that public address may hold its bond, which `wallet relay-bond` posts it with. Otherwise
-//! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place> [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
+//! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place>] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With `--mine` it mines too, paying the address whose text is in the file (`wallet address`
@@ -19,9 +19,7 @@
 //! machines at those addresses, each running `merger`, a job each at a time. With `--relay` it is a relay at that
 //! place, its address on the internet: once a bond for its name is on the chain, posted from its owner's own wallet
 //! (`wallet relay-bond`), it says so to the network every ten minutes and links to every other relay, and
-//! wallets send payments by it. With `--exits`,
-//! in a build with the feature `circuits`, circuits that end at the relay may open streams to those places, and to
-//! no other (`docs/network.md`). A shielded transaction is taken if its
+//! wallets send payments by it. A shielded transaction is taken if its
 //! spend proof checks (`proof::checks`): the whole spend, its signature included.
 
 use node::Node;
@@ -38,124 +36,16 @@ use tx::Proved;
 /// Where a relay takes connections.
 type Relay = SocketAddr;
 
-/// Tor's `ReducedExitPolicy` (0.4.9.18, `src/core/or/policies.c`) less what `docs/network.md` section 8 leaves out:
-/// logins in clear text (Telnet 23, POP3 110, IMAP 143) and the ports whose abuse brings complaints to the host (SSH
-/// 22, RDP 3389, IRC 6660 to 6669). Mail, 25, is in neither. `--exits reduced` takes it.
-#[rustfmt::skip]
-const REDUCED: &[(u16, u16)] = &[
-    (20, 21),       (43, 43),       (53, 53),       (79, 81),       (88, 88),       (194, 194),     (220, 220),
-    (389, 389),     (443, 443),     (464, 464),     (465, 465),     (531, 531),     (543, 544),     (554, 554),
-    (563, 563),     (587, 587),     (636, 636),     (706, 706),     (749, 749),     (873, 873),     (902, 904),
-    (981, 981),     (989, 995),     (1194, 1194),   (1220, 1220),   (1293, 1293),   (1500, 1500),   (1533, 1533),
-    (1677, 1677),   (1723, 1723),   (1755, 1755),   (1863, 1863),   (2082, 2083),   (2086, 2087),   (2095, 2096),
-    (2102, 2104),   (3128, 3128),   (3690, 3690),   (4321, 4321),   (4643, 4643),   (5050, 5050),   (5190, 5190),
-    (5222, 5223),   (5228, 5228),   (5900, 5900),   (6679, 6679),   (6697, 6697),   (8000, 8000),   (8008, 8008),
-    (8074, 8074),   (8080, 8080),   (8082, 8082),   (8087, 8088),   (8232, 8233),   (8332, 8333),   (8443, 8443),
-    (8888, 8888),   (9418, 9418),   (9999, 9999),   (10000, 10000), (11371, 11371), (18080, 18081), (18089, 18089),
-    (19294, 19294), (19638, 19638), (50002, 50002), (64738, 64738),
-];
-
-/// What `--exits` lists, places by address and port ranges open to the web, and where `--notice` serves its page.
-type Exits = (Vec<SocketAddr>, Vec<(u16, u16)>, Option<SocketAddr>);
-
-/// What `--bandwidth`, `--accounting` and `--queues` ask, in bytes: the rate a second and its burst, the amount a
-/// month, the amount all queues hold; then the most clients at once, `--clients`.
-type Limits = (Option<(u64, u64)>, Option<u64>, Option<u64>, Option<usize>);
-
-/// The relay's limits, after its exits in `rest`. Amounts are as Tor writes them: `512KB`, `2MB`, `1TB`.
-fn limits(rest: &mut Vec<String>) -> io::Result<Limits> {
-    let wrong = |flag: &str| {
-        eprintln!("{flag} takes an amount of bytes: a number and B, KB, MB, GB or TB");
-        io::Error::from(ErrorKind::InvalidInput)
-    };
-    let rate = match valued(rest, "--bandwidth") {
-        None => None,
-        Some(text) => {
-            let (rate, burst) = text.split_once(',').unwrap_or((&text, &text));
-            let (rate, burst) = (bytes(rate).ok_or_else(|| wrong("--bandwidth"))?, bytes(burst));
-            let burst = burst.filter(|burst| *burst >= rate && rate > 0).ok_or_else(|| wrong("--bandwidth"))?;
-            Some((rate, burst))
-        }
-    };
-    let month = valued(rest, "--accounting").map(|text| bytes(&text).ok_or_else(|| wrong("--accounting")));
-    let queued = valued(rest, "--queues").map(|text| bytes(&text).ok_or_else(|| wrong("--queues")));
-    let clients = valued(rest, "--clients").map(|text| {
-        text.parse().map_err(|_| {
-            eprintln!("--clients takes the most clients at once, a number");
-            io::Error::from(ErrorKind::InvalidInput)
-        })
-    });
-    Ok((rate, month.transpose()?, queued.transpose()?, clients.transpose()?))
-}
-
-/// An amount of bytes as Tor writes one: a number, then `B` or none, `KB`, `MB`, `GB` or `TB`, each 1,024 times the
-/// one before.
-fn bytes(text: &str) -> Option<u64> {
-    let (number, unit) = text.split_at(text.find(|c: char| !c.is_ascii_digit()).unwrap_or(text.len()));
-    let step = match unit.trim().to_ascii_uppercase().as_str() {
-        "" | "B" => 0,
-        "KB" => 1,
-        "MB" => 2,
-        "GB" => 3,
-        "TB" => 4,
-        _ => return None,
-    };
-    number.parse::<u64>().ok()?.checked_mul(1024u64.pow(step))
-}
-
-/// The place `--relay <place>` names, what
-/// `--exits` opens to circuits ending at the relay, places and ports, where `--notice` serves the exit's page, and
-/// the relay's limits. The page is served from here on.
-fn relaying(rest: &mut Vec<String>) -> io::Result<(Option<Relay>, Exits, Limits)> {
-    let (relay, exits) = (valued(rest, "--relay"), valued(rest, "--exits"));
-    let (mut at, mut ports) = (vec![], vec![]);
-    if exits.iter().flat_map(|list| list.split(',')).any(|entry| exit(entry, &mut at, &mut ports).is_none()) {
-        eprintln!("--exits lists places (address:port), ports, ranges of ports (first-last) and the word reduced");
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    let notice: Option<SocketAddr> = valued(rest, "--notice").map(|place| place.parse()).transpose().map_err(|_| {
-        eprintln!("--notice takes the place to serve the exit's page at, address:port");
-        ErrorKind::InvalidInput
-    })?;
-    let limited = limits(rest)?;
-    let listed = !at.is_empty() || !ports.is_empty() || notice.is_some() || limited != Limits::default();
-    if listed && (relay.is_none() || cfg!(not(feature = "circuits"))) {
-        eprintln!("--exits, --notice and the limits need --relay and a build with the feature circuits");
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    if notice.is_some() && ports.is_empty() {
-        eprintln!("--notice is the page of an exit to the open web: --exits names no ports");
-        return Err(ErrorKind::InvalidInput.into());
-    }
-    #[cfg(feature = "circuits")]
-    if let Some(notice) = notice {
-        let listener = TcpListener::bind(notice)?;
-        thread::spawn(move || node::notice(&listener));
-    }
-    let Some(place) = relay else { return Ok((None, (at, ports, notice), limited)) };
-    let place: SocketAddr = place.parse().map_err(|_| ErrorKind::InvalidInput)?;
-    Ok((Some(place), (at, ports, notice), limited))
-}
-
-/// Takes one entry of `--exits` into the places or the ports: a place, `address:port`; a port; a range of ports,
-/// `first-last`; or `reduced`, the policy an exit to the open web starts from.
-fn exit(entry: &str, at: &mut Vec<SocketAddr>, ports: &mut Vec<(u16, u16)>) -> Option<()> {
-    if entry == "reduced" {
-        ports.extend_from_slice(REDUCED);
-    } else if let Ok(place) = entry.parse() {
-        at.push(place);
-    } else {
-        let (first, last) = entry.split_once('-').unwrap_or((entry, entry));
-        let (first, last): (u16, u16) = (first.parse().ok()?, last.parse().ok()?);
-        (0 < first && first <= last).then(|| ports.push((first, last)))?;
-    }
-    Some(())
+/// The place `--relay <place>` names, if `rest` starts with it.
+fn relaying(rest: &mut Vec<String>) -> io::Result<Option<Relay>> {
+    let Some(place) = valued(rest, "--relay") else { return Ok(None) };
+    Ok(Some(place.parse().map_err(|_| ErrorKind::InvalidInput)?))
 }
 
 /// A listener at the place after `flag`, if `rest` starts with it. `P2Pool` and an exchange run beside the node:
 /// `P2Pool`'s calls carry no key, so they are taken from this computer alone (from anywhere else, sixteen made-up
-/// jobs would push out the true one, and a made-up seed would cost a RandomX machine under the chain's lock, audit
-/// #20), and an exchange's cookie is a file on this computer.
+/// jobs would push out the true one, and a made-up seed would cost a RandomX machine under the chain's lock),
+/// and an exchange's cookie is a file on this computer.
 fn local(rest: &mut Vec<String>, flag: &str) -> io::Result<Option<TcpListener>> {
     let listener = valued(rest, flag).map(TcpListener::bind).transpose()?;
     if listener.as_ref().map(TcpListener::local_addr).transpose()?.is_some_and(|at| !at.ip().is_loopback()) {
@@ -172,7 +62,7 @@ fn valued(rest: &mut Vec<String>, flag: &str) -> Option<String> {
 }
 
 /// Where the node takes connections: `at`, or for an unlisted node the same port on this computer alone, so no
-/// outside node can link to it and learn its address from the link (audit #71). Its own wallets reach it there.
+/// outside node can link to it and learn its address from the link. Its own wallets reach it there.
 fn listening(at: &str, unlisted: bool) -> io::Result<std::net::SocketAddr> {
     let at: std::net::SocketAddr = at.parse().map_err(|_| ErrorKind::InvalidInput)?;
     let loopback =
@@ -221,7 +111,7 @@ fn called() -> io::Result<Option<(String, String, Vec<String>)>> {
         _ => {
             let (Some(dir), Some(at)) = (args.next(), args.next()) else {
                 eprintln!(
-                    "usage: node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place> [--exits <place or ports>,...] [--notice <place>] [--bandwidth <rate>[,<burst>]] [--accounting <amount>] [--queues <amount>] [--clients <number>]] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]..."
+                    "usage: node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place>] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]..."
                 );
                 eprintln!("node --help says what each does.");
                 return Err(ErrorKind::InvalidInput.into());
@@ -245,9 +135,7 @@ Settings, in this order:
   --unlisted                tell no peer where this node listens: for a computer at home
   --until-input-ends        save the chain and stop when standard input closes: for a program that runs the node
   --relay <place>           be a relay at that public address, once a bond for its name is on the chain
-                            (wallet relay-bond, from your own wallet);
-                            then --exits <places>, --notice <place>, --bandwidth <rate>[,<burst>],
-                            --accounting <amount>, --queues <amount>, --clients <number>
+                            (wallet relay-bond, from your own wallet)
   --p2pool <place>          answer P2Pool's merge-mining calls there, paying --mine's address when P2Pool names none
   --rpc <place>             the exchange interface
   --archive                 keep every block
@@ -273,7 +161,7 @@ fn main() -> io::Result<()> {
     let (unlisted, held) = (taken("--unlisted"), taken("--until-input-ends"));
     // Tor's proxy, if every link is to go by it.
     let tor = valued(&mut rest, "--tor");
-    let (relay, exits, limits) = relaying(&mut rest)?;
+    let relay = relaying(&mut rest)?;
     // Where P2Pool asks for blocks to merge-mine with Monero, and where an exchange asks under Bitcoin's names.
     let (p2pool, rpc) = (local(&mut rest, "--p2pool")?, local(&mut rest, "--rpc")?);
     let mut flag = |flag: &str| rest.first().is_some_and(|first| first == flag).then(|| rest.remove(0)).is_some();
@@ -295,13 +183,7 @@ fn main() -> io::Result<()> {
         .checking(checkers)
         .through(tor.clone())
         .unlisted(unlisted)
-        .relaying(relay)
-        .serving(limits.3.unwrap_or(node::CLIENTS));
-    #[cfg(feature = "circuits")]
-    let node = node
-        .exits(exits.0.clone())
-        .open_web(exits.1.clone())
-        .limited(node::Limits { rate: limits.0, month: limits.1, queued: limits.2 }, Path::new(&dir));
+        .relaying(relay);
     let (free, freed, me) = (Mutex::new(mergers.clone()), Condvar::new(), node::identity(Path::new(&dir))?);
     let ask = |job: &[u8]| ask(&free, &freed, &me, job);
     let merge = |paid: &[tx::Paid<'_>]| {
@@ -320,7 +202,7 @@ fn main() -> io::Result<()> {
     }
     about("LISTENING", &heard_at(listener.local_addr()?, tor.as_deref(), unlisted));
     about("NODE ID", &node.name());
-    linked(relay, &exits, limits, [p2pool.as_ref(), rpc.as_ref()], peers)?;
+    linked(relay, [p2pool.as_ref(), rpc.as_ref()], peers)?;
     if let Some(miner) = &miner {
         let mode = if fast { ", fast mode, 2 GB shared" } else { "" };
         about("MINING", &format!("{threads} {}{mode}", if threads == 1 { "thread" } else { "threads" }));
@@ -570,40 +452,10 @@ fn logo(under: &str) {
 const TRIES: u64 = 100;
 
 /// One line of what the node is, as it starts: a name in a column and what goes with it.
-/// The start-up lines on where the node links: as a relay, to exits, for `P2Pool` and an exchange, to the peers
-/// named.
-fn linked(
-    relay: Option<Relay>,
-    exits: &Exits,
-    (rate, month, queued, clients): Limits,
-    [p2pool, rpc]: [Option<&TcpListener>; 2],
-    peers: &[String],
-) -> io::Result<()> {
+/// The start-up lines on where the node links: as a relay, for `P2Pool` and an exchange, to the peers named.
+fn linked(relay: Option<Relay>, [p2pool, rpc]: [Option<&TcpListener>; 2], peers: &[String]) -> io::Result<()> {
     if let Some(place) = relay {
         about("RELAY", &place.to_string());
-    }
-    for exit in &exits.0 {
-        let open = if inside(exit) { ", inside: open to every client of the network" } else { "" };
-        about("EXIT TO", &format!("{exit}{open}"));
-    }
-    if !exits.1.is_empty() {
-        let policy = if exits.1 == REDUCED { "the reduced policy".to_owned() } else { format!("{:?}", exits.1) };
-        about("EXIT TO", &format!("the open web, {policy}; never a private address nor the relay's own"));
-    }
-    if let Some(notice) = exits.2 {
-        about("NOTICE", &format!("the exit's page at {notice}"));
-    }
-    if let Some((rate, burst)) = rate {
-        about("BANDWIDTH", &format!("{} a second for circuits, bursts of {}", shown(rate), shown(burst)));
-    }
-    if let Some(month) = month {
-        about("ACCOUNTING", &format!("{} a calendar month (UTC), then no new circuits", shown(month)));
-    }
-    if let Some(queued) = queued {
-        about("QUEUES", &format!("{} of cells at most", shown(queued)));
-    }
-    if let Some(clients) = clients {
-        about("CLIENTS", &format!("{clients} at most, apart from the peers"));
     }
     if let Some(p2pool) = p2pool {
         about("P2POOL", &format!("http://{}", p2pool.local_addr()?));
@@ -615,21 +467,6 @@ fn linked(
         about("PEER", peer.split('=').next().unwrap_or(peer));
     }
     Ok(())
-}
-
-/// An amount of bytes in the largest unit that holds it whole, as `--bandwidth` and the others take it.
-fn shown(bytes: u64) -> String {
-    let step = (0..5).rev().find(|step| bytes.trailing_zeros() >= 10 * step && bytes > 0).unwrap_or(0);
-    format!("{}{}", bytes >> (10 * step), ["B", "KB", "MB", "GB", "TB"][step as usize])
-}
-
-/// Whether `place` is on this machine or a private network: listed as an exit, it is open to every client of the
-/// network, which an operator may not mean.
-fn inside(place: &SocketAddr) -> bool {
-    match place.ip() {
-        std::net::IpAddr::V4(ip) => ip.is_loopback() || ip.is_private() || ip.is_link_local(),
-        std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || ip.is_unicast_link_local(),
-    }
 }
 
 fn about(name: &str, text: &str) {
@@ -656,7 +493,7 @@ fn report(
     dir: &Path,
 ) {
     let (mut past, mut most, mut last, mut paused) = (std::collections::VecDeque::new(), 0, node.height(), false);
-    let mut reported = (0, 0);
+    let mut reported = 0;
     let mut stall = Stall::default();
     _ = fs::remove_file(dir.join("alone"));
     _ = fs::remove_file(dir.join("rate"));
@@ -725,31 +562,22 @@ fn report(
 }
 
 /// Says a relay's report when it makes a new one: the stretch, the relays it checked and how many answered, and
-/// its own count of the period as the chain has it (`coinbase::checks`); and the circuits it closed for room.
+/// its own count of the period as the chain has it (`coinbase::checks`).
 fn checked(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
-    last: &mut (u64, u64),
+    last: &mut u64,
 ) {
     let ((stretch, checked, answered), (done, due)) = node.checked();
-    if checked > 0 && std::mem::replace(&mut last.0, stretch) != stretch {
+    if checked > 0 && std::mem::replace(last, stretch) != stretch {
         let count = format!("this relay's count of the period {done} of {due}");
         say("relay", &format!("checked {checked} in stretch {stretch}, {answered} answered; {count}"));
-    }
-    // Circuits closed for room: honest ones closed so mean the windows let too much on the way.
-    #[cfg(feature = "circuits")]
-    {
-        let evicted = node.evicted();
-        if evicted > last.1 {
-            say("relay", &format!("{} circuits closed for room, {evicted} since the start", evicted - last.1));
-            last.1 = evicted;
-        }
     }
 }
 
 /// What a node that does not mine says: where the chain is and how many peers it has when either changes, and
 /// what [`watch`] says.
 fn quiet(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>) {
-    let (mut last, mut stall, mut reported) = ((0, 0), Stall::default(), (0, 0));
+    let (mut last, mut stall, mut reported) = ((0, 0), Stall::default(), 0);
     loop {
         thread::sleep(RATE);
         let outdated = watch(node, false, &mut false);
@@ -937,44 +765,6 @@ fn fasten<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn amounts_are_read_as_tor_writes_them() {
-        assert_eq!(bytes("512KB"), Some(512 << 10));
-        assert_eq!(bytes("2mb"), Some(2 << 20));
-        assert_eq!(bytes("1 TB"), Some(1 << 40));
-        assert_eq!(bytes("100"), Some(100));
-        assert_eq!((bytes("2.5MB"), bytes("MB"), bytes("3PB"), bytes("99999999999TB")), (None, None, None, None));
-        let mut rest: Vec<String> =
-            ["--bandwidth", "1MB,4MB", "--accounting", "500GB", "--clients", "64"].map(String::from).into();
-        assert_eq!(limits(&mut rest).unwrap(), (Some((1 << 20, 4 << 20)), Some(500 << 30), None, Some(64)));
-        let mut rest: Vec<String> = ["--clients", "many"].map(String::from).into();
-        assert!(limits(&mut rest).is_err(), "--clients takes a number");
-        let mut rest: Vec<String> = ["--bandwidth", "4MB,1MB"].map(String::from).into();
-        assert!(limits(&mut rest).is_err(), "a burst below the rate");
-        assert_eq!([shown(1536 << 10), shown(4 << 30), shown(100), shown(0)], ["1536KB", "4GB", "100B", "0B"]);
-    }
-
-    #[test]
-    fn exits_list_places_ports_ranges_and_the_reduced_policy() {
-        let (mut at, mut ports) = (vec![], vec![]);
-        for entry in ["127.0.0.1:18578", "443", "8000-8100", "reduced"] {
-            assert_eq!(exit(entry, &mut at, &mut ports), Some(()), "{entry}");
-        }
-        assert_eq!(at, ["127.0.0.1:18578".parse::<SocketAddr>().unwrap()]);
-        assert_eq!(ports[..2], [(443, 443), (8000, 8100)]);
-        assert_eq!(&ports[2..], REDUCED);
-        for entry in ["0", "9-1", "25-", "65536", "null0z.org:443", "", "reduced,"] {
-            assert_eq!(exit(entry, &mut at, &mut ports), None, "{entry}");
-        }
-        // What the reduced policy leaves out (`docs/network.md`, section 8), and what it keeps.
-        let carried = |port: u16| REDUCED.iter().any(|&(first, last)| (first..=last).contains(&port));
-        assert!([22, 23, 25, 110, 143, 3389, 6660, 6667, 6669].into_iter().all(|port| !carried(port)));
-        assert!([20, 21, 53, 80, 443, 993, 995, 6697, 8443, 18080].into_iter().all(carried));
-        assert!(
-            REDUCED.windows(2).all(|pair| pair[0].1 < pair[1].0) && REDUCED.iter().all(|(first, last)| first <= last)
-        );
-    }
 
     /// The real work function, start to end: a block mined under RandomX is one the node's own check takes.
     #[test]

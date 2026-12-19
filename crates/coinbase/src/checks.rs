@@ -6,7 +6,7 @@
 //! signed with its lasting key, of whether each answer came. When the reports' stretch closes, each pair drawn
 //! counts: for the relay checked, a pass only if its checker reported one; for the checker, the report it owed.
 //! A relay's pay of a period follows that count ([`Checks::earned`]): 90% or more the whole pay, less that share
-//! of it, and a relay with nothing counted (never drawn to be checked) nothing (protocol 14; audit #65). The period
+//! of it, and a relay with nothing counted (never drawn to be checked) nothing (protocol 14). The period
 //! keeps too the least each relay counted as its blocks came ([`Checks::hold`]), which the pay is reckoned on.
 //!
 //! Wire format of a report, little-endian: key 2,592 | stretch u64 | entries u16 | (name 32 | passed u8) each |
@@ -124,7 +124,7 @@ impl Checks {
         }
         // A check is counted whole when its stretch closes, so a period counts each pass with the check it passes. A
         // check not reported counts against its checker's reports, not the relay's passes: checkers or miners
-        // leaving reports out cut no honest relay's pay (audit #73).
+        // leaving reports out cut no honest relay's pay.
         for (checked, checker, made, passed) in std::mem::take(&mut self.due) {
             let by = self.tally.entry(checker).or_default();
             (by.made, by.owed) = (by.made + u64::from(made), by.owed + 1);
@@ -202,7 +202,7 @@ impl Checks {
     /// Of `each`, what the relay `name` has earned this period: `each` times three shares, each whole at 90% or
     /// more (provisional): the checks of it reported that it passed; the reports it owed that it made, whole if it
     /// owed none; and the checks of it drawn out of a whole period's (`STRETCHES`), so a bond held two stretches is
-    /// paid for two (audit #127). Its own reports no longer stand for passes (#128). A relay no check of which was
+    /// paid for two. Its own reports no longer stand for passes. A relay no check of which was
     /// reported earns nothing: silence is not work.
     #[must_use]
     pub fn earned(&self, name: &Name, each: u64) -> u64 {
@@ -335,8 +335,8 @@ mod tests {
         assert!(checks.take(later, &[3; 64], &[na, nb], std::slice::from_ref(&made)));
         assert!(!checks.clone().take(later + 1, &[0; 64], &[na, nb], &[made]), "named once");
         // a reported on b, which answered; b reported nothing. When the reports' stretch closes, a made the report
-        // it owed, and the check of it b did not report is no pass and no fail of a's (audit #73), but a's own
-        // report stands for none (#128): with no check of it reported, a earns nothing. b passed and made none of
+        // it owed, and the check of it b did not report is no pass and no fail of a's, but a's own
+        // report stands for none: with no check of it reported, a earns nothing. b passed and made none of
         // the report it owed: nothing either.
         checks.turn(3 * STRETCH, &[4; 64], &[na, nb]);
         let count = |passed, judged, drawn, made, owed| Count { passed, judged, drawn, made, owed };
@@ -362,7 +362,7 @@ mod tests {
         let values: Vec<u64> = paid.iter().map(|(.., value)| *value).collect();
         let part = money::payout(small, height) / 2;
         assert_eq!(values, [part, checks.earned(&nb, part)], "the payout of a small pool, split");
-        // At 90% a relay earns all; below, its share. A bond held a third of the period is paid a third (#127).
+        // At 90% a relay earns all; below, its share. A bond held a third of the period is paid a third.
         checks.tally.insert(na, count(4, 10, s, 0, 0));
         checks.tally.insert(nb, count(9, 10, s, 0, 0));
         assert_eq!((checks.earned(&na, 700), checks.earned(&nb, 700)), (280, 700));
@@ -382,7 +382,7 @@ mod tests {
         checks.hold(2, &[relay(1, 4), relay(2, 7)]);
         checks.hold(3, &[relay(1, 20), relay(2, 9)]);
         assert_eq!(checks.least(&a), 4, "raised late, it counts what it held throughout");
-        assert_eq!(checks.least(&b), 0, "registered after the period's first block, it counts nothing in it (#151)");
+        assert_eq!(checks.least(&b), 0, "registered after the period's first block, it counts nothing in it");
         checks.hold(4, &[relay(2, 9)]);
         checks.hold(5, &[relay(1, 20), relay(2, 9)]);
         assert_eq!(checks.least(&a), 0, "a block it was not registered counts nothing");

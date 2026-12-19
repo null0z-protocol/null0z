@@ -1,6 +1,6 @@
 # Null0z (NLZ): specification of a post-quantum private proof-of-work coin
 
-The owner's design as given on 2026-12-06, with the decisions taken on `review.md` written in (logged at the end).
+The owner's design as given on 2026-12-06, with the decisions taken since written in (logged at the end).
 Where the owner left a choice open, the rule "most secure option, even if slower" decided it.
 
 ## Goal
@@ -52,12 +52,12 @@ user's own device. There is no delegated or third-party proving.
 - Difficulty recalculated every block, so a small new chain cannot stall. Timestamps must be later than the median
   of the previous 11 blocks and no more than two targets ahead of a node's clock (since 2026-12-11). Since
   protocol 14 the difficulty is ASERT (Bitcoin Cash's aserti3-2d, absolute form; `chain::difficulty`) anchored as
-  Bitcoin Cash anchored at its fork (audit 2026-12-12, #70). Up to block 288 (`ANCHOR`, a day at 300 s) it runs
+  Bitcoin Cash anchored at its fork. Up to block 288 (`ANCHOR`, a day at 300 s) it runs
   from the first block at difficulty 1 with a half-life of four targets (`RAMP`), so it climbs to any miners' rate
   within those blocks, running about `4 * log2(hashes a target)` targets ahead while it does; after it, from block
   288's time and difficulty with a half-life of 36 targets (three hours at 300 s), so that lead is dropped. Block
   288 itself is reckoned from the median of the last eleven times, so one time set ahead cannot anchor the chain
-  low for good (audit #77; alone, ten minutes ahead made it 29% easier). The ramp's first miners take its lead once:
+  low for good (alone, ten minutes ahead made it 29% easier). The ramp's first miners take its lead once:
   about `4 * log2(hashes a target)` blocks early, 73 at a thousand hashes a second and 160 at Monero's rate, bounded
   and never again; whether the ramp's blocks pay less on the main network is open (the owner's).
   Anchored at the first block for good, a chain had to stay `36 * log2(hashes a target)` targets ahead, days at
@@ -66,7 +66,7 @@ user's own device. There is no delegated or third-party proving.
   six targets after its parent's. It is a function of five numbers (the first block's time, block 288's time and
   difficulty, the parent's time and the block's own), worked from the anchor each time, so no rounding compounds:
   the relative form before it truncated at each step and, after a stall, stuck at 16 or below while a thousand
-  hashes a second made 200,000 blocks in nine hours (audit 2026-12-12, #61). With random block times the anchor's
+  hashes a second made 200,000 blocks in nine hours. With random block times the anchor's
   difficulty is 0.57 to 1.62 of the miners' in 90% of simulated starts. After a day with no block the chain is back
   to its pace within the blocks the day lost and four half-lives' worth more (tested). The fall within a wait is
   undone by the next block, whose parent's time counts in full; a time set two targets ahead gains at most an
@@ -599,8 +599,7 @@ collision, which matters only for an address several parties make together (shar
 coin's target of 5 for this one property. If one of the two hashes falls, a collision is a search on the other
 half alone, 24 bytes: 2^96 (about 2^64 by quantum search). A channel's payer, a hub or a k-of-n member who
 grinds its own key so the address it makes with the others equals one it spends alone takes the coins paid to
-it; until a break of one hash is mended, coins at such an address are only as safe as 2^96 (audit 2026-12-12,
-#26). 32 bytes, the size Bitcoin and Ethereum use, would have made 62
+it; until a break of one hash is mended, coins at such an address are only as safe as 2^96. 32 bytes, the size Bitcoin and Ethereum use, would have made 62
 characters at a collision cost of 2^128 (category 2); 64 bytes would have kept category 5 at 113 characters,
 past Bech32m's 90. Each output is 80 bytes smaller and each input 80 bytes smaller (7,336 bytes).
 
@@ -694,7 +693,7 @@ disclosure, and so is change, which `rho` shows to be an output of the wallet's 
   waited. The cost is traffic and a pruning node's disk: a full block is 121 MB, 0.4 MB a second to each
   node, and one to two days of full blocks' proofs are 35 to 70 GB. Until this day the one limit of 20 MB
   counted the proofs, a block held 49 payments, and hundreds needed a merge inside the block's time, which
-  takes 16 computers (`state.md`, "Where a merge job's time goes"). The merge stays for what it is good at:
+  takes 16 computers. The merge stays for what it is good at:
   an archive node replacing old proofs at leisure, and a miner that has one may still carry it.
 - A block must verify (every proof in it) in a small fraction of the 300 seconds, or slow verification raises the
   orphan rate and favours large miners. Block size is lowered if measured verification time requires it.
@@ -934,7 +933,7 @@ Protocol 18 keeps one shielded pool for each version of the proof, a new one onl
 - The wallet: with no opening named nothing moves, and every payment is from the one pool. From `opens` it pays
   from the newest pool first, one pool a transaction, and each note of the old pool moves alone at a height drawn
   under `nk` from its nullifier between `opens` and `sealed`, over a `PERIOD` at least, so an opening sealed at once
-  does not move every wallet's notes in one block (audit #113); one made in the old pool after `opens`,
+  does not move every wallet's notes in one block; one made in the old pool after `opens`,
   as a payment's change there is, is drawn over what is left before `sealed`, or in the `PERIOD` after with less
   than an eighth of `PERIOD` left. A note of a sealed pool is in no balance until it moves; `wallet move now` moves
   them all at once, which ties them together. A payment's notes stay in its pool: a move would show its amount.
@@ -1131,7 +1130,7 @@ point). Provisional. What can be traced depends on where the fault was:
     chain, since each header has its own ID.
   - The cost: a header under a key the node has no machine for makes it build one (0.31 s measured, light mode) before
     it can judge the work; a peer whose header falls short is dropped. Nothing a merged block says of Monero is
-    taken on trust (protocol 15, audit #1; before it the chain kept the Monero height of its last merged block
+    taken on trust (protocol 15; before it the chain kept the Monero height of its last merged block
     and a key per Monero epoch, so one block naming a height far on, or the next epoch under a key of its own,
     shut honest merged blocks out): a new key always fits, and a key serves from its first merged block for
     two of Monero's epochs at Monero's pace, 491,520 s of this chain's time (`chain::monero::Seen`, `LIFE`,
@@ -1241,8 +1240,10 @@ point). Provisional. What can be traced depends on where the fault was:
     they cannot be sent in floods, and kept by nodes for a time for a receiver who is away. Slow and small,
     as a mixnet is, so for messages and not for web pages. It helps the coin too: more traffic of the same
     shape hides payments better. It cannot make Tor itself post-quantum: only what travels inside can be
-    sealed from outside, never who Tor shows talking to whom. 
-  - **A general post-quantum network (the owner's direction, 2026-12-10; provisional, not built).** The owner
+    sealed from outside, never who Tor shows talking to whom.
+  - **A general post-quantum network (the owner's direction, 2026-12-10; set aside 2026-12-19).** Circuits, streams,
+    exits and services were built and are out of this code since 2026-12-19, kept apart: the network carries
+    payments and wallets' questions as packets (`docs/network.md`). What follows is the direction as it was. The owner
     wants the routing to carry any traffic at useful speed, not only payments and short messages: the more
     traffic of every kind, the better payments hide in it, and what people send is not the network's
     business. Taken as the direction. What follows from it:
@@ -1457,7 +1458,7 @@ point). Provisional. What can be traced depends on where the fault was:
              checks of it that passed and the reports it owed that it made (`coinbase::checks`). Tests:
              `coinbase` `relay_design_8_each_relay_is_checked_by_another_drawn_by_lot` and
              `relay_design_8_pay_follows_the_checks_passed_and_the_reports_made`.
-          9. Rekey and revocation (`docs/network.md`, section 19, release 9, provisional): the bond's owner, ML-DSA-87
+          9. Rekey and revocation (`docs/network.md`, section 7, release 9, provisional): the bond's owner, ML-DSA-87
              and SLH-DSA both, spends every coin at the bond's address into one bond under another name, the
              same owner and a term ending no sooner (`coinbase::carries`); the old name and its channels leave
              the registry from the next block, the new name keeps what the bond had to post and starts its
@@ -1519,7 +1520,7 @@ point). Provisional. What can be traced depends on where the fault was:
       layer inside (AES-256-GCM, two keys a layer from the secret). A node opens its layer and hands on what
       was inside, filled with fresh random bytes to the size it came at: 8 kB, 64 kB or 1 MB (provisional),
       so a packet has one size along its path and no bytes in common from link to link. A node learns the
-      node before, the node after, and about where on the path it is. 
+      node before, the node after, and about where on the path it is.
     - **Built 2026-12-10: payments use it, by three nodes.** A node makes a routing key each time it starts.
       It tells every peer its key and its peers' keys (`Message::Routes`, at most 8 of them), again whenever
       they change, so a node knows whom each peer can hand a packet on to over a link that is up. A wallet
@@ -1896,10 +1897,10 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-11 | From the switch height a transparent spend carries each key's SLH-DSA signature beside its ML-DSA one; no height is set (provisional) | The address has committed to the SLH-DSA key since genesis; the rule that reads it was not written. Both signatures, so that a switch made out of caution loses nothing |
 | 2026-12-13 | Transparent spends are signed under ML-DSA-87 and SLH-DSA, both required, from the first block; a payment channel's cooperative close under ML-DSA-87 (protocol 14; owner's decision) | SLH-DSA takes 3.8 s to sign: on every channel payment it would end instant payments. Spends on chain can wait seconds |
 | 2026-12-13 | Protocol 14's proof: 256 proven bits (the Johnson bound), each Merkle leaf salted with 1,024 bits from the operating system, the masks and pad from the operating system; the second hash BLAKE2b-512, not SHA-512 | The proof found at 2^-192 in the audit of 2026-12-12; at 256 a 2/2 proof is 568 kB, 5.4 s to prove and 0.31 s to check. Salts from the OS cost 1.3% of prove time against ChaCha12 from one seed, so hiding owes nothing to a generator. BLAKE2b is 61,018 products an output against SHA-512's 111,801, and of another family than SHAKE256 still |
-| 2026-12-13 | ASERT anchored at block 288 after a climb with a four-target half-life (protocol 14, audit #70; provisional) | Anchored at the first block, a chain ran `36 * log2(hashes a target)` targets ahead of its schedule for good; Bitcoin Cash anchored at a block whose difficulty the rule before had set |
-| 2026-12-13 | An unlisted node listens on this computer alone; transparent parts hold a fifth of a node's pool; a pool's signatures are not verified again at each tip; a check not reported counts against its checker alone (protocol 14, audit #69, #71, #73; provisional) | A node that took outside links could be learned from them; transparent payments at the floor pay more a byte than shielded ones and could fill the pool; SLH-DSA at every block for every waiting payment; a silent checker cut its relay's pay |
-| 2026-12-13 | Difficulty by ASERT from the first block, half-life 36 targets (protocol 14; provisional) | ASERT relative to the parent stuck at 16 or below after a stall (audit #61); from the first block nothing compounds. A miner coming in below the steady difficulty and out above it gains 12 to 20% a hash at one hour, 1 to 9.5% at three |
-| 2026-12-13 | A relay's pay by the checks it passed in each stretch; a stretch with no check counts as none passed (protocol 14) | Audit #65 and #66: silence was paid as if checked |
+| 2026-12-13 | ASERT anchored at block 288 after a climb with a four-target half-life (protocol 14; provisional) | Anchored at the first block, a chain ran `36 * log2(hashes a target)` targets ahead of its schedule for good; Bitcoin Cash anchored at a block whose difficulty the rule before had set |
+| 2026-12-13 | An unlisted node listens on this computer alone; transparent parts hold a fifth of a node's pool; a pool's signatures are not verified again at each tip; a check not reported counts against its checker alone (protocol 14; provisional) | A node that took outside links could be learned from them; transparent payments at the floor pay more a byte than shielded ones and could fill the pool; SLH-DSA at every block for every waiting payment; a silent checker cut its relay's pay |
+| 2026-12-13 | Difficulty by ASERT from the first block, half-life 36 targets (protocol 14; provisional) | ASERT relative to the parent stuck at 16 or below after a stall; from the first block nothing compounds. A miner coming in below the steady difficulty and out above it gains 12 to 20% a hash at one hour, 1 to 9.5% at three |
+| 2026-12-13 | A relay's pay by the checks it passed in each stretch; a stretch with no check counts as none passed (protocol 14) | Silence was paid as if checked |
 | 2026-12-13 | randomx-rs 1.6.0 vendored with its dataset made `Send` and `Sync` (two lines), so fast-mode threads share one 2 GB dataset (owner's decision) | Each thread held its own 2 GB: a machine could mine fast on one or two. Shared, 16 threads take 2.32 GB and hash 3,560 a second here. Our crates keep `forbid(unsafe_code)` |
 | 2026-12-13 | A block's transparent room is 4 MB, a fifth of the 20 MB, not 2 MB (protocol 14; the owner's decision: "raise it to 4 MB") | Both signatures make a one-input payment 37,556 bytes: 2 MB held 53, 4 MB holds 106. Out of the 20 MB, so the total is unchanged; shielded payments are bounded by the proofs' 40 MB |
 | 2026-12-13 | A close that carries a hold, and its claim, pay an 80th of what is held, not a 128th (protocol 14; provisional) | A claim with both signatures is about 37.7 kB, so 106 fill the 4 MB room: an 80th keeps one stuffed block dearer than the hold |

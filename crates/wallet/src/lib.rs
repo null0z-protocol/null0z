@@ -131,7 +131,7 @@ pub fn words(seed: &Seed) -> Zeroizing<String> {
 /// written down wrong).
 #[must_use]
 pub fn seed(words: &str) -> Option<Zeroizing<Seed>> {
-    let joined = Zeroizing::new(words.split_whitespace().collect::<Vec<_>>().join(" ")); // audit #98
+    let joined = Zeroizing::new(words.split_whitespace().collect::<Vec<_>>().join(" "));
     let mnemonic = Mnemonic::parse_normalized(&joined).ok()?;
     let (entropy, len) = mnemonic.to_entropy_array();
     let entropy = Zeroizing::new(entropy);
@@ -342,7 +342,7 @@ pub fn fee_at(coins: usize, pays: usize, open: usize, scale: u64) -> Option<u64>
 }
 
 /// The fee of a payment to no one of `coins` notes worth `sum` with the transparent coins it shields, at `scale`: the
-/// floor of the shape with room for a note for each digit of what is left (audit #147). The coins' values are the
+/// floor of the shape with room for a note for each digit of what is left. The coins' values are the
 /// chain's to see, rewards' or public coins', so no note of the change may hold a rest that, with the fee, gives
 /// their sum back. The change depends on the fee and the fee on the shape, so each shape is tried in turn.
 #[must_use]
@@ -872,8 +872,8 @@ impl Ledger {
     /// height drawn for it between the next pool's opening and its own sealing, so a wallet's moves do not go
     /// together; and any sealed before at once. The draw is
     /// under `nk`: a move shows its nullifier, and a draw from that alone would tell anyone how late each move
-    /// came, which sets a wallet catching up apart from the rest (audit #113). A note a transaction still
-    /// waiting spends is not due again, nor one worth no more than a move's fee (audit #161).
+    /// came, which sets a wallet catching up apart from the rest. A note a transaction still
+    /// waiting spends is not due again, nor one worth no more than a move's fee.
     #[must_use]
     pub fn due(&self) -> Vec<&Coin> {
         self.movable().filter(|(coin, _)| self.due_at(coin) <= self.end.height).collect()
@@ -935,7 +935,7 @@ impl Ledger {
 
     /// The notes a move may take: in any pool before the newest, however old (no pool closes, spec: "The pool
     /// schedule"), plain, spent by no transaction still waiting, and worth more than a move's fee: a
-    /// note that cannot pay it, first among the due, stopped every move behind it (audit #161).
+    /// note that cannot pay it, first among the due, stopped every move behind it.
     pub fn movable(&self) -> impl Iterator<Item = &Coin> {
         let (newest, pays) = (self.newest(), fee_at(1, 0, 0, self.scale()).unwrap_or(u64::MAX));
         let plain =
@@ -956,7 +956,7 @@ impl Ledger {
         self.viewer.addresses.iter().any(|(_, tag, _)| *tag == coin.owner)
     }
 
-    /// Whether `coin` is change: an output of a payment this wallet sent, as its `rho` shows (audit #22). A report
+    /// Whether `coin` is change: an output of a payment this wallet sent, as its `rho` shows. A report
     /// leaves it out, since it would show the payer's own transaction.
     #[must_use]
     pub fn change(&self, coin: &Owned) -> bool {
@@ -1001,7 +1001,7 @@ impl Ledger {
     /// The view as bytes, for the wallet to keep. They hold its notes: [`store`] seals them.
     #[must_use]
     pub fn encode(&self) -> Zeroizing<Vec<u8>> {
-        // Each part wiped, and the whole made at its size: a buffer that grows leaves its old copies (audit #98).
+        // Each part wiped, and the whole made at its size: a buffer that grows leaves its old copies.
         let trees: Vec<u8> = self.trees.iter().flat_map(Tree::encode).collect();
         let mut parts = vec![Zeroizing::new(chunk(&trees))];
         let mut put =
@@ -1491,13 +1491,16 @@ pub struct Node<S> {
     /// a payment goes by three of them, drawn here, and not by the node's peers.
     pub relays: Bonds,
     /// The relays' notices the node gave as the wallet followed it, which a payment's path is drawn from: asked for
-    /// again just before sending, they would tell the node a payment goes now (audit #143).
+    /// again just before sending, they would tell the node a payment goes now.
     pub notices: Vec<Notice>,
     /// Each registered relay with its bond's owner and the height its name has been registered since, as the wallet
     /// followed the chain ([`Ledger::since`]): how old a relay is and whose, for the first relay's draw ([`first`]).
     pub since: Vec<([u8; 32], TAddr, u64)>,
     /// The height the wallet followed the chain to: the first relay's age is reckoned at it.
     pub height: u64,
+    /// The first relays this wallet keeps ([`kept_firsts`]), in the order they are tried; with none, each path's first is
+    /// drawn anew.
+    pub firsts: Vec<[u8; 32]>,
     /// The SOCKS5 proxy a link to the first relay goes by, if the wallet's links do.
     pub proxy: Option<String>,
     /// The names of the relays the last transaction sent went by, in order; none if it went by the node.
@@ -1532,9 +1535,10 @@ pub type Keep = Box<dyn Fn(&[u8]) + Send>;
 /// `chain::CHECKPOINT`.
 pub type Checkpoint = (u64, Digest, [u8; chain::monero::Seen::LEN], Digest);
 
-/// The state a wallet with no notes has after the checkpoint block, as `wallet checkpoint` writes it: the file the
-/// release carries, empty until a release sets a checkpoint.
-const STATE: &[u8] = &[];
+/// The state a wallet with no notes has after the checkpoint block, as `wallet checkpoint` writes it: on the public
+/// test network the file the release carries, empty elsewhere until a release sets one.
+const STATE: &[u8] =
+    if cfg!(feature = "public-test-network") { include_bytes!("../../../release/public-test.state") } else { &[] };
 
 /// The file beside a wallet's `store` that holds its birthday: the height below which it was paid nothing, which
 /// only a new wallet's maker writes (spec: "Wallets"). A restore has none unless the person gives one.
@@ -1560,7 +1564,8 @@ pub fn clock() -> u64 {
 pub const UNDER: u64 = 288;
 
 /// A release's checkpoint from the chain the nodes `link` reaches give (spec: "Wallets"): the view at the block
-/// [`UNDER`] below the last as `viewer` sees it, and the state there, which every view of the chain shares. The
+/// [`UNDER`] below the last as `viewer` sees it, the chain's total work at the last, and the state there, which every
+/// view of the chain shares. The
 /// chain is read from the first block with every header's work, whatever checkpoint the program carries: a state
 /// made over blocks taken bare would rest on the work of the last. Then it is read again to the checkpoint, and
 /// from the state there alone on to the same last block, which must come to the same chain-wide state.
@@ -1573,7 +1578,7 @@ pub fn checkpoint<S: Read + Write>(
     viewer: &Viewer,
     now: impl Fn() -> u64 + Copy,
     work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
-) -> io::Result<(Ledger, Zeroizing<Vec<u8>>)> {
+) -> io::Result<(Ledger, u128, Zeroizing<Vec<u8>>)> {
     let read = |ledger: &mut Ledger, until| {
         let mut node = link()?;
         (node.checkpoint, node.until) = (None, until);
@@ -1591,7 +1596,7 @@ pub fn checkpoint<S: Read + Write>(
     if on.chained().encode() != whole.chained().encode() {
         return Err(Error::other("the state does not read on to the chain's: nothing written"));
     }
-    Ok((there, state))
+    Ok((there, whole.end.total, state))
 }
 
 /// The birthday a wallet made now has: the release's checkpoint height, as no wallet this program makes was paid
@@ -1655,6 +1660,7 @@ impl<S: Read + Write> Node<S> {
             notices: vec![],
             since: vec![],
             height: 0,
+            firsts: vec![],
             proxy: None,
             by: vec![],
             direct: false,
@@ -1669,7 +1675,7 @@ impl<S: Read + Write> Node<S> {
     }
 
     /// The link, once the node at the other end has shown it is the one named `name` (`keys::node_name` of its
-    /// key) by the signature over the link's name every node sends first (audit #56): one in the middle of the
+    /// key) by the signature over the link's name every node sends first: one in the middle of the
     /// link cannot make it, so it cannot pose as the node to hide payments or drop the wallet's.
     ///
     /// # Errors
@@ -2045,7 +2051,7 @@ impl<S: Read + Write> Node<S> {
         self.by.clear();
         // By three relays the chain registers, drawn by the wallet and joined by it: no node it talks to picks the
         // path, and a key no bond stands for is no relay. There is no quiet second way: a path the node named could
-        // be its own, and a transaction sent to it as it is ties the payment to this wallet's address (audit #86).
+        // be its own, and a transaction sent to it as it is ties the payment to this wallet's address.
         if self.direct {
             self.seal.send(&mut self.stream, &stem)?;
             // A node that does not take it says so before it answers the question after it.
@@ -2091,7 +2097,7 @@ impl<S: Read + Write> Node<S> {
     fn drawn_but(&self, randomness: &[u8; 32], but: &[[u8; 32]]) -> io::Result<Vec<Notice>> {
         let mut notices = backed(self.notices.clone(), &self.relays);
         notices.retain(|notice| !but.contains(&keys::node_name(&notice.key)));
-        let path = first(notices, &self.since, self.height, randomness);
+        let path = first(notices, &self.firsts, &self.since, self.height, randomness);
         if path.len() == 3 { Ok(path) } else { Err(Error::other(UNWRAPPED)) }
     }
 
@@ -2299,29 +2305,39 @@ fn untaken(e: &Error) -> bool {
 }
 
 /// The most first relays a payment is offered to before it is given up as not sent.
-const FIRSTS: usize = 3;
+pub const FIRSTS: usize = 3;
 
 /// Sends a packet that holds no payment as a private payment goes: by three of `notices` the chain stands behind, of
 /// its size, held at each as long. Only the last of the three can tell, and it drops it; with one on its way now and
-/// then, a payment among them is not told by its coming. The first is drawn as a payment's is ([`first`]), from
-/// `since` at `height`.
+/// then, a payment among them is not told by its coming. The first is a payment's ([`first`]): of those `kept`, or
+/// drawn from `since` at `height`, and the next when one takes nothing, [`FIRSTS`] at most.
 ///
 /// # Errors
 /// If there are not three relays for a path, or the first is not reached or has no room.
 pub fn cover(
     notices: Vec<Notice>,
     relays: &Bonds,
+    kept: &[[u8; 32]],
     since: &[([u8; 32], TAddr, u64)],
     height: u64,
     randomness: &[u8; 32],
     proxy: Option<&str>,
 ) -> io::Result<()> {
-    let path = first(backed(notices, relays), since, height, randomness);
-    if path.len() < 3 {
-        return Err(ErrorKind::NotFound.into());
+    // A first relay that takes nothing is passed over as a payment's is, so the cover goes where the payments go: a
+    // reserve that saw payments and no cover would know each packet it got for one.
+    let (notices, mut passed) = (backed(notices, relays), vec![]);
+    loop {
+        let open = notices.iter().filter(|notice| !passed.contains(&keys::node_name(&notice.key))).cloned();
+        let path = first(open.collect(), kept, since, height, randomness);
+        if path.len() < 3 {
+            return Err(ErrorKind::NotFound.into());
+        }
+        // More than the size under a private payment's holds, so the packet takes that of a payment.
+        match went(&path, &vec![0; route::SIZES[1]], true, randomness, proxy) {
+            Err(e) if untaken(&e) && passed.len() + 1 < FIRSTS => passed.push(keys::node_name(&path[0].key)),
+            sent => return sent,
+        }
     }
-    // More than the size under a private payment's holds, so the packet takes that of a payment.
-    went(&path, &vec![0; route::SIZES[1]], true, randomness, proxy)
 }
 
 /// The notices among `notices` that the chain stands behind, one for each relay: its bond is live among `bonds` under
@@ -2340,7 +2356,9 @@ pub fn backed(notices: Vec<Notice>, bonds: &Bonds) -> Vec<Notice> {
 }
 
 /// A path of three of `notices`, which bonds stand behind, drawn by `randomness`. The first sees this computer's
-/// address, so it is drawn from relays registered (`since`: each one's name, owner and height) for two pay periods at
+/// address: a wallet that keeps its first relays goes by the first of `kept` that has a notice, and with none of them
+/// draws no other, since whoever can cut its line to them would otherwise make it draw until it drew theirs. One that
+/// keeps none draws it from relays registered (`since`: each one's name, owner and height) for two pay periods at
 /// `height`, or, while
 /// fewer than three groups have, from those registered by the least height at which the relays then registered are
 /// three groups: a relay bonded later is never first until it ages. A group is drawn evenly, then one of its relays:
@@ -2349,10 +2367,17 @@ pub fn backed(notices: Vec<Notice>, bonds: &Bonds) -> Vec<Notice> {
 #[must_use]
 pub fn first(
     mut notices: Vec<Notice>,
+    kept: &[[u8; 32]],
     since: &[([u8; 32], TAddr, u64)],
     height: u64,
     randomness: &[u8; 32],
 ) -> Vec<Notice> {
+    if !kept.is_empty() {
+        let named = |name: &[u8; 32]| notices.iter().position(|notice| keys::node_name(&notice.key) == *name);
+        let Some(at) = kept.iter().find_map(named) else { return Vec::new() };
+        let first = notices.swap_remove(at);
+        return onward(first, notices, since, randomness);
+    }
     let ages: Vec<Option<u64>> = notices
         .iter()
         .map(|notice| keys::node_name(&notice.key))
@@ -2387,10 +2412,60 @@ pub fn first(
     let members: Vec<usize> = may.iter().zip(&groups).filter(|(_, of)| *of == group).map(|(at, _)| *at).collect();
     let at = members[usize::try_from(number(8) % members.len() as u64).unwrap_or(0)];
     let first = notices.swap_remove(at);
+    onward(first, notices, since, randomness)
+}
+
+/// `first`, then two of `notices` apart from it drawn by [`draw`].
+fn onward(
+    first: Notice,
+    mut notices: Vec<Notice>,
+    since: &[([u8; 32], TAddr, u64)],
+    randomness: &[u8; 32],
+) -> Vec<Notice> {
     notices.retain(|notice| apart(notice, &first, since));
     let mut path = vec![first];
     path.extend(draw(notices, 2, since, randomness));
     path
+}
+
+/// First relays a wallet keeps: one in use and two in reserve, as Tor keeps its guards.
+pub const KEPT: usize = 3;
+/// How long a wallet keeps a first relay from when it drew it: 60 days.
+pub const TERM: u64 = 60 * 86_400;
+
+/// The first relays a wallet keeps at `now`, each its name and when it was drawn: `kept` less those past their
+/// [`TERM`] or that the chain no longer registers (`since`), never one for being down, then new ones drawn among
+/// `notices` as [`first`] draws at `height`, each of another owner than those kept and apart from those that have a
+/// notice, until there are
+/// [`KEPT`]. The time drawn is moved back by up to a tenth of the term, so what is kept does not say when the wallet
+/// first ran.
+#[must_use]
+pub fn kept_firsts(
+    mut kept: Vec<([u8; 32], u64)>,
+    notices: &[Notice],
+    since: &[([u8; 32], TAddr, u64)],
+    height: u64,
+    now: u64,
+    randomness: &[u8; 32],
+) -> Vec<([u8; 32], u64)> {
+    kept.retain(|(name, drawn)| now < drawn.saturating_add(TERM) && since.iter().any(|(of, ..)| of == name));
+    kept.truncate(KEPT);
+    let owner = |name: &[u8; 32]| since.iter().find(|(of, ..)| of == name).map(|(_, owner, _)| *owner);
+    while kept.len() < KEPT {
+        let had = |notice: &Notice| kept.iter().any(|(name, _)| *name == keys::node_name(&notice.key));
+        let held: Vec<&Notice> = notices.iter().filter(|notice| had(notice)).collect();
+        // A kept relay with no notice now is still kept apart from by its owner, which the chain names.
+        let owners: Vec<TAddr> = kept.iter().filter_map(|(name, _)| owner(name)).collect();
+        let free = |notice: &&Notice| owner(&keys::node_name(&notice.key)).is_none_or(|of| !owners.contains(&of));
+        let open = notices.iter().filter(|notice| !had(notice) && held.iter().all(|one| apart(notice, one, since)));
+        let open = open.filter(free);
+        let lot = hash(Tag::Route, &[randomness, b"kept", &[u8::try_from(kept.len()).unwrap_or(0)]]);
+        let lot: [u8; 32] = lot[..32].try_into().unwrap_or(*randomness);
+        let Some(drawn) = first(open.cloned().collect(), &[], since, height, &lot).into_iter().next() else { break };
+        let back = u64::from_le_bytes(std::array::from_fn(|at| lot[at])) % (TERM / 10);
+        kept.push((keys::node_name(&drawn.key), now.saturating_sub(back)));
+    }
+    kept
 }
 
 /// Each of `notices`' group, as the least index of the relays it is joined to: by one owner among `registered`, or
@@ -2624,7 +2699,7 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
     // A swap's pointer back to this wallet goes first and its locked payment next to it, as a saving's do.
     let lock = |(hash, with, height)| Lock { hash, height, refund: own.owner, with };
     let pointer = locking.map(|locked| {
-        // The very note locked, its memo too, so the pointer opens it (audit #91).
+        // The very note locked, its memo too, so the pointer opens it.
         let (address, value, memo) = &to[0];
         let note = Note { value: *value, rho: rho(1), memo: *memo, lock: Some(lock(locked)) };
         (own, pointer(&note, &note::opening(&note, address, randomness), &address.owner))
@@ -3130,12 +3205,63 @@ mod tests {
         let ones =
             |path: &[Notice]| path.iter().filter(|notice| owners[usize::from(notice.key[0]) - 1] == owners[0]).count();
         for lot in 0..64_u8 {
-            let path = first(notices.clone(), &registered, 10 * money::WEEK, &[lot; 32]);
+            let path = first(notices.clone(), &[], &registered, 10 * money::WEEK, &[lot; 32]);
             assert_eq!((path.len(), ones(&path) <= 1), (3, true));
             let (stalled, last) = (name(&notices[3]), name(&notices[4]));
             let both = again(&notices, &registered, (stalled, last), &[lot; 32], &[!lot; 32]).unwrap();
             assert!(ones(&both) <= 1, "nor both ends of a second asking");
         }
+    }
+
+    #[test]
+    fn a_wallet_keeps_three_first_relays_apart_goes_by_them_in_turn_and_never_draws_a_fourth() {
+        let notice = |i: u8| Notice {
+            key: Box::new([i; peer::AM_KEY]),
+            bond: [i; 64],
+            place: std::net::SocketAddr::from(([10, i, 0, 1], 1)),
+            route: [i; route::KEY],
+            time: 0,
+            signature: Box::new([0; peer::AM_SIGNATURE]),
+        };
+        let name = |notice: &Notice| keys::node_name(&notice.key);
+        let notices: Vec<Notice> = (1..=6).map(notice).collect();
+        let registered: Vec<_> =
+            notices.iter().map(|notice| (name(notice), [notice.key[0]; keys::T_ADDR], 1)).collect();
+        let (height, now, day) = (10 * money::WEEK, 2_000_000_000, 86_400);
+        let held = kept_firsts(vec![], &notices, &registered, height, now, &[1; 32]);
+        let names: Vec<[u8; 32]> = held.iter().map(|(name, _)| *name).collect();
+        assert_eq!((names.len(), names.iter().collect::<HashSet<_>>().len()), (KEPT, KEPT));
+        assert!(held.iter().all(|(_, drawn)| *drawn <= now && *drawn > now - TERM / 10), "moved back, a tenth at most");
+        assert_eq!(
+            kept_firsts(held.clone(), &notices, &registered, height, now + day, &[2; 32]),
+            held,
+            "kept as they were"
+        );
+        // Every path goes by the first kept, and by the next only when the first has no notice; with none, by none.
+        for lot in 0..16_u8 {
+            let path = first(notices.clone(), &names, &registered, height, &[lot; 32]);
+            assert_eq!((path.len(), name(&path[0])), (3, names[0]));
+        }
+        let without =
+            |gone: &[[u8; 32]]| notices.iter().filter(|n| !gone.contains(&name(n))).cloned().collect::<Vec<_>>();
+        assert_eq!(name(&first(without(&names[..1]), &names, &registered, height, &[0; 32])[0]), names[1]);
+        assert!(first(without(&names), &names, &registered, height, &[0; 32]).is_empty(), "no fourth is drawn");
+        // Down is no reason to drop one; its term's end, or the chain no longer registering it, is.
+        assert_eq!(kept_firsts(held.clone(), &without(&names[..1]), &registered, height, now + day, &[2; 32]), held);
+        let unregistered: Vec<_> = registered.iter().filter(|(of, ..)| *of != names[0]).copied().collect();
+        let after = kept_firsts(held.clone(), &notices, &unregistered, height, now + day, &[2; 32]);
+        assert_eq!((after.len(), after[..2] == held[1..]), (KEPT, true));
+        assert!(!after.iter().any(|(name, _)| *name == names[0]));
+        // A kept relay that is down keeps its owner's others out of a new draw: relays 1 and 4 are one owner's.
+        let mut owned = registered.clone();
+        owned[3].1 = owned[0].1;
+        let one = vec![(name(&notices[0]), now)];
+        for lot in 0..32_u8 {
+            let drawn = kept_firsts(one.clone(), &notices[1..], &owned, height, now, &[lot; 32]);
+            assert!(drawn.iter().all(|(of, _)| *of != name(&notices[3])), "one owner's relays are one first");
+        }
+        let ended = kept_firsts(held, &notices, &registered, height, now + TERM, &[2; 32]);
+        assert!(ended.iter().all(|(_, drawn)| *drawn > now + TERM - TERM / 10), "at their term's end, drawn anew");
     }
 
     #[test]
@@ -3152,7 +3278,7 @@ mod tests {
             |notice: &Notice, owner: u8, since: u64| (keys::node_name(&notice.key), [owner; keys::T_ADDR], since);
         let firsts = |notices: &[Notice], registered: &[([u8; 32], TAddr, u64)], height: u64| {
             (0..64_u8)
-                .map(|lot| first(notices.to_vec(), registered, height, &[lot; 32]))
+                .map(|lot| first(notices.to_vec(), &[], registered, height, &[lot; 32]))
                 .inspect(|path| assert_eq!(path.len(), 3))
                 .map(|path| keys::node_name(&path[0].key))
                 .collect::<Vec<_>>()
@@ -3331,7 +3457,7 @@ mod tests {
 
     #[test]
     fn a_node_named_must_show_it_is_that_node() {
-        // Audit #56: the name given with a node's place is checked against the signature it sends first.
+        // The name given with a node's place is checked against the signature it sends first.
         let (right, wrong) = (keys::Identity::new([1; 32]), keys::Identity::new([2; 32]));
         let name = keys::node_name(right.key());
         for (identity, holds) in [(right, true), (wrong, false)] {
@@ -3352,7 +3478,7 @@ mod tests {
 
     #[test]
     fn change_is_known_by_its_rho_and_left_out_of_a_report() {
-        // Audit #22: an output of the wallet's own payment, whose `rho` points to it, is not a payment received.
+        // An output of the wallet's own payment, whose `rho` points to it, is not a payment received.
         let (to, sent) = (keys::address(&SEED, 0), [7; 64]);
         let note = |rho| Note { value: 5, rho, memo: [0; note::MEMO], lock: None };
         let outputs = [note(note::rho(&sent, 1)), note([8; 64])].map(|note| send(&note, &to, [1; 32]));
@@ -4157,7 +4283,7 @@ mod tests {
         add(&mut theirs, vec![tx]);
         let next = coinbase::vested(theirs.end.height - 1).len();
         assert_eq!(theirs.public.len(), next, "the two shielded, the coin that block vests, if one, in their place");
-        // Shielded in common values, so no later spend shows the two coins' sum (audit #147).
+        // Shielded in common values, so no later spend shows the two coins' sum.
         assert_eq!(theirs.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>(), half(1) + half(2) - fee);
     }
 
@@ -4211,7 +4337,7 @@ mod tests {
         let made = |randomness| spend(&SEED, shield(), ours.anchor(), ours.end.height, randomness).unwrap().0;
         let mut tx = made([3; 32]);
         let twice = made([4; 32]);
-        assert_eq!(twice.nullifiers, tx.nullifiers, "made again, it shows no new notes of value 0 (audit #215)");
+        assert_eq!(twice.nullifiers, tx.nullifiers, "made again, it shows no new notes of value 0");
         assert!(twice.outputs[0].cm != tx.outputs[0].cm && tx.nullifiers[0] != tx.nullifiers[1]);
         tx.proof = vec![1];
         ours.sent = sent.sent;

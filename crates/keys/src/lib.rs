@@ -94,7 +94,7 @@ pub fn view(seed: &Seed, index: u32) -> View {
     View { private, public }
 }
 
-/// An ML-KEM-1024 key pair whose private key is wiped where it lies when it is dropped (audit #87): libcrux's pair
+/// An ML-KEM-1024 key pair whose private key is wiped where it lies when it is dropped: libcrux's pair
 /// gives no way to change its private key, so the two are kept apart. Wiping a copy taken out of the pair would
 /// leave the key itself in memory. A copy is wiped as the key is.
 #[derive(Clone)]
@@ -296,7 +296,7 @@ pub fn t_other(keys: &Spend) -> TAddr {
 pub fn t_other_of(slh_dsa: &[u8; 64], enroll: &[Digest; 2]) -> TAddr {
     // Each half is of everything the other is of, here and in every address below: with a half of its own inputs
     // each, the halves are searched one at a time, a second preimage at 2^193 in place of 2^384 and a collision
-    // of an address several make together at 2^97 in place of 2^192 (audit #146).
+    // of an address several make together at 2^97 in place of 2^192.
     let first = hash(Tag::TOther, &[&t_key(slh_dsa), &enroll[0], &enroll[1]]);
     halves(first, second(Second::TOther, &[slh_dsa, &enroll[0], &enroll[1]]))
 }
@@ -385,8 +385,7 @@ pub fn owner_verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNAT
 
 /// The context of a node's signature over a link's name.
 const NODE_CONTEXT: &[u8] = b"null0z-node";
-/// The context of a service's signature over its descriptor (`docs/network.md` section 9).
-const SERVICE_CONTEXT: &[u8] = b"null0z-service";
+/// The context of a release's signature.
 const RELEASE_CONTEXT: &[u8] = b"null0z-release";
 
 /// Bytes of a release's signature: ML-DSA-87's, then SLH-DSA's.
@@ -463,18 +462,6 @@ impl Identity {
     pub fn lock(&self, lock: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
         signed(LOCK_CONTEXT, &self.0, lock, randomness)
     }
-
-    /// Signs the hash of a service's descriptor, the service's identity being this key. `randomness` must be fresh.
-    #[must_use]
-    pub fn descriptor(&self, descriptor: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
-        signed(SERVICE_CONTEXT, &self.0, descriptor, randomness)
-    }
-}
-
-/// Whether `signature` is the service's with identity `key` over the hash of its descriptor.
-#[must_use]
-pub fn descriptor_verify(key: &[u8; T_KEY], descriptor: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
-    verify_as(SERVICE_CONTEXT, key, descriptor, signature)
 }
 
 /// Whether `signature` is the relay's with lasting `key` over the hash of who may hold its bond.

@@ -1,4 +1,4 @@
-//! The packets a relay holds before it hands them on (`docs/network.md`, section 12): a private payment waits at each
+//! The packets a relay holds before it hands them on (`docs/network.md`, section 4): a private payment waits at each
 //! relay of its path for as long as its sender drew, among the others held, so whoever watches the relay's links cannot
 //! tell which of the packets that came is the one that leaves.
 //!
@@ -62,7 +62,7 @@ pub(crate) enum Held {
     Last(Vec<u8>),
 }
 
-#[cfg(feature = "circuits")]
+#[cfg(feature = "privacy-tests")]
 impl Held {
     /// What tells it from the others in the privacy tests' trace: bytes of the packet inside, random to all.
     pub(crate) fn mark(&self) -> u64 {

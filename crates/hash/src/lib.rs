@@ -60,8 +60,6 @@ pub enum Tag {
     Name,
     /// A node's name on a path, and the keys of a layer wrapped for it (`crates/route`).
     Route,
-    /// The transcript of a proof: what its challenges are drawn from.
-    Proof,
     /// A proof as a block commits to it: what stands where the proof has been dropped.
     Light,
     /// What an owner tag holds of the nullifier key (spec: "Keys and addresses").
@@ -84,34 +82,16 @@ pub enum Tag {
     Release,
     /// A relay's notice, as its lasting key signs it, and the address no key opens that a relay's bond names.
     Relay,
-    /// A relay's pay of a period, as a transparent input names it: no transaction made it.
-    RelayPay,
     /// What a Monero coinbase commits to of a block it merge-mines, and the chain's ID among merge-mined chains.
     Merged,
     /// The lot that draws a relay's checker for a stretch.
     Lot,
     /// A relay's report on the relays it checked, as its lasting key signs it.
     Report,
-    /// The keys of a circuit's hop, from its handshake (`crates/circuit`).
-    Circuit,
-    /// The rounds of a cell's layer and the key that follows each cell (`crates/circuit`).
-    Cell,
     /// The root a header carries over every pool's tree (spec: "The pool schedule").
     Pools,
     /// What an owner tag holds of the move key, which may only move notes to the same owner (protocol 16).
     Move,
-    /// Where a service's descriptor is kept for a period: its address name, the period and the replica
-    /// (`docs/network.md` section 9).
-    Index,
-    /// A directory's place on a period's ring: its relay name and the period's seed.
-    Ring,
-    /// The key a service's descriptor is sealed under: its address name, the period and the revision.
-    Descriptor,
-    /// What a service signs: the network and its descriptor.
-    Service,
-    /// A sealed descriptor's work stamp, which a directory ranks it by: the stamp and the sealed bytes, its index
-    /// among them.
-    Publish,
     /// The state a wallet with no notes has at a release's checkpoint, which the release carries
     /// (`chain::CHECKPOINT`).
     State,
@@ -337,51 +317,42 @@ pub fn shake(rate: usize, input: &[u8]) -> impl Iterator<Item = u8> + use<> {
 #[rustfmt::skip]
 fn name(tag: Tag) -> &'static [u8] {
     match tag {
-        Tag::Cm    => b"cm",
-        Tag::Nf    => b"nf",
-        Tag::Dummy => b"dummy",
-        Tag::Rho   => b"rho",
-        Tag::Owner => b"owner",
-        Tag::Node  => b"node",
-        Tag::Enc   => b"enc",
-        Tag::Block => b"block",
-        Tag::Key   => b"key",
-        Tag::Tx    => b"tx",
-        Tag::Inner => b"inner",
-        Tag::Txs   => b"txs",
-        Tag::TAddr => b"t_addr",
-        Tag::TKey  => b"t_key",
-        Tag::Check => b"check",
-        Tag::Jumble => b"jumble",
-        Tag::Stamp => b"stamp",
-        Tag::Link  => b"link",
-        Tag::Name  => b"name",
-        Tag::Route => b"route",
-        Tag::Proof => b"proof",
-        Tag::Light => b"light",
-        Tag::NkCm  => b"nk_cm",
-        Tag::TMulti => b"t_multi",
-        Tag::TLocked => b"t_locked",
+        Tag::Cm       => b"cm",
+        Tag::Nf       => b"nf",
+        Tag::Dummy    => b"dummy",
+        Tag::Rho      => b"rho",
+        Tag::Owner    => b"owner",
+        Tag::Node     => b"node",
+        Tag::Enc      => b"enc",
+        Tag::Block    => b"block",
+        Tag::Key      => b"key",
+        Tag::Tx       => b"tx",
+        Tag::Inner    => b"inner",
+        Tag::Txs      => b"txs",
+        Tag::TAddr    => b"t_addr",
+        Tag::TKey     => b"t_key",
+        Tag::Check    => b"check",
+        Tag::Jumble   => b"jumble",
+        Tag::Stamp    => b"stamp",
+        Tag::Link     => b"link",
+        Tag::Name     => b"name",
+        Tag::Route    => b"route",
+        Tag::Light    => b"light",
+        Tag::NkCm     => b"nk_cm",
+        Tag::TMulti   => b"t_multi",
+        Tag::TLocked  => b"t_locked",
         Tag::EnrollCm => b"enroll_cm",
-        Tag::TOther => b"t_other",
+        Tag::TOther   => b"t_other",
         Tag::Treasury => b"treasury",
-        Tag::Mined => b"mined",
-        Tag::Head  => b"head",
+        Tag::Mined    => b"mined",
+        Tag::Head     => b"head",
         Tag::Release  => b"release",
         Tag::Relay    => b"relay",
         Tag::Merged   => b"merged",
-        Tag::RelayPay => b"relay_pay",
         Tag::Lot      => b"lot",
         Tag::Report   => b"report",
-        Tag::Circuit  => b"circuit",
-        Tag::Cell     => b"cell",
         Tag::Pools    => b"pools",
         Tag::Move     => b"move",
-        Tag::Index    => b"index",
-        Tag::Ring     => b"ring",
-        Tag::Descriptor => b"descriptor",
-        Tag::Service  => b"service",
-        Tag::Publish  => b"publish",
         Tag::State    => b"state",
         Tag::Lock     => b"lock",
         Tag::Returned => b"returned",
@@ -421,7 +392,7 @@ fn left_encode(x: u64) -> Vec<u8> {
 mod tests {
     use super::*;
 
-    #[allow(clippy::format_collect, reason = "test output only, speed does not matter")]
+    #[expect(clippy::format_collect, reason = "test output only, speed does not matter")]
     fn hex(d: Digest) -> String {
         d.iter().map(|b| format!("{b:02x}")).collect()
     }

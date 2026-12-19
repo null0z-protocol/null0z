@@ -1821,7 +1821,7 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     let signed = payment::signed::<2>();
     // Each output's shadow commitment under BLAKE2b-512 since protocol 14: 50,783 fewer ANDs than SHA-512's.
     // The move key's part of the owner tag is one more permutation an input: 38,400 ANDs each.
-    // The random gates are 256 parts an instance: 768 ANDs a part.
+    // The random gates are 256 parts an instance, 768 ANDs a part: 196,608 in all.
     assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_613_104));
     let at = payment::statement::<2>(&signed);
     let sign = |paid: &Payment<2>, id: &[u8; 64], signature: &[u8; 4627]| {

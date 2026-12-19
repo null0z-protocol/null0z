@@ -1,11 +1,11 @@
-//! A relay's checks of another (`docs/network.md`, section 11), made of what wallets send. Three kinds are tried,
+//! A relay's checks of another (`docs/network.md`, section 3), made of what wallets send. Three kinds are tried,
 //! which a relay can tell apart and could drop one by one: a question about the chain, a private payment's packet,
 //! which waits at each relay, and a public payment's, which does not. Each enters by one of the checker's guards, over
 //! a client's link, so none of the relays it passes learns that a checker sent it.
 //!
 //! A kind is tried twice at most, the second time by another guard and another helper where there are others, so one
-//! relay that only helps cannot fail the one checked. A kind that fails twice fails the relay; all three passed pass it;
-//! anything else says nothing.
+//! relay that only helps cannot fail the one checked. A kind that fails twice by tries that shared no helper fails the
+//! relay; all three passed pass it; anything else says nothing.
 
 use crate::{lot, random};
 use link::{Open, Seal};
@@ -135,12 +135,23 @@ impl Tries {
     }
 
     /// What the tries say together: `NotRun` for nothing yet, `NoPath` where there were not enough relays to try.
+    /// Two failed tries fail only if no relay helped both: on a network too small for another, one relay that drops
+    /// what it carries would otherwise fail every relay it helped to check.
     fn verdict(&self, now: Instant) -> Outcome {
-        let ended: Vec<_> = self.begun.iter().filter_map(|shared| crate::lock(shared).stands(now)).collect();
-        let count = |outcome| ended.iter().filter(|ended| **ended == outcome).count();
+        let ended: Vec<_> = self.begun.iter().map(|shared| crate::lock(shared)).collect();
+        let count = |outcome| ended.iter().filter(|ended| ended.stands(now) == Some(outcome)).count();
+        let failed: Vec<&[Name]> = ended
+            .iter()
+            .filter(|ended| ended.stands(now) == Some(Outcome::Failed))
+            .map(|ended| &ended.helpers[..])
+            .collect();
+        let apart = failed
+            .iter()
+            .enumerate()
+            .any(|(at, one)| failed[at + 1..].iter().any(|other| one.iter().all(|helper| !other.contains(helper))));
         match (count(Outcome::Passed), count(Outcome::Failed)) {
             (1.., _) => Outcome::Passed,
-            (_, 2..) => Outcome::Failed,
+            (_, 2..) if apart => Outcome::Failed,
             (_, 0) if self.none => Outcome::NoPath,
             _ => Outcome::NotRun,
         }
@@ -313,6 +324,19 @@ mod tests {
     /// A try that ended so.
     fn ended(outcome: Outcome) -> Shared {
         Arc::new(Mutex::new(Try { id: [0; 32], helpers: vec![], by: None, ended: Some(outcome) }))
+    }
+
+    #[test]
+    fn two_failed_tries_through_one_helper_say_nothing() {
+        let by = |helpers: &[u8]| {
+            let helpers = helpers.iter().map(|helper| [*helper; 32]).collect();
+            Arc::new(Mutex::new(Try { id: [0; 32], helpers, by: None, ended: Some(Outcome::Failed) }))
+        };
+        let mut tries = Tries::new(Kind::Private, 0, money::STRETCH);
+        tries.begun = vec![by(&[2, 3]), by(&[4, 3])];
+        assert_eq!(tries.verdict(Instant::now()), Outcome::NotRun, "relay 3 may have dropped both");
+        tries.begun = vec![by(&[2, 3]), by(&[4, 5])];
+        assert_eq!(tries.verdict(Instant::now()), Outcome::Failed, "no relay carried both");
     }
 
     #[test]

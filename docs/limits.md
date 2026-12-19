@@ -104,7 +104,7 @@ spec's 256 and is the owner's to confirm. That figure is:
 The parts not yet built that bear on trust:
 
 - The nullifier set kept on disk: it is in memory, and full blocks outgrow a 4 GB node in one to two years.
-- The checks behind relay pay; paying a relay privately; circuits that stay up; send-time padding.
+- The checks behind relay pay; paying a relay privately; send-time padding.
 - The SLH-DSA proof version for the shielded pool, and a rehearsal of the whole switch.
 - A second key agreement (HQC) beside ML-KEM.
 - The main network's release key and the treasury's real address.

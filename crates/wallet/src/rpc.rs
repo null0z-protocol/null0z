@@ -54,7 +54,7 @@ pub fn serve(seed: &Seed, store: &Path, node: &str, place: &str) -> io::Result<(
 
 /// Whether the folder of `cookie`, which spends, is the user's own. On Unix the file is written for its owner alone
 /// (`rpc::serve`). On Windows it takes its folder's permissions, and a folder outside the user's profile, as one under
-/// `C:\` is, lets every account on the computer read it, so the wallet does not answer there (audit #89).
+/// `C:\` is, lets every account on the computer read it, so the wallet does not answer there.
 fn private(cookie: &Path) -> io::Result<()> {
     if cfg!(windows) {
         let home = std::env::var_os("USERPROFILE").map(PathBuf::from).ok_or(ErrorKind::NotFound)?;

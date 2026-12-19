@@ -39,7 +39,7 @@ pub fn command(command: &str, rest: &[&str]) -> io::Result<()> {
                 if !signature.is_some_and(|signature| keys::release_verify(&ml_dsa, &slh_dsa, &file_hash, &signature)) {
                     return Err(Error::other(format!("{file} is NOT signed by the release key: do not run it")));
                 }
-                // The number is signed with the file (audit #24): an older release's file shows its own number.
+                // The number is signed with the file: an older release's file shows its own number.
                 println!("{file} is release {number} of this network, signed by the release key under both schemes");
             }
         }

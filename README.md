@@ -2,7 +2,7 @@
 
 Null0z: a private, post-quantum payment and routing protocol.
 
-Traffic is routed in layers through three paid relays. Payments in NLZ are private by default, with a public balance
+Payments are routed in layers through three paid relays. They are private by default, with a public balance
 beside them, mined by proof of work, and pay the relays. No elliptic curves. This repository holds the node, the
 miner, the command-line wallet and the protocol specification, written in Rust.
 
@@ -42,7 +42,7 @@ The full design is in [docs/spec.md](docs/spec.md).
 A public test network runs; its coins have no value.
 
 What runs: the node, the miner, the wallet, shielded and transparent payments, the relays and their pay,
-NLZ Router, the desktop app for Windows, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
+the desktop app for Windows, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
 network). Planned work is on the [roadmap](https://null0z.org/technology#roadmap).
 
 The public test network's first nodes, each also a relay on the same port, are
@@ -112,7 +112,7 @@ Each primitive is tested against official vectors. The proof tests take several 
 | `crates/tx`, `spend`, `proof` | Transactions, the statement a payment proves, and its proof |
 | `crates/money`, `coinbase`, `chain`, `state`, `forks`, `store` | Issuance, mining rewards, headers and difficulty, block rules, chain selection, storage |
 | `crates/mempool`, `link`, `peer`, `route`, `randomx` | Waiting transactions, the encrypted link, messages between nodes, wrapped packets, proof of work |
-| `crates/node`, `wallet`, `channel`, `start`, `explorer` | The programs |
+| `crates/node`, `wallet`, `start`, `explorer` | The programs |
 | `vendor/plonky3` | The fork of Plonky3 that the proof is built on |
 | `docs` | The specification, measurements and how to run the programs |
 | `release` | The public test network's release for Windows: `Console.cmd` (wallet, node and miner), `Node.cmd`, `Miner.cmd`, `Wallet.cmd`, the first peers, the release key, a note, and `make.cmd`, which builds and packs it |

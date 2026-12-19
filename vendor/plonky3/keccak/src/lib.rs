@@ -98,6 +98,10 @@ pub use fallback::*;
 #[cfg(feature = "count")]
 pub static PERMUTATIONS: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
 
+/// Whether this build has the feature `blind`, which voids Fiat-Shamir: a crate that proves or checks real proofs
+/// refuses to build with it.
+pub const BLINDED: bool = cfg!(feature = "blind");
+
 /// When not zero, SHAKE256 forgets its input and gives the hash of this counter, which it then steps: a
 /// transcript whose challenges do not depend on the prover's messages, for tests of what a proof shows.
 #[cfg(feature = "blind")]

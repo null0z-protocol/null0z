@@ -1,4 +1,4 @@
-//! A relay's keys to the packets wrapped for it (`docs/network.md`, section 12). Each day it draws a new one and says
+//! A relay's keys to the packets wrapped for it (`docs/network.md`, section 4). Each day it draws a new one and says
 //! it in its notice; it still opens packets under the one before for two hours, for a wallet that read an older
 //! notice. What a key opened is remembered for as long as the key is held, so a packet sent again is refused for as
 //! long as it could be opened at all. A key that has opened `OPENED` packets opens no more and is turned at once:

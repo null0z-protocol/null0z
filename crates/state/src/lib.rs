@@ -401,12 +401,6 @@ impl State {
         self.trees.get(money::pool_at(self.height) as usize).unwrap_or(&EMPTY)
     }
 
-    /// The tree of `pool`, if it has begun.
-    #[must_use]
-    pub fn tree_of(&self, pool: u32) -> Option<&Tree> {
-        self.trees.get(pool as usize)
-    }
-
     /// Coins the shielded pools hold together, by public accounting: matured rewards, bonds returned and transparent
     /// coins paid in, fees, bonds posted and transparent coins paid out.
     #[must_use]
@@ -553,8 +547,8 @@ impl State {
     }
 
     /// [`State::admits`] again for `tx`, which it took at an earlier tip: its proof and signatures hold for its ID
-    /// and the outputs it spends, whatever the tip, so only the rules the chain can change are checked (audit #69:
-    /// a pool's SLH-DSA signatures were verified again at every block).
+    /// and the outputs it spends, whatever the tip, so only the rules the chain can change are checked: a
+    /// pool's SLH-DSA signatures had been verified again at every block.
     ///
     /// # Errors
     /// The first rule it breaks now.
@@ -587,7 +581,7 @@ impl State {
             check(self.anchored(tx), Reject::Anchor)?;
             let opens = tx.moves.iter().zip(0u32..).all(|(made, i)| made.opens(&tx::moved_rho(&tx.nullifiers[0], i)));
             // A move leaves a pool before the newest: one within the newest would let any payment carry a move
-            // of one unit and so take the room `tx::UNMOVED` keeps for moves (audit #108).
+            // of one unit and so take the room `tx::UNMOVED` keeps for moves.
             check(opens && (tx.moves.is_empty() || tx.pool < money::pool_at(self.height)), Reject::Move)?;
             check(proof_ok(Proved::Tx(tx, t_in)), Reject::Proof)?;
         } else {
@@ -608,8 +602,8 @@ impl State {
             let recent =
                 time <= h.time + chain::FUTURE_LIMIT && h.time.saturating_sub(time) <= money::HOLD * chain::TARGET;
             let new = !self.wronged.contains(&(wrong.name(), wrong.time())) && names.insert(wrong.name());
-            // A wrong takes something, or any key's notices would grow `wronged` by `MOST` a block for nothing (audit
-            // #85); one that takes all a relay holds leaves the next nothing to take until it is paid again.
+            // A wrong takes something, or any key's notices would grow `wronged` by `MOST` a block for nothing;
+            // one that takes all a relay holds leaves the next nothing to take until it is paid again.
             let held = self.relays.bonds.owed(&wrong.name(), h.height);
             check(recent && new && held > 0 && wrong.taken == held, Reject::Wrong)?;
         }
@@ -631,7 +625,10 @@ impl State {
 
     /// Puts the trees a block changed in place and their roots among the anchors. Returns each tree as it was
     /// before, or none for a pool the block began, and the block's roots that fell out of the anchors.
-    #[allow(clippy::type_complexity)]
+    #[expect(
+        clippy::type_complexity,
+        reason = "the trees as they were and the roots that fell out, returned to one caller"
+    )]
     fn planted(&mut self, grown: BTreeMap<u32, Tree>) -> (Vec<(u32, Option<Tree>)>, Option<Vec<(u32, Digest)>>) {
         // The root a changed pool had until this block too: one quiet for longer than `ANCHORS` has no block among the
         // last that left it, so of two moves made at that root the first mined would void the second.
@@ -677,7 +674,7 @@ impl State {
         undo.anchor.into_iter().for_each(|x| self.anchors.push_front(x));
         self.history.pop_back();
         undo.past.into_iter().for_each(|x| self.history.push_front(x));
-        // The block's own nullifiers, not a pass over every one ever spent (audit #53).
+        // The block's own nullifiers, not a pass over every one ever spent.
         for nf in &undo.spent {
             self.spent.remove(nf);
         }
@@ -755,8 +752,7 @@ impl State {
 
         let grown = self.grown(&block.txs).ok_or(Reject::Full)?;
         check(h.tree == self.roots(&grown), Reject::Tree)?;
-        // The merge first: one check, where a false one attached to an honest block would cost every proof's
-        // (audit #14).
+        // The merge first: one check, where a false one attached to an honest block would cost every proof's.
         check(!merged || proof_ok(Proved::Merge(&shielded, &block.merge)), Reject::Proof)?;
         check(all_hold(&own, &proof_ok), Reject::Proof)?;
         let (id, mut relays) = (h.id(), self.relays.clone());
@@ -1443,7 +1439,7 @@ mod tests {
         assert_eq!(state.relay_pool(), pool + money::relay_share(b.header.height) + held, "back into the pool");
         assert!(state.wronged(&name, at));
         assert_eq!(refused(&state, vec![wrong(0, at)]), Reject::Wrong, "once each");
-        assert_eq!(refused(&state, vec![wrong(0, at - 1)]), Reject::Wrong, "nothing left to take (audit #85)");
+        assert_eq!(refused(&state, vec![wrong(0, at - 1)]), Reject::Wrong, "nothing left to take");
         assert!(State::decode(&state.encode()) == Some(state.clone()));
         state.undo(Undo::decode(&undo.encode()).unwrap());
         assert!(state == before, "undone, the pay is held again");
@@ -1565,7 +1561,7 @@ mod tests {
     /// A spend from `pool` that moves `value` to the newest, anchored on that pool's root now.
     fn moving(state: &State, pool: u32, nf: u8, value: u64, fee: u64) -> Tx {
         let mut tx = spend(state, [[nf; 64], [nf + 1; 64]], fee);
-        (tx.pool, tx.anchor) = (pool, state.tree_of(pool).unwrap().root());
+        (tx.pool, tx.anchor) = (pool, state.trees[pool as usize].root());
         let note = Note { value, rho: tx::moved_rho(&tx.nullifiers[0], 0), memo: [0; note::MEMO], lock: None };
         let (output, inner, inner2) = note::seal(&note, &MINER_ADDRESS, [4; 32]);
         tx.moves = vec![tx::Minted { value, inner, inner2, output }];
@@ -1596,18 +1592,18 @@ mod tests {
         let within = |state: &State| moving(state, money::pool_at(state.height()), 1, 5, 1);
         assert_eq!(refusal(&state, within(&state)), Some(Reject::Move), "no moves with one pool");
         taken(&mut state, vec![]);
-        let (first, size) = (state.pools()[0], state.tree_of(0).unwrap().size());
+        let (first, size) = (state.pools()[0], state.trees[0].size());
         assert_eq!(state.pools(), [first]);
         taken(&mut state, vec![]);
         // What matures goes to the newest pool, value and commitment, not the one it was mined in.
         assert_eq!(state.pools(), [first, subsidy(opens - money::MATURITY)]);
-        assert_eq!((state.tree_of(0).unwrap().size(), state.tree_of(1).unwrap().size()), (size, 1));
+        assert_eq!((state.trees[0].size(), state.trees[1].size()), (size, 1));
         assert_eq!(refusal(&state, within(&state)), Some(Reject::Move), "none within the newest pool");
         // Both pay, each into its own tree, and notes of the first move to the second.
         let (one, two, three) = (paying(&state, 0, 1), paying(&state, 1, 3), moving(&state, 0, 5, 7, 1));
         taken(&mut state, vec![one, two, three]);
-        assert_eq!((state.pools()[0], state.tree_of(0).unwrap().size()), (first - 4 - 8, size + 4));
-        assert_eq!(state.tree_of(1).unwrap().size(), 2 + 2 + 1, "two rewards, a payment's notes and the move's");
+        assert_eq!((state.pools()[0], state.trees[0].size()), (first - 4 - 8, size + 4));
+        assert_eq!(state.trees[1].size(), 2 + 2 + 1, "two rewards, a payment's notes and the move's");
 
         let left = sealed - 1 - state.height();
         grow(&mut state, left);
@@ -1625,12 +1621,12 @@ mod tests {
         assert_eq!(refusal(&state, wrong), Some(Reject::Move), "a move opens to its value");
         let held = state.pools()[0];
         assert_eq!(refusal(&state, moving(&state, 0, 11, held, 1)), Some(Reject::Pool), "no pool goes below zero");
-        let (frozen, second) = (state.tree_of(0).unwrap().clone(), moving(&state, 0, 13, held - 11, 1));
+        let (frozen, second) = (state.trees[0].clone(), moving(&state, 0, 13, held - 11, 1));
         let first = moving(&state, 0, 11, 9, 1);
         taken(&mut state, vec![first]);
-        assert!(state.tree_of(0) == Some(&frozen), "its outputs are in no tree");
+        assert!(state.trees.first() == Some(&frozen), "its outputs are in no tree");
         taken(&mut state, vec![second]);
-        assert!(state.pools()[0] == 0 && state.tree_of(0) == Some(&frozen), "every move out names one root");
+        assert!(state.pools()[0] == 0 && state.trees.first() == Some(&frozen), "every move out names one root");
     }
 
     /// A payment from `pool` to notes of that pool.

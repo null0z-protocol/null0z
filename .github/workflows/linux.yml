@@ -94,13 +94,9 @@ jobs:
       - run: cargo test --locked --no-run -j 2
       - run: cargo test --locked -j 2 -- --test-threads=1
       - run: cargo clippy --locked --all-targets -j 2 -- -D warnings
-      # The servers' build: the workspace's own runs never turn on `circuits`.
-      - run: >-
-          cargo clippy --locked -p node -p router --all-targets -j 2
-          --features node/circuits,node/public-test-network,router/public-test-network -- -D warnings
-      - run: >-
-          cargo test --locked -p node -p router -j 2
-          --features node/circuits,node/public-test-network,router/public-test-network -- --test-threads=1
+      # The servers' build: the public test network's node, which the workspace's own runs do not build.
+      - run: cargo clippy --locked -p node --all-targets -j 2 --features node/public-test-network -- -D warnings
+      - run: cargo test --locked -p node -j 2 --features node/public-test-network -- --test-threads=1
       - name: What ended it
         if: failure()
         run: |

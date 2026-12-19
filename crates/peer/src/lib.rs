@@ -25,7 +25,7 @@ use tx::{Proved, Tx};
 /// The most headers in one message.
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
 /// The most RandomX machines one batch of headers may make this node build: a chain changes its key once an epoch,
-/// and merged blocks name the key of their Monero epoch, so a batch needs a few (audit #2).
+/// and merged blocks name the key of their Monero epoch, so a batch needs a few.
 pub const REKEYS: usize = 8;
 /// The most bytes of headers in one message, which merge-mined headers, each with a Monero coinbase, can reach
 /// before `BATCH` does.
@@ -342,12 +342,9 @@ pub enum Message {
     /// A relay's report on the relays it checked (`coinbase::checks`), passed from node to node for a miner to
     /// put in a block.
     Report(Box<Report>),
-    /// A cell of a circuit through relays (`crates/circuit`): of one size, whatever it carries.
-    #[cfg(feature = "circuits")]
-    Cell(Box<[u8; circuit::CELL]>),
     /// The sender is a client of the network, not a node: the first thing it says on a link. A relay gives it a place
-    /// apart from its peers' and tells it nothing of the chain; it may ask for the relays and send cells, and is
-    /// dropped for anything else.
+    /// apart from its peers' and tells it nothing of the chain; it may ask for the relays and send packets and
+    /// questions, and is dropped for anything else.
     Client,
     /// The transaction with this ID, which the receiver sent, was not taken, and why: told only to the link that
     /// handed it over, so a wallet sending its own payment learns it was refused. At most `WHY` bytes of text.
@@ -430,8 +427,6 @@ impl Message {
                 let why = &why.as_bytes()[..why.len().min(WHY)];
                 (31, [&id[..], &[u8::try_from(why.len()).unwrap_or(0)], why].concat())
             }
-            #[cfg(feature = "circuits")]
-            Message::Cell(cell) => (29, cell.to_vec()),
             Message::Paths(ways) => {
                 let way = |way: &Vec<route::Hop>| {
                     [&[u8::try_from(way.len()).unwrap_or(0)][..], &way.iter().flat_map(hop).collect::<Vec<_>>()]
@@ -443,7 +438,7 @@ impl Message {
         [&[kind][..], &body].concat()
     }
 
-    /// Whether wire bytes are the route's: paths, packets, their questions and answers, and circuits' cells. A node
+    /// Whether wire bytes are the route's: paths, packets, their questions and answers. A node
     /// takes these apart from the chain's messages, so a packet never waits behind a block being checked.
     #[must_use]
     pub fn routing(b: &[u8]) -> bool {
@@ -546,8 +541,6 @@ impl Message {
             28 => Message::Report(Box::new(Report::decode(body)?)),
             35 if body.is_empty() => Message::GetLocks,
             34 => Message::Lock(Box::new(Lock::decode(body)?)),
-            #[cfg(feature = "circuits")]
-            29 => Message::Cell(Box::new(body.try_into().ok()?)),
             19 => Message::Paths(paths(body)?),
             36 => Message::Reach(u16::from_le_bytes(body.try_into().ok()?)),
             37 => reached(body)?,
@@ -770,7 +763,7 @@ impl Peer {
                 Ok(Some(ask))
             }
             (Message::GetProofs(id, places), _) => {
-                // A proof held only as its hash, one a merge made later stands for, is not held (audit #39).
+                // A proof held only as its hash, one a merge made later stands for, is not held.
                 let proof = |block: &Block, at: &u32| {
                     Some(block.txs.get(usize::try_from(*at).ok()?).filter(|tx| !tx.pruned())?.proof.clone())
                 };
@@ -819,8 +812,6 @@ impl Peer {
                 | Message::Refused(..),
                 _,
             ) => Ok(None),
-            #[cfg(feature = "circuits")]
-            (Message::Cell(_), _) => Ok(None),
             (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
             (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
                 let mut at = *from;
@@ -886,7 +877,7 @@ impl Peer {
             }
             // A chain that leaves this node's deep is taken at twice its work, which only its last blocks show: the
             // headers were measured to their end, so the blocks before it are kept and the fetch goes on. Stopping
-            // at the first left a node on a cheap chain one block nearer the real one at each new tip (audit #179).
+            // at the first left a node on a cheap chain one block nearer the real one at each new tip.
             Err(Refused::Deep) if self.more() => Ok(Some(self.next(forks))),
             Err(Refused::Deep) => self.stop(Stopped::Deep),
             Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
@@ -931,7 +922,7 @@ impl Peer {
             return Ok(Some(self.again(forks))); // its chain changed between two batches
         }
         // The rules first, which cost nothing; then the work, which costs a RandomX hash a header, and none for a
-        // last batch that leaves the chain lighter than this node's (audit #2).
+        // last batch that leaves the chain lighter than this node's.
         let mut keys = Vec::with_capacity(headers.len());
         for h in headers {
             keys.push(end.key());
@@ -1570,8 +1561,6 @@ mod tests {
                 checked: vec![([1; 32], true), ([2; 32], false)],
                 signature: Box::new([4; AM_SIGNATURE]),
             })),
-            #[cfg(feature = "circuits")]
-            Message::Cell(Box::new([5; circuit::CELL])),
         ];
         for message in messages {
             let bytes = message.encode();

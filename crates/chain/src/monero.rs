@@ -113,7 +113,7 @@ impl Block {
     }
 }
 
-/// The RandomX keys a chain's merged blocks used last, to bound how long one key serves (audit #1, protocol 15): the
+/// The RandomX keys a chain's merged blocks used last, to bound how long one key serves (protocol 15): the
 /// two most recently used, the later last, each with the time of its first block. Nothing a merged block says of
 /// Monero is taken on trust, its height least: a forged height once raised the bar for every later merged block
 /// and a forged key held a Monero epoch, so one merged block could shut honest merge mining out.
@@ -339,7 +339,7 @@ mod tests {
     #[test]
     fn a_count_of_keys_too_large_to_multiply_is_no_tag() {
         // 2^59 further public keys, 32 bytes each: the multiplication overflowed, and with overflow checks on a
-        // header from any peer stopped the thread that read it (audit #123).
+        // header from any peer stopped the thread that read it.
         assert_eq!(tag(&[4, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x80, 0x08]), None);
     }
 
@@ -491,7 +491,7 @@ mod tests {
         assert_eq!(first.keys[1], (1_000, [1; 32]), "the first merged block's key, from its time");
         assert_eq!(first.next(&at(10_005, 1), 1_100), Some(first), "the same key");
         assert!(first.next(&at(10_005, 1), 1_000 + LIFE + 1).is_none(), "a key past its life");
-        // A forger names a height far on and a key of its own: neither keeps the honest key out (audit #1).
+        // A forger names a height far on and a key of its own: neither keeps the honest key out.
         let forged = first.next(&at(10_000 + 100_000, 9), 1_200).unwrap();
         assert_eq!(forged.keys, [first.keys[1], (1_200, [9; 32])]);
         let honest = forged.next(&at(10_010, 1), 1_300).unwrap();

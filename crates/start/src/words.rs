@@ -64,7 +64,7 @@ pub fn asked(question: &str) -> io::Result<String> {
     }
 }
 
-/// Overwrites `text`'s bytes before they are freed (audit #25, #104): the passphrase and the words are not left
+/// Overwrites `text`'s bytes before they are freed: the passphrase and the words are not left
 /// in freed memory. Copies made on the way (the terminal's, the pipe's) are beyond reach.
 pub fn wipe(text: String) {
     let mut bytes = text.into_bytes();
@@ -148,12 +148,12 @@ mod tests {
         [include_str!("main.rs"), include_str!("first.rs"), include_str!("run.rs"), include_str!("words.rs")];
 
     /// Every quoted text in the sources shaped like a name: lower-case parts joined by dots, not a file of this
-    /// crate.
+    /// crate or a program.
     fn used() -> Vec<&'static str> {
         let quoted = SOURCES.iter().flat_map(|source| source.split('"').skip(1).step_by(2));
         let named = |text: &&str| {
             text.contains('.')
-                && !["rs", "txt"].contains(&text.rsplit('.').next().unwrap_or_default())
+                && !["rs", "txt", "exe"].contains(&text.rsplit('.').next().unwrap_or_default())
                 && text.split('.').all(|part| {
                     !part.is_empty() && part.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
                 })

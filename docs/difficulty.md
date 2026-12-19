@@ -123,7 +123,7 @@ block can gain so is 2^(-600/3600), a ninth of the difficulty, once, and only af
 relative to the parent undoes a time set wrong at the next block, whose gap is shorter by as much (tested in
 `chain`).
 
-## A private miner's block times (audit #148, 2026-12-14)
+## A private miner's block times
 
 A chain cannot tell a private miner's blocks stamped one second apart from a real rise in hash rate. Its blocks
 run behind the schedule, so each is 2^(1/36) harder than the last for as long as it likes: the same hashes on
@@ -162,7 +162,7 @@ from falling near zero. Exchanges and wallets are given confirmation counts that
 ## Protocol 14: ASERT from the first block
 
 Protocol 4's ASERT worked each step from the parent and truncated at each, so after a stall it stuck at 16 or
-below while a thousand hashes a second made 200,000 blocks in nine hours (audit 2026-12-12, #61). Since protocol
+below while a thousand hashes a second made 200,000 blocks in nine hours. Since protocol
 14 the difficulty is a function of the first block's time, the height, the parent's time and the block's own
 (`chain::difficulty`), worked from the first block each time; LWMA-1 and its window are gone, since a new chain
 starts at difficulty 1 and comes to its miners' pace in a few half-lives (tested: a steady 1,000 hashes a second
@@ -170,7 +170,7 @@ holds within 2% of the target pace and 10% of the steady difficulty after 2,000 
 
 Anchored at the first block for good, though, the chain had to run `HALF_LIFE * log2(hashes a target)` ahead of
 its schedule to reach its miners, 18 half-lives at a thousand hashes a second and about 40 at Monero's rate, and
-stayed there (audit 2026-12-12, #70). So it is anchored as Bitcoin Cash anchored at its fork: up to block 288
+stayed there. So it is anchored as Bitcoin Cash anchored at its fork: up to block 288
 (`ANCHOR`) from the first block with a half-life of four targets (`RAMP`), after it from block 288's time and
 difficulty with the three-hour half-life. Tested at a thousand and at five billion hashes a second: the anchor's
 difficulty within 10% of the miners', the pace after it within 2% and the last block within a quarter of a
@@ -178,7 +178,7 @@ half-life of the anchor's schedule. With block times drawn at random (2,000 simu
 difficulty is 0.95 of the miners' at the median and 0.57 to 1.62 in 90% of starts, so the schedule moves by
 `36 * log2` of that, at most about 25 blocks, once. Block 288 is reckoned from the median of the last eleven
 times, not its parent's alone, so one time set ten minutes ahead does not anchor the chain 29% easier for good
-(audit #77; tested). The ramp's lead is taken once by its first miners: about `4 * log2(hashes a target)` blocks
+(tested). The ramp's lead is taken once by its first miners: about `4 * log2(hashes a target)` blocks
 early, 73 at a thousand hashes a second, 160 at Monero's rate, bounded. Whether those blocks should pay less on
 the main network is open.
 

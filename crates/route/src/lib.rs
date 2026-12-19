@@ -8,7 +8,7 @@
 //! path the packet has the same size and no byte in common with what it was a link before.
 //!
 //! A node is named by its identity (`keys::node_name`), which its links prove, and its layer's ciphers hash that
-//! name (protocol 15, audit #78): a node that names another's key as its own opens nothing sealed for it, and the
+//! name (protocol 15): a node that names another's key as its own opens nothing sealed for it, and the
 //! other opens nothing sealed for the copier, so neither is paid for the other's checks, and packets go on by the
 //! name a link proved, not by a key anyone may claim.
 //!
@@ -147,7 +147,7 @@ pub fn wrap(
     let aad = bound(kind, size)?;
     // The message fills the packet under its innermost layer, its length in front, so the length each head holds
     // follows from the packet's size and the layer's place: the first node, which sees who sent the packet, read
-    // a payment's length to the byte there, and a payment's length tells it from every other (audit #137).
+    // a payment's length to the byte there, and a payment's length tells it from every other.
     let mut inside = [&u32::try_from(message.len()).ok()?.to_le_bytes()[..], message].concat();
     inside.resize(size - layers, 0);
     let (mut next, mut backs) = ([0; 32], vec![]);
@@ -368,7 +368,7 @@ mod tests {
 
     #[test]
     fn a_node_that_names_another_nodes_key_opens_nothing_and_neither_does_the_other() {
-        // `copier` names `honest`'s key in its notice (audit #78): a layer sealed for the copier is sealed to the
+        // `copier` names `honest`'s key in its notice: a layer sealed for the copier is sealed to the
         // honest node's key under the copier's name, which the copier cannot open and the honest node will not.
         let (honest, copier) = (Keys::new([1; 64], [1; 32]), Keys::new([2; 64], [2; 32]));
         let for_copier = wrap(&[(*copier.name(), honest.public())], &[], b"check", Kind::Packet, || [3; 32]).unwrap().0;

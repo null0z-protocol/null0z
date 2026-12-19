@@ -36,7 +36,7 @@ pub const FUTURE_LIMIT: u64 = 2 * TARGET;
 pub const MEDIAN_OF: usize = 11;
 /// The first block's difficulty, and the floor.
 pub const START: u64 = 1;
-/// The block ASERT is anchored at for good (audit 2026-12-12, #70, as Bitcoin Cash anchored at its fork): until it,
+/// The block ASERT is anchored at for good (as Bitcoin Cash anchored at its fork): until it,
 /// ASERT from the first block at `START` with the short half-life `RAMP`, which reaches any miners' rate within it;
 /// after it, ASERT from its time and difficulty with `HALF_LIFE`. Anchored at `START` for good, a chain had to run
 /// `HALF_LIFE` times `log2` of the miners' hashes a target ahead of its schedule, days at Monero's rate, and stayed
@@ -112,7 +112,35 @@ pub const GENESIS_ID: Digest = if cfg!(feature = "test-network") {
 /// The program it runs is trusted already. At least 288 blocks under the tip when the release is made, as deep as a
 /// node reorganizes by itself (a day on the main network; `wallet checkpoint` makes it); none for a chain no release
 /// has seen that far. Provisional.
-pub const CHECKPOINT: Option<(u64, Digest, [u8; monero::Seen::LEN], Digest)> = None;
+pub const CHECKPOINT: Option<(u64, Digest, [u8; monero::Seen::LEN], Digest)> = if cfg!(feature = "public-test-network")
+{
+    // Release 20, on the public test network's chain begun 2026-12-18 13:30 UTC (protocol 18); three servers gave the same.
+    Some((
+        1453,
+        [
+            145, 150, 67, 97, 12, 63, 89, 39, 123, 39, 48, 180, 211, 62, 69, 206, 93, 68, 75, 0, 17, 133, 160, 243, 63,
+            31, 97, 51, 18, 91, 32, 198, 34, 37, 131, 163, 235, 158, 215, 185, 72, 32, 33, 3, 234, 21, 92, 96, 128,
+            155, 43, 178, 34, 95, 115, 121, 207, 151, 178, 17, 245, 176, 100, 144,
+        ],
+        [
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 208, 63, 37, 107, 0, 0, 0, 0, 126, 52, 26, 121, 206, 127, 86, 46, 43, 30, 71, 49, 19, 126, 105,
+            57, 229, 28, 55, 170, 159, 225, 234, 26, 179, 159, 172, 167, 59, 119, 244, 156,
+        ],
+        [
+            108, 255, 118, 178, 89, 80, 125, 13, 31, 175, 76, 234, 101, 194, 209, 237, 2, 187, 52, 72, 122, 162, 0,
+            141, 191, 85, 196, 145, 184, 232, 53, 63, 240, 114, 103, 183, 99, 60, 196, 192, 72, 221, 161, 224, 133,
+            170, 218, 55, 55, 144, 214, 198, 233, 61, 253, 119, 110, 144, 211, 93, 3, 236, 47, 150,
+        ],
+    ))
+} else {
+    None
+};
+
+/// The chain's total work at its last block when the release is made (`End::total`; `wallet checkpoint` prints it),
+/// below which a wallet believes no chain: not the work at `CHECKPOINT`, which a forged chain branching after it
+/// shares for nothing. 0 for a chain no release has seen, and again after a reset. Provisional.
+pub const WORK: u128 = if cfg!(feature = "public-test-network") { 371_938_498 } else { 0 };
 
 /// Bytes of a header on the wire with nothing in `aux`.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8 + 2;
@@ -400,8 +428,8 @@ pub fn meets(work: &[u8; 32], difficulty: u64) -> bool {
 /// and from `anchor` with `HALF_LIFE` after it. The anchor's difficulty times two to the power of how far the parent
 /// is behind the schedule of a block a `TARGET` from the anchor, in half-lives, then halved for every half-life this
 /// block's time is past `WAIT` after the parent. A function of these numbers alone, worked from the anchor each time:
-/// per-block ASERT from the parent truncated at each step and stuck at 16 or below after a stall (audit 2026-12-12,
-/// #61). The fall within a wait is undone by the next block, whose parent's time counts in full.
+/// per-block ASERT from the parent truncated at each step and stuck at 16 or below after a stall. The
+/// fall within a wait is undone by the next block, whose parent's time counts in full.
 #[must_use]
 pub fn difficulty(genesis: u64, anchor: (u64, u64), height: u64, recent: &[u64], time: u64) -> u64 {
     let Some(parent) = height.checked_sub(1) else { return START };
@@ -409,7 +437,7 @@ pub fn difficulty(genesis: u64, anchor: (u64, u64), height: u64, recent: &[u64],
     let (from, (at, d), half_life) =
         if height > ANCHOR { (ANCHOR, anchor, HALF_LIFE) } else { (0, (genesis, START), RAMP) };
     // Block `ANCHOR`, which every later block is reckoned from, is reckoned from the median of the last times, a
-    // block (n - 1) / 2 back on the schedule: one time set ahead would anchor the chain low for good (audit #77).
+    // block (n - 1) / 2 back on the schedule: one time set ahead would anchor the chain low for good.
     let (back, then) = if height == ANCHOR {
         ((recent.len().min(MEDIAN_OF) as u64).saturating_sub(1) / 2, median(recent))
     } else {
@@ -473,9 +501,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss)] // compared in floating point, every number far below 2^52
+    #[expect(clippy::cast_precision_loss, reason = "compared in floating point, every number far below 2^52")]
     fn a_new_chain_comes_to_its_miners_pace_by_the_anchor_and_keeps_its_schedule_from_it() {
-        // Audit 2026-12-12, #70: anchored at the first block, the chain ran 18 half-lives ahead at a thousand hashes
+        // Anchored at the first block, the chain ran 18 half-lives ahead at a thousand hashes
         // a second and about 40 at Monero's rate, for good.
         for rate in [1_000, 5_000_000_000] {
             let mut chain = vec![(1_000_000, START)];
@@ -495,9 +523,9 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss)] // compared in floating point, every number far below 2^52
+    #[expect(clippy::cast_precision_loss, reason = "compared in floating point, every number far below 2^52")]
     fn after_a_stall_it_comes_back_to_the_pace_in_the_blocks_the_stall_lost() {
-        // Audit 2026-12-12, #61: per-block ASERT stuck at 16 or below after a stall, and 1,000 hashes a second
+        // Per-block ASERT stuck at 16 or below after a stall, and 1,000 hashes a second
         // made 200,000 blocks in 9 hours. From the anchor no rounding compounds.
         let (mut chain, rate) = (vec![(1_000_000, START)], 1_000);
         mine(&mut chain, rate, 3_000);
@@ -522,7 +550,7 @@ mod tests {
     }
 
     #[test]
-    #[allow(clippy::cast_precision_loss)] // compared in floating point, every number far below 2^52
+    #[expect(clippy::cast_precision_loss, reason = "compared in floating point, every number far below 2^52")]
     fn it_falls_within_a_wait_and_a_time_set_wrong_moves_only_the_next_block() {
         let half = i64::try_from(HALF_LIFE).unwrap();
         for x in [-40 * half, -half, -1, 0, 1, 7, half / 3, 5 * half] {
@@ -551,7 +579,7 @@ mod tests {
         // Before the anchor, the same from the first block with the short half-life.
         let early = difficulty(1_000, (0, 0), ANCHOR, &[1_000 + (ANCHOR - 1) * TARGET - 5 * RAMP], 0);
         assert!(early.abs_diff(32 * START) <= 1, "{early}");
-        // Audit #77: block `ANCHOR` is reckoned from the median of the last times, so one stamped ten targets ahead
+        // Block `ANCHOR` is reckoned from the median of the last times, so one stamped ten targets ahead
         // moves it not at all, where alone it made the anchor 29% easier for good.
         let on_time: Vec<u64> = (ANCHOR - 11..ANCHOR).map(|h| 1_000 + h * TARGET).collect();
         let mut ahead = on_time.clone();
@@ -571,7 +599,12 @@ mod tests {
     /// What a miner of `times` the steady miners' hash rate gains in blocks a hash by mining only while the
     /// difficulty is below `on` of the steady one and until it passes `off`, against the miners always there:
     /// the mean over `seeds` runs of `blocks` blocks, each found after an exponential draw of hashes.
-    #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    #[expect(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "a simulation's counts, far below 2^52"
+    )]
     fn hopper_gain(times: f64, (on, off): (f64, f64), seeds: u64, blocks: u64) -> f64 {
         let rate = 1_000.0;
         let steady = rate * TARGET as f64;

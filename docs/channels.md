@@ -36,7 +36,7 @@ where there are 20). Ordinary wallets see no difference. Now anyone given the tw
 can check a tag without being able to spend from it.
 
 Not used: a second signature in the circuit (about 315 more permutations in every proof, to keep channels hidden),
-threshold ML-DSA (unreviewed, see `review.md`), and a new kind of transparent output (public amounts).
+threshold ML-DSA (unreviewed), and a new kind of transparent output (public amounts).
 
 ## One channel: Alice pays Bob, many times
 
@@ -281,7 +281,7 @@ the only one who can close, and each word it took is worth at least the one befo
 A close with holds costs the floor and an 80th of all it holds. The floor comes from the payer's rest; each
 hold's 80th comes from that hold's own output (`Held::put`), so whoever takes the hold, by claim or back, pays
 it: paid from the rest, it let a receiver that mines close with holds and keep a part of them from the payer
-(audit 2026-12-12, #12). Each hold is claimed or taken back by the
+. Each hold is claimed or taken back by the
 output the close gave it, which the claimer reads from the chain, so nobody has to remember which word a
 close was made from. The relay keeps, for each channel it pays in, the holds of its earlier words that ran
 out, and takes one back if a close ever puts it on the chain.

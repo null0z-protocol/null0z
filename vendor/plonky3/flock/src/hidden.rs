@@ -462,8 +462,12 @@ pub fn prove(
         config.pow_bits,
         challenger,
     );
-    let (_, mut running, mut weights) =
-        zerocheck::verify_masked(batch, &zerocheck, config.pow_bits, &mut replay)?;
+    let replayed = zerocheck::verify_masked(batch, &zerocheck, config.pow_bits, &mut replay);
+    if replayed.is_err() {
+        p3_util::wipe(&mut m);
+        p3_util::wipe(&mut values);
+    }
+    let (_, mut running, mut weights) = replayed?;
 
     // The linear check with its masks added; what they leave is sent, and joins the zerocheck's remainder
     // under a draw made once both are fixed.

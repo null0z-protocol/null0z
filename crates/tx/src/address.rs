@@ -108,18 +108,6 @@ pub fn fives(bytes: &[u8]) -> Vec<u8> {
     groups
 }
 
-/// A segwit address of another chain (BIP 173 for version 0, BIP 350 after): its prefix, witness version and
-/// program, if it is one. A swap's coins on Bitcoin or Litecoin are paid out to it.
-#[must_use]
-pub fn segwit_parse(text: &str) -> Option<(String, u8, Vec<u8>)> {
-    let (prefix, groups) = unbech32(text, BECH32, 90).or_else(|| unbech32(text, BECH32M, 90))?;
-    let (version, data) = groups.split_first()?;
-    let program = eights(data)?;
-    let constant = if *version == 0 { BECH32 } else { BECH32M };
-    let fits = (2..=40).contains(&program.len()) && (*version != 0 || matches!(program.len(), 20 | 32));
-    (*version <= 16 && fits && unbech32(text, constant, 90).is_some()).then_some((prefix, *version, program))
-}
-
 /// The bytes of `groups`, if what is left over is under a byte and zeros.
 fn eights(groups: &[u8]) -> Option<Vec<u8>> {
     let (mut bytes, mut acc, mut bits) = (Vec::new(), 0u32, 0);
@@ -182,29 +170,6 @@ mod tests {
         }
         assert!(unbech32("qyrz8wqd2c9m", BECH32M, 90).is_none(), "no separator");
         assert!(unbech32("au1s5cgom", BECH32M, 90).is_none(), "a character outside the set");
-    }
-
-    /// BIP 173's and BIP 350's addresses: a witness program of each version, and a checksum of the wrong kind.
-    #[test]
-    fn another_chains_segwit_address_is_read_as_bip_173_and_350_have_it() {
-        let read = |text| segwit_parse(text).map(|(prefix, version, program)| (prefix, version, hex(&program)));
-        let v0 = read("BC1QW508D6QEJXTDG4Y5R3ZARVARY0C5XW7KV8F3T4");
-        assert_eq!(v0, Some(("bc".into(), 0, "751e76e8199196d454941c45d1b3a323f1433bd6".into())));
-        let p2wsh = read("bc1qrp33g0q5c5txsp9arysrx4k6zdkfs4nce4xj0gdcccefvpysxf3qccfmv3").unwrap();
-        assert_eq!((p2wsh.1, p2wsh.2.len()), (0, 64));
-        let v1 = read("bc1p0xlxvlhemja6c4dqv22uapctqupfhlxm9h8z3k2e72q4k9hcz7vqzk5jj0");
-        assert_eq!(
-            v1,
-            Some(("bc".into(), 1, "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798".into()))
-        );
-        let program = fives(&[7; 32]);
-        let wrong = bech32("bc", &[&[1][..], &program].concat(), BECH32);
-        assert_eq!(read(&wrong), None, "version 1 under BIP 173's checksum");
-        assert_eq!(read("bc1qw508d6qejxtdg4y5r3zarvary0c5xw7kv8f3t5"), None, "a typo");
-    }
-
-    fn hex(bytes: &[u8]) -> String {
-        bytes.iter().fold(String::new(), |text, byte| text + &format!("{byte:02x}"))
     }
 
     #[test]

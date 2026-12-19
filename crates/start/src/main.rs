@@ -139,7 +139,7 @@ impl Home {
     }
 
     /// The node the wallet reads the chain from: this program's, or else the first in `peers`. A node named with
-    /// its name, `<address>=<name>`, must show it is that node (audit #56).
+    /// its name, `<address>=<name>`, must show it is that node.
     fn node_at(&self) -> io::Result<String> {
         if self.node.is_some() {
             return Ok(format!("127.0.0.1:{}", self.port));
@@ -236,7 +236,7 @@ impl Home {
             Some(passphrase) => format!("{passphrase}\n{text}"),
             None => return,
         };
-        // The node first: with none yet, the flag stays down and the next turn tries again (audit #114).
+        // The node first: with none yet, the flag stays down and the next turn tries again.
         let Ok(node_at) = self.node_at() else { return };
         if MOVING.swap(true, Relaxed) {
             return;
@@ -563,7 +563,7 @@ fn sealed(text: &str) -> bool {
 }
 
 /// Writes `text` to `file` by way of a second file and a rename, so a crash leaves the old file or the new whole
-/// (audit #60), readable by its owner alone where the system has such permissions (audit #58).
+///, readable by its owner alone where the system has such permissions.
 fn write_private(file: &Path, text: &str) -> io::Result<()> {
     let beside = file.with_extension("new");
     let mut options = fs::OpenOptions::new();
@@ -577,13 +577,48 @@ fn write_private(file: &Path, text: &str) -> io::Result<()> {
 }
 
 /// Makes the directory `data` if it is not there, readable by its owner alone where the system has such
-/// permissions (audit #58): it holds the words and the node's identity.
+/// permissions: it holds the words and the node's identity.
 fn made_private(data: &Path) -> io::Result<()> {
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.create(data)
+    builder.create(data)?;
+    #[cfg(windows)]
+    owned(data)?;
+    Ok(())
+}
+
+/// On Windows a folder outside the user's profile, as one under `C:\` is, takes its parent's permissions, which let
+/// every account on the computer change what is in it: such a folder is made the user's own, with the system and
+/// the administrators, each named by SID so no other account of the same name and no language's names come in. One
+/// in the profile is the user's already, and a drive's root is left as it is.
+#[cfg(windows)]
+fn owned(data: &Path) -> io::Result<()> {
+    let full = fs::canonicalize(data)?;
+    let home = std::env::var_os("USERPROFILE").and_then(|home| fs::canonicalize(home).ok());
+    if home.is_some_and(|home| full.starts_with(home)) || full.parent().is_none() {
+        return Ok(());
+    }
+    // The system's own programs, by their place: not ones of the same name beside this program or on the path.
+    let system = PathBuf::from(std::env::var_os("SystemRoot").ok_or(io::ErrorKind::NotFound)?).join("System32");
+    let who = Command::new(system.join("whoami.exe")).args(["/user", "/fo", "csv", "/nh"]).output()?.stdout;
+    let who = String::from_utf8_lossy(&who);
+    let sid = who.trim().rsplit(',').next().unwrap_or_default().trim_matches('\u{22}');
+    if !sid.starts_with("S-1-") {
+        return Ok(());
+    }
+    let grant = [format!("*{sid}:(OI)(CI)F"), "*S-1-5-18:(OI)(CI)F".into(), "*S-1-5-32-544:(OI)(CI)F".into()];
+    // Its result is not judged: on a drive that keeps permissions the folder's owner may always set them,
+    // and on one that keeps none (FAT, exFAT, some shares) it fails with nothing to be done.
+    Command::new(system.join("icacls.exe"))
+        .arg(data)
+        .args(["/inheritance:r", "/grant:r"])
+        .args(grant)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(drop)
 }
 
 /// What the wallet program prints for these arguments, given `input` to read if it needs the words.
@@ -687,6 +722,22 @@ fn logo(under: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A folder outside the profile, as the build's own is on a computer that builds outside it, is left to its
+    /// user, the system and the administrators.
+    #[cfg(windows)]
+    #[test]
+    fn a_folder_outside_the_profile_is_made_the_user_s_own() {
+        let data = current_exe().unwrap().with_file_name(format!("private-{}", std::process::id()));
+        let home = fs::canonicalize(std::env::var_os("USERPROFILE").unwrap()).unwrap();
+        made_private(&data).unwrap();
+        let listed = Command::new("icacls").arg(&data).output().unwrap().stdout;
+        let listed = String::from_utf8_lossy(&listed);
+        if !fs::canonicalize(&data).unwrap().starts_with(home) {
+            assert!(!listed.contains("S-1-5-11") && !listed.contains("Authenticated") && !listed.contains("(I)"));
+        }
+        fs::remove_dir_all(data).unwrap();
+    }
 
     /// An address made before a change to how addresses are made is replaced by the wallet's own, and kept.
     #[test]

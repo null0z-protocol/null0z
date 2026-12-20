@@ -123,7 +123,7 @@ fn kind(with: LockHash) -> char {
 /// writes it to `secret` if one does: what the other side of a swap learns once its counterpart has claimed here.
 fn watch(node: &str, lock: &str, secret: &str) -> io::Result<()> {
     let (hash, with) = self::lock(lock)?;
-    let (ledger, ..) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
+    let (ledger, ..) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, (node, false), randomx::work())?;
     match ledger.shown.iter().find(|shown| note::locked_by(with, shown) == hash) {
         Some(shown) => {
             std::fs::write(secret, wallet::lock_text('s', shown))?;

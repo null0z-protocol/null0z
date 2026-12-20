@@ -36,8 +36,8 @@ const KEPT: usize = 64 + 4 + 64 + 8;
 pub struct Locks {
     /// The words held on each payment. A word may name several, and is held once.
     held: HashMap<Payment, Vec<Arc<Lock>>>,
-    /// The payments whose coins left the chain while they were locked, with the height: their own outputs may be
-    /// signed for at once, for `DEEP` blocks.
+    /// The payments whose coins left the chain while they were locked, or that were locked by words that came after
+    /// their block, with the height: their own outputs may be signed for at once, for `DEEP` blocks.
     passed: VecDeque<(Digest, u64)>,
     /// The transactions of the last blocks, by the block's ID: what they made is not yet deep.
     young: Vec<(Digest, Vec<Digest>)>,
@@ -151,7 +151,30 @@ impl Locks {
                 new.push((payment.clone(), enough(by, bonded)));
             }
         }
+        // One mined before its words were enough is locked all the same: no relay that signed it signs a rival.
+        for (payment, locked) in &new {
+            if *locked && self.mined(&payment.0) {
+                self.held.remove(payment);
+                self.passed.push_back((payment.0, word.height));
+            }
+        }
         new
+    }
+
+    /// Whether the transaction `tx` is in one of the newest blocks [`Locks::ages`] was told of.
+    #[must_use]
+    pub fn mined(&self, tx: &Digest) -> bool {
+        self.young.iter().any(|(_, txs)| txs.contains(tx))
+    }
+
+    /// Takes `last`, the IDs of the `DEEP - 1` newest blocks; `txs` gives a block's transactions.
+    pub fn ages(&mut self, last: &[Digest], txs: impl Fn(&Digest) -> Vec<Digest>) {
+        self.young.retain(|(id, _)| last.contains(id));
+        for id in last {
+            if self.young.iter().all(|(known, _)| known != id) {
+                self.young.push((*id, txs(id)));
+            }
+        }
     }
 
     /// The locked payment that spends one of `coins`, if there is one.
@@ -177,32 +200,28 @@ impl Locks {
     }
 
     /// Forgets, at the new `height`, the payments of which a coin is no longer `unspent`, for one is mined, and the
-    /// words that have ended.
+    /// words that have ended. One mined before it was locked is kept while its block is among the newest, so words that
+    /// come after it still may lock it ([`Locks::add`]). [`Locks::ages`] is told of the blocks first.
     pub fn settle(&mut self, height: u64, bonded: &[([u8; 32], u64)], unspent: impl Fn(&Coin) -> bool) {
-        let passed = &mut self.passed;
+        let (passed, young) = (&mut self.passed, &self.young);
         self.held.retain(|(tx, coins), by| {
             by.retain(|word| word.holds(height));
-            let waits = coins.iter().all(&unspent);
-            if !waits && enough(by, bonded) {
+            let (waits, locked) = (coins.iter().all(&unspent), enough(by, bonded));
+            if !waits && locked {
                 passed.push_back((*tx, height));
             }
-            waits && !by.is_empty()
+            let late = !waits && !locked && young.iter().any(|(_, txs)| txs.contains(tx));
+            (waits || late) && !by.is_empty()
         });
         passed.retain(|(_, at)| at + DEEP > height);
     }
 
-    /// Whether a relay may sign a payment of `coins` while `last` are the IDs of the `DEEP - 1` newest blocks: every
-    /// coin is deeper than they are, or comes from a payment that was locked. `txs` gives a block's transactions.
-    pub fn deep(&mut self, coins: &[Coin], last: &[Digest], txs: impl Fn(&Digest) -> Vec<Digest>) -> bool {
-        self.young.retain(|(id, _)| last.contains(id));
-        for id in last {
-            if self.young.iter().all(|(known, _)| known != id) {
-                self.young.push((*id, txs(id)));
-            }
-        }
-        let young = |tx: &Digest| self.young.iter().any(|(_, txs)| txs.contains(tx));
+    /// Whether a relay may sign a payment of `coins` while the newest blocks are those [`Locks::ages`] was last told
+    /// of: every coin is deeper than they are, or comes from a payment that was locked.
+    #[must_use]
+    pub fn deep(&self, coins: &[Coin]) -> bool {
         let passed = |tx: &Digest| self.passed.iter().any(|(locked, _)| locked == tx);
-        coins.iter().all(|(tx, _)| !young(tx) || passed(tx))
+        coins.iter().all(|(tx, _)| !self.mined(tx) || passed(tx))
     }
 
     /// Whether this relay signed nothing in the last `APART`.
@@ -345,17 +364,21 @@ mod tests {
         for relay in 1..=3 {
             locks.add(&word(relay, 5, &[payment(1, &[7])]), &BONDED, |_| true);
         }
-        locks.add(&word(1, 5, &[payment(2, &[8])]), &BONDED, |_| true);
-        let last = [[50; 64]];
-        let made = |_: &Digest| vec![[1; 64], [2; 64]];
-        assert!(!locks.deep(&[([1; 64], 0)], &last, made), "in the newest block, and not yet known to be locked");
+        locks.add(&word(1, 5, &[payment(2, &[8]), payment(3, &[9])]), &BONDED, |_| true);
+        locks.ages(&[[50; 64]], |_| vec![[1; 64], [2; 64], [3; 64]]);
+        assert!(!locks.deep(&[([1; 64], 0)]), "in the newest block, and not yet known to be locked");
         locks.settle(10, &BONDED, |_| false);
-        assert!(locks.held.is_empty());
-        assert!(locks.deep(&[([1; 64], 0), ([9; 64], 0)], &last, made));
-        assert!(!locks.deep(&[([2; 64], 0)], &last, made), "one relay of four is no lock");
-        assert!(locks.deep(&[([2; 64], 0)], &[[51; 64]], |_| vec![]), "its block is deep now");
-        locks.settle(10 + DEEP, &BONDED, |_| false);
-        assert!(locks.passed.is_empty());
+        assert!(locks.deep(&[([1; 64], 0), ([9; 64], 0)]));
+        assert!(!locks.deep(&[([2; 64], 0)]), "one relay of four is no lock");
+        assert_eq!(locks.held.len(), 2, "the locked one forgotten, the others kept while their block is new");
+        // Two more relays' words on one come after its block: it is locked all the same, and held no longer.
+        for relay in 2..=3 {
+            locks.add(&word(relay, 10, &[payment(2, &[8])]), &BONDED, |_| true);
+        }
+        assert!(locks.deep(&[([2; 64], 0)]) && !locks.deep(&[([3; 64], 0)]) && locks.held.len() == 1);
+        locks.ages(&[[51; 64]], |_| vec![]);
+        locks.settle(11, &BONDED, |_| false);
+        assert!(locks.deep(&[([3; 64], 0)]) && locks.held.is_empty(), "its block is deep now");
     }
 
     #[test]

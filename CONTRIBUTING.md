@@ -75,7 +75,7 @@ the public test network. Say so in the pull request.
 ## Pull requests
 
 Open them against `main`. The published history is a rewrite of the development branch, so the maintainer,
-L. E., applies the change there rather than merging on GitHub. Your name is kept in the commit message as
+Julian Mercer, applies the change there rather than merging on GitHub. Your name is kept in the commit message as
 `Contributed-by: <name>`. Keep a pull request to one change, with the tests that show it.
 
 ## Reporting a security problem

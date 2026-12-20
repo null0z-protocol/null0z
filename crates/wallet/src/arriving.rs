@@ -51,6 +51,12 @@ impl Words {
         if !registered || !word.holds(height) || !self.keys.get(&word.relay).is_some_and(|key| signed(key)) {
             return vec![];
         }
+        #[cfg(feature = "ask-times")]
+        for (tx, _) in &word.payments {
+            let [relay, tx] =
+                [&word.relay[..], &tx[..]].map(|bytes| bytes.first_chunk().map_or(0, |b| u32::from_be_bytes(*b)));
+            eprintln!("ASKTIMES word {:.3} {relay:08x} {} {tx:08x}", crate::unix(), word.height);
+        }
         let word = Arc::new(word);
         let mut ask = vec![];
         for payment in &word.payments {

@@ -46,7 +46,7 @@ const NODE: usize = coinbase::wrong::PLACE;
 /// The version of what nodes say to each other and of the rules they hold blocks to, said with `Am`. It goes up
 /// with every change an older node would not understand. A node keeps a link to a peer that runs `OLDEST` or
 /// later, speaking to each in the forms that peer knows, and a change takes effect at a height set ahead, so that
-/// updating one node splits nothing (spec: "Network", versions). Builds from before said none: protocol 0. 2: a
+/// updating one node splits nothing (spec: "Network", versions). 2: a
 /// merged block's RandomX key must be one Monero's schedule allows, from `chain::KEYS_FROM`. 3: links padded
 /// (`link::Seal::pad`) and quiet ones covered, toward peers from `PADS` on. 4: difficulty by ASERT, falling
 /// within a long wait, and block times at most two targets ahead. 5: packets that ask
@@ -517,7 +517,7 @@ impl Message {
             22 => {
                 let (key, rest) = body.split_first_chunk()?;
                 let (signature, rest) = rest.split_first_chunk()?;
-                let protocol = if rest.is_empty() { 0 } else { u32::from_le_bytes(rest.try_into().ok()?) };
+                let protocol = u32::from_le_bytes(rest.try_into().ok()?);
                 Message::Am(Box::new(*key), Box::new(*signature), protocol)
             }
             23 => Message::Relay(Box::new(Notice::decode(body)?)),
@@ -1195,11 +1195,10 @@ mod tests {
     }
 
     #[test]
-    fn a_node_says_its_protocol_and_one_from_before_says_none() {
+    fn a_node_says_its_protocol() {
         let am = Message::Am(Box::new([3; AM_KEY]), Box::new([4; AM_SIGNATURE]), 7).encode();
         assert!(matches!(Message::decode(&am), Some(Message::Am(_, _, 7))));
-        let before = &am[..am.len() - 4];
-        assert!(matches!(Message::decode(before), Some(Message::Am(_, _, 0))), "a build from before is protocol 0");
+        assert!(Message::decode(&am[..am.len() - 4]).is_none(), "nor is one that says none");
         assert!(Message::decode(&am[..am.len() - 1]).is_none());
         assert!(Message::decode(&[&am[..], &[0]].concat()).is_none());
     }

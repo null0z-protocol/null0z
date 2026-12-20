@@ -388,9 +388,10 @@ wallet --tor 127.0.0.1:9050 balance my.store abcdefgh.onion:18444 < my.words
   makes then goes by the proxy. A peer or node may be named by an onion address or an ordinary one; the name
   is handed to Tor, never looked up on your machine. If the proxy is not running the link fails: nothing is
   sent outside Tor.
-- A payment goes by three relays registered on the chain, drawn by the wallet. With fewer than three the wallet
-  sends nothing and says why. `wallet --direct <command>` sends the transaction to the node as it is instead,
-  which tells the node it came from your address.
+- A payment goes by three relays registered on the chain, drawn by the wallet, and so does the reading of the
+  chain it is made from, unless the node is on your computer. With fewer than three the wallet sends nothing and
+  says why; a reading such as `balance` finds the relays first. `wallet --direct <command>` reads from and sends
+  to the node as it is instead, which tells the node the payment came from your address.
 - A node has a name, 64 hex digits it prints when it starts and keeps for good (the file `identity` in its
   directory holds the secret behind it: keep it private). To be sure your node talks to one node and no
   other, name that peer with its name after its address: `192.168.1.20:18444=5c06...a93a`. The link ends at
@@ -431,10 +432,10 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet sent <store> <node>` | Each payment sent, and whether it is mined |
 | `wallet pay <store> <node> <address file> <amount> [memo]` | A private payment; proving takes about 6 seconds |
 | `wallet pay <store> <node> <list file>` | Pays up to 15 people in one payment, with one proof: the list has a line for each, `<address file> <amount> [memo]` |
-| `wallet public-address <index>` | A transparent address, for coins held in the open: 88 characters, `nlz1q…` (`tnlz1q…` on the public test network), the form an exchange asks for |
+| `wallet public-address <index>` | A transparent address, for coins held in the open: 88 characters, `nlz1q…` (`tnlz1q…` on the public test network), the form an exchange asks for. The wallet reads addresses 0 to 3, and `address`, `public-address` and `unified-address` refuse any other index |
 | `wallet unified-address <index>` | Address `index`'s transparent and shielded receivers in one Bech32m text, about 2,800 characters (`nlzu1…`, `tnlzu1…` on the public test network): `pay` takes it and pays the shielded receiver; an exchange may read the transparent one alone (provisional) |
 | `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open. The pool hides which note paid, not the amount: one shielded and the same amount unshielded soon after are as good as one payment between the two addresses, so let time pass and amounts differ |
-| `wallet pay-public <store> <node> <address file> <amount>` | Pays a transparent address from the public coins, in the open. It spends every coin of an address together, less those worth less than their fee, from the address that pays with the fewest coins, and the change goes to an address never used. If no one address holds enough it takes several, which shows them as one holder's |
+| `wallet pay-public <store> <node> <address file> <amount>` | Pays a transparent address from the public coins, in the open. It spends the fewest coins of one address it needs, the largest first and none worth less than its fee, from the address that pays with the fewest, and the change goes to an address never used; the rest of that address's coins are left for the next payment, so an address holding several pays several times a block. If no one address holds enough it takes several, which shows them as one holder's |
 | `wallet fee <store> <node> pay <address file> <amount> [memo]` (or `unshield ...`) | Prints the fee that payment would pay, with its coins chosen as for the payment; proves, sends and keeps nothing. Too little to pay is said the same way |
 | `wallet move <store> <node> [now]` | What `start` runs in the background: moves the one note due from a pool before the newest, each at a block drawn for it; `now` moves every such note at once. A run that moves nothing pays the matured mining rewards, up to 16, to the wallet itself in common values while their pool is the newest, each after a wait drawn for it, so a reward never moves later as the block's payout to the unit; the fee is a 16-input payment's, 8,000 units |
 | `wallet shield <store> <node> [address index [amount]]` | Moves the public coins of one address, that one or the one that holds most, into a private note; run it again for the next address once it is mined, so no transaction links two addresses. With an amount (not `all`, the default) it moves that much, and the rest comes back in the open, to an address never used |

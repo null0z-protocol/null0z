@@ -4,8 +4,8 @@
 //! input as for every command that spends. The wallet follows the node every `EVERY`, and again before it pays.
 //!
 //! `getnewaddress` (the next transparent address, the wallet's from then on), `getbalance [* [minconf]]`,
-//! `getreceivedbyaddress <address> [minconf]`, `sendtoaddress <address> <amount>` (transparent coins, every
-//! one of an address together, to a transparent or unified address; the change to an address never used),
+//! `getreceivedbyaddress <address> [minconf]`, `sendtoaddress <address> <amount>` (transparent coins, the
+//! fewest of an address it needs, to a transparent or unified address; the change to an address never used),
 //! `gettransaction <txid>` and `listtransactions [* [count [skip]]]`. Amounts are in NLZ; a block's hash is the
 //! node's `getblockhash` of its `blockheight`. Provisional.
 
@@ -101,7 +101,7 @@ impl<'a> Wallet<'a> {
     /// The wallet with every address it gave out, its payments, and the chain as the node has it now.
     fn open(seed: &'a Seed, store: &'a Path, node: &'a str) -> io::Result<Wallet<'a>> {
         let reader = Reader::new(seed, store);
-        let (view, ..) = crate::whole(seed, &reader, store, node)?;
+        let (view, ..) = crate::whole(seed, &reader, store, node, false)?;
         let mut addrs = view.t_addrs.clone();
         let given = std::fs::read_to_string(beside(store, "issued")).map_or(Ok(0), |text| text.trim().parse());
         let given: usize = given.map_err(|_| Error::other("the file of addresses given out is not a count"))?;
@@ -130,8 +130,8 @@ impl<'a> Wallet<'a> {
     fn follow(&self) -> io::Result<()> {
         let _one = lock(&self.following);
         let addrs = lock(&self.addrs).clone();
-        let (view, mut node, _) = chain(&self.reader, self.store, self.node, &addrs)?;
-        let again = crate::again(&self.reader.key, self.store, &view, &mut node);
+        let (view, mut node, _) = chain(&self.reader, self.store, self.node, &addrs, false)?;
+        let again = crate::again(&self.reader.key, self.store, &view, (&mut node, self.node));
         *lock(&self.view) = view;
         again
     }
@@ -215,7 +215,7 @@ impl<'a> Wallet<'a> {
         let failed = |e: io::Error| (-4, e.to_string());
         let _one = lock(&self.following);
         let addrs = lock(&self.addrs).clone();
-        let (view, mut node, saved) = chain(&self.reader, self.store, self.node, &addrs).map_err(failed)?;
+        let (view, mut node, saved) = chain(&self.reader, self.store, self.node, &addrs, true).map_err(failed)?;
         let (scale, height) = (view.scale(), view.end.height);
         *lock(&self.view) = view;
         let chosen = wallet::gather(&self.spendable(1), amount, height, scale);
@@ -238,7 +238,7 @@ impl<'a> Wallet<'a> {
         self.written().map_err(failed)?;
         let sending = wallet::Sent::of(&tx, height);
         let watched = (saved, addrs, lock(&self.view).bond_addrs.clone());
-        let nonce = mempool::stamp(&tx);
+        let nonce = crate::stamp(&tx);
         let gone = crate::handed(&self.reader, self.store, watched, (&mut node, tx, nonce, lot), height, vec![]);
         if gone.as_ref().is_err_and(|e| e.to_string().starts_with("relays:")) {
             lock(&self.sent).retain(|sent| sent.tx != id);

@@ -1168,11 +1168,10 @@ point). Provisional. What can be traced depends on where the fault was:
 ## Network
 
 - Versions (2026-12-11, after the public test network split when one node was updated and another was not).
-  Every node says the protocol it runs in its first message on a link (`Am`, after the signature; `peer::PROTOCOL`,
-  1 now; a build from before says none, which is protocol 0). The protocol counts every change to what nodes say
+  Every node says the protocol it runs in its first message on a link (`Am`, after the signature; `peer::PROTOCOL`). The protocol counts every change to what nodes say
   or to the rules blocks are held to that an older node would not follow. A node keeps a link to a peer that runs
   `peer::OLDEST` or later and speaks to each peer in the forms it knows; it ends the link to an older one. Either
-  way both ends say it once in their logs, plainly ("peer X runs protocol 0, this node runs 1: that node must be
+  way both ends say it once in their logs, plainly ("peer X runs protocol 17, this node runs 18: that node must be
   updated"), and a node that has met a newer one shows "out of date: update" on its status line until it is
   updated. A change to the rules takes effect at a height set ahead of the release (about an hour of blocks on the
   public test network), with `OLDEST` kept at the protocol before until then, so updating one node splits nothing
@@ -1666,7 +1665,10 @@ point). Provisional. What can be traced depends on where the fault was:
     payments, under a context of its own. The coins are in it so that two words of one relay for one coin show
     themselves, without the payments. A node compares them with the payment it holds and drops a word that names others.
   - What a relay signs: a payment in its mempool, its proof or signatures checked, each coin six blocks deep or made
-    by a payment that was itself locked, so that no coin leaves the chain with its block. Only spends of ordinary and
+    by a payment that was itself locked, so that no coin leaves the chain with its block. A payment mined before its
+    words were enough is still held while its block is among the five newest, and words that come for it then are
+    taken and passed on as before: once they are enough it counts as locked, so a relay that heard of them late does
+    not refuse what the payment made until it is six blocks deep. Only spends of ordinary and
     k-of-n addresses, whose validity cannot run out: not a swap's lock or a shared address, nor a transaction that
     spends notes or registers a relay. Of those that wait it signs the best paying that fit two blocks, which bounds
     what a flood of cheap payments costs. All it has seen since its last word goes in one, at most one a second.

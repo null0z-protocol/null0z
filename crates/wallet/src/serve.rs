@@ -77,12 +77,13 @@
 //!   last address `new-address` gave out, 0 while only the wallet's own is.
 //! - `fee {"for":"send","to","amount"}` or `{"for":"move","direction","amount"}` → `{"fee"}`.
 //! - `send {"passphrase","to","amount","memo"[,"direct"]}`, `to` a private, unified or public address; with
-//!   `"from":"public"` the public coins pay a public `to` in the open, largest first, the change back to the
-//!   largest's address (`wallet pay-public`), and `fee` takes `from` as `send` does; and
+//!   `"from":"public"` the public coins pay a public `to` in the open, the fewest of one address's coins it needs,
+//!   from the address that pays with the fewest, the change to an address never used (`wallet pay-public`), and `fee`
+//!   takes `from` as `send` does; and
 //!   `move {"passphrase","direction":"shield"|"unshield","amount"[,"direct"]}` → `{"txid"}`. Each says what it
 //!   waits for as it begins, `{"id":n,"event":"reading"|"chain"|"proving"|"sending"}`: the reading under way, the
 //!   chain's last blocks, the proof, the relays. A payment spends the newest pool's notes, or else the pool before's, one pool a payment and its change
-//!   kept there, and never moves a note first. `"direct":true` sends it
+//!   kept there, and never moves a note first. `"direct":true` reads for it from and sends it
 //!   to the node as it is when three relays cannot be drawn; without it that is the error `relays`.
 //! - `move {"passphrase","direction":"pools"[,"now":true]}` → `{}`: the mover's step, as `wallet move` takes it, the
 //!   first note `moves` counts moved, one transaction an unlock, a later call doing nothing (spec: "The pool
@@ -668,7 +669,7 @@ impl Service<'_> {
             kept
         } else {
             eprintln!("reading the chain");
-            chain(&reader, self.store, &nodes, &[]).map_err(|e| wrong("node", &e.to_string()))?
+            chain(&reader, self.store, &nodes, &[], !direct).map_err(|e| unreached(&e))?
         };
         followed.1.direct |= direct;
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
@@ -776,7 +777,7 @@ impl Service<'_> {
         let reader = held(&self.open).as_ref().map(|open| Arc::clone(&open.reader));
         let reader = reader.ok_or_else(|| wrong("locked", "the wallet is locked"))?;
         let nodes = held(&self.node).clone();
-        let followed = chain(&reader, self.store, &nodes, &[]).map_err(|e| wrong("node", &e.to_string()))?;
+        let followed = chain(&reader, self.store, &nodes, &[], true).map_err(|e| unreached(&e))?;
         // Never a run of moves, which would show the notes are one wallet's: an app that asks again at once, the
         // count of notes due having fallen, gets no other.
         let any = !followed.0.due().is_empty();
@@ -872,7 +873,7 @@ impl Service<'_> {
                 // A reading from the store on saves as it goes.
                 let followed = {
                     let _write = held(&self.writing);
-                    chain(&reader, self.store, &nodes, &[])
+                    chain(&reader, self.store, &nodes, &[], false)
                 };
                 read.store(true, Ordering::Relaxed);
                 followed
@@ -906,8 +907,8 @@ impl Service<'_> {
         let shown = held(&self.open).as_ref().and_then(|open| open.view.as_ref().map(|shown| shown.end.id));
         if shown != Some(view.end.id) {
             let last = random::<12>().map(|nonce| wallet::store(&reader.key, &view.encode(), *nonce));
-            if let Err(e) = last.and_then(|last| crate::replace(self.store, &self.store.with_extension("last"), &last))
-            {
+            let at = self.store.with_extension("last");
+            if let Err(e) = last.and_then(|last| crate::alone(self.store, || crate::replace(self.store, &at, &last))) {
                 eprintln!("{e}");
             }
         }
@@ -939,7 +940,8 @@ impl Service<'_> {
         // A payment sent again goes by the relays, also after one sent directly: that choice was for the one payment,
         // and one that went by relays, handed to the node as it is, would show whose it was. A refusal
         // here is no sign of the node.
-        if let Err(e) = again(&reader.key, self.store, view, node) {
+        let nodes = held(&self.node).clone();
+        if let Err(e) = again(&reader.key, self.store, view, (node, &nodes)) {
             eprintln!("{e}");
         }
     }
@@ -1455,6 +1457,14 @@ fn refused(e: &io::Error) -> Wrong {
     (code, why)
 }
 
+/// The error a reading for a payment ended with: `relays` when no path of relays stood to read by, else `node`.
+fn unreached(e: &io::Error) -> Wrong {
+    match refused(e) {
+        ("relays", why) => ("relays", why),
+        (_, why) => ("node", why),
+    }
+}
+
 /// The error a payment ended with, `went` saying whether it may have left this machine all the same.
 fn ended(e: &io::Error, went: bool) -> Wrong {
     match refused(e) {
@@ -1630,7 +1640,7 @@ mod tests {
         let reader = Arc::new(Reader::new(&[6; 32], &store));
         let mut view = Ledger::new(Viewer::new(&[6; 32], ADDRESSES));
         view.end.height = 42;
-        let sent = Sent { key: [1; 64], at: 41, pool: None, ends: None, aged: None, spends: vec![[1; 64]] };
+        let sent = Sent { key: [1; 64], at: 41, pool: None, ends: None, aged: None, id: None, spends: vec![[1; 64]] };
         // Another program paid from this store since the following.
         let mut stored = Ledger::decode(reader.viewer.clone(), &view.encode()).unwrap();
         stored.sent.push(sent);
@@ -1705,7 +1715,7 @@ mod tests {
         let mut view = Ledger::new(Viewer::new(&[7; 32], ADDRESSES));
         view.end.height = 42;
         let mut stored = Ledger::decode(reader.viewer.clone(), &view.encode()).unwrap();
-        stored.sent.push(Sent { key: tx.id(), at: 42, pool: None, ends: None, aged: None, spends: vec![] });
+        stored.sent.push(Sent { key: tx.id(), at: 42, pool: None, ends: None, aged: None, id: None, spends: vec![] });
         std::fs::write(&store, wallet::store(&reader.key, &stored.encode(), [1; 12])).unwrap();
         assert!(tx::Tx::decode(&tx.encode()).is_some(), "a payment as the list keeps it");
         crate::keep(&reader.key, &store, &[tx.encode()]).unwrap();
@@ -1743,7 +1753,7 @@ mod tests {
         assert!(service.viewed(|view, _| Ok(view.end.height == 60)).unwrap(), "a payment goes from the store's");
         held(&service.open).as_mut().unwrap().read = true;
         assert_eq!(shown(), 60, "once read, the view the reading left");
-        // One older than the store, left by a program from before, is not shown.
+        // One older than the store, as after the command-line wallet read on, is not shown.
         std::fs::write(store.with_extension("last"), at(40)).unwrap();
         service.opened(&[4; 32]);
         assert_eq!(shown(), 60);
@@ -1758,8 +1768,15 @@ mod tests {
         let reader = Arc::new(Reader::new(&[4; 32], &store));
         let mut view = Ledger::new(Viewer::new(&[4; 32], ADDRESSES));
         view.end.height = 42;
-        let sent =
-            |key, at| Sent { key: [key; 64], at, pool: Some(0), ends: None, aged: None, spends: vec![[key; 64]] };
+        let sent = |key, at| Sent {
+            key: [key; 64],
+            at,
+            pool: Some(0),
+            ends: None,
+            aged: None,
+            id: None,
+            spends: vec![[key; 64]],
+        };
         view.sent = vec![sent(1, 40)];
         let keep = |view: &Ledger| {
             std::fs::write(&store, wallet::store(&reader.key, &view.encode(), [1; 12])).unwrap();
@@ -1800,6 +1817,8 @@ mod tests {
         assert_eq!(invalid, "waits", "an error of the link's, not of the address, which is read before");
         assert_eq!((code(wallet::UNWRAPPED, true), code("too little", true)), ("relays", "funds"));
         assert_eq!(code(wallet::UNTAKEN, true), "relays", "no first relay took it: nothing left");
+        let unread = |why: &str| unreached(&io::Error::other(why)).0;
+        assert_eq!((unread(crate::NO_PATH), unread("too little"), unread("no answer")), ("relays", "node", "node"));
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
@@ -2017,7 +2036,7 @@ mod tests {
                     && let Some(key) = store.due().first().map(|(coin, _)| coin.nullifier)
                 {
                     let (at, pool) = (store.end.height, Some(0));
-                    store.sent.push(Sent { key, at, pool, ends: None, aged: None, spends: vec![key] });
+                    store.sent.push(Sent { key, at, pool, ends: None, aged: None, id: None, spends: vec![key] });
                 }
                 if fresh {
                     view.sent_since(&store);
@@ -2052,7 +2071,15 @@ mod tests {
         assert_eq!(shown(view), [Some(16_000), Some(16_000)]);
         let spends = |key, view: &Ledger, coin: usize| {
             let mark = view.public[coin].mark();
-            Sent { key: [key; 64], at: view.end.height, pool: None, ends: None, aged: None, spends: vec![mark] }
+            Sent {
+                key: [key; 64],
+                at: view.end.height,
+                pool: None,
+                ends: None,
+                aged: None,
+                id: None,
+                spends: vec![mark],
+            }
         };
         view.sent = vec![spends(9, view, 0)];
         let of = (100, 7, view.end.height);
@@ -2106,7 +2133,15 @@ mod tests {
             returned: false,
         };
         view.notes = vec![(note(61, 4_100), [[0; 64]; tree::DEPTH]), (note(9, 2_500), [[0; 64]; tree::DEPTH])];
-        view.sent = vec![Sent { key: [61; 64], at: 61, pool: Some(0), ends: None, aged: None, spends: vec![[61; 64]] }];
+        view.sent = vec![Sent {
+            key: [61; 64],
+            at: 61,
+            pool: Some(0),
+            ends: None,
+            aged: None,
+            id: None,
+            spends: vec![[61; 64]],
+        }];
         view.paid = vec![Paid::sent([61; 64], [3; 64], (1_000, 7, 61), [0; note::MEMO])];
         let ready = rpc::parse(&balance(&view, &reader, false, false, &[])).unwrap();
         assert_eq!(["private", "private_ready"].map(|key| ready.get(key).number()), [Some(5_593), Some(2_500)]);
@@ -2148,6 +2183,7 @@ mod tests {
             pool: Some(0),
             ends: None,
             aged: None,
+            id: None,
             spends: vec![[at; 64]],
         };
         view.sent = vec![sent(60), sent(61)];
@@ -2214,9 +2250,7 @@ mod tests {
         assert_eq!(relay("relay-bond", format!(r#"{{"word":"{name}","amount":5}}"#)), Err("word"));
         assert_eq!(relay("relay-end", format!(r#"{{"name":"{name}"}}"#)), Ok(("relay-end", vec![name])));
         assert_eq!(relay("relay-end", r#"{"name":"ab"}"#.into()), Err("name"));
-        assert_eq!(
-            fee(&format!(r#"{{"for":"send","from":"public","to":"{home}","amount":5}}"#)),
-            Ok(r#"{"fee":1000}"#.into())
-        );
+        let public = fee(&format!(r#"{{"for":"send","from":"public","to":"{home}","amount":5}}"#));
+        assert_eq!(public, Ok(r#"{"fee":1000}"#.into()));
     }
 }

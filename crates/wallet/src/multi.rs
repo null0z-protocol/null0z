@@ -51,7 +51,7 @@ fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io:
     let address = multi.address();
     let mut watch = Ledger::new(Viewer::new(&[0; 32], 0));
     watch.t_addrs = vec![address];
-    let (watch, ..) = follow(None, watch, false, node, randomx::work())?;
+    let (watch, ..) = follow(None, watch, false, (node, false), randomx::work())?;
     let held: u64 = watch.public.iter().map(|coin| coin.value).sum();
     let input = |coin: &wallet::Public| TInput {
         tx: coin.tx,
@@ -179,7 +179,7 @@ fn send(node: &str, file: &str) -> io::Result<()> {
         return Err(Error::other("not yet signed by enough members"));
     }
     // The link follows the chain first: a path of relays is drawn from the registrations it shows.
-    let (_, mut link, _) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, node, randomx::work())?;
+    let (_, mut link, _) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, (node, false), randomx::work())?;
     link.send(tx, *random()?)?;
     println!("sent; the chain takes it from block {} on", tx::MULTI_FROM);
     Ok(())

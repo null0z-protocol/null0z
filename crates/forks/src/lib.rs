@@ -25,7 +25,7 @@
 //! whose parent is not known is refused, and `crates/peer` asks for blocks parent first, and only for a chain
 //! whose headers have shown more work, so cheap blocks on an old part of the chain are never asked for.
 
-use chain::monero::{self, Seen};
+use chain::monero::Seen;
 use chain::{End, Header};
 use hash::Digest;
 use state::{Block, Reject, State, Undo};
@@ -187,12 +187,7 @@ impl Forks {
         let of = |at| Ok::<_, io::Error>((*merges.read(at)?.first_chunk().ok_or(ErrorKind::InvalidData)?, at));
         let late = kept.into_iter().map(of).collect::<io::Result<_>>()?;
         fs::create_dir_all(dir.join("aux"))?;
-        let (mut auxes, _) = Store::open(&dir.join("aux"), 0)?;
-        let mut blocks = blocks;
-        // A snapshot from before `auxes` holds each header whole.
-        for known in blocks.values_mut().filter(|known| !known.header.aux.is_empty()) {
-            known.aux = Some(auxes.append(&std::mem::take(&mut known.header.aux))?);
-        }
+        let (auxes, _) = Store::open(&dir.join("aux"), 0)?;
         let (dir, saved, shed, low) = (dir.to_path_buf(), state.height(), 0, usize::MAX);
         let mut forks = Forks {
             dir,
@@ -817,7 +812,7 @@ pub fn set_aside(dir: &Path) -> io::Result<PathBuf> {
     Ok(aside)
 }
 
-/// The first four bytes of a snapshot that keeps each header's `aux` apart: no block file is numbered so.
+/// The first four bytes of a snapshot: no block file is numbered so.
 const NEW: u32 = u32::MAX;
 
 /// Transactions of the chain, each as its height and ID: what [`Forks::forged`] finds.
@@ -829,50 +824,25 @@ type Opened = (u32, State, VecDeque<Undo>, HashMap<Digest, Known>);
 /// Reads the snapshot `Forks::save` wrote.
 fn snapshot(mut b: &[u8]) -> Option<Opened> {
     let b = &mut b;
-    let mut from = u32::from_le_bytes(*take(b)?);
-    let new = from == NEW;
-    if new {
-        from = u32::from_le_bytes(*take(b)?);
+    if u32::from_le_bytes(*take(b)?) != NEW {
+        return None;
     }
+    let from = u32::from_le_bytes(*take(b)?);
     let state = State::decode(part(b)?)?;
     let undos = (0..number(b)?).map(|_| Undo::decode(part(b)?)).collect::<Option<_>>()?;
     let mut blocks = HashMap::new();
     while !b.is_empty() {
         let header = Header::decode(b)?;
         let total = u128::from_le_bytes(*take(b)?);
-        let mut known = Known { header, total, at: (0, 0), seen: Seen::default(), aux: None };
-        if new {
-            // The block's file and its aux's, then where in each.
-            let (files, places) = ((*take(b)?, *take(b)?), (*take(b)?, *take(b)?));
-            let has: [u8; 1] = *take(b)?;
-            known.at = (u32::from_le_bytes(files.0), u64::from_le_bytes(places.0));
-            known.aux = (has == [1]).then(|| (u32::from_le_bytes(files.1), u64::from_le_bytes(places.1)));
-            known.seen = Seen::decode(take(b)?);
-        } else {
-            known.at = (u32::from_le_bytes(*take(b)?), number(b)?);
-        }
-        blocks.insert(known.header.id(), known);
-    }
-    if !new {
-        seen(&mut blocks);
+        // The block's file and its aux's, then where in each.
+        let (files, places) = ((*take(b)?, *take(b)?), (*take(b)?, *take(b)?));
+        let has: [u8; 1] = *take(b)?;
+        let at = (u32::from_le_bytes(files.0), u64::from_le_bytes(places.0));
+        let aux = (has == [1]).then(|| (u32::from_le_bytes(files.1), u64::from_le_bytes(places.1)));
+        let seen = Seen::decode(take(b)?);
+        blocks.insert(header.id(), Known { header, total, at, seen, aux });
     }
     Some((from, state, undos, blocks))
-}
-
-/// Works out again what each block's merged blocks have shown of Monero, parents first. A block whose parent is
-/// not known starts from nothing seen.
-fn seen(blocks: &mut HashMap<Digest, Known>) {
-    let mut ids: Vec<(u64, Digest)> = blocks.iter().map(|(id, known)| (known.header.height, *id)).collect();
-    ids.sort_unstable();
-    for (_, id) in ids {
-        let header = &blocks[&id].header;
-        let before = blocks.get(&header.prev).map_or_else(Seen::default, |parent| parent.seen);
-        let merged = monero::Block::decode(&header.aux).and_then(|block| before.next(&block, header.time));
-        let seen = merged.unwrap_or(before);
-        if let Some(known) = blocks.get_mut(&id) {
-            known.seen = seen;
-        }
-    }
 }
 
 /// A proof's length as it is written before it.

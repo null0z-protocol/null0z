@@ -29,6 +29,9 @@ const T_ROOM: usize = ROOM / (tx::BLOCK / tx::TRANSPARENT);
 /// Most bytes held of payments that leave the shielded pools: on a day when little more may leave, those waiting to
 /// would else push out the ones that leave nothing.
 const L_ROOM: usize = ROOM / 4;
+/// Most held of what contracts called weigh ([`called`]): one block's transparent room. Each new tip runs the code of
+/// every one again, since the blocks it reads change with the tip, so this bounds that to one block's check.
+const C_ROOM: usize = if cfg!(test) { 20_000 } else { tx::TRANSPARENT };
 
 /// What a block has room for.
 #[derive(Clone, Copy)]
@@ -86,6 +89,7 @@ pub struct Mempool {
     t_spent: HashSet<(Digest, u32)>,
     bytes: usize,
     transparent: usize,
+    called: usize,
 }
 
 struct Held {
@@ -199,22 +203,23 @@ impl Mempool {
         // Those relays have locked last, but they do: locked ones at the floor could else keep the pool shut. The
         // relays' words still hold the coins of one put out.
         cheapest.sort_by(|(_, a), (_, b)| a.locked.cmp(&b.locked).then(a.rate(b)));
-        let freed = |of: fn(&Held) -> usize| out.iter().map(|id| of(&self.txs[id])).sum::<usize>();
-        let mut over = (self.bytes + new.size).saturating_sub(ROOM + freed(|held| held.size));
-        let t_freed = freed(|held| held.tx.transparent());
-        let mut t_over = (self.transparent + new.tx.transparent()).saturating_sub(T_ROOM + t_freed);
+        // What each takes of the pool, of its transparent share and of its room for calls.
+        let takes = |held: &Held| [held.size, held.tx.transparent(), called(&held.tx)];
+        let freed = |n: usize| out.iter().map(|id| takes(&self.txs[id])[n]).sum::<usize>();
+        let (rooms, now) = ([ROOM, T_ROOM, C_ROOM], [self.bytes, self.transparent, self.called]);
+        let mut over = [0, 1, 2].map(|n| (now[n] + takes(&new)[n]).saturating_sub(rooms[n] + freed(n)));
         for (id, held) in cheapest {
-            let t = held.tx.transparent();
-            if over == 0 && (t_over == 0 || t == 0) {
-                if t_over == 0 {
-                    break;
-                }
-                continue; // frees no transparent room
+            if over == [0; 3] {
+                break;
             }
-            (over, t_over) = (over.saturating_sub(held.size), t_over.saturating_sub(t));
+            let gives = takes(held);
+            if (0..3).all(|n| over[n] == 0 || gives[n] == 0) {
+                continue; // frees none of the room still wanted
+            }
+            over = [0, 1, 2].map(|n| over[n].saturating_sub(gives[n]));
             out.push(*id);
         }
-        check(over == 0 && t_over == 0, Refused::Full)?;
+        check(over == [0; 3], Refused::Full)?;
         new.t_in = state.admits(&new.tx, proof_ok).map_err(Refused::Invalid)?;
         for id in &out {
             self.remove(id);
@@ -408,6 +413,7 @@ impl Mempool {
         self.t_spent.extend(new.tx.t_inputs.iter().map(coin));
         self.bytes += new.size;
         self.transparent += new.tx.transparent();
+        self.called += called(&new.tx);
         self.txs.insert(new.tx.id(), new);
     }
 
@@ -422,6 +428,7 @@ impl Mempool {
         }
         self.bytes -= held.size;
         self.transparent -= tx.transparent();
+        self.called -= called(tx);
         Some(held)
     }
 }
@@ -434,6 +441,12 @@ fn split<T>(all: Vec<T>, mut room: u64, takes: impl Fn(&T) -> u64) -> (Vec<T>, V
         room = left.unwrap_or(room);
         left.is_some()
     })
+}
+
+/// What the contracts `tx` calls weigh: their code and arguments, and [`tx::CALLED`] each.
+fn called(tx: &Tx) -> usize {
+    let each = |call: &tx::Called| call.code.len() + call.args.iter().map(Vec::len).sum::<usize>() + tx::CALLED;
+    tx.calls.iter().map(each).sum()
 }
 
 /// Whether `a` and `b` bond one relay, by a posting or another relay's word in its place, whoever their owners are. The
@@ -505,6 +518,8 @@ mod tests {
             fee,
             proof: vec![1],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         }
     }
 
@@ -690,5 +705,30 @@ mod tests {
         assert_eq!(pool.template(ALL).len(), 1);
         assert_eq!(add(&mut pool, &state, &spend(&state, 4, STEP)), Ok(()), "a shielded one at the floor still fits");
         assert_eq!(pool.template(ALL).len(), 2);
+    }
+
+    #[test]
+    fn contracts_called_fill_one_block_and_no_more() {
+        // Each new tip runs the code of every call waiting again: two of these pass the room for calls, though the
+        // pool and its transparent share hold both. A shielded spend calls no contract, so one that has made room is
+        // refused after, and the one held stays.
+        let (mut pool, state) = (Mempool::default(), chain());
+        let calling = |n: u8, fee: u64| {
+            let mut tx = spend(&state, n, fee);
+            tx.calls = vec![tx::Called { code: vec![n; C_ROOM * 2 / 3 - tx::CALLED], args: vec![] }];
+            tx
+        };
+        assert!(2 * calling(1, 0).transparent() < T_ROOM);
+        let fee = calling(1, 0).floor() + STEP;
+        let held = calling(1, fee);
+        pool.put(Held { size: held.encode().len(), tx: held, nonce: 0, t_in: 0, leaves: 0, locked: false, open: None });
+        let tried = |pool: &mut Mempool, tx: Tx| {
+            let nonce = stamp(&tx);
+            pool.add(tx, nonce, &state, |_| true)
+        };
+        assert_eq!(tried(&mut pool, calling(2, fee)), Err(Refused::Full), "no better than the one held");
+        assert!(matches!(tried(&mut pool, calling(3, fee + STEP)), Err(Refused::Invalid(_))), "room made");
+        assert_eq!((pool.waiting(), pool.called), (1, C_ROOM * 2 / 3));
+        assert_eq!(tried(&mut pool, spend(&state, 4, STEP)), Ok(()), "a payment that calls nothing still fits");
     }
 }

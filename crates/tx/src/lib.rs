@@ -14,7 +14,9 @@
 //! key 2,592 | what its address holds beside it 48 | two returns, each value u64 | inner 64 | inner2 64 | cm 64 | cm2
 //! 64 | ML-KEM ciphertext 1,568 | sealed note 704 | the owner's signature 4,627); a leave or revoke (the posting's ID
 //! 64); a rename (the posting's ID 64 | the new relay's word). A relay's word is its ML-DSA-87 key 2,592 | its
-//! signature 4,627. The ID leaves out the proof, the inputs' signatures and a posting's owner's signature.
+//! signature 4,627. Before the bond, only in a transaction whose outputs carry tokens or objects: 4 u8 | their number
+//! u16 | (the output's index u16 | what it carries, `asset::Asset::encode`) each. The ID leaves out the proof, the
+//! inputs' signatures and a posting's owner's signature.
 
 use hash::{Digest, Tag, hash};
 use keys::{T_ADDR, T_FALLBACK, T_KEY, T_SIGNATURE, TAddr};
@@ -23,6 +25,9 @@ use note::{LockHash, Output, SEALED};
 use std::collections::HashSet;
 
 pub mod address;
+pub mod asset;
+
+pub use asset::{ASSETS_FROM, Asset, FREEZABLE, PUBLIC_ONLY, Token};
 
 /// The proof format this build understands.
 pub const VERSION: u16 = 1;
@@ -31,10 +36,10 @@ pub const VERSION: u16 = 1;
 /// one, where the bound before, what let the largest transaction fit a block when proofs counted in `BLOCK`, let one
 /// take 0.5 GB (protocol 15).
 pub const MAX_PROOF: usize = 1 << 20;
-/// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: a fifth of a block (the
-/// owner's decision 2026-12-13, protocol 14; a tenth before), so the shielded pool stays the main one. Out of the
-/// block's 20 MB, not added to it; shielded payments are bounded by the proofs' own room (`PROOFS`), which this
-/// leaves alone. About 106 one-input transparent payments.
+/// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: a fifth of a block
+/// (protocol 14; a tenth before), so the shielded pool stays the main one. Out of the block's 20 MB, not added to it;
+/// shielded payments are bounded by the proofs' own room (`PROOFS`), which this leaves alone. About 106 one-input
+/// transparent payments.
 pub const TRANSPARENT: usize = BLOCK / 5;
 /// The network: in every transaction ID, so a transaction from one chain is invalid on any other (a fork, testnet).
 pub const NETWORK: &[u8] =
@@ -79,6 +84,22 @@ const T_INPUT: usize = 64 + 4 + SIGNER + 1;
 /// Bytes of a key, what its address holds beside it and its signature.
 const SIGNER: usize = T_KEY + T_ADDR + T_SIGNATURE;
 const T_OUTPUT: usize = 8 + T_ADDR;
+/// The byte that opens what a transaction's outputs carry: none a bond's kind.
+const CARRIED: u8 = 4;
+/// The byte that opens the contracts a transaction calls: none a bond's kind.
+const CALLS: u8 = 5;
+/// The most contracts one transaction calls.
+pub const CALLS_MOST: usize = 4;
+/// The most bytes of a contract's code.
+pub const CODE: usize = 16_384;
+/// The most arguments of a call, and the most bytes of one.
+pub const ARGS: usize = 16;
+/// The most bytes of one argument.
+pub const ARG: usize = 8_192;
+/// What a call weighs in the transparent room beside its bytes: code of 70 bytes may work for a quarter of a
+/// millisecond, and longer code for half of one, so a call is counted by its work, as a signed input is by its 7,336
+/// bytes. A block's room then holds calls checked in under a second, and a call pays for its work in its fee.
+pub const CALLED: usize = 8_192;
 /// Bytes of a relay's word and of a return as a bond carries them.
 const CLAIM: usize = T_KEY + T_SIGNATURE;
 const MINTED: usize = 8 + 4 * 64 + KEM + SEALED;
@@ -295,6 +316,15 @@ impl TInput {
         paid_to == *t_addr && agreed && signed((&self.key, &self.other, &self.signature, &self.fallback))
     }
 
+    /// Whether it is a coin a contract holds: it shows no key and no signature, and is spent where the transaction
+    /// calls the contract at its address and the code says yes (spec: "Contracts"). No key hashes to such an
+    /// address, so nothing signs for it.
+    #[must_use]
+    pub fn held(&self) -> bool {
+        let bare = self.locked.is_none() && self.fallback.is_none() && self.multi.is_none();
+        bare && self.key == [0; T_KEY] && self.other == [0; T_ADDR] && self.signature == [0; T_SIGNATURE]
+    }
+
     /// Its bytes on the wire.
     fn len(&self) -> usize {
         let rest = self.locked.as_ref().map_or(0, |_| 8 + T_ADDR + 32)
@@ -310,6 +340,16 @@ pub struct TOutput {
     pub value: u64,
     /// Who may spend it.
     pub t_addr: TAddr,
+}
+
+/// A contract's code as a transaction brings it, with what the caller hands it (spec: "Contracts"). Like a
+/// signature it is no part of the ID: it changes nothing the transaction does, only whether it may be so.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Called {
+    /// The code: its hash is the contract's address.
+    pub code: Vec<u8>,
+    /// What the code reads beside the transaction: a signed word, a secret.
+    pub args: Vec<Vec<u8>>,
 }
 
 /// A transaction: a shielded part, a transparent part, or both.
@@ -341,6 +381,10 @@ pub struct Tx {
     pub proof: Vec<u8>,
     /// A relay's bond this transaction posts, or a change its owner makes to one.
     pub bond: Option<Bond>,
+    /// What its transparent outputs carry beside their coins, each by its output's index, in rising order.
+    pub carried: Vec<(u16, Asset)>,
+    /// The contracts it calls: those whose tokens and objects it makes, changes or destroys.
+    pub calls: Vec<Called>,
 }
 
 /// A note made in the open, its value public and its commitments recomputed by anyone: a miner's reward, or a note
@@ -669,6 +713,9 @@ impl Tx {
             parts.extend([&value[..], &out.t_addr]);
         }
         parts.push(&fee);
+        // A transaction that carries nothing has the ID it had before outputs carried anything.
+        let carried = self.carried_bytes();
+        parts.extend((!carried.is_empty()).then_some(&carried[..]));
         // A transaction with no bond has the ID it had before bonds were held.
         let bond = self.bond.as_ref().map(Bond::body);
         parts.extend(bond.as_deref());
@@ -687,11 +734,32 @@ impl Tx {
         fee_floor(self.outputs.len(), self.transparent())
     }
 
-    /// Bytes of transparent inputs and outputs, which a block may hold only `TRANSPARENT` of.
+    /// Bytes of transparent inputs and outputs, which a block may hold only `TRANSPARENT` of, and [`CALLED`] for each
+    /// call.
     #[must_use]
     pub fn transparent(&self) -> usize {
         let bond = self.bond.as_ref().map_or(0, |bond| bond.encode().len());
-        self.t_inputs.iter().map(TInput::len).sum::<usize>() + self.t_outputs.len() * T_OUTPUT + bond
+        let carried = self.carried_bytes().len() + self.calls_bytes().len() + self.calls.len() * CALLED;
+        self.t_inputs.iter().map(TInput::len).sum::<usize>() + self.t_outputs.len() * T_OUTPUT + bond + carried
+    }
+
+    /// The contracts it calls as the wire has them, or nothing where it calls none.
+    fn calls_bytes(&self) -> Vec<u8> {
+        let long = |bytes: &[u8]| [&count(bytes.len()).to_le_bytes()[..], bytes].concat();
+        let each = self.calls.iter().flat_map(|call| {
+            let args = call.args.iter().flat_map(|arg| long(arg));
+            long(&call.code).into_iter().chain([u8::try_from(call.args.len()).unwrap_or(u8::MAX)]).chain(args)
+        });
+        let number = u8::try_from(self.calls.len()).unwrap_or(u8::MAX);
+        if self.calls.is_empty() { Vec::new() } else { [CALLS, number].into_iter().chain(each).collect() }
+    }
+
+    /// What its outputs carry as the wire and the ID have it, or nothing where they carry nothing.
+    fn carried_bytes(&self) -> Vec<u8> {
+        let each =
+            self.carried.iter().flat_map(|(output, asset)| [&output.to_le_bytes()[..], &asset.encode()].concat());
+        let number = count(self.carried.len()).to_le_bytes();
+        if self.carried.is_empty() { Vec::new() } else { [CARRIED].into_iter().chain(number).chain(each).collect() }
     }
 
     /// `t_out`: what leaves the pool in the open, the transparent outputs, the moves and a bond posted together: the
@@ -759,6 +827,8 @@ impl Tx {
         b.extend(self.fee.to_le_bytes());
         b.extend(u32::try_from(proof.len()).unwrap_or(u32::MAX).to_le_bytes());
         b.extend(proof);
+        b.extend(self.carried_bytes());
+        b.extend(self.calls_bytes());
         b.extend(self.bond.as_ref().map_or_else(Vec::new, Bond::encode));
         b
     }
@@ -811,7 +881,9 @@ impl Tx {
         let t_outputs = (0..t_outputs).map(|_| t_output(&mut b)).collect::<Option<_>>()?;
         let fee = u64::from_le_bytes(*take(&mut b)?);
         let len = usize::try_from(u32::from_le_bytes(*take(&mut b)?)).ok()?;
-        let (proof, rest) = (b.get(..len)?.to_vec(), &b[len..]);
+        let (proof, mut rest) = (b.get(..len)?.to_vec(), &b[len..]);
+        let carried = if rest.first() == Some(&CARRIED) { read_carried(&mut rest)? } else { Vec::new() };
+        let calls = if rest.first() == Some(&CALLS) { read_calls(&mut rest)? } else { Vec::new() };
         let bond = if rest.is_empty() { None } else { Some(Bond::decode(rest)?) };
         let tx = Tx {
             version,
@@ -827,6 +899,8 @@ impl Tx {
             fee,
             proof,
             bond,
+            carried,
+            calls,
         };
         tx.well_formed().then_some(tx)
     }
@@ -854,6 +928,33 @@ impl Tx {
             && self.moves.len() <= MOVES
             && (self.moves.is_empty() && self.pool == 0 || self.shielded())
             && self.moves.iter().all(|made| made.value > 0 && made.output.sealed.len() == SEALED)
+            && self.carries()
+            && self.calls()
+    }
+
+    /// Whether the contracts it calls are within their bounds, none twice, and nothing is shielded and no bond is
+    /// posted or changed.
+    fn calls(&self) -> bool {
+        let within = |call: &Called| {
+            (1..=CODE).contains(&call.code.len()) && call.args.len() <= ARGS && call.args.iter().all(|a| a.len() <= ARG)
+        };
+        let once = self.calls.iter().enumerate().all(|(i, call)| self.calls[..i].iter().all(|c| c.code != call.code));
+        self.calls.is_empty()
+            || !self.shielded()
+                && self.bond.is_none()
+                && self.calls.len() <= CALLS_MOST
+                && once
+                && self.calls.iter().all(within)
+    }
+
+    /// Whether what it carries is carried by outputs it has, one thing an output and in their order, each
+    /// holding its deposit, and nothing is shielded and no bond is posted or changed.
+    fn carries(&self) -> bool {
+        let held = |(output, asset): &(u16, Asset)| {
+            self.t_outputs.get(usize::from(*output)).is_some_and(|out| out.value >= asset.deposit())
+        };
+        let rising = self.carried.windows(2).all(|pair| pair[0].0 < pair[1].0);
+        self.carried.is_empty() || !self.shielded() && self.bond.is_none() && rising && self.carried.iter().all(held)
     }
 }
 
@@ -906,6 +1007,33 @@ fn multi(b: &mut &[u8]) -> Option<Multi> {
     Some(Multi { k, members, signers })
 }
 
+/// Reads what a transaction's outputs carry from the front of `b`, which begins with [`CARRIED`].
+fn read_carried(b: &mut &[u8]) -> Option<Vec<(u16, Asset)>> {
+    let number = u16::from_le_bytes(*take::<3>(b)?.last_chunk()?);
+    (0..number)
+        .map(|_| Some((u16::from_le_bytes(*take(b)?), Asset::decode(b)?)))
+        .collect::<Option<Vec<_>>>()
+        .filter(|all| !all.is_empty())
+}
+
+/// Reads the contracts a transaction calls from the front of `b`, which begins with [`CALLS`].
+fn read_calls(b: &mut &[u8]) -> Option<Vec<Called>> {
+    let long = |b: &mut &[u8]| {
+        let long = usize::from(u16::from_le_bytes(*take(b)?));
+        let (bytes, rest) = b.split_at_checked(long)?;
+        *b = rest;
+        Some(bytes.to_vec())
+    };
+    let number = take::<2>(b)?[1];
+    (0..number)
+        .map(|_| {
+            let (code, args) = (long(b)?, take::<1>(b)?[0]);
+            Some(Called { code, args: (0..args).map(|_| long(b)).collect::<Option<_>>()? })
+        })
+        .collect::<Option<Vec<_>>>()
+        .filter(|all| !all.is_empty())
+}
+
 fn t_output(b: &mut &[u8]) -> Option<TOutput> {
     Some(TOutput { value: u64::from_le_bytes(*take(b)?), t_addr: *take(b)? })
 }
@@ -927,6 +1055,7 @@ fn count(n: usize) -> u16 {
 mod tests {
     use super::*;
     use note::{Note, send};
+    use std::collections::BTreeSet;
 
     fn tx() -> Tx {
         let to = keys::address(&[1; 32], 0);
@@ -945,6 +1074,8 @@ mod tests {
             fee: 1_000,
             proof: vec![9; 100],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         }
     }
 
@@ -1156,6 +1287,110 @@ mod tests {
             1 + 7_336 - 64 - 4 - 1 + 2 * FALLBACK,
             "the second signer is its key, what it holds beside it and its signature, and each its second leave"
         );
+    }
+
+    #[test]
+    fn what_outputs_carry_goes_over_the_wire_and_into_the_id() {
+        let (plain, token) = (payment(), Token { issuer: [6; T_ADDR], name: *b"points\0\0\0\0\0\0\0\0\0\0", marks: 0 });
+        let object = Asset::Object { issuer: [6; T_ADDR], marks: 0, data: vec![7; 257] };
+        let carrying = |carried: Vec<(u16, Asset)>| {
+            let mut tx = Tx { carried, ..payment() };
+            (tx.t_outputs[0].value, tx.t_outputs[1].value) = (asset::DEPOSIT, 2 * asset::DEPOSIT);
+            tx
+        };
+        let full = carrying(vec![(0, Asset::Token(token, 9)), (1, object.clone())]);
+        let read = Tx::decode(&full.encode()).unwrap();
+        assert_eq!((&read.carried, read.id()), (&full.carried, full.id()));
+        assert_ne!(full.id(), carrying(vec![(0, Asset::Token(token, 8)), (1, object.clone())]).id(), "the ID holds it");
+        assert_eq!(full.transparent(), plain.transparent() + 3 + 2 * 2 + 74 + 309, "and its bytes are paid for");
+        assert_eq!(Tx::decode(&plain.encode()).unwrap().carried, vec![], "a payment that carries nothing is as it was");
+        // The contracts it calls cross with it and are no part of its ID, as a signature is none.
+        let calling = |calls: Vec<Called>| Tx { calls, ..carrying(vec![(0, Asset::Token(token, 9))]) };
+        let call = |code: &[u8], args: &[&[u8]]| Called {
+            code: code.to_vec(),
+            args: args.iter().map(|a| a.to_vec()).collect(),
+        };
+        let called = calling(vec![call(&[0, 1], &[b"word", b""]), call(&[0], &[])]);
+        let read = Tx::decode(&called.encode()).unwrap();
+        assert_eq!((&read.calls, read.id()), (&called.calls, calling(vec![]).id()));
+        let bytes = 2 + (2 + 2) + 1 + (2 + 4) + 2 + (2 + 1) + 1;
+        assert_eq!(
+            called.transparent(),
+            calling(vec![]).transparent() + bytes + 2 * CALLED,
+            "each weighs its work too"
+        );
+        for (calls, why) in [
+            (vec![call(&[], &[])], "no code"),
+            (vec![call(&[0; CODE + 1], &[])], "code too long"),
+            (vec![call(&[0], &[&[0; ARG + 1]])], "an argument too long"),
+            (vec![call(&[0], &[&[][..]; ARGS + 1])], "too many arguments"),
+            (vec![call(&[0], &[]), call(&[0], &[b"x"])], "one contract twice"),
+            ((0..=4).map(|n| call(&[0, n], &[])).collect(), "too many contracts"),
+        ] {
+            assert!(Tx::decode(&calling(calls).encode()).is_none(), "{why}");
+        }
+        let plain = calling(vec![]);
+        let empty = [&plain.encode()[..], &[CALLS, 0]].concat();
+        assert!(Tx::decode(&plain.encode()).is_some() && Tx::decode(&empty).is_none(), "called and none: one form");
+
+        for (carried, why) in [
+            (vec![(2, Asset::Token(token, 9))], "no such output"),
+            (vec![(1, object.clone()), (0, Asset::Token(token, 9))], "out of order"),
+            (vec![(0, Asset::Token(token, 9)), (0, Asset::Token(token, 9))], "two things on one output"),
+            (vec![(0, object.clone())], "less than its deposit"),
+            (vec![(0, Asset::Token(token, 0))], "an amount of nothing"),
+            (vec![(1, Asset::Object { issuer: [6; T_ADDR], marks: 0, data: vec![7; asset::DATA + 1] })], "too long"),
+            (vec![(0, Asset::Token(Token { marks: FREEZABLE, ..token }, 9))], "freezable, yet not public only"),
+            (vec![(0, Asset::Token(Token { marks: 4, ..token }, 9))], "a mark there is not"),
+            (vec![(1, Asset::Object { issuer: [6; T_ADDR], marks: FREEZABLE, data: vec![7] })], "no object is frozen"),
+        ] {
+            assert!(Tx::decode(&carrying(carried).encode()).is_none(), "{why}");
+        }
+        let marked = carrying(vec![
+            (0, Asset::Token(Token { marks: PUBLIC_ONLY | FREEZABLE, ..token }, 9)),
+            (1, Asset::Object { issuer: [6; T_ADDR], marks: PUBLIC_ONLY, data: vec![7] }),
+        ]);
+        assert_eq!(Tx::decode(&marked.encode()).unwrap().carried, marked.carried, "the marks are carried");
+        let plain =
+            vec![(0, Asset::Token(token, 9)), (1, Asset::Object { issuer: [6; T_ADDR], marks: 0, data: vec![7] })];
+        assert_ne!(marked.id(), carrying(plain).id(), "and are in the ID");
+        let mut shielded = Tx { carried: vec![(0, Asset::Token(token, 9))], ..tx() };
+        shielded.t_outputs = vec![TOutput { value: asset::DEPOSIT, t_addr: [6; T_ADDR] }];
+        assert!(Tx::decode(&shielded.encode()).is_none(), "nothing shielded carries anything");
+        shielded.carried = vec![];
+        assert!(Tx::decode(&shielded.encode()).is_some());
+    }
+
+    #[test]
+    fn an_issuer_s_leave_is_needed_for_what_changes() {
+        let (ours, theirs) = (
+            Token { issuer: [1; T_ADDR], name: [0; 16], marks: 0 },
+            Token { issuer: [2; T_ADDR], name: [0; 16], marks: 0 },
+        );
+        let thing = |issuer, data: &[u8]| Asset::Object { issuer: [issuer; T_ADDR], marks: 0, data: data.to_vec() };
+        let held = [Asset::Token(ours, 7), Asset::Token(theirs, 5), thing(3, b"a"), thing(3, b"a")];
+        let split =
+            [Asset::Token(ours, 3), Asset::Token(theirs, 5), thing(3, b"a"), Asset::Token(ours, 4), thing(3, b"a")];
+        assert_eq!(
+            asset::changes(&held, &split),
+            (vec![], BTreeSet::new()),
+            "moved, split and joined by their holders"
+        );
+        let made = [Asset::Token(ours, 8), Asset::Token(theirs, 5), thing(3, b"a"), thing(3, b"b"), thing(4, b"a")];
+        let (changed, issuers) = asset::changes(&held, &made);
+        assert_eq!(changed, vec![(ours, 7, 8)]);
+        assert_eq!(issuers, BTreeSet::from([[1; T_ADDR], [3; T_ADDR], [4; T_ADDR]]));
+        assert_eq!(asset::changes(&held, &[]).1.len(), 3, "nothing is dropped without its issuer");
+
+        let marked = |marks| {
+            [
+                Asset::Token(Token { marks, ..ours }, 7),
+                Asset::Object { issuer: [3; T_ADDR], marks, data: b"a".to_vec() },
+            ]
+        };
+        let (changed, issuers) = asset::changes(&marked(0), &marked(PUBLIC_ONLY));
+        assert_eq!(changed.len(), 2, "a token with a mark is another token");
+        assert_eq!(issuers, BTreeSet::from([[1; T_ADDR], [3; T_ADDR]]), "so no holder adds or drops a mark");
     }
 
     #[test]

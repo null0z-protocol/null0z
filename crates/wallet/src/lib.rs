@@ -20,12 +20,12 @@ mod text;
 
 pub use backup::{lock, seed, unlock, words};
 pub use disclosure::{Disclosure, report};
-pub use fees::{choose, fee, fee_at, fullest, gather, shield_fee, spread, together};
+pub use fees::{choose, fee, fee_at, fullest, gather, parts, public_parts, shield_fee, shieldings, spread, together};
 pub use ledger::{AHEAD, BONDS, CHANGE, Ledger, Move, store, store_key, stored};
 #[cfg(feature = "ask-times")]
 pub use node::unix;
 pub use node::{Checkpoint, Keep, Node, UNDER, arrives, birthday, birthday_file, born_now, checkpoint, clock, hand};
-pub use public::{Public, pay, transparent};
+pub use public::{Public, give, held, pay, transparent};
 pub use relays::{FIRSTS, KEPT, REFUSED, TERM, UNTAKEN, UNWRAPPED, apart, backed, cover, draw, first, kept_firsts};
 pub use savings::{Saved, save, secret, stale};
 pub use spending::{prove, spend, total};

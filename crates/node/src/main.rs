@@ -609,6 +609,8 @@ fn version() -> io::Result<()> {
         fee: 0,
         proof: vec![],
         bond: None,
+        carried: vec![],
+        calls: vec![],
     };
     let refused = !proof::proves(Proved::Tx(&unproven, 0));
     println!("node of {network}, protocol {}, commit {commit}", peer::PROTOCOL);

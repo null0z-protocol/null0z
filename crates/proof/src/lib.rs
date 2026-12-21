@@ -23,9 +23,9 @@ const _: () = assert!(!p3_keccak::BLINDED, "the prover's test feature `blind` is
 /// classically, in the Johnson-bound regime; O(t^2 * 2^-256) for t quantum queries in the quantum random-oracle
 /// model (Chiesa, Manohar, Spooner 2019, Theorem 8.6).
 const BITS: usize = 256;
-/// The code's rate, as the log of its inverse: a sixteenth. A payment's proof is 565 to 569 kB and 5.4 s to make at 256
-/// bits, and it is the rate at which the whole verifier of one fits a merge's circuit
-/// (`docs/recursion.md`).
+/// The code's rate, as the log of its inverse: a sixteenth. A payment's proof with its opening hidden is 644 to 669 kB
+/// at 256 bits, 9 to 17 s to make and 0.3 to 0.45 s to check from 2 notes to 16, and it is the rate at which the whole
+/// verifier of one fits a merge's circuit (`docs/recursion.md`).
 const RATE: usize = 4;
 /// Variables the commitment folds first: at 5 a hidden payment's parts keep their size (`payment::HIDDEN`).
 const FOLD: usize = 5;
@@ -314,6 +314,8 @@ mod tests {
             fee: 5,
             proof: vec![],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         };
         let signature = keys::sign(&keys, &tx.id(), [5; 32]);
         let input = |i: usize| spend::Input {

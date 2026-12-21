@@ -11,6 +11,8 @@
 //! `link`; who is joined, for how long, and which transactions are passed on are `node`'s. Not here yet: a pruned
 //! node fetching a chain that branches off below the blocks it has (`Stopped::Deep`).
 
+pub mod vote;
+
 use chain::{End, HEADER, Header};
 use forks::{Forks, Refused};
 use hash::{Digest, Tag, hash};
@@ -243,11 +245,15 @@ impl Lock {
 /// with what it counts (`State::bonded`). Nodes and wallets count alike, by this.
 #[must_use]
 pub fn enough<L: Borrow<Lock>>(by: &[L], bonded: &[([u8; 32], u64)]) -> bool {
-    let coins = |said: bool| -> u128 {
-        let counts = |name: &[u8; 32]| !said || by.iter().any(|word| word.borrow().relay == *name);
-        bonded.iter().filter(|(name, _)| counts(name)).map(|(_, coins)| u128::from(*coins)).sum()
+    most(|name| by.iter().any(|word| word.borrow().relay == *name), bonded)
+}
+
+/// Whether the relays that `said` hold more than two thirds of the coins `bonded`.
+fn most(said: impl Fn(&[u8; 32]) -> bool, bonded: &[([u8; 32], u64)]) -> bool {
+    let coins = |all: bool| -> u128 {
+        bonded.iter().filter(|(name, _)| all || said(name)).map(|(_, coins)| u128::from(*coins)).sum()
     };
-    3 * coins(true) > 2 * coins(false)
+    3 * coins(false) > 2 * coins(true)
 }
 
 /// A message between two nodes.
@@ -1331,6 +1337,8 @@ mod tests {
             fee: 0,
             proof: vec![7; 100],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         };
         let mut next = mine(&mut chain.clone(), 1, 0).remove(0);
         (next.header.tree, next.txs) = (chain.tree_after(std::slice::from_ref(&paid)).unwrap(), vec![paid]);
@@ -1516,6 +1524,8 @@ mod tests {
             fee: 0,
             proof: vec![1],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         };
         let notice = Notice {
             key: Box::new([3; AM_KEY]),

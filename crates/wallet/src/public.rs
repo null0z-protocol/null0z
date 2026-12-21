@@ -4,7 +4,7 @@ use crate::spending::funded;
 use crate::total;
 use hash::Digest;
 use keys::{Seed, TAddr};
-use tx::{TOutput, Tx};
+use tx::{Asset, TOutput, Tx};
 
 /// A transparent output paid to the wallet: public coins, to be shielded before they are spent on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,19 +35,57 @@ pub(crate) fn mark(tx: Digest, index: u32) -> Digest {
     mark
 }
 
-/// The wallet's transparent outputs among those of `txs`. `t_addrs[i]` is transparent address `i`
-/// (`keys::t_address`), which the wallet keeps because making one is slow. Whether an output is still unspent is
-/// for the chain to say.
+/// The wallet's transparent outputs among those of `txs` that carry nothing beside their coins. `t_addrs[i]` is
+/// transparent address `i` (`keys::t_address`), which the wallet keeps because making one is slow. Whether an
+/// output is still unspent is for the chain to say.
+///
+/// An output that carries a token or an object is no coin to pay with: a payment that spent it and dropped what
+/// it carries would be refused, so anyone could stop a wallet's payments by sending it one. Those are [`held`].
 #[must_use]
 pub fn transparent<'a>(t_addrs: &[TAddr], txs: impl IntoIterator<Item = &'a Tx>) -> Vec<Public> {
-    let mut found = Vec::new();
-    for tx in txs {
-        for (index, out) in (0u32..).zip(&tx.t_outputs) {
-            let address = (0u32..).zip(t_addrs).find(|(_, t_addr)| **t_addr == out.t_addr);
-            found.extend(address.map(|(address, _)| Public { tx: tx.id(), index, address, value: out.value }));
-        }
-    }
-    found
+    outputs(t_addrs, txs).filter_map(|(coin, asset)| asset.is_none().then_some(coin)).collect()
+}
+
+/// The wallet's transparent outputs among those of `txs` that carry a token or an object, each with what it
+/// carries.
+#[must_use]
+pub fn held<'a>(t_addrs: &[TAddr], txs: impl IntoIterator<Item = &'a Tx>) -> Vec<(Public, Asset)> {
+    outputs(t_addrs, txs).filter_map(|(coin, asset)| Some((coin, asset?.clone()))).collect()
+}
+
+/// Every output of `txs` at one of `t_addrs`, with what it carries.
+fn outputs<'a>(
+    t_addrs: &[TAddr],
+    txs: impl IntoIterator<Item = &'a Tx>,
+) -> impl Iterator<Item = (Public, Option<&'a Asset>)> {
+    txs.into_iter().flat_map(move |tx| {
+        let id = tx.id();
+        (0u32..).zip(&tx.t_outputs).filter_map(move |(index, out)| {
+            let address = u32::try_from(t_addrs.iter().position(|t_addr| *t_addr == out.t_addr)?).ok()?;
+            let asset = tx.carried.iter().find(|(output, _)| u32::from(*output) == index).map(|(_, asset)| asset);
+            Some((Public { tx: id, index, address, value: out.value }, asset))
+        })
+    })
+}
+
+/// A signed transaction that gives what `held` carries to the address `to`, its deposit with it, the fee paid from
+/// the wallet's plain `coins` and what is left of them sent to `change`; or `None` if the coins do not cover the
+/// fee. Nothing is made, changed or destroyed, so no issuer signs.
+#[must_use]
+pub fn give(
+    seed: &Seed,
+    (held, asset): (&Public, Asset),
+    coins: &[Public],
+    (to, change): (TAddr, TAddr),
+    (fee, height): (u64, u64),
+    randomness: [u8; 32],
+) -> Option<Tx> {
+    let left = total(coins)?.checked_sub(fee)?;
+    let back = (left > 0).then_some(TOutput { value: left, t_addr: change });
+    let to = [TOutput { value: held.value, t_addr: to }].into_iter().chain(back).collect();
+    let mut tx = open(to, None, fee, height);
+    tx.carried = vec![(0, asset)];
+    Some(funded(seed, &[std::slice::from_ref(held), coins].concat(), tx, None, randomness))
 }
 
 /// A signed transaction spending the wallet's transparent `coins` to `to`, in the open, or `None` unless the coins
@@ -65,7 +103,13 @@ pub fn pay(
     randomness: [u8; 32],
 ) -> Option<Tx> {
     let out = to.iter().try_fold(fee, |sum, out| sum.checked_add(out.value))?;
-    let tx = Tx {
+    let tx = open(to, bond, fee, height);
+    (total(coins)? == out).then(|| funded(seed, coins, tx, None, randomness))
+}
+
+/// A transaction with nothing shielded that pays `to`, with no inputs yet.
+fn open(to: Vec<TOutput>, bond: Option<tx::Bond>, fee: u64, height: u64) -> Tx {
+    Tx {
         version: tx::VERSION,
         anchor: [0; 64],
         not_before: height,
@@ -79,6 +123,7 @@ pub fn pay(
         fee,
         proof: vec![],
         bond,
-    };
-    (total(coins)? == out).then(|| funded(seed, coins, tx, None, randomness))
+        carried: vec![],
+        calls: vec![],
+    }
 }

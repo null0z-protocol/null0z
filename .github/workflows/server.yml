@@ -1,5 +1,5 @@
 # Runs the published server setup (null0z.org/setup-server.sh) on a fresh Ubuntu machine, as an operator would,
-# and checks that the node, the relay and the hub come up.
+# and checks that the node comes up as a relay and keeps its name through an update.
 name: Server setup
 
 on:
@@ -23,17 +23,14 @@ jobs:
           sha256sum setup-server.sh
       - name: Run it
         run: sudo env NULL0Z_PRIVATE_OK=1 sh setup-server.sh 10.1.0.1 | tee setup.log
-      - name: The node, the relay and the hub run
+      - name: The node runs as a relay
         run: |
-          systemctl is-active null0z null0z-hub
-          for i in $(seq 60); do sudo ss -ltn | grep -q ':18446 ' && break; sleep 10; done
-          sudo ss -ltn | grep -E ':1844[56] '
+          systemctl is-active null0z
+          sudo ss -ltn | grep ':18445 '
           sudo journalctl -u null0z -o cat --no-pager | head -12
-          sudo journalctl -u null0z-hub -o cat --no-pager | tail -5
-          grep -q "Relay name" setup.log
-          sudo cat /home/null0z/hub/address > hub-before
+          grep "^Relay name" setup.log > name-before
       - name: Run it again, as an update
         run: |
-          sudo env NULL0Z_PRIVATE_OK=1 sh setup-server.sh 10.1.0.1 | tail -12
-          sudo cat /home/null0z/hub/address | cmp - hub-before
-          systemctl is-active null0z null0z-hub
+          sudo env NULL0Z_PRIVATE_OK=1 sh setup-server.sh 10.1.0.1 | tee setup.log
+          grep "^Relay name" setup.log | cmp - name-before
+          systemctl is-active null0z

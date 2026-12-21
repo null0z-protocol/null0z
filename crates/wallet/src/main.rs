@@ -60,8 +60,9 @@
 //!   sign for, from each member's `public-address`, writes it with its members to the multi file and prints it.
 //!   Anyone pays to it as to any public address.
 //! - `wallet multi-spend <node> <multi file> <address file> <amount> <spend file>` writes a spend of every coin at
-//!   the address, the rest back to it; no words. `wallet multi-sign <spend file>` shows what it pays and a code;
-//!   `wallet multi-sign <spend file> <code>` signs it with the words of one member, `k` of them in turn, and
+//!   the address, the rest back to it; no words. `wallet multi-sign <node> <spend file>` shows what it pays, each
+//!   coin it spends that is no plain coin of the address, and a code; `wallet multi-sign <node> <spend file> <code>`
+//!   signs it with the words of one member, `k` of them in turn (with `--carried` where such a coin is spent), and
 //!   `wallet multi-send <node> <spend file>` sends it.
 //! - `wallet serve <store> <node>` is the wallet as a process of its own for the desktop app, answering on standard
 //!   input and output (`serve.rs`); its words are in the file `words` beside the store, sealed.
@@ -300,7 +301,7 @@ const COMMANDS: &str = "wallet new | address <index> | public-address <index> | 
          wallet pay <store> <node> <list file> | fee <store> <node> pay | unshield <file> <amount> [memo]\n       \
          wallet save <store> <node> <backup address file> <amount> | renew <store> <node> <backup address file> <place>\n       \
          wallet take | disclose <store> <node> <place> | move <store> <node> [now]\n       \
-         wallet multi-address <k> <multi file> <member address file>... | multi-sign <spend file> [<code>]\n       \
+         wallet multi-address <k> <multi file> <member address file>... | multi-sign <node> <spend file> [<code> [--carried]]\n       \
          wallet multi-spend <node> <multi file> <address file> <amount> <spend file> | multi-send <node> <spend file>\n       \
          wallet swap-secret <secret file> <lock file> [sha256 | keccak256] | swap-watch <node> <lock file> <secret file>\n       \
          wallet swap-hex <secret file> | swap-import <hex secret> <lock file> <secret file>\n       \
@@ -479,33 +480,43 @@ fn balance(ledger: &Ledger) {
     println!("Height    {}", ledger.end.height);
 }
 
-/// The notes a payment spends and its fee: the one note given, the wallet's free notes that hold `amount` and the
-/// fee for `pays` payments and `open` public bytes, or none when public coins pay.
+/// A transaction's notes, its fee, what it pays and to which payee, or `None` for every one ([`chosen`]).
+type Chosen<'a> = (Vec<wallet::Spent<'a>>, u64, u64, Option<usize>);
+
+/// The notes of each transaction of a payment of `amounts`, one to a payee, its fee, what it pays and to which
+/// payee, or `None` for all: the one note given, or the wallet's free notes that hold the amounts and the fee for
+/// `pays` payments and `open` public bytes in one transaction, or `parted`, each payee's in as many as they take
+/// ([`wallet::parts`]), no note in two.
 fn chosen<'a>(
     ledger: &'a Ledger,
     spent: Option<&wallet::Spent<'a>>,
-    public: &[wallet::Public],
     (pays, open): (usize, usize),
-    asked: (&str, &[&str]),
-    amount: u64,
-) -> io::Result<(Vec<wallet::Spent<'a>>, u64)> {
-    let (scale, too_little) = (ledger.scale(), || Error::other("too little"));
-    let chose = match spent {
-        Some(coin) => (vec![*coin], wallet::fee_at(1, pays, open, scale).ok_or_else(too_little)?),
-        None if public.is_empty() => {
-            // A payment spends the two newest pools' notes, one pool a transaction, and never moves one first: a note
-            // moved just before it would be tied to it.
-            wallet::choose(ledger.free(), pays, amount, open, scale).ok_or_else(|| waiting(ledger))?
-        }
-        // A shielding's coins are the chain's to see: its note is written in common values, a note a digit.
-        None if let ("shield", [_, part]) = asked
-            && *part != "all" =>
-        {
-            (vec![], wallet::shield_fee(units(part)?, open, scale).ok_or_else(too_little)?)
-        }
-        None => (vec![], wallet::spread(0, amount, open, scale).ok_or_else(too_little)?),
-    };
-    Ok(chose)
+    amounts: &[u64],
+    parted: bool,
+) -> io::Result<Vec<Chosen<'a>>> {
+    let scale = ledger.scale();
+    let amount =
+        amounts.iter().try_fold(0u64, |sum, amount| sum.checked_add(*amount)).ok_or(ErrorKind::InvalidInput)?;
+    if let Some(coin) = spent {
+        let fee = wallet::fee_at(1, pays, open, scale).ok_or_else(|| Error::other("too little"))?;
+        return Ok(vec![(vec![*coin], fee, amount, None)]);
+    }
+    // A payment spends the two newest pools' notes, one pool a transaction, and never moves one first: a note moved
+    // just before it would be tied to it.
+    if let Some((coins, fee)) = wallet::choose(ledger.free(), pays, amount, open, scale) {
+        return Ok(vec![(coins, fee, amount, None)]);
+    }
+    if !parted {
+        return Err(waiting(ledger));
+    }
+    let (mut used, mut all) = (std::collections::BTreeSet::new(), vec![]);
+    for (payee, amount) in amounts.iter().enumerate() {
+        let free = ledger.free().filter(|(coin, _)| !used.contains(&coin.nullifier));
+        let parts = wallet::parts(free, pays.min(1), *amount, open, scale).ok_or_else(|| waiting(ledger))?;
+        used.extend(parts.iter().flat_map(|(coins, ..)| coins.iter().map(|(coin, _)| coin.nullifier)));
+        all.extend(parts.into_iter().map(|(coins, fee, paid)| (coins, fee, paid, Some(payee))));
+    }
+    Ok(all)
 }
 
 /// Why the transparent coins do not cover a payment: too little, or the coins a payment sent spends, and its change,
@@ -585,12 +596,11 @@ fn send(
     reader: &Reader,
     store: &Path,
     followed: Followed,
-) -> io::Result<Digest> {
+) -> io::Result<Vec<Digest>> {
     let (ledger, mut node, saved) = followed;
-    let (mut to, mut t_to, mut public, mut memo) = (vec![], vec![], &[][..], [0; note::MEMO]);
+    let (mut to, mut t_to, mut memo) = (vec![], vec![], [0; note::MEMO]);
     let (own, height) = (keys::address(seed, 0).owner, ledger.end.height);
     let (mut backup, mut spent, mut bond, mut swap) = (None, None, None, None);
-    let (one, change) = if command == "shield" { shielding(seed, reader, &ledger, rest)? } else { (vec![], None) };
     let (amount, owner) = match (command, rest) {
         ("relay-bond", [word, amount]) => {
             let (posting, owner) = bonded(&ledger, &sent_bonds(&reader.key, store), word, amount)?;
@@ -599,7 +609,7 @@ fn send(
             (value.checked_add(SIGNS).ok_or(ErrorKind::InvalidInput)?, listed(&owner))
         }
         ("relay-end" | "relay-revoke", [_]) | ("relay-rekey", [_, _]) => {
-            return changed(seed, reader, store, (ledger, node, saved), command, rest);
+            return changed(seed, reader, store, (ledger, node, saved), command, rest).map(|id| vec![id]);
         }
         ("save", [file, amount]) => {
             backup = Some(address(file)?);
@@ -633,47 +643,152 @@ fn send(
             (to, memo) = (vec![(address, amount, text)], text);
             (amount, owner)
         }
-        ("pay-public", [file, amount]) => return public_pay(seed, reader, store, (ledger, node, saved), file, amount),
+        ("pay-public", [file, amount]) => {
+            return public_pay(seed, reader, store, (ledger, node, saved), file, amount);
+        }
         ("unshield", [file, amount]) => {
             t_to.push(TOutput { value: units(amount)?, t_addr: t_address(file)? });
             (t_to[0].value, listed(&t_to[0].t_addr))
         }
-        ("shield", rest) if rest.len() <= 2 => {
-            public = &one;
-            t_to.extend(change);
-            let back = t_to.iter().map(|out| out.value).sum();
-            (wallet::total(public).and_then(|total| total.checked_sub(back)).ok_or(ErrorKind::InvalidData)?, own)
-        }
+        ("shield", rest) if rest.len() <= 2 => (0, own),
         _ => return usage(),
     };
-    let t_in = wallet::total(public).ok_or(ErrorKind::InvalidData)?;
     // A saving is two notes: the saved one and the pointer to it. A swap's lock has a pointer too.
     let pointers = usize::from(backup.is_some()) + usize::from(matches!(swap, Some(wallet::Swap::Lock { .. })));
     let pays = to.len() + usize::from(backup.is_some()) + pointers;
-    let open = tx::open_bytes(public.len(), usize::from(!public.is_empty()), t_to.len(), height)
-        + bond.as_ref().map_or(0, |_| tx::POST);
-    let (coins, fee) = chosen(&ledger, spent.as_ref(), public, (pays, open), (command, rest), amount)?;
+    let open = tx::open_bytes(0, 0, t_to.len(), height) + bond.as_ref().map_or(0, |_| tx::POST);
+    // A payment goes in as many transactions as its notes need; one that does more than pay goes in one.
+    let parted = matches!(command, "pay" | "unshield");
+    let amounts: Vec<u64> = if to.len() > 1 { to.iter().map(|(_, amount, _)| *amount).collect() } else { vec![amount] };
+    let parts = if command == "shield" {
+        shielding(seed, reader, &ledger, rest)?
+    } else {
+        // A part for one payee pays it what the part holds.
+        let part = |(coins, fee, amount, payee): (_, _, u64, Option<usize>)| {
+            let paid = |value: u64| if payee.is_some() { amount } else { value };
+            let to = match payee {
+                Some(at) => to.get(at).map(|(address, _, memo)| (address.clone(), amount, *memo)).into_iter().collect(),
+                None => to.clone(),
+            };
+            let t_to =
+                t_to.iter().map(|out: &TOutput| TOutput { value: paid(out.value), t_addr: out.t_addr }).collect();
+            Part { coins, public: vec![], to, t_to, fee, amount }
+        };
+        chosen(&ledger, spent.as_ref(), (pays, open), &amounts, parted)?.into_iter().map(part).collect()
+    };
     if DRY.get().is_some() {
+        let fee = parts.iter().try_fold(0u64, |sum, part| sum.checked_add(part.fee)).ok_or(ErrorKind::InvalidData)?;
         println!("{}", wallet::coins(fee));
-        return Ok([0; 64]);
+        return Ok(vec![]);
     }
     // A saved note is taken or saved again whole, less the fee.
-    let left = spent.map(|(coin, _)| coin.note.value.checked_sub(fee).ok_or_else(|| Error::other("too little")));
-    let amount = left.transpose()?.unwrap_or(amount);
-    let save = backup.as_ref().map(|backup| (backup, amount));
-    let pay = Payment { coins: &coins, public, to: &to, t_to, fee, swap, save, bond };
+    let mut parts = parts;
+    if let (Some((coin, _)), [part]) = (spent, &mut parts[..]) {
+        part.amount = coin.note.value.checked_sub(part.fee).ok_or_else(|| Error::other("too little"))?;
+    }
+    let save = backup.as_ref().map(|backup| (backup, parts[0].amount));
+    let mut once = Some((swap, save, bond));
+    each(
+        parts,
+        |part| part.amount,
+        |part| {
+            let carried = once.take().unwrap_or_default();
+            paying((seed, reader, store), (&ledger, &mut node, saved.clone()), part, carried, (owner, memo))
+        },
+    )
+}
+
+/// Sends each transaction of a payment by `send`, `paid` what each pays, saying which of how many: their IDs. One
+/// that fails after others went is [`Partly`].
+fn each<T>(
+    parts: Vec<T>,
+    paid: impl Fn(&T) -> u64,
+    mut send: impl FnMut(T) -> io::Result<Digest>,
+) -> io::Result<Vec<Digest>> {
+    let (count, mut ids) = (parts.len(), vec![]);
+    let left: Vec<u64> = parts.iter().map(paid).collect();
+    for part in parts {
+        if count > 1 {
+            say(&format!("payment {} of {count}", ids.len() + 1));
+            // The app counts the parts by this.
+            if !ids.is_empty() {
+                serve::step("proving");
+            }
+        }
+        match send(part) {
+            Ok(id) => ids.push(id),
+            Err(e) if ids.is_empty() => return Err(e),
+            Err(e) => {
+                let left = left[ids.len()..].iter().sum();
+                return Err(Error::new(e.kind(), Partly { ids, count, left, why: e.to_string() }));
+            }
+        }
+    }
+    Ok(ids)
+}
+
+/// A payment of several transactions that stopped part way: those sent stand, and what is left was not paid.
+#[derive(Debug)]
+pub(crate) struct Partly {
+    /// The IDs of those sent.
+    pub(crate) ids: Vec<Digest>,
+    /// How many there were to send.
+    count: usize,
+    /// What the rest would have paid.
+    pub(crate) left: u64,
+    /// Why the next was not sent.
+    pub(crate) why: String,
+}
+
+impl std::fmt::Display for Partly {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (sent, count, left, why) = (self.ids.len(), self.count, wallet::coins(self.left), &self.why);
+        write!(f, "{sent} of {count} payments sent, and they stand; {left} NLZ not sent: {why}")
+    }
+}
+
+impl std::error::Error for Partly {}
+
+/// One transaction of a payment ([`send`]): its notes, the public coins it shields, whom it pays, its fee and what it
+/// pays.
+struct Part<'a> {
+    /// The notes spent.
+    coins: Vec<wallet::Spent<'a>>,
+    /// The public coins shielded.
+    public: Vec<wallet::Public>,
+    /// The addresses paid, each with what it is paid and its memo.
+    to: Vec<(keys::Address, u64, [u8; note::MEMO])>,
+    /// What is paid in the open.
+    t_to: Vec<TOutput>,
+    /// The fee.
+    fee: u64,
+    /// What it pays: a shielding's coins less their change and the fee.
+    amount: u64,
+}
+
+/// Makes `part` of a payment to `owner` from `ledger`, with the swap, saving and bond it carries, proves it, keeps it
+/// in the store `saved` was read from and sends it by `node`: its ID.
+fn paying(
+    (seed, reader, store): (&Seed, &Reader, &Path),
+    (ledger, node, saved): (&Ledger, &mut Node<TcpStream>, Option<Zeroizing<Vec<u8>>>),
+    part: Part<'_>,
+    (swap, save, bond): (Option<wallet::Swap>, Option<(&keys::Address, u64)>, Option<wallet::Posting>),
+    (owner, memo): (Digest, [u8; note::MEMO]),
+) -> io::Result<Digest> {
+    let Part { coins, public, to, t_to, fee, amount } = part;
+    let (height, t_in) = (ledger.end.height, wallet::total(&public).ok_or(ErrorKind::InvalidData)?);
+    let pay = Payment { coins: &coins, public: &public, to: &to, t_to, fee, swap, save, bond };
     let anchor = ledger.anchor_of(coins.first().map_or(ledger.newest(), |(coin, _)| coin.pool));
     let (tx, witness) = wallet::spend(seed, pay, anchor, height, *random()?)
         .ok_or_else(|| Error::other("the coins do not make this payment"))?;
-    // What a shielding moves is what is left of the public coins once the fee is paid.
-    let amount = if public.is_empty() { amount } else { amount.saturating_sub(fee) };
     say(&format!("paying {} and a fee of {}; proving", wallet::coins(amount), wallet::coins(fee)));
     let paid = Paid { public: !public.is_empty(), ..Paid::sent(tx.nullifiers[0], owner, (amount, fee, height), memo) };
     let paid = listing(paid, &to);
     let lot = random()?;
-    let tx = proven(&mut node, &lot, tx, t_in, &witness)?;
+    let tx = proven(node, &lot, tx, t_in, &witness)?;
     let nonce = stamp(&tx);
-    handed(reader, store, (saved, ledger.t_addrs, ledger.bond_addrs), (&mut node, tx, nonce, *lot), height, paid)
+    let watched = (saved, ledger.t_addrs.clone(), ledger.bond_addrs.clone());
+    handed(reader, store, watched, (node, tx, nonce, *lot), height, paid)
 }
 
 /// `tx` with its proof. The relays `lot` draws are drawn before it, and again as they were to send it, so a payment no
@@ -886,32 +1001,25 @@ fn lock_in(kind: char, file: &str) -> io::Result<[u8; 32]> {
     Ok(wallet::lock_parse(kind, std::fs::read_to_string(file)?.trim()).ok_or(ErrorKind::InvalidInput)?)
 }
 
-/// The public coins `shield` moves, all of one address (`rest`'s first, or the one that holds most), and with an amount
-/// after it, not `all`, the change that stays in the open, at an address of its own. One address, since a shielding that
-/// moved every address's coins at once showed them all to be one wallet's. Coins a payment sent still spends are left.
-fn shielding(
-    seed: &Seed,
-    reader: &Reader,
-    ledger: &Ledger,
-    rest: &[&str],
-) -> io::Result<(Vec<wallet::Public>, Option<TOutput>)> {
-    let loose: Vec<wallet::Public> = ledger.loose().cloned().collect();
+/// The shieldings `shield` makes ([`wallet::shieldings`]): with no amount, or `all`, the coins of one address
+/// (`rest`'s first, or the one that holds most) that one transaction takes; with an amount, that address's coins and
+/// then those of the others that hold most, each transaction of one address, the change of the last left in the open
+/// at an address of its own. Coins a payment sent still spends are left.
+fn shielding<'a>(seed: &Seed, reader: &Reader, ledger: &Ledger, rest: &[&str]) -> io::Result<Vec<Part<'a>>> {
+    let (loose, scale) = (ledger.loose().cloned().collect::<Vec<wallet::Public>>(), ledger.scale());
     let address = match rest.first() {
         Some(index) => number(index)?,
-        None => wallet::fullest(&loose, ledger.scale()).ok_or_else(|| short(ledger))?,
+        None => wallet::fullest(&loose, scale).ok_or_else(|| short(ledger))?,
     };
-    let one = wallet::together(&loose, address, ledger.scale());
-    if one.is_empty() {
-        return Err(short(ledger));
-    }
-    let Some(amount) = rest.get(1).filter(|amount| **amount != "all") else { return Ok((one, None)) };
-    let amount = units(amount)?;
-    let open = tx::open_bytes(one.len(), 1, 1, ledger.end.height);
-    let fee = wallet::shield_fee(amount, open, ledger.scale()).ok_or(ErrorKind::InvalidData)?;
-    let rest = wallet::total(&one).and_then(|sum| sum.checked_sub(amount)?.checked_sub(fee));
-    let value = rest.ok_or_else(|| short(ledger))?;
-    let t_addr = if value > 0 { Some(reader.fresh(seed, ledger)?) } else { None };
-    Ok((one, t_addr.map(|t_addr| TOutput { value, t_addr })))
+    let amount = rest.get(1).filter(|amount| **amount != "all").map(|amount| units(amount)).transpose()?;
+    let parts = wallet::shieldings(&loose, address, amount, ledger.end.height, scale).ok_or_else(|| short(ledger))?;
+    let part = |(public, fee, value): (Vec<wallet::Public>, u64, u64)| {
+        let t_to = if value > 0 { vec![TOutput { value, t_addr: reader.fresh(seed, ledger)? }] } else { vec![] };
+        let held = wallet::total(&public).and_then(|held| held.checked_sub(value)?.checked_sub(fee));
+        let amount = held.ok_or(ErrorKind::InvalidData)?;
+        Ok(Part { coins: vec![], public, to: vec![], t_to, fee, amount })
+    };
+    parts.into_iter().map(part).collect()
 }
 
 /// Pays `amount` to the public address in `file` from the wallet's public coins, in the open, the change to
@@ -923,7 +1031,7 @@ fn public_pay(
     followed: Followed,
     file: &str,
     amount: &str,
-) -> io::Result<Digest> {
+) -> io::Result<Vec<Digest>> {
     let (ledger, mut node, saved) = followed;
     let made = public_made(seed, reader, &ledger, file, amount)?;
     serve::step("sending");
@@ -931,41 +1039,50 @@ fn public_pay(
 }
 
 /// The payment [`public_pay`] makes from `ledger`, signed and stamped, with what lists it: all that needs no store,
-/// so a payment can be made while a following under way ends.
+/// so a payment can be made while a following under way ends. One that one transaction cannot hold goes in several
+/// ([`wallet::public_parts`]).
 pub(crate) fn public_made(
     seed: &Seed,
     reader: &Reader,
     ledger: &Ledger,
     file: &str,
     amount: &str,
-) -> io::Result<(tx::Tx, u64, Paid)> {
+) -> io::Result<Vec<(tx::Tx, u64, Paid)>> {
     let (to, amount) = (t_address(file)?, units(amount)?);
     let loose: Vec<wallet::Public> = ledger.loose().cloned().collect();
-    let chosen = wallet::gather(&loose, amount, ledger.end.height, ledger.scale());
-    let (coins, fee) = chosen.ok_or_else(|| short(ledger))?;
-    let change = wallet::total(&coins).ok_or(ErrorKind::InvalidData)? - amount - fee;
-    let mut outputs = vec![TOutput { value: amount, t_addr: to }];
-    if change > 0 {
-        outputs.push(TOutput { value: change, t_addr: reader.fresh(seed, ledger)? });
-    }
-    let tx = wallet::pay(seed, &coins, outputs, None, fee, ledger.end.height, *random()?)
-        .ok_or_else(|| Error::other("the coins do not make this payment"))?;
-    say(&format!("paying {} and a fee of {} in the open", wallet::coins(amount), wallet::coins(fee)));
-    let (key, at, owner, memo) = (tx.id(), ledger.end.height, listed(&to), [0; note::MEMO]);
-    let paid = Paid { open: true, ..Paid::sent(key, owner, (amount, fee, at), memo) };
-    let nonce = stamp(&tx);
-    Ok((tx, nonce, paid))
+    let parts = wallet::public_parts(&loose, amount, ledger.end.height, ledger.scale()).ok_or_else(|| short(ledger))?;
+    let made = |(coins, fee, amount): (Vec<wallet::Public>, u64, u64)| {
+        let change = wallet::total(&coins).ok_or(ErrorKind::InvalidData)? - amount - fee;
+        let mut outputs = vec![TOutput { value: amount, t_addr: to }];
+        if change > 0 {
+            outputs.push(TOutput { value: change, t_addr: reader.fresh(seed, ledger)? });
+        }
+        let tx = wallet::pay(seed, &coins, outputs, None, fee, ledger.end.height, *random()?)
+            .ok_or_else(|| Error::other("the coins do not make this payment"))?;
+        say(&format!("paying {} and a fee of {} in the open", wallet::coins(amount), wallet::coins(fee)));
+        let (key, at, owner, memo) = (tx.id(), ledger.end.height, listed(&to), [0; note::MEMO]);
+        let paid = Paid { open: true, ..Paid::sent(key, owner, (amount, fee, at), memo) };
+        let nonce = stamp(&tx);
+        Ok((tx, nonce, paid))
+    };
+    parts.into_iter().map(made).collect()
 }
 
-/// Keeps and sends the payment [`public_made`] made from `ledger`, whose store was `saved`: its ID.
+/// Keeps and sends the payments [`public_made`] made from `ledger`, whose store was `saved`: their IDs.
 pub(crate) fn public_sent(
     reader: &Reader,
     store: &Path,
     (ledger, node, saved): (&Ledger, &mut Node<TcpStream>, Option<Zeroizing<Vec<u8>>>),
-    (tx, nonce, paid): (tx::Tx, u64, Paid),
-) -> io::Result<Digest> {
-    let watched = (saved, ledger.t_addrs.clone(), ledger.bond_addrs.clone());
-    handed(reader, store, watched, (node, tx, nonce, *random()?), ledger.end.height, vec![paid])
+    made: Vec<(tx::Tx, u64, Paid)>,
+) -> io::Result<Vec<Digest>> {
+    each(
+        made,
+        |(_, _, paid)| paid.amount,
+        |(tx, nonce, paid)| {
+            let watched = (saved.clone(), ledger.t_addrs.clone(), ledger.bond_addrs.clone());
+            handed(reader, store, watched, (&mut *node, tx, nonce, *random()?), ledger.end.height, vec![paid])
+        },
+    )
 }
 
 /// A number written as an argument.

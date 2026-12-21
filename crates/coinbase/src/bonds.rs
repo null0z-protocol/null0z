@@ -388,6 +388,8 @@ mod tests {
             fee: 0,
             proof: vec![],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         }
     }
 

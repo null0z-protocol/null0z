@@ -10,6 +10,8 @@ workspace = true
 
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }
+# A contract's code, run where a transaction changes the contract's tokens or objects.
+contract = { version = "0.1.0", path = "../contract" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }

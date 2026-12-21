@@ -80,7 +80,10 @@
 //!   `"from":"public"` the public coins pay a public `to` in the open, the fewest of one address's coins it needs,
 //!   from the address that pays with the fewest, the change to an address never used (`wallet pay-public`), and `fee`
 //!   takes `from` as `send` does; and
-//!   `move {"passphrase","direction":"shield"|"unshield","amount"[,"direct"]}` → `{"txid"}`. Each says what it
+//!   `move {"passphrase","direction":"shield"|"unshield","amount"[,"direct"]}` → `{"txid","txids"}`: an amount more
+//!   than one transaction holds goes in several, sent together, `txids` all their IDs, `txid` the first's, and `fee`
+//!   is theirs together, with `payments` their number. One stopped part way answers those sent, which stand, with
+//!   `left`, the units not paid, and `why`. Each part says `proving` as it begins. Each says what it
 //!   waits for as it begins, `{"id":n,"event":"reading"|"chain"|"proving"|"sending"}`: the reading under way, the
 //!   chain's last blocks, the proof, the relays. A payment spends the newest pool's notes, or else the pool before's, one pool a payment and its change
 //!   kept there, and never moves a note first. `"direct":true` reads for it from and sends it
@@ -678,7 +681,7 @@ impl Service<'_> {
         step("proving");
         let sent = send(command, &rest, seed, &reader, self.store, followed);
         let went = self.went(&reader, &before, height);
-        Ok(Zeroizing::new(format!(r#"{{"txid":"{}"}}"#, rpc::hex(&sent.map_err(|e| ended(&e, went))?))))
+        answered(sent, went)
     }
 
     /// A payment in the open from the last following's view (`Service::ready`), or `None` if there is none to take:
@@ -704,7 +707,7 @@ impl Service<'_> {
             crate::public_sent(&reader, self.store, (&ledger, &mut node, saved), made)
         });
         let went = self.went(&reader, &before, height);
-        Some(sent.map(|id| Zeroizing::new(format!(r#"{{"txid":"{}"}}"#, rpc::hex(&id)))).map_err(|e| ended(&e, went)))
+        Some(answered(sent, went))
     }
 
     /// The view and the link the last following left, if it ended within `FRESH`, with the store's list of what was
@@ -1354,30 +1357,52 @@ fn unescaped(text: &str) -> Option<String> {
     String::from_utf8(out).ok()
 }
 
-/// The fee a `send` or `move` would pay, its coins chosen as the payment chooses them.
+/// The fee a `send` or `move` would pay, its coins chosen as the payment chooses them: of every transaction it goes in.
 fn fee(view: &Ledger, request: &Json) -> Answer {
     let amount = request.get("amount").number().ok_or_else(|| wrong("amount", "a whole number of units"))?;
     let scale = view.scale();
     // A payment spends the two newest pools' notes, so its fee is reckoned on them.
-    let chosen = |pays| wallet::choose(view.free(), pays, amount, 0, scale).map(|(_, fee)| fee);
+    let chosen = |pays| wallet::parts(view.free(), pays, amount, 0, scale).and_then(|parts| fees(&parts));
     let open = |coins, outputs| tx::open_bytes(coins, 1, outputs, view.end.height);
     let fee = match (request.get("for").text(), request.get("direction").text()) {
         (Some("send"), _) if request.get("from").text() == Some("public") => {
-            let chosen = wallet::gather(&view.public, amount, view.end.height, scale);
-            chosen.map_or_else(|| wallet::fee_at(0, 0, open(1, 2), scale), |(_, fee)| Some(fee))
+            let chosen = wallet::public_parts(&view.public, amount, view.end.height, scale);
+            chosen.map_or_else(|| Some((wallet::fee_at(0, 0, open(1, 2), scale)?, 1)), |parts| fees(&parts))
         }
         (Some("send"), _) => chosen(usize::from(!request.get("to").text().is_some_and(public))),
         (Some("move"), Some("unshield")) => chosen(0),
         (Some("move"), Some("shield")) => {
             let loose: Vec<_> = view.loose().cloned().collect();
-            let coins =
-                wallet::fullest(&loose, scale).map_or(1, |address| wallet::together(&loose, address, scale).len());
-            wallet::shield_fee(amount, open(coins, 1), scale)
+            let parts = wallet::fullest(&loose, scale)
+                .and_then(|first| wallet::shieldings(&loose, first, Some(amount), view.end.height, scale));
+            // With no coins to shield, the fee one coin's shielding would pay.
+            parts.map_or_else(|| Some((wallet::shield_fee(amount, open(1, 1), scale)?, 1)), |parts| fees(&parts))
         }
         _ => return Err(wrong("call", "for is send or move, and a move's direction shield or unshield")),
     };
-    let fee = fee.ok_or_else(|| refused(&waiting(view)))?;
-    Ok(Zeroizing::new(format!(r#"{{"fee":{fee}}}"#)))
+    let (fee, payments) = fee.ok_or_else(|| refused(&waiting(view)))?;
+    Ok(Zeroizing::new(format!(r#"{{"fee":{fee},"payments":{payments}}}"#)))
+}
+
+/// The answer to a payment, `went` whether it left: a payment too large for one transaction goes in several, `txids`
+/// the ID of each, `txid` the first's. One stopped part way answers those sent, which stand, with `left`, the units
+/// not paid, and `why`: the rest is what to pay again, not the whole.
+fn answered(sent: io::Result<Vec<Digest>>, went: bool) -> Answer {
+    let (ids, partly) = match sent {
+        Ok(ids) => (ids, String::new()),
+        Err(e) => match e.get_ref().and_then(|inner| inner.downcast_ref::<crate::Partly>()) {
+            Some(partly) => (partly.ids.clone(), format!(r#","left":{},"why":{}"#, partly.left, quote(&partly.why))),
+            None => return Err(ended(&e, went)),
+        },
+    };
+    let ids: Vec<String> = ids.iter().map(|id| quote(&rpc::hex(id))).collect();
+    let first = ids.first().ok_or_else(|| wrong("amount", "nothing to pay"))?;
+    Ok(Zeroizing::new(format!(r#"{{"txid":{first},"txids":[{}]{partly}}}"#, ids.join(","))))
+}
+
+/// The fees of the transactions a payment goes in, together, and how many they are.
+fn fees<T, U>(parts: &[(T, u64, U)]) -> Option<(u64, usize)> {
+    Some((parts.iter().try_fold(0u64, |sum, (_, fee, _)| sum.checked_add(*fee))?, parts.len()))
 }
 
 /// The wallet command a `send`, `move`, `relay-bond` or `relay-end` is, and what follows it as the command's own words
@@ -1710,6 +1735,8 @@ mod tests {
             fee: 1_000,
             proof: vec![],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         };
         // The following took its view, then a payment from a fresh view was kept in the store and the list.
         let mut view = Ledger::new(Viewer::new(&[7; 32], ADDRESSES));
@@ -2251,6 +2278,6 @@ mod tests {
         assert_eq!(relay("relay-end", format!(r#"{{"name":"{name}"}}"#)), Ok(("relay-end", vec![name])));
         assert_eq!(relay("relay-end", r#"{"name":"ab"}"#.into()), Err("name"));
         let public = fee(&format!(r#"{{"for":"send","from":"public","to":"{home}","amount":5}}"#));
-        assert_eq!(public, Ok(r#"{"fee":1000}"#.into()));
+        assert_eq!(public, Ok(r#"{"fee":1000,"payments":1}"#.into()));
     }
 }

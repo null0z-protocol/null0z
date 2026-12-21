@@ -68,6 +68,8 @@ pub enum Tag {
     TMulti,
     /// A transparent address under a hash lock: its owner's with the secret, the refund's from a height.
     TLocked,
+    /// A contract's transparent address: the hash of its code.
+    TContract,
     /// What an owner tag or a transparent address holds of the enroll secret (spec: "A third switch").
     EnrollCm,
     /// What a transparent address holds beside its ML-DSA key: its SLH-DSA key's hash and its enroll commitment.
@@ -99,6 +101,12 @@ pub enum Tag {
     Lock,
     /// A bond's return: its kind, the posting's first input and which return, so no other note shares its `rho`.
     Returned,
+    /// A site's request to sign in, as the key of a transparent address signs it.
+    Login,
+    /// A relay's vote for a block after an earlier one, as its lasting key signs it.
+    Vote,
+    /// What a contract's code hashes: under a tag no rule of the chain uses.
+    Contract,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -124,6 +132,8 @@ pub enum Second {
     TMulti,
     /// The second half of a transparent address under a hash lock.
     TLocked,
+    /// The second half of a contract's transparent address.
+    TContract,
 }
 
 /// Hashes `parts` under `tag`.
@@ -274,16 +284,17 @@ fn blake2b_compress(h: &[u64; 8], m: &[u64; 16], t: u64, last: bool) -> [u64; 8]
 #[rustfmt::skip]
 fn named(name: Second) -> [u8; 128] {
     let name: &[u8] = match name {
-        Second::Cm     => b"cm2",
-        Second::Inner  => b"inner2",
-        Second::Owner  => b"owner2",
-        Second::Nk     => b"nk2",
-        Second::Enroll => b"enroll2",
-        Second::Move   => b"move2",
-        Second::TAddr  => b"t_addr2",
-        Second::TOther => b"t_other2",
-        Second::TMulti => b"t_multi2",
-        Second::TLocked => b"t_locked2",
+        Second::Cm        => b"cm2",
+        Second::Inner     => b"inner2",
+        Second::Owner     => b"owner2",
+        Second::Nk        => b"nk2",
+        Second::Enroll    => b"enroll2",
+        Second::Move      => b"move2",
+        Second::TAddr     => b"t_addr2",
+        Second::TOther    => b"t_other2",
+        Second::TMulti    => b"t_multi2",
+        Second::TLocked   => b"t_locked2",
+        Second::TContract => b"t_contract2",
     };
     let mut block = [0; 128];
     block[..name.len()].copy_from_slice(name);
@@ -317,45 +328,49 @@ pub fn shake(rate: usize, input: &[u8]) -> impl Iterator<Item = u8> + use<> {
 #[rustfmt::skip]
 fn name(tag: Tag) -> &'static [u8] {
     match tag {
-        Tag::Cm       => b"cm",
-        Tag::Nf       => b"nf",
-        Tag::Dummy    => b"dummy",
-        Tag::Rho      => b"rho",
-        Tag::Owner    => b"owner",
-        Tag::Node     => b"node",
-        Tag::Enc      => b"enc",
-        Tag::Block    => b"block",
-        Tag::Key      => b"key",
-        Tag::Tx       => b"tx",
-        Tag::Inner    => b"inner",
-        Tag::Txs      => b"txs",
-        Tag::TAddr    => b"t_addr",
-        Tag::TKey     => b"t_key",
-        Tag::Check    => b"check",
-        Tag::Jumble   => b"jumble",
-        Tag::Stamp    => b"stamp",
-        Tag::Link     => b"link",
-        Tag::Name     => b"name",
-        Tag::Route    => b"route",
-        Tag::Light    => b"light",
-        Tag::NkCm     => b"nk_cm",
-        Tag::TMulti   => b"t_multi",
-        Tag::TLocked  => b"t_locked",
-        Tag::EnrollCm => b"enroll_cm",
-        Tag::TOther   => b"t_other",
-        Tag::Treasury => b"treasury",
-        Tag::Mined    => b"mined",
-        Tag::Head     => b"head",
-        Tag::Release  => b"release",
-        Tag::Relay    => b"relay",
-        Tag::Merged   => b"merged",
-        Tag::Lot      => b"lot",
-        Tag::Report   => b"report",
-        Tag::Pools    => b"pools",
-        Tag::Move     => b"move",
-        Tag::State    => b"state",
-        Tag::Lock     => b"lock",
-        Tag::Returned => b"returned",
+        Tag::Cm        => b"cm",
+        Tag::Nf        => b"nf",
+        Tag::Dummy     => b"dummy",
+        Tag::Rho       => b"rho",
+        Tag::Owner     => b"owner",
+        Tag::Node      => b"node",
+        Tag::Enc       => b"enc",
+        Tag::Block     => b"block",
+        Tag::Key       => b"key",
+        Tag::Tx        => b"tx",
+        Tag::Inner     => b"inner",
+        Tag::Txs       => b"txs",
+        Tag::TAddr     => b"t_addr",
+        Tag::TKey      => b"t_key",
+        Tag::Check     => b"check",
+        Tag::Jumble    => b"jumble",
+        Tag::Stamp     => b"stamp",
+        Tag::Link      => b"link",
+        Tag::Name      => b"name",
+        Tag::Route     => b"route",
+        Tag::Light     => b"light",
+        Tag::NkCm      => b"nk_cm",
+        Tag::TMulti    => b"t_multi",
+        Tag::TLocked   => b"t_locked",
+        Tag::TContract => b"t_contract",
+        Tag::EnrollCm  => b"enroll_cm",
+        Tag::TOther    => b"t_other",
+        Tag::Treasury  => b"treasury",
+        Tag::Mined     => b"mined",
+        Tag::Head      => b"head",
+        Tag::Release   => b"release",
+        Tag::Relay     => b"relay",
+        Tag::Merged    => b"merged",
+        Tag::Lot       => b"lot",
+        Tag::Report    => b"report",
+        Tag::Pools     => b"pools",
+        Tag::Move      => b"move",
+        Tag::State     => b"state",
+        Tag::Lock      => b"lock",
+        Tag::Returned  => b"returned",
+        Tag::Login     => b"login",
+        Tag::Vote      => b"vote",
+        Tag::Contract  => b"contract",
     }
 }
 

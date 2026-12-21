@@ -224,8 +224,7 @@ impl Ledger {
     /// How many times the floor a payment's fee should be, from how full the last blocks read were, as Bitcoin's
     /// wallets estimate it: a node drops and a miner passes over the lowest fee per byte when blocks fill, so a
     /// floor fee waits while they are full. The floor below half full, then twice it for each eighth fuller, up
-    /// to 16 times when full. Provisional (the owner's wish 2026-12-12 that fees follow congestion; no rule of
-    /// the chain changes).
+    /// to 16 times when full. Provisional (no rule of the chain changes).
     #[must_use]
     pub fn scale(&self) -> u64 {
         let average = self.busy.iter().sum::<usize>() / self.busy.len().max(1);

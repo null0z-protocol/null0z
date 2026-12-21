@@ -18,13 +18,12 @@ pub const MATURITY: u64 = if cfg!(feature = "test-network") {
     200
 };
 
-/// The bond's floor: the least the controller ([`bond_step`]) sets, one coin (the owner's number, 2026-12-13,
-/// protocol 15; spec: "How a relay is paid"). A backstop against steering the bond to nothing; it does not price an
-/// attack. Provisional.
+/// The bond's floor: the least the controller ([`bond_step`]) sets, one coin (protocol 15; spec: "How a relay is
+/// paid"). A backstop against steering the bond to nothing; it does not price an attack. Provisional.
 pub const BOND: u64 = COIN;
 
-/// The relays the bond's controller aims for, `T` (the owner's number, 2026-12-13): the per-/16 and family caps bind
-/// before the stake does. Provisional.
+/// The relays the bond's controller aims for, `T`: the per-/16 and family caps bind before the stake does.
+/// Provisional.
 pub const TARGET: u64 = 6_000;
 
 /// The periods of the launch year, through which the bond is paused ([`bond_paused`]) (spec: "How a relay is paid",
@@ -44,7 +43,7 @@ pub fn bond_paused(height: u64) -> u64 {
 
 /// The bond after a period, ending at block `height`, in which `relays` thousandths of a full relay were registered
 /// (each counting its bond over the bond, at most one): up `1 + (r - T)/(8T)`, at most 9/8; down `1 - (T - r)/(8T)`
-/// to `T/2`, then `15/16 - (T/2 - r)/(4T)`, at least 7/8 (the Cryptographer's continuous form,
+/// to `T/2`, then `15/16 - (T/2 - r)/(4T)`, at least 7/8 (a continuous form, spec:
 /// "How a relay is paid"). Never below the floor ([`bond_floor`]).
 #[must_use]
 pub fn bond_step(height: u64, bond: u64, relays: u64) -> u64 {
@@ -82,10 +81,9 @@ pub fn supply(end: u64) -> u64 {
         })
         .fold(0, u64::saturating_add)
 }
-/// The fewest blocks a relay's bond stays locked from the block that posts it: 26 periods, half a year (the owner's
-/// decision, 2026-12-13, protocol 15; spec: "How a relay is paid"). Its term
-/// weight is 1 at this and 2 at twice it. The test networks keep their short periods, so their terms are 26 of
-/// those.
+/// The fewest blocks a relay's bond stays locked from the block that posts it: 26 periods, half a year (protocol 15;
+/// spec: "How a relay is paid"). Its term weight is 1 at this and 2 at twice it. The test networks keep their short
+/// periods, so their terms are 26 of those.
 pub const TERM: u64 = 26 * WEEK;
 
 /// How long a relay's pay stays locked after the period's end that earns it: 13 periods, a quarter. It leaves the
@@ -221,8 +219,7 @@ pub fn payout(pool: u64, height: u64) -> u64 {
 
 /// The treasury's share of a subsidy, in parts of `PER`: 6.9%.
 const SHARE: u64 = 69;
-/// The relays' share, in parts of `PER`: 6.9% beside the treasury's (the owner's decision, 2026-12-14,
-/// spec: "How a relay is paid"), 10% after it.
+/// The relays' share, in parts of `PER`: 6.9% beside the treasury's (spec: "How a relay is paid"), 10% after it.
 const RELAYS: u64 = 69;
 const RELAYS_LATER: u64 = 100;
 /// The relays' share of the tail: half, so a relay is paid from issuance for ever (E18).
@@ -234,7 +231,7 @@ const PER: u64 = 1_000;
 const START: u64 = 25 * COIN;
 
 /// The least subsidy, 0.3 coins a block for ever: what pays miners and relays when fees alone would not (E18,
-/// the owner's decision 2026-12-14, in place of the cap of 2026-12-13).
+/// in place of a cap on the supply).
 pub const TAIL: u64 = 3 * COIN / 10;
 
 /// The first block the tail pays: the halving's subsidy first falls below `TAIL` in era 7, year 28.
@@ -385,7 +382,7 @@ mod tests {
         assert!((1..2_000).all(|w| relays_least(w) >= relays_least(w - 1)), "never falls");
     }
 
-    /// The Economist's figures for the owner's decision of 2026-12-14 (spec: "Monetary policy").
+    /// The figures of the spec's "Monetary policy".
     #[test]
     fn the_relays_take_6_9_percent_in_era_1_and_10_after() {
         assert_eq!((relay_share(1), reward(1)), (1_725 * COIN / 1_000, 21_550 * COIN / 1_000));

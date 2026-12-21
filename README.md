@@ -18,21 +18,22 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
 - **Shielded payments:** a payment publishes nullifiers, commitments, ciphertexts and one proof. The proof
   shows that the notes spent exist and belong to the spender, that the amounts balance, and that the spender's
   ML-DSA-87 signature over the transaction verifies. It is hash-based: forging one takes about 2^256 hash queries
-  classically and about 2^129 quantum queries. For two notes in and two out it is 565 to 569 kB, takes 5.4 s to make on
-  a 16-thread desktop processor and 0.31 s to verify.
+  classically and about 2^129 quantum queries. For two notes in and two out it is about 645 kB, takes 8 to 9 s to make on
+  a 16-thread desktop processor and 0.3 s to verify.
 - **Transparent pool:** optional public addresses and coins, with shielding and unshielding between the pools.
 - **Proof of work:** RandomX, mined directly or merged with Monero, 300-second blocks, ASERT difficulty from the first
   block.
 - **Supply:** Bitcoin's issuance schedule at 300-second blocks, 20,835,912.5 NLZ, followed by a tail of
   0.3 NLZ a block. No coins exist before the first mined block. For blocks 1 to 419,999, 6.9% of the subsidy
   is paid to a treasury address and 6.9% to the relays' pool, then 10% to the pool.
-- **Block size:** 20 MB without proofs and 40 MB of proofs, about 52 shielded payments a block beside about 17 moves
-  between pools. Up to four proofs of one shape can be merged into one.
+- **Block size:** 20 MB without proofs and 40 MB of proofs, which hold 62 shielded payments. Public payments have
+  4 MB of the 20, room for 537.
 - **Wallet:** a 24-word backup, memos, savings that a second wallet can recover after a lock, and disclosure
   of single payments to a third party.
 - **Network:** links between nodes are encrypted with ML-KEM-1024 and AES-256-GCM. A wallet sends each payment
   through three relays, registered on the chain by a bond, in a wrapped packet, and, when its node is on
-  another machine, reads the chain through them, so the node that serves it does not learn which wallet it is. Payments then spread by Dandelion++.
+  another machine, reads the chain through them, so the node that serves it does not learn which wallet it is. A private payment waits a random time
+  at each relay; a public one then spreads by Dandelion++.
   Nodes and wallets can connect through a SOCKS5 proxy such as Tor's.
 
 The full design is in [docs/spec.md](docs/spec.md).

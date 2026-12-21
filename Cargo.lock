@@ -268,6 +268,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
 
 [[package]]
+name = "contract"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "keys",
+ "tx",
+]
+
+[[package]]
 name = "core-models"
 version = "0.0.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -832,6 +841,15 @@ name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
+
+[[package]]
+name = "login"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "keys",
+ "tx",
+]
 
 [[package]]
 name = "memchr"
@@ -1695,6 +1713,7 @@ version = "0.1.0"
 dependencies = [
  "chain",
  "coinbase",
+ "contract",
  "hash",
  "keys",
  "money",

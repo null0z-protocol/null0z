@@ -114,23 +114,25 @@ pub const GENESIS_ID: Digest = if cfg!(feature = "test-network") {
 /// has seen that far. Provisional.
 pub const CHECKPOINT: Option<(u64, Digest, [u8; monero::Seen::LEN], Digest)> = if cfg!(feature = "public-test-network")
 {
-    // Release 20, on the public test network's chain begun 2026-12-18 13:30 UTC (protocol 18); three servers gave the same.
+    // Release 22, on the public test network's chain begun 2026-12-18 13:30 UTC (protocol 18); servers 1 and 2 gave the same
+    // state, and servers 1 to 3 and node 5 the same block.
     Some((
-        1453,
+        3682,
         [
-            145, 150, 67, 97, 12, 63, 89, 39, 123, 39, 48, 180, 211, 62, 69, 206, 93, 68, 75, 0, 17, 133, 160, 243, 63,
-            31, 97, 51, 18, 91, 32, 198, 34, 37, 131, 163, 235, 158, 215, 185, 72, 32, 33, 3, 234, 21, 92, 96, 128,
-            155, 43, 178, 34, 95, 115, 121, 207, 151, 178, 17, 245, 176, 100, 144,
+            141, 145, 104, 212, 233, 133, 36, 96, 211, 182, 37, 207, 67, 174, 71, 67, 221, 62, 245, 137, 137, 91, 53,
+            31, 56, 220, 134, 223, 15, 197, 84, 234, 139, 2, 6, 170, 52, 6, 86, 234, 53, 103, 38, 141, 95, 135, 148,
+            97, 32, 20, 225, 209, 105, 204, 106, 205, 57, 85, 62, 104, 83, 112, 2, 86,
         ],
         [
-            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
-            0, 0, 0, 0, 208, 63, 37, 107, 0, 0, 0, 0, 126, 52, 26, 121, 206, 127, 86, 46, 43, 30, 71, 49, 19, 126, 105,
-            57, 229, 28, 55, 170, 159, 225, 234, 26, 179, 159, 172, 167, 59, 119, 244, 156,
+            208, 63, 37, 107, 0, 0, 0, 0, 126, 52, 26, 121, 206, 127, 86, 46, 43, 30, 71, 49, 19, 126, 105, 57, 229,
+            28, 55, 170, 159, 225, 234, 26, 179, 159, 172, 167, 59, 119, 244, 156, 224, 113, 39, 107, 0, 0, 0, 0, 254,
+            157, 160, 173, 78, 120, 102, 207, 160, 55, 252, 144, 125, 19, 244, 133, 235, 86, 56, 5, 168, 162, 43, 145,
+            14, 116, 79, 177, 94, 150, 125, 155,
         ],
         [
-            108, 255, 118, 178, 89, 80, 125, 13, 31, 175, 76, 234, 101, 194, 209, 237, 2, 187, 52, 72, 122, 162, 0,
-            141, 191, 85, 196, 145, 184, 232, 53, 63, 240, 114, 103, 183, 99, 60, 196, 192, 72, 221, 161, 224, 133,
-            170, 218, 55, 55, 144, 214, 198, 233, 61, 253, 119, 110, 144, 211, 93, 3, 236, 47, 150,
+            9, 235, 113, 136, 168, 78, 88, 225, 160, 200, 175, 198, 75, 81, 194, 14, 74, 36, 67, 186, 229, 174, 210,
+            97, 249, 120, 175, 97, 11, 52, 32, 184, 2, 12, 216, 21, 171, 167, 53, 38, 27, 228, 189, 221, 30, 198, 149,
+            238, 65, 75, 139, 142, 152, 11, 247, 41, 84, 246, 47, 56, 66, 218, 48, 149,
         ],
     ))
 } else {
@@ -140,7 +142,7 @@ pub const CHECKPOINT: Option<(u64, Digest, [u8; monero::Seen::LEN], Digest)> = i
 /// The chain's total work at its last block when the release is made (`End::total`; `wallet checkpoint` prints it),
 /// below which a wallet believes no chain: not the work at `CHECKPOINT`, which a forged chain branching after it
 /// shares for nothing. 0 for a chain no release has seen, and again after a reset. Provisional.
-pub const WORK: u128 = if cfg!(feature = "public-test-network") { 371_938_498 } else { 0 };
+pub const WORK: u128 = if cfg!(feature = "public-test-network") { 902_148_468 } else { 0 };
 
 /// Bytes of a header on the wire with nothing in `aux`.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8 + 2;

@@ -37,10 +37,10 @@ impl RandomX {
     }
 }
 
-/// The 2 GB dataset of fast mode for the key last asked, one for every mining thread (owner's decision
-/// 2026-12-13: `vendor/randomx-rs` lets a dataset be shared, read-only once built). The first thread to ask for a new
-/// key builds it, about half a minute on one core, while the others wait; the old one is let go then, and freed when
-/// the last machine over it has moved to the new key.
+/// The 2 GB dataset of fast mode for the key last asked, one for every mining thread (`vendor/randomx-rs` lets a
+/// dataset be shared, read-only once built). The first thread to ask for a new key builds it, about half a minute on
+/// one core, while the others wait; the old one is let go then, and freed when the last machine over it has moved to
+/// the new key.
 #[derive(Default)]
 pub struct Dataset(Mutex<Option<([u8; 32], RandomXDataset)>>);
 

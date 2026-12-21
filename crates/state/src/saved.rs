@@ -9,8 +9,9 @@ use coinbase::bonds::{Held, Return, read, written};
 use coinbase::{Checks, Registry};
 use hash::Digest;
 use keys::TAddr;
+use std::collections::{HashMap, VecDeque};
 use tree::Tree;
-use tx::{Entry, take};
+use tx::{Asset, Entry, Token, take};
 
 /// A transparent output and the value and `t_addr` it holds.
 type Coin = ((Digest, u32), (u64, TAddr));
@@ -32,6 +33,12 @@ impl State {
         list(&mut b, &self.unspent, coin);
         b.extend(self.relays.encode());
         list(&mut b, &self.wronged, wronged);
+        // A state that carries nothing is the bytes it was before outputs carried anything.
+        if !self.carried.is_empty() || !self.supply.is_empty() || !self.seen.is_empty() {
+            list(&mut b, &self.carried, asset);
+            list(&mut b, &self.supply, supply);
+            list(&mut b, &self.seen, digest);
+        }
         b
     }
 
@@ -39,7 +46,7 @@ impl State {
     #[must_use]
     pub fn decode(mut b: &[u8]) -> Option<State> {
         let b = &mut b;
-        let state = State {
+        let mut state = State {
             height: number(b)?,
             tip: *take(b)?,
             pools: listed(b, number)?,
@@ -51,10 +58,17 @@ impl State {
             spent: listed(b, read_digest)?,
             maturing: listed(b, read_matured)?,
             history: listed(b, read_pair)?,
+            seen: VecDeque::new(),
             unspent: listed(b, read_coin)?,
+            carried: HashMap::new(),
+            supply: HashMap::new(),
             relays: Registry::decode(b)?,
             wronged: listed(b, read_wronged)?,
         };
+        if !b.is_empty() {
+            (state.carried, state.supply) = (listed(b, read_asset)?, listed(b, read_supply)?);
+            state.seen = listed(b, read_digest)?;
+        }
         b.is_empty().then_some(state)
     }
 }
@@ -79,6 +93,11 @@ impl Undo {
         b.extend(self.bond.to_le_bytes());
         b.extend(self.checks.encode());
         list(&mut b, &self.wronged, wronged);
+        if !self.carried.is_empty() || !self.supply.is_empty() || self.unseen.is_some() {
+            list(&mut b, self.carried.iter().map(|(at, asset)| (at, asset)), asset);
+            list(&mut b, self.supply.iter().map(|(token, amount)| (token, amount)), supply);
+            list(&mut b, &self.unseen, digest);
+        }
         b
     }
 
@@ -86,17 +105,20 @@ impl Undo {
     #[must_use]
     pub fn decode(mut b: &[u8]) -> Option<Undo> {
         let b = &mut b;
-        let undo = Undo {
+        let mut undo = Undo {
             tip: *take(b)?,
             pools: listed(b, number)?,
             window: read_window(b)?,
             trees: listed(b, read_changed)?,
             anchor: maybe(b, read_roots)?.pop(),
             past: maybe(b, read_pair)?.pop(),
+            unseen: None,
             matured: maybe(b, read_matured)?.pop(),
             spent: listed(b, read_digest)?,
             t_spent: listed(b, read_coin)?,
             t_made: listed(b, read_point)?,
+            carried: Vec::new(),
+            supply: Vec::new(),
             bonds: listed(b, read_bond)?,
             returned: listed(b, Return::decode)?,
             relay_pool: number(b)?,
@@ -104,6 +126,10 @@ impl Undo {
             checks: Checks::decode(b)?,
             wronged: listed(b, read_wronged)?,
         };
+        if !b.is_empty() {
+            (undo.carried, undo.supply) = (listed(b, read_asset)?, listed(b, read_supply)?);
+            undo.unseen = maybe(b, read_digest)?.pop();
+        }
         b.is_empty().then_some(undo)
     }
 }
@@ -222,6 +248,25 @@ fn read_matured(b: &mut &[u8]) -> Option<Maturing> {
 
 fn read_point(b: &mut &[u8]) -> Option<(Digest, u32)> {
     Some((*take(b)?, u32::from_le_bytes(*take(b)?)))
+}
+
+/// A transparent output and what it carries.
+fn asset(b: &mut Vec<u8>, (at, asset): (&(Digest, u32), &Asset)) {
+    point(b, at);
+    b.extend(asset.encode());
+}
+
+fn read_asset(b: &mut &[u8]) -> Option<((Digest, u32), Asset)> {
+    Some((read_point(b)?, Asset::decode(b)?))
+}
+
+/// A token and how much of it there is.
+fn supply(b: &mut Vec<u8>, (token, amount): (&Token, &u128)) {
+    b.extend([&token.issuer[..], &token.name, &[token.marks], &amount.to_le_bytes()].concat());
+}
+
+fn read_supply(b: &mut &[u8]) -> Option<(Token, u128)> {
+    Some((Token { issuer: *take(b)?, name: *take(b)?, marks: take::<1>(b)?[0] }, u128::from_le_bytes(*take(b)?)))
 }
 
 fn read_coin(b: &mut &[u8]) -> Option<Coin> {

@@ -4,9 +4,9 @@
 //! value and its `inner`, and its `rho` is fixed by the block height, so anyone can check the amount while the miner
 //! stays hidden, and no miner can pick a `rho` that collides with someone else's note. Its commitment enters the tree
 //! only `money::MATURITY` blocks later: the only way to enforce maturity when spends are private. A miner may take
-//! its part in the open instead (protocol 15, the owner's decision 2026-12-13: private by default, not forced; pools
-//! and exchanges need rewards they can show): a transparent coin, made by no transaction, that is spendable from
-//! the same height a note of the block would be ([`public`]).
+//! its part in the open instead (protocol 15: private by default, not forced; pools and exchanges need rewards they
+//! can show): a transparent coin, made by no transaction, that is spendable from the same height a note of the block
+//! would be ([`public`]).
 //!
 //! For the first four years 6.9% of the subsidy is the treasury's (`money::treasury`; spec: "Governance and
 //! funding"). It is not among the coinbase's outputs: every node makes it, a transparent coin at [`TREASURY`] that

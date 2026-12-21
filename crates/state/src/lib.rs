@@ -21,7 +21,7 @@ use keys::TAddr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tree::Tree;
-use tx::{Entry, Paid, Proved, Tx};
+use tx::{Asset, Entry, Paid, Proved, Token, Tx};
 
 mod saved;
 
@@ -219,7 +219,8 @@ pub enum Reject {
     Proof,
     /// A transparent input that names no unspent output, or one spent twice in this block.
     Unspent,
-    /// A transparent input without its owner's key and signature.
+    /// A transparent input without its owner's key and signature, or a contract's code that says no: as a signature
+    /// does, it holds for the transaction whatever the tip, so a node that is handed one drops who handed it.
     Signature,
     /// A transaction with nothing shielded whose inputs are not its outputs plus its fee.
     Balance,
@@ -243,6 +244,10 @@ pub enum Reject {
     Wrong,
     /// A block that carries a merge while [`MERGES`] is off.
     Merged,
+    /// A transaction that carries tokens or objects below `tx::ASSETS_FROM`; or that spends a coin that carries
+    /// something with a shielded part or a bond; or that makes, changes or destroys
+    /// an issuer's without spending a coin of the issuer's.
+    Asset,
 }
 
 /// Whether a block may carry a merge. Not until a level of the merge's circuit verifies its own merges: until then a
@@ -269,10 +274,15 @@ pub struct Undo {
     checks: Checks,
     anchor: Option<Vec<(u32, Digest)>>,
     past: Option<(u64, u64)>,
+    /// The block's ID that left the ones code reads.
+    unseen: Option<Digest>,
     matured: Option<Maturing>,
     spent: HashSet<Digest>,
     t_spent: Vec<((Digest, u32), (u64, TAddr))>,
     t_made: Vec<(Digest, u32)>,
+    /// What the outputs the block spent carried, and how much of each token it changed there was before.
+    carried: Vec<((Digest, u32), Asset)>,
+    supply: Vec<(Token, u128)>,
     bonds: Vec<(Entry, Option<Held>)>,
     returned: Vec<Return>,
     wronged: Vec<Wronged>,
@@ -352,10 +362,15 @@ pub struct State {
     genesis: u64,
     anchor: (u64, u64),
     history: VecDeque<(u64, u64)>,
+    /// The IDs of the last blocks, the tip's last, at most `contract::PAST` of them: what code reads.
+    seen: VecDeque<Digest>,
     /// What each pool holds, by public accounting.
     pools: Vec<u64>,
     window: Window,
     unspent: HashMap<(Digest, u32), (u64, TAddr)>,
+    /// What unspent outputs carry beside their coins, and how much of each token there is.
+    carried: HashMap<(Digest, u32), Asset>,
+    supply: HashMap<Token, u128>,
     relays: Registry,
     wronged: HashSet<Wronged>,
 }
@@ -372,9 +387,12 @@ impl Default for State {
             genesis: 0,
             anchor: (0, 0),
             history: VecDeque::new(),
+            seen: VecDeque::new(),
             pools: vec![0],
             window: Window::default(),
             unspent: HashMap::new(),
+            carried: HashMap::new(),
+            supply: HashMap::new(),
             relays: Registry::default(),
             wronged: HashSet::new(),
         }
@@ -437,6 +455,27 @@ impl State {
     #[must_use]
     pub fn unspent(&self, tx: &Digest, index: u32) -> Option<(u64, TAddr)> {
         self.unspent.get(&(*tx, index)).copied()
+    }
+
+    /// What transparent output `index` of transaction `tx` carries beside its coins, if it is unspent and carries
+    /// anything.
+    #[must_use]
+    pub fn carried(&self, tx: &Digest, index: u32) -> Option<&Asset> {
+        self.carried.get(&(*tx, index))
+    }
+
+    /// How much of `token` there is. More than any block's outputs can make it: a block holds some tens of
+    /// thousands of outputs of at most 2^64 each, so no rule bounds it, and none could: a bound summed over a
+    /// block that the mempool does not also sum lets two transactions, each good alone, spoil every block.
+    #[must_use]
+    pub fn supply(&self, token: &Token) -> u128 {
+        self.supply.get(token).copied().unwrap_or(0)
+    }
+
+    /// The tokens `tx` makes or destroys, each with the amounts its inputs carried and its outputs carry.
+    fn changes(&self, tx: &Tx) -> (Vec<(Token, u128, u128)>, BTreeSet<TAddr>) {
+        let held = tx.t_inputs.iter().filter_map(|input| self.carried.get(&(input.tx, input.index)));
+        tx::asset::changes(held, tx.carried.iter().map(|(_, asset)| asset))
     }
 
     /// The relays' bonds (`coinbase::bonds`).
@@ -556,18 +595,73 @@ impl State {
         self.admitted(tx, |_| true, false)
     }
 
+    /// Whether every contract `tx` calls says yes to it.
+    fn allowed(&self, tx: &Tx, id: &Digest) -> bool {
+        let coin = |t_addr, value, carries: Option<&Asset>, from| contract::Coin {
+            t_addr,
+            value,
+            carries: carries.cloned(),
+            from,
+        };
+        let spent = tx.t_inputs.iter().filter_map(|input| {
+            let at = (input.tx, input.index);
+            self.unspent.get(&at).map(|&(value, t_addr)| coin(t_addr, value, self.carried.get(&at), Some(at)))
+        });
+        let carried =
+            |n: usize| tx.carried.iter().find(|(output, _)| usize::from(*output) == n).map(|(_, asset)| asset);
+        let made = tx.t_outputs.iter().enumerate().map(|(n, out)| coin(out.t_addr, out.value, carried(n), None));
+        let (spent, made): (Vec<_>, Vec<_>) = (spent.collect(), made.collect());
+        tx.calls.iter().all(|call| {
+            let (contract, args) = (keys::t_contract(&call.code), &call.args[..]);
+            let call_ = contract::Call {
+                contract: &contract,
+                args,
+                tx: id,
+                first: tx.not_before,
+                height: self.height,
+                spent: &spent,
+                made: &made,
+                block: &|height| self.shown(height),
+            };
+            contract::allows(&call.code, &call_)
+        })
+    }
+
+    /// The ID of the block at `height`, if code in the next block reads it: `contract::BURIED` under that block at
+    /// least, and among the ones kept.
+    fn shown(&self, height: u64) -> Option<Digest> {
+        let under = self.height.checked_sub(height).filter(|&under| under >= contract::BURIED)?;
+        let back = usize::try_from(under).ok()?;
+        self.seen.len().checked_sub(back).and_then(|at| self.seen.get(at)).copied()
+    }
+
+    /// Keeps the ID of the block at `height` for code to read, and gives the one that leaves for it.
+    fn sees(&mut self, height: u64, id: Digest) -> Option<Digest> {
+        if (tx::ASSETS_FROM..).contains(&height) {
+            self.seen.push_back(id);
+        }
+        if self.seen.len() as u64 > contract::PAST { self.seen.pop_front() } else { None }
+    }
+
     fn admitted(&self, tx: &Tx, proof_ok: impl Fn(Proved<'_>) -> bool, verify: bool) -> Result<u64, Reject> {
         check(tx.nullifiers.iter().all(|nf| !self.spent.contains(nf)), Reject::Spent)?;
         check(tx.not_before <= self.height, Reject::Early)?;
         check(!tx.shielded() || !money::stopped(self.height), Reject::Stopped)?;
         let (id, mut t_in) = (tx.id(), 0u64);
-        let mut spends = BTreeSet::new();
+        let called: BTreeSet<_> = tx.calls.iter().map(|call| keys::t_contract(&call.code)).collect();
+        let (mut spends, mut held) = (BTreeSet::new(), BTreeSet::new());
         for (i, input) in tx.t_inputs.iter().enumerate() {
             let &(value, t_addr) = self.unspent.get(&(input.tx, input.index)).ok_or(Reject::Unspent)?;
             let before = &tx.t_inputs[..i];
-            let authorized = input.authorized_after(before, &t_addr, &id, tx.not_before, self.height, verify);
-            check(authorized, Reject::Signature)?;
-            spends.insert(t_addr);
+            // A coin at a contract's address is spent by the contract's yes, and by no signature.
+            if input.held() {
+                check(called.contains(&t_addr), Reject::Signature)?;
+                held.insert(t_addr);
+            } else {
+                let authorized = input.authorized_after(before, &t_addr, &id, tx.not_before, self.height, verify);
+                check(authorized, Reject::Signature)?;
+                spends.insert(t_addr);
+            }
             t_in = t_in.checked_add(value).ok_or(Reject::Balance)?;
         }
         check(!verify || tx.bond.as_ref().is_none_or(|bond| bond.signed(&id)), Reject::Signature)?;
@@ -575,6 +669,18 @@ impl State {
         let last = self.history.back().map_or(chain::GENESIS_TIME, |&(time, _)| time);
         let bond = |bond| self.relays.bonds.admits(bond, (self.relays.bond, last), |owner| spends.contains(owner));
         check(tx.bond.as_ref().is_none_or(bond), Reject::Relay)?;
+        // An issuer's tokens and objects come, change and go only with a coin of the issuer's spent.
+        // And what a coin carries goes to an output in the open, never into a note or a bond with its coin.
+        let carries = tx.t_inputs.iter().any(|input| self.carried.contains_key(&(input.tx, input.index)));
+        check(tx.carried.is_empty() || (tx::ASSETS_FROM..).contains(&self.height), Reject::Asset)?;
+        check(!carries || !tx.shielded() && tx.bond.is_none(), Reject::Asset)?;
+        // A contract gives its leave where its code, brought by the transaction, says yes; none is called for nothing.
+        let needed = self.changes(tx).1;
+        check(tx.calls.is_empty() || (tx::ASSETS_FROM..).contains(&self.height), Reject::Asset)?;
+        check(called.iter().all(|contract| needed.contains(contract) || held.contains(contract)), Reject::Asset)?;
+        check(needed.iter().all(|issuer| spends.contains(issuer) || called.contains(issuer)), Reject::Asset)?;
+        // Code is run again for a transaction that waits: the blocks it reads are not the same at every tip.
+        check(self.allowed(tx, &id), Reject::Signature)?;
         if tx.shielded() {
             let open = tx.moves.is_empty() || !tx.t_inputs.is_empty() || !tx.t_outputs.is_empty() || tx.bond.is_some();
             check(!open || !money::sealed(tx.pool, self.height), Reject::Aged)?;
@@ -652,6 +758,22 @@ impl State {
         (before, anchor)
     }
 
+    /// Counts into `supply`, how much of each token a block has changed there is so far, what `tx` makes and
+    /// destroys of each.
+    fn counted(&self, tx: &Tx, supply: &mut BTreeMap<Token, u128>) {
+        for (token, gone, come) in self.changes(tx).0 {
+            let there = supply.entry(token).or_insert_with(|| self.supply(&token));
+            // What is spent was counted when it was made, and no two transactions of a block spend one output.
+            *there = (*there + come).saturating_sub(gone);
+        }
+    }
+
+    /// Sets how much of `token` there is, and gives how much there was.
+    fn set(&mut self, token: Token, amount: u128) -> u128 {
+        let before = if amount == 0 { self.supply.remove(&token) } else { self.supply.insert(token, amount) };
+        before.unwrap_or(0)
+    }
+
     /// Takes the tip block off again, given what applying it returned. Only the latest `Undo` fits.
     pub fn undo(&mut self, undo: Undo) {
         self.height -= 1;
@@ -674,14 +796,21 @@ impl State {
         undo.anchor.into_iter().for_each(|x| self.anchors.push_front(x));
         self.history.pop_back();
         undo.past.into_iter().for_each(|x| self.history.push_front(x));
+        self.seen.pop_back();
+        undo.unseen.into_iter().for_each(|x| self.seen.push_front(x));
         // The block's own nullifiers, not a pass over every one ever spent.
         for nf in &undo.spent {
             self.spent.remove(nf);
         }
         for outpoint in &undo.t_made {
             self.unspent.remove(outpoint);
+            self.carried.remove(outpoint);
         }
         self.unspent.extend(undo.t_spent);
+        self.carried.extend(undo.carried);
+        for (token, before) in undo.supply {
+            self.set(token, before);
+        }
         self.relays.bonds.undo(undo.bonds);
         (self.relays.pool, self.relays.bond) = (undo.relay_pool, undo.bond);
         (self.relays.checks, self.relays.returned) = (undo.checks, undo.returned);
@@ -723,6 +852,7 @@ impl State {
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
         let (newest, mut spent, mut t_spent) = (money::pool_at(h.height), HashSet::new(), BTreeSet::new());
+        let mut supply = BTreeMap::new();
         let mut pools = self.pools_with(newest);
         // New coins alone make room, not the fees a reward carries, which were in the pools.
         let mut window = self.window_at(noted(&block.coinbase).min(money::reward(h.height)));
@@ -737,6 +867,7 @@ impl State {
             }
             check(tx.nullifiers.iter().all(|nf| spent.insert(*nf)), Reject::Spent)?;
             check(tx.t_inputs.iter().all(|input| t_spent.insert((input.tx, input.index))), Reject::Unspent)?;
+            self.counted(tx, &mut supply);
             if tx.shielded() {
                 paid_in(&mut pools, tx, t_in, newest)?;
                 window.left = window.left.saturating_add(leaves(tx, t_in));
@@ -763,6 +894,8 @@ impl State {
         self.maturing.push_back(Maturing::of(&block.coinbase));
         self.spent.extend(&spent);
         let t_spent: Vec<_> = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
+        let carried = t_spent.iter().filter_map(|(at, _)| Some((*at, self.carried.remove(at)?))).collect();
+        let supply = supply.into_iter().map(|(token, now)| (token, self.set(token, now))).collect();
         let wronged: Vec<Wronged> = block.wrongs.iter().map(|wrong| (wrong.name(), wrong.time())).collect();
         self.wronged.extend(&wronged);
         // The treasury's coins that vest here, which no transaction makes (`coinbase::vested`).
@@ -779,11 +912,14 @@ impl State {
                 t_made.push(at);
                 self.unspent.insert(at, (out.value, out.t_addr));
             }
+            let carried = tx.carried.iter().map(|(output, asset)| ((id, u32::from(*output)), asset.clone()));
+            self.carried.extend(carried);
         }
         let before = std::mem::replace(&mut self.relays, relays);
         let (trees, anchor) = self.planted(grown);
         self.history.push_back((h.time, h.difficulty));
         let past = if self.history.len() > chain::MEDIAN_OF { self.history.pop_front() } else { None };
+        let unseen = self.sees(h.height, id);
         // Undoing these blocks need not restore what they set: no block at or below them reads it.
         self.genesis = if h.height == 0 { h.time } else { self.genesis };
         self.anchor = if h.height == chain::ANCHOR { (h.time, h.difficulty) } else { self.anchor };
@@ -797,10 +933,13 @@ impl State {
             checks: before.checks,
             anchor,
             past,
+            unseen,
             matured,
             spent,
             t_spent,
             t_made,
+            carried,
+            supply,
             bonds: changed.before,
             returned: before.returned,
             wronged,
@@ -1048,6 +1187,8 @@ mod tests {
             fee,
             proof: vec![1],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         }
     }
 
@@ -1069,7 +1210,12 @@ mod tests {
 
     /// Spends transparent outputs of address 0, each given as (transaction, index), signed by its owner.
     fn pay(state: &State, from: &[(Digest, u32)], t_outputs: Vec<tx::TOutput>, fee: u64) -> Tx {
-        let keys = t_keys(0);
+        pay_as(0, state, from, t_outputs, fee)
+    }
+
+    /// Spends transparent outputs of address `who`, signed by its owner.
+    fn pay_as(who: usize, state: &State, from: &[(Digest, u32)], t_outputs: Vec<tx::TOutput>, fee: u64) -> Tx {
+        let keys = t_keys(who);
         let input = |&(tx, index): &(Digest, u32)| tx::TInput {
             tx,
             index,
@@ -1180,6 +1326,340 @@ mod tests {
         );
         state.apply(&b, &WORK, b.header.time, |asked| matches!(asked, Proved::Tx(_, 30))).unwrap();
         assert_eq!((open(&state), inside(&state)), (60, mined(&state) - 60));
+    }
+
+    #[test]
+    fn nothing_is_carried_below_its_height_and_a_state_that_carries_nothing_is_saved_as_before() {
+        let (state, id) = funded();
+        let mut tx = pay(&state, &[(id, 0)], vec![pays(90, 0)], 10);
+        tx.carried = vec![(0, Asset::Token(Token { issuer: keys::t_address(t_keys(0)), name: [1; 16], marks: 0 }, 7))];
+        sign(&mut tx, t_keys(0));
+        assert_eq!(refusal(&state, tx) == Some(Reject::Asset), !(tx::ASSETS_FROM..).contains(&state.height()));
+        // What is carried and the blocks code reads are written only where there are any: 24 bytes of lengths
+        // otherwise.
+        let mut plain = state.clone();
+        plain.seen.clear();
+        let mut carrying = plain.clone();
+        carrying.supply.insert(Token { issuer: [0; 48], name: [0; 16], marks: 0 }, 1);
+        assert_eq!(carrying.encode().len(), plain.encode().len() + 24 + 81);
+        assert_eq!(
+            state.encode().len(),
+            plain.encode().len() + if state.seen.is_empty() { 0 } else { 24 + 64 * state.seen.len() }
+        );
+    }
+
+    /// A bound on a token summed over a block would let two transactions, each good alone and both in the mempool,
+    /// make every block built from it invalid.
+    #[test]
+    fn no_two_transactions_that_are_each_admitted_spoil_a_block_by_what_they_make_together() {
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return;
+        }
+        let (mut state, id) = funded();
+        let split = pay(&state, &[(id, 0)], vec![pays(45, 0), pays(45, 0)], 10);
+        let coins = split.id();
+        next(&mut state, vec![split]).unwrap();
+        let points = Token { issuer: keys::t_address(t_keys(0)), name: [1; 16], marks: 0 };
+        let mint = |coin| {
+            let mut tx = pay(&state, &[(coins, coin)], vec![pays(40, 0)], 5);
+            tx.carried = vec![(0, Asset::Token(points, u64::MAX))];
+            sign(&mut tx, t_keys(0));
+            tx
+        };
+        assert!(state.admits(&mint(0), |_| true).is_ok() && state.admits(&mint(1), |_| true).is_ok());
+        let both = vec![mint(0), mint(1)];
+        next(&mut state, both).unwrap();
+        assert_eq!(state.supply(&points), 2 * u128::from(u64::MAX));
+    }
+
+    #[test]
+    fn tokens_and_objects_come_change_and_go_only_with_a_coin_of_their_issuer_s() {
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = funded();
+        let issuer = keys::t_address(t_keys(0));
+        let (points, thing) = (Token { issuer, name: [1; 16], marks: 0 }, |data: &[u8]| Asset::Object {
+            issuer,
+            marks: 0,
+            data: data.to_vec(),
+        });
+        let carrying = |mut tx: Tx, who: usize, carried: Vec<Asset>| {
+            tx.carried = (0..).zip(carried).collect();
+            sign(&mut tx, t_keys(who));
+            tx
+        };
+        let mut steps = vec![];
+        let mut step = |state: &mut State, tx: Tx| {
+            let (id, before) = (tx.id(), state.clone());
+            let b = block(state, vec![tx]);
+            steps.push((before, state.apply(&b, &WORK, b.header.time, |_| true).unwrap()));
+            id
+        };
+
+        // The issuer makes 7 of its token and an object, both for address 1.
+        let out = vec![pays(40, 1), pays(25, 1), pays(25, 0)];
+        let made = carrying(pay(&state, &[(id, 0)], out, 10), 0, vec![Asset::Token(points, 7), thing(b"one")]);
+        let made = step(&mut state, made);
+        assert_eq!((state.supply(&points), state.carried(&made, 1)), (7, Some(&thing(b"one"))));
+        assert_eq!(state.carried(&made, 2), None);
+
+        // Their holder moves and splits them, and can do no more.
+        let held = [(made, 0), (made, 1)];
+        let moved =
+            |carried| carrying(pay_as(1, &state, &held, vec![pays(20, 0), pays(20, 1), pays(20, 1)], 5), 1, carried);
+        for wrong in [
+            vec![Asset::Token(points, 8), thing(b"one")],
+            vec![Asset::Token(points, 6), thing(b"one")],
+            vec![Asset::Token(points, 7), thing(b"two")],
+            vec![Asset::Token(points, 7)],
+            vec![Asset::Token(Token { issuer: keys::t_address(t_keys(1)), name: [1; 16], marks: 0 }, 7), thing(b"one")],
+            vec![Asset::Token(Token { marks: tx::PUBLIC_ONLY, ..points }, 7), thing(b"one")],
+            vec![Asset::Token(points, 7), Asset::Object { issuer, marks: tx::PUBLIC_ONLY, data: b"one".to_vec() }],
+        ] {
+            assert_eq!(refusal(&state, moved(wrong)), Some(Reject::Asset));
+        }
+        let split = moved(vec![Asset::Token(points, 3), thing(b"one"), Asset::Token(points, 4)]);
+        let split = step(&mut state, split);
+        assert_eq!((state.supply(&points), state.carried(&made, 0)), (7, None));
+        assert_eq!(state.carried(&split, 2), Some(&Asset::Token(points, 4)));
+        assert_eq!(state.supply(&Token { marks: tx::PUBLIC_ONLY, ..points }), 0, "a marked token is counted apart");
+
+        // The issuer takes back what it holds: 3 of the token gone, and the object changed.
+        let taken = |carried| carrying(pay(&state, &[(split, 0), (made, 2)], vec![pays(40, 0)], 5), 0, carried);
+        let changed = taken(vec![thing(b"two")]);
+        let changed = step(&mut state, changed);
+        assert_eq!((state.supply(&points), state.carried(&changed, 0)), (4, Some(&thing(b"two"))));
+
+        // What a coin carries never goes into a note or a bond with it, not even by its issuer.
+        let mut shield = pay(&state, &[(changed, 0)], vec![], 1);
+        let notes = spend(&state, [[8; 64], [9; 64]], 1);
+        (shield.nullifiers, shield.outputs, shield.proof) = (notes.nullifiers, notes.outputs, notes.proof);
+        sign(&mut shield, t_keys(0));
+        assert_eq!(refusal(&state, shield), Some(Reject::Asset));
+
+        let bytes = state.encode();
+        assert!(State::decode(&bytes) == Some(state.clone()), "what is carried is saved");
+        for (before, undo) in steps.into_iter().rev() {
+            state.undo(Undo::decode(&undo.encode()).unwrap());
+            assert!(state == before);
+        }
+        assert_eq!(state.supply(&points), 0);
+    }
+
+    /// A signed payout: the contract's code names a key, and its token is made only on that key's word over
+    /// the transaction.
+    #[test]
+    fn a_contract_s_tokens_are_made_only_where_its_code_says_yes() {
+        use contract::op;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = funded();
+        let named = t_keys(1);
+        let key = named.ml_dsa.verification_key.as_ref();
+        let long = u16::try_from(key.len()).unwrap().to_le_bytes();
+        let zero = [&[op::NUMBER][..], &[0; 8]].concat();
+        let code =
+            [&[contract::KIND, op::BYTES][..], &long, key, &[op::TX], &zero, &[op::ARG, op::SIGNED, op::MUST]].concat();
+        let slip = Token { issuer: keys::t_contract(&code), name: [1; 16], marks: 0 };
+        let paid = |amount: u64| {
+            let mut tx = pay(&state, &[(id, 0)], vec![pays(90, 0)], 10);
+            tx.carried = vec![(0, Asset::Token(slip, amount))];
+            sign(&mut tx, t_keys(0));
+            tx
+        };
+        let calling = |mut tx: Tx, code: &[u8], word: Vec<u8>| {
+            tx.calls = vec![tx::Called { code: code.to_vec(), args: vec![word] }];
+            tx
+        };
+        let word = |tx: &Tx| keys::contract_sign(named, &tx.id(), [1; 32]).to_vec();
+
+        assert_eq!(refusal(&state, paid(7)), Some(Reject::Asset), "no contract called");
+        assert_eq!(
+            refusal(&state, calling(paid(7), &code, word(&paid(8)))),
+            Some(Reject::Signature),
+            "a word for another"
+        );
+        let spend_word = keys::t_sign(named, &paid(7).id(), [1; 32]).to_vec();
+        assert_eq!(refusal(&state, calling(paid(7), &code, spend_word)), Some(Reject::Signature), "a spend is no word");
+        let other = [&code[..], &[op::SKIP, 0, 0]].concat();
+        assert_eq!(refusal(&state, calling(paid(7), &other, word(&paid(7)))), Some(Reject::Asset), "another's code");
+        let plain = pay(&state, &[(id, 0)], vec![pays(90, 0)], 10);
+        assert_eq!(
+            refusal(&state, calling(plain, &[contract::KIND], vec![])),
+            Some(Reject::Asset),
+            "called for nothing"
+        );
+
+        let before = state.clone();
+        let made = calling(paid(7), &code, word(&paid(7)));
+        let (made_id, b) = (made.id(), block(&state, vec![made]));
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        assert_eq!(state.supply(&slip), 7);
+
+        // Its holder pays it on with no contract, and makes no more of it.
+        let moved = |amount: u64| {
+            let mut tx = pay(&state, &[(made_id, 0)], vec![pays(80, 1)], 10);
+            tx.carried = vec![(0, Asset::Token(slip, amount))];
+            sign(&mut tx, t_keys(0));
+            tx
+        };
+        assert_eq!((refusal(&state, moved(7)), refusal(&state, moved(8))), (None, Some(Reject::Asset)));
+        state.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(state == before);
+    }
+
+    /// An offer: coins wait at a contract's address, and whoever pays the seller the price takes them.
+    #[test]
+    fn a_coin_a_contract_holds_is_spent_where_its_code_says_yes_and_by_no_signature() {
+        use contract::op;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = funded();
+        let number = |n: u64| [&[op::NUMBER][..], &n.to_le_bytes()].concat();
+        let seller = [&[op::BYTES, 48, 0][..], &keys::t_address(t_keys(1))].concat();
+        let to_seller = [&number(0)[..], &[op::ADDRESS, 1], &seller, &[op::SAME, op::MUST]].concat();
+        let enough = [&number(0)[..], &[op::COINS, 1], &number(30), &[op::LESS, op::NOT, op::MUST]].concat();
+        let code = [&[contract::KIND][..], &to_seller, &enough].concat();
+        let offer = tx::TOutput { value: 40, t_addr: keys::t_contract(&code) };
+        let b = block(&state, vec![pay(&state, &[(id, 0)], vec![offer, pays(50, 0)], 10)]);
+        let offered = b.txs[0].id();
+        let before = state.clone();
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+
+        // The buyer spends the offer's coin with one of their own, which signs.
+        let bought = |price: u64, calls: bool| {
+            let mut tx = pay(&state, &[(offered, 0), (offered, 1)], vec![pays(price, 1), pays(80 - price, 0)], 10);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY], [0; keys::T_ADDR]);
+            sign(&mut tx, t_keys(0));
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE];
+            tx.calls = if calls { vec![tx::Called { code: code.clone(), args: vec![] }] } else { vec![] };
+            tx
+        };
+        assert!(bought(30, true).t_inputs[0].held() && !bought(30, true).t_inputs[1].held());
+        assert_eq!(refusal(&state, bought(30, false)), Some(Reject::Signature), "the contract is not called");
+        assert_eq!(refusal(&state, bought(29, true)), Some(Reject::Signature), "under the price");
+        let signed = pay(&state, &[(offered, 0), (offered, 1)], vec![pays(80, 0)], 10);
+        assert_eq!(refusal(&state, signed), Some(Reject::Signature), "no key is the contract's");
+        let other = tx::Called { code: vec![contract::KIND], args: vec![] };
+        let mut wrong = bought(30, true);
+        wrong.calls = vec![other];
+        assert_eq!(refusal(&state, wrong), Some(Reject::Signature), "another contract says yes to anything");
+        assert_eq!(refusal(&state, bought(30, true)), None);
+        assert_eq!(refusal(&state, bought(45, true)), None, "more than the price");
+        state.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(state == before);
+    }
+
+    /// Code that names one coin says yes to the transaction that spends it, and to no other.
+    #[test]
+    fn code_reads_which_coin_a_transaction_spends() {
+        use contract::op;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = funded();
+        let first = block(&state, vec![pay(&state, &[(id, 0)], vec![pays(40, 0), pays(50, 0)], 10)]);
+        let named = first.txs[0].id();
+        state.apply(&first, &WORK, first.header.time, |_| true).unwrap();
+        let asks_for = |place: u32| {
+            let coin = [&[op::BYTES, 68, 0][..], &named, &place.to_le_bytes()].concat();
+            [&[contract::KIND, op::NUMBER][..], &1u64.to_le_bytes(), &[op::FROM], &coin, &[op::SAME, op::MUST]].concat()
+        };
+        let waits = |place| tx::TOutput { value: 15, t_addr: keys::t_contract(&asks_for(place)) };
+        let second = block(&state, vec![pay(&state, &[(named, 0)], vec![waits(1), waits(2)], 10)]);
+        let made = second.txs[0].id();
+        state.apply(&second, &WORK, second.header.time, |_| true).unwrap();
+        let takes = |n: u32| {
+            let mut tx = pay(&state, &[(made, n), (named, 1)], vec![pays(55, 0)], 10);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY], [0; keys::T_ADDR]);
+            sign(&mut tx, t_keys(0));
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE];
+            tx.calls = vec![tx::Called { code: asks_for(n + 1), args: vec![] }];
+            tx
+        };
+        assert_eq!(refusal(&state, takes(0)), None, "the coin the code names is spent");
+        assert_eq!(refusal(&state, takes(1)), Some(Reject::Signature), "the code names another");
+    }
+
+    /// Code reads the ID of a block once it is buried and while it is kept, in a block or waiting for one.
+    #[test]
+    fn code_reads_a_block_that_is_buried_and_kept() {
+        use contract::op;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = funded();
+        let arg = |n: u64| [&[op::NUMBER][..], &n.to_le_bytes(), &[op::ARG]].concat();
+        let reads = [&arg(0)[..], &[op::AS_NUMBER, op::BLOCK], &arg(1), &[op::SAME, op::MUST]].concat();
+        let code = [&[contract::KIND][..], &reads].concat();
+        let waits = tx::TOutput { value: 40, t_addr: keys::t_contract(&code) };
+        let b = block(&state, vec![pay(&state, &[(id, 0)], vec![waits, pays(50, 0)], 10)]);
+        let (made, at, named) = (b.txs[0].id(), state.height(), b.header.id());
+        apply(&mut state, &b).unwrap();
+        let takes = |state: &State, height: u64, block: Digest| {
+            let mut tx = pay(state, &[(made, 0), (made, 1)], vec![pays(80, 0)], 10);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY], [0; keys::T_ADDR]);
+            sign(&mut tx, t_keys(0));
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE];
+            tx.calls =
+                vec![tx::Called { code: code.clone(), args: vec![height.to_le_bytes().to_vec(), block.to_vec()] }];
+            tx
+        };
+        grow(&mut state, contract::BURIED - 2);
+        assert_eq!(refusal(&state, takes(&state, at, named)), Some(Reject::Signature), "not yet buried");
+        grow(&mut state, 1);
+        assert_eq!(refusal(&state, takes(&state, at, named)), None);
+        assert_eq!(refusal(&state, takes(&state, at, [7; 64])), Some(Reject::Signature), "not its ID");
+        assert_eq!(refusal(&state, takes(&state, at + 1, named)), Some(Reject::Signature), "another height");
+        assert_eq!(refusal(&state, takes(&state, state.height(), named)), Some(Reject::Signature), "not mined");
+        let saved = State::decode(&state.encode()).unwrap();
+        assert!(saved == state && refusal(&saved, takes(&saved, at, named)).is_none());
+
+        // It waits while the block is kept, and no longer.
+        let waiting = takes(&state, at, named);
+        grow(&mut state, contract::PAST - contract::BURIED);
+        assert!(state.still_admits(&waiting).is_ok());
+        let before = state.clone();
+        let b = block(&state, vec![]);
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        assert_eq!(state.still_admits(&waiting), Err(Reject::Signature), "the block is kept no longer");
+        state.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(state == before && state.still_admits(&waiting).is_ok());
+    }
+
+    /// Code reads the height of the block its transaction is in: the next block's, for one that waits.
+    #[test]
+    fn code_reads_the_height_of_its_block() {
+        use contract::op;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = funded();
+        let at = |height: u64| {
+            [&[contract::KIND, op::HEIGHT, op::NUMBER][..], &height.to_le_bytes(), &[op::SAME, op::MUST]].concat()
+        };
+        let due = state.height() + 1;
+        let waits = |height| tx::TOutput { value: 20, t_addr: keys::t_contract(&at(height)) };
+        let paid = pay(&state, &[(id, 0)], vec![waits(due), waits(due + 1), pays(50, 0)], 10);
+        next(&mut state, vec![paid]).unwrap();
+        let made = state.unspent.keys().find(|at| state.unspent[*at].1 == waits(due).t_addr).unwrap().0;
+        let takes = |n: u32| {
+            let mut tx = pay(&state, &[(made, n), (made, 2)], vec![pays(60, 0)], 10);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY], [0; keys::T_ADDR]);
+            sign(&mut tx, t_keys(0));
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE];
+            tx.calls = vec![tx::Called { code: at(due + u64::from(n)), args: vec![] }];
+            tx
+        };
+        let (now, later) = (takes(0), takes(1));
+        assert_eq!(refusal(&state, takes(0)), None);
+        assert_eq!(refusal(&state, takes(1)), Some(Reject::Signature), "a block too soon");
+        assert!(state.still_admits(&now).is_ok() && state.still_admits(&later).is_err());
+        grow(&mut state, 1);
+        assert!(state.still_admits(&now).is_err() && state.still_admits(&later).is_ok(), "a block on");
     }
 
     #[test]

@@ -39,7 +39,9 @@ set REMAP=--config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix
 cargo build --release --locked --offline --features %FEATURES% -p node -p wallet -p start --target-dir %TARGET% %REMAP% || exit /b 1
 set CFLAGS=%CFLAGS% -ffile-prefix-map=%SOURCE%=null0z
 set CXXFLAGS=%CFLAGS%
-set REMAP=--config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=%HOME_CARGO%=cargo', '--remap-path-prefix=%SOURCE%=null0z']"
+rem The app's folder has no .cargo\config.toml, so the linker is told here, as this one tells it for the programs, to
+rem write no time into the program.
+set REMAP=--config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=%HOME_CARGO%=cargo', '--remap-path-prefix=%SOURCE%=null0z', '-Clink-arg=-Wl,--no-insert-timestamp']"
 pushd "%APP%"
 cargo build --release --locked --offline --features %FEATURES% --target-dir %~dp0..\%OUT%-app %REMAP% || exit /b 1
 popd

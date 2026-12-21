@@ -510,6 +510,64 @@ fn the_fewest_largest_notes_are_chosen_with_the_fee_of_their_shape() {
     assert_eq!(chosen(1, 6 * step), None, "never two pools in one");
 }
 
+#[test]
+fn a_payment_larger_than_one_transaction_holds_goes_in_parts() {
+    let (step, address) = (tx::STEP, keys::address(&SEED, 0));
+    let note = |rho: u8| Note { value: 10 * step, rho: [rho; 64], memo: [0; MEMO], lock: None };
+    let outputs: Vec<Output> = (1..=40).map(|i| send(&note(i), &address, [1; 32])).collect();
+    let (anchor, paths) = planted(&outputs);
+    let found = Viewer::new(&SEED, 1).scan((0u64..).zip(&outputs));
+    let found: Vec<Coin> = found
+        .into_iter()
+        .map(|coin| {
+            let path = paths[usize::try_from(coin.position).unwrap()];
+            (coin, path)
+        })
+        .collect();
+    let shown = |amount| {
+        let parts = parts(&found, 1, amount * step, 0, 1)?;
+        Some(parts.iter().map(|(coins, fee, paid)| (coins.len(), fee / step, paid / step)).collect::<Vec<_>>())
+    };
+    assert_eq!(shown(50), Some(vec![(6, 8, 50)]), "one transaction when one holds it, as choose chooses");
+    assert_eq!(shown(300), Some(vec![(16, 8, 150), (16, 8, 150)]), "the largest shape's notes, round, then the rest");
+    assert_eq!(shown(400), None, "the notes hold 400 less the fees");
+    let all = parts(&found, 1, 300 * step, 0, 1).unwrap();
+    let spent: std::collections::BTreeSet<_> =
+        all.iter().flat_map(|(coins, ..)| coins.iter().map(|(coin, _)| coin.nullifier)).collect();
+    assert_eq!(spent.len(), 32, "no note in two");
+    // Each part is a payment of its own to the payee, the last with its change.
+    let theirs = keys::address(&[6; 32], 0);
+    for (coins, fee, paid) in &all {
+        let to = [(theirs.clone(), *paid, [0; MEMO])];
+        let pay = Payment { coins, public: &[], to: &to, t_to: vec![], fee: *fee, swap: None, save: None, bond: None };
+        let (tx, witness) = spend(&SEED, pay, anchor, 8, [2; 32]).unwrap();
+        assert!(spend::holds(&tx, 0, &witness));
+    }
+}
+
+#[test]
+fn a_shielding_larger_than_an_address_takes_the_others_one_address_a_transaction() {
+    let coin = |index, address, value| Public { tx: [2; 64], index, address, value };
+    let mut coins = vec![coin(0, 0, 10_000), coin(1, 0, 10_000), coin(2, 0, 10_000), coin(3, 1, 50_000)];
+    coins.extend((4..304).map(|i| coin(i, 2, 20_000)));
+    let moved = |parts: &[(Vec<Public>, u64, u64)]| {
+        parts.iter().map(|(these, fee, change)| total(these).unwrap() - fee - change).sum::<u64>()
+    };
+    let from = |parts: &[(Vec<Public>, u64, u64)]| parts.iter().map(|(these, ..)| these[0].address).collect::<Vec<_>>();
+    let whole = shieldings(&coins, 0, None, 0, 1).unwrap();
+    assert_eq!((whole.len(), whole[0].0.len(), whole[0].2), (1, 3, 0), "with no amount, one address's coins");
+    let exact = shieldings(&coins, 0, Some(30_000 - whole[0].1), 0, 1).unwrap();
+    assert_eq!((from(&exact), moved(&exact)), (vec![0], 30_000 - whole[0].1), "an address that holds just the amount");
+    let one = shieldings(&coins, 0, Some(20_000), 0, 1).unwrap();
+    assert_eq!((from(&one), moved(&one)), (vec![0], 20_000));
+    assert!(one[0].2 > 0, "the rest is change");
+    let many = shieldings(&coins, 0, Some(3_000_000), 0, 1).unwrap();
+    assert_eq!((from(&many), moved(&many)), (vec![0, 2, 2], 3_000_000), "the address named, then those that hold most");
+    let alone = |(these, ..): &(Vec<Public>, u64, u64)| these.iter().all(|coin| coin.address == these[0].address);
+    assert!(many.iter().all(|part| part.0.len() <= TOGETHER && alone(part)), "one address a transaction");
+    assert_eq!(shieldings(&coins, 0, Some(7_000_000), 0, 1), None, "they hold 6,080,000");
+}
+
 /// The next block on `state`, its reward to `miner`, also applied to `state`.
 #[test]
 fn the_release_carries_the_state_its_checkpoint_names() {
@@ -1295,6 +1353,39 @@ fn a_saved_note_is_spent_with_its_secret() {
 }
 
 #[test]
+fn a_coin_that_carries_something_is_not_paid_with_and_is_given_whole() {
+    let t_addrs = [0, 1].map(|index| keys::t_address(&keys::transparent(&SEED, index)));
+    let points = tx::Asset::Token(tx::Token { issuer: [9; keys::T_ADDR], name: [1; 16], marks: 0 }, 7);
+    let coins = [Public { tx: [1; 64], index: 0, address: 0, value: 50_000 }];
+    let out = |value, to: usize| TOutput { value, t_addr: t_addrs[to] };
+    let mut paid =
+        pay(&SEED, &coins, vec![out(10_000, 0), out(30_000, 1), out(9_000, 1)], None, 1_000, 7, [1; 32]).unwrap();
+    paid.carried = vec![(1, points.clone())];
+    let paid = Tx::decode(&paid.encode()).unwrap();
+
+    let plain = transparent(&t_addrs, [&paid]);
+    assert_eq!(plain.iter().map(|coin| (coin.index, coin.value)).collect::<Vec<_>>(), [(0, 10_000), (2, 9_000)]);
+    let ours = held(&t_addrs, [&paid]);
+    assert_eq!(ours.iter().map(|(coin, asset)| (coin.index, asset)).collect::<Vec<_>>(), [(1, &points)]);
+
+    let (to, change) = ([5; keys::T_ADDR], t_addrs[0]);
+    let given = give(&SEED, (&ours[0].0, points.clone()), &plain[1..], (to, change), (1_000, 8), [2; 32]).unwrap();
+    let given = Tx::decode(&given.encode()).unwrap();
+    assert_eq!(
+        (given.t_outputs[0].value, given.t_outputs[0].t_addr, &given.carried),
+        (30_000, to, &vec![(0, points.clone())])
+    );
+    assert_eq!((given.t_outputs[1].value, given.fee), (8_000, 1_000));
+    let spent = [tx::Asset::Token(tx::Token { issuer: [9; keys::T_ADDR], name: [1; 16], marks: 0 }, 7)];
+    let (changed, issuers) = tx::asset::changes(&spent, given.carried.iter().map(|(_, asset)| asset));
+    assert!(changed.is_empty() && issuers.is_empty(), "no issuer signs");
+    for (input, address) in given.t_inputs.iter().zip([1, 1]) {
+        assert!(input.authorized(&t_addrs[address], &given.id(), 8, 8));
+    }
+    assert!(give(&SEED, (&ours[0].0, points), &plain[1..], (to, change), (9_001, 8), [2; 32]).is_none(), "too little");
+}
+
+#[test]
 fn a_transparent_payment_is_signed_by_each_coins_address() {
     let t_addrs = [0, 1].map(|index| keys::t_address(&keys::transparent(&SEED, index)));
     let coin = |address: u32, value| Public { tx: [address.to_le_bytes()[0]; 64], index: 0, address, value };
@@ -1336,6 +1427,16 @@ fn a_public_payment_takes_the_fewest_coins_of_an_address_and_pays_by_their_size(
     assert_eq!(gather(&dust[..200], 5, 0, 1), None);
     assert_eq!((fullest(&dust[..200], 1), fullest(&dust, 1)), (None, Some(7)));
     assert_eq!((fullest(&coins, 1), fullest(&coins, 50)), (Some(1), Some(1)));
+    // More than one transaction takes goes in several, no coin in two.
+    let lots: Vec<Public> = (0..200).map(|i| coin(i, 7, 10_000)).collect();
+    assert_eq!(gather(&lots, 1_500_000, 0, 1), None, "128 coins at most");
+    let parts = public_parts(&lots, 1_500_000, 0, 1).unwrap();
+    let paid: u64 = parts.iter().map(|(.., paid)| paid).sum();
+    let taken: std::collections::BTreeSet<u32> =
+        parts.iter().flat_map(|(these, ..)| these.iter().map(|c| c.index)).collect();
+    assert_eq!((parts.len(), paid, parts[0].0.len()), (2, 1_500_000, TOGETHER));
+    assert_eq!(taken.len(), parts.iter().map(|(these, ..)| these.len()).sum::<usize>());
+    assert_eq!(public_parts(&lots, 2_000_000, 0, 1), None, "they hold 2,000,000 less the fees");
 }
 
 #[test]
@@ -1511,6 +1612,8 @@ fn transparent_coins_are_found_by_address() {
         fee: 0,
         proof: vec![],
         bond: None,
+        carried: vec![],
+        calls: vec![],
     };
     let found = transparent(&t_addrs, [&tx]);
     let (first, second) = (Public { tx: tx.id(), index: 0, address: 1, value: 7 }, (2, 0, 9));

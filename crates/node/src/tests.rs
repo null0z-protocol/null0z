@@ -313,6 +313,8 @@ fn payment(node: &Test) -> Tx {
         fee: tx::STEP,
         proof: vec![1],
         bond: None,
+        carried: vec![],
+        calls: vec![],
     }
 }
 
@@ -1635,6 +1637,8 @@ fn a_miner_merges_nothing_while_merging_is_off_and_mines_the_payments_with_their
             fee: tx::STEP,
             proof: vec![with],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         }
     };
     for with in 1..=3 {

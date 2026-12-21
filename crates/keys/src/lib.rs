@@ -41,10 +41,16 @@ const RELAY_CONTEXT: &[u8] = b"null0z-relay";
 const REPORT_CONTEXT: &[u8] = b"null0z-report";
 /// The context of a relay's word on a waiting payment, signed with its lasting key.
 const LOCK_CONTEXT: &[u8] = b"null0z-lock";
+/// The context of a relay's vote on blocks, signed with its lasting key.
+const VOTE_CONTEXT: &[u8] = b"null0z-vote";
+/// The context of what a contract's code checks a signature under: a word to a contract is nothing else.
+const CONTRACT_CONTEXT: &[u8] = b"null0z-contract";
 /// What a relay signs the owner of its bond under.
 const BOND_CONTEXT: &[u8] = b"null0z-bond";
 /// What a bond's owner signs the transaction that posts it under.
 const OWNER_CONTEXT: &[u8] = b"null0z-bond-owner";
+/// What a transparent address signs a site's request to sign in under: such a signature spends nothing.
+const LOGIN_CONTEXT: &[u8] = b"null0z-login";
 
 /// The two key pairs that authorize spending: the wallet's shielded ones, or one transparent address's. They
 /// never leave the wallet.
@@ -354,6 +360,13 @@ pub fn t_locked(owner: &TAddr, refund: &TAddr, height: u64, lock: &[u8; 32]) -> 
     halves(hash(Tag::TLocked, &of), second(Second::TLocked, &of))
 }
 
+/// `hash(t_contract, code)`, and the same under the second hash: the transparent address of a contract, which
+/// issues tokens and objects where its code says yes (spec: "Contracts"). Code that differs by a byte is another.
+#[must_use]
+pub fn t_contract(code: &[u8]) -> TAddr {
+    halves(hash(Tag::TContract, &[code]), second(Second::TContract, &[code]))
+}
+
 /// The first [`HALF`] bytes of each digest, as one.
 fn halves(first: Digest, second: Digest) -> TAddr {
     std::array::from_fn(|i| if i < HALF { first[i] } else { second[i - HALF] })
@@ -365,10 +378,36 @@ pub fn t_sign(keys: &Spend, id: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATU
     sign_as(T_CONTEXT, keys, id, randomness)
 }
 
+/// Signs `word` for a contract's code to check, with the key of a transparent address. `randomness` must be fresh.
+#[must_use]
+pub fn contract_sign(keys: &Spend, word: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+    sign_as(CONTRACT_CONTEXT, keys, word, randomness)
+}
+
+/// Whether `signature` is `ml_dsa`'s over `word` as a word to a contract.
+#[must_use]
+pub fn contract_verify(ml_dsa: &[u8; T_KEY], word: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(CONTRACT_CONTEXT, ml_dsa, word, signature)
+}
+
 /// Whether `signature` is `ml_dsa`'s over transaction `id` as a transparent spend.
 #[must_use]
 pub fn t_verify(ml_dsa: &[u8; T_KEY], id: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
     verify_as(T_CONTEXT, ml_dsa, id, signature)
+}
+
+/// Signs the hash of a site's request to sign in as the transparent address of `keys`: the only signature under
+/// this context, and `login::Answer::sign`, which takes a request of one fixed form, its only caller.
+/// `randomness` must be fresh.
+#[must_use]
+pub fn login_sign(keys: &Spend, request: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+    sign_as(LOGIN_CONTEXT, keys, request, randomness)
+}
+
+/// Whether `signature` is `ml_dsa`'s over the hash of a request to sign in.
+#[must_use]
+pub fn login_verify(ml_dsa: &[u8; T_KEY], request: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(LOGIN_CONTEXT, ml_dsa, request, signature)
 }
 
 /// Signs transaction `id` as the one that posts a bond of the transparent address of `keys`. `randomness` must be fresh.
@@ -462,6 +501,12 @@ impl Identity {
     pub fn lock(&self, lock: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
         signed(LOCK_CONTEXT, &self.0, lock, randomness)
     }
+
+    /// Signs the hash of a relay's vote for a block. `randomness` must be fresh.
+    #[must_use]
+    pub fn vote(&self, vote: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
+        signed(VOTE_CONTEXT, &self.0, vote, randomness)
+    }
 }
 
 /// Whether `signature` is the relay's with lasting `key` over the hash of who may hold its bond.
@@ -480,6 +525,12 @@ pub fn report_verify(key: &[u8; T_KEY], report: &Digest, signature: &[u8; T_SIGN
 #[must_use]
 pub fn lock_verify(key: &[u8; T_KEY], lock: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
     verify_as(LOCK_CONTEXT, key, lock, signature)
+}
+
+/// Whether `signature` is the relay's with lasting `key` over the hash of its vote for a block.
+#[must_use]
+pub fn vote_verify(key: &[u8; T_KEY], vote: &Digest, signature: &[u8; T_SIGNATURE]) -> bool {
+    verify_as(VOTE_CONTEXT, key, vote, signature)
 }
 
 /// Whether `signature` is the relay's with lasting `key` over the hash of its notice.
@@ -716,6 +767,16 @@ mod tests {
         assert!(verify(key, &id, &signature));
         assert!(!verify(key, &[4; 64], &signature), "another transaction");
         assert!(!t_verify(key, &id, &signature), "not good as a transparent spend");
+    }
+
+    #[test]
+    fn a_sign_in_spends_nothing() {
+        let (keys, id) = (spend(&SEED), [3; 64]);
+        let (key, signature) = (keys.ml_dsa.verification_key.as_ref(), login_sign(&keys, &id, [1; 32]));
+        assert!(login_verify(key, &id, &signature));
+        assert!(!login_verify(key, &[4; 64], &signature), "another request");
+        assert!(!verify(key, &id, &signature) && !t_verify(key, &id, &signature), "not good as a spend");
+        assert!(!login_verify(key, &id, &t_sign(&keys, &id, [1; 32])), "a spend is no sign-in");
     }
 
     #[test]

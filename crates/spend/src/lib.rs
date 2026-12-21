@@ -171,6 +171,8 @@ mod tests {
             fee: 0,
             proof: vec![],
             bond: None,
+            carried: vec![],
+            calls: vec![],
         };
         change(&mut tx);
         let signature = keys::sign(&keys, &tx.id(), [5; 32]);

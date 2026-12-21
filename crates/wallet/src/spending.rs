@@ -201,6 +201,8 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
         fee,
         proof: vec![],
         bond: None,
+        carried: vec![],
+        calls: vec![],
     };
     let bond = bond.and_then(|bond| posted(seed, bond, &tx, own, randomness));
     let tx = funded(seed, public, tx, bond, randomness);

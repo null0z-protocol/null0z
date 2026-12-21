@@ -138,8 +138,9 @@ key. A packet's rules:
 
 ### A private payment waits at each relay
 
-The sender draws a wait for each of the path's three relays and writes it in that relay's layer: exponential with a mean of 120
-seconds, all three drawn again while one is over 600 seconds or they come to more than 1,320. A relay reads its own wait alone and holds the
+The sender draws a wait for each of the path's three relays and writes it in that relay's layer: exponential with a mean of 20
+seconds, all three drawn again while one is over 120 seconds or they come to more than 300. A relay holds a packet up to 600 seconds,
+so a payment from a wallet that drew the longer waits of before still passes. A relay reads its own wait alone and holds the
 packet that long among the others it holds, so a watcher of its links cannot tell which packet that came is the one that leaves. The
 last relay then tells every peer of the payment at once: the waits have done what a slow first leg is for. A question, and a payment in the
 open, has no wait.
@@ -159,7 +160,7 @@ not mined goes again by the first it keeps, and from its second sending again by
 what drops it. It is the same transaction, taken by the chain once. A first relay reached tells it is full only after
 the packet has come, so one that says so and keeps it sends it on beside the second; it had the sender's address and the
 payment already. A packet whose next relay has no link is tried for 120 seconds more. What a relay holds is in memory:
-one that stops loses it, and the wallet sends the same payment again by other relays, but not before the 1,320 seconds
+one that stops loses it, and the wallet sends the same payment again by other relays, but not before the 300 seconds
 the first three may hold it have passed, so no second first relay sees it while the first copy may still be on its way.
 
 Measured on a private test chain of four relays on one machine: a private payment mined 7 minutes 25 seconds after it was sent, an

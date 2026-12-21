@@ -281,7 +281,7 @@ directly. If the relays do not answer, the wallet says so and reads from the nod
 A relay whose link to a node ends is forgotten by that node until the relay signs a newer notice, so one that
 stops is soon no longer offered to wallets. A payment already wrapped for one that stopped is lost on the way
 and sent again by the wallet the next time it runs: two blocks or more later in the open, and for a private
-payment once its relays can hold it no longer, 22 minutes. A first relay that is full or out of reach is passed
+payment once its relays can hold it no longer, six blocks. A first relay that is full or out of reach is passed
 over at once for the next of the three the wallet keeps (the file `<store>.firsts`, sealed; `docs/network.md`,
 section 4).
 

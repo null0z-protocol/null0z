@@ -46,13 +46,17 @@ const HEAD: usize = 32 + 4 + 2 + SEAL;
 /// The sizes a packet may have, so its size says little of what it carries: a question, a small public payment, a
 /// private payment of any shape, a large public one. Provisional.
 pub const SIZES: [usize; 4] = [1 << 13, 1 << 16, 10 << 16, 1 << 20];
-/// The mean of a node's wait, in seconds. Provisional.
-const WAIT: f64 = 120.0;
-/// The longest a layer may ask its node to hold a packet, in seconds. Provisional.
-pub const LONGEST: u16 = 600;
+/// The mean of a node's wait, in seconds: a third of a block on the public test network, so a payment is mined about
+/// a block and a half after it leaves. Provisional.
+const WAIT: f64 = 20.0;
+/// The longest wait drawn for one node, in seconds. Provisional.
+pub const LONGEST: u16 = 120;
+/// The longest a node holds a packet, in seconds: what wallets drew up to before the waits were shortened, so their
+/// payments still pass. Provisional, down to `LONGEST` once no wallet draws more.
+pub const TAKEN: u16 = 600;
 /// The longest a path's three nodes hold a packet together, in seconds: past it, a payment not in a block is sent
 /// again. Provisional.
-pub const HELD: u16 = 1_320;
+pub const HELD: u16 = 300;
 /// Bytes of a chunk of an answer on its way back.
 pub const CHUNK: usize = SIZES[1];
 /// The most chunks one answer takes: more than the largest answer a wallet asks for.
@@ -269,7 +273,7 @@ impl Keys {
     /// Opens this node's layer of `packet`, which came as `kind`, with its key for an answer and the seconds it is to
     /// hold what it found. `randomness` must be fresh: it fills the packet handed on. `None` if the packet is not of a
     /// size packets have, its layer was not wrapped for this node, under its key and its name, at this size and kind, or
-    /// it asks for a wait over `LONGEST`, or for one with an answer; the bytes come from strangers.
+    /// it asks for a wait over `TAKEN`, or for one with an answer; the bytes come from strangers.
     #[must_use]
     pub fn peel(&self, packet: &[u8], kind: Kind, randomness: &[u8; 32]) -> Option<(Peeled, Back, u16)> {
         let (sealed, rest) = packet.split_first_chunk::<KEY>().filter(|_| SIZES.contains(&packet.len()))?;
@@ -281,7 +285,7 @@ impl Keys {
         let (next, len) = head.split_first_chunk::<32>()?;
         let (len, wait) = len.split_first_chunk::<4>()?;
         let (len, wait) = (usize::try_from(u32::from_le_bytes(*len)).ok()?, u16::from_le_bytes(wait.try_into().ok()?));
-        if wait > if kind == Kind::Ask { 0 } else { LONGEST } {
+        if wait > if kind == Kind::Ask { 0 } else { TAKEN } {
             return None;
         }
         let inside = body.decrypt(&Nonce::<Aes256Gcm>::default(), rest.get(..len.checked_add(SEAL)?)?).ok()?;
@@ -444,7 +448,7 @@ mod tests {
         });
         assert_eq!(lengths[0][..], lengths[1][..3]);
         // Longer than a node holds one, or a question held at all: dropped.
-        let (long, _) = wrap(&path, &[LONGEST + 1], b"a stem", Kind::Packet, || [6; 32]).unwrap();
+        let (long, _) = wrap(&path, &[TAKEN + 1], b"a stem", Kind::Packet, || [6; 32]).unwrap();
         let (asks, _) = wrap(&path, &[1], b"a question", Kind::Ask, || [6; 32]).unwrap();
         assert!(nodes[0].peel(&long, Kind::Packet, &[7; 32]).is_none());
         assert!(nodes[0].peel(&asks, Kind::Ask, &[7; 32]).is_none());
@@ -458,12 +462,12 @@ mod tests {
         assert!(
             drawn.iter().all(|three| three.iter().sum::<u16>() <= HELD && three.iter().all(|wait| *wait <= LONGEST))
         );
-        // The limits take a little off the mean of 120 seconds; of those held a mean wait, as many wait another as of
-        // all waited the first: about 37 in 100.
+        // The limits and whole seconds take a little off the mean of 20 seconds; of those held a mean wait, as many
+        // wait another as of all waited the first: about 37 in 100.
         let mean = all.iter().sum::<u64>() / all.len() as u64;
-        assert!((110..120).contains(&mean), "a mean of {mean}");
+        assert!((18..20).contains(&mean), "a mean of {mean}");
         let past = |seconds| all.iter().filter(|wait| **wait >= seconds).count();
-        let (once, twice) = (past(120) * 100 / all.len(), past(240) * 100 / past(120));
+        let (once, twice) = (past(20) * 100 / all.len(), past(40) * 100 / past(20));
         assert!((34..40).contains(&once) && (32..40).contains(&twice), "{once} and {twice} in 100");
     }
 }

@@ -9,6 +9,7 @@ failed.direct: Send it directly
 failed.refused: The first relay did not take it, so nothing was sent and nothing left your wallet. Try again in a minute.
 failed.relays.lead: The wallet could not find three relays, so it did not send. Nothing left your wallet.
 failed.title: The payment did not go through
+failed.waits: The network has not confirmed it has the payment. Do not send it again. Type activity to see what happens to it.
 first.check.again: Not sure of your paper? Go back to see the 24 words again.
 first.check.lead: Type words 4, 11 and 19 from your paper.
 first.check.title: Check what you wrote

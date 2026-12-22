@@ -41,7 +41,7 @@ proof of work, and from notices signed by keys the chain names.
 - **Onion keys.** A relay's onion key (ML-KEM-1024) is in its notice, signed by its lasting key; `crates/route` opens
   packets under it. A relay makes a new onion key every 24 hours and at each start, signs a notice for it, and opens
   packets under the old one for two hours more, for senders that read an older notice. A client takes an onion key only from a notice
-  whose name the chain registered, never on a peer's word.
+  whose name the chain registered, never on a peer's word, and passes over a relay whose key is no ML-KEM-1024 key.
 - **Settled registrations.** A notice counts only for a bond 12 blocks deep, so the registry a path is drawn from
   survives a short reorganization. The chain's consensus is part of the anonymity system.
 - **Randomness.** Block IDs seed the checkers' draw: each stretch's draw is seeded by the block 10 before it, hashed

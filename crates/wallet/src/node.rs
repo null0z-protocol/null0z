@@ -685,12 +685,13 @@ impl<S: Read + Write> Node<S> {
         self.drawn_but(randomness, &[])
     }
 
-    /// As [`Node::drawn`], with none of the relays named `but`.
+    /// As [`Node::drawn`], with none of the relays named `but`, which took nothing: with too few beside them it is they
+    /// that are missing, so the error is [`UNTAKEN`], which tells no one to send by the node.
     fn drawn_but(&self, randomness: &[u8; 32], but: &[[u8; 32]]) -> io::Result<Vec<Notice>> {
         let mut notices = backed(self.notices.clone(), &self.relays);
         notices.retain(|notice| !but.contains(&keys::node_name(&notice.key)));
         let path = first(notices, &self.firsts, &self.since, self.height, randomness);
-        if path.len() == 3 { Ok(path) } else { Err(Error::other(UNWRAPPED)) }
+        if path.len() == 3 { Ok(path) } else { Err(Error::other(if but.is_empty() { UNWRAPPED } else { UNTAKEN })) }
     }
 
     /// Sends `message` and waits for the answer `wanted` picks; anything else the node says meanwhile is passed

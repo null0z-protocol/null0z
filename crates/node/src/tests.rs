@@ -318,6 +318,23 @@ fn payment(node: &Test) -> Tx {
     }
 }
 
+#[test]
+fn a_payment_early_at_one_tip_is_taken_at_the_next_and_one_with_a_false_proof_stays_refused() {
+    let (a, _) = checking("early", &mine(2), |asked| !matches!(asked, Proved::Tx(tx, _) if tx.proof == [9]));
+    let peer: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let sent = |tx: &Tx| a.told_all(Tx::decode(&tx.encode()).unwrap(), mempool::stamp(tx), peer);
+    let waits = |tx: &Tx| lock(&a.pool).held(&tx.id()).is_some();
+    // Its maker's chain is a block ahead of this node's.
+    let early = Tx { not_before: a.height() + 1, ..payment(&a) };
+    let forged = Tx { nullifiers: vec![[3; 64], [4; 64]], proof: vec![9], ..payment(&a) };
+    assert_eq!(sent(&early), Err(Invalid(Reject::Early)));
+    assert_eq!(sent(&forged), Err(Invalid(Reject::Proof)));
+    assert!(sent(&early).is_ok() && !waits(&early), "sent again at one tip it is not looked at");
+    assert!(a.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, &a.work).unwrap());
+    assert!(sent(&early).is_ok() && waits(&early), "the block it waited for is there");
+    assert!(a.refuses(&[crate::transactions::whole(&forged)]), "no block makes a false proof hold");
+}
+
 /// `tx` posting the bond of `relay`, which `owner` is to own and signs.
 fn posting(mut tx: Tx, relay: &keys::Identity, owner: &keys::Spend) -> Tx {
     let returns = [0, 1].map(|index| {
@@ -796,6 +813,40 @@ fn a_spoiled_copy_of_a_payment_does_not_have_the_payment_passed_over() {
     assert_eq!(lock(&a.later).len(), 1, "the payment is asked for");
     assert_eq!(sent(&tx, mempool::stamp(&tx)), Ok(()));
     assert!(lock(&a.pool).held(&tx.id()).is_some(), "and taken");
+}
+
+#[test]
+fn a_packets_payment_costs_the_relay_it_came_by_only_where_a_check_was_forced() {
+    let good = |proved: Proved<'_>| matches!(proved, Proved::Tx(tx, _) if tx.proof == [1]);
+    let (a, _) = checking("spoils", &mine(2), good);
+    let (at, wrapped) = (SocketAddr::from(([10, 0, 0, 7], 1)), std::cell::Cell::new(0));
+    // Each packet is another: one that comes twice is not opened.
+    let came = |tx: &Tx, nonce| {
+        wrapped.set(wrapped.get() + 1);
+        let stem = Message::Stem(Box::new(Tx::decode(&tx.encode()).unwrap()), nonce).encode();
+        let packet = route::wrap(&[a.hop()], &[], &stem, route::Kind::Packet, || [wrapped.get(); 32]).unwrap().0;
+        assert!(a.packet(at, &packet, false));
+        lock(&a.packets).iter().find(|(ip, ..)| *ip == at.ip()).map_or(0, |(.., count)| *count)
+    };
+    let tx = payment(&a);
+    let nonce = mempool::stamp(&tx);
+    assert_eq!((came(&tx, nonce), lock(&a.pool).held(&tx.id()).is_some()), (0, true));
+    assert_eq!(came(&tx, nonce), 0, "sent again while it waits here");
+    let places = || {
+        let proofs = lock(&a.proofs);
+        (proofs.1, proofs.2)
+    };
+    assert_eq!(places(), (1, 1), "the one taken in");
+    let early = |n| Tx { not_before: a.height() + 1, nullifiers: vec![[n; 64], [n + 1; 64]], ..payment(&a) };
+    assert_eq!(came(&early(3), mempool::stamp(&early(3))), 0, "a block early");
+    let sent = Message::Tx(Box::new(early(7)), mempool::stamp(&early(7)));
+    assert_eq!(a.take(sent, at), Err(Invalid(Reject::Early)));
+    assert_eq!(places(), (1, 1), "no proof was checked for either, so their places are free again");
+    let bare = Tx { nullifiers: vec![[5; 64], [6; 64]], ..payment(&a) };
+    let unstamped = (0..u64::MAX).find(|nonce| !mempool::shows(&bare, *nonce)).unwrap();
+    assert_eq!((came(&bare, unstamped), places()), (0, (1, 1)), "nor does it take a proof's place");
+    let forged = Tx { proof: vec![2], ..bare };
+    assert_eq!((came(&forged, mempool::stamp(&forged)), places()), (SPOILED, (2, 2)));
 }
 
 #[test]
@@ -1849,10 +1900,14 @@ fn a_padded_link_that_goes_quiet_is_dropped_before_one_that_is_not_padded() {
     until(|| a.link(padded).is_some_and(|link| lock(&link.seal).padded()));
     // A node goes on to its questions: the shorter limit holds from what it says next.
     let (_other, _link, plain) = joined([8; 64]);
+    // It speaks last, by half of what lies between the two limits, so it goes first by the shorter one alone. Both
+    // gone at once is no failure: a machine that stalls past both limits says nothing of either.
+    thread::sleep(SILENT.saturating_sub(HUSHED) / 2);
     seal.send(&mut stream, &Message::Quiet.encode()).unwrap();
-    until(|| a.link(padded).is_none());
-    assert!(a.link(plain).is_some(), "the one that is not padded may be quiet for longer");
-    until(|| a.link(plain).is_none());
+    let gone = |at| a.link(at).is_none();
+    until(|| gone(padded) || gone(plain));
+    assert!(gone(padded), "the one that is not padded may be quiet for longer");
+    until(|| gone(plain));
 }
 
 #[test]
@@ -2232,7 +2287,7 @@ fn a_wallet_hands_its_payment_to_a_relay_as_a_client_and_it_reaches_the_last_of_
 }
 
 #[test]
-fn a_client_past_its_packet_budget_is_not_heard_but_keeps_its_link() {
+fn a_client_past_its_packet_budget_is_told_so_and_keeps_its_link() {
     let (relay, at, _) = serving("clients-budget", false);
     let (mut stream, mut seal, mut open) = linked(at);
     seal.send(&mut stream, &Message::Client.encode()).unwrap();
@@ -2241,7 +2296,15 @@ fn a_client_past_its_packet_budget_is_not_heard_but_keeps_its_link() {
     }
     seal.send(&mut stream, &Message::GetBlock([0; 64]).encode()).unwrap();
     // What the relay says first comes before the answer.
-    while !matches!(Message::decode(&open.receive(&mut stream).unwrap()), Some(Message::Missing(_))) {}
+    let mut full = 0;
+    loop {
+        match Message::decode(&open.receive(&mut stream).unwrap()) {
+            Some(Message::Missing(_)) => break,
+            Some(Message::Refused(..)) => full += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(full, 1, "the one packet past it went nowhere, and the wallet hears so");
     assert_eq!(lock(&relay.clients).len(), 1, "the link still holds its place");
 }
 
@@ -2254,6 +2317,48 @@ fn a_client_that_sends_a_transaction_is_dropped() {
     seal.send(&mut stream, &Message::Tx(Box::new(payment(&relay)), 0).encode()).unwrap();
     until(|| lock(&relay.clients).is_empty());
     assert!(lock(&relay.pool).held(&payment(&relay).id()).is_none(), "nor is its transaction taken");
+}
+
+#[test]
+fn a_payment_too_few_relays_are_left_for_is_said_to_be_untaken_only_where_one_took_nothing() {
+    let (a, at, relays, [tx, _]) = locking("too-few");
+    let mut wallet = reader(at);
+    wallet.relays = lock(&a.forks).state().bonds().clone();
+    // Three relays of three owners, none of which is there to be reached.
+    let gone = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+    for (relay, n) in relays.iter().zip(1..) {
+        let name = keys::node_name(relay.key());
+        let bond = wallet.relays.registered().iter().find(|(_, held)| held.name == name).unwrap().0;
+        let (key, signature) = (Box::new(*relay.key()), Box::new([0; peer::AM_SIGNATURE]));
+        let route = route::Keys::new([n; 64], name).public();
+        let mut notice = Notice { key, bond, place: gone, route, time: now(), signature };
+        *notice.signature = relay.notice(&notice.signed(), [1; 32]);
+        wallet.notices.push(notice);
+        wallet.since.push((name, [n; keys::T_ADDR], 1));
+    }
+    wallet.height = a.height();
+    let mut said = || wallet.stamped(Tx::decode(&tx.encode()).unwrap(), 0, [8; 32]).unwrap_err().to_string();
+    assert_eq!(said(), wallet::UNTAKEN, "the first of three is not reached, and two are left");
+    wallet.notices.pop();
+    let mut said = || wallet.stamped(Tx::decode(&tx.encode()).unwrap(), 0, [8; 32]).unwrap_err().to_string();
+    assert_eq!(said(), wallet::UNWRAPPED, "only two answered");
+}
+
+#[test]
+fn a_registered_relay_s_notice_with_no_key_for_packets_is_not_taken() {
+    let (a, _, relays, _) = locking("no-key");
+    let name = keys::node_name(relays[0].key());
+    let bond = lock(&a.forks).state().bonds().registered().iter().find(|(_, held)| held.name == name).unwrap().0;
+    let notice = |route: [u8; route::KEY]| {
+        let (key, signature) = (Box::new(*relays[0].key()), Box::new([0; peer::AM_SIGNATURE]));
+        let mut notice = Notice { key, bond, place: "127.0.0.1:1".parse().unwrap(), route, time: now(), signature };
+        *notice.signature = relays[0].notice(&notice.signed(), [1; 32]);
+        notice
+    };
+    // This node is a relay too, so its own notice may be among them.
+    let held = || a.relays().iter().any(|n| keys::node_name(&n.key) == name);
+    assert!(!a.noticed(notice([0xff; route::KEY]), None) && !held());
+    assert!(a.noticed(notice(route::Keys::new([1; 64], name).public()), None) && held());
 }
 
 #[test]

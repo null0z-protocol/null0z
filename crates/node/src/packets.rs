@@ -10,7 +10,9 @@ use crate::{
     ASK, ASKED, BACK, BACKS, CLIENTS, COVER, EPOCH, Link, Node, PACKETS, PROOFS, SHARE, SPOILED, TICK, WAYS_BACK,
     WAYS_EVERY, group, lock, now, passes, random,
 };
+use mempool::Refused::{self, Clash, Fee, Full, Invalid, Stamp, Window};
 use peer::Message;
+use state::Reject;
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, SocketAddr, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
@@ -177,10 +179,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// held, as elsewhere; its own are always checked. One past
     /// the budget is let go unread and its sender kept: whoever made it sends it again.
     pub(crate) fn budgeted(&self, id: &[u8; 64], from: Option<SocketAddr>) -> bool {
-        if lock(&self.pool).held(id).is_some() && !self.stemming().contains(id) {
+        if self.waits(id) {
             return true;
         }
-        let came = from.is_some_and(|from| !lock(&self.book).dialed.contains(&from));
+        let came = self.came(from);
         let (now, mut proofs) = (now(), lock(&self.proofs));
         if proofs.0 + 60 <= now {
             *proofs = (now, 0, 0);
@@ -191,6 +193,34 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         proofs.1 += 1;
         proofs.2 += u32::from(came);
         true
+    }
+
+    /// Gives back the place [`Node::budgeted`] took for the transaction `id` from `from`, if it was `refused` for what
+    /// costs little to see. A proof and a signature cost, so one refused for those keeps its place; so does one refused
+    /// for want of room, which is not remembered (`admit`).
+    pub(crate) fn given_back(&self, id: &[u8; 64], from: Option<SocketAddr>, refused: &Refused) {
+        let cheap = match refused {
+            Clash | Fee => true,
+            Invalid(reject) => !matches!(reject, Reject::Proof | Reject::Signature),
+            Stamp | Full | Window => false,
+        };
+        if !cheap || self.waits(id) {
+            return;
+        }
+        let came = self.came(from);
+        let mut proofs = lock(&self.proofs);
+        proofs.1 = proofs.1.saturating_sub(1);
+        proofs.2 = proofs.2.saturating_sub(u32::from(came));
+    }
+
+    /// Whether the transaction `id` waits here and is past its first leg.
+    fn waits(&self, id: &[u8; 64]) -> bool {
+        !self.stemming().contains(id) && lock(&self.pool).held(id).is_some()
+    }
+
+    /// Whether `from` is a peer that came to this node, not one it chose.
+    fn came(&self, from: Option<SocketAddr>) -> bool {
+        from.is_some_and(|from| !lock(&self.book).dialed.contains(&from))
     }
 
     /// Notes that the peer at `from` holds the waiting transaction `id`, to be asked for when a proof may be
@@ -310,11 +340,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         match message {
             Message::Quiet => {}
             Message::GetRelays => written(self.link(at), &Message::Relays(self.relays()).encode()),
-            // A wallet's payment, the first leg's: handed on as from a peer. One past its address's budget, or seen
-            // already, is dropped and the link kept, as a peer's is.
+            // A wallet's payment, the first leg's: handed on as from a peer. One seen already is dropped and the link
+            // kept, as a peer's is.
             Message::Packet(packet) => {
-                if self.counted(at, 1) && !self.packet(at, &packet, true) {
-                    // The wallet goes by another relay, rather than wait on a payment that is not on its way.
+                if !self.counted(at, 1) || !self.packet(at, &packet, true) {
+                    // Past its address's budget, or no room: the wallet goes by another relay, rather than wait on a
+                    // payment that is not on its way.
                     written(self.link(at), &Message::Refused([0; 64], "full".into()).encode());
                 }
             }
@@ -384,15 +415,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 let Some(Message::Stem(tx, nonce)) = Message::decode(&bytes) else { return };
                 #[cfg(feature = "privacy-tests")]
                 trace::trace("packet", mark, "told", bytes.len());
-                // Who handed the packet on could not read it, so it is told like any other peer, and is not blamed. A
-                // refused one counts as `SPOILED` packets against its address, so packets that force proof checks run
-                // out the minute soon.
+                // One with no stamp is let go before any check.
+                if !mempool::shows(&tx, nonce) {
+                    return;
+                }
+                // Who handed the packet on could not read it, so it is told like any other peer, and is not blamed. One
+                // with a false proof or signature counts as `SPOILED` packets against its address, so packets that
+                // force such checks run out the minute soon. No other does: the packets of many wallets go by that
+                // address.
                 let taken = if waited {
                     self.told_all(*tx, nonce, at)
                 } else {
                     self.stemmed(Message::Stem(tx, nonce), Some(at), false)
                 };
-                if taken.is_err() {
+                if matches!(taken, Err(Invalid(Reject::Proof | Reject::Signature))) {
                     self.counted(at, SPOILED);
                 }
             }

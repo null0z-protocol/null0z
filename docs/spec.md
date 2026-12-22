@@ -485,9 +485,9 @@ coin. The model is Zcash's: two pools, coins move between them in the open.
 - A spend of a k-of-n address carries both signatures of every signer at every height. One of one is such an address,
   for savings and large sums.
 - Whoever can forge ML-DSA-87 can take the coins of an address whose key a spend has shown. So a wallet spends every
-  coin of an address together, up to 128 in a transaction, less those worth less than a step of the fee, and sends
-  the change to an address of a range kept for change (`wallet::CHANGE`), the next one each time, fewer than 32 past
-  the last one mined (`wallet::AHEAD`), so a wallet read back from its words finds them all.
+  coin of an address together, up to 128 in a transaction, 40 beside a proof, less those worth less than a step of the
+  fee, and sends the change to an address of a range kept for change (`wallet::CHANGE`), the next one each time, fewer
+  than 32 past the last one mined (`wallet::AHEAD`), so a wallet read back from its words finds them all.
 - One transaction format. A transaction may have transparent inputs and outputs, shielded ones, or both:
   - Transparent only: no proof. Inputs = outputs + fee, checked by every node directly.
   - Shielding (transparent in, notes out) and unshielding (notes in, transparent out): the proof's balance takes
@@ -1532,6 +1532,8 @@ point). Provisional. What can be traced depends on where the fault was:
     - **A node opens at most 60 packets a minute for one peer** (provisional) and drops the rest: a packet
       costs its sender nothing that a node on the way can see, so until packets are paid for this is all
       that bounds the work a peer can ask of a node. It also slows an honest busy relay; payment is the cure.
+      A wallet past the count is told so and goes by another relay. A payment in a packet that shows no stamp is let
+      go before any check, and one whose proof or signature is false counts as ten packets of the peer it came by.
     - **What is still wrong, plainly.**
       - *Lying about keys.* The wallet's own node can name keys it made itself and read the payment: the
         wallet is then where it was with no wrapping, no worse. The second node can do the same for the
@@ -1577,11 +1579,11 @@ point). Provisional. What can be traced depends on where the fault was:
         bond's outpoint until the bond is spent, and a relay counts while `until` is above the height. A
         notice is the identity key, the bond's outpoint, the place, the routing key, a time and an
         ML-DSA-87 signature under the context `null0z-relay` over the hash of the network's name and the
-        rest; nodes keep the latest of each name that the chain stands behind and is under 30 minutes old,
-        pass it on, give up to 64 to whoever asks, and forget a relay's notice when its link to them ends
-        until a newer one comes. Relays sign one every ten minutes, at once on a new bond, and link to every
-        other relay. Picked evenly. Bonds: 1,000 NLZ for 8,640 blocks (30 days) at least; 10 NLZ and 1,440
-        blocks on the public test network.
+        rest; nodes keep the latest of each name that the chain stands behind, whose routing key is an
+        ML-KEM-1024 key and which is under 30 minutes old, pass it on, give up to 64 to whoever asks, and
+        forget a relay's notice when its link to them ends until a newer one comes. Relays sign one every
+        ten minutes, at once on a new bond, and link to every other relay. Picked evenly. Bonds: 1,000 NLZ
+        for 8,640 blocks (30 days) at least; 10 NLZ and 1,440 blocks on the public test network.
 - A transaction is relayed only after its proof verifies. A claimed fee costs an attacker nothing, since an
   invalid transaction never pays it, so the defence is cost and budget, not fees: each relayed transaction carries a
   small proof of work (a SHAKE256 stamp, tuned so honest senders barely notice), the node has one global

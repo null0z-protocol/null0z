@@ -46,6 +46,8 @@ const HEAD: usize = 32 + 4 + 2 + SEAL;
 /// The sizes a packet may have, so its size says little of what it carries: a question, a small public payment, a
 /// private payment of any shape, a large public one. Provisional.
 pub const SIZES: [usize; 4] = [1 << 13, 1 << 16, 10 << 16, 1 << 20];
+/// The longest message a packet carries past three nodes, in bytes.
+pub const MOST: usize = SIZES[3] - 3 * (KEY + HEAD + SEAL) - 4;
 /// The mean of a node's wait, in seconds: a third of a block on the public test network, so a payment is mined about
 /// a block and a half after it leaves. Provisional.
 const WAIT: f64 = 20.0;
@@ -156,11 +158,10 @@ pub fn wrap(
     inside.resize(size - layers, 0);
     let (mut next, mut backs) = ([0; 32], vec![]);
     for (at, (name, key)) in path.iter().enumerate().rev() {
-        let public = MlKem1024PublicKey::from(*key);
-        if !mlkem1024::validate_public_key(&public) {
+        if !is_key(key) {
             return None;
         }
-        let (sealed, secret) = mlkem1024::encapsulate(&public, random());
+        let (sealed, secret) = mlkem1024::encapsulate(&MlKem1024PublicKey::from(*key), random());
         let (secret, len) = (Zeroizing::new(secret), u32::try_from(inside.len()).ok()?);
         let [head, body] = ciphers(&secret, sealed.as_slice(), name);
         backs.insert(0, Back::of(&secret, sealed.as_slice()));
@@ -171,6 +172,13 @@ pub fn wrap(
         (inside, next) = ([&sealed.as_slice()[..], &head, &body].concat(), *name);
     }
     Some((filled(inside, size, &random()), backs))
+}
+
+/// Whether `key` is an ML-KEM-1024 key, which [`wrap`] can seal a layer to: a relay states its own, so it may be any
+/// bytes.
+#[must_use]
+pub fn is_key(key: &[u8; KEY]) -> bool {
+    mlkem1024::validate_public_key(&MlKem1024PublicKey::from(*key))
 }
 
 /// The answer `bytes` as the path's last sends it back under `back`: its length, then the bytes, sealed in chunks
@@ -345,7 +353,8 @@ mod tests {
         // No path, a key that is not one, or more than the largest size holds: nothing is wrapped.
         assert!(wrap(&[], &[], &message, Kind::Packet, || [4; 32]).is_none());
         assert!(wrap(&[([1; 32], [0xff; KEY])], &[], &message, Kind::Packet, || [4; 32]).is_none());
-        assert!(wrap(&path, &[], &vec![0; SIZES[3]], Kind::Packet, || [4; 32]).is_none());
+        assert!(wrap(&path, &[], &vec![0; MOST + 1], Kind::Packet, || [4; 32]).is_none());
+        assert!(wrap(&path, &[], &vec![0; MOST], Kind::Packet, || [4; 32]).is_some());
     }
 
     #[test]

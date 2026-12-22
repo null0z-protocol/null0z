@@ -487,14 +487,24 @@ fn send(home: &mut Home) -> io::Result<String> {
 /// computer's address, and the payment goes to it directly only if they say so, for this payment alone.
 fn relayed(home: &mut Home, command: &str, rest: &[&str], memo: &str) -> io::Result<String> {
     match proving(|| home.sending(command, rest, memo, false)) {
+        Err(e) if let Some(said) = ended(&e.to_string()) => Err(Error::other(word(said))),
         Err(e) if e.to_string().contains("relays:") => {
             println!("\n{}\n{}\n{}", word("failed.title"), word("failed.relays.lead"), word("failed.direct.note"));
             picked(word("failed.title"), &[("key.direct", word("failed.direct").to_owned())], true)?;
             proving(|| home.sending(command, rest, memo, true))
         }
-        // The wallet's own words are for programs; the person reads one plain line.
-        Err(e) if e.to_string().contains("relay:") => Err(Error::other(word("failed.refused"))),
         sent => sent,
+    }
+}
+
+/// The plain line for a payment that ended for the reason `why`, if that is about its first relay: the wallet's own words
+/// are for programs. One no relay took may be sent again at once; one that left may be mined yet, and sent again it
+/// could pay twice.
+fn ended(why: &str) -> Option<&'static str> {
+    match () {
+        () if why.contains("relays: no first relay") => Some("failed.refused"),
+        () if why.contains("relay:") => Some("failed.waits"),
+        () => None,
     }
 }
 
@@ -737,6 +747,21 @@ mod tests {
             assert!(!listed.contains("S-1-5-11") && !listed.contains("Authenticated") && !listed.contains("(I)"));
         }
         fs::remove_dir_all(data).unwrap();
+    }
+
+    /// The words the wallet ends each with, as its program writes them.
+    #[test]
+    fn a_payment_that_may_have_left_is_never_said_to_be_free_to_send_again() {
+        let left = "relay: the first relay did not answer as it should, so the payment may have been sent (timed out)";
+        assert_eq!(ended(left), Some("failed.waits"));
+        let untaken = "relays: no first relay offered the payment took it, so it was not sent (not connected)";
+        assert_eq!(ended(untaken), Some("failed.refused"));
+        assert_eq!(
+            ended("relays: fewer than three registered relays answered"),
+            None,
+            "asked whether to send it directly"
+        );
+        assert_eq!(ended("too little"), None);
     }
 
     /// An address made before a change to how addresses are made is replaced by the wallet's own, and kept.

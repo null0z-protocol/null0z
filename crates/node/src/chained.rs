@@ -11,10 +11,12 @@ use std::time::{Duration, Instant};
 use tx::{Proved, Tx};
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
-    /// Forgets the waiting transactions and the relays' words that the new tip of `forks` leaves nothing to spend.
+    /// Forgets the waiting transactions and the relays' words that the new tip of `forks` leaves nothing to spend, and
+    /// the refusals that held for the tip before.
     pub(crate) fn settled(&self, forks: &Forks) {
         let state = forks.state();
         lock(&self.pool).settle(state);
+        lock(&self.refused).retain(|(.., stands)| *stands);
         let unspent = |coin: &Coin| state.unspent(&coin.0, coin.1).is_some();
         let mut locks = lock(&self.locks);
         newest(&mut locks, forks);

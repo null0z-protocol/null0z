@@ -148,7 +148,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             lock(&self.pool).hastens(&tx);
             if locked && (hidden.contains(&tx) || !lock(&self.pool).locks(&tx)) {
                 // It may have been refused here for another of its coins, which makes way once this one is checked.
-                lock(&self.refused).retain(|(id, _)| *id != tx);
+                lock(&self.refused).retain(|(id, ..)| *id != tx);
                 if let Some(from) = from {
                     self.wait(tx, from);
                 }

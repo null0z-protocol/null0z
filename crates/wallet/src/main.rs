@@ -811,9 +811,9 @@ fn proven(
 
 /// Keeps `tx`, made at `height` with the payments `paid`, and sends it under the stamp `nonce`: its ID. Kept first, so one
 /// lost on its way, or cut off as it left, is sent again and its notes pay for no other. Whatever the answer once it has
-/// left, they wait: a retry with other notes could pay twice. Only a path not drawn means nothing left,
-/// and then it is as if it had not been made. The store is `saved` as it was read, and watches the addresses given.
-/// `lot` draws the relays it goes by.
+/// left, they wait: a retry with other notes could pay twice. Only a path not drawn, or a payment no packet holds,
+/// means nothing left, and then it is as if it had not been made. The store is `saved` as it was read, and watches the
+/// addresses given. `lot` draws the relays it goes by.
 fn handed(
     reader: &Reader,
     store: &Path,
@@ -1968,6 +1968,57 @@ mod tests {
             spends: vec![],
         });
         assert!(change(&ledger, "relay-end", &[&name]).is_err(), "one change at a time");
+    }
+
+    /// Three relays stand, and none is reached: the packet is not made, and the payment is as if it had not been.
+    #[test]
+    fn a_payment_no_packet_holds_is_not_kept_as_sent_and_its_coins_are_free() {
+        let folder = std::env::temp_dir().join(format!("coin-wallet-large-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let (store, seed) = (folder.join("store"), [3; 32]);
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let other = std::thread::spawn(move || {
+            link::accept(&mut listener.accept().unwrap().0, [3; 32]).unwrap();
+        });
+        let mut node = Node::connect(TcpStream::connect(at).unwrap(), [5; 64]).unwrap();
+        other.join().unwrap();
+        let mut bonds = 3u64.to_le_bytes().to_vec();
+        for i in 1..=3u8 {
+            let identity = keys::Identity::new([i; 32]);
+            let mut notice = peer::Notice {
+                key: Box::new(*identity.key()),
+                bond: [i; 64],
+                place: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+                route: route::Keys::new([i; 64], [i; 32]).public(),
+                time: 0,
+                signature: Box::new([0; peer::AM_SIGNATURE]),
+            };
+            *notice.signature = identity.notice(&notice.signed(), [i; 32]);
+            let (name, owner) = (keys::node_name(&notice.key), [i; keys::T_ADDR]);
+            // The entry as the state is saved: no flag, five numbers and what its two returns are made with.
+            bonds.extend([&notice.bond[..], &name, &owner, &[0], &[0; 5 * 8 + 6 * 64]].concat());
+            node.since.push((name, owner, 0));
+            node.notices.push(notice);
+        }
+        node.relays = coinbase::Bonds::decode(&mut &bonds[..]).unwrap();
+        let coin = wallet::Public { tx: [1; 64], index: 0, address: 0, value: 50_000 };
+        let out = TOutput { value: 49_000, t_addr: [2; keys::T_ADDR] };
+        let mut tx = wallet::pay(&seed, &[coin], vec![out], None, 1_000, 5, [1; 32]).unwrap();
+        tx.proof = vec![0; route::MOST];
+        let reader = Reader {
+            key: wallet::store_key(&seed),
+            viewer: Viewer::new(&seed, 1),
+            t_addrs: vec![],
+            change: Mutex::new((vec![], 0)),
+        };
+        let paid = Paid::sent(tx.id(), [0; 64], (49_000, 1_000, 5), [0; note::MEMO]);
+        let sent = handed(&reader, &store, (None, vec![], vec![]), (&mut node, tx, 0, [1; 32]), 5, vec![paid]);
+        assert_eq!(sent.unwrap_err().to_string(), wallet::TOO_LARGE);
+        let stored = wallet::stored(&reader.key, &std::fs::read(&store).unwrap()).unwrap();
+        let kept = Ledger::decode(reader.viewer.clone(), &stored).unwrap();
+        assert!(kept.sent.is_empty() && kept.paid.is_empty() && unmined(&reader.key, &store).is_empty());
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

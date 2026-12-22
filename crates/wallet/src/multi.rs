@@ -4,6 +4,7 @@
 
 use super::{ADDRESSES, follow, random, seed, t_address, units, usage};
 use keys::TAddr;
+use std::cmp::Reverse;
 use std::io::{self, Error, ErrorKind};
 use tx::{Asset, Multi, TInput, TOutput, Tx};
 use wallet::{Ledger, Viewer, coins};
@@ -44,14 +45,47 @@ fn multi(file: &str) -> io::Result<Multi> {
     Ok(Multi { k, members, signers: vec![] })
 }
 
-/// Writes to `file` a spend, not yet signed, of every coin at the address in `multi` that pays `amount` to the
-/// address in `to` and the rest back to the address. Needs no words. The fee is the floor for
-/// the public bytes the signed transaction will take.
+/// The most public bytes of a spend: a relay's largest packet carries it with the rest of the transaction.
+const ROOM: usize = route::MOST - 1_000;
+
+/// The public bytes of a spend of `coins` coins of the address of `multi` to two outputs, once `k` members have signed
+/// it. Each signer's SLH-DSA leave is carried once, by the first input.
+fn bytes(multi: &Multi, coins: usize) -> usize {
+    let signer = 1 + keys::T_KEY + keys::T_ADDR + keys::T_SIGNATURE;
+    let rest = 3 + keys::T_ADDR * multi.members.len() + usize::from(multi.k).saturating_sub(1) * signer;
+    tx::open_bytes(coins, 0, 2, 0) + coins * rest + usize::from(multi.k) * tx::FALLBACK
+}
+
+/// The fewest of `coins`, the largest first, that pay `amount` from the address of `multi`, and the fee: the floor for
+/// the public bytes they take. A coin worth less than its place is never one of them, so whoever pays the address many
+/// small ones stops no spend. If none do, the most one spend pays, in the coins `ROOM` holds.
+fn chosen(coins: &mut [wallet::Public], multi: &Multi, amount: u64) -> Result<(usize, u64), u64> {
+    coins.sort_by_key(|coin| Reverse(coin.value));
+    let (mut held, mut most) = (0u64, 0);
+    for (coin, n) in coins.iter().zip(1..).take_while(|(_, n)| bytes(multi, *n) <= ROOM) {
+        let fee = tx::fee_floor(0, bytes(multi, n));
+        held = held.saturating_add(coin.value);
+        let Some(pays) = held.checked_sub(fee) else { continue };
+        if pays >= amount {
+            return Ok((n, fee));
+        }
+        most = most.max(pays);
+    }
+    Err(most)
+}
+
+/// Writes to `file` a spend, not yet signed, that pays `amount` to the address in `to` from the coins at the address
+/// in `multi`, as few as pay it ([`chosen`]), and the rest back to the address. Needs no words.
 fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io::Result<()> {
     let (multi, to) = (multi(multi_file)?, t_address(to)?);
     let address = multi.address();
-    let watch = watch(node, address)?;
-    let held: u64 = watch.public.iter().map(|coin| coin.value).sum();
+    let mut watch = watch(node, address)?;
+    let all: u64 = watch.public.iter().map(|coin| coin.value).sum();
+    let (count, fee) = chosen(&mut watch.public, &multi, amount).map_err(|most| {
+        Error::other(format!("the address holds {}, and one spend pays {} of it at most", coins(all), coins(most)))
+    })?;
+    let spent = &watch.public[..count];
+    let change = spent.iter().map(|coin| coin.value).sum::<u64>() - amount - fee;
     let input = |coin: &wallet::Public| TInput {
         tx: coin.tx,
         index: coin.index,
@@ -62,35 +96,8 @@ fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io:
         fallback: None,
         multi: Some(Multi { k: multi.k, members: multi.members.clone(), signers: vec![] }),
     };
-    let mut tx = Tx {
-        version: tx::VERSION,
-        anchor: [0; 64],
-        not_before: watch.end.height,
-        reveal: [0; 32],
-        pool: 0,
-        moves: vec![],
-        nullifiers: vec![],
-        outputs: vec![],
-        t_inputs: watch.public.iter().map(input).collect(),
-        t_outputs: vec![TOutput { value: amount, t_addr: to }, TOutput { value: 0, t_addr: address }],
-        fee: 0,
-        proof: vec![],
-        bond: None,
-        carried: vec![],
-        calls: vec![],
-    };
-    // Each input will carry `k - 1` signers more than it does now, each with its key and signature.
-    let signer = 1 + keys::T_KEY + keys::T_ADDR + keys::T_SIGNATURE + tx::FALLBACK;
-    // Each signer's SLH-DSA leave is carried once, by the first input.
-    let signers =
-        tx.t_inputs.len() * (usize::from(multi.k) - 1) * (signer - tx::FALLBACK) + usize::from(multi.k) * tx::FALLBACK;
-    tx.fee = tx::fee_floor(0, tx.transparent() + signers);
-    let change = held.checked_sub(amount).and_then(|left| left.checked_sub(tx.fee));
-    let Some(change) = change.filter(|_| !tx.t_inputs.is_empty()) else {
-        return Err(Error::other(format!("the address holds {}", coins(held))));
-    };
-    tx.t_outputs[1].value = change;
-    tx.t_outputs.retain(|out| out.value > 0);
+    let outputs = [TOutput { value: amount, t_addr: to }, TOutput { value: change, t_addr: address }];
+    let tx = spending(spent.iter().map(input).collect(), outputs, fee, watch.end.height);
     write(file, &tx)?;
     let k = multi.k;
     println!(
@@ -100,6 +107,27 @@ fn spend(node: &str, multi_file: &str, to: &str, amount: u64, file: &str) -> io:
         coins(tx.fee)
     );
     Ok(())
+}
+
+/// The transaction that spends `t_inputs` to those of `outputs` worth anything, from the block at `height` on.
+fn spending(t_inputs: Vec<TInput>, outputs: [TOutput; 2], fee: u64, height: u64) -> Tx {
+    Tx {
+        version: tx::VERSION,
+        anchor: [0; 64],
+        not_before: height,
+        reveal: [0; 32],
+        pool: 0,
+        moves: vec![],
+        nullifiers: vec![],
+        outputs: vec![],
+        t_inputs,
+        t_outputs: outputs.into_iter().filter(|out| out.value > 0).collect(),
+        fee,
+        proof: vec![],
+        bond: None,
+        carried: vec![],
+        calls: vec![],
+    }
 }
 
 /// The plain coins at `address` on the chain the node at `node` follows. Needs no words.
@@ -282,5 +310,65 @@ mod tests {
         let spent = |places: &[(u8, u32)]| places.iter().map(|(tx, index)| input(*tx, *index)).collect::<Vec<_>>();
         assert_eq!(beside(&coins, &spent(&[(2, 3), (1, 0)])), [0usize; 0]);
         assert_eq!(beside(&coins, &spent(&[(1, 0), (1, 1), (2, 3), (3, 0)])), [1, 3]);
+    }
+
+    #[test]
+    fn a_spend_takes_the_fewest_coins_the_largest_first_and_never_more_than_a_relays_packet_holds() {
+        let coin = |index, value| wallet::Public { tx: [1; 64], index, address: 0, value };
+        let multi = |k, n: u8| Multi { k, members: (0..n).map(|i| [i; keys::T_ADDR]).collect(), signers: vec![] };
+        // Many coins of 1 unit, which anyone may pay the address, are in no spend's way.
+        let mut coins: Vec<_> = (0..1_000).map(|i| coin(i, 1)).collect();
+        coins.extend([coin(2_000, 40_000), coin(2_001, 90_000)]);
+        let of = multi(2, 3);
+        // One coin, its members and the signature beside the first, and the two leaves: 74,831 bytes, 10 steps.
+        assert_eq!((bytes(&of, 1), bytes(&of, 2) - bytes(&of, 1)), (74_831, 14_751));
+        assert_eq!(chosen(&mut coins, &of, 80_000), Ok((1, 10_000)));
+        assert_eq!((coins[0].index, coins[1].index), (2_001, 2_000));
+        assert_eq!(chosen(&mut coins, &of, 80_001), Ok((2, 12_000)));
+        assert_eq!(chosen(&mut coins, &of, 118_001), Err(118_000), "the small ones add less than they cost");
+        assert_eq!(chosen(&mut coins, &of, 0), Ok((1, 10_000)));
+        assert_eq!(chosen(&mut [coin(0, 9_999)], &of, 0), Err(0), "less than its fee");
+        assert_eq!(chosen(&mut [], &of, 5), Err(0));
+        // The most a packet holds, each spend signed by `k`: as large as it was reckoned, and a packet takes it.
+        for (k, n) in [(1, 1), (2, 3), (5, 9), (16, 16)] {
+            let of = multi(k, n);
+            let mut coins: Vec<_> = (0..200).map(|i| coin(i, 1_000_000)).collect();
+            let most = chosen(&mut coins, &of, u64::MAX).unwrap_err();
+            let (count, fee) = chosen(&mut coins, &of, most).unwrap();
+            assert_eq!(most, 1_000_000 * u64::try_from(count).unwrap() - fee);
+            assert!(bytes(&of, count) <= ROOM && bytes(&of, count + 1) > ROOM);
+            let leave = || {
+                let signature = vec![0; keys::T_FALLBACK].try_into().unwrap();
+                Box::new(tx::Fallback { key: [0; 64], enroll: [[0; 64]; 2], signature })
+            };
+            let input = |i: usize| TInput {
+                tx: [1; 64],
+                index: 0,
+                key: [0; keys::T_KEY],
+                other: [0; keys::T_ADDR],
+                signature: [0; keys::T_SIGNATURE],
+                locked: None,
+                fallback: (i == 0).then(leave),
+                multi: Some(Multi {
+                    k,
+                    members: of.members.clone(),
+                    signers: (1..k)
+                        .map(|_| {
+                            let second = ([0; keys::T_KEY], [0; keys::T_ADDR], [0; keys::T_SIGNATURE]);
+                            (Box::new(second), (i == 0).then(leave))
+                        })
+                        .collect(),
+                }),
+            };
+            let mut tx = spending(
+                vec![],
+                [TOutput { value: 1, t_addr: [1; keys::T_ADDR] }, TOutput { value: 1, t_addr: [2; keys::T_ADDR] }],
+                fee,
+                0,
+            );
+            tx.t_inputs = (0..count).map(input).collect();
+            assert_eq!(tx.transparent(), bytes(&of, count));
+            assert!(peer::Message::Stem(Box::new(tx), 0).encode().len() <= route::MOST);
+        }
     }
 }

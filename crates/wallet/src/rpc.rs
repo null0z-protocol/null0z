@@ -218,8 +218,19 @@ impl<'a> Wallet<'a> {
         let (view, mut node, saved) = chain(&self.reader, self.store, self.node, &addrs, true).map_err(failed)?;
         let (scale, height) = (view.scale(), view.end.height);
         *lock(&self.view) = view;
-        let chosen = wallet::gather(&self.spendable(1), amount, height, scale);
-        let (spent, fee) = chosen.ok_or((-6, "Insufficient funds".into()))?;
+        let coins = self.spendable(1);
+        // Enough in all, and too little in the coins of one transaction: a withdrawal has one ID. Their sum is asked
+        // first, since putting many coins in parts is slow.
+        let enough = wallet::total(&coins).is_some_and(|held| held >= amount);
+        let parts = || wallet::public_parts(&coins, amount, height, scale);
+        let short = || match enough.then(parts).flatten() {
+            Some(_) => {
+                let most = wallet::coins(wallet::at_most(&coins, height, scale));
+                (-4, format!("Transaction too large: too many coins, {most} NLZ at most in one now"))
+            }
+            None => (-6, "Insufficient funds".to_owned()),
+        };
+        let (spent, fee) = wallet::gather(&coins, amount, height, scale).ok_or_else(short)?;
         let change = wallet::total(&spent).ok_or((-4, "not paid".into()))? - amount - fee;
         let mut outputs = vec![TOutput { value: amount, t_addr: to }];
         if change > 0 {

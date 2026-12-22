@@ -156,9 +156,15 @@ pub fn stamp(tx: &Tx) -> u64 {
 /// # Errors
 /// The first rule it breaks.
 pub fn passes(tx: &Tx, nonce: u64, state: &State, proof_ok: impl Fn(Proved<'_>) -> bool) -> Result<(), Refused> {
-    check(stamped(&hash(Tag::Stamp, &[&tx.encode()]), nonce), Refused::Stamp)?;
+    check(shows(tx, nonce), Refused::Stamp)?;
     check(tx.fee >= tx.floor(), Refused::Fee)?;
     state.admits(tx, proof_ok).map(drop).map_err(Refused::Invalid)
+}
+
+/// Whether `nonce` stamps `tx` ([`stamp`]): the first rule and the cheapest, for a caller that has no sender to blame.
+#[must_use]
+pub fn shows(tx: &Tx, nonce: u64) -> bool {
+    stamped(&hash(Tag::Stamp, &[&tx.encode()]), nonce)
 }
 
 /// The transparent output `input` spends.

@@ -83,7 +83,7 @@ const LONG_HOLD: Duration = Duration::from_secs(1);
 /// The fewest seconds between two tellings of this node's ways. Never 0: two threads would tell them at
 /// once, and the older list could come last and stay.
 const WAYS_EVERY: u64 = if cfg!(test) { 1 } else { 10 };
-/// How many packets a transaction refused from a packet counts as.
+/// How many packets one from which a transaction with a false proof or signature came counts as.
 const SPOILED: u32 = 10;
 /// Seconds a transaction refused after its proof was checked is not checked again.
 const REFUSED: u64 = 600;
@@ -234,8 +234,9 @@ pub struct Node<W, P> {
     /// regardless. Locked alone.
     stem: Mutex<Vec<([u8; 64], u64)>>,
     /// Transactions refused, and when: sent again, each would cost a check again. One the chain refuses goes by the
-    /// hash of all its bytes (`whole`), any other by its ID. Locked alone.
-    refused: Mutex<VecDeque<([u8; 64], u64)>>,
+    /// hash of all its bytes (`whole`), any other by its ID. The last says whether the refusal stands whatever the
+    /// tip: one that does not is forgotten with the next (`settled`). Locked alone.
+    refused: Mutex<VecDeque<([u8; 64], u64, bool)>>,
     /// Payments whose own proof failed, each its ID and its proof's hash, at most `KNOWN`: what a block's merge must
     /// not pass. Locked alone.
     false_proofs: Mutex<VecDeque<([u8; 64], [u8; 64])>>,

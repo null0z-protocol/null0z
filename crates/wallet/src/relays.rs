@@ -18,6 +18,11 @@ pub const UNWRAPPED: &str = "relays: fewer than three registered relays answered
 /// It starts `relays:`, so its notes are free again at once.
 pub const UNTAKEN: &str = "relays: no first relay offered the payment took it, so it was not sent";
 
+/// Why a transaction was not sent: no packet holds it ([`route::MOST`]), so nothing left this machine. It starts
+/// `relays:`, so its notes are free again at once.
+pub const TOO_LARGE: &str = "relays: the payment is larger than a relay's packet, so it was not sent (--direct sends \
+    it to the node as it is)";
+
 /// What a payment ends with when the first relay of its path did not answer as it should. The payment left this
 /// machine and may go through: its notes are kept as sent. It starts `relay:`, for a program reading it.
 pub const REFUSED: &str = "relay: the first relay did not answer as it should, so the payment may have been sent; \
@@ -40,7 +45,8 @@ pub(crate) fn went(
     };
     let seed = hash(Tag::Route, &[randomness, b"waits"])[..32].try_into().unwrap_or([0; 32]);
     let waits = if private { route::waits(&seed).to_vec() } else { vec![] };
-    let (packet, _) = route::wrap(&keys, &waits, message, route::Kind::Packet, fresh).ok_or(ErrorKind::InvalidData)?;
+    let (packet, _) = route::wrap(&keys, &waits, message, route::Kind::Packet, fresh)
+        .ok_or_else(|| Error::other(if message.len() > route::MOST { TOO_LARGE } else { UNTAKEN }))?;
     let link = hash(Tag::Route, &[randomness, b"link"]);
     hand(path[0].place, &keys[0].0, proxy, packet, link)
         .map_err(|e| if untaken(&e) { e } else { Error::other(format!("{REFUSED} ({e})")) })
@@ -88,12 +94,14 @@ pub fn cover(
 }
 
 /// The notices among `notices` that the chain stands behind, one for each relay: its bond is live among `bonds` under
-/// the key's name, and the key signed the notice.
+/// the key's name, and the key signed the notice. One whose key for packets is none is left out, since no packet can be
+/// wrapped for it: the relay counts as one without a notice until it gives a key.
 #[must_use]
 pub fn backed(notices: Vec<Notice>, bonds: &Bonds) -> Vec<Notice> {
     let backed = |notice: &Notice| {
         let name = keys::node_name(&notice.key);
         bonds.get(&notice.bond).is_some_and(|bond| bond.live() && bond.name == name)
+            && route::is_key(&notice.route)
             && keys::notice_verify(&notice.key, &notice.signed(), &notice.signature)
     };
     let mut good: Vec<Notice> = notices.into_iter().filter(backed).collect();

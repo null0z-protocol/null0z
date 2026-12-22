@@ -1844,6 +1844,7 @@ mod tests {
         assert_eq!(invalid, "waits", "an error of the link's, not of the address, which is read before");
         assert_eq!((code(wallet::UNWRAPPED, true), code("too little", true)), ("relays", "funds"));
         assert_eq!(code(wallet::UNTAKEN, true), "relays", "no first relay took it: nothing left");
+        assert_eq!(code(wallet::TOO_LARGE, true), "relays", "no packet holds it: nothing left");
         let unread = |why: &str| unreached(&io::Error::other(why)).0;
         assert_eq!((unread(crate::NO_PATH), unread("too little"), unread("no answer")), ("relays", "node", "node"));
         std::fs::remove_dir_all(&folder).unwrap();

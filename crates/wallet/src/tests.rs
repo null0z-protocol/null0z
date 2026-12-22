@@ -1,10 +1,10 @@
 //! The wallet's tests: spends proven and checked, stores sealed and read back, chains followed.
 
 use super::*;
-use crate::fees::TOGETHER;
+use crate::fees::{PROVEN, TOGETHER, together};
 use crate::ledger::{FULL, SEEN};
 use crate::node::STATE;
-use crate::relays::{again, grouped, untaken};
+use crate::relays::{again, grouped, untaken, went};
 #[cfg(feature = "test-network")]
 use crate::spending::LAST;
 use crate::spending::denominated;
@@ -132,6 +132,50 @@ fn a_wallet_keeps_three_first_relays_apart_goes_by_them_in_turn_and_never_draws_
     }
     let ended = kept_firsts(held, &notices, &registered, height, now + TERM, &[2; 32]);
     assert!(ended.iter().all(|(_, drawn)| *drawn > now + TERM - TERM / 10), "at their term's end, drawn anew");
+}
+
+/// A relay signs its own key for packets, so it may give one that is none. The next kept relay is gone by meanwhile and
+/// no other drawn: a relay could otherwise make a wallet draw anew.
+#[test]
+fn a_first_relay_with_no_key_for_packets_is_passed_over_stays_kept_and_is_gone_by_again() {
+    let notice = |i: u8, route: [u8; route::KEY]| {
+        let identity = keys::Identity::new([i; 32]);
+        let mut notice = Notice {
+            key: Box::new(*identity.key()),
+            bond: [i; 64],
+            place: std::net::SocketAddr::from(([10, i, 0, 1], 1)),
+            route,
+            time: 0,
+            signature: Box::new([0; peer::AM_SIGNATURE]),
+        };
+        *notice.signature = identity.notice(&notice.signed(), [i; 32]);
+        notice
+    };
+    let name = |notice: &Notice| keys::node_name(&notice.key);
+    let notices: Vec<Notice> = (1..=5).map(|i| notice(i, route::Keys::new([i; 64], [i; 32]).public())).collect();
+    let owner = |notice: &Notice| [notice.bond[0]; keys::T_ADDR];
+    let mut bonds = 5u64.to_le_bytes().to_vec();
+    for relay in &notices {
+        // The entry as the state is saved: no flag, five numbers and what its two returns are made with.
+        bonds.extend([&relay.bond[..], &name(relay), &owner(relay), &[0], &[0; 5 * 8 + 6 * 64]].concat());
+    }
+    let bonds = coinbase::Bonds::decode(&mut &bonds[..]).unwrap();
+    let registered: Vec<_> = notices.iter().map(|relay| (name(relay), owner(relay), 1)).collect();
+    let (height, now) = (10 * money::WEEK, 2_000_000_000);
+    let stand = |notices: &[Notice]| backed(notices.to_vec(), &bonds);
+    let held = kept_firsts(vec![], &stand(&notices), &registered, height, now, &[1; 32]);
+    let names: Vec<[u8; 32]> = held.iter().map(|(name, _)| *name).collect();
+    let begins = |notices: &[Notice]| name(&first(stand(notices), &names, &registered, height, &[2; 32])[0]);
+    let mut spoiled = notices.clone();
+    let at = notices.iter().position(|notice| name(notice) == names[0]).unwrap();
+    spoiled[at] = notice(notices[at].bond[0], [0xff; route::KEY]);
+    assert_eq!((stand(&notices).len(), stand(&spoiled).len()), (5, 4));
+    assert_eq!((begins(&notices), begins(&spoiled)), (names[0], names[1]));
+    let after = kept_firsts(held.clone(), &stand(&spoiled), &registered, height, now + 86_400, &[3; 32]);
+    assert_eq!(after, held, "it stays kept and none is drawn in its place");
+    let names: Vec<[u8; 32]> = after.iter().map(|(name, _)| *name).collect();
+    let again = first(stand(&notices), &names, &registered, height, &[4; 32]);
+    assert_eq!(name(&again[0]), names[0], "with a key again it is the first again");
 }
 
 #[test]
@@ -562,9 +606,10 @@ fn a_shielding_larger_than_an_address_takes_the_others_one_address_a_transaction
     assert_eq!((from(&one), moved(&one)), (vec![0], 20_000));
     assert!(one[0].2 > 0, "the rest is change");
     let many = shieldings(&coins, 0, Some(3_000_000), 0, 1).unwrap();
-    assert_eq!((from(&many), moved(&many)), (vec![0, 2, 2], 3_000_000), "the address named, then those that hold most");
+    let addresses = vec![0, 2, 2, 2, 2];
+    assert_eq!((from(&many), moved(&many)), (addresses, 3_000_000), "the address named, then those that hold most");
     let alone = |(these, ..): &(Vec<Public>, u64, u64)| these.iter().all(|coin| coin.address == these[0].address);
-    assert!(many.iter().all(|part| part.0.len() <= TOGETHER && alone(part)), "one address a transaction");
+    assert!(many.iter().all(|part| part.0.len() <= PROVEN && alone(part)), "one address a transaction");
     assert_eq!(shieldings(&coins, 0, Some(7_000_000), 0, 1), None, "they hold 6,080,000");
 }
 
@@ -941,7 +986,9 @@ fn a_first_relay_not_reached_took_nothing_and_the_payment_may_go_by_another() {
     let place = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
     let e = hand(place, &[0; 32], None, vec![0; 8], [0; 64]).unwrap_err();
     assert!(untaken(&e), "{e}");
-    assert!(!untaken(&Error::other(REFUSED)) && UNTAKEN.starts_with("relays:"));
+    // `start` tells the person by these first words which of the two may be sent again.
+    assert!(!untaken(&Error::other(REFUSED)) && REFUSED.starts_with("relay:"));
+    assert!(UNTAKEN.starts_with("relays: no first relay"));
 }
 
 #[test]
@@ -1417,8 +1464,8 @@ fn a_public_payment_takes_the_fewest_coins_of_an_address_and_pays_by_their_size(
     assert_eq!(paid(86_000, 1), Some((vec![2, 3, 0], 3_000)), "the last only as far as it needs");
     assert_eq!(paid(86_001, 1), None);
     let many: Vec<Public> = (0..200).map(|i| coin(i, 7, 1_000 + u64::from(i))).collect();
-    let most = together(&many, 7, 1);
-    assert_eq!((most.len(), most[0].value, together(&many, 8, 1).len()), (TOGETHER, 1_199, 0), "the largest");
+    let most = together(&many, 7, 1, TOGETHER);
+    assert_eq!((most.len(), most[0].value, together(&many, 8, 1, 5).len()), (TOGETHER, 1_199, 0), "the largest");
     // Coins worth less than their place cost their owner nothing.
     let mut dust: Vec<Public> = (0..200).map(|i| coin(i, 7, 1)).collect();
     dust.push(coin(200, 7, 50_000));
@@ -1437,6 +1484,69 @@ fn a_public_payment_takes_the_fewest_coins_of_an_address_and_pays_by_their_size(
     assert_eq!((parts.len(), paid, parts[0].0.len()), (2, 1_500_000, TOGETHER));
     assert_eq!(taken.len(), parts.iter().map(|(these, ..)| these.len()).sum::<usize>());
     assert_eq!(public_parts(&lots, 2_000_000, 0, 1), None, "they hold 2,000,000 less the fees");
+    // Nor does one take more of many addresses, a coin each: they go as many to a transaction.
+    let each: Vec<Public> = (0..300).map(|i| coin(i, i, 100_000)).collect();
+    let (taken, fee) = gather(&each, 12_000_000, 0, 1).unwrap();
+    assert_eq!((taken.len(), fee), (122, tx::fee_floor(0, tx::open_bytes(122, 1, 2, 0))));
+    assert_eq!(gather(&each, 12_700_000, 0, 1), None, "128 of them hold 12,800,000 less the fee");
+    let most = at_most(&each, 0, 1);
+    assert_eq!((most, gather(&each, most + 1, 0, 1)), (12_682_000, None));
+    assert_eq!(gather(&each, most, 0, 1).unwrap().0.len(), TOGETHER);
+    assert_eq!((at_most(&coins, 0, 1), at_most(&dust[..200], 0, 1)), (86_000, 0));
+    let parts = public_parts(&each, 20_000_000, 0, 1).unwrap();
+    assert_eq!((parts.len(), parts[0].0.len()), (2, TOGETHER));
+    // Where the address that holds most holds it in too many coins, the largest coins of all pay.
+    let mut small: Vec<Public> = (0..128).map(|i| coin(i, 0, 10_000)).collect();
+    small.extend([coin(200, 1, 700_000), coin(201, 2, 600_000)]);
+    let (taken, _) = gather(&small, 1_500_000, 0, 1).unwrap();
+    assert_eq!(taken[..2], small[128..], "the two large ones, then as many small ones as it needs");
+    assert!(taken.len() < TOGETHER);
+}
+
+#[test]
+fn the_most_public_coins_a_payment_takes_fit_a_relays_packet_and_a_larger_payment_does_not_leave() {
+    // The largest proof, of 4 notes and of 16, is 668 kB.
+    const PROOF: usize = 669_000;
+    let nodes = [1, 2, 3].map(|i| route::Keys::new([i; 64], [i; 32]));
+    let path = nodes.each_ref().map(|node| (*node.name(), node.public()));
+    let fits = |tx: Tx| {
+        let message = Message::Stem(Box::new(tx), 0).encode();
+        route::wrap(&path, &[], &message, route::Kind::Packet, || [4; 32]).is_some()
+    };
+    let coins: Vec<Public> =
+        (0..300).map(|index| Public { tx: [1; 64], index, address: 0, value: 1_000_000 }).collect();
+    let t_addr = keys::t_address(&keys::transparent(&SEED, 1));
+    // In the open, to a payee and with a change.
+    let (these, fee, _) = public_parts(&coins, 200_000_000, 0, 1).unwrap().swap_remove(0);
+    let rest = total(&these).unwrap() - fee - 1_000;
+    let out = |value| TOutput { value, t_addr };
+    let tx = pay(&SEED, &these, vec![out(1_000), out(rest)], None, fee, 0, [1; 32]).unwrap();
+    assert_eq!((tx.t_inputs.len(), fits(tx)), (TOGETHER, true));
+    // Beside a proof, with the most notes and a change in the open.
+    let (these, fee, _) = shieldings(&coins, 0, None, 0, 1).unwrap().swap_remove(0);
+    let to: Vec<_> = (0..15).map(|_| (keys::address(&SEED, 0), 1, [7; MEMO])).collect();
+    let made = |public: &[Public]| {
+        let t_to = vec![out(total(public).unwrap() - fee - 15)];
+        let paying = Payment { coins: &[], public, to: &to, t_to, fee, swap: None, save: None, bond: None };
+        let (mut tx, _) = spend(&SEED, paying, [0; 64], 0, [2; 32]).unwrap();
+        tx.proof = vec![9; PROOF];
+        tx
+    };
+    let tx = made(&these);
+    assert_eq!((tx.t_inputs.len(), tx.outputs.len(), fits(tx)), (PROVEN, 16, true));
+    // More is refused before any relay is reached, as a payment that never left, and so is a relay's key that is none.
+    let tx = made(&coins[..TOGETHER]);
+    let notice = |route| Notice {
+        key: Box::new([1; peer::AM_KEY]),
+        bond: [1; 64],
+        place: std::net::SocketAddr::from(([127, 0, 0, 1], 1)),
+        route,
+        time: 0,
+        signature: Box::new([0; peer::AM_SIGNATURE]),
+    };
+    let sent = |route, message: &[u8]| went(&[notice(route)], message, true, &[1; 32], None).unwrap_err().to_string();
+    assert_eq!(sent(nodes[0].public(), &Message::Stem(Box::new(tx), 0).encode()), TOO_LARGE);
+    assert_eq!(sent([0xff; route::KEY], &[1]), UNTAKEN);
 }
 
 #[test]

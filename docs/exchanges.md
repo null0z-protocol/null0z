@@ -106,7 +106,8 @@ waiting. It spends every coin of an address together, less those worth less than
 with the fewest coins, or from several if none holds enough, and sends the change to an address never used. It takes a
 transparent address or a unified one, which it pays at its transparent receiver; a shielded address it refuses (-5).
 The fee is 0.00001 NLZ for each 8,000 bytes begun, one coin being 7,336 bytes, and up to 16 times that as blocks fill.
-Each paying address signs under ML-DSA-87.
+Each paying address signs under ML-DSA-87. A withdrawal takes 128 coins at most: an amount that needs more is refused
+(-4) with the most one can send, and goes in two.
 
 Coins a waiting payment spends, its change among them, leave `getbalance` until it is mined. To pay many at once,
 keep the hot wallet's balance at several addresses, or wait a block between payments.

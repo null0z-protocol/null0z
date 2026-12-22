@@ -41,7 +41,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             // Its sender tells all of it when it hears nothing, and it is asked for then.
             return Ok(());
         }
-        self.admit(*tx, nonce, false)?;
+        self.admit(*tx, nonce, false).inspect_err(|refused| self.given_back(&id, from, refused))?;
         let from = from.filter(|_| holds);
         let book = lock(&self.book);
         let mut next: Vec<SocketAddr> = book.dialed.iter().filter(|at| Some(**at) != from).copied().collect();
@@ -81,7 +81,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             self.wait(id, from);
             return Ok(());
         }
-        self.admit(*tx, nonce, true)?;
+        self.admit(*tx, nonce, true).inspect_err(|refused| self.given_back(&id, Some(from), refused))?;
         self.brought(from);
         self.tell(Some(from), &Message::Have(id).encode());
         if self.relay.is_some() {
@@ -92,7 +92,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Takes a transaction into the mempool, and remembers one the chain, the fee floor or a waiting
     /// transaction refuses for `REFUSED` seconds: a peer that sends it again, or a third that sends it on,
-    /// costs no second check. `told` says a peer sent it as one every node may know of, which a
+    /// costs no second check. One refused for what the next block may change, a coin not yet mined here or a height
+    /// not yet reached, is remembered until that block. `told` says a peer sent it as one every node may know of, which a
     /// relay may then sign. One held here on its first leg then ends it, once the copy that came has passed
     /// what it would at a node that does not hold it: by the time that takes, or by what becomes of a spoiled
     /// copy, no one tells the two apart.
@@ -141,7 +142,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let held = lock(&self.pool).held(&id).is_some();
         drop(forks);
         // One refused for its fee, or for spending what another waiting spends, is remembered too: sent again and
-        // again it took a proof's place in the minute's budget each time, checked or not.
+        // again it would be looked at, and hold a proof's place meanwhile, each time.
         if matches!(added, Err(Invalid(_) | Fee)) || matches!(added, Err(Clash)) && !held {
             let mut refused = lock(&self.refused);
             if refused.len() >= KNOWN {
@@ -149,7 +150,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             // The chain may refuse what the ID leaves out, the proof or a signature: by its ID, a copy of a payment
             // with one of those spoiled would have the payment itself passed over.
-            refused.push_back((if matches!(added, Err(Invalid(_))) { whole } else { id }, now()));
+            let (name, stands) = match added {
+                Err(Invalid(ref reject)) => (whole, matches!(reject, Reject::Proof | Reject::Signature)),
+                _ => (id, true),
+            };
+            refused.push_back((name, now(), stands));
         }
         added
     }
@@ -207,7 +212,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     pub(crate) fn told_all(&self, tx: Tx, nonce: u64, at: SocketAddr) -> Result<(), mempool::Refused> {
         let id = tx.id();
         if !self.refuses(&[id, whole(&tx)]) && self.budgeted(&id, Some(at)) {
-            self.admit(tx, nonce, false)?;
+            self.admit(tx, nonce, false).inspect_err(|refused| self.given_back(&id, Some(at), refused))?;
             self.tell(None, &Message::Have(id).encode());
         }
         Ok(())
@@ -225,8 +230,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     pub(crate) fn refuses(&self, names: &[[u8; 64]]) -> bool {
         let now = now();
         let mut refused = lock(&self.refused);
-        refused.retain(|(_, when)| when + REFUSED > now);
-        refused.iter().any(|(gone, _)| names.contains(gone))
+        refused.retain(|(_, when, _)| when + REFUSED > now);
+        refused.iter().any(|(gone, ..)| names.contains(gone))
     }
 
     /// Tells the link at `at` that the transaction `id` it handed over was not taken, and why: a wallet sending its

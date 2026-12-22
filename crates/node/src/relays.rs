@@ -73,8 +73,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Takes a relay's notice, and if it is a registered relay's and a minute or more later than the one held,
-    /// or under another bond, keeps it in that one's place and tells every peer but the one at `from`. Says whether it did. What is
-    /// cheap to check is checked before the signature.
+    /// or under another bond, keeps it in that one's place and tells every peer but the one at `from`. Says whether it
+    /// did. One whose key for packets is none is not taken, since no packet can be wrapped for it. What is cheap to check
+    /// is checked before the signature.
     pub(crate) fn noticed(&self, notice: Notice, from: Option<SocketAddr>) -> bool {
         let name = keys::node_name(&notice.key);
         // Another notice of the same key for the same time that says something else is a wrong: kept for a block.
@@ -90,7 +91,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             return false;
         }
-        if !self.later(&name, &notice) || self.copies(&notice) || !self.registered(&notice, now()) {
+        let usable = || !self.copies(&notice) && route::is_key(&notice.route);
+        if !self.later(&name, &notice) || !usable() || !self.registered(&notice, now()) {
             let forks = self.chain();
             // Not on a chain that has caught up, where a made-up notice would have every peer asked at each block.
             if !late(&forks) && forks.state().bonds().get(&notice.bond).is_none() {

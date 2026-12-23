@@ -15,13 +15,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tx::Tx;
 use zeroize::Zeroizing;
 
-/// The most blocks asked for in one packet through relays.
-const LIGHTS: usize = 64;
-
 /// The most questions sent to a node before the first is answered: few enough that they fit the buffers of a link
 /// whose other end is still sending its answers, about 8 kB. A larger number is first measured against the smallest
 /// socket buffer a wallet or a node runs with. An error part way leaves questions unanswered on the link, which
-/// every caller then drops.
+/// every caller then drops. By a path they are the blocks one packet asks for: 16 of the longest run of the public test
+/// network's, each with its header's Monero block, are half a megabyte, so the answers of a question asked twice stay
+/// under the one past which a relay drops what its link is slow to take.
 pub(crate) const ASKED: usize = 16;
 
 /// The wallet's link to the one node it asks for the chain: the encrypted link of `crates/link`, speaking the
@@ -72,6 +71,8 @@ pub struct Node<S> {
     /// Whether a transaction goes to the node as it is, not by relays: only when the one sending asked for it
     /// (`wallet --direct`).
     pub direct: bool,
+    /// Whether this link is a client's ([`Node::client`]).
+    client: bool,
     /// True when the wallet locks while it follows the chain, or a payment asks to go first: following stops at
     /// the next block, so the keys it reads with go at once and not when a long read ends.
     pub halt: Option<fn() -> bool>,
@@ -193,9 +194,7 @@ pub fn hand(
         };
         stream.set_read_timeout(Some(Duration::from_secs(60)))?;
         let mut first = Node::connect(stream, randomness)?.pinned(name)?;
-        // A client, not a peer: a relay whose places for peers from this part of the network are full still takes
-        // it, so a few nodes in one home or provider do not stop its payments (`node`'s `GROUP`).
-        first.seal.send(&mut first.stream, &Message::Client.encode())?;
+        first.client()?;
         Ok(first)
     };
     let mut first = reached().map_err(|e| Error::new(ErrorKind::NotConnected, e))?;
@@ -238,6 +237,7 @@ impl<S: Read + Write> Node<S> {
             proxy: None,
             by: vec![],
             direct: false,
+            client: false,
             halt: None,
             reached: None,
             end: None,
@@ -266,6 +266,17 @@ impl<S: Read + Write> Node<S> {
         }
     }
 
+    /// Says to a relay that this link is a client's, not a peer's: one whose places for peers from this part of the
+    /// network are full still takes it, so a few nodes in one home or provider stop neither its payments nor its reading
+    /// (`node`'s `GROUP`), and is told of no block or payment it did not ask for.
+    ///
+    /// # Errors
+    /// If the stream fails.
+    pub fn client(&mut self) -> io::Result<()> {
+        self.client = true;
+        self.seal.send(&mut self.stream, &Message::Client.encode())
+    }
+
     /// Brings `ledger` up to the node's chain, block by block from the last it took, each checked by
     /// [`Ledger::add`] with `work` and `now`, the clock, read for each answer of headers: the first may take longer
     /// to check than a block may be ahead of the clock, and the next holds blocks mined meanwhile. Returns the view
@@ -291,7 +302,9 @@ impl<S: Read + Write> Node<S> {
         }
         let mut settled = None;
         loop {
-            let Some(Message::Headers(headers)) = self.fetch(&[Message::GetHeaders(vec![ledger.end.id])])?.pop() else {
+            // Bare: a merged block's Monero block comes with the block. With it a day's headers are tens of megabytes
+            // in one answer, of which a relay passes on the first.
+            let Some(Message::Headers(headers)) = self.fetch(&[Message::GetBare(vec![ledger.end.id])])?.pop() else {
                 return Err(ErrorKind::InvalidData.into());
             };
             settled = self.bodies(ledger, &headers, now(), Some(&work))?.or(settled);
@@ -374,9 +387,9 @@ impl<S: Read + Write> Node<S> {
         Ok(())
     }
 
-    /// Takes the bodies of `headers`, each matched to its header by ID, the header's `aux` kept: with `work`, each
-    /// header's work is checked; without, the headers are bare under the checkpoint. What to save, if the block
-    /// [`saved_at`] the last of `headers` is among them.
+    /// Takes the blocks of the bare `headers`, each matched to its header by ID: with `work`, each with its header's
+    /// `aux`, and its work is checked; without, as bare, under the checkpoint. What to save, if the block [`saved_at`]
+    /// the last of `headers` is among them.
     fn bodies(
         &mut self,
         ledger: &mut Ledger,
@@ -391,11 +404,11 @@ impl<S: Read + Write> Node<S> {
             let known = if headers.len() < peer::BATCH { last.height + 1 } else { 0 };
             end.store(known, std::sync::atomic::Ordering::Relaxed);
         }
-        // Straight from a node, a call's questions are those one batch sends, so the blocks held at once are as few as
-        // reading costs nothing more for: 16 at most, not 64. By a path an answer is bounded by its chunks.
-        let many = if self.path.is_empty() { ASKED } else { LIGHTS };
+        let ask: fn(Digest) -> Message = if work.is_some() { Message::GetLight } else { Message::GetBody };
         while at < headers.len() {
-            let asks: Vec<_> = headers[at..].iter().take(many).map(|h| Message::GetBody(h.id())).collect();
+            // A call's questions are those one batch sends, so the blocks held at once are as few as reading costs
+            // nothing more for.
+            let asks: Vec<_> = headers[at..].iter().take(ASKED).map(|h| ask(h.id())).collect();
             let mut spoke = std::time::Instant::now();
             for answer in self.fetch(&asks)? {
                 // A node drops a link that says nothing, and a wallet of many notes may take minutes over a batch.
@@ -403,9 +416,7 @@ impl<S: Read + Write> Node<S> {
                     self.seal.send(&mut self.stream, &Message::Quiet.encode())?;
                     spoke = std::time::Instant::now();
                 }
-                if self.halt.is_some_and(|halt| halt()) {
-                    return Err(ErrorKind::Interrupted.into());
-                }
+                self.going()?;
                 if self.until.is_some_and(|until| ledger.end.height > until) {
                     return Ok(settled);
                 }
@@ -418,12 +429,10 @@ impl<S: Read + Write> Node<S> {
                 }) {
                     part(&ledger.encode());
                 }
-                // The body comes without the header's `aux`, which the header brought and the ID leaves out.
-                let Message::Light(mut block) = answer else { return Err(ErrorKind::InvalidData.into()) };
+                let Message::Light(block) = answer else { return Err(ErrorKind::InvalidData.into()) };
                 if block.header.id() != headers[at].id() {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                block.header.aux.clone_from(&headers[at].aux);
                 let taken = match work {
                     Some(work) => ledger.add(*block, now, work),
                     None => ledger.trusted(*block, now),
@@ -484,9 +493,7 @@ impl<S: Read + Write> Node<S> {
     /// in one packet, whose last answers as many as fit and at least one.
     fn fetch(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
         // Every loop of a following asks through here, so a lock stops it within one network wait.
-        if self.halt.is_some_and(|halt| halt()) {
-            return Err(ErrorKind::Interrupted.into());
-        }
+        self.going()?;
         if !self.path.is_empty() {
             return self.through(asks);
         }
@@ -514,9 +521,14 @@ impl<S: Read + Write> Node<S> {
         Ok(answers)
     }
 
-    /// `asks` wrapped for the path, and the answers its last sends back, which only this end can open. Unanswered for
-    /// `SLOW`, they go once more by the same first relay and two others drawn anew, which stand as the path from
-    /// then on, and the first answer to come whole is taken: a stalled relay stalls one way, not the following.
+    /// `Interrupted` if this side stops the reading.
+    fn going(&self) -> io::Result<()> {
+        if self.halt.is_some_and(|halt| halt()) { Err(ErrorKind::Interrupted.into()) } else { Ok(()) }
+    }
+
+    /// `asks` wrapped for the path, and the answers its last sends back, which only this end can open. When nothing of
+    /// them comes for `SLOW`, they go once more by the same first relay and two others drawn anew, which stand as the
+    /// path from then on, and the first answer to come whole is taken: a stalled relay stalls one way, not the following.
     fn through(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
         let mut tries = vec![self.by_path(asks)?];
         let answered = self.answered(asks, &mut tries);
@@ -530,10 +542,11 @@ impl<S: Read + Write> Node<S> {
     /// The answers to the questions `tries` sent, asking again once the first is `SLOW`.
     fn answered(&mut self, asks: &[Message], tries: &mut Vec<Asked>) -> io::Result<Vec<Message>> {
         let (asked, mut again) = (std::time::Instant::now(), self.arrives.filter(|_| !self.others.is_empty()));
+        let mut last = asked;
         loop {
             // Waited for with none of it taken, so a stall that ends the wait leaves no message half read.
-            if let Some(arrives) = again.filter(|_| !tries[0].asking.begun())
-                && !arrives(&self.stream, SLOW.saturating_sub(asked.elapsed()))?
+            if let Some(arrives) = again
+                && !arrives(&self.stream, SLOW.saturating_sub(last.elapsed()))?
             {
                 again = None;
                 if let Some(path) = self.redrawn() {
@@ -546,6 +559,7 @@ impl<S: Read + Write> Node<S> {
                 Some(said @ Message::Back(back, ..))
                     if let Some(at) = tries.iter().position(|of| of.asking.id() == back) =>
                 {
+                    last = std::time::Instant::now();
                     (at, said)
                 }
                 #[cfg(feature = "ask-times")]
@@ -711,6 +725,9 @@ impl<S: Read + Write> Node<S> {
     /// answered with no headers, and the protocol it runs.
     fn heard(&mut self) -> io::Result<Option<Message>> {
         match Message::decode(&self.open.receive(&mut self.stream)?).ok_or(ErrorKind::InvalidData)? {
+            // Asked of every link as it opens; a client is asked nothing after, and a relay ends the link of one that
+            // speaks of its chain.
+            Message::GetHeaders(_) if self.client => {}
             Message::GetHeaders(_) => self.seal.send(&mut self.stream, &Message::Headers(vec![]).encode())?,
             Message::Am(_, _, protocol) => self.speaks(protocol),
             answer => return Ok(Some(answer)),
@@ -732,7 +749,7 @@ impl<S: Read + Write> Node<S> {
 /// limit again.
 const ANSWER: Duration = Duration::from_secs(60);
 
-/// How long a question by relays waits for the first of its answer before it is asked again by another way.
+/// How long a question by relays waits for the next of its answer before it is asked again by another way.
 const SLOW: Duration = Duration::from_secs(3);
 
 /// Whether bytes from the other end arrive on `stream` within `within`, none of them taken: a wait that a stalled
@@ -828,12 +845,12 @@ fn timely(asked: std::time::Instant) -> io::Result<()> {
 impl Node<TcpStream> {
     /// Asks the node for the relays' words on public payments and hands `then` all it says from there on, until
     /// `then` gives `None`; what it gives otherwise are payments the node is asked for. Ends at once with a node of a
-    /// protocol before them.
+    /// protocol before them, and on a client's link, which a relay tells none.
     ///
     /// # Errors
     /// If the stream fails, or the node says nothing for `SILENT`.
     pub fn listen(&mut self, mut then: impl FnMut(Message) -> Option<Vec<Digest>>) -> io::Result<()> {
-        if self.protocol < peer::LOCKS {
+        if self.client || self.protocol < peer::LOCKS {
             return Ok(());
         }
         self.stream.set_read_timeout(Some(SILENT))?;

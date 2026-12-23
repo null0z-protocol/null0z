@@ -176,11 +176,17 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// For headers the peer's chain is measured by: their work hashed beforehand, outside the chain's lock, and for
-    /// a batch worth a line in the log, its count and when its checking began.
-    fn measuring(&self, at: SocketAddr, peer: &Peer, message: &Message) -> Option<(usize, std::time::Instant)> {
-        let Message::Headers(headers) = message else { return None };
+    /// a batch worth a line in the log, its count and when its checking began. A peer whose headers are without work
+    /// is refused here: measured, those before the first that falls short would be hashed under the lock.
+    fn measuring(
+        &self,
+        at: SocketAddr,
+        peer: &Peer,
+        message: &Message,
+    ) -> io::Result<Option<(usize, std::time::Instant)>> {
+        let Message::Headers(headers) = message else { return Ok(None) };
         if !peer.measuring() {
-            return None;
+            return Ok(None);
         }
         let asked = peer.work_asked(headers, &self.chain(), now());
         let told = headers.len() >= TOLD;
@@ -188,20 +194,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             eprintln!("checking the work of {} headers from {at}", headers.len());
         }
         let began = std::time::Instant::now();
-        self.hashed_before(asked);
-        told.then_some((headers.len(), began))
+        if !self.hashed_before(asked) {
+            return Err(self.blame(at, BROKEN));
+        }
+        Ok(told.then_some((headers.len(), began)))
     }
 
     /// Hashes what `asked` lists into the remembered work, on `checkers` threads and outside the chain's lock, so
     /// measuring a peer's headers under it finds each hash made. One key's after another's: merged blocks and this
-    /// chain's own are under different keys and take turns, and each change costs a thread a machine. A batch of
-    /// more than `peer::REKEYS` keys is left to the measuring. It ends at the first hash that falls short, as the
-    /// measuring does, so headers without work cost their sender the link and this node a hash a thread.
-    pub(crate) fn hashed_before(&self, mut asked: Vec<peer::Asked>) {
+    /// chain's own are under different keys and take turns, and each change costs a thread a machine. It ends at the
+    /// first hash that falls short, so headers without work cost their sender the link and this node a hash a thread.
+    /// One peer's at a time: headers of two peers under different keys would have the threads make their machines
+    /// again and again. Returns whether none fell short.
+    pub(crate) fn hashed_before(&self, mut asked: Vec<peer::Asked>) -> bool {
+        let _one = lock(&self.hashing);
         asked.sort_by_key(|one| one.key);
-        if asked.chunk_by(|one, next| one.key == next.key).count() > peer::REKEYS {
-            return;
-        }
         let (next, short) = (AtomicUsize::new(0), AtomicBool::new(false));
         std::thread::scope(|scope| {
             for _ in 0..self.checkers.max(1) {
@@ -214,6 +221,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 });
             }
         });
+        !short.into_inner()
     }
 
     /// The work hash of `bytes` under `key`, computed once: the same for every peer that sends the header.
@@ -704,7 +712,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             _ => {}
         }
-        let checking = self.measuring(at, peer, &message);
+        let checking = self.measuring(at, peer, &message)?;
         let held = |tx: &Tx| lock(&self.pool).proof(tx);
         let mut forks = self.chain_after(peer.coming(&message, held));
         let before = forks.state().tip();

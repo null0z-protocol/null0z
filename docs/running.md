@@ -276,7 +276,8 @@ its end, its pay counted, is returned the same way.
 Once relays are registered, a wallet told of a node on another machine reads the chain through three of them
 from its second run on (the relays it knows are kept beside the store, in `my.store.relays`): the node that
 serves the blocks sees a relay, not the wallet. A wallet whose node is on the same machine reads from it
-directly. If the relays do not answer, the wallet says so and reads from the node itself.
+directly. If one of the relays it keeps does not answer, or stops in the middle of a reading, the wallet goes on by
+the next of the three; with none left it says so and reads from the node itself.
 
 A relay whose link to a node ends is forgotten by that node until the relay signs a newer notice, so one that
 stops is soon no longer offered to wallets. A payment already wrapped for one that stopped is lost on the way
@@ -454,7 +455,7 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet swap-watch <node> <lock file> <secret file>` | Needs no words: writes the lock's secret if the chain shows it, once the other side has claimed |
 | `wallet multi-address <k> <multi file> <member address file>...` | Makes the address any k of the members sign for, from each member's `public-address` file; writes the multi file and prints the address. Pay to it like any public address |
 | `wallet multi-spend <node> <multi file> <address file> <amount> <spend file>` | Needs no words: writes a spend of as few of the address's coins as pay the amount, the largest first, the rest back to it |
-| `wallet multi-sign <node> <spend file> [<code> [--carried]]` | Without the code, shows what the spend pays, what each output carries, each coin it spends that is not a plain coin of the address on the node's chain, and the code that names it; with the code, one member signs, with its words; k members in turn, in any order. A spend of a coin that is not a plain coin of the address is signed only with `--carried` |
+| `wallet multi-sign <node> <spend file> [<code> [--carried]]` | Takes a spend that only pays in the open. Without the code, shows what the spend pays, what each output carries, each coin it spends that is not a plain coin of the address on the node's chain, and the code that names it; with the code, one member signs, with its words; k members in turn, in any order. A spend of a coin that is not a plain coin of the address is signed only with `--carried` |
 | `wallet multi-send <node> <spend file>` | Needs no words: sends the spend once k have signed (from block 1,000 on the public test network) |
 | `wallet check <node> <file> [address file]` | Needs no words: says whether the chain holds each disclosed payment |
 

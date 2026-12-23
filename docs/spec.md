@@ -1532,6 +1532,8 @@ point). Provisional. What can be traced depends on where the fault was:
     - **A node opens at most 60 packets a minute for one peer** (provisional) and drops the rest: a packet
       costs its sender nothing that a node on the way can see, so until packets are paid for this is all
       that bounds the work a peer can ask of a node. It also slows an honest busy relay; payment is the cure.
+      A question about the chain counts as a tenth of a packet: a wallet reading a long part asks about once a second,
+      and between two relays go the questions of every wallet whose path holds both.
       A wallet past the count is told so and goes by another relay. A payment in a packet that shows no stamp is let
       go before any check, and one whose proof or signature is false counts as ten packets of the peer it came by.
     - **What is still wrong, plainly.**
@@ -1733,15 +1735,17 @@ point). Provisional. What can be traced depends on where the fault was:
   another), or its pool is too old for what it does. The transparent coins a payment in the open spends wait until a
   block spends them. Till then the wallet sends the payment again, at waits that grow with its age. It writes a
   payment down, synced to the disk, before it sends it.
-  Through relays (protocol 5, 2026-12-12, provisional): the wallet keeps the relays' notices from its last run
-  beside its store, and when the node it is told of is not on the same machine it links to one of those relays
-  instead, takes its notices fresh (a relay's key for packets is new each time it starts) and draws two more. Each
-  question goes wrapped for the three (`peer::Message::Ask`, at most 256 questions, 64 blocks a packet); the
-  third answers from its own chain, in chunks of 64 KiB sealed under a key from its layer's secret, and each relay
-  before it covers each chunk once more under its own on the way back (`Back`), keeping the way back two minutes,
-  at most 64 for one peer. So the node that serves the blocks sees a relay, and the relay that sees the wallet sees
-  only chunks of one size. Timing at the two ends still matches a read to a wallet, as on any fast circuit. The
-  first run, and any run whose relays do not answer, reads from the node itself and says so.
+  Through relays (protocol 5, 2026-12-12, provisional): the wallet keeps the relays' notices from its last run beside
+  its store, and when the node it is told of is not on the same machine it links to one of those relays instead, takes
+  its notices fresh (a relay's key for packets is new each time it starts) and draws two more. Each question goes
+  wrapped for the three (`peer::Message::Ask`, at most 256 questions, 16 blocks a packet, each with its header's
+  Monero block, which the headers come without: one long answer would not fit what a relay holds); the third answers
+  from its own chain, in chunks of 64 KiB sealed under a key from its layer's secret, and each relay before it covers
+  each chunk once more under its own on the way back (`Back`), keeping the way back two minutes, at most 64 for one
+  peer, whose oldest goes for a new one. So the node that serves the blocks sees a relay, and the relay that sees the
+  wallet sees only chunks of one size. Timing at the two ends still matches a read to a wallet, as on any fast
+  circuit. A reading whose first relay goes away goes on by the next one the wallet keeps, from the last block it
+  took. The first run, and any run that none of the kept relays answers, reads from the node itself and says so.
   After sending a transaction the wallet waits for the node's answer to one more question, so that the link is
   not closed under it.
 - A silent peer (built 2026-12-08, provisional): a node drops a peer it hears nothing from for 20 minutes, and

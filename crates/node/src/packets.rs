@@ -7,8 +7,8 @@ use crate::mix;
 #[cfg(feature = "privacy-tests")]
 use crate::trace;
 use crate::{
-    ASK, ASKED, BACK, BACKS, CLIENTS, COVER, EPOCH, Link, Node, PACKETS, PROOFS, SHARE, SPOILED, TICK, WAYS_BACK,
-    WAYS_EVERY, group, lock, now, passes, random,
+    ASK, ASKED, BACK, BACKS, CLIENTS, COVER, EPOCH, Link, Node, PACKET, PACKETS, PROOFS, SHARE, SPOILED, TICK,
+    WAYS_BACK, WAYS_EVERY, group, lock, now, passes, random,
 };
 use mempool::Refused::{self, Clash, Fee, Full, Invalid, Stamp, Window};
 use peer::Message;
@@ -97,7 +97,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 let ways: Vec<_> = lock(&self.routes).iter().map(way).take(peer::WAYS - 1).collect();
                 self.send(|to| *to == at, &Message::Paths([vec![vec![self.hop()]], ways].concat()).encode());
             }
-            Message::Packet(packet) if self.counted(at, 1) => _ = self.packet(at, &packet, false),
+            Message::Packet(packet) if self.counted(at, PACKET) => _ = self.packet(at, &packet, false),
             // A packet that asks for an answer: handed on with the way back kept, or answered as the path's last.
             Message::Ask(id, packet) if self.counted(at, 1) => match self.peel(&packet, route::Kind::Ask) {
                 Some((route::Peeled::Next(name, packet), back, _)) => {
@@ -105,7 +105,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     let on = u64::from_le_bytes(*on);
                     let (now, mut backs) = (now(), lock(&self.backs));
                     backs.retain(|way| way.5 + BACK > now);
-                    if backs.len() >= WAYS_BACK || backs.iter().filter(|way| way.0 == at).count() >= BACKS {
+                    // Its oldest has had its answer: nothing on the way back says which chunk is an answer's last.
+                    if backs.iter().filter(|way| way.0 == at).count() >= BACKS
+                        && let Some(oldest) = backs.iter().position(|way| way.0 == at)
+                    {
+                        backs.remove(oldest);
+                    }
+                    if backs.len() >= WAYS_BACK {
                         return;
                     }
                     backs.push((at, id, next, on, back, now, 0));
@@ -134,7 +140,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 let (from, id) = (way.0, way.1);
                 // No chunk comes after the last an answer may have: the way is done.
                 if way.6 >= route::CHUNKS {
-                    backs.swap_remove(index);
+                    backs.remove(index);
                 }
                 drop(backs);
                 written(self.link(from), &Message::Back(id, n, chunk).encode());
@@ -290,7 +296,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         self.ways();
     }
 
-    /// Counts `cost` packets against the address of the peer at `at`, and says whether it is within `PACKETS` for
+    /// Counts `cost` questions against the address of the peer at `at`, and says whether it is within `PACKETS` for
     /// this minute: by address, and kept when a link ends, so a peer that links again starts no new count.
     pub(crate) fn counted(&self, at: SocketAddr, cost: u32) -> bool {
         let (now, mut packets) = (now(), lock(&self.packets));
@@ -343,7 +349,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             // A wallet's payment, the first leg's: handed on as from a peer. One seen already is dropped and the link
             // kept, as a peer's is.
             Message::Packet(packet) => {
-                if !self.counted(at, 1) || !self.packet(at, &packet, true) {
+                if !self.counted(at, PACKET) || !self.packet(at, &packet, true) {
                     // Past its address's budget, or no room: the wallet goes by another relay, rather than wait on a
                     // payment that is not on its way.
                     written(self.link(at), &Message::Refused([0; 64], "full".into()).encode());
@@ -420,7 +426,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     return;
                 }
                 // Who handed the packet on could not read it, so it is told like any other peer, and is not blamed. One
-                // with a false proof or signature counts as `SPOILED` packets against its address, so packets that
+                // with a false proof or signature counts as `SPOILED` questions against its address, so packets that
                 // force such checks run out the minute soon. No other does: the packets of many wallets go by that
                 // address.
                 let taken = if waited {

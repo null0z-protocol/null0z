@@ -26,9 +26,10 @@ use tx::{Proved, Tx};
 
 /// The most headers in one message.
 pub const BATCH: usize = if cfg!(test) { 4 } else { 2_000 };
-/// The most RandomX machines one batch of headers may make this node build: a chain changes its key once an epoch,
-/// and merged blocks name the key of their Monero epoch, so a batch needs a few.
-pub const REKEYS: usize = 8;
+/// The most RandomX keys a batch of headers is taken under at once: each costs a node a machine, half a second, and a
+/// merged block may name any. A chain of its own blocks and Monero's needs a few; one under more is measured in
+/// parts, for no batch of a valid chain may be refused.
+const KEYS: usize = if cfg!(test) { 2 } else { 8 };
 /// The most bytes of headers in one message, which merge-mined headers, each with a Monero coinbase, can reach
 /// before `BATCH` does.
 pub const HEADERS: usize = 32 << 20;
@@ -277,11 +278,12 @@ pub enum Message {
     GetLight(Digest),
     /// The block asked for, each proof as its hash.
     Light(Box<Block>),
-    /// Asks for the headers as `GetHeaders` does, each with its `aux` left out: by a wallet reading below the
-    /// built-in checkpoint (`chain::CHECKPOINT`), which takes them without their work. Answered with `Headers`.
+    /// Asks for the headers as `GetHeaders` does, each with its `aux` left out: by a wallet, which takes it with the
+    /// block. Answered with `Headers`.
     GetBare(Vec<Digest>),
-    /// Asks for a block as `GetLight` does, but with its header's `aux` left out: by a wallet that has the header
-    /// already, which `aux` is not in the ID of, so the Monero block crosses once. Answered with `Light`.
+    /// Asks for a block as `GetLight` does, but with its header's `aux` left out, which is not in the ID: by a wallet
+    /// reading below the built-in checkpoint (`chain::CHECKPOINT`), which takes blocks without their work. Answered
+    /// with `Light`.
     GetBody(Digest),
     /// Asks for the proofs of these transactions of a block, by their places in it: what a node lacks after it
     /// has put back the proofs it holds into the block that came without them. At least one, at most `PLACES`.
@@ -670,14 +672,8 @@ impl Peer {
             None => forks.end(&first).filter(|end| !forks.deep(end)).map(|end| (first, end)),
         };
         let Some((from, mut end)) = start else { return vec![] };
-        let mut keys = Vec::with_capacity(headers.len());
-        for h in headers {
-            keys.push(end.key());
-            if !end.push(h, now) {
-                return vec![];
-            }
-        }
-        if !full(headers) && !heavier(&end, &from, forks) {
+        let Some((keys, more)) = keyed(headers, &mut end, now) else { return vec![] };
+        if !more && !heavier(&end, &from, forks) {
             return vec![];
         }
         let mut asked = Vec::with_capacity(headers.len());
@@ -738,14 +734,7 @@ impl Peer {
     ) -> Result<Option<Message>, Stopped> {
         let wanted = |want: &VecDeque<Digest>, block: &Block| want.front() == Some(&block.header.id());
         match (message, &mut self.0) {
-            (
-                asked @ (Message::GetHeaders(_)
-                | Message::GetBare(_)
-                | Message::GetBlock(_)
-                | Message::GetLight(_)
-                | Message::GetBody(_)),
-                _,
-            ) => Ok(served(&asked, forks)),
+            (asked, _) if asked.read() || matches!(asked, Message::GetBlock(_)) => Ok(served(&asked, forks)),
             (Message::Light(mut block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
                 // A merge is in no mempool, and its transactions keep no proof to put back: it is asked for whole.
                 if !block.merge.is_empty() {
@@ -820,12 +809,19 @@ impl Peer {
             ) => Ok(None),
             (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
             (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
+                // Up to where this batch was measured to, which may be short of all the peer sends.
+                let mark = marks.pop_front();
                 let mut at = *from;
-                let linked = headers.iter().all(|h| h.prev == std::mem::replace(&mut at, h.id()));
-                if !linked || marks.pop_front() != Some(at) {
+                let ids = headers.iter().map_while(|h| {
+                    let next = h.prev == at && Some(at) != mark;
+                    at = if next { h.id() } else { at };
+                    next.then_some(at)
+                });
+                let ids = ids.collect();
+                if Some(at) != mark {
                     return Ok(Some(self.again(forks))); // its chain changed since it was measured
                 }
-                (*from, *want) = (at, headers.iter().map(Header::id).collect());
+                (*from, *want) = (at, ids);
                 Ok(Some(self.next(forks)))
             }
             (Message::Block(block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
@@ -929,34 +925,17 @@ impl Peer {
         }
         // The rules first, which cost nothing; then the work, which costs a RandomX hash a header, and none for a
         // last batch that leaves the chain lighter than this node's.
-        let mut keys = Vec::with_capacity(headers.len());
-        for h in headers {
-            keys.push(end.key());
-            if !end.push(h, now) {
-                return self.stop(Stopped::Bad);
-            }
-        }
-        if !full(headers) && !heavier(end, from, forks) {
+        let Some((keys, more)) = keyed(headers, end, now) else { return self.stop(Stopped::Bad) };
+        if !more && !heavier(end, from, forks) {
             return Ok(self.idle());
         }
-        // A key that is not one of the last two RandomX was keyed with builds a machine again, about a second:
-        // a batch that asks for that more than `REKEYS` times is refused before it costs more.
-        let (mut held, mut rekeyed) = ([None; 2], 0);
-        let mut keyed = |key: &[u8; 32], bytes: &[u8]| {
-            if held[1] != Some(*key) {
-                rekeyed += usize::from(held[0] != Some(*key));
-                held = [held[1], Some(*key)];
-            }
-            if rekeyed > REKEYS { [0; 32] } else { work(key, bytes) }
-        };
         // A header this node holds had its work checked when it came: a peer that sent the node's own batch again
         // and again kept the chain's lock busy with RandomX for nothing (gate, 2026-12-14).
         let known = |h: &Header| forks.end(&h.id()).is_some();
-        let worked = headers.iter().zip(&keys).all(|(h, key)| known(h) || chain::worked(h, key, &mut keyed));
-        if !worked || rekeyed > REKEYS {
+        if !headers.iter().zip(&keys).all(|(h, key)| known(h) || chain::worked(h, key, &mut work)) {
             return self.stop(Stopped::Bad);
         }
-        if full(headers) {
+        if more {
             marks.push(end.id);
             return Ok(Some(Message::GetHeaders(vec![end.id])));
         }
@@ -1065,12 +1044,6 @@ impl Asking {
         self.id
     }
 
-    /// Whether a chunk of the answer came.
-    #[must_use]
-    pub fn begun(&self) -> bool {
-        !self.chunks.is_empty()
-    }
-
     /// Takes what the first relay said, and gives the answers once they are whole: as many as were asked or the first
     /// of them, and one at least. `Err` if it is no answer an honest path sends, a chunk past its length or one number
     /// twice, and the path is then dropped rather than waited on.
@@ -1128,6 +1101,28 @@ pub fn tip(forks: &Forks) -> Option<Message> {
 #[must_use]
 pub fn full(headers: &[Header]) -> bool {
     headers.len() == BATCH || size(headers) + chain::HEADER + 4 + chain::AUX > HEADERS
+}
+
+/// The chain's RandomX key at each of the first of `headers`, which follow `end`, that are mined under at most `KEYS`
+/// keys, the chain's or their Monero blocks', and whether the peer may have more after those; `end` is moved past
+/// them. `None` if one breaks a rule of the chain.
+fn keyed(headers: &[Header], end: &mut chain::End, now: u64) -> Option<(Vec<[u8; 32]>, bool)> {
+    let (mut keys, mut under) = (Vec::with_capacity(headers.len()), Vec::with_capacity(KEYS));
+    for h in headers {
+        let key = end.key();
+        let mined = chain::monero::Block::decode(&h.aux).map_or(key, |monero| monero.seed);
+        if !under.contains(&mined) {
+            if under.len() == KEYS {
+                return Some((keys, true));
+            }
+            under.push(mined);
+        }
+        if !end.push(h, now) {
+            return None;
+        }
+        keys.push(key);
+    }
+    Some((keys, full(headers)))
 }
 
 /// The first of `headers` that are not too far ahead of this node's clock.
@@ -1396,6 +1391,55 @@ mod tests {
         assert!(*a.0.state() == theirs && *b.0.state() == theirs);
         assert!(!b.2.contains(&3), "headers showed less work, so no block was asked for");
         close(vec![a, b]);
+    }
+
+    /// `blocks` with the Monero block of `seed` as the work of each: the smallest whose coinbase commits to it.
+    fn merged(blocks: &mut [Block], seed: impl Fn(u64) -> u8) {
+        for block in blocks {
+            let mut blob = [&[16, 0, 1][..], &[8; 32], &[0; 4], &[2, 60, 1, 0xff, 5, 1, 1, 2]].concat();
+            blob.extend([&[7; 32][..], &[35, 3, 33, 0], &chain::monero::commitment(&block.header), &[0, 0]].concat());
+            let seed = [seed(block.header.height); 32];
+            block.header.aux = chain::monero::Block::from_blob(&blob, seed, vec![]).unwrap().encode();
+        }
+    }
+
+    #[test]
+    fn a_chain_under_more_keys_than_a_batch_is_taken_under_is_measured_in_parts() {
+        let mut chain = State::default();
+        let mut blocks = mine(&mut chain, 3 * BATCH + 2, 0);
+        // Every key its own, but where this chain's and Monero's take turns.
+        merged(&mut blocks[1..], |height| u8::try_from(height).unwrap());
+        merged(&mut blocks[BATCH + 1..=2 * BATCH], |_| 200);
+        for turn in blocks[BATCH + 1..=2 * BATCH].iter_mut().step_by(2) {
+            turn.header.aux = vec![];
+        }
+        let ((mut a, _), (mut b, b_asks)) = (node("keyed", &blocks), node("behind", &[]));
+        talk(&mut a, &mut b, vec![(false, b_asks)]).unwrap();
+        assert!(*b.0.state() == chain);
+        assert!(blocks.iter().all(|block| b.0.full(&block.header.id()).unwrap().aux == block.header.aux));
+
+        // No part asks for the work of more keys than a node is to make machines for at once.
+        let (mut empty, asks) = node("asked", &[]);
+        let ids = |message: Message| match message {
+            Message::GetHeaders(ids) => ids,
+            _ => panic!("headers are asked for"),
+        };
+        let Node(forks, peer, ..) = &mut empty;
+        let mut from = ids(asks);
+        let mut parts = vec![];
+        while let Some(Message::Headers(headers)) = served(&Message::GetHeaders(from), &a.0) {
+            let asked = peer.work_asked(&headers, forks, NOW);
+            let keys: std::collections::HashSet<[u8; 32]> = asked.iter().map(|one| one.key).collect();
+            assert!(keys.len() <= KEYS);
+            parts.push(asked.len());
+            let work = |_: &[u8; 32], _: &[u8]| [0; 32];
+            match peer.receive(Message::Headers(headers), forks, NOW, work, |_| true, |_| None).unwrap() {
+                Some(Message::GetHeaders(ids)) => from = ids,
+                _ => break,
+            }
+        }
+        assert_eq!(parts.iter().sum::<usize>(), blocks.len() - 1, "every header's work once: {parts:?}");
+        close(vec![a, b, empty]);
     }
 
     #[test]

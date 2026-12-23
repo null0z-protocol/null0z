@@ -83,8 +83,10 @@ const LONG_HOLD: Duration = Duration::from_secs(1);
 /// The fewest seconds between two tellings of this node's ways. Never 0: two threads would tell them at
 /// once, and the older list could come last and stay.
 const WAYS_EVERY: u64 = if cfg!(test) { 1 } else { 10 };
-/// How many packets one from which a transaction with a false proof or signature came counts as.
-const SPOILED: u32 = 10;
+/// How many questions a packet that asks for no answer, a payment's, counts as (`PACKETS`), and how many one from which
+/// a transaction with a false proof or signature came.
+const PACKET: u32 = 10;
+const SPOILED: u32 = 10 * PACKET;
 /// Seconds a transaction refused after its proof was checked is not checked again.
 const REFUSED: u64 = 600;
 /// The most handshakes at once with peers that came.
@@ -150,11 +152,14 @@ const STEMMED: usize = 1_024;
 /// so that those it chose, whom an attacker cannot be at will, are still heard when the others spend theirs.
 /// Provisional.
 const PROOFS: u32 = 180;
-/// The most packets a node opens for one peer in a minute; the rest are dropped. Provisional: a packet costs
-/// its sender nothing a node on its way can see, so this is all that bounds the work a peer can ask for.
-const PACKETS: u32 = 60;
-/// How long a node keeps the way back of a packet that asks for an answer, and the most it keeps for one peer
-/// and in all: an answer comes within seconds, and a peer cannot fill the node with ways. Provisional.
+/// The most questions a node opens for one peer in a minute, another packet as `PACKET` of them; the rest are dropped.
+/// Provisional: a packet costs its sender nothing a node on its way can see, so this is all that bounds the work a peer
+/// can ask for. A wallet reading a long part of the chain asks about once a second, and between two relays go the
+/// questions of every wallet whose path holds both.
+const PACKETS: u32 = 600;
+/// How long a node keeps the way back of a packet that asks for an answer, and the most it keeps for one peer, whose
+/// oldest goes for a new one, and in all: an answer comes within seconds, and a peer cannot fill the node with ways.
+/// Provisional.
 const BACK: u64 = 120;
 const BACKS: usize = 64;
 const WAYS_BACK: usize = 4_096;
@@ -217,6 +222,8 @@ pub struct Node<W, P> {
     /// The work hashes `work` gave a peer's headers and blocks, by key and bytes: each header comes from every peer
     /// that is measured, and again with its block, and each costs a RandomX hash in light mode. Locked last.
     worked: Mutex<std::collections::HashMap<Vec<u8>, [u8; 32]>>,
+    /// Held while one peer's headers are hashed beforehand (`hashed_before`). Locked before `worked` alone.
+    hashing: Mutex<()>,
     /// The threads a peer's headers' work is checked on.
     checkers: usize,
     proof_ok: P,
@@ -442,6 +449,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             id,
             work,
             worked: Mutex::default(),
+            hashing: Mutex::default(),
             checkers: 1,
             proof_ok,
             merged,

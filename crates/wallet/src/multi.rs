@@ -157,7 +157,7 @@ fn beside(coins: &[wallet::Public], inputs: &[TInput]) -> Vec<usize> {
 /// Shows what the spend in `file` pays, and the code that signs it: a member signs only a spend it has seen
 ///, not whatever file a coordinator hands it.
 fn show(node: &str, file: &str) -> io::Result<()> {
-    let tx = read(file)?;
+    let tx = own(read(file)?)?;
     let (back, strange) =
         (tx.t_inputs.first().and_then(|input| input.multi.as_ref()).map(Multi::address), strange(node, &tx)?);
     println!("spends {} coins of the address", tx.t_inputs.len());
@@ -207,7 +207,7 @@ fn marked(marks: u8) -> &'static str {
 /// who have signed, and writes it back, if `code` is the one [`show`] gave for it. A spend with an input that
 /// is no plain coin of the address ([`strange`]) is signed only with `carried`, the member's word that it saw so.
 fn sign(node: &str, file: &str, code: &str, carried: bool) -> io::Result<()> {
-    let mut tx = read(file)?;
+    let mut tx = own(read(file)?)?;
     if code != self::code(&tx) {
         return Err(Error::other("the spend in the file is not the one shown: run multi-sign without the code"));
     }
@@ -273,13 +273,26 @@ fn send(node: &str, file: &str) -> io::Result<()> {
     Ok(())
 }
 
-/// The spend in `file`, as hex.
+/// The spend in `file`, as hex, if it only pays in the open.
 fn read(file: &str) -> io::Result<Tx> {
     let text = std::fs::read_to_string(file)?;
     let text = text.trim();
     let byte = |i: usize| text.get(2 * i..2 * i + 2).and_then(|pair| u8::from_str_radix(pair, 16).ok());
     let bytes: Vec<u8> = (0..text.len() / 2).map(byte).collect::<Option<_>>().ok_or(ErrorKind::InvalidData)?;
-    Ok(Tx::decode(&bytes).ok_or(ErrorKind::InvalidData)?)
+    open(Tx::decode(&bytes).ok_or(ErrorKind::InvalidData)?)
+}
+
+/// `tx`, if it only pays in the open: what goes into notes or a bond could not be shown to who signs it.
+fn open(tx: Tx) -> io::Result<Tx> {
+    if tx.shielded() || tx.bond.is_some() {
+        return Err(Error::other("the transaction in the file does more than pay in the open"));
+    }
+    Ok(tx)
+}
+
+/// `tx`, if it calls no contract: a call runs for a contract's coin, and each a member signs for is the address's.
+fn own(tx: Tx) -> io::Result<Tx> {
+    if tx.calls.is_empty() { Ok(tx) } else { Err(Error::other("the transaction in the file calls contracts")) }
 }
 
 /// Writes `tx` to `file` as hex.
@@ -290,6 +303,15 @@ fn write(file: &str, tx: &Tx) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_file_whose_payment_cannot_be_shown_whole_is_not_read() {
+        let pays = || spending(vec![], [1, 2].map(|to| TOutput { value: 1_000, t_addr: [to; keys::T_ADDR] }), 1_000, 0);
+        assert!(open(pays()).is_ok());
+        assert!(open(Tx { nullifiers: vec![[1; 64]], ..pays() }).is_err(), "its coins may go into notes");
+        let calls = vec![tx::Called { code: vec![1], args: vec![] }];
+        assert!(own(pays()).is_ok() && own(Tx { calls, ..pays() }).is_err());
+    }
 
     /// A member is told of every coin a spend takes in that its own view of the chain does not show as a plain
     /// coin of the address: one that carries a token or an object is not among them (`wallet::transparent`).

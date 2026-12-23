@@ -7,7 +7,7 @@ use crate::peers::{kept, pick, room, say, shown};
 use crate::relays::{Guard, claimed, guarded, guards};
 use chain::Header;
 use mempool::Refused::{Clash, Invalid, Stamp};
-use peer::Lock;
+use peer::{Lock, Peer};
 use state::{Reject, State};
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
@@ -77,6 +77,7 @@ fn headers_hashed_beforehand_go_a_key_at_a_time_and_end_at_the_first_without_wor
     let _ = std::fs::remove_dir_all(&dir);
     let work: Work = |key, bytes| {
         lock(&ASKED).push((key[0], bytes[0]));
+        std::thread::sleep(Duration::from_millis(5));
         [if bytes[0] == 9 { 0xff } else { 0 }; 32]
     };
     let proof_ok: ProofOk = |_| true;
@@ -84,13 +85,64 @@ fn headers_hashed_beforehand_go_a_key_at_a_time_and_end_at_the_first_without_wor
     let before = |asked: &[(u8, u8)]| {
         lock(&ASKED).clear();
         let asked = asked.iter().map(|&(key, byte)| peer::Asked { key: [key; 32], bytes: vec![byte], difficulty: 2 });
-        node.hashed_before(asked.collect());
-        lock(&ASKED).clone()
+        (node.hashed_before(asked.collect()), lock(&ASKED).clone())
     };
-    assert_eq!(before(&[(2, 1), (1, 2), (2, 3), (1, 4)]), [(1, 2), (1, 4), (2, 1), (2, 3)]);
-    assert_eq!(before(&[(1, 5), (1, 9), (1, 6), (2, 7)]), [(1, 5), (1, 9)]);
-    let keys: Vec<(u8, u8)> = (0..=u8::try_from(peer::REKEYS).unwrap()).map(|key| (key, 8)).collect();
-    assert!(before(&keys).is_empty(), "more keys than a batch may bring");
+    assert_eq!(before(&[(2, 1), (1, 2), (2, 3), (1, 4)]), (true, vec![(1, 2), (1, 4), (2, 1), (2, 3)]));
+    assert_eq!(before(&[(1, 5), (1, 9), (1, 6), (2, 7)]), (false, vec![(1, 5), (1, 9)]));
+    // Two peers' at once: one's after the other's.
+    lock(&ASKED).clear();
+    std::thread::scope(|scope| {
+        for key in [3, 4] {
+            let asked = (10..18).map(|byte| peer::Asked { key: [key; 32], bytes: vec![byte], difficulty: 2 }).collect();
+            scope.spawn(|| node.hashed_before(asked));
+        }
+    });
+    assert_eq!(lock(&ASKED).chunk_by(|one, next| one.0 == next.0).count(), 2);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Of a peer's two headers the second lacks its work, and its key comes first: the peer is refused for it, and the
+/// first is not hashed under the chain's lock.
+#[test]
+fn headers_without_their_work_are_refused_before_they_are_measured() {
+    static HASHED: AtomicUsize = AtomicUsize::new(0);
+    let dir = std::env::temp_dir().join(format!("coin-node-{}-refused-early", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    // Only a Monero block's key gives a hash that is work, and the hashes under it are counted.
+    let work: Work = |key, _| {
+        let merged = *key == [0xff; 32];
+        HASHED.fetch_add(usize::from(merged), Relaxed);
+        [if merged { 0 } else { 0xff }; 32]
+    };
+    let proof_ok: ProofOk = |_| true;
+    let node: Test = Node::open(&dir, false, work, proof_ok).unwrap();
+    lock(&node.forks).add(&state::genesis(), |_, _| [0; 32], now(), |_| true).unwrap();
+    // A second apart, until one is harder than the first: any hash is work at `chain::START`.
+    let (mut headers, mut times) = (Vec::<Header>::new(), vec![chain::GENESIS_TIME]);
+    while headers.last().is_none_or(|last| last.difficulty == chain::START) {
+        let (height, time) = (times.len() as u64, times[times.len() - 1] + 1);
+        headers.push(Header {
+            aux: vec![],
+            version: state::VERSION,
+            height,
+            prev: headers.last().map_or(chain::GENESIS_ID, Header::id),
+            time,
+            difficulty: chain::difficulty(chain::GENESIS_TIME, (0, 0), height, &times, time),
+            tree: [0; 64],
+            txs: [0; 64],
+            nonce: 0,
+        });
+        times.push(time);
+    }
+    // The smallest Monero block whose coinbase commits to the first.
+    let mut blob = [&[16, 0, 1][..], &[8; 32], &[0; 4], &[2, 60, 1, 0xff, 5, 1, 1, 2]].concat();
+    blob.extend([&[7; 32][..], &[35, 3, 33, 0], &chain::monero::commitment(&headers[0]), &[0, 0]].concat());
+    headers[0].aux = chain::monero::Block::from_blob(&blob, [0xff; 32], vec![]).unwrap().encode();
+    let mut peer = Peer::new(&lock(&node.forks)).0;
+    let at = SocketAddr::from(([192, 0, 2, 1], 1));
+    assert!(node.heard(at, &mut peer, &Message::Headers(headers).encode()).is_err());
+    assert_eq!(HASHED.load(Relaxed), 0, "the first header's, whose work is good, was measured with the rest");
     drop(node);
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -132,6 +184,19 @@ fn mine(blocks: u64) -> Vec<Block> {
         b
     });
     mined.collect()
+}
+
+/// `blocks`, each but the first with the work of a Monero block whose coinbase makes `outputs`, as `P2Pool`'s pays
+/// every miner of its window: an output is 34 bytes.
+fn merged(mut blocks: Vec<Block>, outputs: usize) -> Vec<Block> {
+    for block in &mut blocks[1..] {
+        let mut blob = [&[16, 0, 1][..], &[8; 32], &[0; 4], &[2, 60, 1, 0xff, 5]].concat();
+        chain::monero::put(&mut blob, outputs as u64);
+        blob.extend([&[1, 2][..], &[7; 32]].concat().repeat(outputs));
+        blob.extend([&[35, 3, 33, 0][..], &chain::monero::commitment(&block.header), &[0, 0]].concat());
+        block.header.aux = chain::monero::Block::from_blob(&blob, [0xff; 32], vec![]).unwrap().encode();
+    }
+    blocks
 }
 
 /// Has `from` connect to the node at `to`, and waits until `node` holds `height` blocks.
@@ -789,7 +854,8 @@ fn a_node_of_an_older_protocol_loses_its_link_and_one_of_this_is_sent_a_relay_s_
     let locks = |heard: &Mutex<Vec<Message>>| {
         lock(heard).iter().filter(|message| matches!(message, Message::Lock(_) | Message::GetLocks)).count()
     };
-    until(|| locks(&new) == 1);
+    // A peer that joined is sent every word held as well, so the same one may come twice.
+    until(|| locks(&new) > 0);
     let nonce = mempool::stamp(&rival);
     a.submit(rival, nonce).unwrap();
     let have = |heard: &Mutex<Vec<Message>>| lock(heard).iter().any(|message| matches!(message, Message::Have(_)));
@@ -1171,6 +1237,47 @@ fn a_wallet_reads_the_chain_through_three_nodes() {
     seal.send(&mut stream, &Message::Back(1, 0, vec![0; route::CHUNK]).encode()).unwrap();
     seal.send(&mut stream, &Message::GetRoutes.encode()).unwrap();
     while !matches!(Message::decode(&open.receive(&mut stream).unwrap()), Some(Message::Paths(_))) {}
+}
+
+#[test]
+fn a_wallet_reads_merged_blocks_through_three_nodes_in_answers_a_link_has_room_for() {
+    use wallet::{Ledger, Viewer};
+    let blocks = merged(mine(100), 540);
+    let aux: usize = blocks.iter().map(|block| block.header.aux.len()).sum();
+    assert!(aux > AHEAD, "{aux} bytes of Monero blocks, more than a relay holds for a link");
+    let ((a, a_at), (b, b_at), (c, _)) = (node("aux-a", &blocks), node("aux-b", &blocks), node("aux-c", &blocks));
+    joined(&b, a_at, &b, 100);
+    joined(&c, b_at, &c, 100);
+    until(|| lock(&a.routes).iter().any(|(.., on)| on.len() == 2) && lock(&b.routes).len() == 2);
+    let mut wallet = reader(a_at);
+    wallet.path = vec![a.hop(), b.hop(), c.hop()];
+    let (mut ledger, under) = (Ledger::new(Viewer::new(&[9; 32], 1)), std::cell::Cell::new(0));
+    let work = |key: &[u8; 32], _: &[u8]| {
+        under.set(under.get() + u32::from(*key == [0xff; 32]));
+        [0; 32]
+    };
+    wallet.follow(&mut ledger, now, work).unwrap();
+    assert_eq!((ledger.end.height, under.get()), (100, 99), "each merged block's work under its Monero block's key");
+    // Half of what a relay holds for a link, so that a question asked twice is answered too.
+    let most = lock(&a.backs).iter().map(|way| way.6).max().unwrap() as usize;
+    assert!(most * route::CHUNK <= AHEAD / 2, "{most} chunks in one answer");
+    const { assert!(peer::BATCH * chain::HEADER <= AHEAD / 2, "the most headers one answer brings") };
+}
+
+#[test]
+fn a_wallet_asks_through_three_nodes_as_often_as_it_likes() {
+    let blocks = mine(5);
+    let ((a, a_at), (b, b_at), (c, _)) = (node("often-a", &blocks), node("often-b", &blocks), node("often-c", &blocks));
+    joined(&b, a_at, &b, 5);
+    joined(&c, b_at, &c, 5);
+    until(|| lock(&a.routes).iter().any(|(.., on)| on.len() == 2) && lock(&b.routes).len() == 2);
+    let mut wallet = reader(a_at);
+    wallet.path = vec![a.hop(), b.hop(), c.hop()];
+    // More questions than ways back one peer has: its oldest goes for each new one.
+    for _ in 0..=BACKS {
+        assert_eq!(wallet.at_height(4).unwrap(), Some(blocks[4].header.id()));
+    }
+    assert_eq!((lock(&a.backs).len(), lock(&b.backs).len()), (BACKS, BACKS));
 }
 
 #[test]
@@ -2287,11 +2394,31 @@ fn a_wallet_hands_its_payment_to_a_relay_as_a_client_and_it_reaches_the_last_of_
 }
 
 #[test]
+fn a_wallet_reads_the_chain_through_three_relays_as_a_client() {
+    use wallet::{Ledger, Viewer};
+    let blocks = mine(5);
+    let place = "127.0.0.1:1".parse().unwrap();
+    let (a, a_at) = made("client-reads-a", &blocks, |_| true, |node| node.relaying(Some(place)));
+    let ((b, b_at), (c, _)) = (node("client-reads-b", &blocks), node("client-reads-c", &blocks));
+    joined(&b, a_at, &b, 5);
+    joined(&c, b_at, &c, 5);
+    until(|| lock(&a.routes).iter().any(|(.., on)| on.len() == 2) && lock(&b.routes).len() == 2);
+    let mut wallet = reader(a_at).pinned(&a.hop().0).unwrap();
+    wallet.client().unwrap();
+    wallet.notices().unwrap();
+    wallet.path = vec![a.hop(), b.hop(), c.hop()];
+    let mut ledger = Ledger::new(Viewer::new(&[9; 32], 1));
+    wallet.follow(&mut ledger, now, |_, _| [0; 32]).unwrap();
+    assert_eq!(ledger.end.height, 5);
+    assert_eq!(lock(&a.clients).len(), 1, "the link still holds its place");
+}
+
+#[test]
 fn a_client_past_its_packet_budget_is_told_so_and_keeps_its_link() {
     let (relay, at, _) = serving("clients-budget", false);
     let (mut stream, mut seal, mut open) = linked(at);
     seal.send(&mut stream, &Message::Client.encode()).unwrap();
-    for _ in 0..=PACKETS {
+    for _ in 0..=PACKETS / PACKET {
         seal.send(&mut stream, &Message::Packet(vec![9; route::SIZES[0]]).encode()).unwrap();
     }
     seal.send(&mut stream, &Message::GetBlock([0; 64]).encode()).unwrap();

@@ -7,7 +7,7 @@ and which are provisional. Written 2026-12-12 against the code at that date.
 
 | Key | Held by | What it can do |
 |---|---|---|
-| Release key of the public test network (`release/testnet-1.key`, ML-DSA-87 and SLH-DSA, both needed) | The project, its words kept offline | Sign programs that `wallet release-check` accepts. It cannot touch coins or the chain. |
+| Release key of the public test network (`release/testnet-1.key`, ML-DSA-87 and SLH-DSA, both needed) | The project; its words lie on the computer that makes the releases | Sign programs that `wallet release-check` accepts, from release 27 on; the key before it signs those up to 26. It cannot touch coins or the chain. |
 | Release key of the main network | Not made | Made offline before launch, its words never on a networked machine. |
 | Treasury address (6.9% of the subsidy for four years, `money::treasury`) | A placeholder | Nothing yet. A real address is set before any network with value. |
 | Node identity keys (ML-DSA-87, file `identity`) | Each node's operator | Prove a node is the one a peer named (`release/peers` pins three). A key lost lets one impersonate that node to peers that pin it, nothing more. |

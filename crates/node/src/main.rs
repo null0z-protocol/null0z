@@ -494,7 +494,7 @@ fn report(
 ) {
     let (mut past, mut most, mut last, mut paused) = (std::collections::VecDeque::new(), 0, node.height(), false);
     let mut reported = 0;
-    let mut stall = Stall::default();
+    let (mut stall, mut told) = (Stall::default(), Instant::now());
     _ = fs::remove_file(dir.join("alone"));
     _ = fs::remove_file(dir.join("rate"));
     // The tries of this ten seconds so far, and those since the chain's last block.
@@ -518,6 +518,7 @@ fn report(
         }
         let ((difficulty, waiting, peers), height) = (node.status(), node.height());
         checked(node, &mut reported);
+        dropped(node, &mut told);
         let moved = std::mem::replace(&mut last, height) != height;
         stall.tick(moved, || wrong(node, paused));
         if moved {
@@ -574,15 +575,32 @@ fn checked(
     }
 }
 
+/// Says once a minute what the node dropped since, the links it was for holding all they may: nothing if none was.
+fn dropped(
+    node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
+    last: &mut Instant,
+) {
+    if last.elapsed() < Duration::from_secs(60) {
+        return;
+    }
+    *last = Instant::now();
+    let dropped = node.dropped();
+    if !dropped.is_empty() {
+        let kinds = dropped.iter().map(|(word, (count, size))| format!("{word} {count} ({} kB)", size.div_ceil(1_000)));
+        say("net", &format!("dropped for links that were full: {}", kinds.collect::<Vec<_>>().join(", ")));
+    }
+}
+
 /// What a node that does not mine says: where the chain is and how many peers it has when either changes, and
 /// what [`watch`] says.
 fn quiet(node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>) {
-    let (mut last, mut stall, mut reported) = ((0, 0), Stall::default(), 0);
+    let (mut last, mut stall, mut reported, mut told) = ((0, 0), Stall::default(), 0, Instant::now());
     loop {
         thread::sleep(RATE);
         let outdated = watch(node, false, &mut false);
         let now = (node.height(), node.status().2);
         checked(node, &mut reported);
+        dropped(node, &mut told);
         stall.tick(now.0 != last.0, || wrong(node, false));
         if std::mem::replace(&mut last, now) != now {
             say("chain", &format!("height {}, {} peers{outdated}", now.0, now.1));

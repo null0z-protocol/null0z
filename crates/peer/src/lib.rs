@@ -453,6 +453,19 @@ impl Message {
         matches!(b.first(), Some(16 | 17 | 18 | 26 | 27 | 29))
     }
 
+    /// What wire bytes are, in a word for a node's log.
+    #[must_use]
+    pub fn word(b: &[u8]) -> &'static str {
+        match b.first() {
+            Some(18) => "packet",
+            Some(26) => "question",
+            Some(27) => "answer",
+            Some(6 | 14) => "transaction",
+            Some(4 | 11 | 21) => "block",
+            _ => "other",
+        }
+    }
+
     /// Whether wire bytes say who a link's far end is (`Am`, `Client`): the route's messages that follow one wait
     /// for it, as they are read by the name it proves and the kind of link it makes.
     #[must_use]
@@ -657,16 +670,21 @@ impl Peer {
         matches!(self.0, Stage::Measuring(..))
     }
 
-    /// The work hashes measuring `headers` will ask for, so they can be made beforehand, outside the chain's lock
-    /// and on several threads: none where measuring asks for none, so a chain that breaks a rule, is too deep or
-    /// is lighter than this node's, and a header this node holds, cost no RandomX here either. Asks nothing of
-    /// the peer and changes nothing: what it misses is hashed as the headers are measured.
+    /// The work hashes measuring `message` will ask for, headers of the peer's chain or its new last block, so they can
+    /// be made beforehand, outside the chain's lock and on several threads: none where measuring asks for none, so a
+    /// chain that breaks a rule, is too deep or is lighter than this node's, and a header this node holds, cost no
+    /// RandomX here either. Asks nothing of the peer and changes nothing: what it misses is hashed as the headers are
+    /// measured.
     #[must_use]
-    pub fn work_asked(&self, headers: &[Header], forks: &Forks, now: u64) -> Vec<Asked> {
-        let Stage::Measuring(measured, _) = &self.0 else { return vec![] };
+    pub fn work_asked(&self, message: &Message, forks: &Forks, now: u64) -> Vec<Asked> {
+        let (headers, measured) = match (message, &self.0) {
+            (Message::Headers(headers), Stage::Measuring(measured, _)) => (&headers[..], measured.as_deref()),
+            (Message::Tip(header), Stage::Idle) => (std::slice::from_ref(header), None),
+            _ => return vec![],
+        };
         let headers = timely(headers, now);
         let first = headers.first().map_or([0; 64], |h| h.prev);
-        let start = match measured.as_deref() {
+        let start = match measured {
             Some((from, end)) if end.id == first => Some((*from, end.clone())),
             Some(_) => None,
             None => forks.end(&first).filter(|end| !forks.deep(end)).map(|end| (first, end)),
@@ -1428,12 +1446,13 @@ mod tests {
         let mut from = ids(asks);
         let mut parts = vec![];
         while let Some(Message::Headers(headers)) = served(&Message::GetHeaders(from), &a.0) {
+            let headers = Message::Headers(headers);
             let asked = peer.work_asked(&headers, forks, NOW);
             let keys: std::collections::HashSet<[u8; 32]> = asked.iter().map(|one| one.key).collect();
             assert!(keys.len() <= KEYS);
             parts.push(asked.len());
             let work = |_: &[u8; 32], _: &[u8]| [0; 32];
-            match peer.receive(Message::Headers(headers), forks, NOW, work, |_| true, |_| None).unwrap() {
+            match peer.receive(headers, forks, NOW, work, |_| true, |_| None).unwrap() {
                 Some(Message::GetHeaders(ids)) => from = ids,
                 _ => break,
             }
@@ -1465,10 +1484,7 @@ mod tests {
         let (mut a, _) = node("lighter", shared.iter().chain(&short));
         let Node(forks, peer, ..) = &mut a;
         let headers = Message::Headers(rival.iter().map(|b| b.header.clone()).collect());
-        let asked = |peer: &Peer, message: &Message| match message {
-            Message::Headers(headers) => peer.work_asked(headers, forks, NOW).len(),
-            _ => unreachable!(),
-        };
+        let asked = |peer: &Peer, message: &Message| peer.work_asked(message, forks, NOW).len();
         assert_eq!(asked(peer, &headers), 0, "nor beforehand");
         let held = Message::Headers(short.iter().map(|b| b.header.clone()).collect());
         assert_eq!(asked(peer, &held), 0, "nor headers this node holds");

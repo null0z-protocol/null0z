@@ -36,6 +36,7 @@ mod trace;
 mod transactions;
 mod words;
 
+pub use crate::line::Dropped;
 use crate::line::Line;
 use crate::packets::{Way, WayBack};
 use crate::peers::{pick, say, shown};
@@ -99,11 +100,11 @@ const DIAL: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 10 });
 /// How long a peer may take over the key exchange, or to take what is sent to it.
 const WAIT: Duration = Duration::from_secs(30);
 /// How long a peer may say nothing before it is dropped. Provisional.
-const SILENT: Duration = Duration::from_secs(if cfg!(test) { 5 } else { 1_200 });
+const SILENT: Duration = Duration::from_secs(if cfg!(test) { 15 } else { 1_200 });
 /// The same of a peer on a padded link. It covers the link each second with odds of one in about ten (`COVER`), so one
 /// that is there is this quiet by chance less than once in 30 years, and a link whose path is gone, which nothing
 /// ends, holds the chain up for minutes and not for `SILENT`. Provisional.
-const HUSHED: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 180 });
+const HUSHED: Duration = Duration::from_secs(if cfg!(test) { 9 } else { 180 });
 /// Seconds before a transaction asked of one peer is asked of another. Provisional.
 const ASK: u64 = 60;
 /// The most payments a miner merges for one block: about two minutes of a desktop, of the five between blocks.
@@ -318,6 +319,8 @@ pub struct Node<W, P> {
     signed: (PathBuf, Mutex<u64>),
     /// This relay's last report: its stretch, the relays it checked and how many answered. Locked alone.
     made: Mutex<(u64, usize, usize)>,
+    /// What its links dropped since it was last asked ([`Node::dropped`]). Locked alone.
+    dropped: Arc<Mutex<Dropped>>,
     /// Who each peer showed it is. Locked alone, or before `notices` and `gone`.
     who: Mutex<Vec<(SocketAddr, [u8; 32])>>,
     /// The relays whose last link here ended, each with the notice held for it: until it links here again, it is
@@ -484,6 +487,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             wrongs: Mutex::default(),
             signed: (dir.join("notice-time"), Mutex::new(noticed_at(dir))),
             made: Mutex::default(),
+            dropped: Arc::default(),
             who,
             gone,
             unknown: AtomicBool::new(false),
@@ -650,6 +654,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let me = keys::node_name(self.identity.key());
         let count = self.chain().state().checks().tally(&me);
         (*lock(&self.made), (count.passed + count.made, count.judged + count.owed))
+    }
+
+    /// What the node's links dropped since this was last asked, each message to a link that held all it may.
+    pub fn dropped(&self) -> Dropped {
+        std::mem::take(&mut *lock(&self.dropped))
     }
 
     /// What a person watching the node is shown: the next block's difficulty, the transactions waiting and the

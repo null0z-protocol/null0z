@@ -1,7 +1,7 @@
 //! The link to a node (spec: "Wallets"): following its chain from a checkpoint, asking it directly or by relays,
 //! and sending a transaction.
 
-use crate::relays::{again, untaken, went};
+use crate::relays::{again, last, untaken, went};
 use crate::{FIRSTS, Ledger, PART, UNTAKEN, UNWRAPPED, Viewer, backed, first, saved_at};
 use coinbase::Bonds;
 use hash::{Digest, Tag, hash};
@@ -38,6 +38,11 @@ pub struct Node<S> {
     /// The relays a question may go by besides the path's first, each apart from it (`peer::apart`): one unanswered
     /// for `SLOW` is asked once more by the first and two of these drawn anew.
     pub others: Vec<Notice>,
+    /// The relays that were a path's middle on this link, those that were its last, and those of these that lacked a
+    /// block asked of them. None takes both places, so none sees both the first relay and what is read ([`again`]).
+    middles: Vec<route::Name>,
+    lasts: Vec<route::Name>,
+    lacking: Vec<route::Name>,
     /// Whether an answer is coming on the stream within a time, read with none of it taken ([`arrives`]): `None`
     /// asks each question once.
     pub arrives: Option<fn(&S, Duration) -> io::Result<bool>>,
@@ -223,6 +228,9 @@ impl<S: Read + Write> Node<S> {
             open,
             path: vec![],
             others: vec![],
+            middles: vec![],
+            lasts: vec![],
+            lacking: vec![],
             arrives: None,
             #[cfg(feature = "ask-times")]
             stood: (0.0, 0.0),
@@ -429,7 +437,12 @@ impl<S: Read + Write> Node<S> {
                 }) {
                     part(&ledger.encode());
                 }
-                let Message::Light(block) = answer else { return Err(ErrorKind::InvalidData.into()) };
+                let block = match answer {
+                    Message::Light(block) => block,
+                    // Nothing of the chain is in doubt, so the ledger stands and goes on by whoever keeps the block.
+                    Message::Missing(_) => return Err(Error::new(ErrorKind::NotFound, LACKS)),
+                    _ => return Err(ErrorKind::InvalidData.into()),
+                };
                 if block.header.id() != headers[at].id() {
                     return Err(ErrorKind::InvalidData.into());
                 }
@@ -529,18 +542,26 @@ impl<S: Read + Write> Node<S> {
     /// `asks` wrapped for the path, and the answers its last sends back, which only this end can open. When nothing of
     /// them comes for `SLOW`, they go once more by the same first relay and two others drawn anew, which stand as the
     /// path from then on, and the first answer to come whole is taken: a stalled relay stalls one way, not the following.
+    /// They go by another last for as long as the path's lacks a block of them ([`Node::further`]).
     fn through(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
-        let mut tries = vec![self.by_path(asks)?];
-        let answered = self.answered(asks, &mut tries);
-        #[cfg(feature = "ask-times")]
-        for asked in &tries {
-            asked.tell(self.stood.0);
+        loop {
+            self.going()?;
+            let mut tries = vec![self.by_path(asks)?];
+            let answered = self.answered(asks, &mut tries);
+            #[cfg(feature = "ask-times")]
+            for asked in &tries {
+                asked.tell(self.stood.0);
+            }
+            let (last, answers) = answered?;
+            match self.further(last, &answers) {
+                Some(path) => self.path = path,
+                None => return Ok(answers),
+            }
         }
-        answered
     }
 
-    /// The answers to the questions `tries` sent, asking again once the first is `SLOW`.
-    fn answered(&mut self, asks: &[Message], tries: &mut Vec<Asked>) -> io::Result<Vec<Message>> {
+    /// The answers to the questions `tries` sent, with who gave them, asking again once the first is `SLOW`.
+    fn answered(&mut self, asks: &[Message], tries: &mut Vec<Asked>) -> io::Result<(route::Name, Vec<Message>)> {
         let (asked, mut again) = (std::time::Instant::now(), self.arrives.filter(|_| !self.others.is_empty()));
         let mut last = asked;
         loop {
@@ -575,7 +596,7 @@ impl<S: Read + Write> Node<S> {
             };
             // A chunk no honest path sends puts that way out; the question fails once no way is left.
             match tries[at].take(said) {
-                Ok(Some(answers)) => return Ok(answers),
+                Ok(Some(answers)) => return Ok((tries[at].last, answers)),
                 Ok(None) => {}
                 Err(e) => {
                     tries[at].faulty = true;
@@ -590,11 +611,17 @@ impl<S: Read + Write> Node<S> {
     /// Sends `asks` wrapped for the path as it stands.
     fn by_path(&mut self, asks: &[Message]) -> io::Result<Asked> {
         self.asked += 1;
+        for (were, (name, _)) in [&mut self.middles, &mut self.lasts].into_iter().zip(self.path.iter().skip(1)) {
+            if !were.contains(name) {
+                were.push(*name);
+            }
+        }
         let lot = hash(Tag::Route, &[&self.lot[..], &self.asked.to_le_bytes()]);
         let (asking, packet) = peer::Asking::new(&self.path, asks, &lot).ok_or(ErrorKind::InvalidData)?;
         self.seal.send(&mut self.stream, &packet.encode())?;
         Ok(Asked {
             asking,
+            last: self.path.last().ok_or(ErrorKind::InvalidData)?.0,
             faulty: false,
             #[cfg(feature = "ask-times")]
             times: Times {
@@ -606,19 +633,34 @@ impl<S: Read + Write> Node<S> {
         })
     }
 
-    /// The path's first relay, a middle the stalled path did not have, and a last other than the stalled path's
-    /// middle; `None` if no such two are known. So the second shares no link with the first, either way, and no relay
-    /// sees both ends across the two: the stalled middle, which knew the first relay, never takes the last place, where
-    /// the question is read, and the last may stay last, where it learns nothing new.
+    /// The path with another last, if `lacked`, which gave `answers`, lacks a block of them: a node keeps the newest
+    /// blocks alone unless it is an archive node. `None` if none is left that may be it ([`last`]).
+    fn further(&mut self, lacked: route::Name, answers: &[Message]) -> Option<Vec<route::Hop>> {
+        if !answers.iter().any(|answer| matches!(answer, Message::Missing(_))) {
+            return None;
+        }
+        self.lacking.push(lacked);
+        let [first, middle, _] = <[route::Hop; 3]>::try_from(self.path.clone()).ok()?;
+        let lot = hash(Tag::Route, &[&self.lot[..], &self.asked.to_le_bytes(), b"further"]);
+        let lot = std::array::from_fn(|i| lot[i]);
+        let end = last(&self.others, &self.since, [&self.middles, &self.lacking], &lot)?;
+        Some(vec![first, middle, (keys::node_name(&end.key), end.route)])
+    }
+
+    /// The path's first relay, a middle the stalled path did not have, and a last that was no middle of this link;
+    /// `None` if no such two are known. So the second shares no link with the first, either way, and no relay sees both
+    /// ends across a link's askings: a middle, which knows the first relay, never takes the last place, where the
+    /// question is read, nor a last the middle's, and the last may stay last, where it learns nothing new.
     fn redrawn(&mut self) -> Option<Vec<route::Hop>> {
         let named = |notice: &Notice| keys::node_name(&notice.key);
-        let [first, stalled, last] = <[route::Hop; 3]>::try_from(self.path.clone()).ok()?;
+        let [first, stalled, _] = <[route::Hop; 3]>::try_from(self.path.clone()).ok()?;
         let lot = |of: &[u8]| -> [u8; 32] {
             let lot = hash(Tag::Route, &[&self.lot[..], &self.asked.to_le_bytes(), b"again", of]);
             std::array::from_fn(|i| lot[i])
         };
         let (for_middle, for_last) = (lot(b"middle"), lot(b"last"));
-        let [middle, end] = again(&self.others, &self.since, (stalled.0, last.0), &for_middle, &for_last)?;
+        let were = [&self.middles[..], &self.lasts, &self.lacking];
+        let [middle, end] = again(&self.others, &self.since, stalled.0, were, &for_middle, &for_last)?;
         #[cfg(feature = "ask-times")]
         {
             self.stood.1 = unix();
@@ -749,6 +791,9 @@ impl<S: Read + Write> Node<S> {
 /// limit again.
 const ANSWER: Duration = Duration::from_secs(60);
 
+/// What a reading says that needs a block older than those a node keeps.
+const LACKS: &str = "a block this wallet needs is no longer kept there";
+
 /// How long a question by relays waits for the next of its answer before it is asked again by another way.
 const SLOW: Duration = Duration::from_secs(3);
 
@@ -773,6 +818,8 @@ pub fn arrives(stream: &TcpStream, within: Duration) -> io::Result<bool> {
 /// One asking of a question by one path: what opens its answer, and what of it came.
 pub(crate) struct Asked {
     asking: peer::Asking,
+    /// The path's last, which reads the question.
+    last: route::Name,
     faulty: bool,
     #[cfg(feature = "ask-times")]
     times: Times,

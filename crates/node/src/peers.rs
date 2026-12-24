@@ -175,29 +175,31 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
-    /// For headers the peer's chain is measured by: their work hashed beforehand, outside the chain's lock, and for
-    /// a batch worth a line in the log, its count and when its checking began. A peer whose headers are without work
-    /// is refused here: measured, those before the first that falls short would be hashed under the lock.
+    /// For headers the peer's chain is measured by, and for its new last block: their work hashed beforehand, outside
+    /// the chain's lock, for a hash under another key than the last takes a machine first, a second or more. And for a
+    /// batch worth a line in the log, its count and when its checking began. A peer whose headers are without work is
+    /// refused here: measured, those before the first that falls short would be hashed under the lock.
     fn measuring(
         &self,
         at: SocketAddr,
         peer: &Peer,
         message: &Message,
     ) -> io::Result<Option<(usize, std::time::Instant)>> {
-        let Message::Headers(headers) = message else { return Ok(None) };
-        if !peer.measuring() {
-            return Ok(None);
-        }
-        let asked = peer.work_asked(headers, &self.chain(), now());
-        let told = headers.len() >= TOLD;
+        let count = match message {
+            Message::Headers(headers) if peer.measuring() => headers.len(),
+            Message::Tip(_) => 1,
+            _ => return Ok(None),
+        };
+        let asked = peer.work_asked(message, &self.chain(), now());
+        let told = count >= TOLD;
         if told {
-            eprintln!("checking the work of {} headers from {at}", headers.len());
+            eprintln!("checking the work of {count} headers from {at}");
         }
         let began = std::time::Instant::now();
         if !self.hashed_before(asked) {
             return Err(self.blame(at, BROKEN));
         }
-        Ok(told.then_some((headers.len(), began)))
+        Ok(told.then_some((count, began)))
     }
 
     /// Hashes what `asked` lists into the remembered work, on `checkers` threads and outside the chain's lock, so
@@ -487,7 +489,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             stream.set_read_timeout(Some(SILENT))?;
             stream.set_write_timeout(Some(WRITE))?;
-            self.client(at, Line::new(seal, stream.try_clone()?))?;
+            self.client(at, Line::new(seal, stream.try_clone()?, Arc::clone(&self.dropped)))?;
             return Ok((Peer::new(&self.chain()).0, open));
         }
         stream.set_read_timeout(Some(SILENT))?;
@@ -501,7 +503,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         // What is sent to it from here on must be taken soon: a peer that reads nothing is dropped.
         stream.set_write_timeout(Some(WRITE))?;
-        peers.push((at, Line::new(seal, stream.try_clone()?)));
+        peers.push((at, Line::new(seal, stream.try_clone()?, Arc::clone(&self.dropped))));
         drop(peers);
         self.lone.store(0, Relaxed);
         self.send(|to| *to == at, &ask.encode());

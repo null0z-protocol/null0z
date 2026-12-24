@@ -278,29 +278,44 @@ pub fn draw(
     path
 }
 
-/// The middle and last of a question's second asking, from `others` (each apart from the first relay): a middle apart
-/// from both of the stalled path's relays, `stalled` and `last`, and a last apart from `stalled`, by [`apart`] with
-/// the owners in `registered`, so neither one owner nor one part of the network holds both ends across the two
-/// askings. `None` if `others` has no such two.
+/// The middle and last of a question's second asking, from `others` (each apart from the first relay), by [`apart`]
+/// with the owners in `registered`: a middle apart from the `stalled` path's and from `lasts`, the relays that were a
+/// last of the link, and a last as [`last`] draws it. So neither one owner nor one part of the network holds both ends
+/// across the askings of a link. `None` if `others` has no such two.
 pub(crate) fn again(
     others: &[Notice],
     registered: &[([u8; 32], TAddr, u64)],
-    (stalled, last): (route::Name, route::Name),
+    stalled: route::Name,
+    [middles, lasts, lacking]: [&[route::Name]; 3],
     for_middle: &[u8; 32],
     for_last: &[u8; 32],
 ) -> Option<[Notice; 2]> {
-    let named = |notice: &Notice| keys::node_name(&notice.key);
-    // Whether `notice` is the relay named `name`, or shares its owner or its part of the network.
-    let near = |notice: &Notice, name: route::Name| {
-        let of = others.iter().find(|other| named(other) == name);
-        named(notice) == name || of.is_some_and(|other| !apart(notice, other, registered))
-    };
-    let on: Vec<Notice> = others.iter().filter(|notice| !near(notice, stalled)).cloned().collect();
-    let middle = on.iter().filter(|notice| !near(notice, last)).cloned().collect();
-    let middle = draw(middle, 1, registered, for_middle).pop()?;
-    let end = on.into_iter().filter(|notice| apart(notice, &middle, registered)).collect();
-    let end = draw(end, 1, registered, for_last).pop()?;
+    let known = [lasts, &[stalled]].concat();
+    let on = others.iter().filter(|on| !near(on, &known, others, registered)).cloned().collect();
+    let middle = draw(on, 1, registered, for_middle).pop()?;
+    let middles = [middles, &[keys::node_name(&middle.key)]].concat();
+    let end = last(others, registered, [&middles, lacking], for_last)?;
     Some([middle, end])
+}
+
+/// A question's last, from `others`: apart from `middles`, the relays that were a middle of the link and know its first
+/// relay, and none of `lacking`, those that lacked a block asked of them.
+pub(crate) fn last(
+    others: &[Notice],
+    registered: &[([u8; 32], TAddr, u64)],
+    [middles, lacking]: [&[route::Name]; 2],
+    randomness: &[u8; 32],
+) -> Option<Notice> {
+    let lacks = |on: &Notice| lacking.contains(&keys::node_name(&on.key));
+    let on = others.iter().filter(|on| !near(on, middles, others, registered) && !lacks(on)).cloned().collect();
+    draw(on, 1, registered, randomness).pop()
+}
+
+/// Whether `notice` is one of the relays of `others` that `names` names, or shares its owner or its part of the network
+/// with one.
+fn near(notice: &Notice, names: &[route::Name], others: &[Notice], registered: &[([u8; 32], TAddr, u64)]) -> bool {
+    let mut these = others.iter().filter(|other| names.contains(&keys::node_name(&other.key)));
+    these.any(|other| !apart(notice, other, registered))
 }
 
 /// Whether two relays may share a path: apart by `peer::apart`, and not of one owner, which the chain names for each

@@ -36,8 +36,9 @@ fn a_second_asking_shares_no_link_with_the_first_and_gives_no_relay_both_ends() 
             .flat_map(|(a, b)| (0..5_u8).map(move |lot| (a, b, lot)))
         {
             let (stalled, last) = (name(&others[a]), name(&others[b]));
+            let were: [&[route::Name]; 3] = [&[stalled], &[last], &[]];
             let [middle, end] =
-                again(&others, &[], (stalled, last), &[lot; 32], &[!lot; 32]).expect("three others suffice");
+                again(&others, &[], stalled, were, &[lot; 32], &[!lot; 32]).expect("three others suffice");
             let (middle, end) = (name(&middle), name(&end));
             assert!(middle != stalled && middle != last && end != stalled && end != middle);
         }
@@ -50,13 +51,24 @@ fn a_second_asking_shares_no_link_with_the_first_and_gives_no_relay_both_ends() 
     let others = [notice(1), notice(2), notice(3), notice(4), kin, near];
     let (kin, near) = (name(&others[4]), name(&others[5]));
     for lot in 0..20_u8 {
-        let [middle, end] = again(&others, &[], (name(&others[0]), name(&others[1])), &[lot; 32], &[!lot; 32]).unwrap();
+        let were: [&[route::Name]; 3] = [&[name(&others[0])], &[name(&others[1])], &[]];
+        let [middle, end] = again(&others, &[], were[0][0], were, &[lot; 32], &[!lot; 32]).unwrap();
         assert!(![name(&others[0]), name(&others[1]), kin, near].contains(&name(&middle)));
         assert!(![name(&others[0]), kin].contains(&name(&end)));
     }
+    // On a link that asked by two paths each relay keeps the place it had, whichever stalls, and one that lacked a block
+    // is no last either.
+    let (four, [a, b, c, d]) = (&others[..4], [0, 1, 2, 3].map(|i| name(&others[i])));
+    for lot in 0..20_u8 {
+        let drawn = |lacking: &[route::Name]| {
+            again(four, &[], c, [&[a, c], &[b, d], lacking], &[lot; 32], &[!lot; 32]).unwrap().map(|on| name(&on))
+        };
+        assert!([[a, b], [a, d]].contains(&drawn(&[])));
+        assert_eq!(drawn(&[b]), [a, d]);
+    }
     // With two others there is none: the only pair is the stalled one.
     let two = [notice(1), notice(2)];
-    assert!(again(&two, &[], (name(&two[0]), name(&two[1])), &[0; 32], &[0; 32]).is_none());
+    assert!(again(&two, &[], name(&two[0]), [&[name(&two[0])], &[name(&two[1])], &[]], &[0; 32], &[0; 32]).is_none());
 }
 
 #[test]
@@ -80,7 +92,7 @@ fn no_owner_holds_two_places_of_a_path() {
         let path = first(notices.clone(), &[], &registered, 10 * money::WEEK, &[lot; 32]);
         assert_eq!((path.len(), ones(&path) <= 1), (3, true));
         let (stalled, last) = (name(&notices[3]), name(&notices[4]));
-        let both = again(&notices, &registered, (stalled, last), &[lot; 32], &[!lot; 32]).unwrap();
+        let both = again(&notices, &registered, stalled, [&[stalled], &[last], &[]], &[lot; 32], &[!lot; 32]).unwrap();
         assert!(ones(&both) <= 1, "nor both ends of a second asking");
     }
 }

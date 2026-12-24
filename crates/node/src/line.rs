@@ -3,7 +3,8 @@
 
 use crate::{AHEAD, AHEAD_MESSAGES, FLOOR, Link, WRITE, lock};
 use link::Seal;
-use std::collections::VecDeque;
+use peer::Message;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, ErrorKind};
 use std::net::{Shutdown, TcpStream};
 use std::sync::{Arc, Mutex, PoisonError};
@@ -16,6 +17,10 @@ pub(crate) fn written(links: impl IntoIterator<Item = Link>, bytes: &[u8]) {
     }
 }
 
+/// The messages dropped because their links held all they may, by what they are ([`Message::word`]): how many, and
+/// their bytes together.
+pub type Dropped = BTreeMap<&'static str, (u64, usize)>;
+
 /// A link to a peer as it is written to: the key it is sealed under, the stream, and the messages waiting for its
 /// writer. Handlers only queue, so a next hop that stops reading costs the link that hands to it nothing; the seal's
 /// lock is never held while the stream is written, so who reads the seal never waits for the network.
@@ -24,6 +29,8 @@ pub(crate) struct Line {
     pub(crate) stream: TcpStream,
     pub(crate) waiting: Mutex<Waiting>,
     pub(crate) ready: std::sync::Condvar,
+    /// The node's count of what its lines dropped. Locked alone.
+    pub(crate) dropped: Arc<Mutex<Dropped>>,
 }
 
 /// The messages a line holds for its writer.
@@ -36,16 +43,24 @@ pub(crate) struct Waiting {
 }
 
 impl Line {
-    /// A line on `stream` under `seal`, its writer not yet started.
-    pub(crate) fn new(seal: Seal, stream: TcpStream) -> Link {
-        Arc::new(Line { seal: Mutex::new(seal), stream, waiting: Mutex::default(), ready: std::sync::Condvar::new() })
+    /// A line on `stream` under `seal`, its writer not yet started, which counts what it drops in `dropped`.
+    pub(crate) fn new(seal: Seal, stream: TcpStream, dropped: Arc<Mutex<Dropped>>) -> Link {
+        let (seal, ready) = (Mutex::new(seal), std::sync::Condvar::new());
+        Arc::new(Line { seal, stream, waiting: Mutex::default(), ready, dropped })
     }
 
-    /// Queues a message, or drops it whole when `AHEAD` bytes or `AHEAD_MESSAGES` messages already wait: one message
-    /// more than that at most, so a block larger than the limit still goes on an empty line.
+    /// Queues a message, or drops it whole, and counts it, when `AHEAD` bytes or `AHEAD_MESSAGES` messages already
+    /// wait: one message more than that at most, so a block larger than the limit still goes on an empty line.
     pub(crate) fn put(&self, bytes: &[u8]) {
         let mut waiting = lock(&self.waiting);
-        if waiting.closed || waiting.messages.len() >= AHEAD_MESSAGES || waiting.bytes >= AHEAD {
+        if waiting.closed {
+            return;
+        }
+        if waiting.messages.len() >= AHEAD_MESSAGES || waiting.bytes >= AHEAD {
+            drop(waiting);
+            let mut dropped = lock(&self.dropped);
+            let (count, size) = dropped.entry(Message::word(bytes)).or_default();
+            (*count, *size) = (*count + 1, *size + bytes.len());
             return;
         }
         waiting.bytes += bytes.len();

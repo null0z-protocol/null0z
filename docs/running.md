@@ -23,7 +23,9 @@ wallet release-check node wallet
 ```
 
 It names each file the key signed under both schemes and stops at the first it did not: do not run that one.
-The first `wallet` cannot check itself; check it with one you built from the source. Whoever holds the release
+The first `wallet` cannot check itself; check it with one you built from the source. On the public test network
+a `wallet` of release 25 or before checks releases up to 26, and one of release 26 or later checks release 27 and
+later. Whoever holds the release
 key's words signs with `wallet release-sign <release number> node wallet < release.words` (the number, the network and each file's name are signed with it, so a file of an older release shows its number at the check), and `wallet release-key` prints the
 key's public text. A build with no release key for its network (the main network today, the 5-second test
 network always) refuses every check.

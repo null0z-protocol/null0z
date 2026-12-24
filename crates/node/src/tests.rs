@@ -147,6 +147,54 @@ fn headers_without_their_work_are_refused_before_they_are_measured() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// A new last block's work is hashed with the chain let go, so nobody waits for the chain meanwhile; one without its
+/// work ends its sender's link there.
+#[test]
+fn a_new_last_block_is_hashed_with_the_chain_let_go() {
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static GO: AtomicBool = AtomicBool::new(false);
+    static LACKING: Mutex<Vec<u8>> = Mutex::new(vec![]);
+    // Each hash waits until the test has looked at the chain.
+    let work: Work = |_, bytes| {
+        ASKED.fetch_add(1, Relaxed);
+        let began = Instant::now();
+        while !GO.load(Relaxed) && began.elapsed() < Duration::from_secs(10) {
+            thread::sleep(Duration::from_millis(1));
+        }
+        [if *lock(&LACKING) == bytes { 0xff } else { 0 }; 32]
+    };
+    let dir = std::env::temp_dir().join(format!("coin-node-{}-let-go", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let proof_ok: ProofOk = |_| true;
+    let node: Test = Node::open(&dir, false, work, proof_ok).unwrap();
+    // A second apart, so the last is harder than the first: any hash is work at `chain::START`.
+    let mut blocks = timed(9, |height| chain::GENESIS_TIME + height);
+    let good = blocks.pop().unwrap().header;
+    assert!(good.difficulty > chain::START);
+    for b in &blocks {
+        lock(&node.forks).add(b, |_, _| [0; 32], now(), |_| true).unwrap();
+    }
+    let bad = Header { nonce: 1, ..good.clone() };
+    *lock(&LACKING) = chain::blob(&bad).to_vec();
+    for (tip, stays) in [(good, true), (bad, false)] {
+        ASKED.store(0, Relaxed);
+        GO.store(false, Relaxed);
+        let (at, mut peer) = (SocketAddr::from(([192, 0, 2, 1], 1)), Peer::new(&lock(&node.forks)).0);
+        node.heard(at, &mut peer, &Message::Headers(vec![]).encode()).unwrap(); // it has nothing this node lacks
+        let (free, heard) = thread::scope(|scope| {
+            let hearing = scope.spawn(|| node.heard(at, &mut peer, &Message::Tip(tip).encode()));
+            until(|| ASKED.load(Relaxed) > 0);
+            let free = node.forks.try_lock().is_ok();
+            GO.store(true, Relaxed);
+            (free, hearing.join().unwrap())
+        });
+        assert!(free, "the chain is free while the block is hashed");
+        assert_eq!((heard.is_ok(), ASKED.load(Relaxed)), (stays, 1), "and it is hashed once");
+    }
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Blocks after which a test chain's first rewards have matured into the pool, so payments can come out of it.
 const FUNDED: u64 = money::MATURITY + 3;
 
@@ -158,6 +206,11 @@ fn dated(height: u64) -> u64 {
 }
 
 fn mine(blocks: u64) -> Vec<Block> {
+    timed(blocks, dated)
+}
+
+/// The same, each block but the first at the time `dated` gives for its height.
+fn timed(blocks: u64, dated: impl Fn(u64) -> u64) -> Vec<Block> {
     let mut state = State::default();
     let mined = (0..blocks).map(|_| {
         let height = state.height();
@@ -964,15 +1017,10 @@ fn a_transaction_goes_to_one_peer_first_and_to_all_when_that_peer_says_nothing()
     thread::spawn(move || listening.listen(&listener));
     // Two peers that only listen: one the node joins, one that joins the node. Each notes what it hears, and
     // says nothing but `Quiet`, as a node does, so it is not dropped as silent however slow the test runs.
-    let hears = |mut stream: TcpStream, mut seal: Seal, mut open: Open| {
+    let hears = |mut stream: TcpStream, seal: Seal, mut open: Open| {
         let heard = Arc::new(Mutex::new(vec![]));
         let notes = heard.clone();
-        let mut out = stream.try_clone().unwrap();
-        thread::spawn(move || {
-            while seal.send(&mut out, &Message::Quiet.encode()).is_ok() {
-                thread::sleep(QUIET);
-            }
-        });
+        stays(stream.try_clone().unwrap(), seal);
         thread::spawn(move || {
             while let Ok(bytes) = open.receive(&mut stream) {
                 lock(&notes).push(bytes);
@@ -1086,7 +1134,12 @@ fn each_chunk_of_an_answer_passes_once_and_in_order() {
 
 /// A wallet's link to the node at `at`, which reads a test chain: no release's checkpoint is on it.
 fn reader(at: SocketAddr) -> wallet::Node<TcpStream> {
-    let mut wallet = wallet::Node::connect(TcpStream::connect(at).unwrap(), [7; 64]).unwrap();
+    drawing(at, 7)
+}
+
+/// The same, whose packets and paths are drawn from `lot`: a relay opens the same packet once.
+fn drawing(at: SocketAddr, lot: u8) -> wallet::Node<TcpStream> {
+    let mut wallet = wallet::Node::connect(TcpStream::connect(at).unwrap(), [lot; 64]).unwrap();
     wallet.checkpoint = None;
     wallet
 }
@@ -1314,6 +1367,80 @@ fn a_question_a_path_does_not_answer_is_asked_again_by_a_new_middle_never_the_st
     assert!(started.elapsed() >= Duration::from_secs(3), "after the first was given its time");
     // The only path that shares no link with the first and gives no relay both ends: a new middle, the same last.
     assert_eq!(wallet.path, [keys[0], keys[1], keys[2]]);
+}
+
+#[test]
+fn a_block_a_last_relay_no_longer_keeps_is_read_by_another_last_and_the_view_stands_with_none_left() {
+    use wallet::{Ledger, Viewer};
+    let blocks = mine(40);
+    let place = "127.0.0.1:1".parse().unwrap();
+    let nodes = ["lacks-a", "lacks-b", "lacks-c", "lacks-d", "lacks-e"]
+        .map(|name| made(name, &blocks, |_| true, |node| node.relaying((name == "lacks-a").then_some(place))));
+    for (from, to) in [(1, 0), (3, 0), (4, 0), (2, 1), (3, 1), (4, 1), (3, 2), (4, 2), (4, 3)] {
+        joined(&nodes[from].0, nodes[to].1, &nodes[from].0, 40);
+    }
+    let keys = nodes.each_ref().map(|(node, _)| node.hop());
+    until(|| {
+        let routes = lock(&nodes[0].0.routes);
+        let way = |from: usize, on| routes.iter().any(|(_, hop, ways)| *hop == keys[from] && ways.contains(&keys[on]));
+        [(1, 2), (1, 3), (1, 4), (3, 2), (3, 4), (4, 2), (4, 3)].into_iter().all(|(from, on)| way(from, on))
+    });
+    // A node keeps no block of the second half: a wallet's second question asks for some.
+    let half = |name: &str| {
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-{name}", std::process::id()));
+        let mut files = std::fs::read_dir(dir).unwrap().map(|file| file.unwrap().path());
+        let blocks = files.find(|file| file.extension().is_some_and(|of| of == "blocks")).unwrap();
+        let file = std::fs::OpenOptions::new().write(true).open(blocks).unwrap();
+        file.set_len(file.metadata().unwrap().len() / 2).unwrap();
+    };
+    let read = |lot: u8, others: &[usize], meanwhile: &dyn Fn()| {
+        let mut wallet = drawing(nodes[0].1, lot);
+        // A peer as quiet as this one, late answers awaited, would be dropped after `HUSHED`.
+        wallet.client().unwrap();
+        wallet.path = keys[..3].to_vec();
+        for (node, place) in others.iter().map(|at| &nodes[*at]) {
+            noticed(node, node, *place);
+            wallet.others.extend(lock(&node.notices).pop());
+        }
+        wallet.arrives = Some(wallet::arrives);
+        let (mut ledger, worked) = (Ledger::new(Viewer::new(&[9; 32], 1)), AtomicU64::new(0));
+        let work = |_: &[u8; 32], _: &[u8]| {
+            // Near the end of the first question's blocks: the second is asked next.
+            if worked.fetch_add(1, Relaxed) == 14 {
+                meanwhile();
+            }
+            [0; 32]
+        };
+        let read = wallet.follow(&mut ledger, now, work).map(drop).map_err(|e| e.kind());
+        (read, ledger.end.height, wallet.path)
+    };
+    half("lacks-c");
+    // The same first and middle, which knows the first and so is never the last.
+    let on = [keys[0], keys[1], keys[3]];
+    assert_eq!(read(1, &[1, 2, 3], &|| ()), (Ok(()), 40, on.to_vec()), "read on by the other last");
+    // The first way answers late, once the question went by a second one, whose middle keeps the way back for it, and
+    // that one later still: the last that lacks the block is put out, not the second way's, which is another, as the
+    // first is not among those drawn from.
+    let late = || {
+        let held = Arc::new(std::sync::Barrier::new(4));
+        for (at, later) in [(2, 0), (3, 700), (4, 700)] {
+            let (node, middles) = (nodes[at].0.clone(), [3, 4].map(|at: usize| nodes[at].0.clone()));
+            let holds = Arc::clone(&held);
+            thread::spawn(move || {
+                let _chain = lock(&node.forks);
+                holds.wait();
+                until(|| middles.iter().any(|middle| !lock(&middle.backs).is_empty()));
+                thread::sleep(Duration::from_millis(later));
+            });
+        }
+        held.wait();
+    };
+    let (read_on, height, by) = read(2, &[1, 3, 4], &late);
+    assert_eq!((read_on, height), (Ok(()), 40), "read on after a late answer");
+    assert!(by[1] != keys[1] && by[2] != keys[2], "by a middle and a last drawn anew");
+    half("lacks-d");
+    // The blocks to 20 are still kept, so they are given with the answer that lacks the rest.
+    assert_eq!(read(3, &[1, 2, 3], &|| ()), (Err(ErrorKind::NotFound), 20, on.to_vec()), "nothing read is lost");
 }
 
 #[test]
@@ -1557,6 +1684,8 @@ fn a_wrapped_transaction_comes_back_to_the_node_that_handed_it_on() {
 fn a_peer_s_routes_after_its_name_wait_for_the_name_behind_the_chain() {
     let (a, a_at) = node("named-a", &mine(2));
     let (mut stream, mut seal, _open) = linked(a_at);
+    let peer = stream.local_addr().unwrap();
+    until(|| a.link(peer).is_some());
     let identity = keys::Identity::new([9; 32]);
     let hop = (keys::node_name(identity.key()), [3; route::KEY]);
     // The chain's thread is held behind a question of the chain, so the name waits there; the paths sent after
@@ -1566,6 +1695,7 @@ fn a_peer_s_routes_after_its_name_wait_for_the_name_behind_the_chain() {
     let signature = Box::new(identity.sign(seal.name(), [1; 32]));
     seal.send(&mut stream, &Message::Am(Box::new(*identity.key()), signature, peer::PROTOCOL).encode()).unwrap();
     seal.send(&mut stream, &Message::Routes(vec![hop]).encode()).unwrap();
+    stays(stream, seal);
     thread::sleep(Duration::from_millis(500));
     assert!(lock(&a.routes).is_empty(), "taken before the name");
     drop(held);
@@ -1587,6 +1717,7 @@ fn a_peer_that_names_itself_again_holds_back_none_of_its_route_messages() {
         seal.send(&mut stream, &am).unwrap();
     }
     seal.send(&mut stream, &Message::Routes(vec![(name, [3; route::KEY])]).encode()).unwrap();
+    stays(stream, seal);
     until(|| lock(&a.routes).len() == 1);
     drop(held);
 }
@@ -1734,9 +1865,11 @@ fn a_full_line_drops_whole_messages_and_takes_a_large_one_when_empty() {
     let mut stream = TcpStream::connect(at).unwrap();
     let (seal, _open) = link::connect(&mut stream, [7; 64]).unwrap();
     let _far = far.join().unwrap();
-    let line = Line::new(seal, stream);
+    let dropped = Arc::default();
+    let line = Line::new(seal, stream, Arc::clone(&dropped));
     line.put(&vec![1; 2 * AHEAD]);
-    line.put(&[1; 16]);
+    line.put(&Message::Packet(vec![1; 15]).encode());
+    line.put(&Message::Ask(1, vec![1; 7]).encode());
     assert_eq!(lock(&line.waiting).messages.len(), 1, "a message past the limit goes on an empty line, alone");
     lock(&line.waiting).messages.clear();
     lock(&line.waiting).bytes = 0;
@@ -1750,6 +1883,12 @@ fn a_full_line_drops_whole_messages_and_takes_a_large_one_when_empty() {
     line.end();
     line.put(&[1; 16]);
     assert!(lock(&line.waiting).messages.is_empty(), "nothing is queued on an ended line");
+    let counted = [("other", (10, 160)), ("packet", (1, 16)), ("question", (1, 16))];
+    assert_eq!(
+        *lock(&dropped),
+        counted.into(),
+        "what a full line dropped is counted, and what an ended one did is not"
+    );
 }
 
 #[test]
@@ -2309,23 +2448,38 @@ fn a_notice_naming_another_relays_key_for_packets_is_refused() {
 /// An encrypted link to the node at `at`, as a client or a node that came opens one.
 fn linked(at: SocketAddr) -> (TcpStream, Seal, Open) {
     let mut stream = TcpStream::connect(at).unwrap();
-    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(60))).unwrap();
     let (seal, open) = link::connect(&mut stream, [7; 64]).unwrap();
     (stream, seal, open)
 }
 
-/// A relay, where it listens, and links that took every place it keeps for peers that came, if `crowded`.
-fn serving(name: &str, crowded: bool) -> (Arc<Test>, SocketAddr, Vec<(TcpStream, Seal, Open)>) {
+/// Says on a link that this end is there, as a node does, until the link ends: the node drops one it hears nothing on
+/// for `HUSHED`, which a test on a busy computer may take longer than.
+fn stays(mut stream: TcpStream, mut seal: Seal) {
+    thread::spawn(move || {
+        while seal.send(&mut stream, &Message::Quiet.encode()).is_ok() {
+            thread::sleep(QUIET / 4);
+        }
+    });
+}
+
+/// A relay and where it listens, every place it keeps for peers that came taken, if `crowded`.
+fn serving(name: &str, crowded: bool) -> (Arc<Test>, SocketAddr) {
     let place = "127.0.0.1:1".parse().unwrap();
     let (relay, at) = made(name, &[], |_| true, |node| node.relaying(Some(place)));
-    let came: Vec<_> = (0..if crowded { PEERS - WANT } else { 0 }).map(|_| linked(at)).collect();
-    until(|| lock(&relay.peers).len() == came.len());
-    (relay, at, came)
+    let came = if crowded { PEERS - WANT } else { 0 };
+    // One after another: more than `MEETING_EACH` handshakes at once from one address are refused.
+    for _ in 0..came {
+        let (stream, seal, _open) = linked(at);
+        stays(stream, seal);
+    }
+    until(|| lock(&relay.peers).len() == came);
+    (relay, at)
 }
 
 #[test]
 fn a_client_has_a_place_when_the_peers_places_are_full_and_a_node_that_came_has_none() {
-    let (relay, at, _came) = serving("clients-full", true);
+    let (relay, at) = serving("clients-full", true);
     let (mut stream, mut seal, _open) = linked(at);
     seal.send(&mut stream, &Message::Client.encode()).unwrap();
     until(|| lock(&relay.clients).len() == 1);
@@ -2335,13 +2489,13 @@ fn a_client_has_a_place_when_the_peers_places_are_full_and_a_node_that_came_has_
     seal.send(&mut stream, &Message::Quiet.encode()).unwrap();
     let start = Instant::now();
     while open.receive(&mut stream).is_ok() {}
-    assert!(start.elapsed() < Duration::from_secs(4), "the link ended before the read's wait");
+    assert!(start.elapsed() < SILENT / 2, "it was let go at once and not as silent");
     assert_eq!((lock(&relay.peers).len(), lock(&relay.clients).len()), (PEERS - WANT, 1));
 }
 
 #[test]
 fn a_peer_is_told_whether_its_own_address_takes_connections_at_a_port() {
-    let (_node, at, _) = serving("reach", false);
+    let (_node, at) = serving("reach", false);
     let mut wallet = reader(at);
     let listening = TcpListener::bind("127.0.0.1:0").unwrap();
     let place = listening.local_addr().unwrap();
@@ -2352,7 +2506,7 @@ fn a_peer_is_told_whether_its_own_address_takes_connections_at_a_port() {
 
 #[test]
 fn a_client_is_told_nothing_of_the_chain_and_leaves_the_peers_places() {
-    let (relay, at, _) = serving("clients-told", false);
+    let (relay, at) = serving("clients-told", false);
     let (mut stream, mut seal, mut open) = linked(at);
     seal.send(&mut stream, &Message::Client.encode()).unwrap();
     until(|| lock(&relay.clients).len() == 1 && lock(&relay.peers).is_empty());
@@ -2415,7 +2569,7 @@ fn a_wallet_reads_the_chain_through_three_relays_as_a_client() {
 
 #[test]
 fn a_client_past_its_packet_budget_is_told_so_and_keeps_its_link() {
-    let (relay, at, _) = serving("clients-budget", false);
+    let (relay, at) = serving("clients-budget", false);
     let (mut stream, mut seal, mut open) = linked(at);
     seal.send(&mut stream, &Message::Client.encode()).unwrap();
     for _ in 0..=PACKETS / PACKET {
@@ -2437,7 +2591,7 @@ fn a_client_past_its_packet_budget_is_told_so_and_keeps_its_link() {
 
 #[test]
 fn a_client_that_sends_a_transaction_is_dropped() {
-    let (relay, at, _) = serving("clients-tx", false);
+    let (relay, at) = serving("clients-tx", false);
     let (mut stream, mut seal, _open) = linked(at);
     seal.send(&mut stream, &Message::Client.encode()).unwrap();
     until(|| lock(&relay.clients).len() == 1);
@@ -2505,11 +2659,20 @@ fn a_peer_that_talks_nonsense_is_dropped() {
     let (node, at) = node("nonsense", &[]);
     let mut stream = TcpStream::connect(at).unwrap();
     let (mut seal, mut open) = link::connect(&mut stream, [7; 64]).unwrap();
-    assert_eq!(open.receive(&mut stream).unwrap()[0], 22, "it says who it is");
-    assert_eq!(open.receive(&mut stream).unwrap()[0], 0, "it asks for headers");
-    assert_eq!(open.receive(&mut stream).unwrap()[0], 17, "and says its key for paths");
-    assert_eq!(open.receive(&mut stream).unwrap()[0], 24, "and asks for the relays it knows of");
+    let mut says = || loop {
+        let tag = open.receive(&mut stream).unwrap()[0];
+        if tag != Message::Quiet.encode()[0] {
+            break tag;
+        }
+    };
+    // Who it is, a question for headers, its key for paths, a question for the relays it knows of.
+    assert_eq!([says(), says(), says(), says()], [22, 0, 17, 24]);
     seal.send(&mut stream, &[9]).unwrap();
-    assert!(open.receive(&mut stream).is_err());
+    // It goes on saying it is there, so the nonsense alone ends the link; what the node said before may still come.
+    stays(stream.try_clone().unwrap(), seal);
+    let start = Instant::now();
+    while open.receive(&mut stream).is_ok() {
+        assert!(start.elapsed() < Duration::from_secs(30), "it was kept");
+    }
     assert_eq!(node.height(), 1, "block 0 alone");
 }

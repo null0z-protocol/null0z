@@ -55,7 +55,8 @@ const PINNED: Option<&str> = Some(TESTNET_1);
 #[cfg(not(feature = "public-test-network"))]
 const PINNED: Option<&str> = None;
 
-/// The public test network's release key (2026-12-11), for that network alone.
+/// The public test network's release key, for that network alone: it signs release 27 and later. Those up to 26 are
+/// signed by the key before it, which wallets up to release 25 carry.
 #[cfg_attr(not(feature = "public-test-network"), allow(dead_code))]
 const TESTNET_1: &str = include_str!("../../../release/testnet-1.key");
 
@@ -103,5 +104,17 @@ mod tests {
         let signature: Box<[u8; RELEASE]> = keys::release_sign(&other, &file, [1; 32]).try_into().unwrap();
         assert!(!keys::release_verify(&ml_dsa, &slh_dsa, &file, &signature), "another key's signature");
         assert!(key_of(&TESTNET_1[2..]).is_none(), "a cut key is no key");
+    }
+
+    /// Both halves are new: the start of the ML-DSA-87 key of releases up to 26, and their SLH-DSA key.
+    #[test]
+    fn no_half_of_the_key_before_is_in_the_one_built_in() {
+        for half in [
+            "9cdb1086a3354ac4693855a9925064c398eef216bc2353b62a035b1524c53cff",
+            "6878ce57189583b5827e82adc5b41239910be7cc7b30ede52528546045a7fb48\
+             833c656db983e2418ea1d9af271627152e16c7041d0e0496c5e196a3f8ca4521",
+        ] {
+            assert!(!TESTNET_1.contains(half));
+        }
     }
 }

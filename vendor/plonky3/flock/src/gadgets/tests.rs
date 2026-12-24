@@ -1511,21 +1511,21 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         stated[word] ^= 1;
     }
 
-    // Invariant: a payment that makes more than it spends breaks the balance's link, whatever the prover says
-    // of the hashes.
-    let mut richer = paid.clone();
-    richer.outputs[1].value += 1;
-    assert!(
-        prove_wired(
-            &config,
-            &batch,
-            &public,
-            &wiring,
-            made(&richer),
-            &mut sponge()
-        )
-        .is_err()
-    );
+    // Invariant: coins are neither made nor lost. Each payment is stated as it is, its commitments
+    // too, so nothing but the sums can refuse it, and each of the amounts counts on its side.
+    let proves = |change: &dyn Fn(&mut Payment<2>)| {
+        let mut of = paid.clone();
+        change(&mut of);
+        let witness = made(&of);
+        let stated: Vec<u64> = at.words().map(|word| witness.z()[word]).collect();
+        let (wiring, mut sponge) = (wired(&stated), sponge());
+        prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge).is_ok()
+    };
+    assert!(!proves(&|of| of.outputs[1].value += 1));
+    assert!(!proves(&|of| of.fee += 1));
+    assert!(!proves(&|of| of.t_out += 1));
+    assert!(!proves(&|of| of.t_in += 1));
+    assert!(proves(&|of| (of.t_in, of.outputs[1].value) = (1, 500_001)));
 
     // Invariant: a note that is not under the other's root breaks the roots' link.
     let mut elsewhere = paid.clone();
@@ -2034,6 +2034,23 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
             .broken(&batch, remake(&moved, &renamed).z())
             .is_some()
     );
+
+    // Invariant: nor does what comes in from the open make the note larger, though the sums agree then and
+    // the move is stated as it is.
+    let stands = |change: &dyn Fn(&mut Payment<1>)| {
+        let mut of = moved.clone();
+        change(&mut of);
+        let witness = remake(&of, &starts);
+        let stated: Vec<u64> = at.words().map(|word| witness.z()[word]).collect();
+        let mut links = payment::links::<1>(&moving, 0, &starts);
+        links.extend(at.public(0, &stated));
+        Wiring::new(0, links).broken(&batch, witness.z()).is_none()
+    };
+    assert!(stands(&|_| ()));
+    assert!(!stands(&|of| {
+        of.t_in += 1;
+        of.outputs[0].value += 1;
+    }));
 
     // Hidden, a move's table has too little room past its parts for the block that holds the mask's region:
     // the prover refuses it, as it refuses every shape the block does not fit.

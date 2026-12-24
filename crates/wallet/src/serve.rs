@@ -75,6 +75,17 @@
 //!   number with no colon, by which an app tells the two.
 //! - `addresses` → `{"private":[{"whole","short"}],"public":[{"whole","short"}],"given"}`: `given` the index of the
 //!   last address `new-address` gave out, 0 while only the wallet's own is.
+//! - `login-ask {"link"}` → `{"site","text","ends","address","index","last"}`, locked or not: what a site's `nlz:login`
+//!   link asks, for the person to read, until when, in seconds since 1970, and the address used there last, when;
+//!   those three `null` at a site not signed in to, and while locked. `login {"link","passphrase"[,"address"]}` →
+//!   `{"to","answer","address","index","last"}`, locked or not: the answer signed, and where on the web to send it as
+//!   it is, which the app does. The address is the one used there last, at a new site one made for it alone, or with
+//!   `address` that one of the wallet's own, 0 to 3. `logins` → `{"logins":[{"site","address","index","last"}]}`, the
+//!   last used first.
+//! - `action-ask {"link"}` → `{"site","ends","address","says"}`, locked or not: who asks in a site's `nlz:action` link,
+//!   until when, of which address, and what signing it does, in the wallet's own words, a sentence each. `action
+//!   {"link","passphrase"}` → `{"to","answer"}`, locked or not: the answer signed, and where on the web to send it as it
+//!   is. An action that goes with a transaction is the error `transaction`.
 //! - `fee {"for":"send","to","amount"}` or `{"for":"move","direction","amount"}` → `{"fee"}`.
 //! - `send {"passphrase","to","amount","memo"[,"direct"]}`, `to` a private, unified or public address; with
 //!   `"from":"public"` the public coins pay a public `to` in the open, the fewest of one address's coins it needs,
@@ -106,7 +117,7 @@
 //! Amounts are whole units, 10^-8 NLZ. Error codes: `locked`, `passphrase`, `words`, `funds`, `moving` (the two
 //! newest pools hold too little until older notes move), `processor` (an arm64 processor without PMULL, the one
 //! line before the program ends), `address`, `addresses`, `amount`, `memo`, `relays`, `waits`, `node`, `exists`, `name`, `port`,
-//! `nodes`, `call`.
+//! `nodes`, `link`, `ended`, `call`.
 //! `waits` is `send`'s or `move`'s when the payment may have left and the node or relay did not say it has it: the
 //! wallet lists it, keeps what it spends and sends it again, so asking for it again would pay twice.
 //! When standard input closes the process wipes what it holds and ends at once, a following under way or not.
@@ -115,7 +126,7 @@
 use crate::rpc::lock as held;
 use crate::{
     ADDRESSES, END, Followed, HALT, NEXT, PAUSE, REACHED, Reader, SERVING, TOR, again, chain, connect, kept, moved,
-    random, send, short, tag, waiting, written,
+    random, send, short, site, tag, waiting, written,
 };
 use coinbase::Bonds;
 use hash::Digest;
@@ -153,18 +164,19 @@ const TICK: Duration = Duration::from_millis(500);
 type Relays = (Bonds, Vec<([u8; 32], keys::TAddr, u64)>, u64, Vec<[u8; 32]>);
 /// Every call this program answers, which `calls` lists so an app asks what it may use.
 #[rustfmt::skip]
-const CALLS: [&str; 27] = [
+const CALLS: [&str; 32] = [
     "new", "restore", "unlock", "lock", "change-passphrase", "touch", "new-address", "request", "aside", "asides", "back",
     "balance", "activity", "addresses", "fee", "send", "move", "calls", "use-node", "words-match", "relay-state",
-    "relay-mine", "relay-owners", "reach", "relay-bond", "relay-end", "pays_public",
+    "relay-mine", "relay-owners", "reach", "relay-bond", "relay-end", "pays_public", "login-ask", "login", "logins",
+    "action-ask", "action",
 ];
 /// The longest request, in bytes.
 const LONGEST: usize = 1 << 16;
 
 /// What an answer holds: its `ok` object, or the error's code and why.
-type Answer = Result<Zeroizing<String>, Wrong>;
+pub type Answer = Result<Zeroizing<String>, Wrong>;
 /// An error's code and why.
-type Wrong = (&'static str, String);
+pub type Wrong = (&'static str, String);
 
 /// Answers the desktop app for the wallet whose view is in `store`, following the node at `node`.
 ///
@@ -407,6 +419,7 @@ impl Service<'_> {
                     Ok(activity(view, home(reader), (from, count.unwrap_or(50)), &self.arriving(view)))
                 })
             }
+            Some(call) if site::CALLS.contains(&call) => self.site(call, request, passphrase),
             Some("addresses") => {
                 let open = held(&self.open);
                 let reader = &open.as_ref().ok_or_else(|| wrong("locked", "the wallet is locked"))?.reader;
@@ -475,8 +488,44 @@ impl Service<'_> {
         Ok(ok)
     }
 
+    /// The answer to `call`, one of [`site::CALLS`]: none opens the wallet, and `logins` alone needs it open.
+    fn site<'a>(&self, call: &str, request: &Json, passphrase: impl Fn() -> Result<&'a str, Wrong>) -> Answer {
+        let link = request.get("link").text().unwrap_or_default();
+        match call {
+            "login-ask" => {
+                let open = held(&self.open);
+                site::asked(link, open.as_ref().map(|open| &*open.reader.key), self.store)
+            }
+            "login" => {
+                let own = match request.get("address") {
+                    Json::Null => None,
+                    own => {
+                        let own = own.number().and_then(|own| u32::try_from(own).ok()).filter(|own| *own < ADDRESSES);
+                        Some(own.ok_or_else(|| wrong("address", "the wallet's own addresses are 0 to 3"))?)
+                    }
+                };
+                site::asked(link, None, self.store)?;
+                let answer = site::login(&*self.seed(passphrase()?)?, self.store, link, own)?;
+                if let Some(open) = held(&self.open).as_ref() {
+                    open.reader.watch(self.store);
+                }
+                Ok(answer)
+            }
+            "action-ask" => site::action_asked(link),
+            "action" => {
+                site::action_asked(link)?;
+                site::act(&*self.seed(passphrase()?)?, link)
+            }
+            _ => {
+                let open = held(&self.open);
+                let reader = &open.as_ref().ok_or_else(|| wrong("locked", "the wallet is locked"))?.reader;
+                Ok(site::listed(&reader.key, self.store))
+            }
+        }
+    }
+
     /// Every file this program keeps for the wallet, the words last: what `aside` and `back` move.
-    fn files(&self) -> [PathBuf; 11] {
+    fn files(&self) -> [PathBuf; 12] {
         let store = self.store;
         [
             store.to_path_buf(),
@@ -485,6 +534,7 @@ impl Service<'_> {
             store.with_extension("given"),
             store.with_extension("last"),
             store.with_extension("sent"),
+            store.with_extension("logins"),
             crate::beside(store),
             crate::rpc::beside(store, "firsts"),
             crate::rpc::beside(store, "firsts.new"),
@@ -590,15 +640,18 @@ impl Service<'_> {
     /// read; the chain is followed from the store at once.
     fn opened(&self, seed: &Seed) {
         let reader = Arc::new(Reader::new(seed, self.store));
-        let kept = std::fs::read(self.store).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
-        let kept = kept.and_then(|kept| Ledger::decode(reader.viewer.clone(), &kept));
-        let (view, early) = match kept {
+        reader.watch(self.store);
+        let kept = |file: &Path| {
+            let view = wallet::stored(&reader.key, &std::fs::read(file).ok()?)?;
+            let mut view = Ledger::decode(reader.viewer.clone(), &view)?;
+            view.sites = Arc::clone(&reader.sites);
+            Some(view)
+        };
+        let (view, early) = match kept(self.store) {
             Some(kept) => (Some(kept), None),
             None => (None, born(&reader, self.store)),
         };
-        let last = std::fs::read(self.store.with_extension("last")).ok();
-        let last = last.and_then(|sealed| wallet::stored(&reader.key, &sealed));
-        let last = last.and_then(|last| Ledger::decode(reader.viewer.clone(), &last));
+        let last = kept(&self.store.with_extension("last"));
         let last = last.filter(|last| view.as_ref().is_none_or(|view| last.end.height > view.end.height));
         // A following stopped by the last lock ends at its next block: it has, once this is held, so clearing the
         // flag lets no read go on with the keys of before.
@@ -993,7 +1046,8 @@ impl Service<'_> {
     fn arriving(&self, view: &Ledger) -> Vec<Arriving> {
         let waiting = view.paid.iter().filter(|paid| paid.open && paid.mined.is_none());
         let sent: Vec<_> = waiting.map(|paid| (paid.nullifier, paid.amount)).collect();
-        held(&self.words_on).to(&view.t_addrs, &sent, &view.bonded_now())
+        let sites = held(&view.sites).iter().map(|(_, address)| *address).collect::<Vec<_>>();
+        held(&self.words_on).to(&[&view.t_addrs[..], &sites].concat(), &sent, &view.bonded_now())
     }
 
     /// Tells the node's state, if it is not what was told last.
@@ -1145,8 +1199,8 @@ fn activity(
     // What came to a public address, but for what the wallet's own unshielding paid it and change in the open.
     let change = |tx: &Digest| view.moves.iter().any(|coin| coin.spent && coin.tx == *tx);
     for coin in view.moves.iter().filter(|coin| !coin.spent && !change(&coin.tx)) {
-        let Some(t_addr) = view.t_addrs.get(coin.address as usize) else { continue };
-        let listed = crate::listed(t_addr);
+        let Some(t_addr) = view.payable(coin.address) else { continue };
+        let listed = crate::listed(&t_addr);
         let own = view.paid.iter().any(|p| p.owner == listed && p.mined == Some(coin.height) && p.amount == coin.value);
         if !own {
             let (id, amount, at) = (format!("{}:{}", rpc::hex(&coin.tx), coin.index), coin.value, coin.height);
@@ -1263,7 +1317,7 @@ fn relayed(view: &Ledger, name: &[u8; 32]) -> Zeroizing<String> {
 }
 
 /// An address as the app shows it: whole, and short.
-fn shown(text: &str) -> String {
+pub fn shown(text: &str) -> String {
     let short = format!("{}…{}", text.get(..12).unwrap_or_default(), text.get(text.len() - 8..).unwrap_or_default());
     format!(r#"{{"whole":{},"short":{}}}"#, quote(text), quote(&short))
 }
@@ -1538,12 +1592,12 @@ fn carried(moves: &[(PathBuf, PathBuf)]) -> Result<(), Wrong> {
 }
 
 /// An error of the operating system's, as an answer's.
-fn failed(e: &io::Error) -> Wrong {
+pub fn failed(e: &io::Error) -> Wrong {
     ("node", e.to_string())
 }
 
 /// An error's code and why.
-fn wrong(code: &'static str, why: &str) -> Wrong {
+pub fn wrong(code: &'static str, why: &str) -> Wrong {
     (code, why.into())
 }
 
@@ -1918,6 +1972,179 @@ mod tests {
             made(&format!(r#"{{"address":"{public}"}}"#)).is_ok_and(|text| text.contains(&format!("nlz:{public}\"")))
         );
         assert_eq!(opened("nlz:x?memo=%4"), None, "cut short");
+    }
+
+    #[test]
+    fn a_site_is_signed_in_to_by_an_address_of_its_own_and_by_the_same_again() {
+        let folder = std::env::temp_dir().join(format!("coin-serve-login-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let store = folder.join("store");
+        let (service, now, address) = (service(&store), wallet::clock(), [0; keys::T_ADDR]);
+        let link = |site: &str, expires| {
+            let (site, text) = (site.into(), "Sign in to Example".into());
+            login::Request { site, address, nonce: [9; 32], issued: now - 9, expires, asks: login::Asks::SignIn(text) }
+                .link("/nlz/login")
+        };
+        let (site, there) = ("https://play.example", link("https://play.example", now + 300));
+        let asks = |link: &str| asked(&service, &format!(r#"{{"call":"login-ask","link":"{link}"}}"#));
+        let signs = |link: &str, passphrase: &str, more: &str| {
+            let call = format!(r#"{{"call":"login","link":"{link}","passphrase":"{passphrase}"{more}}}"#);
+            asked(&service, &call).map(|answer| rpc::parse(&answer).unwrap())
+        };
+        let words = wallet::words(&[7; 32]);
+        asked(&service, &format!(r#"{{"call":"restore","words":"{}","passphrase":"one"}}"#, *words)).unwrap();
+
+        let new = format!(
+            r#"{{"site":"{site}","text":"Sign in to Example","ends":{},"address":null,"index":null,"last":null}}"#,
+            now + 300
+        );
+        assert_eq!(asks(&there).as_ref(), Ok(&new));
+        assert_eq!(asks(&link(site, now - 1)), Err("ended"));
+        assert_eq!(asks("nlz:tnlz1q?amount=1"), Err("link"));
+        assert_eq!(signs(&there, "two", ""), Err("passphrase"));
+        assert_eq!(signs(&there, "one", r#","address":4"#), Err("address"));
+        assert_eq!(asked(&service, r#"{"call":"logins"}"#).as_deref(), Ok(r#"{"logins":[]}"#), "nothing signed yet");
+
+        let index = |signed: &Json| u32::try_from(signed.get("index").number().unwrap()).unwrap();
+        let whole = |signed: &Json| signed.get("address").get("whole").text().unwrap().to_owned();
+        let signed = signs(&there, "one", "").unwrap();
+        assert_eq!(signed.get("to").text(), Some("https://play.example/nlz/login"));
+        let answer = login::Answer::parse(signed.get("answer").text().unwrap()).unwrap();
+        assert!(answer.answers(site, &there, wallet::clock()), "what the site checks");
+        assert_eq!(wallet::t_text(&answer.request.address), whole(&signed));
+        assert_eq!(answer.request.address, keys::t_address(&keys::transparent(&[7; 32], index(&signed))));
+        assert!(wallet::SITES.contains(&index(&signed)));
+        assert!(asks(&there).unwrap().contains(&whole(&signed)), "shown the next time");
+
+        // Looked for at once; and the store is read again for it, since these words may have been paid there before.
+        let reader = Arc::clone(&held(&service.open).as_ref().unwrap().reader);
+        assert_eq!(*held(&reader.sites), [(index(&signed), answer.request.address)]);
+        assert!(reader.watch(&store));
+        site::read(&reader.key, &store).unwrap();
+        assert_eq!(index(&signs(&there, "one", "").unwrap()), index(&signed), "the same address again");
+        assert!(!reader.watch(&store), "read once");
+
+        // So it is in a wallet made here, whose words another device may have signed in with first.
+        std::fs::write(wallet::birthday_file(&store), "300").unwrap();
+        let other = signs(&link("https://other.example", now + 300), "one", "").unwrap();
+        assert_ne!(whole(&other), whole(&signed), "another site's is another");
+        assert!(reader.watch(&store));
+        assert_eq!(index(&signs(&there, "one", r#","address":0"#).unwrap()), 0, "one of the wallet's own, if asked");
+        assert_eq!(index(&signs(&there, "one", "").unwrap()), 0, "then that one, the last used there");
+        let listed = rpc::parse(&asked(&service, r#"{"call":"logins"}"#).unwrap()).unwrap();
+        let Json::List(listed) = listed.get("logins") else { panic!("a list") };
+        let sites: Vec<_> = listed.iter().map(|one| (one.get("site").text().unwrap(), index(one))).collect();
+        assert_eq!(sites, [(site, 0), ("https://other.example", index(&other)), (site, index(&signed))]);
+
+        asked(&service, r#"{"call":"lock"}"#).unwrap();
+        assert_eq!(asks(&there), Ok(new), "locked, it does not say where it signed in");
+        assert_eq!(asked(&service, r#"{"call":"logins"}"#), Err("locked"));
+        assert_eq!(index(&signs(&there, "one", "").unwrap()), 0, "a link that opens a locked wallet is answered");
+        assert_eq!(asked(&service, r#"{"call":"balance"}"#), Err("locked"), "which stays locked");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn an_action_is_told_in_the_wallets_words_and_signed_by_the_address_it_names() {
+        let folder = std::env::temp_dir().join(format!("coin-serve-action-{}", std::process::id()));
+        std::fs::create_dir_all(&folder).unwrap();
+        let store = folder.join("store");
+        let (service, now, site) = (service(&store), wallet::clock(), "https://play.example");
+        let words = wallet::words(&[7; 32]);
+        asked(&service, &format!(r#"{{"call":"restore","words":"{}","passphrase":"one"}}"#, *words)).unwrap();
+        let own = |seed, index| keys::t_address(&keys::transparent(&[seed; 32], index));
+        let other = own(8, 0);
+        let boat = login::Action {
+            action: login::Kind::Use,
+            word: Some("mend".into()),
+            what: Some("boat".into()),
+            object: 412,
+            with: 97,
+            part: Some("sail".into()),
+            token: None,
+            count: 1,
+            offer: 0,
+            to: None,
+            price: 0,
+            nlz: 0,
+            fee: 0,
+            deposit: 0,
+            pays: vec![],
+            uses: vec![(20, "old rope".into()), (3, "tar".into())],
+        };
+        let bare = login::Action { word: None, with: 0, part: None, uses: vec![], ..boat.clone() };
+        let link = |address, action: &login::Action, expires| {
+            let asks = login::Asks::Approve(Box::new(action.clone()));
+            login::Request { site: site.into(), address, nonce: [9; 32], issued: expires - 120, expires, asks }
+                .link("/a")
+        };
+        let asks = |link: &str| asked(&service, &format!(r#"{{"call":"action-ask","link":"{link}"}}"#));
+        let signs = |link: &str, passphrase: &str| {
+            let call = format!(r#"{{"call":"action","link":"{link}","passphrase":"{passphrase}"}}"#);
+            asked(&service, &call).map(|answer| rpc::parse(&answer).unwrap())
+        };
+        // As late as a wallet takes one, by a site's clock a minute fast: making keys is slow in a test.
+        let ends = now + 180;
+        let to = wallet::t_text(&other);
+        let sale = login::Action { action: login::Kind::Offer, price: 50_000_000, ..bare.clone() };
+        let said = [
+            (
+                boat.clone(),
+                "\"Mend: boat 412 with boat 97, sail.\",\"Costs 20 old rope and 3 tar, kept by the site.\"".into(),
+            ),
+            (sale.clone(), "\"Offer boat 412 at 0.5 NLZ, to anyone.\"".into()),
+            (
+                login::Action { count: 3, to: Some(other), ..sale.clone() },
+                format!("\"Offer 3 of boat 412 at 0.5 NLZ each, 1.5 NLZ for all, to {to} alone.\""),
+            ),
+            (
+                login::Action { action: login::Kind::Cancel, count: 0, offer: 88, ..bare.clone() },
+                "\"Cancel offer 88 of boat 412.\"".into(),
+            ),
+            (
+                login::Action { action: login::Kind::Give, count: 2, to: Some(other), ..bare.clone() },
+                format!("\"Give 2 of boat 412 to {to}.\""),
+            ),
+            (
+                login::Action { action: login::Kind::Destroy, ..bare.clone() },
+                "\"Destroy boat 412. It is gone for good.\"".into(),
+            ),
+        ];
+        for (action, says) in said {
+            let answer = asks(&link(own(7, 2), &action, ends)).unwrap();
+            assert!(answer.ends_with(&format!(r#""says":[{says}]}}"#)), "{answer}");
+            assert!(answer.starts_with(&format!(r#"{{"site":"{site}","ends":{ends},"address":{{"whole":""#)));
+        }
+
+        let link_of = |address| link(address, &boat, ends);
+        assert_eq!(signs(&link_of(own(7, 2)), "two"), Err("passphrase"));
+        assert_eq!(signs(&link_of(other), "one"), Err("address"), "another wallet's account");
+        let signed = signs(&link_of(own(7, 2)), "one").unwrap();
+        assert_eq!(signed.get("to").text(), Some("https://play.example/a"));
+        let answer = login::Answer::parse(signed.get("answer").text().unwrap()).unwrap();
+        assert!(answer.answers(site, &link_of(own(7, 2)), now), "what the site checks");
+
+        // The account it signed in with, made for the site: found from the words alone.
+        let (asks_mend, _) = login::Request::asked(&link_of(other), &other).unwrap();
+        let sign_in = login::Asks::SignIn("Sign in to Example".into());
+        let sign_in = login::Request { expires: now + 300, asks: sign_in, ..asks_mend }.link("/nlz/login");
+        let login = asked(&service, &format!(r#"{{"call":"login","link":"{sign_in}","passphrase":"one"}}"#)).unwrap();
+        let login = rpc::parse(&login).unwrap();
+        let account = wallet::t_parse(login.get("address").get("whole").text().unwrap()).unwrap();
+        asked(&service, r#"{"call":"lock"}"#).unwrap();
+        std::fs::remove_file(store.with_extension("logins")).unwrap();
+        assert!(signs(&link_of(account), "one").is_ok(), "locked, and with its list lost");
+
+        let now = wallet::clock();
+        let paid = login::Action { nlz: 1, fee: 1, ..boat.clone() };
+        assert_eq!(asks(&link(own(7, 2), &paid, ends)), Err("transaction"));
+        assert_eq!(signs(&link(own(7, 2), &paid, ends), "one"), Err("transaction"));
+        assert!(asks(&link(own(7, 2), &boat, now - 60)).is_ok(), "a clock a minute fast");
+        assert_eq!(asks(&link(own(7, 2), &boat, now - 130)), Err("ended"));
+        assert_eq!(asks(&sign_in), Err("link"), "no sign-in is an action");
+        let call = format!(r#"{{"call":"login-ask","link":"{}"}}"#, link_of(own(7, 2)));
+        assert_eq!(asked(&service, &call), Err("link"), "nor the other way");
+        std::fs::remove_dir_all(&folder).unwrap();
     }
 
     #[test]

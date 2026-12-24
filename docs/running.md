@@ -24,7 +24,7 @@ wallet release-check node wallet
 
 It names each file the key signed under both schemes and stops at the first it did not: do not run that one.
 The first `wallet` cannot check itself; check it with one you built from the source. On the public test network
-a `wallet` of release 25 or before checks releases up to 26, and one of release 26 or later checks release 27 and
+a `wallet` of release 25 or before checks releases up to 26, and one of release 26 or later checks release 26b and
 later. Whoever holds the release
 key's words signs with `wallet release-sign <release number> node wallet < release.words` (the number, the network and each file's name are signed with it, so a file of an older release shows its number at the check), and `wallet release-key` prints the
 key's public text. A build with no release key for its network (the main network today, the 5-second test
@@ -377,6 +377,17 @@ request on standard input and output, the words sealed under a passphrase in the
 asked for again for each payment. Unlocked it holds the view keys alone, and it locks after ten minutes idle.
 Its calls are listed at the top of `crates/wallet/src/serve.rs`. Provisional.
 
+A site that takes the wallet as an account shows an `nlz:login` link, as a button or a QR code. The wallet shows the
+site and what it asks, signs with an address made for that site alone, and the answer goes to the site. It is a
+signature of its own kind: it moves nothing and is good at no other site. The same words give the same address on every
+device, so the first sign-in to a site on a device has the wallet read the chain again for coins already paid there. A
+site checks an answer with `login check <site> <link>`, the answer on standard input, which prints the address
+(`crates/login`). A server with many to check keeps `login serve` open, which does the same, one after another.
+
+An `nlz:action` link asks the account to approve one action at the site, which the wallet tells in its own words before
+it signs: "Give boat 412 to tnlz1…". It is good for two minutes and once. No coin and no token leaves by the signature,
+and the wallet refuses an action that goes with a transaction.
+
 ## Over Tor
 
 Tor hides where a node or a wallet is. Run Tor yourself (the Tor expert bundle or Tor Browser's `tor`); its
@@ -459,6 +470,8 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet multi-spend <node> <multi file> <address file> <amount> <spend file>` | Needs no words: writes a spend of as few of the address's coins as pay the amount, the largest first, the rest back to it |
 | `wallet multi-sign <node> <spend file> [<code> [--carried]]` | Takes a spend that only pays in the open. Without the code, shows what the spend pays, what each output carries, each coin it spends that is not a plain coin of the address on the node's chain, and the code that names it; with the code, one member signs, with its words; k members in turn, in any order. A spend of a coin that is not a plain coin of the address is signed only with `--carried` |
 | `wallet multi-send <node> <spend file>` | Needs no words: sends the spend once k have signed (from block 1,000 on the public test network) |
+| `wallet login <link>`, `wallet login <store> <link> <site> [<address index>]` | The first shows which site a sign-in link is from, what it asks and where the answer goes. The second signs, the site written out as the first shows it, and prints the answer, to be sent there. It signs with the address used at that site last, at a new site with one made for it alone, or with address 0 to 3 if one is given |
+| `wallet approve <link>`, `wallet approve <link> <site>` | The first shows which site an action link is from, which address it asks and what it does. The second signs as that address, the site written out as the first shows it, and prints the answer, to be sent there |
 | `wallet check <node> <file> [address file]` | Needs no words: says whether the chain holds each disclosed payment |
 
 Each takes the words on standard input except `check` and those said to need none, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.

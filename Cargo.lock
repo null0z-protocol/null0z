@@ -1889,6 +1889,7 @@ dependencies = [
  "keys",
  "libcrux-ml-kem",
  "link",
+ "login",
  "mempool",
  "money",
  "note",

@@ -18,6 +18,7 @@ use keys::{Seed, TAddr};
 use note::{Note, Output};
 use state::Block;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, PoisonError};
 use tree::{DEPTH, Tree};
 use tx::{Entry, Tx, take};
 use zeroize::Zeroizing;
@@ -54,7 +55,9 @@ pub struct Ledger {
     pub change_addrs: Vec<TAddr>,
     /// How many of `change_addrs` the wallet has sent change to, mined or not.
     pub given: u32,
-    /// The unspent transparent coins paid to `t_addrs` and `change_addrs`.
+    /// The addresses made for sites (`SITES`), looked for as `t_addrs` are. Not kept in a saved view.
+    pub sites: Sites,
+    /// The unspent transparent coins paid to `t_addrs`, `change_addrs` and `sites`.
     pub public: Vec<Public>,
     /// Commitments still looked for, each at its place in the tree: one is dropped when the tree takes it there.
     /// What a disclosure shows is checked so. Not kept in a saved view.
@@ -73,7 +76,7 @@ pub struct Ledger {
     pub bond_addrs: Vec<TAddr>,
     /// The unspent coins at `bond_addrs`, put there by a posting: a change of the bond spends one.
     pub signs: Vec<Public>,
-    /// Every transparent coin a transaction paid to `t_addrs` or `change_addrs` and every one a transaction spent,
+    /// Every transparent coin a transaction paid to `t_addrs`, `change_addrs` or `sites` and every one a transaction spent,
     /// oldest first: what an exchange's calls list (`wallet rpc`).
     pub moves: Vec<Move>,
     /// Every transparent coin the blocks read spent, anyone's, with its block's height, for as long as a relay's word
@@ -107,6 +110,14 @@ pub struct Move {
 /// The transparent addresses whose keys sign the changes of a wallet's bonds, one a bond, used for nothing else, so
 /// bonds name no address the wallet is paid at: far past those an exchange gives out, one a customer from 0 up.
 pub const BONDS: std::ops::Range<u32> = 1 << 30..(1 << 30) + 16;
+
+/// The transparent addresses made for sites the person signs in to, one a site: past those of bonds, and below those of
+/// change.
+pub const SITES: std::ops::Range<u32> = 3 << 29..CHANGE;
+
+/// Addresses made for sites, each with its index: shared with the program, so one made while the chain is read is
+/// looked for from the next block on.
+pub type Sites = Arc<Mutex<Vec<(u32, TAddr)>>>;
 
 /// The index of the first transparent address that change goes to: far from those given out, so that no one who was
 /// given an address is paid a wallet's change.
@@ -164,6 +175,7 @@ impl Ledger {
             t_addrs: vec![],
             change_addrs: vec![],
             given: 0,
+            sites: Sites::default(),
             public: vec![],
             sought: vec![],
             shown: vec![],
@@ -206,6 +218,14 @@ impl Ledger {
     #[must_use]
     pub fn worn(&self) -> bool {
         self.change_addrs.len() < self.paid_to() + AHEAD
+    }
+
+    /// The transparent address numbered `index`, if it is one a payer may have been given: of `t_addrs` or `sites`.
+    #[must_use]
+    pub fn payable(&self, index: u32) -> Option<TAddr> {
+        let sites = self.sites.lock().unwrap_or_else(PoisonError::into_inner);
+        let site = || sites.iter().find(|(at, _)| *at == index).map(|(_, address)| *address);
+        self.t_addrs.get(index as usize).copied().or_else(site)
     }
 
     /// The address of `bond_addrs` that `coin`, one of `signs`, is at.
@@ -254,6 +274,7 @@ impl Ledger {
             change_addrs,
             bond_addrs,
             given: self.given,
+            sites: self.sites,
             ..Ledger::born(self.viewer, birthday)
         }
     }
@@ -520,7 +541,7 @@ impl Ledger {
     #[must_use]
     pub fn copied(&self) -> Option<Ledger> {
         let copy = Ledger::decode(self.viewer.clone(), &self.encode())?;
-        Some(Ledger { gone: self.gone.clone(), ..copy })
+        Some(Ledger { gone: self.gone.clone(), sites: Arc::clone(&self.sites), ..copy })
     }
 
     /// `view`, the bytes of a view about to be saved over the store, with what `stored`, the store's bytes as they are
@@ -606,6 +627,7 @@ impl Ledger {
             t_addrs,
             change_addrs: change_addrs.to_vec(),
             given,
+            sites: Sites::default(),
             public,
             sought: vec![],
             shown: vec![],
@@ -684,6 +706,10 @@ impl Ledger {
         let mut paid = transparent(&self.t_addrs, &block.txs);
         let change = transparent(&self.change_addrs, &block.txs).into_iter();
         paid.extend(change.map(|coin| Public { address: CHANGE + coin.address, ..coin }));
+        let sites = self.sites.lock().unwrap_or_else(PoisonError::into_inner).clone();
+        let at_sites: Vec<TAddr> = sites.iter().map(|(_, address)| *address).collect();
+        let at_sites = transparent(&at_sites, &block.txs).into_iter();
+        paid.extend(at_sites.map(|coin| Public { address: sites[coin.address as usize].0, ..coin }));
         self.moves.extend(paid.iter().map(|coin| {
             let (tx, index, address, value) = (coin.tx, coin.index, coin.address, coin.value);
             Move { tx, index, address, value, height, spent: false }
@@ -694,7 +720,8 @@ impl Ledger {
         // And every shielded `reveal`: a swap's claim shows its secret there, among random bytes.
         self.shown.extend(block.txs.iter().filter(|tx| tx.shielded()).map(|tx| tx.reveal));
         // The treasury's coins that vest at the block, if this is the treasury's wallet.
-        let ours = |t_addr: &TAddr| (0u32..).zip(&self.t_addrs).find(|(_, own)| *own == t_addr).map(|(index, _)| index);
+        let given = || (0u32..).zip(&self.t_addrs).chain(sites.iter().map(|(index, address)| (*index, address)));
+        let ours = |t_addr: &TAddr| given().find(|(_, own)| *own == t_addr).map(|(index, _)| index);
         let share = coinbase::vested(header.height).into_iter().filter_map(|((tx, index), coin)| {
             Some(Public { tx, index, address: ours(&coin.t_addr)?, value: coin.value })
         });

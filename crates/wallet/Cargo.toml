@@ -35,6 +35,7 @@ hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # view key type
 link = { version = "0.1.0", path = "../link" }
+login = { version = "0.1.0", path = "../login" }
 mempool = { version = "0.1.0", path = "../mempool" }
 money = { version = "0.1.0", path = "../money" }
 note = { version = "0.1.0", path = "../note" }

@@ -79,6 +79,7 @@ mod multi;
 mod release;
 mod rpc;
 mod serve;
+mod site;
 mod swap;
 
 use hash::Digest;
@@ -86,10 +87,10 @@ use keys::{Seed, TAddr};
 use std::io::{self, Error, ErrorKind, Read};
 use std::net::TcpStream;
 use std::path::Path;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tx::TOutput;
-use wallet::{Disclosure, Ledger, Node, Paid, Payment, Viewer, coins};
+use wallet::{Disclosure, Ledger, Node, Paid, Payment, Sites, Viewer, coins};
 use zeroize::Zeroizing;
 
 /// A view of the chain, the link to the node it came from, and a view to keep in the store.
@@ -107,6 +108,8 @@ struct Reader {
     /// The addresses of the wallet's change, from `wallet::CHANGE` on, and how many were given out: more are made as
     /// they are used, which takes the seed.
     change: Mutex<(Vec<TAddr>, u32)>,
+    /// The addresses made for sites ([`Reader::watch`]), shared with every view of the chain read.
+    sites: Sites,
 }
 
 /// The addresses for change that a wallet read back from its words looks for at first.
@@ -142,7 +145,7 @@ impl Reader {
         let t_addrs = kept.and_then(|view| Some([view.t_addrs.get(..ADDRESSES as usize)?, &view.bond_addrs].concat()));
         let t_addrs = t_addrs.unwrap_or_else(|| made(seed, &(0..ADDRESSES).chain(wallet::BONDS).collect::<Vec<_>>()));
         widened(&mut change, seed, least);
-        Reader { key, viewer, t_addrs, change: Mutex::new((change, given)) }
+        Reader { key, viewer, t_addrs, change: Mutex::new((change, given)), sites: Sites::default() }
     }
 
     /// The address the change of a public payment made now goes to: one never given before, so no key shown holds
@@ -254,6 +257,8 @@ fn run() -> io::Result<()> {
         ["check", node, file, address @ ..] if address.len() <= 1 => check(node, file, address.first().copied())?,
         [command, rest @ ..] if command.starts_with("multi-") => multi::command(command, rest)?,
         [command, rest @ ..] if swap::OWN.contains(command) => swap::command(command, rest)?,
+        ["login", rest @ ..] => site::command(rest)?,
+        ["approve", rest @ ..] => site::approve(rest)?,
         [command, rest @ ..] if command.starts_with("release") => release::command(command, rest)?,
         ["rpc", store, node, place] => rpc::serve(&*seed()?, Path::new(store), node, place)?,
         ["serve", store, node] => serve::serve(Path::new(store), node)?,
@@ -310,6 +315,8 @@ const COMMANDS: &str = "wallet new | address <index> | public-address <index> | 
          wallet swap-htlc <bitcoin | bitcoin-test | litecoin | litecoin-test | evm> <lock file> <claim key> <refund key> <locktime>\n       \
          wallet relay-owners <store> <node> | relay-bond <store> <node> <relay's word> <amount> | relays <store> <node>\n       \
          wallet relay-end | relay-revoke <store> <node> <relay name> | relay-rekey <store> <node> <relay name> <new relay's word>\n       \
+         wallet login <link> | login <store> <link> <site> [address index]\n       \
+         wallet approve <link> [site]\n       \
          wallet rpc <store> <node> <place on this computer> | serve <store> <node>\n       \
          wallet release-key | release-sign <number> <file>... | release-check <file>...";
 
@@ -1451,6 +1458,16 @@ fn whole(seed: &Seed, reader: &Reader, store: &Path, nodes: &str, paying: bool) 
 /// The transparent addresses watched are at least the first of `t_addrs`, all of them if the program gave more out.
 fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr], paying: bool) -> io::Result<Followed> {
     let mut saved = std::fs::read(store).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
+    // An address used at a site for the first time here may have been paid before: the store begins again.
+    if reader.watch(store) {
+        let view = saved.as_ref().and_then(|saved| Ledger::decode(reader.viewer.clone(), saved));
+        if let Some(view) = view {
+            let view = view.again(wallet::birthday(store)).encode();
+            save(&reader.key, store, &view, Saving::View)?;
+            saved = Some(view);
+        }
+        site::read(&reader.key, store)?;
+    }
     let (work, mut most, mut behind, mut short) = (randomx::work(), None::<(Ledger, Node<TcpStream>)>, false, false);
     for at in nodes.split(',') {
         if halted() {
@@ -1459,6 +1476,7 @@ fn chain(reader: &Reader, store: &Path, nodes: &str, t_addrs_out: &[TAddr], payi
         let kept = saved.as_ref().and_then(|saved| Ledger::decode(reader.viewer.clone(), saved));
         let stored = kept.is_some();
         let mut ledger = kept.unwrap_or_else(|| Ledger::born(reader.viewer.clone(), wallet::birthday(store)));
+        ledger.sites = Arc::clone(&reader.sites);
         if ledger.t_addrs.is_empty() {
             let (t, bonds) = reader.t_addrs.split_at_checked(ADDRESSES as usize).ok_or(ErrorKind::InvalidData)?;
             (ledger.t_addrs, ledger.bond_addrs) = (t.to_vec(), bonds.to_vec());
@@ -1671,6 +1689,10 @@ fn kept(reader: &Reader, store: &Path, at: &str, open: Option<Ledger>) -> io::Re
     let Some(stored) = saved.as_ref().and_then(|saved| Ledger::decode(reader.viewer.clone(), saved)) else {
         return Ok(None);
     };
+    // The store begins again (`chain`) before anything is paid from it.
+    if reader.watch(store) {
+        return Ok(None);
+    }
     let (mut ledger, read) = match open {
         Some(mut open) => {
             // Another program may have paid from this store since.
@@ -1680,6 +1702,7 @@ fn kept(reader: &Reader, store: &Path, at: &str, open: Option<Ledger>) -> io::Re
         None if wallet::rounded(&stored) => (stored, false),
         None => return Ok(None),
     };
+    ledger.sites = Arc::clone(&reader.sites);
     // Each part's time on standard error, which the app may time: where a payment's wait goes is measured.
     let started = std::time::Instant::now();
     let mut node = match by_relays(&reader.key, store, &Registered::of(&ledger), at, &[]) {
@@ -2286,6 +2309,7 @@ mod tests {
             viewer: Viewer::new(&seed, 1),
             t_addrs: vec![],
             change: Mutex::new((vec![], 0)),
+            sites: Sites::default(),
         };
         let paid = Paid::sent(tx.id(), [0; 64], (49_000, 1_000, 5), [0; note::MEMO]);
         let sent = handed(&reader, &store, (None, vec![], vec![]), (&mut node, tx, 0, [1; 32]), 5, vec![paid]);

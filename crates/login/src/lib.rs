@@ -1,32 +1,42 @@
-//! Signing in to a site with a transparent address: the request a site makes, as text and as an `nlz:` link, the
-//! answer a wallet gives, and the check a site runs. The address is the account, so a site keeps no password.
+//! What a site asks an account to sign: to sign in, or to approve an action. The request as text and as an `nlz:`
+//! link, the answer a wallet gives, and the check a site runs. The account is a transparent address, so a site keeps no
+//! password.
 //!
-//! The signature is ML-DSA-87 under a context of its own (`keys::login_sign`), over a text of one fixed form that
-//! names the site and the network: it spends nothing, and it is good at no other site and on no other network. No
+//! The signature is ML-DSA-87 under a context of its own (`keys::login_sign`), over a text of one of two fixed forms
+//! that names the site and the network: it spends nothing, and it is good at no other site and on no other network. No
 //! rule of the chain.
 
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+mod action;
+
+pub use action::{Action, Kind, token_name};
+
 use hash::{Digest, Tag, hash};
 use keys::{Spend, T_ADDR, T_KEY, T_SIGNATURE, TAddr};
 use tx::address::{t_parse, t_text};
 
-/// Longest a request may be good for, in seconds: long enough to type a passphrase, short enough that a request
-/// seen by someone else is of no use the next day.
+/// Longest a request to sign in may be good for, in seconds: long enough to type a passphrase, short enough that a
+/// request seen by someone else is of no use the next day.
 pub const LASTS: u64 = 600;
+
+/// Longest a request to approve an action may be: what it costs is the site's price of the moment.
+pub const ACTS: u64 = 120;
 
 /// Furthest a request's start may lie ahead of the clock that reads it, in seconds: two clocks are never one.
 pub const SKEW: u64 = 120;
 
-/// The first line of a request: the form's name and version.
-const FIRST: &str = "null0z sign-in 1";
+/// The first line of a request to sign in: the form's name and version.
+const SIGN_IN: &str = "null0z sign-in 1";
+/// The first line of a request to approve an action. It is part of what is signed, so neither passes for the other.
+const ACTION: &str = "null0z action 1";
 /// Most characters in the line a site writes for the person.
 const TEXT: usize = 80;
 /// Most characters in the path an answer is sent to.
 const PATH: usize = 64;
 
-/// A site's request that an address sign in.
+/// A site's request to an address.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Request {
     /// The site: `https://` and a name in the DNS, nothing after it. The answer goes there.
@@ -39,8 +49,17 @@ pub struct Request {
     pub issued: u64,
     /// When it ends.
     pub expires: u64,
-    /// What the site asks, for the person to read.
-    pub text: String,
+    /// What the site asks.
+    pub asks: Asks,
+}
+
+/// What a site asks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Asks {
+    /// To sign in, with a line of the site's for the person to read.
+    SignIn(String),
+    /// To approve an action.
+    Approve(Box<Action>),
 }
 
 impl Request {
@@ -50,78 +69,95 @@ impl Request {
     pub fn parse(text: &str) -> Option<Self> {
         let mut lines = text.strip_suffix('\n')?.split('\n');
         let first = lines.next()?;
-        let mut field = |name: &str| lines.next()?.strip_prefix(name)?.strip_prefix(": ");
-        let (site, network, address) = (field("site")?, field("network")?, field("address")?);
-        let request = Self {
-            site: site.into(),
-            address: t_parse(address)?,
-            nonce: unhex(field("nonce")?)?,
-            issued: field("issued")?.parse().ok()?,
-            expires: field("expires")?.parse().ok()?,
-            text: field("text")?.into(),
-        };
-        let whole = first == FIRST && network.as_bytes() == tx::NETWORK && lines.next().is_none();
+        let mut field = |name: &str| Some(lines.next()?.strip_prefix(name)?.strip_prefix(": ")?.to_owned());
+        let (site, network, address) = (field("site")?, field("network")?, t_parse(&field("address")?)?);
+        let request = Self::read(first == ACTION, site, address, &mut field)?;
+        // The first line is compared with the rest.
+        let whole = network.as_bytes() == tx::NETWORK && lines.next().is_none();
         (whole && request.sound() && request.text() == text).then_some(request)
     }
 
-    /// The request as the text that is signed: eight lines, each ended by a line feed.
+    /// The request as the text that is signed, each line ended by a line feed: eight to sign in, 23 for an action.
     #[must_use]
     pub fn text(&self) -> String {
-        format!(
-            "{FIRST}\nsite: {}\nnetwork: {}\naddress: {}\nnonce: {}\nissued: {}\nexpires: {}\ntext: {}\n",
-            self.site,
-            String::from_utf8_lossy(tx::NETWORK),
-            t_text(&self.address),
-            hex(&self.nonce),
-            self.issued,
-            self.expires,
-            self.text
-        )
+        let first = if matches!(self.asks, Asks::SignIn(_)) { SIGN_IN } else { ACTION };
+        let (network, address) = (String::from_utf8_lossy(tx::NETWORK), t_text(&self.address));
+        let head = format!("{first}\nsite: {}\nnetwork: {network}\naddress: {address}\n", self.site);
+        self.lines().iter().fold(head, |text, (name, value)| text + &format!("{name}: {value}\n"))
     }
 
-    /// The request in an `nlz:login` link, for `address` to sign, and the path on its site the answer goes to. The
-    /// link names no address and no network: the wallet fills in its own, so a site cannot choose which key signs.
+    /// The request in an `nlz:login` or `nlz:action` link, and the path on its site the answer goes to. A link to sign
+    /// in names no address: `address` signs, the wallet's own choice. An action's names the account. Neither names a
+    /// network, the wallet's own standing in its text.
     #[must_use]
     pub fn asked(link: &str, address: &TAddr) -> Option<(Self, String)> {
-        let mut fields = link.strip_prefix("nlz:login?")?.split('&');
+        let (kind, fields) = link.strip_prefix("nlz:")?.split_once('?')?;
+        let mut fields = fields.split('&');
         let mut field = |name: &str| unescape(fields.next()?.strip_prefix(name)?.strip_prefix('=')?);
-        let version = field("v")?;
-        let request = Self {
-            site: field("site")?,
-            address: *address,
+        let action = kind == "action";
+        let (version, site) = (field("v")?, field("site")?);
+        let address = if action { t_parse(&field("address")?)? } else { *address };
+        let request = Self::read(action, site, address, &mut field)?;
+        let path = field(if action { "path" } else { "to" })?;
+        let sent = path.starts_with('/')
+            && path.len() <= PATH
+            && !path.contains("//")
+            && !path.contains("..")
+            && path.bytes().all(|c| c.is_ascii_alphanumeric() || b"/-_.".contains(&c));
+        let whole = (action || kind == "login") && version == "1" && fields.next().is_none();
+        // An action has one spelling, so what a site shows, keeps and is answered is one text.
+        let whole = whole && (!action || request.link(&path) == link);
+        (whole && sent && request.sound()).then_some((request, path))
+    }
+
+    /// The link a site shows, as a button or a QR code, for an answer sent to `path` on the site.
+    #[must_use]
+    pub fn link(&self, path: &str) -> String {
+        let site = escape(&self.site);
+        let (head, last) = match self.asks {
+            Asks::SignIn(_) => (format!("nlz:login?v=1&site={site}"), "to"),
+            Asks::Approve(_) => (format!("nlz:action?v=1&site={site}&address={}", t_text(&self.address)), "path"),
+        };
+        let link = self.lines().iter().fold(head, |link, (name, value)| link + &format!("&{name}={}", escape(value)));
+        format!("{link}&{last}={}", escape(path))
+    }
+
+    /// The request of `address` whose lines after it `field` gives, each if it is the next and has that name.
+    fn read(action: bool, site: String, address: TAddr, mut field: impl FnMut(&str) -> Option<String>) -> Option<Self> {
+        Some(Self {
+            site,
+            address,
             nonce: unhex(&field("nonce")?)?,
             issued: field("issued")?.parse().ok()?,
             expires: field("expires")?.parse().ok()?,
-            text: field("text")?,
-        };
-        let to = field("to")?;
-        let path = to.starts_with('/')
-            && to.len() <= PATH
-            && !to.contains("//")
-            && !to.contains("..")
-            && to.bytes().all(|c| c.is_ascii_alphanumeric() || b"/-_.".contains(&c));
-        (version == "1" && fields.next().is_none() && path && request.sound()).then_some((request, to))
+            asks: if action { Asks::Approve(Box::new(Action::read(field)?)) } else { Asks::SignIn(field("text")?) },
+        })
     }
 
-    /// The link a site shows, as a button or a QR code, for an answer sent to the path `to` on the site.
-    #[must_use]
-    pub fn link(&self, to: &str) -> String {
-        format!(
-            "nlz:login?v=1&site={}&nonce={}&issued={}&expires={}&text={}&to={}",
-            escape(&self.site),
-            hex(&self.nonce),
-            self.issued,
-            self.expires,
-            escape(&self.text),
-            escape(to)
-        )
+    /// The lines after the address, each its name and its value.
+    fn lines(&self) -> Vec<(&'static str, String)> {
+        let times = [("nonce", hex(&self.nonce)), ("issued", self.issued.to_string())];
+        let mut lines = [&times[..], &[("expires", self.expires.to_string())]].concat();
+        match &self.asks {
+            Asks::SignIn(text) => lines.push(("text", text.clone())),
+            Asks::Approve(action) => lines.extend(action.lines()),
+        }
+        lines
     }
 
-    /// Whether the request has begun and not ended at `now`, in seconds since 1970, on the clock of whoever asks:
-    /// a wallet before it signs, a site before it lets the address in.
+    /// Whether the request has begun and not ended at `now`, in seconds since 1970, on the clock of the site that
+    /// takes the answer.
     #[must_use]
     pub fn open(&self, now: u64) -> bool {
         self.issued <= now.saturating_add(SKEW) && now < self.expires
+    }
+
+    /// Whether a wallet may sign the request at `now` on its own clock: while it is open, and an action [`SKEW`] past
+    /// its end, or a clock two minutes fast would refuse them all. The site's clock decides.
+    #[must_use]
+    pub fn signs(&self, now: u64) -> bool {
+        let late = if matches!(self.asks, Asks::SignIn(_)) { 0 } else { SKEW };
+        self.issued <= now.saturating_add(SKEW) && now < self.expires.saturating_add(late)
     }
 
     /// What is signed: the hash of the text.
@@ -130,13 +166,18 @@ impl Request {
         hash(Tag::Login, &[self.text().as_bytes()])
     }
 
-    /// Whether the site and the text are of the forms allowed and the request ends within [`LASTS`] of its start.
+    /// Whether the site and the line for the person are of the forms allowed, and the request ends soon enough after it
+    /// begins. An action was checked as it was read.
     fn sound(&self) -> bool {
-        let text = (1..=TEXT).contains(&self.text.len())
-            && self.text.trim() == self.text
-            && self.text.bytes().all(|c| c.is_ascii_alphanumeric() || b" .,:!?'-".contains(&c));
-        let lasts = self.expires.checked_sub(self.issued).is_some_and(|lasts| (1..=LASTS).contains(&lasts));
-        site(&self.site) && text && lasts
+        let (asks, most) = match &self.asks {
+            Asks::Approve(_) => (true, ACTS),
+            Asks::SignIn(text) => {
+                let plain = |c: u8| c.is_ascii_alphanumeric() || b" .,:!?'-".contains(&c);
+                ((1..=TEXT).contains(&text.len()) && text.trim() == text && text.bytes().all(plain), LASTS)
+            }
+        };
+        let lasts = self.expires.checked_sub(self.issued).is_some_and(|lasts| (1..=most).contains(&lasts));
+        site(&self.site) && asks && lasts
     }
 }
 
@@ -154,11 +195,11 @@ pub struct Answer {
 }
 
 impl Answer {
-    /// The answer of `keys` to `request`, if the request names their address and is open at `now`, in seconds
+    /// The answer of `keys` to `request`, if the request names their address and may be signed at `now`, in seconds
     /// since 1970 on the wallet's clock. `randomness` must be fresh.
     #[must_use]
     pub fn sign(keys: &Spend, request: Request, now: u64, randomness: [u8; 32]) -> Option<Self> {
-        if request.address != keys::t_address(keys) || !request.open(now) {
+        if request.address != keys::t_address(keys) || !request.signs(now) {
             return None;
         }
         let (key, other) = (keys::public(keys).0, keys::t_other(keys));
@@ -167,7 +208,7 @@ impl Answer {
     }
 
     /// Whether the key is the address's, by both of its halves, and the signature is its over the request. Only an
-    /// address of one key signs in: one of several keys or under a lock is no hash of a key and what it keeps
+    /// address of one key signs: one of several keys or under a lock is no hash of a key and what it keeps
     /// back, so nothing here opens it. See [`Answer::answers`] for what a site checks beside.
     #[must_use]
     pub fn holds(&self) -> bool {
@@ -195,16 +236,15 @@ impl Answer {
     /// The answer in `text`, if it is in exactly the form [`Answer::text`] writes. It may not hold.
     #[must_use]
     pub fn parse(text: &str) -> Option<Self> {
-        let (request, rest) = text.split_at(text.match_indices('\n').nth(7)?.0 + 1);
-        let mut lines = rest.strip_suffix('\n')?.split('\n');
+        let mut lines = text.strip_suffix('\n')?.rsplitn(4, '\n');
         let mut field = |name: &str| lines.next()?.strip_prefix(name)?.strip_prefix(": ");
-        let answer = Self {
-            request: Request::parse(request)?,
-            key: unhex(field("key")?)?,
-            other: unhex::<T_ADDR>(field("other")?)?,
-            signature: unhex(field("signature")?)?,
-        };
-        lines.next().is_none().then_some(answer)
+        let (signature, other, key) = (field("signature")?, field("other")?, field("key")?);
+        Some(Self {
+            request: Request::parse(&format!("{}\n", lines.next()?))?,
+            key: unhex(key)?,
+            other: unhex::<T_ADDR>(other)?,
+            signature: unhex(signature)?,
+        })
     }
 }
 
@@ -287,7 +327,7 @@ mod tests {
             nonce: [9; 32],
             issued: 1_797_753_600,
             expires: 1_797_753_900,
-            text: "Sign in to Example".into(),
+            asks: Asks::SignIn("Sign in to Example".into()),
         }
     }
 
@@ -350,6 +390,7 @@ mod tests {
             ("https://play.example", "https://pl\u{430}y.example"),
             ("Sign in to Example", "Sign in \u{202e}to"),
             ("null0z testnet", "null0z mainnet"),
+            ("sign-in 1", "action 1"),
             ("nonce: 09", "nonce: 0A"),
             ("issued: 1", "issued: 01"),
             ("expires: 1797753900", "expires: 1797754201"),
@@ -390,9 +431,150 @@ mod tests {
         }
     }
 
+    /// Lines of an action, each its name and its value.
+    type Lines<'a> = &'a [(&'a str, &'a str)];
+
+    /// The request of an action of `kind`, if it is one: `on` names the thing or the token, `more` the rest.
+    fn of(kind: &str, on: Lines, more: Lines) -> Option<Request> {
+        Request::parse(&approve([5; T_ADDR], &[&[("action", kind)][..], on, more].concat()))
+    }
+
+    /// A request that an action be approved, of the lines given and 0 for the rest.
+    fn approve(address: TAddr, lines: Lines) -> String {
+        const NAMES: [&str; 16] = [
+            "action", "word", "what", "object", "with", "part", "token", "count", "offer", "to", "price", "nlz", "fee",
+            "deposit", "pays", "uses",
+        ];
+        assert!(lines.iter().all(|(name, _)| NAMES.contains(name)));
+        let value = |name: &str| lines.iter().rev().find(|(line, _)| *line == name).map_or("0", |(_, value)| value);
+        let head = asked(address).text().replace("sign-in", "action").replace("1797753900", "1797753720");
+        let head = head.split("text: ").next().unwrap().to_owned();
+        NAMES.iter().fold(head, |text, name| text + &format!("{name}: {}\n", value(name)))
+    }
+
+    #[test]
+    fn an_action_is_signed_for_its_own_account_and_is_no_sign_in() {
+        let keys = keys::transparent(&[7; 32], 0);
+        let account = keys::t_address(&keys);
+        let mend = [("action", "use"), ("word", "mend"), ("what", "boat"), ("object", "412"), ("count", "1")];
+        let mend = [&mend[..], &[("part", "sail"), ("uses", "20 old rope, 3 tar")]].concat();
+        let text = approve(account, &mend);
+        let request = Request::parse(&text).unwrap();
+        assert_eq!((request.text(), text.lines().count()), (text.clone(), 23));
+        let Asks::Approve(action) = &request.asks else { panic!("an action") };
+        assert_eq!((action.action, action.object, action.part.as_deref()), (Kind::Use, 412, Some("sail")));
+        assert_eq!(action.uses, [(20, "old rope".to_owned()), (3, "tar".to_owned())]);
+        assert!(!action.moves(), "nothing of it is on the chain");
+
+        let link = request.link("/nlz/action");
+        assert_eq!(Request::asked(&link, &[0; T_ADDR]), Some((request.clone(), "/nlz/action".into())), "its account");
+        let (site, now) = ("https://play.example", request.issued + 5);
+        let answer = Answer::sign(&keys, request.clone(), now, [1; 32]).unwrap();
+        assert_eq!(Answer::parse(&answer.text()), Some(answer.clone()), "an answer reads back");
+        assert!(answer.answers(site, &link, now));
+        for (one, other) in [("object=412", "object=%3412"), ("issued=1", "issued=+1"), ("expires=1", "expires=01")] {
+            let other = link.replace(one, other);
+            assert!(other != link && Request::asked(&other, &account).is_none(), "one spelling: {other}");
+        }
+        let dearer = link.replace("uses=20", "uses=21");
+        assert!(dearer != link && !answer.answers(site, &dearer, now), "what was signed and nothing else");
+        let another = link.replace(&t_text(&account), &t_text(&[6; T_ADDR]));
+        assert!(!answer.answers(site, &another, now), "another account's request");
+        assert!(!answer.answers(site, &asked(account).link("/nlz/action"), now), "no action signs in");
+        let into = |asks: &Asks| Request { asks: asks.clone(), ..request.clone() };
+        assert!(!Answer { request: into(&asked(account).asks), ..answer.clone() }.holds());
+
+        // Two minutes, and two more by the wallet's clock, never by the site's.
+        let end = request.expires;
+        assert!(request.signs(end + SKEW - 1) && !request.signs(end + SKEW) && !request.open(end));
+        assert!(!asked(account).signs(asked(account).expires), "a sign-in ends for both at once");
+        assert_eq!(Request::parse(&text.replace("1797753720", "1797753721")), None, "too long");
+    }
+
+    #[test]
+    fn an_action_has_the_lines_its_kind_needs_and_no_other() {
+        let (one, two) = (t_text(&[5; T_ADDR]), t_text(&[6; T_ADDR]));
+        let shell = format!("shell 0 {one}");
+        let priced = [("price", "50"), ("count", "10")];
+        let thing = [("what", "boat"), ("object", "412"), ("count", "1")];
+        let token = [("what", "token"), ("token", shell.as_str()), ("count", "10")];
+        let good: [(&str, Lines, Lines); 11] = [
+            ("use", &thing, &[("word", "mend"), ("with", "97"), ("nlz", "7"), ("fee", "3"), ("deposit", "4")]),
+            ("offer", &token, &priced),
+            ("offer", &thing, &[("price", "50"), ("to", &two), ("nlz", "4"), ("deposit", "4")]),
+            ("buy", &token, &[("price", "50"), ("offer", "88"), ("to", &two), ("nlz", "501"), ("fee", "1")]),
+            ("buy", &thing, &[("price", "50"), ("offer", "88"), ("to", &two), ("nlz", "50")]),
+            ("cancel", &token, &[("count", "0"), ("offer", "88")]),
+            ("give", &thing, &[("count", "3"), ("to", &two)]),
+            ("claim", &token, &[("uses", "12 loose shell")]),
+            ("mint", &thing, &[("nlz", "9"), ("deposit", "9")]),
+            ("return", &thing, &[]),
+            ("destroy", &thing, &[]),
+        ];
+        for (kind, on, more) in good {
+            assert!(of(kind, on, more).is_some(), "{kind} {more:?}");
+            // Without a line it needs, or with one that is not its own.
+            for bare in 0..more.len() {
+                let (name, _) = more[bare];
+                let optional = matches!(name, "with" | "nlz" | "fee" | "deposit")
+                    || [("offer", "to"), ("cancel", "count")].contains(&(kind, name));
+                let zeroed = [more, &[(name, "0")]].concat();
+                assert!(optional || of(kind, on, &zeroed).is_none(), "{kind} without {name}");
+            }
+            for (name, value) in [("word", "mend"), ("with", "97"), ("part", "sail"), ("pays", &format!("1 {shell}"))] {
+                let more = [more, &[(name, value)]].concat();
+                assert_eq!(of(kind, on, &more).is_some(), kind == "use", "{kind} with {name}");
+            }
+            if !matches!(kind, "offer" | "buy" | "cancel" | "claim") {
+                let more = [more, &[("count", "1")]].concat();
+                assert!(of(kind, &token, &more).is_none(), "{kind} of a token");
+            }
+        }
+        let bad: [(&str, Lines, Lines, &str); 16] = [
+            ("use", &thing, &[("word", "mend"), ("with", "412")], "a thing with itself"),
+            ("use", &thing, &[("word", "mend"), ("count", "2")], "one at a time"),
+            ("use", &thing, &[("word", "give")], "a word the wallet has a meaning for"),
+            ("use", &thing, &[("word", "Mend")], "no capitals"),
+            ("use", &thing, &[("word", "mend the old boat")], "too long"),
+            ("use", &thing, &[("word", "mend  it")], "two spaces"),
+            ("use", &thing, &[("word", "mend"), ("uses", "5 nlz")], "the coin is no word of a site's"),
+            ("use", &thing, &[("word", "mend"), ("uses", "5 rope, 6 rope")], "one cost twice"),
+            ("use", &thing, &[("word", "mend"), ("uses", "0 rope")], "a cost of nothing"),
+            ("use", &thing, &[("word", "mend"), ("uses", "1 a, 1 b, 1 c, 1 d, 1 e")], "too many costs"),
+            ("use", &thing, &[("word", "mend"), ("nlz", "5")], "coins that are for nothing"),
+            ("offer", &thing, &[("price", "18446744073709551615"), ("count", "2")], "more than there can be"),
+            ("offer", &thing, &[("price", "050")], "a zero in front"),
+            ("claim", &thing, &[("uses", "12 loose shell")], "only a token is claimed"),
+            ("buy", &thing, &[("price", "50"), ("offer", "8"), ("to", &two), ("nlz", "51")], "more than its price"),
+            ("sell", &thing, &[], "no such kind"),
+        ];
+        for (kind, on, more, why) in bad {
+            assert_eq!(of(kind, on, more), None, "{why}");
+        }
+        for bad in [format!("shell 2 {one}"), format!("shell  {one}"), format!("sh/ll 0 {one}"), "shell 0".into()] {
+            let on = [("what", "token"), ("token", bad.as_str()), ("count", "10")];
+            assert_eq!(of("offer", &on, &priced), None, "{bad}");
+        }
+        let both = [&token[..], &[("object", "412")]].concat();
+        assert_eq!(of("offer", &both, &priced), None, "a token has no number");
+        let claim = of("claim", &token, &[("uses", "12 loose shell")]).unwrap();
+        let Asks::Approve(claim) = claim.asks else { panic!("an action") };
+        assert_eq!((claim.token.as_ref().map(token_name), claim.moves()), (Some("shell".into()), true));
+    }
+
     #[test]
     fn no_bytes_make_reading_panic() {
-        let answer = format!("{}key: 00\nother: 00\nsignature: 00\n", asked([5; T_ADDR]).text());
+        let sign_in = asked([5; T_ADDR]).text();
+        let mend = [("action", "use"), ("word", "mend"), ("what", "boat"), ("object", "4"), ("count", "1")];
+        let action = approve([5; T_ADDR], &[&mend[..], &[("uses", "20 rope")]].concat());
+        assert!(Request::parse(&action).is_some());
+        for text in [sign_in, action] {
+            bend(&text);
+        }
+    }
+
+    fn bend(request: &str) {
+        let answer = format!("{request}key: 00\nother: 00\nsignature: 00\n");
         for at in 0..answer.len() {
             for with in ["", "\n", "%", "é", ": ", "\u{0}"] {
                 let mut bent = answer.clone().into_bytes();
@@ -400,6 +582,7 @@ mod tests {
                 let bent = String::from_utf8_lossy(&bent);
                 let _ = (Answer::parse(&bent), Request::parse(&bent), Request::asked(&bent, &[5; T_ADDR]));
                 let _ = Request::asked(&format!("nlz:login?{bent}"), &[5; T_ADDR]);
+                let _ = Request::asked(&format!("nlz:action?{bent}"), &[5; T_ADDR]);
             }
         }
     }

@@ -16,6 +16,7 @@ use state::Block;
 use std::collections::HashSet;
 use std::io::Error;
 use std::net::TcpStream;
+use std::sync::Arc;
 
 #[test]
 fn a_second_asking_shares_no_link_with_the_first_and_gives_no_relay_both_ends() {
@@ -1263,6 +1264,32 @@ fn the_treasurys_wallet_finds_its_share_and_shields_it() {
     assert_eq!(theirs.public.len(), next, "the two shielded, the coin that block vests, if one, in their place");
     // Shielded in common values, so no later spend shows the two coins' sum.
     assert_eq!(theirs.notes.iter().map(|(coin, _)| coin.note.value).sum::<u64>(), half(1) + half(2) - fee);
+}
+
+/// What comes to an address the wallet made for a site while its chain is read is found from the next block.
+#[test]
+fn a_coin_at_an_address_made_for_a_site_is_found_and_is_no_change() {
+    const THEIRS: Seed = [0x42; 32];
+    let (mut state, miner) = (state::State::default(), keys::address(&SEED, 0));
+    let (mut ours, mut theirs) = (Ledger::new(Viewer::new(&SEED, 1)), Ledger::new(Viewer::new(&THEIRS, 1)));
+    let mut add = |ours: &mut Ledger, theirs: &mut Ledger, txs| {
+        let next = block(&mut state, &miner, txs).encode();
+        assert!(
+            ours.add(Block::decode(&next).unwrap(), NOW, WORK) && theirs.add(Block::decode(&next).unwrap(), NOW, WORK)
+        );
+    };
+    (0..=money::MATURITY + 1).for_each(|_| add(&mut ours, &mut theirs, vec![]));
+    let (value, t_addr) = (3 * money::COIN, [8; keys::T_ADDR]);
+    let (coins, fee) = choose(&ours.notes, 0, value, 0, 1).unwrap();
+    let t_to = vec![TOutput { value, t_addr }];
+    let leave = Payment { coins: &coins, public: &[], to: &[], t_to, fee, swap: None, save: None, bond: None };
+    let (mut tx, _) = spend(&SEED, leave, ours.anchor(), ours.end.height, [2; 32]).unwrap();
+    tx.proof = vec![1];
+    let (site, id) = (SITES.start + 5, tx.id());
+    Arc::clone(&theirs.sites).lock().unwrap().push((site, t_addr));
+    add(&mut ours, &mut theirs, vec![tx]);
+    assert_eq!(theirs.public, [Public { tx: id, index: 0, address: site, value }]);
+    assert_eq!((theirs.payable(site), theirs.next(0)), (Some(t_addr), 0), "and it is no change of theirs");
 }
 
 #[test]

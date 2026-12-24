@@ -37,8 +37,10 @@ set CFLAGS=-ffile-prefix-map=%HOME_CARGO%=cargo
 set CXXFLAGS=%CFLAGS%
 set REMAP=--config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=%HOME_CARGO%=cargo']"
 cargo build --release --locked --offline --features %FEATURES% -p node -p wallet -p start --target-dir %TARGET% %REMAP% || exit /b 1
-set CFLAGS=%CFLAGS% -ffile-prefix-map=%SOURCE%=null0z
-set CXXFLAGS=%CFLAGS%
+rem The app's only C is AWS-LC's. Its build leaves its own source's path out, in the short form Windows has for it
+rem (CARGO~1): a name for that path given here would hold on one machine and not on another.
+set CFLAGS=
+set CXXFLAGS=
 rem The app's folder has no .cargo\config.toml, so the linker is told here, as this one tells it for the programs, to
 rem write no time into the program.
 set REMAP=--config "target.x86_64-pc-windows-gnu.rustflags=['--remap-path-prefix=%HOME_CARGO%=cargo', '--remap-path-prefix=%SOURCE%=null0z', '-Clink-arg=-Wl,--no-insert-timestamp']"

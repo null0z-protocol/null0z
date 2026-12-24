@@ -21,7 +21,7 @@ mod text;
 pub use backup::{lock, seed, unlock, words};
 pub use disclosure::{Disclosure, report};
 pub use fees::{at_most, choose, fee, fee_at, fullest, gather, parts, public_parts, shield_fee, shieldings, spread};
-pub use ledger::{AHEAD, BONDS, CHANGE, Ledger, Move, store, store_key, stored};
+pub use ledger::{AHEAD, BONDS, CHANGE, Ledger, Move, SITES, Sites, store, store_key, stored};
 #[cfg(feature = "ask-times")]
 pub use node::unix;
 pub use node::{Checkpoint, Keep, Node, UNDER, arrives, birthday, birthday_file, born_now, checkpoint, clock, hand};

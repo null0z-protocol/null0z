@@ -1,7 +1,8 @@
 //! What a site's server runs: it needs no keys and no chain.
 //!
 //! `login check <site> <link>` reads a wallet's answer to a request on standard input, to sign in or to approve an
-//! action, and prints the address that signed, or fails. `site` is the site's own name and `link` the link it showed,
+//! action, and prints the address that signed, or fails; of a sign-in also `marks:`, the four numbers to show beside
+//! the question whether the wallet is the person's, if the request was read from a screen. `site` is the site's own name and `link` the link it showed,
 //! which it finds in its own store by the nonce the answer names. The site takes the link out of its store before it
 //! does what was asked, so an answer counts once.
 //!
@@ -14,7 +15,7 @@
 //! `yes` or `no` on a line, then what the command prints. It ends where no more is asked, and at a length that is none.
 
 use keys::T_ADDR;
-use login::{Answer, Request};
+use login::{Answer, Asks, Request};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -88,13 +89,18 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs())
 }
 
-/// The line that names the address, if `text` is an answer to `link` at the time `now`.
+/// The line that names the address, and for a sign-in the one of its marks, if `text` is an answer to `link` at the time
+/// `now`.
 fn check(site: &str, link: &str, text: &str, now: u64) -> Result<String, &'static str> {
     let answer = Answer::parse(text).ok_or("not an answer")?;
     if !answer.answers(site, link, now) {
         return Err("no answer to this request: another's, ended, or not signed by its address");
     }
-    Ok(answer.request.text().split_inclusive('\n').skip(3).take(1).collect())
+    let address: String = answer.request.text().split_inclusive('\n').skip(3).take(1).collect();
+    Ok(match answer.request.asks {
+        Asks::SignIn(_) => format!("{address}marks: {}\n", answer.request.marks()),
+        Asks::Approve(_) => address,
+    })
 }
 
 /// The text on standard input, up to `MOST` bytes of it.
@@ -107,7 +113,6 @@ fn input() -> Result<String, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use login::Asks;
     use std::cell::Cell;
 
     const SITE: &str = "https://play.example";
@@ -146,7 +151,8 @@ mod tests {
     #[test]
     fn a_good_answer_is_good_after_each_bad_one() {
         let (request, good) = good();
-        let (link, yes) = (request.link("/in"), format!("yes\naddress: {}\n", tx::address::t_text(&request.address)));
+        let (address, marks) = (tx::address::t_text(&request.address), request.marks());
+        let (link, yes) = (request.link("/in"), format!("yes\naddress: {address}\nmarks: {marks}\n"));
         let read = format!("yes\n{}", Request { address: [0; T_ADDR], ..request.clone() }.text());
         let both = [sized(format!("read {link}").as_bytes()), sized(&good)].concat();
         assert_eq!(served(&both, || request.issued), (vec![read, yes.clone()], true));

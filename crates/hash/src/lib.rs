@@ -103,6 +103,8 @@ pub enum Tag {
     Returned,
     /// A site's request to sign in, as the key of a transparent address signs it.
     Login,
+    /// The four numbers a site and a wallet each show of an answer to a request read from a screen.
+    Marks,
     /// A relay's vote for a block after an earlier one, as its lasting key signs it.
     Vote,
     /// What a contract's code hashes: under a tag no rule of the chain uses.
@@ -369,6 +371,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Lock      => b"lock",
         Tag::Returned  => b"returned",
         Tag::Login     => b"login",
+        Tag::Marks     => b"marks",
         Tag::Vote      => b"vote",
         Tag::Contract  => b"contract",
     }

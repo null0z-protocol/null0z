@@ -382,11 +382,21 @@ site and what it asks, signs with an address made for that site alone, and the a
 signature of its own kind: it moves nothing and is good at no other site. The same words give the same address on every
 device, so the first sign-in to a site on a device has the wallet read the chain again for coins already paid there. A
 site checks an answer with `login check <site> <link>`, the answer on standard input, which prints the address
-(`crates/login`). A server with many to check keeps `login serve` open, which does the same, one after another.
+(`crates/login`).
+
+Anyone who sees a QR code can answer it first, with a wallet of their own. So before a site keeps an address that came
+by a code, it asks "Is this your wallet?" and shows the four numbers `login check` prints as `marks:`. The wallet shows
+its own four once it has answered. A link opened on the same device needs none.
+
+A page open on a phone gives the same request as `https://null0z.org/open#login?…`: what follows `nlz:`, after the `#`.
+Android hands that link to the wallet and to no other app. On a phone with no wallet it opens a page that says where to
+get one, and what follows the `#` is sent to no server. A QR code keeps the `nlz:` form.
 
 An `nlz:action` link asks the account to approve one action at the site, which the wallet tells in its own words before
 it signs: "Give boat 412 to tnlz1…". It is good for two minutes and once. No coin and no token leaves by the signature,
-and the wallet refuses an action that goes with a transaction.
+and the wallet refuses an action that goes with a transaction. `login check` checks these answers too, and
+`login read <link>` prints what a wallet reads in a link. A server with many to check keeps `login serve` open, which
+does both, one after another.
 
 ## Over Tor
 

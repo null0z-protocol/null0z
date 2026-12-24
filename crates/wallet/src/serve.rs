@@ -78,9 +78,10 @@
 //! - `login-ask {"link"}` → `{"site","text","ends","address","index","last"}`, locked or not: what a site's `nlz:login`
 //!   link asks, for the person to read, until when, in seconds since 1970, and the address used there last, when;
 //!   those three `null` at a site not signed in to, and while locked. `login {"link","passphrase"[,"address"]}` →
-//!   `{"to","answer","address","index","last"}`, locked or not: the answer signed, and where on the web to send it as
-//!   it is, which the app does. The address is the one used there last, at a new site one made for it alone, or with
-//!   `address` that one of the wallet's own, 0 to 3. `logins` → `{"logins":[{"site","address","index","last"}]}`, the
+//!   `{"to","answer","marks","address","index","last"}`, locked or not: the answer signed, where on the web to send it
+//!   as it is, which the app does, and the four numbers the site shows if it asks whether the wallet is the person's.
+//!   The address is the one used there last, at a new site one made for it alone, or with `address` that one of the
+//!   wallet's own, 0 to 3. `logins` → `{"logins":[{"site","address","index","last"}]}`, the
 //!   last used first.
 //! - `action-ask {"link"}` → `{"site","ends","address","says"}`, locked or not: who asks in a site's `nlz:action` link,
 //!   until when, of which address, and what signing it does, in the wallet's own words, a sentence each. `action
@@ -2011,6 +2012,7 @@ mod tests {
         assert_eq!(signed.get("to").text(), Some("https://play.example/nlz/login"));
         let answer = login::Answer::parse(signed.get("answer").text().unwrap()).unwrap();
         assert!(answer.answers(site, &there, wallet::clock()), "what the site checks");
+        assert_eq!(signed.get("marks").text(), Some(&*answer.request.marks()), "and what it shows");
         assert_eq!(wallet::t_text(&answer.request.address), whole(&signed));
         assert_eq!(answer.request.address, keys::t_address(&keys::transparent(&[7; 32], index(&signed))));
         assert!(wallet::SITES.contains(&index(&signed)));

@@ -27,6 +27,11 @@ pub const ACTS: u64 = 120;
 /// Furthest a request's start may lie ahead of the clock that reads it, in seconds: two clocks are never one.
 pub const SKEW: u64 = 120;
 
+/// How many times over the hash behind [`Request::marks`] is taken: some 20 ms for a site or a wallet, once an answer. An
+/// address costs next to nothing to vary beside one key, so at one hash each a few graphics cards would find one that
+/// gives any four numbers while a request lasts.
+const ROUNDS: u32 = 1 << 14;
+
 /// The first line of a request to sign in: the form's name and version.
 const SIGN_IN: &str = "null0z sign-in 1";
 /// The first line of a request to approve an action. It is part of what is signed, so neither passes for the other.
@@ -164,6 +169,19 @@ impl Request {
     #[must_use]
     pub fn digest(&self) -> Digest {
         hash(Tag::Login, &[self.text().as_bytes()])
+    }
+
+    /// Four numbers of three digits, drawn from the address and the site's number. Anyone who sees a request on a screen
+    /// can answer it first with a wallet of their own, so before the site keeps an address that came that way it shows
+    /// these and asks whether the wallet is the person's; the wallet shows them once it has answered. They are the same,
+    /// or another wallet answered. Numbers and never words, which would look like a wallet's backup.
+    #[must_use]
+    pub fn marks(&self) -> String {
+        let first = hash(Tag::Marks, &[&self.address, &self.nonce]);
+        let last = (1..ROUNDS).fold(first, |last, _| hash(Tag::Marks, &[&last]));
+        let drawn = last[..8].iter().fold(0, |drawn: u64, byte| drawn << 8 | u64::from(*byte));
+        let mark = |place: u32| drawn / 1000_u64.pow(place) % 1000;
+        format!("{:03} {:03} {:03} {:03}", mark(3), mark(2), mark(1), mark(0))
     }
 
     /// Whether the site and the line for the person are of the forms allowed, and the request ends soon enough after it
@@ -329,6 +347,15 @@ mod tests {
             expires: 1_797_753_900,
             asks: Asks::SignIn("Sign in to Example".into()),
         }
+    }
+
+    /// Each is from an implementation of its own (`PyCryptodome`'s `TupleHash256`).
+    #[test]
+    fn the_marks_are_of_the_address_and_the_request() {
+        let marks = |address, nonce| Request { nonce: [nonce; 32], ..asked([address; T_ADDR]) }.marks();
+        assert_eq!(marks(3, 9), "644 883 127 898");
+        assert_eq!(marks(4, 9), "640 735 111 188", "another address");
+        assert_eq!(marks(3, 8), "174 420 028 346", "another request");
     }
 
     #[test]

@@ -29,7 +29,7 @@ struct Account {
 }
 
 /// A sign-in made: the account, where on the web its answer goes, and the answer.
-struct Signed(Account, String, String);
+struct Signed(Account, String, login::Answer);
 
 /// `wallet login <link>` shows who asks and what; `wallet login <store> <link> <site> [address index]` signs, the site
 /// written out by the person, and prints the answer.
@@ -46,7 +46,7 @@ pub fn command(rest: &[&str]) -> io::Result<()> {
             let index = index.first().map(|index| watched(index)).transpose()?;
             let Signed(account, to, answer) = signed(&*seed()?, Path::new(store), link, index).map_err(said)?;
             eprintln!("signed as {}: the answer goes to {to}", wallet::t_text(&account.address));
-            print!("{answer}");
+            print!("{}", answer.text());
         }
         _ => return crate::usage(),
     }
@@ -96,11 +96,13 @@ pub fn asked(link: &str, key: Option<&Digest>, store: &Path) -> Answer {
     Ok(Zeroizing::new(format!(r#"{{"site":{site},"text":{text},"ends":{ends},{last}}}"#)))
 }
 
-/// What `login` answers: the sign-in made ([`signed`]).
+/// What `login` answers: the sign-in made ([`signed`]), with the numbers the site shows of it if it asks whether the
+/// wallet is the person's.
 pub fn login(seed: &Seed, store: &Path, link: &str, own: Option<u32>) -> Answer {
     let Signed(account, to, answer) = signed(seed, store, link, own)?;
-    let (to, answer, account) = (quote(&to), quote(&answer), account.json());
-    Ok(Zeroizing::new(format!(r#"{{"to":{to},"answer":{answer},{account}}}"#)))
+    let marks = answer.request.marks();
+    let (to, answer, account) = (quote(&to), quote(&answer.text()), account.json());
+    Ok(Zeroizing::new(format!(r#"{{"to":{to},"answer":{answer},"marks":"{marks}",{account}}}"#)))
 }
 
 /// What `action-ask` answers: who asks, of which address, and what its signature does, a sentence each.
@@ -265,7 +267,7 @@ fn signed(seed: &Seed, store: &Path, link: &str, own: Option<u32>) -> Result<Sig
         keep(&key, store, &accounts)
     })
     .map_err(|e| failed(&e))?;
-    Ok(Signed(account, to, answer.text()))
+    Ok(Signed(account, to, answer))
 }
 
 /// The index of the address made for `site`: from the words and the site's name, so it is the same on every device and

@@ -1,9 +1,9 @@
-//! The fold by one 256-entry subset-sum table per byte of a row: the reference.
+//! The fold by one 256-entry subset-sum table per byte of a row: the reference the kernels are tested against.
 
 use alloc::vec::Vec;
 
 use p3_binary_field::Poly320;
-use p3_binary_field::byteslice::{BLOCK, subset_sums};
+use p3_binary_field::byteslice::subset_sums;
 use p3_field::PrimeCharacteristicRing;
 
 /// One 256-entry subset-sum table per byte of a row.
@@ -27,17 +27,5 @@ impl Tables {
         row.iter()
             .zip(&self.tables)
             .fold(Poly320::ZERO, |acc, (&v, sums)| acc + sums[usize::from(v)])
-    }
-
-    /// Fold up to 64 rows.
-    #[inline]
-    pub(crate) fn fold_block<const CHUNKS: usize>(
-        &self,
-        rows: &[[u8; CHUNKS]],
-        out: &mut [Poly320; BLOCK],
-    ) {
-        for (o, row) in out.iter_mut().zip(rows) {
-            *o = self.fold_row(row);
-        }
     }
 }

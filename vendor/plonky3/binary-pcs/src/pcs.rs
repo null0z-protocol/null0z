@@ -833,7 +833,7 @@ mod tests {
     use crate::prover::BinaryPcsProverData;
     use crate::test_util::{
         LevelChallenger, LevelMmcs, MyChallenger, MyMmcs, challenger, level_challenger, level_mmcs,
-        mmcs, run_lifecycle,
+        lifecycle, mmcs, run_lifecycle, salted_mmcs,
     };
 
     type F = BinaryField128;
@@ -998,6 +998,17 @@ mod tests {
         let mut verifier_challenger = challenger();
         pcs.verify(&commitment, &proof, &mut verifier_challenger, protocol)
             .unwrap();
+    }
+
+    /// The folds read the codeword out of the tree. A salted tree that could do without it holds it here.
+    #[test]
+    fn a_commitment_in_a_salted_tree_is_opened() {
+        // As many rows as such a tree takes, and fewer.
+        for num_variables in [NUM_VARIABLES, 11] {
+            let (pcs, commitment, proof, protocol) = lifecycle(num_variables, salted_mmcs());
+            pcs.verify(&commitment, &proof, &mut challenger(), protocol)
+                .unwrap();
+        }
     }
 
     /// The workspace wire format is postcard, which is not self-describing; a proof type that

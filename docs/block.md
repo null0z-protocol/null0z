@@ -15,14 +15,16 @@ On the wire: the header, then the merge, the coinbase and each transaction, each
 | `time` | 8 | Seconds, as the miner claims |
 | `difficulty` | 8 | What it was mined at |
 | `tree` | 64 | The commitment tree's root after this block |
-| `txs` | 64 | A hash of the merge, the coinbase and every transaction; the merge and each proof as its hash |
+| `state` | 64 | The hash of the state the block is built on |
+| `last` | 64 | Zeros: the place of the newest final block, for when relays vote |
+| `txs` | 64 | A hash of the merge, the coinbase, the results and every transaction; the merge and each proof as its hash |
 | `nonce` | 8 | Varied by the miner |
-| `aux` | 2 + n | Reserved for merge mining; empty; not in the ID |
 | merge | 4 + n | Empty, or one proof in place of the shielded transactions' own |
 | coinbase | 4 + n | The reward |
+| results | 4 + n | What the calls to full contracts came to (`full-contracts.md`), empty where there are none; from `tx::FULL_FROM` on |
 | transactions | 4 + n each | In a merged block a shielded one carries 64 bytes where its proof was |
 
-The header has no new field. `txs` already stood for the proofs by their hashes; it now stands for the merge
+The merge has no field of its own in the header. `txs` already stood for the proofs by their hashes; it now stands for the merge
 the same way, so the ID commits to the merge, a block with a changed merge is another block, and a block is
 still its header's with the merge dropped to its hash.
 
@@ -39,20 +41,27 @@ Cheap before dear; the first rule broken refuses the block and changes nothing.
    off, a block that carries a merge is refused before anything of the merge is read, and its payments carry
    their own proofs. The merge's rules below wait for it.
 1. **Before it is stored** (`Forks::take`): the parent is known; height, difficulty and time are what the
-   parent's chain requires; the proof of work meets the difficulty (one RandomX hash); at most 148,000,000
-   bytes (20,000,000 without the proofs and 128,000,000 of proofs, each limit checked in step 2's rules); it has what proves it (every proof, not their hashes; a merge in their place once `state::MERGES` is on).
-2. `version`, `height`, `prev`, `time`, `difficulty`, the work again.
+   parent's chain requires; the proof of work meets the difficulty (one RandomX hash); at most 60,000,000
+   bytes (20,000,000 without the proofs and 40,000,000 of proofs, each limit checked in step 2's rules); it has what proves it (every proof, not their hashes; a merge in their place once `state::MERGES` is on).
+2. `version`, `last`, `height`, `prev`, `time`, `difficulty`, the work again, then `state`.
 3. Size. `txs` is the hash of what the block holds. Transparent bytes within their share.
 4. Each transaction in order: in a merged block a shielded one carries no proof of its own; its nullifiers
-   are unspent; `not_before` has come; each transparent input is unspent and signed; its anchor is recent;
-   **in a block without a merge, its proof**; then nothing is spent twice in the block, and the shielded pool
-   does not go below zero.
+   are unspent; `not_before` has come; each transparent input is unspent; what its coins carry and its sums are
+   as the rules ask; its anchor is recent; its bond is as the rules ask; then what costs: its signatures, the
+   code of the contracts it calls and, **in a block without a merge, its proof**; then nothing is spent twice
+   in the block, and the shielded pool does not go below zero. What the calls to full contracts may take together
+   is within a block's steps.
 5. The fees and the coinbase add up.
 6. `tree` is the root after the block's commitments.
 7. **In a merged block, the merge**, asked once of all the shielded transactions in their order with what
-   each one's transparent inputs bring. It is last because it is the dearest: about 1 s.
+   each one's transparent inputs bring. It is this late because it is dear: about 1 s.
+8. The calls to full contracts are done, one after another, and come to what the block says. This comes last because
+   nothing else is left to refuse the block for: up to 5 s for a full one.
 
 ## What a merge covers
+
+A block that carries a merge is refused while `state::MERGES` is off, and each payment carries its own proof. This and the
+sections after it are the rules of a merge for when it is on; until then no node makes, sends or takes one.
 
 - The block's shielded transactions that carry 64 bytes where their proof was, in the block's order. A
   transaction that keeps its proof is checked by it, in the same block.
@@ -76,8 +85,8 @@ block: `txs` is what it was with no merge, and a node takes either form (`State:
 holds with the merge, or without it). So a node that keeps old blocks can merge them at leisure and delete
 the proofs.
 
-- **How to run it:** `node <dir> <address> --archive --merge ...`. `--archive` keeps every block for good;
-  with `--merge` a thread takes the oldest block that has payments to merge, merges them without holding
+- **By `node <dir> <address> --archive --merge ...`**, where `--merge` does nothing while `state::MERGES` is off.
+  `--archive` keeps every block for good; with `--merge` a thread takes the oldest block that has payments to merge, merges them without holding
   the chain, keeps the merge and deletes the proofs' files that merges have made needless
   (`Node::merge_old`, `Forks::unmerged`, `Forks::merged`, `Forks::shed`). A mining node merges what waits
   for the next block first.
@@ -91,7 +100,7 @@ the proofs.
 
 Whoever makes the block, before mining it: the header commits to it.
 
-**Built: a miner that merges on its own PC** (`node --merge --mine ...`). A thread of the node takes the
+**A miner that merges on its own PC** (`node --merge --mine ...`). A thread of the node takes the
 waiting payments that pay most, up to 8 of them, and merges them
 (`Node::merge`, `proof::merge::merged`). When the miner next makes a block it carries the merge if every
 payment of it still waits: those first, without their proofs, then whatever else fits with its own proof.
@@ -125,8 +134,7 @@ A merge is a tree, so its pieces can be made on different machines and the miner
 
 - Many machines merging for one miner over real lines (the link is ready for it: run on one PC
   2026-12-11, three jobs and a merge of two payments mined), and any market in which others make merges for a miner.
-- A node test with two real payments merged and mined: the merge is tested real in `crates/proof` and the
-  node's part with a stand-in merge.
+- A node test with two real payments merged and mined: the node's part is tested with a stand-in merge.
 - One tree for payments of every shape: each shape present costs its own top proof of about 490 kB.
 - A merged block is fetched whole; the saving of sending a proof once does not apply to its merge.
 - `Forks::forged` (tracing forged payments after a verifier is mended) passes over merged blocks.

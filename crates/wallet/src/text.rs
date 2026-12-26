@@ -81,19 +81,29 @@ pub(crate) fn unhex(hex: &str, count: usize) -> Option<Vec<u8>> {
 
 /// `kind`, then `bytes` and their checksum in hex.
 pub(crate) fn coded(kind: char, bytes: &[u8]) -> String {
-    let check = checksum(bytes);
+    coded_for(kind, tx::NETWORK, bytes)
+}
+
+/// [`coded`], its checksum of `network`'s: none for what every network's wallet must read, such as sealed words.
+pub(crate) fn coded_for(kind: char, network: &[u8], bytes: &[u8]) -> String {
+    let check = checksum(network, bytes);
     let hex = bytes.iter().chain(&check).map(|byte| format!("{byte:02x}"));
     std::iter::once(kind.to_string()).chain(hex).collect()
 }
 
 /// The `len` bytes [`coded`] wrote after `kind`, if the checksum holds.
 pub(crate) fn decoded(kind: char, len: usize, text: &str) -> Option<Vec<u8>> {
-    let mut bytes = unhex(text.strip_prefix(kind)?, len + 4)?;
-    let check = bytes.split_off(len);
-    (check == checksum(&bytes)).then_some(bytes)
+    decoded_for(kind, tx::NETWORK, len, text)
 }
 
-pub(crate) fn checksum(bytes: &[u8]) -> [u8; 4] {
-    let digest = hash(Tag::Check, &[tx::NETWORK, bytes]);
+/// The `len` bytes [`coded_for`] wrote after `kind` for `network`, if the checksum holds.
+pub(crate) fn decoded_for(kind: char, network: &[u8], len: usize, text: &str) -> Option<Vec<u8>> {
+    let mut bytes = unhex(text.strip_prefix(kind)?, len + 4)?;
+    let check = bytes.split_off(len);
+    (check == checksum(network, &bytes)).then_some(bytes)
+}
+
+pub(crate) fn checksum(network: &[u8], bytes: &[u8]) -> [u8; 4] {
+    let digest = hash(Tag::Check, &[network, bytes]);
     [digest[0], digest[1], digest[2], digest[3]]
 }

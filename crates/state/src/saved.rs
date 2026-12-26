@@ -4,13 +4,15 @@
 //! that the state is one a chain could reach. Every list is its length as a `u64`, then its items. The relays' registry
 //! comes last, then the wrongs proved.
 
-use super::{Maturing, State, Undo, Window};
+use super::full::{Back, Fulls};
+use super::{Inside, Maturing, Place, State, Undo, Window};
+use calls::wire::Wire;
 use coinbase::bonds::{Held, Return, read, written};
 use coinbase::{Checks, Registry};
-use hash::Digest;
+use hash::{Digest, Tag};
 use keys::TAddr;
-use std::collections::{HashMap, VecDeque};
-use tree::Tree;
+use std::collections::HashMap;
+use tree::{Set, Tree};
 use tx::{Asset, Entry, Token, take};
 
 /// A transparent output and the value and `t_addr` it holds.
@@ -24,21 +26,31 @@ impl State {
         list(&mut b, self.pools.iter().copied(), number_put);
         window(&mut b, self.window);
         list(&mut b, &self.trees, tree);
+        tree(&mut b, &self.blocks);
         b.extend(self.genesis.to_le_bytes());
         b.extend([self.anchor.0.to_le_bytes(), self.anchor.1.to_le_bytes()].concat());
         list(&mut b, &self.anchors, roots);
-        list(&mut b, &self.spent, digest);
+        list(&mut b, self.spent.places(), digest);
         list(&mut b, &self.maturing, matured);
         list(&mut b, &self.history, pair);
         list(&mut b, &self.unspent, coin);
         b.extend(self.relays.encode());
         list(&mut b, &self.wronged, wronged);
         // A state that carries nothing is the bytes it was before outputs carried anything.
-        if !self.carried.is_empty() || !self.supply.is_empty() || !self.seen.is_empty() {
+        let none = self.carried.is_empty() && self.supply.is_empty() && self.seen.is_empty() && self.inside.is_empty();
+        // What a header's `last` named stands last, after both parts before it, so a state that names none is the
+        // bytes it was.
+        let full = !self.full.is_empty() || self.last.is_some();
+        if !none || full {
             list(&mut b, &self.carried, asset);
             list(&mut b, &self.supply, supply);
             list(&mut b, &self.seen, digest);
+            list(&mut b, &self.inside, inside);
         }
+        if full {
+            self.full.put(&mut b);
+        }
+        b.extend(self.last.into_iter().flat_map(u64::to_le_bytes));
         b
     }
 
@@ -52,23 +64,36 @@ impl State {
             pools: listed(b, number)?,
             window: read_window(b)?,
             trees: listed(b, read_tree)?,
+            blocks: read_tree(b)?,
             genesis: number(b)?,
             anchor: (number(b)?, number(b)?),
             anchors: listed(b, read_roots)?,
-            spent: listed(b, read_digest)?,
+            spent: Set::of(Tag::SetSpent, listed::<_, Vec<_>>(b, read_digest)?.into_iter().map(|nf| (nf, []))),
             maturing: listed(b, read_matured)?,
             history: listed(b, read_pair)?,
-            seen: VecDeque::new(),
+            seen: Vec::new(),
+            last: None,
             unspent: listed(b, read_coin)?,
             carried: HashMap::new(),
             supply: HashMap::new(),
+            inside: HashMap::new(),
+            full: Fulls::default(),
             relays: Registry::decode(b)?,
             wronged: listed(b, read_wronged)?,
+            entries: Set::of(Tag::SetEntries, []),
+            bonds: Set::of(Tag::SetBonds, []),
         };
         if !b.is_empty() {
             (state.carried, state.supply) = (listed(b, read_asset)?, listed(b, read_supply)?);
-            state.seen = listed(b, read_digest)?;
+            (state.seen, state.inside) = (listed(b, read_digest)?, listed(b, read_inside)?);
         }
+        if !b.is_empty() {
+            state.full = Fulls::get(b)?;
+        }
+        if !b.is_empty() {
+            state.last = Some(number(b)?);
+        }
+        state.gather();
         b.is_empty().then_some(state)
     }
 }
@@ -81,6 +106,7 @@ impl Undo {
         list(&mut b, self.pools.iter().copied(), number_put);
         window(&mut b, self.window);
         list(&mut b, &self.trees, changed);
+        tree(&mut b, &self.blocks);
         list(&mut b, &self.anchor, roots);
         list(&mut b, &self.past, pair);
         list(&mut b, &self.matured, matured);
@@ -93,11 +119,16 @@ impl Undo {
         b.extend(self.bond.to_le_bytes());
         b.extend(self.checks.encode());
         list(&mut b, &self.wronged, wronged);
-        if !self.carried.is_empty() || !self.supply.is_empty() || self.unseen.is_some() {
+        let calls = !(self.full.0.is_empty() && self.full.1.is_empty()) || self.last.is_some();
+        if calls || !(self.carried.is_empty() && self.supply.is_empty() && self.inside.is_empty()) {
             list(&mut b, self.carried.iter().map(|(at, asset)| (at, asset)), asset);
             list(&mut b, self.supply.iter().map(|(token, amount)| (token, amount)), supply);
-            list(&mut b, &self.unseen, digest);
+            list(&mut b, self.inside.iter().map(|(at, held)| (at, held)), inside);
         }
+        if calls {
+            self.full.put(&mut b);
+        }
+        b.extend(self.last.into_iter().flat_map(u64::to_le_bytes));
         b
     }
 
@@ -110,31 +141,44 @@ impl Undo {
             pools: listed(b, number)?,
             window: read_window(b)?,
             trees: listed(b, read_changed)?,
+            blocks: read_tree(b)?,
             anchor: maybe(b, read_roots)?.pop(),
             past: maybe(b, read_pair)?.pop(),
-            unseen: None,
             matured: maybe(b, read_matured)?.pop(),
             spent: listed(b, read_digest)?,
             t_spent: listed(b, read_coin)?,
             t_made: listed(b, read_point)?,
             carried: Vec::new(),
             supply: Vec::new(),
+            inside: Vec::new(),
+            full: Back::default(),
             bonds: listed(b, read_bond)?,
             returned: listed(b, Return::decode)?,
             relay_pool: number(b)?,
             bond: number(b)?,
             checks: Checks::decode(b)?,
             wronged: listed(b, read_wronged)?,
+            last: None,
         };
         if !b.is_empty() {
             (undo.carried, undo.supply) = (listed(b, read_asset)?, listed(b, read_supply)?);
-            undo.unseen = maybe(b, read_digest)?.pop();
+            undo.inside = listed(b, read_inside)?;
+        }
+        if !b.is_empty() {
+            undo.full = Back::get(b)?;
+        }
+        if !b.is_empty() {
+            undo.last = Some(number(b)?);
         }
         b.is_empty().then_some(undo)
     }
 }
 
-fn list<T>(b: &mut Vec<u8>, items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>, put: fn(&mut Vec<u8>, T)) {
+pub(super) fn list<T>(
+    b: &mut Vec<u8>,
+    items: impl IntoIterator<Item = T, IntoIter: ExactSizeIterator>,
+    put: fn(&mut Vec<u8>, T),
+) {
     let items = items.into_iter();
     b.extend((items.len() as u64).to_le_bytes());
     items.for_each(|item| put(b, item));
@@ -149,15 +193,15 @@ fn maybe<T>(b: &mut &[u8], read: fn(&mut &[u8]) -> Option<T>) -> Option<Vec<T>> 
     listed(b, read).filter(|all: &Vec<T>| all.len() <= 1)
 }
 
-fn digest(b: &mut Vec<u8>, d: &Digest) {
+pub(super) fn digest(b: &mut Vec<u8>, d: &Digest) {
     b.extend(d);
 }
 
-fn number_put(b: &mut Vec<u8>, n: u64) {
+pub(super) fn number_put(b: &mut Vec<u8>, n: u64) {
     b.extend(n.to_le_bytes());
 }
 
-fn window(b: &mut Vec<u8>, window: Window) {
+pub(super) fn window(b: &mut Vec<u8>, window: Window) {
     b.extend([window.start, window.minted, window.left].map(u64::to_le_bytes).as_flattened());
 }
 
@@ -165,7 +209,7 @@ fn read_window(b: &mut &[u8]) -> Option<Window> {
     Some(Window { start: number(b)?, minted: number(b)?, left: number(b)? })
 }
 
-fn tree(b: &mut Vec<u8>, tree: &Tree) {
+pub(super) fn tree(b: &mut Vec<u8>, tree: &Tree) {
     b.extend(tree.encode());
 }
 
@@ -174,7 +218,7 @@ fn read_tree(b: &mut &[u8]) -> Option<Tree> {
 }
 
 /// A pool and its root.
-fn roots(b: &mut Vec<u8>, roots: &Vec<(u32, Digest)>) {
+pub(super) fn roots(b: &mut Vec<u8>, roots: &Vec<(u32, Digest)>) {
     list(b, roots, |b, (pool, root)| b.extend([&pool.to_le_bytes()[..], root].concat()));
 }
 
@@ -196,7 +240,7 @@ fn pair(b: &mut Vec<u8>, (x, y): &(u64, u64)) {
     b.extend([x.to_le_bytes(), y.to_le_bytes()].concat());
 }
 
-fn matured(b: &mut Vec<u8>, due: &Maturing) {
+pub(super) fn matured(b: &mut Vec<u8>, due: &Maturing) {
     b.extend([due.at, due.value].map(u64::to_le_bytes).as_flattened());
     list(b, &due.notes, digest);
     list(b, due.coins.iter().map(|(at, coin)| (at, coin)), coin);
@@ -262,11 +306,23 @@ fn read_asset(b: &mut &[u8]) -> Option<((Digest, u32), Asset)> {
 
 /// A token and how much of it there is.
 fn supply(b: &mut Vec<u8>, (token, amount): (&Token, &u128)) {
-    b.extend([&token.issuer[..], &token.name, &[token.marks], &amount.to_le_bytes()].concat());
+    b.extend([&token.issuer[..], &token.name, &[token.marks, token.places], &amount.to_le_bytes()].concat());
 }
 
 fn read_supply(b: &mut &[u8]) -> Option<(Token, u128)> {
-    Some((Token { issuer: *take(b)?, name: *take(b)?, marks: take::<1>(b)?[0] }, u128::from_le_bytes(*take(b)?)))
+    let (issuer, name, [marks, places]) = (*take(b)?, *take(b)?, *take(b)?);
+    Some((Token { issuer, name, marks, places }, u128::from_le_bytes(*take(b)?)))
+}
+
+/// A pool, how much it holds of a thing, and the thing.
+fn inside(b: &mut Vec<u8>, ((pool, _), (amount, form)): (&Place, &Inside)) {
+    b.extend([&pool.to_le_bytes()[..], &amount.to_le_bytes(), &form.encode()].concat());
+}
+
+fn read_inside(b: &mut &[u8]) -> Option<(Place, Inside)> {
+    let (pool, amount) = (u32::from_le_bytes(*take(b)?), u128::from_le_bytes(*take(b)?));
+    let form = Asset::decode(b)?;
+    Some(((pool, form.id()), (amount, form)))
 }
 
 fn read_coin(b: &mut &[u8]) -> Option<Coin> {

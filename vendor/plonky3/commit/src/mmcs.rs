@@ -2,12 +2,12 @@ use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Debug;
 
-use p3_matrix::dense::RowMajorMatrix;
+use p3_matrix::dense::{RowMajorMatrix, RowMajorMatrixView};
 use p3_matrix::{Dimensions, Matrix};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use crate::RowSink;
+use crate::{EncodeCoset, RowSink};
 
 /// Digest payload bounds for a commitment to one power-of-two-height matrix.
 ///
@@ -103,6 +103,20 @@ pub trait Mmcs<T: Send + Sync + Clone>: Clone {
     /// A tuple `(commitment, prover_data)` as in [`Self::commit`].
     fn commit_matrix<M: Matrix<T>>(&self, input: M) -> (Self::Commitment, Self::ProverData<M>) {
         self.commit(vec![input])
+    }
+
+    /// Commit to the codeword of `message`, the `2^log_cosets` cosets that `encode` makes of it, as
+    /// [`Self::commit_matrix`] does, holding a copy of the message in the codeword's place. `None`, the default, if
+    /// the scheme does not: then the codeword is to be made.
+    ///
+    /// Such data has no matrix for [`Self::get_matrices`].
+    fn commit_cosets<M: Matrix<T>>(
+        &self,
+        _message: RowMajorMatrixView<'_, T>,
+        _encode: EncodeCoset<T>,
+        _log_cosets: usize,
+    ) -> Option<(Self::Commitment, Self::ProverData<M>)> {
+        None
     }
 
     /// Overwrite with zeros the committed matrices `prover_data` holds, and whatever hides them: a prover's
@@ -246,6 +260,8 @@ pub trait Mmcs<T: Send + Sync + Clone>: Clone {
     ///
     /// - `values[q][m]` — the opened row of matrix `m` at `indices[q]`.
     /// - One [`Self::MultiProof`] authenticating all rows together.
+    ///
+    /// Nothing for any index, if data of [`Self::commit_cosets`] no longer makes what was committed to.
     fn open_multi_batch<M: Matrix<T>>(
         &self,
         indices: &[usize],
@@ -298,6 +314,15 @@ impl<T: Send + Sync + Clone, M: Mmcs<T>> Mmcs<T> for &M {
         inputs: Vec<Mat>,
     ) -> (Self::Commitment, Self::ProverData<Mat>) {
         (**self).commit(inputs)
+    }
+
+    fn commit_cosets<Mat: Matrix<T>>(
+        &self,
+        message: RowMajorMatrixView<'_, T>,
+        encode: EncodeCoset<T>,
+        log_cosets: usize,
+    ) -> Option<(Self::Commitment, Self::ProverData<Mat>)> {
+        (**self).commit_cosets(message, encode, log_cosets)
     }
 
     fn wipe<Mat: Matrix<T>>(&self, prover_data: &mut Self::ProverData<Mat>) {

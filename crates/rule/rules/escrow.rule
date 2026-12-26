@@ -1,0 +1,16 @@
+# A sum or a thing held between a buyer and a seller, with a judge beside them. The buyer puts it in.
+# The seller may take it once the buyer or the judge has said so. The buyer may take it back once the seller or the
+# judge has said so. Each shows who they are by the secret their name is made of.
+
+state buyer:4 seller:4 judge:4 for_seller for_buyer
+
+need taken = 1 and taken2 = 0 and goes_on2 = 0
+
+need (before.for_seller = 1 and secret = before.seller)
+  or (before.for_buyer = 1 and secret = before.buyer)
+  or (goes_on = 1 and out1.value = in.value and out1.amount = in.amount
+    and before.for_seller = 0 and before.for_buyer = 0 and after.for_seller + after.for_buyer = 1
+    and after.buyer = before.buyer and after.seller = before.seller and after.judge = before.judge
+    and (secret = before.judge
+      or (after.for_seller = 1 and secret = before.buyer)
+      or (after.for_buyer = 1 and secret = before.seller)))

@@ -13,6 +13,10 @@ use p3_maybe_rayon::prelude::*;
 /// Every row is handed over exactly once, in blocks of whole rows.
 pub type RowSink<'a, T> = dyn Fn(usize, &[T]) + Sync + 'a;
 
+/// Makes one coset of a codeword, as many rows as its message has, in the message's place: the codeword's cosets
+/// in order of their numbers are the codeword, at any rate.
+pub type EncodeCoset<F> = fn(RowMajorMatrix<F>, usize) -> RowMajorMatrix<F>;
+
 /// Bytes of one block of rows handed to a sink.
 const ROW_BLOCK_BYTES: usize = 256 * 1024;
 
@@ -159,6 +163,11 @@ pub trait Encoder<F: Field> {
         let codeword = self.encode_batch_borrowed(message, log_inv_rate);
         hand_over_rows(&codeword.values, codeword.width, 0, sink);
         codeword
+    }
+
+    /// How to make a coset of a codeword alone, if this encoder can.
+    fn encode_coset(&self) -> Option<EncodeCoset<F>> {
+        None
     }
 }
 

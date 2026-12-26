@@ -12,6 +12,7 @@ workspace = true
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 note = { version = "0.1.0", path = "../note" }
+rule = { version = "0.1.0", path = "../rule" }
 tree = { version = "0.1.0", path = "../tree" }
 tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes the witness's secrets when dropped

@@ -95,6 +95,8 @@ bitflags! {
         const FLAG_ARGON2_AVX2  = 0b0100_0000;
         /// Optimize Argon2 for CPUs without the AVX2 or SSSE3 instruction sets.
         const FLAG_ARGON2       = 0b0110_0000;
+        /// RandomX version 2 (RandomX 2.0.0 and later)
+        const FLAG_V2           = 0b1000_0000;
     }
 }
 
@@ -140,6 +142,14 @@ pub enum RandomXError {
 struct RandomXCacheInner {
     cache_ptr: *mut randomx_cache,
 }
+
+// Changed in the coin's copy (owner's decision 2026-12-25): a cache may be shared between threads, one VM each, so N
+// threads in light mode hold one 256 MB cache and not N. Sound because a cache is written once, by
+// `randomx_init_cache` in `RandomXCache::new`, before that returns it: a new key is a new cache, and making a VM and
+// hashing only read one. Every VM keeps an `Arc` of its cache and is destroyed before it lets go, and release is a
+// plain free that may run on any thread. A version that can fill a cache again must not have these lines.
+unsafe impl Send for RandomXCacheInner {}
+unsafe impl Sync for RandomXCacheInner {}
 
 impl Drop for RandomXCacheInner {
     /// De-allocates memory for the `cache` object
@@ -426,6 +436,11 @@ impl RandomXVM {
                     .map(|data| data.inner.dataset_ptr)
                     .unwrap_or_else(ptr::null_mut);
                 let vm = unsafe { randomx_create_vm(flags.bits, cache_ptr, dataset_ptr) };
+                // Changed in the coin's copy (2026-12-25): null when the VM's memory cannot be had, which the first
+                // hash would follow.
+                if vm.is_null() {
+                    return Err(RandomXError::CreationError("Could not allocate VM".to_string()));
+                }
                 Ok(RandomXVM {
                     vm,
                     flags,

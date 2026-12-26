@@ -1,24 +1,36 @@
 //! What a site's server runs: it needs no keys and no chain.
 //!
 //! `login check <site> <link>` reads a wallet's answer to a request on standard input, to sign in or to approve an
-//! action, and prints the address that signed, or fails; of a sign-in also `marks:`, the four numbers to show beside
-//! the question whether the wallet is the person's, if the request was read from a screen. `site` is the site's own name and `link` the link it showed,
+//! action, and prints the address that signed, or fails. `site` is the site's own name and `link` the link it showed,
 //! which it finds in its own store by the nonce the answer names. The site takes the link out of its store before it
 //! does what was asked, so an answer counts once.
 //!
 //! `login read <link>` prints the request a wallet reads in a link, or fails: for a site to try a link before it shows
 //! it. A link to sign in names no address, so one of zeros stands in its place.
 //!
-//! `login serve` does `check` and `read` one after another for a server that keeps it open, so that an answer starts no
-//! program. What it is asked and what it answers are each a length in digits, a line feed and that many bytes, 64 kB at
-//! most. It is asked `read <link>`, or `check <site> <link>` with the wallet's answer from the next line on, and answers
-//! `yes` or `no` on a line, then what the command prints. It ends where no more is asked, and at a length that is none.
+//! `login draft` reads on standard input the transaction that goes with an action, as a wallet will, and prints its ID,
+//! which the action's link names. `login draft <link> <height> <coin>...` compares the two as a wallet does before it
+//! signs, for a block at `height`, and prints what the person is shown. Each coin of the account's that it spends is
+//! given as the chain has it: `<transaction>:<output>:<amount>`, and `:<what it carries>`, in hex.
+//!
+//! `login call <site> <link>` reads on standard input what a wallet sent that was asked for a call to a full contract, and
+//! prints the address that calls and the transaction's ID, or fails: the answer is good and the transaction makes the call
+//! the link asks for and does nothing else. The site answers the wallet `taken` and the transaction in hex, or the call
+//! never goes: what `back` names, or where the site pays the fee what `wallet call-pay` prints.
+//!
+//! `login serve` does `check`, `call` and `read` one after another for a server that keeps it open, so that an answer
+//! starts no program. What it is asked and what it answers are each a length in digits, a line feed and that many bytes,
+//! 64 kB at most. It is asked `read <link>`, or `check <site> <link>` or `call <site> <link>` with what the wallet sent
+//! from the next line on, and answers `yes` or `no` on a line, then what the command prints. It ends where no more is
+//! asked, and at a length that is none.
 
+use hash::Digest;
 use keys::T_ADDR;
-use login::{Answer, Asks, Request};
+use login::{Answer, DRAFTED, Draft, Held, Request, bytes, hex};
 use std::io::{self, BufRead, ErrorKind, Read, Write};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
+use tx::Asset;
 
 /// More than an answer's text takes, about 15 kB.
 const MOST: usize = 1 << 16;
@@ -26,12 +38,16 @@ const MOST: usize = 1 << 16;
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let said = match &args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
-        ["check", site, link] => input().and_then(|text| check(site, link, &text, now())),
+        ["check", site, link] => input(MOST).and_then(|text| check(site, link, &text, now())),
+        ["call", site, link] => input(MOST).and_then(|text| call(site, link, &text, now())),
         ["read", link] => read(link),
         ["serve"] => serve(io::stdin().lock(), io::stdout().lock(), now)
             .map(|()| String::new())
             .map_err(|_| "what it is asked has no length of 64 kB at most, or not that many bytes"),
-        _ => Err("usage: login check <site> <link>, the answer on standard input | login read <link> | login serve"),
+        ["draft"] => draft().map(|draft| format!("{}\n", hex(&draft.tx.id()))),
+        ["draft", link, height, coins @ ..] => compared(link, height, coins),
+        _ => Err("usage: login check|call <site> <link>, the answer on standard input | login read <link>\n       \
+             login draft [<link> <height> <coin>...], the draft on standard input | login serve"),
     };
     match said {
         Ok(text) => {
@@ -52,8 +68,9 @@ fn serve(mut asked: impl BufRead, mut said: impl Write, clock: impl Fn() -> u64)
             let (asks, answer) = whole.split_once('\n').unwrap_or((whole, ""));
             match asks.split(' ').collect::<Vec<_>>()[..] {
                 ["check", site, link] => check(site, link, answer, clock()),
+                ["call", site, link] => call(site, link, answer, clock()),
                 ["read", link] => read(link),
-                _ => Err("neither check nor read"),
+                _ => Err("neither check, call nor read"),
             }
         });
         let text = text.map_or_else(|why| format!("no\n{why}"), |text| format!("yes\n{text}"));
@@ -89,30 +106,62 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |now| now.as_secs())
 }
 
-/// The line that names the address, and for a sign-in the one of its marks, if `text` is an answer to `link` at the time
-/// `now`.
+/// The line that names the address, if `text` is an answer to `link` at the time `now`.
 fn check(site: &str, link: &str, text: &str, now: u64) -> Result<String, &'static str> {
     let answer = Answer::parse(text).ok_or("not an answer")?;
     if !answer.answers(site, link, now) {
         return Err("no answer to this request: another's, ended, or not signed by its address");
     }
-    let address: String = answer.request.text().split_inclusive('\n').skip(3).take(1).collect();
-    Ok(match answer.request.asks {
-        Asks::SignIn(_) => format!("{address}marks: {}\n", answer.request.marks()),
-        Asks::Approve(_) => address,
-    })
+    Ok(account(&answer))
 }
 
-/// The text on standard input, up to `MOST` bytes of it.
-fn input() -> Result<String, &'static str> {
+/// The lines that name the address and the transaction, and what goes back where the site does not pay, if `text` makes the
+/// call `link` asks for at the time `now`.
+fn call(site: &str, link: &str, text: &str, now: u64) -> Result<String, &'static str> {
+    let (answer, tx) = login::called(site, link, text, now)?;
+    let head = format!("{}transaction: {}\n", account(&answer), hex(&tx.id()));
+    Ok(login::back(&answer, tx).map_or(head.clone(), |tx| format!("{head}back: {}\n", hex(&tx.encode()))))
+}
+
+/// The line of a request that names the address.
+fn account(answer: &Answer) -> String {
+    answer.request.text().split_inclusive('\n').skip(3).take(1).collect()
+}
+
+fn draft() -> Result<Draft, &'static str> {
+    Draft::parse(&input(DRAFTED + 1)?).ok_or("not a draft")
+}
+
+/// What the draft on standard input does, a line each, if it is what `link` asks.
+fn compared(link: &str, height: &str, coins: &[&str]) -> Result<String, &'static str> {
+    let coins: Vec<_> = coins.iter().map(|text| coin(text)).collect::<Option<_>>().ok_or("not a coin")?;
+    let own = |id: &Digest, at| coins.iter().find(|(tx, index, _)| (tx, *index) == (id, at)).map(|coin| coin.2.clone());
+    let (request, _) = Request::asked(link, &[0; T_ADDR]).ok_or("not a link of a form a wallet reads")?;
+    let shown = draft()?.does(&request, own, |_| false, height.parse().map_err(|_| "not a height")?)?;
+    let head = format!("leaves: {}\ncomes: {}\nbeside: {}\n", shown.leaves, shown.comes, shown.beside);
+    Ok(shown.arrives.iter().fold(head, |text, asset| text + &format!("arrives: {}\n", hex(&asset.encode()))))
+}
+
+fn coin(text: &str) -> Option<(Digest, u32, Held)> {
+    let mut parts = text.split(':');
+    let (tx, index, value) =
+        (bytes(parts.next()?)?.try_into().ok()?, parts.next()?.parse().ok()?, parts.next()?.parse().ok()?);
+    let asset =
+        parts.next().map(|asset| Asset::decode(&mut &bytes(asset)?[..])).map_or(Some(None), |it| it.map(Some))?;
+    parts.next().is_none().then_some((tx, index, (value, asset)))
+}
+
+/// The text on standard input, up to `most` bytes of it.
+fn input(most: usize) -> Result<String, &'static str> {
     let mut text = String::new();
-    io::stdin().take(MOST as u64).read_to_string(&mut text).map_err(|_| "not text")?;
+    std::io::stdin().take(most as u64).read_to_string(&mut text).map_err(|_| "not text")?;
     Ok(text)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use login::Asks;
     use std::cell::Cell;
 
     const SITE: &str = "https://play.example";
@@ -151,15 +200,15 @@ mod tests {
     #[test]
     fn a_good_answer_is_good_after_each_bad_one() {
         let (request, good) = good();
-        let (address, marks) = (tx::address::t_text(&request.address), request.marks());
-        let (link, yes) = (request.link("/in"), format!("yes\naddress: {address}\nmarks: {marks}\n"));
+        let (link, yes) = (request.link("/in"), format!("yes\naddress: {}\n", tx::address::t_text(&request.address)));
         let read = format!("yes\n{}", Request { address: [0; T_ADDR], ..request.clone() }.text());
         let both = [sized(format!("read {link}").as_bytes()), sized(&good)].concat();
         assert_eq!(served(&both, || request.issued), (vec![read, yes.clone()], true));
 
         let text = |text: &str| text.as_bytes().to_vec();
         let mut bad = vec![vec![], vec![b'\n'; 9], vec![0xff; 40], vec![b' '; MOST], good[..good.len() - 1].to_vec()];
-        bad.extend(["check", "read", "read nlz:login?v=1", "draft", "serve"].map(text));
+        bad.extend(["check", "call", "read", "read nlz:login?v=1", "draft", "serve"].map(text));
+        bad.push([b"call", &good[5..]].concat());
         bad.extend([format!("read {link} "), format!("check {SITE} {link}")].iter().map(|one| text(one)));
         bad.push(text(&String::from_utf8(good.clone()).unwrap().replacen(SITE, "https://other.example", 1)));
         bad.push([&good[..], b"more\n"].concat());

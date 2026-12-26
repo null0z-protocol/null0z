@@ -87,10 +87,10 @@ fn collect_opening_row<T>(row: impl IntoIterator<Item = T>, width: usize) -> Vec
 #[derive(Copy, Clone, Debug)]
 pub struct MerkleTreeMmcs<P, PW, H, C, const N: usize, const DIGEST_ELEMS: usize> {
     /// The hash function used to hash individual matrix rows (leaf level).
-    hash: H,
+    pub(crate) hash: H,
 
     /// The compression function used to hash internal tree nodes.
-    compress: C,
+    pub(crate) compress: C,
 
     /// The maximum height of the Merkle cap, measured in layers below the root.
     /// It is reduced when necessary to include every matrix injection.

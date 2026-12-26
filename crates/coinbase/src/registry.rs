@@ -50,16 +50,15 @@ impl Registry {
         wrongs: &[Wrong],
     ) -> Option<Changed> {
         let counts = self.bonds.counts();
-        let names: Vec<Name> = counts.iter().map(|(name, _)| *name).collect();
-        self.checks.take(height, id, &names, reports).then_some(())?;
+        self.checks.take(height, id, &self.bonds.chains(), reports).then_some(())?;
         // Pay follows the least each relay counted through the period, this block's coming the last of it.
         self.checks.hold(height, &counts);
         let relays = crate::counted(&self.bonds, &self.checks);
-        // What a wrong takes back joins the pool with the block's share.
-        let taken = wrongs.iter().try_fold(money::relay_share(height), |sum, wrong| sum.checked_add(wrong.taken))?;
-        let (paid, pool) = crate::relay_pay(height, self.pool.checked_add(taken)?, self.bond, &relays, &self.checks);
-        let wronged: Vec<Name> = wrongs.iter().map(Wrong::name).collect();
-        let step = self.bonds.next(height, txs, &wronged, &paid, (self.bond, &self.checks));
+        let mut step = self.bonds.take(height, txs, wrongs);
+        // What a wrong takes joins the pool with the block's share.
+        let pool = self.pool.checked_add(money::relay_share(height))?.checked_add(step.taken)?;
+        let (paid, pool) = crate::relay_pay(height, pool, self.bond, &relays, &self.checks);
+        self.bonds.settle(height, &paid, (self.bond, &self.checks), &mut step);
         (self.pool, self.bond) = (pool, crate::next_bond(height, self.bond, &relays));
         self.returned = step.minted;
         Some(Changed { paid, before: step.before })

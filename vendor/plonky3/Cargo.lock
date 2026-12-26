@@ -902,6 +902,7 @@ dependencies = [
  "spin",
  "thiserror",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]

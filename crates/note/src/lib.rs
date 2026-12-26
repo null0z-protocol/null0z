@@ -1,11 +1,15 @@
-//! Notes: what a payment carries, and how it is sealed to its recipient (spec: "Payment", "Transaction", "Swaps").
+//! Notes: what a payment carries, and how it is sealed to its recipient (spec: "Payment", "Transaction", "Swaps",
+//! "Private sales", "Private contracts").
 //!
 //! The payer encapsulates to the recipient's ML-KEM key. The shared secret gives the AES-256-GCM key and nonce and the
 //! note's randomness `r`, so each key seals exactly one note. The recipient finds their notes by trying to open every
 //! output: ML-KEM hands a wrong key a random secret, and GCM then refuses to decrypt.
 //!
+//! Beside its coins a note may hold an amount of one token, or an object (spec: "Tokens and objects in a note").
+//!
 //! A note may carry a swap lock. Its owner spends it by revealing a SHA-256 preimage; after a height, the refund
-//! owner may spend it instead. Locked and plain notes look the same on chain.
+//! owner may spend it instead. Or it may be for sale: whoever makes the note it is sold for, in the same transaction,
+//! spends it. Or a private contract may own it (`crates/rule`). Locked and plain notes look the same on chain.
 
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce};
@@ -18,22 +22,67 @@ use zeroize::{Zeroize, Zeroizing};
 
 /// Memo bytes in every note, used or not, so all notes look alike.
 pub const MEMO: usize = 512;
-/// Bytes of a lock in a note: hash, height, refund owner tag, which hash. All zero when the note has none.
+/// Bytes of a lock in a note: hash, height, refund owner tag, which kind it is. All zero when the note has none.
 pub const LOCK: usize = 32 + 8 + 64 + 1;
-/// Bytes of a sealed note: value, rho, memo, lock and the GCM tag.
-pub const SEALED: usize = 8 + 64 + MEMO + LOCK + 16;
+/// Bytes of a sealed note: value, the amount of the other thing and what it is, rho, memo, lock and the GCM tag.
+pub const SEALED: usize = 8 + 8 + 64 + 64 + MEMO + LOCK + 16;
 
-/// A coin: its amount, its `rho` (which fixes its nullifier), a memo and perhaps a swap lock.
+/// What a note holds beside its coins: an amount of one token, or an object, of which there is one.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Thing {
+    /// How much of it: 0 for nothing, 1 for an object.
+    pub amount: u64,
+    /// What it is (`tx::Asset::id`), all zeros for nothing.
+    pub asset: Digest,
+}
+
+impl Thing {
+    /// Nothing beside the coins: what every note made in the open holds.
+    pub const NONE: Thing = Thing { amount: 0, asset: [0; 64] };
+
+    /// Whether it is written as the proof asks: an amount, or all zeros.
+    #[must_use]
+    pub fn stated(&self) -> bool {
+        self.amount > 0 || *self == Thing::NONE
+    }
+}
+
+/// A coin: its amount, what else it holds, its `rho` (which fixes its nullifier), a memo and perhaps a lock.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Note {
     /// Amount in smallest units.
     pub value: u64,
+    /// What it holds beside its coins.
+    pub thing: Thing,
     /// Unique per note: `rho(first nullifier, output index)`.
     pub rho: Digest,
     /// Free text for the recipient, zero-padded.
     pub memo: [u8; MEMO],
-    /// A swap condition, if any.
-    pub lock: Option<Lock>,
+    /// What it is spent under beside its owner's keys, if anything.
+    pub lock: Option<Terms>,
+}
+
+/// Who may spend a locked note.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Terms {
+    /// Its owner with a secret, or another from a height.
+    Swap(Lock),
+    /// Its owner as if it had no lock, or whoever makes the note of this hash ([`sold_for`]) first of a
+    /// transaction's outputs.
+    Sale(Digest),
+    /// Whoever calls the private contract that owns it, as its program says, or the person it goes back to.
+    Rule(Back),
+}
+
+/// The way back of a private contract's note: a program nobody can call any more keeps nothing for ever.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Back {
+    /// What the note's second seal is under, which the person keeps.
+    pub secret: [u8; 32],
+    /// From this block height on, the person may spend the note, whatever the program says.
+    pub height: u64,
+    /// The person's owner tag.
+    pub person: Digest,
 }
 
 /// A hash lock and a time lock (spec: "Swaps").
@@ -62,7 +111,7 @@ pub enum LockHash {
 pub struct Output {
     /// The note commitment.
     pub cm: Digest,
-    /// The second commitment, to the same value and `rho` under BLAKE2b-512. Nothing reads it today: if SHAKE256
+    /// The second commitment, to the same note under BLAKE2b-512. Nothing reads it today: if SHAKE256
     /// falls, a later proof version opens it instead of `cm` (spec: "Changing a primitive quickly").
     pub cm2: Digest,
     /// The ML-KEM-1024 ciphertext that carries the shared secret.
@@ -92,7 +141,10 @@ pub fn seal(note: &Note, to: &Address, randomness: [u8; 32]) -> (Output, Digest,
     let (cipher, nonce, r) = derive(&Zeroizing::new(secret));
     let sealed = cipher.encrypt(&nonce, plain(note).as_slice()).expect("a note is far below the GCM limit");
     let (inner, inner2) = (inner(&to.owner, &r, note.lock.as_ref()), inner2(&to.owner2, &r, note.lock.as_ref()));
-    let (cm, cm2) = (commitment(note.value, &note.rho, &inner), commitment2(note.value, &note.rho, &inner2));
+    let (cm, cm2) = (
+        commitment(note.value, &note.thing, &note.rho, &inner),
+        commitment2(note.value, &note.thing, &note.rho, &inner2),
+    );
     (Output { cm, cm2, kem, sealed }, inner, inner2)
 }
 
@@ -106,10 +158,10 @@ pub fn opening(note: &Note, to: &Address, randomness: [u8; 32]) -> Zeroizing<Dig
 }
 
 /// Opens `output` with the view key of the address whose owner tags are `owner` and `owner2`. `None` if the note is not
-/// that address's, or if its second commitment is not to its second tag: the proof holds `cm2` to the note's value and
-/// `rho` but takes `inner2` from the payer, so only the receiver can tell that it was made honestly, and a note without
-/// it would be lost if SHAKE256 fell. Returns the note and its randomness `r`, the rest of the opening the spend proof
-/// needs.
+/// that address's, or if its second commitment is not to its second tag: the proof holds `cm2` to what the note holds
+/// and its `rho` but takes `inner2` from the payer, so only the receiver can tell that it was made honestly, and a note
+/// without it would be lost if SHAKE256 fell. Returns the note and its randomness `r`, the rest of the opening the
+/// spend proof needs.
 #[must_use]
 pub fn receive(
     output: &Output,
@@ -117,26 +169,63 @@ pub fn receive(
     owner: &Digest,
     owner2: &Digest,
 ) -> Option<(Note, Zeroizing<Digest>)> {
+    receive_at(output, view, |_| (*owner, *owner2))
+}
+
+/// [`receive`], the owner tags given by `tags` once the note is open: a wallet that put one up for sale paid it to tags
+/// made for that sale alone.
+#[must_use]
+pub fn receive_at(
+    output: &Output,
+    view: &keys::View,
+    tags: impl FnOnce(&Note) -> (Digest, Digest),
+) -> Option<(Note, Zeroizing<Digest>)> {
     let secret = Zeroizing::new(mlkem1024::decapsulate(view.private_key(), &output.kem));
     let (cipher, nonce, r) = derive(&secret);
     let note = read(&Zeroizing::new(cipher.decrypt(&nonce, output.sealed.as_slice()).ok()?))?;
-    let second = commitment2(note.value, &note.rho, &inner2(owner2, &r, note.lock.as_ref()));
-    (commit(&note, owner, &r) == output.cm && second == output.cm2).then_some((note, r))
+    let (owner, owner2) = tags(&note);
+    let second = commitment2(note.value, &note.thing, &note.rho, &inner2(&owner2, &r, note.lock.as_ref()));
+    (commit(&note, &owner, &r) == output.cm && second == output.cm2).then_some((note, r))
 }
 
 /// The nullifier that marks `note` spent. A plain note's comes from the owner's `nk`, so only the owner can tell
 /// when it is spent. A locked note's comes from its `r`, which both swap parties know, so the claim and the refund
 /// give the same nullifier and only one of them can ever be spent.
 ///
-/// A note of value 0 is spent without being shown in the tree, so its `rho` is whatever the spender likes. Its
-/// nullifier has a tag of its own: under the real one, a swap party, who knows a locked note's `r` and `rho`, could
-/// publish that note's nullifier with a made-up note of no value and leave the real one unspendable.
+/// A note of nothing ([`Note::empty`]) is spent without being shown in the tree, so its `rho` is whatever the spender
+/// likes. Its nullifier has a tag of its own: under the real one, a swap party, who knows a locked note's `r` and
+/// `rho`, could publish that note's nullifier with a made-up note of nothing and leave the real one unspendable.
 #[must_use]
 pub fn nullifier(note: &Note, nk: &Digest, r: &Digest) -> Digest {
-    match (note.value, &note.lock) {
-        (0, _) => pair(Tag::Dummy, nk, &note.rho),
-        (_, None) => pair(Tag::Nf, nk, &note.rho),
-        (_, Some(_)) => pair(Tag::Nf, r, &note.rho),
+    match &note.lock {
+        _ if note.empty() => pair(Tag::Dummy, nk, &note.rho),
+        None => pair(Tag::Nf, nk, &note.rho),
+        Some(_) => pair(Tag::Nf, r, &note.rho),
+    }
+}
+
+/// The nullifier of `note` when the rule of the private contract that owns it takes it: as any locked note's, also where
+/// it holds nothing, for its state is something. The way back gives the same one to a note that holds something.
+#[must_use]
+pub fn taken(note: &Note, r: &Digest) -> Digest {
+    pair(Tag::Nf, r, &note.rho)
+}
+
+impl Note {
+    /// Its swap lock, if it has one.
+    #[must_use]
+    pub fn swap(&self) -> Option<&Lock> {
+        match &self.lock {
+            Some(Terms::Swap(lock)) => Some(lock),
+            Some(Terms::Sale(_) | Terms::Rule(_)) | None => None,
+        }
+    }
+
+    /// Whether it holds nothing, no coins and nothing beside them. One of no coins and five tokens does: taken for
+    /// empty, it would be spent without ever having been in the tree.
+    #[must_use]
+    pub fn empty(&self) -> bool {
+        self.value == 0 && self.thing.amount == 0
     }
 }
 
@@ -162,6 +251,14 @@ pub fn refundable(lock: &Lock, not_before: u64) -> bool {
     not_before >= lock.height
 }
 
+/// What a sale's lock names of the note it is sold for: all of it but its `rho`, which the buyer's transaction makes.
+/// Its two hidden halves are the seller's own, so whoever makes that note pays the seller, and the seller, who has the
+/// rest, works the note out from the transaction alone.
+#[must_use]
+pub fn sold_for(value: u64, thing: &Thing, inner: &Digest, inner2: &Digest) -> Digest {
+    hash(Tag::Sale, &[&value.to_le_bytes(), &thing.amount.to_le_bytes(), &thing.asset, inner, inner2])
+}
+
 /// The `rho` of output `index`, tied to the transaction's first nullifier so no two notes share one.
 #[must_use]
 pub fn rho(first_nullifier: &Digest, index: u32) -> Digest {
@@ -171,43 +268,47 @@ pub fn rho(first_nullifier: &Digest, index: u32) -> Digest {
 /// The commitment of `note` to `owner` with randomness `r`.
 #[must_use]
 pub fn commit(note: &Note, owner: &Digest, r: &Digest) -> Digest {
-    commitment(note.value, &note.rho, &inner(owner, r, note.lock.as_ref()))
+    commitment(note.value, &note.thing, &note.rho, &inner(owner, r, note.lock.as_ref()))
 }
 
-/// `cm = hash(cm, value, rho, inner)`. Value and `rho` stay hidden because `inner` holds the secret `r`; a coinbase
-/// publishes all three, so anyone can check its value without learning its owner (spec: "Coinbase").
+/// `cm = hash(cm, value, amount, asset, rho, inner)`. All stay hidden because `inner` holds the secret `r`; a coinbase
+/// publishes its value, `rho` and `inner` and holds nothing else, so anyone can check it without learning its owner
+/// (spec: "Coinbase"). What a note holds is not in `inner`, which whoever makes the note gives as they like: there a
+/// token could come from nothing.
 #[must_use]
-pub fn commitment(value: u64, rho: &Digest, inner: &Digest) -> Digest {
-    hash(Tag::Cm, &[&value.to_le_bytes(), rho, inner])
+pub fn commitment(value: u64, thing: &Thing, rho: &Digest, inner: &Digest) -> Digest {
+    hash(Tag::Cm, &[&value.to_le_bytes(), &thing.amount.to_le_bytes(), &thing.asset, rho, inner])
 }
 
 /// `inner = hash(inner, owner tag, r, lock)`, the lock as `LOCK` bytes, zero when there is none.
 #[must_use]
-pub fn inner(owner: &Digest, r: &Digest, lock: Option<&Lock>) -> Digest {
+pub fn inner(owner: &Digest, r: &Digest, lock: Option<&Terms>) -> Digest {
     hash(Tag::Inner, &[owner, r, &lock_bytes(lock)])
 }
 
-/// `cm2 = second(cm2, value, rho, inner2)`: the commitment again under BLAKE2b-512.
+/// `cm2 = second(cm2, value, amount, asset, rho, inner2)`: the commitment again under BLAKE2b-512.
 #[must_use]
-pub fn commitment2(value: u64, rho: &Digest, inner2: &Digest) -> Digest {
-    second(Second::Cm, &[&value.to_le_bytes(), rho, inner2])
+pub fn commitment2(value: u64, thing: &Thing, rho: &Digest, inner2: &Digest) -> Digest {
+    second(Second::Cm, &[&value.to_le_bytes(), &thing.amount.to_le_bytes(), &thing.asset, rho, inner2])
 }
 
 /// `inner2 = second(inner2, second owner tag, r, lock)`: `inner` again under BLAKE2b-512.
 #[must_use]
-pub fn inner2(owner2: &Digest, r: &Digest, lock: Option<&Lock>) -> Digest {
+pub fn inner2(owner2: &Digest, r: &Digest, lock: Option<&Terms>) -> Digest {
     second(Second::Inner, &[owner2, r, &lock_bytes(lock)])
 }
 
 impl std::fmt::Debug for Note {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Note { .. }") // value and rho are private
+        f.write_str("Note { .. }") // what it holds and rho are private
     }
 }
 
 impl Drop for Note {
     fn drop(&mut self) {
         self.value.zeroize();
+        self.thing.amount.zeroize();
+        self.thing.asset.zeroize();
         self.rho.zeroize();
         self.memo.zeroize();
     }
@@ -221,27 +322,41 @@ fn derive(secret: &[u8; 32]) -> (Aes256Gcm, Nonce<Aes256Gcm>, Zeroizing<Digest>)
     (cipher, nonce, Zeroizing::new(hash(Tag::Enc, &[b"r", secret])))
 }
 
-/// A lock as the `LOCK` bytes `inner` absorbs: hash, height, refund owner tag, which hash. All zero for none.
+/// The kind of a sale's lock, beside a swap's two ([`LockHash`]), and of a contract's.
+const SALE: u8 = 2;
+const RULE: u8 = 3;
+
+/// A lock as the `LOCK` bytes `inner` absorbs: hash, height, refund owner tag, which hash. A sale's are zeros but the
+/// hash of the note it is sold for, where the refund owner stands, and its kind. A contract's are the secret, the
+/// height, the person and its kind. All zero for none.
 #[must_use]
-pub fn lock_bytes(lock: Option<&Lock>) -> Zeroizing<Vec<u8>> {
-    Zeroizing::new(
-        lock.map_or(vec![0; LOCK], |l| [&l.hash[..], &l.height.to_le_bytes(), &l.refund, &[l.with as u8]].concat()),
-    )
+pub fn lock_bytes(lock: Option<&Terms>) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(match lock {
+        None => vec![0; LOCK],
+        Some(Terms::Swap(l)) => [&l.hash[..], &l.height.to_le_bytes(), &l.refund, &[l.with as u8]].concat(),
+        Some(Terms::Sale(sold_for)) => [&[0; 40][..], sold_for, &[SALE]].concat(),
+        Some(Terms::Rule(back)) => [&back.secret[..], &back.height.to_le_bytes(), &back.person, &[RULE]].concat(),
+    })
 }
 
 /// The lock [`lock_bytes`] wrote, or `None` if `bytes` are not one. All zero reads as a lock, though it stands for
 /// none: the caller looks first.
 #[must_use]
-pub fn lock_from(bytes: &[u8]) -> Option<Lock> {
+pub fn lock_from(bytes: &[u8]) -> Option<Terms> {
     let (hash, rest) = bytes.split_first_chunk::<32>()?;
     let (height, rest) = rest.split_first_chunk::<8>()?;
     let (refund, with) = rest.split_first_chunk::<64>()?;
     let with = match with {
         [0] => LockHash::Sha256,
         [1] => LockHash::Keccak256,
+        [SALE] if *hash == [0; 32] && *height == [0; 8] => return Some(Terms::Sale(*refund)),
+        [RULE] => {
+            let height = u64::from_le_bytes(*height);
+            return Some(Terms::Rule(Back { secret: *hash, height, person: *refund }));
+        }
         _ => return None,
     };
-    Some(Lock { hash: *hash, height: u64::from_le_bytes(*height), refund: *refund, with })
+    Some(Terms::Swap(Lock { hash: *hash, height: u64::from_le_bytes(*height), refund: *refund, with }))
 }
 
 /// What ML-KEM's encapsulation is seeded with for `note` to `to`.
@@ -251,15 +366,19 @@ fn kem_seed(note: &Note, to: &Address, randomness: &[u8; 32]) -> Zeroizing<Diges
 
 fn plain(note: &Note) -> Zeroizing<Vec<u8>> {
     let lock = lock_bytes(note.lock.as_ref());
-    Zeroizing::new([&note.value.to_le_bytes()[..], &note.rho, &note.memo, &lock].concat())
+    let thing = [&note.thing.amount.to_le_bytes()[..], &note.thing.asset].concat();
+    Zeroizing::new([&note.value.to_le_bytes()[..], &Zeroizing::new(thing), &note.rho, &note.memo, &lock].concat())
 }
 
 fn read(bytes: &[u8]) -> Option<Note> {
     let (value, rest) = bytes.split_first_chunk::<8>()?;
+    let (amount, rest) = rest.split_first_chunk::<8>()?;
+    let (asset, rest) = rest.split_first_chunk::<64>()?;
     let (rho, rest) = rest.split_first_chunk::<64>()?;
     let (memo, lock) = rest.split_first_chunk::<MEMO>()?;
     let lock = if lock.iter().any(|&b| b != 0) { Some(lock_from(lock)?) } else { None };
-    Some(Note { value: u64::from_le_bytes(*value), rho: *rho, memo: *memo, lock })
+    let thing = Thing { amount: u64::from_le_bytes(*amount), asset: *asset };
+    Some(Note { value: u64::from_le_bytes(*value), thing, rho: *rho, memo: *memo, lock })
 }
 
 #[cfg(test)]
@@ -270,7 +389,14 @@ mod tests {
     const BOB: keys::Seed = [2; 32];
 
     fn note() -> Note {
-        Note { value: 12_345, rho: rho(&[3; 64], 0), memo: [b'm'; MEMO], lock: None }
+        Note { value: 12_345, thing: Thing::NONE, rho: rho(&[3; 64], 0), memo: [b'm'; MEMO], lock: None }
+    }
+
+    /// Five of a token and no coins.
+    fn tokens() -> Note {
+        let mut n = note();
+        (n.value, n.thing) = (0, Thing { amount: 5, asset: [8; 64] });
+        n
     }
 
     fn locked() -> Note {
@@ -281,14 +407,22 @@ mod tests {
             with: LockHash::Sha256,
         };
         let mut n = note();
-        n.lock = Some(lock);
+        n.lock = Some(Terms::Swap(lock));
+        n
+    }
+
+    /// Five of a token, for sale for seven coins to Alice.
+    fn for_sale() -> Note {
+        let (alice, mut n) = (keys::address(&ALICE, 0), tokens());
+        let (inner, inner2) = (inner(&alice.owner, &[6; 64], None), inner2(&alice.owner2, &[6; 64], None));
+        n.lock = Some(Terms::Sale(sold_for(7, &Thing::NONE, &inner, &inner2)));
         n
     }
 
     #[test]
     fn recipient_opens_it() {
         let to = keys::address(&BOB, 0);
-        for n in [note(), locked()] {
+        for n in [note(), locked(), tokens(), for_sale()] {
             let output = send(&n, &to, [4; 32]);
             let (opened, _) = receive(&output, &keys::view(&BOB, 0), &to.owner, &to.owner2).unwrap();
             assert_eq!(opened, n);
@@ -313,22 +447,23 @@ mod tests {
         assert!(receive(&output, &keys::view(&BOB, 0), &bob.owner, &bob.owner2).is_none());
     }
 
-    /// `cm2` is BLAKE2b-512 of the name's block, the value, `rho` and `inner2` (value from Python's hashlib), and a
-    /// note whose second commitment is to another's second tag is not received.
+    /// `cm2` is BLAKE2b-512 of the name's block, the value, the amount, the asset, `rho` and `inner2` (value from
+    /// Python's hashlib), and a note whose second commitment is to another's second tag is not received.
     #[test]
     fn the_second_commitment_is_checked_by_the_receiver() {
         assert_eq!(
-            commitment2(12_345, &[7; 64], &[9; 64])[..16],
-            [0xb3, 0xde, 0xe8, 0xec, 0xf0, 0xb4, 0x4b, 0xc7, 0x2a, 0x16, 0x6c, 0xa5, 0xa6, 0xcb, 0xca, 0xc7]
+            commitment2(12_345, &Thing { amount: 6, asset: [5; 64] }, &[7; 64], &[9; 64])[..16],
+            [0x3d, 0xc9, 0x6f, 0xb6, 0xf5, 0x78, 0x2a, 0xd4, 0xf7, 0x3e, 0x51, 0x6a, 0x78, 0x15, 0x97, 0x68]
         );
         let bob = keys::address(&BOB, 0);
         let (output, _, inner2) = seal(&note(), &bob, [4; 32]);
-        assert_eq!(output.cm2, commitment2(12_345, &note().rho, &inner2));
+        assert_eq!(output.cm2, commitment2(12_345, &Thing::NONE, &note().rho, &inner2));
         let mut to = bob.clone();
         to.owner2 = keys::address(&ALICE, 0).owner2;
         let output = send(&note(), &to, [4; 32]);
         assert!(receive(&output, &keys::view(&BOB, 0), &bob.owner, &bob.owner2).is_none());
-        assert_ne!(commitment2(1, &[7; 64], &[9; 64]), commitment(1, &[7; 64], &[9; 64]));
+        let none = &Thing::NONE;
+        assert_ne!(commitment2(1, none, &[7; 64], &[9; 64]), commitment(1, none, &[7; 64], &[9; 64]));
     }
 
     #[test]
@@ -343,14 +478,29 @@ mod tests {
         more.value += 1;
         let c = send(&more, &to, [4; 32]);
         let d = send(&note(), &keys::address(&BOB, 1), [4; 32]);
-        assert!([c.kem.as_slice(), d.kem.as_slice()].iter().all(|kem| *kem != a.kem.as_slice()));
+        // Or with another amount of a thing, or of another.
+        let (mut six, mut other) = (tokens(), tokens());
+        (six.thing.amount, other.thing.asset) = (6, [9; 64]);
+        let things = [tokens(), six, other].map(|holds| send(&holds, &to, [4; 32]));
+        let kems: Vec<_> = [&a, &c, &d].into_iter().chain(&things).map(|output| output.kem.as_slice()).collect();
+        assert!((1..kems.len()).all(|i| !kems[..i].contains(&kems[i])));
     }
 
     #[test]
     fn output_is_the_size_the_spec_counts() {
         let output = send(&note(), &keys::address(&BOB, 0), [4; 32]);
-        assert_eq!(output.kem.as_slice().len() + output.sealed.len(), 1_568 + 8 + 64 + MEMO + LOCK + 16);
+        assert_eq!(output.kem.as_slice().len() + output.sealed.len(), 1_568 + 8 + 8 + 64 + 64 + MEMO + LOCK + 16);
         assert_eq!(output.cm.len() + output.cm2.len(), 128);
+    }
+
+    #[test]
+    fn what_a_note_holds_is_in_both_commitments() {
+        let (five, six) = (tokens().thing.clone(), Thing { amount: 6, asset: [8; 64] });
+        let other = Thing { amount: 5, asset: [9; 64] };
+        let cms = [&Thing::NONE, &five, &six, &other].map(|thing| commitment(1, thing, &[1; 64], &[2; 64]));
+        let seconds = [&Thing::NONE, &five, &six, &other].map(|thing| commitment2(1, thing, &[1; 64], &[2; 64]));
+        assert!((1..4).all(|i| !cms[..i].contains(&cms[i]) && !seconds[..i].contains(&seconds[i])));
+        assert!(five.stated() && Thing::NONE.stated() && !Thing { amount: 0, asset: [8; 64] }.stated());
     }
 
     #[test]
@@ -364,15 +514,23 @@ mod tests {
         let (bob_nk, alice_nk, r) = ([5; 64], [6; 64], [7; 64]);
         assert_eq!(nullifier(&n, &bob_nk, &r), nullifier(&n, &alice_nk, &r));
         assert_ne!(nullifier(&note(), &bob_nk, &r), nullifier(&note(), &alice_nk, &r));
+        // Of no coins and five tokens it is a note like any other, not an empty one with a nullifier for each party.
+        let (mut held, mut empty) = (locked(), locked());
+        (held.value, held.thing, empty.value) = (0, tokens().thing.clone(), 0);
+        assert!(!held.empty() && empty.empty());
+        assert_eq!(nullifier(&held, &bob_nk, &r), nullifier(&held, &alice_nk, &r));
+        assert_eq!(nullifier(&held, &bob_nk, &r), nullifier(&n, &bob_nk, &r));
+        assert_ne!(nullifier(&empty, &r, &r), nullifier(&held, &bob_nk, &r));
     }
 
     #[test]
     fn lock_conditions() {
-        let lock = locked().lock.clone().unwrap();
-        assert!(unlocks(&lock, &[42; 32]));
-        assert!(!unlocks(&lock, &[43; 32]));
-        assert!(!refundable(&lock, 999));
-        assert!(refundable(&lock, 1_000));
+        let note = locked();
+        let lock = note.swap().unwrap();
+        assert!(unlocks(lock, &[42; 32]));
+        assert!(!unlocks(lock, &[43; 32]));
+        assert!(!refundable(lock, 999));
+        assert!(refundable(lock, 1_000));
     }
 
     /// Keccak-256 of the empty string, as Ethereum defines it (not SHA3-256, which differs).
@@ -395,11 +553,27 @@ mod tests {
     fn a_keccak_locked_note_round_trips() {
         let to = keys::address(&BOB, 0);
         let mut n = locked();
-        if let Some(lock) = n.lock.as_mut() {
+        if let Some(Terms::Swap(lock)) = n.lock.as_mut() {
             lock.with = LockHash::Keccak256;
         }
         let (opened, _) = receive(&send(&n, &to, [4; 32]), &keys::view(&BOB, 0), &to.owner, &to.owner2).unwrap();
-        assert_eq!(opened.lock.as_ref().map(|l| l.with), Some(LockHash::Keccak256));
+        assert_eq!(opened.swap().map(|l| l.with), Some(LockHash::Keccak256));
+    }
+
+    /// Two forms of one lock would be two commitments of one note.
+    #[test]
+    fn a_sales_lock_has_one_form_and_names_all_that_the_note_it_is_sold_for_holds() {
+        let lock = for_sale().lock.clone();
+        let bytes = lock_bytes(lock.as_ref());
+        assert!(lock_from(&bytes) == lock);
+        for at in [0, 31, 32, 39] {
+            let mut other = bytes.clone();
+            other[at] = 1;
+            assert!(lock_from(&other).is_none(), "a hash or a height, at byte {at}");
+        }
+        let name = |value, amount, asset| sold_for(value, &Thing { amount, asset }, &[1; 64], &[2; 64]);
+        let others = [name(8, 5, [3; 64]), name(7, 6, [3; 64]), name(7, 5, [4; 64])];
+        assert!(!others.contains(&name(7, 5, [3; 64])));
     }
 
     #[test]

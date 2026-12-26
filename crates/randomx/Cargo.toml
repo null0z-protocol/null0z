@@ -9,4 +9,4 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
-randomx-rs = { version = "=1.6.0", path = "../../vendor/randomx-rs" } # crates.io's 1.6.0 with its dataset made Send and Sync, so threads share one (the change and why it is sound: its src/lib.rs, above `RandomXDatasetInner`'s Drop). Tari's bindings, carrying RandomX's reference library (C++, built with CMake): the work function
+randomx-rs = { version = "=1.6.0", path = "../../vendor/randomx-rs" } # crates.io's 1.6.0 with five changes: its dataset and its cache made Send and Sync, so threads share one of each (why it is sound: its src/lib.rs, above the Drop of `RandomXDatasetInner` and of `RandomXCacheInner`), an error where a machine's memory cannot be had, the flag of RandomX's version 2, and under it the reference library 2.0.1 (commit aaafe713) with the settings of docs/randomx.md in src/configuration.h and src/asm/configuration.asm. Tari's bindings, the C++ built with CMake: the work function

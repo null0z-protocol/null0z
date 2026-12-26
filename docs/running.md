@@ -24,7 +24,7 @@ wallet release-check node wallet
 
 It names each file the key signed under both schemes and stops at the first it did not: do not run that one.
 The first `wallet` cannot check itself; check it with one you built from the source. On the public test network
-a `wallet` of release 25 or before checks releases up to 26, and one of release 26 or later checks release 26b and
+a `wallet` of release 25 or before checks releases up to 26, and one of release 26 or later checks release 27 and
 later. Whoever holds the release
 key's words signs with `wallet release-sign <release number> node wallet < release.words` (the number, the network and each file's name are signed with it, so a file of an older release shows its number at the check), and `wallet release-key` prints the
 key's public text. A build with no release key for its network (the main network today, the 5-second test
@@ -51,8 +51,7 @@ them back (the 4th, 11th and 19th), or restores one from its words, then asks fo
 runs a node, or a node that mines to the wallet on one thread, with the threads, fast mode, a relay's place and
 whether it is listed as choices. Every list takes `help`, `back` and `quit`. A folder from before, with words and
 no `run` file, starts a node that mines to it on one thread, as it always did.
-The node takes about 265 MB of memory for mining, and 1.3 GB more (2.2 GB at its most) for the checkers of merged
-blocks it makes ready as it starts; it takes only the processor time nothing else wants.
+The node takes about 265 MB of memory for mining; it takes only the processor time nothing else wants.
 The node has a window of its own for its log (on Linux the file `node.log` in the directory): the coin's name and what the node is as it starts, each block found, the chain's height and difficulty at each
 new block, and once a minute the speed over ten seconds, a minute and a quarter of an hour. The window's last
 line is the status, written over every ten seconds: the speed, the height, the difficulty, a bar of how much of
@@ -66,7 +65,8 @@ other way leaves the node running until its own window is closed. Type a letter 
 pay privately, `t` my public (transparent) address, `u` unshield (pay a public address in the open), `h` hide
 (shield the public coins into private notes), `s` sent, `r` received, `l` seal the words, `q` stop and close. The
 balance shows private coins and public ones apart. Everything it keeps is in the directory
-`data`; `data\words` is the wallet's seed sealed under the passphrase you chose at the first start (a words file
+`data`; `data\words` is the wallet's seed sealed under the passphrase you chose at the first start, of letters,
+digits and signs on an English keyboard alone, so it types the same on any computer (a words file
 from an earlier version holds the 24 words in plain text until you type `l`). Write the 24 words down when they
 are shown: the passphrase only opens this file, and the words alone recover the coins. The rest of this page is
 the same things by hand.
@@ -116,10 +116,7 @@ lose them: removing the file and reading again shows them.
 node chain 127.0.0.1:18444
 node chain 127.0.0.1:18444 --mine my.addr
 node chain 127.0.0.1:18444 --mine my.addr --threads 4
-node chain 127.0.0.1:18444 --merge --mine my.addr
-node chain 127.0.0.1:18444 --archive --merge
-merger 192.168.1.21:18500 merger-data <your node's name>
-node chain 127.0.0.1:18444 --merge --mergers 192.168.1.21:18500,192.168.1.22:18500 --mine my.addr
+node chain 127.0.0.1:18444 --archive
 node chain2 127.0.0.1:18445 127.0.0.1:18444
 ```
 
@@ -131,18 +128,8 @@ nodes to connect to. `--mine` pays rewards and fees to the address in the file: 
 `--threads` gives more; a mining node takes about 265 MB (measured on one thread), and each thread after the first 256 MB more. The node prints a log with the time (UTC) on each line: each
 block it finds, where the chain is at each new block, and once a minute its speed over ten seconds, a minute and a quarter of an hour; on a terminal the last line is a status written over as it changes. When no block has come for six blocks' time
 it says why, as far as it can tell: no peer, a peer on a newer protocol, mining paused, or peers that have
-no newer block either. `--merge`, before `--mine`, also merges up to 8 waiting payments of two notes into one proof for the
-next block (`docs/block.md`): it takes every core for about 16 seconds a payment and several gigabytes, so it
-is off unless asked for. `--archive`, first of all, keeps every block for good, so new nodes can check the chain from
-its first block; with `--merge` it also merges the payments of old blocks, one block at a time, and deletes
-the proofs the merges stand for: about a tenth of the storage. `--mergers`, after `--merge`, gives the merging to other machines
-of yours, each running `merger <address> <directory> <your node's name>` (build it with `-p node`). The link to a merger is encrypted, and each
-end shows who it is: the merger prints its name, and `--mergers 192.168.1.21:18500=<name>` takes parts from that
-merger alone; the merger works for the nodes named alone, and with `--anyone` in place of names for anyone who
-reaches it (a job is bytes from whoever sends it). A machine that merges should be built for its own processor,
-`cargo build --release --config .cargo/native.toml --target-dir target/native -p node`: on a processor with
-512-bit instructions a merge job then takes 10 s, not 14 s. Programs built so run only on processors like the
-one they were built on; the merges they make are the same.
+no newer block either. `--archive`, first of all, keeps every block for
+good, so new nodes can check the chain from its first block.
 
 ## A node on a Linux server
 
@@ -197,8 +184,24 @@ PrivateTmp=true
 WantedBy=multi-user.target
 ```
 
+Anyone can put a contract on the chain, and every node runs its program. On a server that program runs under a user of
+its own, with no network, no home folders and no file it could change. The system starts it whenever the node calls, by the two
+files `tools/null0z-machine.socket`, which names the node's user, and `tools/null0z-machine@.service`, which names the node's
+program:
+
 ```
-sudo systemctl enable --now null0z
+sudo cp tools/null0z-machine.socket tools/null0z-machine@.service /etc/systemd/system/
+```
+
+In the node's service the command line then has `--machine /run/null0z-machine` before `--archive`, and `[Unit]` has
+`Requires=null0z-machine.socket` and `After=null0z-machine.socket`. The log says at the start where contracts run. Without
+`--machine` the node starts that process itself, under its own user.
+
+The machine runs the file in `ExecStart`, and the node the program it started from: put a new build in place and restart
+`null0z` together, or a block with calls between the two meets two versions, and the node stops until it is restarted.
+
+```
+sudo systemctl enable --now null0z-machine.socket null0z
 journalctl -u null0z -f
 ```
 
@@ -227,8 +230,8 @@ A path needs three relays; each should be on another host and in another place, 
 ends of a path sees who paid. A bond is at least the period's, 1 NLZ at the start, and the chain holds it for 26
 periods of 2,016 blocks (388 on the public test network, 20 on the 5-second one), then renews it for as long again until
 its owner ends it. A relay is paid at the end of each period for the checks of it that passed and the reports it
-made; its pay is added to its bond. A proved wrong takes the pay of the last 13 periods, never the bond (spec, "How a
-relay is paid").
+made; its pay is added to its bond. What a relay can lose is in the spec ("How a relay is paid"): two notices signed for one
+time take its pay of the last 13 periods.
 
 The machine: a node with a public IPv4 address and port 18445 open. The node holds about 1.6 GB and up to
 2.2 GB, so 4 GB of memory, 2 to 4 cores and 40 GB of disk; build with `-j 2` and 4 GB of swap if it has less
@@ -279,7 +282,8 @@ Once relays are registered, a wallet told of a node on another machine reads the
 from its second run on (the relays it knows are kept beside the store, in `my.store.relays`): the node that
 serves the blocks sees a relay, not the wallet. A wallet whose node is on the same machine reads from it
 directly. If one of the relays it keeps does not answer, or stops in the middle of a reading, the wallet goes on by
-the next of the three; with none left it says so and reads from the node itself.
+the next of the three, and with none left by up to two others; with none of these it says so and reads from the node
+itself.
 
 A relay whose link to a node ends is forgotten by that node until the relay signs a newer notice, so one that
 stops is soon no longer offered to wallets. A payment already wrapped for one that stopped is lost on the way
@@ -333,22 +337,6 @@ with protocol 15.
   The bond's term goes on as it was. A rekey works from a revoked name too, and straight from a live one when a host is
   moved.
 
-## Merge mining with Monero
-
-A node started with `--p2pool <place>` answers the calls `P2Pool` makes of a chain it merge-mines, so Monero's
-miners can mine Null0z with the same work (spec: "Consensus", merge mining). On the machine that runs `monerod`
-and `P2Pool`:
-
-```
-node data 0.0.0.0:18445 --p2pool 127.0.0.1:18446
-p2pool --host 127.0.0.1 --wallet <Monero address> --merge-mine http://127.0.0.1:18446 <Null0z address>
-```
-
-The Null0z address is one `wallet address` writes; every block of this chain found by way of `P2Pool` pays it.
-The node prints `P2POOL` as it starts. Keep the place on `127.0.0.1` or behind a firewall: anyone who reaches it
-can ask for blocks to be made. A node can mine on its own threads (`--mine`) and through `P2Pool` at once; the
-chain takes whichever block comes first.
-
 ## For an exchange
 
 A node started with `--rpc <place>` answers Bitcoin's JSON-RPC calls for the transparent pool, so an exchange's
@@ -384,19 +372,26 @@ device, so the first sign-in to a site on a device has the wallet read the chain
 site checks an answer with `login check <site> <link>`, the answer on standard input, which prints the address
 (`crates/login`).
 
-Anyone who sees a QR code can answer it first, with a wallet of their own. So before a site keeps an address that came
-by a code, it asks "Is this your wallet?" and shows the four numbers `login check` prints as `marks:`. The wallet shows
-its own four once it has answered. A link opened on the same device needs none.
-
-A page open on a phone gives the same request as `https://null0z.org/open#login?…`: what follows `nlz:`, after the `#`.
-Android hands that link to the wallet and to no other app. On a phone with no wallet it opens a page that says where to
-get one, and what follows the `#` is sent to no server. A QR code keeps the `nlz:` form.
-
 An `nlz:action` link asks the account to approve one action at the site, which the wallet tells in its own words before
-it signs: "Give boat 412 to tnlz1…". It is good for two minutes and once. No coin and no token leaves by the signature,
-and the wallet refuses an action that goes with a transaction. `login check` checks these answers too, and
-`login read <link>` prints what a wallet reads in a link. A server with many to check keeps `login serve` open, which
-does both, one after another.
+it signs: "Give boat 412 to tnlz1…". It is good for two minutes and once. No coin and no token leaves by the signature.
+`login check` checks these answers too, and `login read <link>` prints what a wallet reads in a link. A server with many
+to check keeps `login serve` open, which does both, one after another.
+
+Where coins, tokens or things on the chain move, the link names a transaction by its ID, and the site hands out a draft
+of it. The wallet compares the draft with the link and with its own reading of the chain, line by line, and shows what
+leaves and what comes. It signs that transaction and no other, and sends it once the site has taken the answer. A
+site makes the same comparison with `login draft` before it shows a link.
+
+An `nlz:call` link asks the account to call a full contract ([full-contracts.md](full-contracts.md)). The wallet makes
+the call itself first and shows what it gives, what comes back and what the contracts pay to others. A site can pay the
+fee: its link then names a coin of its own, which carries nothing, and the most the fee may be, and after them the word
+`calls` where the site makes the call and the account only gives and gets back. The wallet refuses such a call if it
+keeps anything it is given. The wallet answers with
+the transaction, which may be mined for 24 blocks at most. The site checks that with `login call <site> <link>` and
+gives the transaction back after the word `taken`: what `back` names there, or where the site pays, what `wallet
+call-pay` prints, with its coin signed. The wallet signs and sends it then, and nothing before. A coin stands in one
+open link at a time. A call the contract refuses costs its fee: the site's
+where the site pays, and else the account's.
 
 ## Over Tor
 
@@ -453,16 +448,18 @@ address, or several with commas between; one honest node among them is enough. A
 |---|---|
 | `wallet balance <store> <node>` | What the wallet holds: notes, savings, public coins |
 | `wallet received <store> <node>` | Each note held, with its place and memo; change marked `, change` |
-| `wallet sent <store> <node>` | Each payment sent, and whether it is mined |
+| `wallet sent <store> <node>` | Each payment sent, and whether it is mined; one that can be cancelled with its ID |
 | `wallet pay <store> <node> <address file> <amount> [memo]` | A private payment; proving takes about 6 seconds. One more than a transaction's 16 notes hold goes in several, sent together, each a note to the payee with the memo and a fee of its own; each but the last pays a round amount and keeps the rest as change. One that stops part way says how many went, and they stand, and how much was not sent |
 | `wallet pay <store> <node> <list file>` | Pays up to 15 people in one payment, with one proof: the list has a line for each, `<address file> <amount> [memo]`. A list one transaction's notes cannot hold goes as a payment to each, in as many transactions as each takes |
 | `wallet public-address <index>` | A transparent address, for coins held in the open: 88 characters, `nlz1q…` (`tnlz1q…` on the public test network), the form an exchange asks for. The wallet reads addresses 0 to 3, and `address`, `public-address` and `unified-address` refuse any other index |
 | `wallet unified-address <index>` | Address `index`'s transparent and shielded receivers in one Bech32m text, about 2,800 characters (`nlzu1…`, `tnlzu1…` on the public test network): `pay` takes it and pays the shielded receiver; an exchange may read the transparent one alone (provisional) |
-| `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address, in the open, in several transactions when 16 notes do not hold it. The pool hides which note paid, not the amount: one shielded and the same amount unshielded soon after are as good as one payment between the two addresses, so let time pass and amounts differ |
-| `wallet pay-public <store> <node> <address file> <amount>` | Pays a transparent address from the public coins, in the open, in several transactions when one cannot hold the coins it takes. It spends the fewest coins of one address it needs, the largest first and none worth less than its fee, from the address that pays with the fewest, and the change goes to an address never used; the rest of that address's coins are left for the next payment, so an address holding several pays several times a block. If no one address holds enough it takes several, which shows them as one holder's |
+| `wallet unshield <store> <node> <address file> <amount>` | Pays a transparent address 0.00001 NLZ or more, in the open, in several transactions when 16 notes do not hold it. The pool hides which note paid, not the amount: one shielded and the same amount unshielded soon after are as good as one payment between the two addresses, so let time pass and amounts differ |
+| `wallet pay-public <store> <node> <address file> <amount>` | Pays a transparent address 0.00001 NLZ or more from the public coins, in the open, in several transactions when one cannot hold the coins it takes. It spends the fewest coins of one address it needs, the largest first and none worth less than its fee, from the address that pays with the fewest, and the change goes to an address never used; the rest of that address's coins are left for the next payment, so an address holding several pays several times a block. If no one address holds enough it takes several, which shows them as one holder's |
+| `wallet cancel <store> <node> <ID>` | Cancels a `pay-public` payment not mined two blocks after it was sent: the largest of its coins goes back to the wallet, at an address never used, less a fee. Once that is mined the payment never can be, and the rest of its coins are free; until then it waits, and if it is mined first it stands |
 | `wallet fee <store> <node> pay <address file> <amount> [memo]` (or `unshield ...`) | Prints the fee that payment would pay, with its coins chosen as for the payment; proves, sends and keeps nothing. Too little to pay is said the same way |
 | `wallet move <store> <node> [now]` | What `start` runs in the background: moves the one note due from a pool before the newest, each at a block drawn for it; `now` moves every such note at once. |
 | `wallet shield <store> <node> [address index [amount]]` | Moves the public coins of one address, that one or the one that holds most, into a private note; run it again for the next address once it is mined, so no transaction links two addresses. With an amount (not `all`, the default) it moves that much, and the rest comes back in the open, to an address never used; an amount more than the address holds takes the coins of the others that hold most, each address in transactions of its own, which shows them to be one wallet's. A transaction shields 40 coins at most, the largest first |
+| `wallet shield-to <store> <node> <address file> <amount> [memo]` | Pays a private address from the public coins, in one transaction: the amount arrives as one note, with the memo, and the coins, their change (to an address never used) and so the amount are in the open. The coins are chosen as for one `pay-public` transaction, 40 at most. `wallet shield-to <store> <node> <list file>` pays up to 15 addresses in one transaction, the list as `pay` takes it |
 | `wallet save <store> <node> <backup address file> <amount>` | Saves that much: the wallet's to take back at any time, the backup wallet's too once the lock opens |
 | `wallet take <store> <node> <place>` | Moves the saved note at that place into a plain note |
 | `wallet renew <store> <node> <backup address file> <place>` | Saves a saved note again, with a new lock |
@@ -476,12 +473,51 @@ address, or several with commas between; one honest node among them is enough. A
 | `wallet swap-claim <store> <node> <place> <secret file>` | Takes a note locked to you, showing the secret on the chain; `balance` lists such notes under Swapped and `received` gives their places |
 | `wallet swap-refund <store> <node> <place>` | Takes back a note you locked, from its lock's height, if it was not claimed |
 | `wallet swap-watch <node> <lock file> <secret file>` | Needs no words: writes the lock's secret if the chain shows it, once the other side has claimed |
+| `wallet escrow-pay <store> <node> <seller's address file> <amount> <arbiter's address file> <blocks> [memo]` | Pays the seller a note locked as `swap-lock` locks one, to a secret the words make again, yours after that many blocks (more than 12, so a claim is mined in time); the arbiter gets a note of the least value whose memo carries the secret |
+| `wallet escrow-list <store> <node>` | Each escrow the wallet is in: paid, held for it (and whether released), and each secret it holds, with the lock a seller and an arbiter compare, the letter before it too, and the block from which the buyer may take it back: a seller ships only when both show the same lock and that block leaves time for a release |
+| `wallet escrow-release <store> <node> <place> <seller's address file>` | The buyer or the arbiter sends the seller the secret of the escrow at that place, in a memo |
+| `wallet escrow-claim <store> <node> <place>` | The seller takes the note at that place with the secret a release brought |
+| `wallet escrow-refund <store> <node> <place>` | The buyer takes the note back from its lock's height, if it was not claimed |
+| `wallet item-buy <store> <node> <seller's address file> <seller's public address file> <amount> <blocks>` | Pays the seller a note locked to a secret the words make again, yours after that many blocks (more than 48); its memo names your public address 0, which takes the item, and the seller's, which takes it back |
+| `wallet item-sell <store> <node> <place> <item>` | The seller locks the item, by its code from `item-list`, for the payment at that place: the buyer's with the secret until 36 blocks before the payment is the buyer's again, the seller's from then. The lock holds the fee of its claim besides |
+| `wallet item-claim <store> <node> <place>` | The buyer takes the item locked for its payment at that place; the claim shows the secret. Check the item in `item-list` first |
+| `wallet item-take <store> <node> <place>` | The seller takes the payment at that place with the secret the buyer's claim showed |
+| `wallet item-refund <store> <node> <place>` | The buyer takes the payment back from its height, or the seller the item from its own |
+| `wallet item-shield <store> <node> <item>` | Takes the token or object, by its code from `item-list`, into the private balance. The coin that carries it pays the fee, at least its deposit; what bears a mark stays in the open |
+| `wallet item-pay <store> <node> <place> <address file> [<amount> [<memo>]]` | Pays the token or object in the note at that place, or that amount of the token (1 for an object), to a private address, with its deposit and 0.0001 NLZ beside it, or what the wallet has left, half of that where a part of the token stays. A new owner with no coins pays the fees from that, to pay it on or to take it into the open. The rest stays in the wallet |
+| `wallet item-unshield <store> <node> <place> <public address file> [<amount>]` | Takes it, or that amount of the token, out of the private balance to a public address, with its deposit |
+| `wallet item-give <store> <node> <item> <public address file>` | Gives the token's coin or the object of that code to a public address, the coin under it with it. The fee is paid from your other public coins |
+| `wallet item-list <store> <node>` | The wallet's tokens and objects, those in its notes by the note's place and those in the open each with its code, an NFT with its number and card too, and its trades: the lock a buyer and a seller compare, both heights, and what is locked |
+| `wallet nft-file <folder> <file>...` | Needs no words: puts each picture (PNG, JPEG, WebP) or card into the folder under its name and prints the name. A card goes in after its pictures ([nfts.md](nfts.md)) |
+| `wallet nft-make <store> <node> <folder> <card's name> <number> [<address>]` | Makes the NFT of that number with the card in the folder, for your public address 0, which is its issuer and pays its deposit and the fee. The address is where the folder is served |
+| `wallet offer-make <store> <node> <item> <price> <offer file> [<public address file>]` | Offers the item of that code to whoever pays your public address 0 the price in NLZ, or to the one buyer named alone, and writes the offer into a new file for the buyer (`-` writes none). `item-list` shows it as offered until it is sold or taken back, also in a wallet made again from its words |
+| `wallet offer-show <offer file>` | Needs no words: says what is offered, for how much and by whom |
+| `wallet offer-buy <store> <node> <offer file>` | Pays the price from your public coins and brings the item to your public address 0, or to the address of yours it is offered to, in one transaction: both happen or neither |
+| `wallet offer-cancel <store> <node> <item>` | Takes back an item you offer that is not sold, by its code in `item-list` |
+| `wallet sale-make <store> <node> <place> <price> [<amount>]` | Puts the token or object in the note at that place, or that amount of the token, up for the price in NLZ, privately, with the coins `item-pay` would send along. `item-list` shows it as for sale, also in a wallet made again from its words |
+| `wallet sale-file <store> <node> <place> <offer file>` | Writes the offer of what is for sale at that place into a new file, for whoever may buy: nothing in it tells your address. The first offer may be good for a while only, and the command then says how many more notes the chain must take before one written again is good for as long as the sale is |
+| `wallet sale-show <offer file>` | Needs no words: says what is offered and for how much |
+| `wallet sale-buy <store> <node> <offer file>` | Pays the price from your private balance and takes the item into it, in one payment: both happen or neither, and the seller need not be there |
+| `wallet sale-cancel <store> <node> <place>` | Takes back what is for sale at that place and not sold. `item-pay` and `item-unshield` do so too, on its way to another |
+| `wallet rule-show <rule or contract file>` | Needs no words: prints the rule |
+| `wallet rule-new <store> <node> <rule file> <contract file>` | Makes a private contract of a rule and writes it into a new file for those who take part. Who has the file sees what the contract holds and can call it as its rule allows |
+| `wallet rule-join <store> <node> <contract file>` | Follows a contract from now on. It prints the rule, what the contract holds, and this wallet's name in it, to give to whoever pays in |
+| `wallet rule-list <store> <node>` | The contracts this wallet follows, by number, with what each holds, from which block that can be taken back and whether by this wallet; and what it paid into any that nobody has taken, with the block each comes back at |
+| `wallet rule-file <store> <node> <number> <contract file>` | Writes a contract into a new file again |
+| `wallet rule-pay <store> <node> <number> <coins> <block> [item=<place>[:<amount>]] [<name>=<value>]...` | Pays coins from your private balance into a contract, and with them the token or object in the note at a place. From that block on you can take back what nobody has taken. Say each word of the rule's state: a number, an amount as `2.5NLZ`, a name, or `me` for this wallet's |
+| `wallet rule-call <store> <node> <number> [stays=<coins>] [amount=<amount>] [ends] [to=<address file>:<coins>] [gives=<amount>] [item=<place>[:<amount>]] [<name>=<value>]...` | Calls a contract. It stays as it is but for what you say: the coins and the amount it holds after, a word of its state, or that it ends. What leaves it goes to the address after `to`, the rest to you. Each condition of the rule is printed with yes or no, and nothing is sent if one is no |
+| `wallet rule-back <store> <node> <place>` | Takes back what you paid into a contract and nobody has taken, from its block on, by its place in `rule-list` |
+| `wallet contract-put <store> <node> <program file> <coins> <words> [<item>[=<amount>]]...` | Puts a full contract on the chain ([full-contracts.md](full-contracts.md)) and calls it with the coins and the words, in hex or `-` for none, and with your items by their codes from `item-list`, of a token all of it or that amount. Your public address 0 makes the call, pays for it and gets what comes back. The call is done on your computer first: a no is not sent, and what comes back is printed. The chain then holds the contract to that, less a hundredth of the coins and tokens: with less the call takes its fee alone |
+| `wallet contract-call <store> <node> <contract> <coins> <words> [<item>[=<amount>]]...` | Calls the contract at that address the same way |
+| `wallet contract-show <node> <contract> [<key>]...` | Needs no words: the contract's program, its coins and its size as the node has them, and what lies under each key, in hex |
 | `wallet multi-address <k> <multi file> <member address file>...` | Makes the address any k of the members sign for, from each member's `public-address` file; writes the multi file and prints the address. Pay to it like any public address |
 | `wallet multi-spend <node> <multi file> <address file> <amount> <spend file>` | Needs no words: writes a spend of as few of the address's coins as pay the amount, the largest first, the rest back to it |
 | `wallet multi-sign <node> <spend file> [<code> [--carried]]` | Takes a spend that only pays in the open. Without the code, shows what the spend pays, what each output carries, each coin it spends that is not a plain coin of the address on the node's chain, and the code that names it; with the code, one member signs, with its words; k members in turn, in any order. A spend of a coin that is not a plain coin of the address is signed only with `--carried` |
 | `wallet multi-send <node> <spend file>` | Needs no words: sends the spend once k have signed (from block 1,000 on the public test network) |
 | `wallet login <link>`, `wallet login <store> <link> <site> [<address index>]` | The first shows which site a sign-in link is from, what it asks and where the answer goes. The second signs, the site written out as the first shows it, and prints the answer, to be sent there. It signs with the address used at that site last, at a new site with one made for it alone, or with address 0 to 3 if one is given |
 | `wallet approve <link>`, `wallet approve <link> <site>` | The first shows which site an action link is from, which address it asks and what it does. The second signs as that address, the site written out as the first shows it, and prints the answer, to be sent there |
+| `wallet call-pay <site> <link> <file>` | For a site that pays the fee of the call its link asks for: the file is what the wallet sent. Checks it, signs the site's coin at address 0 to 3 of these words and prints the transaction in hex, which the wallet takes |
+| `wallet contract-word <file> [<call> <address index> <code>]` | Takes a transaction that only pays in the open. Without the code, shows what the transaction in the file pays, the contracts it calls, and for each the code that names the word to it; with them, signs that address's word to the contract of that call and adds it to the call's arguments. Give it last: a change to the transaction voids it |
 | `wallet check <node> <file> [address file]` | Needs no words: says whether the chain holds each disclosed payment |
 
 Each takes the words on standard input except `check` and those said to need none, for example `wallet balance my.store 127.0.0.1:18444 < my.words`.

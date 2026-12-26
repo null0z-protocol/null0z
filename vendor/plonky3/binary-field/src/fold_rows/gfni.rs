@@ -23,7 +23,7 @@ const PREFETCH: usize = 4;
 
 /// Whether the kernel takes this batch: lines inside instances, whole tiles.
 pub(crate) const fn fits(stripes: &Stripes<'_>, tile: usize) -> bool {
-    stripes.words >= 8 && stripes.len().is_multiple_of(tile)
+    stripes.words >= 8 && stripes.z.len().is_multiple_of(8 * stripes.words * tile)
 }
 
 /// The fold, a tile of stripes per step, each worker summing into its own accumulators.

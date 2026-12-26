@@ -133,12 +133,13 @@ mod tests {
         let input = tx::TInput {
             tx: [coin; 64],
             index: 0,
-            key: [0; T_KEY],
+            key: [0; T_KEY].into(),
             other: [0; keys::T_ADDR],
-            signature: [0; keys::T_SIGNATURE],
+            signature: [0; keys::T_SIGNATURE].into(),
             locked: None,
             fallback: None,
             multi: None,
+            unsigned: None,
         };
         Tx {
             version: tx::VERSION,
@@ -156,6 +157,8 @@ mod tests {
             bond: None,
             carried: vec![],
             calls: vec![],
+            full: None,
+            seals: vec![],
         }
     }
 

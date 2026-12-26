@@ -183,14 +183,7 @@ where
                     words.entry(word).or_default()[1] += weight;
                 }
             }
-            Early::new(
-                circuit,
-                z,
-                &claims.point,
-                alpha,
-                skips,
-                words.into_iter().collect(),
-            )
+            Early::new(circuit, z, &claims.point, alpha, skips, words)
         });
     // Phase 2: one instance's column weights, of A_0 + alpha B_0 by one backward walk, then C = I and the pin.
     let weights = || {

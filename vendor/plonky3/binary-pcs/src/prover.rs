@@ -31,6 +31,7 @@ use p3_field::{ExtensionField, Field};
 use p3_matrix::dense::{DenseMatrix, RowMajorMatrix};
 use p3_multilinear_util::point::Point;
 use p3_sumcheck::SumcheckData;
+use p3_sumcheck::commit::commit_base;
 use p3_sumcheck::layout::{Layout, SuffixResidualProver, Table, Witness};
 
 use crate::PcsLayout;
@@ -115,13 +116,21 @@ where
         "witness arity must match the config it is committed against"
     );
 
-    let (layout, commitment, merkle_data) =
-        PcsLayout::<F, EF>::commit(encoder, mmcs, witness, FOLDING, config.log_inv_rate());
+    // The folds read the codeword out of the tree, so the tree has to hold it: [`Layout::commit`] may leave a scheme
+    // that can make it again without it.
+    let (commitment, merkle_data) = commit_base(
+        encoder,
+        mmcs,
+        witness.num_variables(),
+        FOLDING,
+        config.log_inv_rate(),
+        |message| PcsLayout::<F, EF>::write_message(&witness, FOLDING, message),
+    );
 
     (
         commitment,
         BinaryPcsProverData {
-            layout,
+            layout: PcsLayout::from_witness(witness),
             merkle_data,
         },
     )

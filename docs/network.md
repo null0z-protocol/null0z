@@ -44,9 +44,9 @@ proof of work, and from notices signed by keys the chain names.
   whose name the chain registered, never on a peer's word, and passes over a relay whose key is no ML-KEM-1024 key.
 - **Settled registrations.** A notice counts only for a bond 12 blocks deep, so the registry a path is drawn from
   survives a short reorganization. The chain's consensus is part of the anonymity system.
-- **Randomness.** Block IDs seed the checkers' draw: each stretch's draw is seeded by the block 10 before it, hashed
-  with the checkers' reveals (section 3). A miner can grind block IDs, but each try costs the work of a block it throws
-  away.
+- **Randomness.** Each checker draws whom it checks from a secret step of its own, hashed with the stretch's first
+  block's ID, and opens the step in its report a stretch later (section 3). No one else knows the pair until then, and
+  no miner can grind a lot from a secret it does not know.
 
 ### Choosing a path
 
@@ -76,16 +76,27 @@ blocks, 24 a period).
 
 **What the chain counts** (`coinbase::checks`).
 
-- At a stretch's first block, the lot draws for every registered relay one of the others to check it: the checker
-  is the `TupleHash256("lot"; block ID, name)` mod (relays − 1)-th of the others.
+- Each relay's word to hold its bond carries the top of a chain of 65,536 steps, `c_(j+1) = TupleHash256("check_step";
+  name, c_j)` from a seed of its lasting key and the word's time (`keys::Identity::step`). In each stretch from the
+  one the chain first sees the word at, the relay takes the next step down. The relays registered at the stretch's
+  first block, in order of name, are the field: with two or more, each draws the
+  `TupleHash256("lot"; step, block ID)` mod (field − 1)-th of the others to check. No one else knows whom it drew
+  until its report opens the step.
 - The checker tries three kinds of what wallets send, since a relay can tell them apart and could drop one. Each is sent
   over a client's link by one of the checker's three guards, so no relay it passes learns that a checker sent it. A
   guard is kept 60 days, in the file `guards` of the node's directory, and dropped sooner only when its relay is no
   longer registered.
-  - **A question** about the chain, by the guard, the relay checked and one more, the last two in either order: the headers
-    after a block as far back as a wallet may be behind, few often and many seldom, then one of those blocks. The
-    answer is held against the checker's own chain, but for its last 10 blocks. A wrong answer fails the relay
-    checked only where it was the path's last.
+  - **A question** about the chain, by the guard, the relay checked and one more, the last two in either order: all
+    that a wallet asks which reads the chain on, by the wallet's own reader, with the time a wallet takes over the
+    blocks it has, on one thread or on more, up to four, by lot. It begins where a wallet's view ends that was up to date some blocks ago, few often and many
+    seldom, or at the block a wallet saved its view at then, and in one of two as before a payment. One question
+    in eight reads on from a saved view anywhere in the blocks every relay keeps, as a wallet long away does. The headers are held
+    against the checker's own chain, but for its last 10 blocks, and each block against its header. A wrong answer fails
+    the relay checked only where it was the path's last. A reading takes at most half the time there is until the check
+    is judged, less the waits before the tries. An answer of which nothing comes for 3 seconds fails it, since a wallet
+    then goes another way, and so do answers to several questions that come at less than 31 kB a second, padding
+    not counted, while they are waited for. So does an answer cut short of a block that had room in it. At the end
+    of its time it is judged by the blocks it read, one at least.
   - **A private payment's packet**, in its size and with its waits (section 4): the guard, the relay checked, one more, and home to
     the checker. The cover a relay sends goes the same way.
   - **A public payment's packet**, with no waits: 64 KiB, or 1 MiB in one check of five.
@@ -97,22 +108,27 @@ blocks, 24 a period).
   else leaves it out of the report, which counts as a report not made for the checker and does not judge the relay. A
   try that ended before the relay checked was asked, or by a fault of the last relay's, was not run and is drawn again.
   Where there are too few relays for a way home, the question alone is judged by.
+- A relay the checker holds no notice of, as of one switched off, is looked for where wallets look: the checker asks a
+  guard for its relays, and a second time another. One that neither lists fails; one that is listed was not tried.
 - The checks of a stretch are judged five eighths into the next, when the last private packet is home.
-- What these checks leave open: the lot is public, so a checker can report a pass it never tried for a relay it favours; a
+- What these checks leave open: a checker can report a pass it never tried for the relay its lot drew; a
   relay that passes packets on late, each within the time allowed, passes; and the first place on a path is not
   checked: a relay that refuses clients there drives them off.
-- In the next stretch it puts in a block a report: key 2,592 | stretch u64 | entries u16 | (name 32 | passed u8)
-  each, at most `ENTRIES` (256) | signature 4,627. The report is signed under ML-DSA-87 with the checker's lasting key,
-  context `null0z-report`.
-- When the reports' stretch closes, each pair drawn counts:
+- In the next stretch it puts in a block a report: key 2,592 | stretch u64 | step 32 | name 32 | passed u8 |
+  signature 4,627. The report is signed under ML-DSA-87 with the checker's lasting key, context `null0z-report`. A
+  block takes it if the step is the checker's for that stretch, hashes up to the last step of its chain the chain has
+  seen in 1 to 48 steps (`SKIPS`), and its lot draws the relay named; the step then becomes the last. A relay silent
+  longer takes a new word, whose time seeds a new chain.
+- When the reports' stretch closes, each counts:
   - for the relay checked, a pass only if its checker reported one;
-  - for the checker, the report it owed.
+  - for the checker, the report it owed: one for each stretch it was in a field of two or more.
 - A relay's pay of a period is its full pay times three shares, each whole at 90% or more:
   - the checks of it reported that it passed;
   - the reports it owed that it made;
-  - the checks of it drawn out of a whole period's (`STRETCHES`).
+  - the stretches it was in such a field out of a whole period's (`STRETCHES`).
 
-  A relay no check of which was reported earns nothing.
+  A relay no check of which was reported earns nothing. With every checker reporting, a relay is drawn by none in a
+  stretch about once in e, and by none in a whole period of 24 less than once in 10^10 at any field from 3 to 12.
 
 ## 4. Packets
 
@@ -122,6 +138,11 @@ group element is. At ML-KEM-1024 a three-layer Outfox header is 6,592 bytes, wit
 right cost for a payment, sent once and able to wait. Each hop's secret binds the relay's name, hashed with its onion
 key. A packet's rules:
 
+- **One length at every hop.** A layer's head holds the next relay's name, the wait and the seal of the body, and
+  no length: every body is the packet less one layer. A relay fills what it hands on with bytes drawn from its
+  layer's secret, which the sender computed beforehand and sealed the layers inside around, as Sphinx does, and the
+  innermost layer's spare room is random too. So no relay reads how many hops lie before or after it: the third of a
+  check's four, which hands on to the checker, is to itself the second of a payment's three.
 - **Kind and size bound.** Each layer's head is sealed with the packet's kind (one-way or asking for an answer) and
   its size as associated data. Every hop pads to the size the sender chose, so a packet padded, trimmed or passed on
   as the other kind fails at the next head and is dropped.
@@ -139,11 +160,10 @@ key. A packet's rules:
 ### A private payment waits at each relay
 
 The sender draws a wait for each of the path's three relays and writes it in that relay's layer: exponential with a mean of 20
-seconds, all three drawn again while one is over 120 seconds or they come to more than 300. A relay holds a packet up to 600 seconds,
-so a payment from a wallet that drew the longer waits of before still passes. A relay reads its own wait alone and holds the
-packet that long among the others it holds, so a watcher of its links cannot tell which packet that came is the one that leaves. The
-last relay then tells every peer of the payment at once: the waits have done what a slow first leg is for. A question, and a payment in the
-open, has no wait.
+seconds, all three drawn again while one is over 120 seconds or they come to more than 300. A relay drops a packet that asks for
+more than 120. It reads its own wait alone and holds the packet that long among the others it holds, so a watcher of its links
+cannot tell which packet that came is the one that leaves. The last relay then tells every peer of the payment at once: the waits
+have done what a slow first leg is for. A question, and a payment in the open, has no wait.
 
 A relay holds at most 512 packets: 128 from all clients together, of those 8 from one address and 16 from one part of
 the network (section 2), and 128 from one relay. Past a bound a new packet is refused, and a client is told so; none
@@ -155,13 +175,16 @@ other two are drawn for each packet. Kept, a hostile relay is first for few wall
 later it is first for every wallet. The three are sealed beside the wallet's store under its key; a wallet read back
 from its words draws new ones. A wallet whose first relay refuses a payment, or cannot be reached, offers it to the next
 it keeps, three in all, and never to a fourth: whoever can cut its line to them would otherwise make it draw until it
-drew theirs. Its packets that hold nothing go the same way, so the reserve in use sees cover as the first did. A payment
-not mined goes again by the first it keeps, and from its second sending again by the reserve, since the first may be
-what drops it. It is the same transaction, taken by the chain once. A first relay reached tells it is full only after
-the packet has come, so one that says so and keeps it sends it on beside the second; it had the sender's address and the
-payment already. A packet whose next relay has no link is tried for 120 seconds more. What a relay holds is in memory:
-one that stops loses it, and the wallet sends the same payment again by other relays, but not before the 300 seconds
-the first three may hold it have passed, so no second first relay sees it while the first copy may still be on its way.
+drew theirs. A reading of the chain that none of the three answers goes by another relay, drawn as they were and apart
+from them, two such at most and the same two for as long as the wallet keeps the same three, and only then by the node
+itself; the three stay as they are. Its packets that hold nothing go as its payments do, so the reserve in use sees
+cover as the first did. A payment not mined goes again by the first it keeps, and from its second sending again by the
+reserve, since the first may be what drops it. It is the same transaction, taken by the chain once. A first relay
+reached tells it is full only after the packet has come, so one that says so and keeps it sends it on beside the second;
+it had the sender's address and the payment already. A packet whose next relay has no link is tried for 120 seconds
+more. What a relay holds is in memory: one that stops loses it, and the wallet sends the same payment again by other
+relays, but not before the 300 seconds the first three may hold it have passed, so no second first relay sees it while
+the first copy may still be on its way.
 
 Measured on a private test chain of four relays on one machine: a private payment mined 7 minutes 25 seconds after it was sent, an
 unshielding 3 minutes 8 seconds after; a payment in the open 1 to 41 seconds after.
@@ -255,12 +278,11 @@ No one holds a key to remove a relay.
   `J = max(50, R/10)`, `R` the controller's live relay count. A relay stays registered to its term's end, and on
   while its bond then holds the least bond.
 
-### Pay by role and term
+### Pay
 
-The least bond `B` moves each period toward a target number of relays, reading no price; the pay unit is
-`P = 0.0007 · B`. A relay's weight is `min(1, bond / B_ref) × term × position`: `term` from 1 at the least term to 2
-at a year, `position` 1.5 for a first relay once the first-position check exists (section 3), `term × position` at most 2.
-A period pays `min(0.5% of the relays' pool, Σ weights × P)`, scaled down alike when short, by checks passed.
+The bond `B` moves each period toward a target number of relays, reading no price. A period pays a relay at most 0.07%
+of its bond, by the checks it passed, out of the part of the relays' pool that is paid that period (`docs/spec.md`, "How
+a relay is paid"). Neither a longer term nor a relay's place on paths pays more.
 
 ## Sources
 

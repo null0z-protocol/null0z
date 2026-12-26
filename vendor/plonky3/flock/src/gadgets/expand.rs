@@ -13,6 +13,7 @@
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::hint::black_box;
 
 use super::Gadget;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
@@ -164,17 +165,19 @@ pub fn samples(stream: &[u64; BLOCKS * RATE]) -> Vec<Sample> {
         let b = &bytes[3 * at..];
         (u64::from(b[0]) | u64::from(b[1]) << 8 | u64::from(b[2] & 0x7f) << 16) < Q
     };
-    let (mut at, mut found) = (0, 0);
+    // Where each copy starts: past every number read before enough were kept for the copies before it. All are counted
+    // for every copy, as the stream is that of a key nobody is to learn; the `black_box` as in `some`.
+    let (mut starts, mut found) = ([0; SAMPLES], 0);
+    for at in 0..N + TRIES {
+        for (copy, start) in starts.iter_mut().enumerate() {
+            *start += black_box(usize::from(found < GIVEN * copy));
+        }
+        found += black_box(usize::from(kept(at)));
+    }
     (0..SAMPLES)
-        .map(|copy| {
-            let skip = 1 << (at - GIVEN * copy).min(TRIES);
-            while found < GIVEN * (copy + 1) && at < N + TRIES {
-                (found, at) = (found + usize::from(kept(at)), at + 1);
-            }
-            Sample {
-                stream: core::array::from_fn(|lane| stream[STRIDE * copy + lane]),
-                skip,
-            }
+        .map(|copy| Sample {
+            stream: core::array::from_fn(|lane| stream[STRIDE * copy + lane]),
+            skip: 1 << (starts[copy] - GIVEN * copy).min(TRIES),
         })
         .collect()
 }

@@ -31,6 +31,8 @@ pub enum Tag {
     Owner,
     /// Merkle tree node.
     Node,
+    /// A leaf of the note tree: an output's two commitments as one.
+    Leaf,
     /// Note encryption key and randomness, from the ML-KEM shared secret.
     Enc,
     /// Block ID, the hash of its header.
@@ -41,6 +43,20 @@ pub enum Tag {
     Tx,
     /// The hidden half of a commitment: owner tag, `r` and lock.
     Inner,
+    /// The note another is sold for, as that one's lock names it (spec: "Private sales").
+    Sale,
+    /// A private contract's program (spec: "Private contracts").
+    Rule,
+    /// A private contract's state.
+    RuleState,
+    /// What a caller tells a private contract's program, as the program is given it beside the words themselves.
+    RuleTold,
+    /// The owner of a private contract's note: its program, its state and its key.
+    RuleOwner,
+    /// The pad of such a note's seal under the contract's key.
+    RuleKey,
+    /// The pad of its seal for whom the note goes back to.
+    RuleBack,
     /// Commitment to a block's coinbase and transactions, each proof by its hash.
     Txs,
     /// Transparent address `t_addr`, from the hashes of its two public keys.
@@ -70,6 +86,12 @@ pub enum Tag {
     TLocked,
     /// A contract's transparent address: the hash of its code.
     TContract,
+    /// A full contract's transparent address: its program and the first coin of who put it on the chain.
+    TFull,
+    /// What a full contract's program is on the chain.
+    Program,
+    /// What a block's calls to full contracts came to.
+    Calls,
     /// What an owner tag or a transparent address holds of the enroll secret (spec: "A third switch").
     EnrollCm,
     /// What a transparent address holds beside its ML-DSA key: its SLH-DSA key's hash and its enroll commitment.
@@ -84,10 +106,12 @@ pub enum Tag {
     Release,
     /// A relay's notice, as its lasting key signs it, and the address no key opens that a relay's bond names.
     Relay,
-    /// What a Monero coinbase commits to of a block it merge-mines, and the chain's ID among merge-mined chains.
-    Merged,
-    /// The lot that draws a relay's checker for a stretch.
+    /// The lot that draws the relay a checker checks in a stretch, from its step and the stretch's first block.
     Lot,
+    /// The seed of a relay's chain of steps, from its lasting identity's secret.
+    CheckSeed,
+    /// One step of a relay's chain, from the one before: each stretch opens the next one down.
+    CheckStep,
     /// A relay's report on the relays it checked, as its lasting key signs it.
     Report,
     /// The root a header carries over every pool's tree (spec: "The pool schedule").
@@ -96,19 +120,43 @@ pub enum Tag {
     Move,
     /// The state a wallet with no notes has at a release's checkpoint, which the release carries
     /// (`chain::CHECKPOINT`).
+    Checkpoint,
+    /// The state a block is built on, as its header names it (spec: "The state in every block").
     State,
+    /// What of that state a wallet needs.
+    StateWallet,
+    /// What of it only a node needs.
+    StateNode,
+    /// Where something stands in it: its kind and its name.
+    Entry,
+    /// What stands there.
+    Content,
+    /// A group of the nullifiers spent (`tree::Set`).
+    SetSpent,
+    /// A group of the entries.
+    SetEntries,
+    /// A group of the relays' bonds.
+    SetBonds,
+    /// The two halves of a set with more entries than a group has.
+    Fork,
     /// A relay's word that it saw a payment of these coins first, as its lasting key signs it.
     Lock,
     /// A bond's return: its kind, the posting's first input and which return, so no other note shares its `rho`.
     Returned,
     /// A site's request to sign in, as the key of a transparent address signs it.
     Login,
-    /// The four numbers a site and a wallet each show of an answer to a request read from a screen.
-    Marks,
     /// A relay's vote for a block after an earlier one, as its lasting key signs it.
     Vote,
     /// What a contract's code hashes: under a tag no rule of the chain uses.
     Contract,
+    /// What a contract's code draws from: a block's ID (`contract::chance`).
+    Chance,
+    /// A transparent input's keys and signatures, as a block's root takes them in their place (`tx::TInput`).
+    Signed,
+    /// The first half of what a note says a token or an object is (`tx::Asset::id`).
+    Asset,
+    /// A file an NFT names, its pieces and the hashes over them (`crates/nft`): under a tag no rule of the chain uses.
+    File,
 }
 
 /// What a second hash is for: the shadow of a [`Tag`]'s use.
@@ -136,6 +184,12 @@ pub enum Second {
     TLocked,
     /// The second half of a contract's transparent address.
     TContract,
+    /// The second half of a full contract's transparent address.
+    TFull,
+    /// The second half of what a note says a token or an object is.
+    Asset,
+    /// The second owner tag of a private contract's note.
+    Rule,
 }
 
 /// Hashes `parts` under `tag`.
@@ -207,8 +261,8 @@ fn start(function: &[u8], tag: Tag) -> [u64; 25] {
 }
 
 /// The second hash of `parts` under `name`: BLAKE2b-512, unkeyed, of a block that holds the name, then the parts
-/// end to end. No lengths are encoded, so every use gives parts of fixed lengths; the spend circuit hashes the same
-/// bytes. Every use has parts, so the name's block is never the last.
+/// end to end. No lengths are encoded, so every use gives parts of fixed lengths, or one alone of any; the spend
+/// circuit hashes the same bytes. Every use has parts, so the name's block is never the last.
 #[must_use]
 pub fn second(name: Second, parts: &[&[u8]]) -> Digest {
     Blake2b512::digest([&[&named(name)[..]], parts].concat().concat()).into()
@@ -297,6 +351,9 @@ fn named(name: Second) -> [u8; 128] {
         Second::TMulti    => b"t_multi2",
         Second::TLocked   => b"t_locked2",
         Second::TContract => b"t_contract2",
+        Second::TFull     => b"t_full2",
+        Second::Asset     => b"asset2",
+        Second::Rule      => b"rule2",
     };
     let mut block = [0; 128];
     block[..name.len()].copy_from_slice(name);
@@ -330,50 +387,74 @@ pub fn shake(rate: usize, input: &[u8]) -> impl Iterator<Item = u8> + use<> {
 #[rustfmt::skip]
 fn name(tag: Tag) -> &'static [u8] {
     match tag {
-        Tag::Cm        => b"cm",
-        Tag::Nf        => b"nf",
-        Tag::Dummy     => b"dummy",
-        Tag::Rho       => b"rho",
-        Tag::Owner     => b"owner",
-        Tag::Node      => b"node",
-        Tag::Enc       => b"enc",
-        Tag::Block     => b"block",
-        Tag::Key       => b"key",
-        Tag::Tx        => b"tx",
-        Tag::Inner     => b"inner",
-        Tag::Txs       => b"txs",
-        Tag::TAddr     => b"t_addr",
-        Tag::TKey      => b"t_key",
-        Tag::Check     => b"check",
-        Tag::Jumble    => b"jumble",
-        Tag::Stamp     => b"stamp",
-        Tag::Link      => b"link",
-        Tag::Name      => b"name",
-        Tag::Route     => b"route",
-        Tag::Light     => b"light",
-        Tag::NkCm      => b"nk_cm",
-        Tag::TMulti    => b"t_multi",
-        Tag::TLocked   => b"t_locked",
-        Tag::TContract => b"t_contract",
-        Tag::EnrollCm  => b"enroll_cm",
-        Tag::TOther    => b"t_other",
-        Tag::Treasury  => b"treasury",
-        Tag::Mined     => b"mined",
-        Tag::Head      => b"head",
-        Tag::Release   => b"release",
-        Tag::Relay     => b"relay",
-        Tag::Merged    => b"merged",
-        Tag::Lot       => b"lot",
-        Tag::Report    => b"report",
-        Tag::Pools     => b"pools",
-        Tag::Move      => b"move",
-        Tag::State     => b"state",
-        Tag::Lock      => b"lock",
-        Tag::Returned  => b"returned",
-        Tag::Login     => b"login",
-        Tag::Marks     => b"marks",
-        Tag::Vote      => b"vote",
-        Tag::Contract  => b"contract",
+        Tag::Cm          => b"cm",
+        Tag::Nf          => b"nf",
+        Tag::Dummy       => b"dummy",
+        Tag::Rho         => b"rho",
+        Tag::Owner       => b"owner",
+        Tag::Node        => b"node",
+        Tag::Leaf        => b"leaf",
+        Tag::Enc         => b"enc",
+        Tag::Block       => b"block",
+        Tag::Key         => b"key",
+        Tag::Tx          => b"tx",
+        Tag::Inner       => b"inner",
+        Tag::Sale        => b"sale",
+        Tag::Rule        => b"rule",
+        Tag::RuleState   => b"rule_state",
+        Tag::RuleTold    => b"rule_told",
+        Tag::RuleOwner   => b"rule_owner",
+        Tag::RuleKey     => b"rule_key",
+        Tag::RuleBack    => b"rule_back",
+        Tag::Txs         => b"txs",
+        Tag::TAddr       => b"t_addr",
+        Tag::TKey        => b"t_key",
+        Tag::Check       => b"check",
+        Tag::Jumble      => b"jumble",
+        Tag::Stamp       => b"stamp",
+        Tag::Link        => b"link",
+        Tag::Name        => b"name",
+        Tag::Route       => b"route",
+        Tag::Light       => b"light",
+        Tag::NkCm        => b"nk_cm",
+        Tag::TMulti      => b"t_multi",
+        Tag::TLocked     => b"t_locked",
+        Tag::TContract   => b"t_contract",
+        Tag::TFull       => b"t_full",
+        Tag::Program     => b"program",
+        Tag::Calls       => b"calls",
+        Tag::EnrollCm    => b"enroll_cm",
+        Tag::TOther      => b"t_other",
+        Tag::Treasury    => b"treasury",
+        Tag::Mined       => b"mined",
+        Tag::Head        => b"head",
+        Tag::Release     => b"release",
+        Tag::Relay       => b"relay",
+        Tag::Lot         => b"lot",
+        Tag::CheckSeed   => b"check_seed",
+        Tag::CheckStep   => b"check_step",
+        Tag::Report      => b"report",
+        Tag::Pools       => b"pools",
+        Tag::Move        => b"move",
+        Tag::Checkpoint  => b"checkpoint",
+        Tag::State       => b"state",
+        Tag::StateWallet => b"state_wallet",
+        Tag::StateNode   => b"state_node",
+        Tag::Entry       => b"entry",
+        Tag::Content     => b"content",
+        Tag::SetSpent    => b"set_spent",
+        Tag::SetEntries  => b"set_entries",
+        Tag::SetBonds    => b"set_bonds",
+        Tag::Fork        => b"fork",
+        Tag::Lock        => b"lock",
+        Tag::Returned    => b"returned",
+        Tag::Login       => b"login",
+        Tag::Vote        => b"vote",
+        Tag::Contract    => b"contract",
+        Tag::Chance      => b"chance",
+        Tag::Signed      => b"signed",
+        Tag::Asset       => b"asset",
+        Tag::File        => b"file",
     }
 }
 
@@ -463,6 +544,15 @@ mod tests {
         );
     }
 
+    /// Two uses under one name would share their hashes: every name in the tables above is given once.
+    #[test]
+    fn no_two_uses_share_a_name() {
+        let names: Vec<&str> =
+            include_str!("lib.rs").lines().filter_map(|line| line.split_once("=> b\"")).map(|l| l.1).collect();
+        let once: std::collections::BTreeSet<_> = names.iter().collect();
+        assert!(names.len() > 50 && once.len() == names.len());
+    }
+
     /// cSHAKE256 with customization "node", from pycryptodome 4.7.0.
     #[test]
     fn pair_is_plain_cshake() {
@@ -491,7 +581,7 @@ mod tests {
     #[test]
     fn pair_is_one_permutation() {
         let (a, b) = ([0x11; 64], [0x22; 64]);
-        for tag in [Tag::Node, Tag::Nf, Tag::Dummy] {
+        for tag in [Tag::Node, Tag::Leaf, Tag::Nf, Tag::Dummy] {
             let mut state = pair_start(tag);
             for (lane, bytes) in state.iter_mut().zip([a, b].as_flattened().as_chunks::<8>().0) {
                 *lane ^= u64::from_le_bytes(*bytes);

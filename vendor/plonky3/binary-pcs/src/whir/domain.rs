@@ -3,7 +3,7 @@
 use p3_binary_dft::{AdditiveRsEncoder, LchNtt, PolyBasisNtt, domain_point};
 use p3_binary_field::{BinaryField32, BinaryField128, Poly64, TowerLevel};
 use p3_challenger::{FieldChallenger, GrindingChallenger};
-use p3_commit::{Encoder, RowSink, zero_padded};
+use p3_commit::{EncodeCoset, Encoder, RowSink, zero_padded};
 use p3_field::{BasedVectorSpace, ExtensionField, Field};
 use p3_matrix::dense::{RowMajorMatrix, RowMajorMatrixView};
 use p3_multilinear_util::point::Point;
@@ -206,6 +206,10 @@ where
     ) -> RowMajorMatrix<Poly64> {
         self.encoder
             .encode_batch_borrowed_with(message, log_inv_rate, sink)
+    }
+
+    fn encode_coset(&self) -> Option<EncodeCoset<Poly64>> {
+        self.encoder.encode_coset()
     }
 }
 

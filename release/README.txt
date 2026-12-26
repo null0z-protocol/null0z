@@ -10,7 +10,7 @@ the test network's release key (its text is release/testnet-1.key in the source,
 github.com/null0z-protocol/null0z, and on null0z.org). The key is built into the wallet program, but the wallet
 in this download cannot vouch for its own download: check with a wallet you already trust, one built from the
 source or from an earlier release you checked. Releases up to 26 are checked with a wallet of release 25 or
-before, release 26b and later with one of release 26 or later:
+before, release 27 and later with one of release 26 or later:
 
     <trusted wallet> release-check null0z.exe node.exe wallet.exe start.exe Console.cmd Wallet.cmd Miner.cmd Node.cmd
         README.txt peers BUILDINFO.txt

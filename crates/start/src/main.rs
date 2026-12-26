@@ -768,6 +768,7 @@ mod tests {
     #[test]
     fn an_address_the_wallet_no_longer_makes_is_replaced() {
         let data = std::env::temp_dir().join(format!("start-address-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
         fs::create_dir_all(&data).unwrap();
         let file = data.join("address");
         let read = || (fs::read_to_string(&file).ok(), fs::read_to_string(file.with_extension("old")).ok());

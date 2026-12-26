@@ -438,15 +438,12 @@ impl Circuit {
         }
         // The copies share nothing but the constant, which reads its own row once.
         let mut constant = (a + b) * u[c];
-        let (mut rest, mut offset) = (&mut *m, 0);
         for part in &self.parts {
-            let kind = part.kind();
-            let bits = 1 << (kind.k_log + part.log_copies());
-            let (of, after) = rest.split_at_mut(bits);
-            rest = after;
-            constant += of
+            let (kind, first) = (part.kind(), 64 * part.first_word());
+            let bits = first..first + (1 << (kind.k_log + part.log_copies()));
+            constant += m[bits.clone()]
                 .par_chunks_exact_mut(1 << kind.k_log)
-                .zip(u[offset..][..bits].par_chunks_exact(1 << kind.k_log))
+                .zip(u[bits].par_chunks_exact(1 << kind.k_log))
                 .map_init(
                     || V::zero_vec(kind.gates.len()),
                     |adj, (m, u)| {
@@ -455,7 +452,6 @@ impl Circuit {
                     },
                 )
                 .reduce(|| V::ZERO, |x, y| x + y);
-            offset += bits;
         }
         m[c] += constant;
     }

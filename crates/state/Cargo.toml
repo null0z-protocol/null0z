@@ -9,15 +9,19 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+# What a block's calls to full contracts do, and the machine that runs the programs.
+calls = { version = "0.1.0", path = "../calls" }
 chain = { version = "0.1.0", path = "../chain" }
 # A contract's code, run where a transaction changes the contract's tokens or objects.
 contract = { version = "0.1.0", path = "../contract" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
+machine = { version = "0.1.0", path = "../machine" }
 money = { version = "0.1.0", path = "../money" }
 tree = { version = "0.1.0", path = "../tree" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]
+finality = { path = "../finality" }
 note = { path = "../note" }

@@ -1,6 +1,7 @@
-# For a machine that merges: `cargo build --release --config .cargo/native.toml --target-dir target/native ...`
+# For a program that runs on the machine it is built on:
+# `cargo build --release --config .cargo/native.toml --target-dir target/native ...`
 # builds for the processor it is built on, on top of `config.toml`. With 512-bit instructions and wide
-# carry-less multiplication (AMD Zen 4, Intel Ice Lake and later) a merge job takes 9.7 s, not 13.7 s (measured
-# 2026-12-10). The programs then run only on processors with what this one has; the proofs are the same.
+# carry-less multiplication (AMD Zen 4, Intel Ice Lake and later) the prover is faster: a job of 13.7 s took 9.7 s
+# (measured 2026-12-10). The programs then run only on processors with what this one has; the proofs are the same.
 [target.'cfg(target_arch = "x86_64")']
 rustflags = ["-C", "target-cpu=native"]

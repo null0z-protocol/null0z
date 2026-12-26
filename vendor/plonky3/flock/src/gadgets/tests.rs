@@ -1,5 +1,7 @@
 //! Hash gadget tests: official vectors, outputs against reference implementations, witness generators against each other, and the rows of the relation.
 
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::fmt::Debug;
@@ -36,14 +38,19 @@ use super::keccak_rounds::{KeccakRounds, ROUNDS};
 use super::merkle::{self, MerkleNode, MerklePath};
 use super::mul64::Mul64;
 use super::mul320::Mul320;
+use super::payment;
 use super::sha256::Sha256Compress;
 use super::shadow::{self, Shadow};
+use crate::circuit::Gate;
+use crate::gadgets::rule::Starts as RuleStarts;
 use crate::tests::satisfies;
 use crate::zerocheck::MIN_LOG_N;
 use crate::{
     Batch, Builder, Circuit, FlockChallenger, FlockConfig, Port, PublicPorts, Witness, prove,
     verify,
 };
+
+mod rule;
 
 /// Instances per batch: two full 64-lane walks.
 const LOG_N: usize = 7;
@@ -263,6 +270,16 @@ fn sha256_matches_the_reference_on_a_batch() {
     check_batch(&rows, &random_sha256(&mut rng), sha256_reference);
 }
 
+/// The states a contract's rule starts from, where the test calls none.
+fn rule_starts() -> RuleStarts {
+    RuleStarts {
+        hashes: [[0; 25]; 3],
+        told: [0; 25],
+        pads: [[0; 25]; 2],
+        owner2: [0; 8],
+    }
+}
+
 /// BLAKE2b's state after the block that holds `name`: what a second commitment starts from.
 fn shadow_start(name: &[u8]) -> [u64; 8] {
     let mut block = [0u8; shadow::NAMED];
@@ -297,24 +314,52 @@ fn a_second_commitment_is_blake2b_of_the_note_under_its_name() {
     };
     let circuit = Shadow::circuit();
     for _ in 0..4 {
-        let (value, rho, inner): (u64, [u8; 64], [u8; 64]) =
+        let (value, amount): (u64, u64) = (rng.random(), rng.random());
+        let (asset, rho, inner): ([u8; 64], [u8; 64], [u8; 64]) =
             (rng.random(), rng.random(), rng.random());
         let mut hashed = blake2::Blake2b512::new();
         let mut name = [0u8; shadow::NAMED];
         name[..3].copy_from_slice(b"cm2");
-        for part in [&name[..], &value.to_le_bytes(), &rho, &inner] {
-            hashed.update(part);
-        }
+        hashed.update(name);
+        hashed.update([value.to_le_bytes(), amount.to_le_bytes()].concat());
+        hashed.update([asset, rho, inner].concat());
         let of = Shadow {
             start: shadow_start(b"cm2"),
             value,
+            amount,
+            asset: lanes(&asset),
             rho: lanes(&rho),
             inner: lanes(&inner),
         };
         assert_eq!(run(&circuit, &of), lanes(&hashed.finalize()));
     }
     // Two compressions of BLAKE2b an output, against SHA-512's 111,801 products.
-    assert_eq!(circuit.num_ands(), 61_018);
+    assert_eq!(circuit.num_ands(), 67_714);
+}
+
+#[test]
+fn an_inner2_is_blake2b_of_the_second_owner_tag_r_and_the_lock() {
+    use blake2::Digest;
+    let mut rng = SmallRng::seed_from_u64(0x1442);
+    let lanes = |bytes: &[u8]| -> [u64; 8] {
+        core::array::from_fn(|lane| u64::from_le_bytes(bytes[8 * lane..][..8].try_into().unwrap()))
+    };
+    let circuit = shadow::Inner::circuit();
+    for _ in 0..4 {
+        let (owner, r): ([u8; 64], [u8; 64]) = (rng.random(), rng.random());
+        let lock: [u8; 105] = rng.random();
+        let mut name = [0u8; shadow::NAMED];
+        name[..6].copy_from_slice(b"inner2");
+        let hashed = blake2::Blake2b512::digest([&name[..], &owner, &r, &lock].concat());
+        let of = shadow::Inner {
+            start: shadow_start(b"inner2"),
+            owner: lanes(&owner),
+            r: lanes(&r),
+            lock,
+        };
+        assert_eq!(run(&circuit, &of), lanes(&hashed));
+        assert_eq!(of.native(), lanes(&hashed));
+    }
 }
 
 #[test]
@@ -1292,11 +1337,181 @@ fn a_hash_of_parts_is_the_coins_tuple_hash() {
     }
 }
 
+/// The words a part takes in that each word it gives out is worked out from, by its gates.
+fn reads(kind: &Circuit) -> BTreeMap<usize, Vec<usize>> {
+    // For each gate, then each word given out, a bit for each word taken in.
+    let mut wires: Vec<Vec<u64>> = Vec::new();
+    let ports = (0..).map_while(|port| kind.port(Port::Output(port)));
+    let none = vec![0; kind.n_input_words().div_ceil(64)];
+    let mut given: BTreeMap<_, _> = ports.flatten().map(|word| (word, none.clone())).collect();
+    let either = |a: &[u64], b: &[u64]| a.iter().zip(b).map(|(a, b)| a | b).collect::<Vec<_>>();
+    for gate in kind.gates().iter() {
+        let (wire, slot) = match *gate {
+            Gate::Free(slot) => {
+                let (mut wire, word) = (none.clone(), slot as usize / 64);
+                if slot as usize != kind.const_pos() {
+                    wire[word / 64] |= 1 << (word % 64);
+                }
+                (wire, Some(slot))
+            }
+            Gate::Xor(x, y) => (either(&wires[x as usize], &wires[y as usize]), None),
+            Gate::And(x, y, slot) => (either(&wires[x as usize], &wires[y as usize]), Some(slot)),
+            Gate::Copy(x, slot) => (wires[x as usize].clone(), Some(slot)),
+        };
+        if let Some(word) = slot.and_then(|slot| given.get_mut(&(slot as usize / 64))) {
+            *word = either(word, &wire);
+        }
+        wires.push(wire);
+    }
+    let named = |bits: Vec<u64>| {
+        let all = 0..kind.n_input_words();
+        all.filter(|word| bits[word / 64] >> (word % 64) & 1 == 1)
+            .collect()
+    };
+    given
+        .into_iter()
+        .map(|(word, bits)| (word, named(bits)))
+        .collect()
+}
+
+/// Follows `links` from the words `known`: a link of which one word is left, and that one a part takes in, settles it,
+/// and a word a part gives out is known once those it is worked out from are. The words taken in that stay open, and
+/// the links that settled none.
+///
+/// # Panics
+///
+/// A link names a word no part takes in or gives out.
+fn settled(
+    circuit: &Circuit,
+    links: &[crate::Link],
+    known: &BTreeSet<usize>,
+) -> (BTreeSet<usize>, Vec<Vec<usize>>) {
+    let (mut taken, mut given) = (BTreeSet::new(), BTreeMap::new());
+    for part in circuit.parts() {
+        let reads = Rc::new(reads(part.kind()));
+        for copy in 0..1 << part.log_copies() {
+            taken.extend(payment::inputs(part, copy).flatten());
+            let words = reads.keys().map(|&word| (part.word(copy, word), word));
+            given.extend(words.map(|(at, word)| (at, (part.word(copy, 0), word, reads.clone()))));
+        }
+    }
+    let mut open: BTreeSet<usize> = taken.difference(known).copied().collect();
+    let words = |link: &crate::Link| link.words.iter().map(|&(_, word)| word).collect();
+    let mut left: Vec<Vec<usize>> = links.iter().map(words).collect();
+    let port = |word: &usize| taken.contains(word) || given.contains_key(word);
+    assert!(
+        left.iter().flatten().all(port),
+        "a link names a word of no port"
+    );
+    loop {
+        let before = left.len();
+        left.retain(|words| {
+            let unknown = |word: &&usize| match given.get(word) {
+                Some((first, word, reads)) => reads[word]
+                    .iter()
+                    .any(|read| open.contains(&(first + read))),
+                None => open.contains(word),
+            };
+            let mut unknown = words.iter().filter(unknown);
+            let (Some(&word), None) = (unknown.next(), unknown.next()) else {
+                return true;
+            };
+            !open.remove(&word)
+        });
+        if left.len() == before {
+            return (open, left);
+        }
+    }
+}
+
+/// Invariant: a payment's links settle every word its parts take in, in some order, from the statement and what its
+/// payer chooses; and a link settles one such word or is written down as one that refuses. So the whole witness
+/// follows from what is stated and chosen, and no link can be lost unseen: the word it settled would stay open, or the
+/// link would be missed among those that refuse.
+///
+/// A link is a sum of words over GF(2), each once, so one with a single word left has one answer. A part's free
+/// gates are the words it takes in and the constant one, so all it gives out follows from those.
+#[test]
+fn a_payments_links_leave_nothing_open_but_what_its_payer_chooses() {
+    fn holds<const N: usize>(circuit: &Circuit) {
+        for part in circuit.parts() {
+            let (kind, words) = (part.kind(), 64 * part.kind().n_input_words());
+            let taken = |gate: &Gate| match gate {
+                Gate::Free(slot) => (*slot as usize) < words || *slot as usize == kind.const_pos(),
+                _ => true,
+            };
+            assert!(kind.gates().iter().all(taken));
+            assert_eq!(64 * payment::inputs(part, 0).flatten().count(), words);
+        }
+        let starts = payment::Starts {
+            node: [0; 25],
+            leaf: [0; 25],
+            nf: [0; 25],
+            dummy: [0; 25],
+            hashes: [[0; 25]; 5],
+            shadow: [0; 8],
+            inner2: [0; 8],
+            sale: [0; 25],
+            moved: [0; 25],
+            rule: rule_starts(),
+        };
+        let links = payment::links::<N>(circuit, 0, &starts);
+        let mut named = BTreeSet::new();
+        for link in &links {
+            let words: BTreeSet<_> = link.words.iter().copied().collect();
+            assert!(words.len() == link.words.len() && words.iter().all(|word| word.0 == 0));
+            named.extend(words.into_iter().map(|(_, word)| word));
+        }
+        // No word is both shown and chosen, or named twice.
+        let stated = payment::statement::<N>(circuit);
+        let known: Vec<usize> = stated
+            .words()
+            .chain(payment::chosen::<N>(circuit))
+            .collect();
+        let once: BTreeSet<usize> = known.iter().copied().collect();
+        assert_eq!(once.len(), known.len());
+
+        // The copies of a part that are not in use stay open, whole, and no link names a word of them.
+        let mut idle = BTreeSet::new();
+        for (part, used) in circuit.parts().iter().zip(payment::used::<N>(circuit)) {
+            for copy in used..1 << part.log_copies() {
+                idle.extend(payment::inputs(part, copy).flatten());
+                let words =
+                    part.word(copy, 0)..part.word(copy, 0) + (1 << (part.kind().k_log() - 6));
+                assert!(named.range(words).next().is_none());
+            }
+        }
+        let (open, mut left) = settled(circuit, &links, &once);
+        assert!(
+            open == idle,
+            "{} words open, {} not in use",
+            open.len(),
+            idle.len()
+        );
+        let mut refusals = payment::refusals::<N>(circuit);
+        left.sort();
+        refusals.sort();
+        assert!(
+            left == refusals,
+            "{} links settle none, {} refuse",
+            left.len(),
+            refusals.len()
+        );
+    }
+    holds::<2>(&payment::circuit::<2>());
+    holds::<4>(&payment::circuit::<4>());
+    holds::<1>(&payment::moved());
+    holds::<2>(&payment::signed::<2>());
+    holds::<4>(&payment::signed::<4>());
+    holds::<16>(&payment::signed::<16>());
+}
+
 /// A payment of two notes in and two out, against the coin's own hashes (`crates/hash`, as `crates/keys` and
 /// `crates/note` use it): keys of bytes counting up from 3 and 5, `nk` from 7; notes of addresses 9 and 10,
 /// `r` from 11 and 12, values 1,000,000 and 234,567, `rho` from 13 and 14, side by side at 0x5a5a5a5a5a under
 /// siblings counting up from 100 and the level; outputs to owner tags from 40 and 41, `r` from 50 and 51,
-/// values 700,000 and 500,000; fee 34,567.
+/// values 700,000 and 500,000; fee 34,567. The second note holds 5 of the asset from 80 too, which go 3 and 2 to
+/// the outputs. The values are those of an independent implementation.
 #[test]
 fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     use super::blind::{self, Blind};
@@ -1315,6 +1530,13 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
             0xb3717d798368d7da, 0xaf14eecf2fc65260, 0x5fff1b683f7cf4f0, 0x0bc7a7ec5822530a, 0xa03109f31ba2dedf,
             0xd1fac030f896f50c, 0x9ee8853be1cb15e3, 0x5d7ab4c4587dc115, 0x672800a11364d10c, 0xf64e287bff5cc102,
             0x888ffdf7be79715b, 0x59b7dd6dccd9171b, 0xd7b55c46b5787f0d, 0x9a07040bc3b9d2ed, 0x3f1f371bfcd61c11,
+        ],
+        leaf: [
+            0xb8e4efbc5a2930af, 0xd775ab7f0b2ef70f, 0xdfa24997b90dcd33, 0x078e1a4d8d1e2694, 0x33bb8e3af31808e2,
+            0xaf9fac8011c3a707, 0xda13486d107220c9, 0x24848851d6e2ba89, 0x21df61d53e9e1db1, 0xd4613b7a6b2ae199,
+            0x52f572f341693a64, 0xae80e4230027b141, 0x5edaafced5f3bcdc, 0x6a922d9d9494789f, 0x9a69097b996e40dc,
+            0x74830e4e62462b6a, 0xd6f48759c31dd86f, 0xf7e7820ded9f3055, 0xdad248901830f71c, 0x13866231311bf8fa,
+            0xada29f8a0ad7b25b, 0x7df2c47b039e9e42, 0xd9216aa7892db226, 0xeae3d68b1b0e63d8, 0x07daf665e6c3843f,
         ],
         nf: [
             0x74277302b6eaf76f, 0x6883e2186a246bd2, 0xa9625b54e3d4b3e2, 0x6a8eda2d2349e5b9, 0x421fbd129a4c2d4d,
@@ -1367,19 +1589,29 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
             0x55f081b7c7f4e159, 0xc59c5306912eb23d, 0xf85d9a5a9d24c56b, 0x3fbf257c76ab1c5f, 0x3978e3fe9c9e2788,
         ],
         ],
+        sale: [
+            0x600fa139615f596d, 0xa597a3afc377039f, 0x8b804d6ecb977db7, 0xe064f8a3f16de134, 0x85c6c1855b62fc2b,
+            0x08e2a0604cc71208, 0x6f0fc50712df8d7a, 0x2185f809efbaec60, 0xa5648437caac6284, 0xb21f04a843a1a933,
+            0xb5af9091fb756c6d, 0x5e7042e534688f25, 0x96291c9e6a6f3b8b, 0x4627ec84265f6035, 0x83e82574362bf914,
+            0x34510682d3c8098c, 0x9bbac97724369de8, 0xda5bd688b4b33c88, 0xe03b4776886bbcf6, 0x7c962abf0b5e90de,
+            0x372e82143faf4e1c, 0x0f0fc33975012c0d, 0x30d39ebe31d2e69e, 0x1a445d44269bab20, 0xb32bd86318111576,
+        ],
         moved: [0; 25],
         shadow: shadow_start(b"cm2"),
+        inner2: shadow_start(b"inner2"),
+        rule: rule_starts(),
     };
     // The coin has not named the hash of a moved note's `r` yet: any start of its own stands for it here.
     starts.moved = starts.hashes[4].map(|lane| lane.rotate_left(1));
     // The padding of a pair: cSHAKE's suffix, then the last bit.
     starts.node[16] ^= 0x8000_0000_0000_0004;
+    starts.leaf[16] ^= 0x8000_0000_0000_0004;
     starts.nf[16] ^= 0x8000_0000_0000_0004;
     starts.dummy[16] ^= 0x8000_0000_0000_0004;
     #[rustfmt::skip]
     let root: [u64; 8] = [
-        0x149e4275cb7a871c, 0x2d5db368b37711a3, 0x678e9e158a532a02, 0xcc4ae6a0c9c2dd5a,
-        0x3b1ded830f622d24, 0x6ec8a8e7ed8c3dff, 0x942fbb775b880420, 0x06042548c12f9280,
+        0x02d99dd10c37f493, 0xa13633650d529828, 0x66900674be47e4d2, 0x08a04b06230f6435,
+        0x9d39a1e71a74bf7c, 0x19135dc0dd31041a, 0x5758712298527e28, 0xe5c3b8017768ce88,
     ];
     #[rustfmt::skip]
     let nullifiers: [[u64; 8]; 2] = [[
@@ -1390,20 +1622,37 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         0x0caf5c710a79770a, 0x5685b60358667655, 0x0ab61be7b8dab24a, 0x16ce9fc7029a51be,
     ]];
     #[rustfmt::skip]
-    let leaves: [[u64; 8]; 2] = [[
-        0x613e0ea673ecee19, 0x5fb2756b28a282bc, 0x7c86a8b1a46159c3, 0x09af0b5f9a82ff10,
-        0xd6f67e8dfe4dd525, 0xca56108300a78e7c, 0xe30cec331e229529, 0x2e40cd5d873631f1,
+    let olds: [[u64; 8]; 2] = [[
+        0xd889baabbc89e7a0, 0x307df81328e23555, 0x0fddf19c01c9fc55, 0xae519a53f4df04f0,
+        0x75bd6ffbd473883a, 0xf3d05e75ac2df116, 0x46dcf0ac6abad33a, 0xbd0f8c1a47e55c3a,
     ], [
-        0x5f65e1ac784f6081, 0x50c58ed22d798cab, 0x41b5901942cd650d, 0x0178f1aba183942a,
-        0x0c745ab1600f8d02, 0x8803f23312a5cf11, 0x612d69ca25106c00, 0x565aad3a782ba42c,
+        0xa839ee1f1489a8aa, 0x40742c5f80d4957f, 0xb5c711cfa9bc00bc, 0xff1631a6a7cc6c02,
+        0x7f03158f979aae5b, 0x674ac25ee1dfcc90, 0x4f6157115359b6f6, 0xefa3a8d225258e25,
+    ]];
+    // The second commitments beside them, of second owner tags from 90 and 91, and the pairs of the two.
+    #[rustfmt::skip]
+    let seconds: [[u64; 8]; 2] = [[
+        0x77b8a2c6df270319, 0x0d2afde34c8ca67b, 0x722cea2c76a546ac, 0xec23a5491fde7c2c,
+        0x842e99d7de5a7488, 0x1e21ceb0880a0e59, 0x66be3d46518929d5, 0x6e6b86b2d3add61f,
+    ], [
+        0xc50c1b4e287cc969, 0x5c10b52e930d6c3b, 0x131c0abe2d32239b, 0xb636ff75cd956b33,
+        0x2899a679a74a2cf5, 0xe19c74527881d41e, 0x55e5f30d33632a48, 0xe5b75567fffdd0a2,
+    ]];
+    #[rustfmt::skip]
+    let leaves: [[u64; 8]; 2] = [[
+        0xd16aa84571b2202a, 0x4f7603b54e941592, 0xbd99bb72faddc8d9, 0x670720373196d690,
+        0x3c5402d9c524134d, 0x1248586cc0f88daf, 0x13fe562e572aeec6, 0x4f89a21fc076f89f,
+    ], [
+        0x45a3de382b52b643, 0x7487e6272694fb5e, 0x693861cf313990ae, 0xf7ff130cd40a6aa3,
+        0x0ce60a258d1022bb, 0x911e988f163249c9, 0x2abf112be21add1f, 0x314996463fe9aee3,
     ]];
     #[rustfmt::skip]
     let commitments: [[u64; 8]; 2] = [[
-        0xcd2bf7fb9feaf45f, 0x7f47d90d809ab520, 0x1e41854421de20d9, 0x6c32b3dbae6f5c32,
-        0x7446a489e614f027, 0x51925e7179084ad8, 0xe210c547cd50360b, 0xfc3deab334c7810d,
+        0xd577fc73cf3357d1, 0x8219aea1629c2d2f, 0x0fd4a0b9b8bb8d30, 0x0345518e6055bba9,
+        0x7ada4eef61c7f3a1, 0xd1d816abce4b39a0, 0x3f040c3a6de865eb, 0x2ecae011f03f1dc6,
     ], [
-        0x2d91a24bd6e39d72, 0xf5113aaa1fef8a2c, 0x4605cd63d25d8086, 0x865c7f8fb31959be,
-        0xb78a0dc16a4ff346, 0x36e732c2863cf995, 0xbafd78dcf08316bc, 0x5634028b2f453d8b,
+        0x128e96a04e869cb2, 0x40ad10d27487f288, 0xe59247a78c7b034c, 0x832f4aa3a5066f21,
+        0xdc9cdb06a684745a, 0x13694a4f71a5ef53, 0xc5191bba23d750e6, 0x7a6f1f34f765cd37,
     ]];
     let lanes = |bytes: [u8; 64]| -> [u64; 8] {
         core::array::from_fn(|lane| {
@@ -1419,9 +1668,13 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         nk: digest(7),
         r: digest(11 + at as u8),
         value: [1_000_000, 234_567][at],
+        amount: [0, 5][at],
+        asset: [[0; 64], digest(80)][at],
         rho: digest(13 + at as u8),
         owner: None,
         lock: [0; 105],
+        cm2: seconds[at],
+        owner2: digest(90 + at as u8),
         position: 0x5a_5a5a_5a5a + at as u64,
         siblings: (0..payment::DEPTH)
             .map(|level| {
@@ -1446,6 +1699,8 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         inner: core::array::from_fn(|byte| inners[at][byte / 8].to_le_bytes()[byte % 8]),
         inner2: digest(21 + at as u8),
         value: [700_000, 500_000][at],
+        amount: [3, 2][at],
+        asset: digest(80),
     };
     let paid = Payment::<2> {
         inputs: [note(0), note(1)],
@@ -1454,8 +1709,12 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         t_in: 0,
         t_out: 0,
         fee: 34_567,
+        crosses: [0; 2],
+        crossing: [0; 64],
         reveal: [[0; 4]; 2],
         not_before: 0,
+        call: None,
+        seals: [[0; 80]; 2],
     };
     let mut rng = SmallRng::seed_from_u64(0x9a7);
     let blinds: Vec<Blind> = (0..1 << blind::LOG_COPIES)
@@ -1478,7 +1737,11 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         assert_eq!(witness.z()[at.nullifiers[note].clone()], nullifiers[note]);
         assert_eq!(witness.z()[at.commitments[note].clone()], commitments[note]);
     }
-    assert_eq!(at.amounts.map(|word| witness.z()[word]), [0, 0, 34_567]);
+    assert_eq!(
+        at.amounts.map(|word| witness.z()[word]),
+        [0, 0, 34_567, 0, 0]
+    );
+    assert_eq!(witness.z()[at.crossing.clone()], [0; 8]);
 
     // The statement is public: its words are fixed by links, which the proof binds.
     let batch = Batch::new(&circuit, 0).unwrap();
@@ -1526,21 +1789,37 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     assert!(!proves(&|of| of.t_out += 1));
     assert!(!proves(&|of| of.t_in += 1));
     assert!(proves(&|of| (of.t_in, of.outputs[1].value) = (1, 500_001)));
+    // The same of the thing beside them.
+    assert!(!proves(&|of| of.outputs[1].amount += 1));
+    assert!(!proves(
+        &|of| (of.crosses, of.crossing) = ([1, 0], digest(80))
+    ));
+    assert!(!proves(
+        &|of| (of.crosses, of.crossing) = ([0, 1], digest(80))
+    ));
+    assert!(proves(&|of| {
+        (of.crosses, of.crossing) = ([1, 0], digest(80));
+        of.outputs[1].amount += 1;
+    }));
 
-    // Invariant: a note that is not under the other's root breaks the roots' link.
-    let mut elsewhere = paid.clone();
+    // Invariant: a note that is not under the other's root breaks the roots' link, and so does one named with another
+    // second commitment than its leaf holds.
+    let (mut elsewhere, mut second) = (paid.clone(), paid.clone());
     elsewhere.inputs[1].siblings[7][0] ^= 1;
-    assert!(
-        prove_wired(
-            &config,
-            &batch,
-            &public,
-            &wiring,
-            made(&elsewhere),
-            &mut sponge()
-        )
-        .is_err()
-    );
+    second.inputs[1].cm2[0] ^= 1;
+    for other in [elsewhere, second] {
+        assert!(
+            prove_wired(
+                &config,
+                &batch,
+                &public,
+                &wiring,
+                made(&other),
+                &mut sponge()
+            )
+            .is_err()
+        );
+    }
 
     // Invariant: one spend key signs for the whole payment, so a note of another key is not spent with it,
     // though it is in the tree: the first note's sibling is that note's leaf.
@@ -1584,18 +1863,22 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     )
     .unwrap();
 
-    // A note of value 0 pads the payment: it is in no tree, and its nullifier has the name of its own
+    // A note that holds nothing pads the payment: it is in no tree, and its nullifier has the name of its own
     // (`pair(dummy, nk, rho)`, as `crates/hash` gives it for the second note's `rho`).
     #[rustfmt::skip]
     let (dummy, change): ([u64; 8], [u64; 8]) = ([
         0xc4b261d0bc89925d, 0x4ce60782ff4c6ba6, 0x3501a6f4ebfc88d3, 0xf77303d50b48473f,
         0x47d2fb980caea645, 0x67b0f9897853ae35, 0xf660545d830d0034, 0x81128bc881bc9b65,
     ], [
-        0x0772bd79d6d190bd, 0xcc37fb027bd86fdb, 0x61c2a655dfdc3937, 0xe98cb5a98960ccd9,
-        0x1926f9f859ac7ad9, 0x63d09dc1c69ba6e5, 0x99399749fabc4a20, 0xb0e8c758d1d9687b,
+        0x88a465023928259b, 0x4c9b2967da33708f, 0x7c4ce3a712248fa8, 0xa599041586117ee7,
+        0x566c34e7b92befbc, 0xf8fa78b9d86ac9d8, 0xd36aef6cde672c07, 0x3d292e911c42af8f,
     ]);
     let mut padded = paid.clone();
-    padded.inputs[1].value = 0;
+    (padded.inputs[1].value, padded.inputs[1].amount) = (0, 0);
+    padded.inputs[1].asset = [0; 64];
+    for output in &mut padded.outputs {
+        (output.amount, output.asset) = (0, [0; 64]);
+    }
     padded.inputs[1].siblings = vec![[7; 8]; payment::DEPTH];
     padded.outputs[1].value = 265_433;
     let witness = made(&padded);
@@ -1658,14 +1941,14 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     ]);
     #[rustfmt::skip]
     let locked: [[u64; 8]; 3] = [[
-        0xf3be874554b5ff72, 0xc2893067aa4370aa, 0x996ad63a95a57748, 0x0d85abce180376bf,
-        0xdc69b09efc357307, 0x2034bb6e051fa7d2, 0x4787280f02950aa1, 0xd176852870c793b5,
+        0x844d5102c8d9a27d, 0x08c359b60e4ffdc6, 0xf0b73a9997f15d1f, 0x1c8bcf47d69f5a32,
+        0x15cb48bf8ec67339, 0x077b4d873c241cab, 0x2df2560bec692df0, 0xc344061944c9294d,
     ], [
-        0xd97709bef54c4e8c, 0x22225c28e27faf1e, 0x25433b058aa86842, 0x80f3eec7c8e9687b,
-        0x7ee24fbcf1ee20a8, 0xb1d9d73130af839d, 0x302ae3a5d4728c35, 0xbea4e29e41de96d7,
+        0x354067b31acff940, 0xca9ac1698b0358b3, 0x495254952dab6947, 0x40b82d4b12151bb2,
+        0xe2e473f8a7899ec1, 0x1a51d2ea1c3cc407, 0x0d9f8de2e361ff57, 0xb36c07a3b71f53dd,
     ], [
-        0x022c15da97d67568, 0xe480ca879837b534, 0x644cdcce87801592, 0x761c8ece2eaeebf7,
-        0xde54eb32790c70c8, 0x5b2bd26d09e7528a, 0x8699ea05b27ec674, 0x5f620501f4b4c5bf,
+        0xf2a723945ee21f54, 0xc1242e86b08a3bd4, 0xed75925f568573b8, 0xaff88a17abc2c23d,
+        0x435988ef86f0bb3c, 0xd599138084e12bad, 0x58a46d1317606901, 0x6f06c25090dd264a,
     ]];
     let bytes =
         |lanes: &[u64]| -> Vec<u8> { lanes.iter().flat_map(|lane| lane.to_le_bytes()).collect() };
@@ -1731,11 +2014,10 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
             .1
             .is_err()
     );
-    assert!(
-        spent(lock(&sha, &digest(60), 2), None, [sha, sha], 0)
-            .1
-            .is_err()
-    );
+    for neither in [3, 4, 5, 6] {
+        let proof = spent(lock(&sha, &digest(60), neither), None, [sha, sha], 0).1;
+        assert!(proof.is_err(), "kind {neither}");
+    }
     // The refund owner spends a note paid to another once `not_before` has reached the height, with no secret.
     let (theirs, mine): ([u8; 64], Vec<u8>) = (digest(70), bytes(&tag));
     let (leaf, proof, _) = spent(lock(&sha, &mine, 0), Some(theirs), [[0; 4]; 2], 500);
@@ -1752,8 +2034,272 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
             .1
             .is_err()
     );
+    // Whom it goes back to under the other function's lock and under a contract's too, and under no other kind.
+    for kind in [1, 3] {
+        let proof = spent(lock(&sha, &mine, kind), Some(theirs), [[0; 4]; 2], 500).1;
+        assert!(proof.is_ok(), "kind {kind}");
+    }
+    for kind in [2, 4, 5, 6, 7, 130] {
+        let proof = spent(lock(&sha, &mine, kind), Some(theirs), [[0; 4]; 2], 500).1;
+        assert!(proof.is_err(), "kind {kind}");
+    }
     // Invariant: a note with no lock is its owner's alone.
     assert!(spent([0; 105], Some(theirs), [sha, keccak], 500).1.is_err());
+
+    // A note for sale (spec: "Private sales"): the second note again, sold for the first the payment makes. The
+    // hash of that note, and the leaves of the note for sale, are those of an independent implementation.
+    #[rustfmt::skip]
+    let [first, second, sold, kept]: [[u64; 8]; 4] = [[
+        0xd26fb2b62c3411aa, 0x41f02ff5ec6b1b89, 0xa210a6ba004fc55a, 0xa8bd574f6280ff8a,
+        0xf9dcfef35f9b5d3f, 0x47a5e2b32b3d18b6, 0x730abc7654c084ed, 0x02232a0252ce90f0,
+    ], [
+        0xa01119c9588d06ef, 0x9438c4b970e988ef, 0xeaacadd1263b6381, 0xdbec0924c3e30b7f,
+        0x534cee4372654ff1, 0x01e1bcbd986083bc, 0x8dc61756c60f3519, 0x3d923489c83c2b57,
+    ], [
+        0x0863467e0616a7ef, 0xe4ea82891a0f3200, 0x08155b66515dc766, 0xe095186acd26322e,
+        0x83061b7370118af8, 0x69725a54248efae3, 0x9ba4015294f7121e, 0x9e86e683cc774203,
+    ], [
+        0x5f7fc066f0ec1600, 0x53888214fd69d031, 0x291538fe216abb77, 0x83b6c227a4ff5da5,
+        0xe6aa19b6da77be97, 0xb14bca393187a86f, 0xe79f3a5780b1287c, 0x320fc80110c96c89,
+    ]];
+    let sale = |note: &[u64; 8], kind: u8| -> [u8; 105] {
+        [&[0; 40][..], &bytes(note), &[kind]]
+            .concat()
+            .try_into()
+            .unwrap()
+    };
+    // Whoever makes the note it is sold for spends it, and its owner does whatever they make; the nullifier is under
+    // `r` for both, so one of the two can happen.
+    for (lock, owner, leaf) in [
+        (sale(&first, 2), Some(theirs), sold),
+        (sale(&first, 2), None, kept),
+    ] {
+        let (made, proof, stated) = spent(lock, owner, [[0; 4]; 2], 0);
+        assert_eq!((made, &stated[16..24]), (leaf, &under_r[..]));
+        verify_wired(
+            &config,
+            &batch,
+            &public,
+            &wired(&stated),
+            &proof.unwrap(),
+            &mut sponge(),
+        )
+        .unwrap();
+    }
+    assert!(spent(sale(&second, 2), None, [[0; 4]; 2], 0).1.is_ok());
+    // Invariant: nobody else's payment does: one that makes that note second, or none like it by any one thing the
+    // note is, however high the payment's height. And no other kind of lock is opened so.
+    assert!(
+        spent(sale(&second, 2), Some(theirs), [sha, keccak], u64::MAX)
+            .1
+            .is_err()
+    );
+    for word in 0..8 {
+        let mut other = first;
+        other[word] ^= 1 << (9 * word);
+        assert!(
+            spent(sale(&other, 2), Some(theirs), [[0; 4]; 2], 0)
+                .1
+                .is_err()
+        );
+    }
+    for kind in [0, 1, 3, 4, 6, 10, 130] {
+        let proof = spent(sale(&first, kind), Some(theirs), [sha, keccak], 0).1;
+        // Of a swap's lock, that owner tag is its refund owner's, and no key's.
+        assert!(proof.is_err(), "kind {kind}");
+    }
+
+    // What a payment moves beside its coins. The links alone are looked at from here to the hidden proof, since no proof
+    // is made of a broken one (above). `seated` puts a payment's two notes in a tree; `holds` states what crosses as the
+    // payment has it, and the rest as the witness does.
+    let seated = |mut of: Payment<2>| {
+        let words = |of: &Payment<2>, at: core::ops::Range<usize>| -> [u64; 8] {
+            made(of).z()[at].try_into().unwrap()
+        };
+        let leaves = [0, 1].map(|note| words(&of, payment::leaf::<2>(&circuit, note)));
+        (of.inputs[0].siblings[0], of.inputs[1].siblings[0]) = (leaves[1], leaves[0]);
+        of.anchor = words(&of, payment::root::<2>(&circuit, 0));
+        of
+    };
+    let crossing = at
+        .words()
+        .position(|word| word == at.crossing.start)
+        .unwrap();
+    let states = |of: &Payment<2>, z: &[u64]| -> Vec<u64> {
+        let mut stated: Vec<u64> = at.words().map(|word| z[word]).collect();
+        stated[crossing..][..8].copy_from_slice(&lanes(of.crossing));
+        stated
+    };
+    let holds = |of: &Payment<2>| {
+        let witness = made(of);
+        let wiring = wired(&states(of, witness.z()));
+        wiring.broken(&batch, witness.z()).is_none()
+    };
+    assert!(holds(&paid));
+    // Invariant: the note a sale names is the first made, by its value, what else it holds, `inner` and `inner2`.
+    let bought = |change: &dyn Fn(&mut Payment<2>)| {
+        let mut of = paid.clone();
+        (of.inputs[1].lock, of.inputs[1].owner) = (sale(&first, 2), Some(theirs));
+        change(&mut of);
+        holds(&seated(of))
+    };
+    assert!(bought(&|_| ()));
+    // Invariant: a sale's lock has zeros for the hash and the height, or nobody spends the note, its owner neither.
+    for byte in [0, 31, 32, 39] {
+        assert!(!bought(&|of| of.inputs[1].lock[byte] = 1), "byte {byte}");
+        assert!(!bought(&|of| {
+            of.inputs[1].lock[byte] = 1;
+            of.inputs[1].owner = None;
+        }));
+    }
+    assert!(bought(
+        &|of| (of.outputs[1].inner, of.outputs[1].inner2) = (digest(1), digest(2))
+    ));
+    assert!(!bought(
+        &|of| (of.outputs[0].value, of.outputs[1].value) = (700_001, 499_999)
+    ));
+    assert!(!bought(&|of| (
+        of.outputs[0].amount,
+        of.outputs[1].amount
+    ) = (2, 3)));
+    assert!(!bought(&|of| of.outputs.swap(0, 1)));
+    assert!(!bought(&|of| of.outputs[0].inner[0] ^= 1));
+    assert!(!bought(&|of| of.outputs[0].inner2[63] ^= 128));
+    assert!(!bought(&|of| {
+        of.inputs[1].asset = digest(81);
+        of.outputs
+            .iter_mut()
+            .for_each(|output| output.asset = digest(81));
+    }));
+    let changed = |change: &dyn Fn(&mut Payment<2>)| {
+        let mut of = paid.clone();
+        change(&mut of);
+        holds(&seated(of))
+    };
+    // Invariant: as much of it goes in as comes out, as integers.
+    assert!(changed(&|of| (
+        of.outputs[0].amount,
+        of.outputs[1].amount
+    ) = (1, 4)));
+    assert!(!changed(&|of| of.outputs[0].amount = 4));
+    assert!(!changed(&|of| of.outputs[0].amount = 2));
+    assert!(!changed(&|of| of.inputs[1].amount = 6));
+    assert!(!changed(&|of| (
+        of.outputs[0].amount,
+        of.outputs[1].amount
+    ) = (u64::MAX, 6)));
+    // Invariant: every note with an amount of a thing holds the one thing, and a note with none names none.
+    let other = |of: &mut Payment<2>, note: usize, amount: u64| {
+        let (input, output) = (&mut of.inputs[note % 2], &mut of.outputs[note % 2]);
+        let (held, asset) = if note < 2 {
+            (&mut input.amount, &mut input.asset)
+        } else {
+            (&mut output.amount, &mut output.asset)
+        };
+        (*held, *asset) = (amount, digest(81));
+    };
+    let half = |of: &mut Payment<2>| {
+        (of.inputs[0].amount, of.inputs[0].asset) = (2, digest(80));
+        of.inputs[1].amount = 3;
+    };
+    assert!(changed(&half), "of two notes");
+    for note in 0..4 {
+        let amount = [2, 3, 3, 2][note];
+        let wrong = |of: &mut Payment<2>| {
+            half(of);
+            other(of, note, amount);
+        };
+        assert!(!changed(&wrong), "note {note} of another thing");
+    }
+    let split = |of: &mut Payment<2>| {
+        (of.inputs[0].amount, of.inputs[0].asset) = (3, digest(81));
+        (of.inputs[1].amount, of.outputs[0].asset) = (2, digest(81));
+    };
+    assert!(!changed(&split), "two things, though each has its sum");
+    for note in 0..4 {
+        let named = |of: &mut Payment<2>| {
+            for input in &mut of.inputs {
+                (input.amount, input.asset) = (0, [0; 64]);
+            }
+            for output in &mut of.outputs {
+                (output.amount, output.asset) = (0, [0; 64]);
+            }
+            other(of, note, 0);
+        };
+        assert!(!changed(&named), "note {note} names what it has none of");
+    }
+    // What enters from the open and what leaves to it, of the thing the statement says and of no other.
+    let enters = |of: &mut Payment<2>| {
+        (of.crosses, of.crossing) = ([4, 0], digest(80));
+        of.outputs[1].amount = 6;
+    };
+    let leaves_pool = |of: &mut Payment<2>| {
+        (of.crosses, of.crossing) = ([0, 4], digest(80));
+        (of.outputs[0].amount, of.outputs[1].amount) = (0, 1);
+        of.outputs[0].asset = [0; 64];
+    };
+    for crosses in [&enters as &dyn Fn(&mut Payment<2>), &leaves_pool] {
+        assert!(changed(crosses));
+        let more = |of: &mut Payment<2>| {
+            crosses(of);
+            of.crosses = of.crosses.map(|crosses| crosses + u64::from(crosses > 0));
+        };
+        let renamed = |of: &mut Payment<2>| {
+            crosses(of);
+            of.crossing = digest(81);
+        };
+        assert!(!changed(&more) && !changed(&renamed));
+        // Each word of what the statement says of it.
+        let mut of = paid.clone();
+        crosses(&mut of);
+        let (of, first) = (seated(of), crossing - 2);
+        let witness = made(&of);
+        for word in first..first + 10 {
+            let mut stated = states(&of, witness.z());
+            stated[word] ^= 1;
+            assert!(wired(&stated).broken(&batch, witness.z()).is_some());
+        }
+    }
+    // From the open alone, all to a note, with nothing of it spent.
+    let first = |of: &mut Payment<2>| {
+        (of.crosses, of.crossing) = ([5, 0], digest(80));
+        (of.inputs[1].amount, of.inputs[1].asset) = (0, [0; 64]);
+    };
+    assert!(changed(&first));
+    // Invariant: a note of 5 and no coins is no empty one: it has a real note's nullifier and is in the tree, and
+    // locked it has one nullifier, under `r`, for its owner's claim and for the refund.
+    let bare = |of: &mut Payment<2>| {
+        (of.inputs[1].value, of.outputs[1].value) = (0, 265_433);
+    };
+    let nullifier = |of: &Payment<2>| -> [u64; 8] {
+        made(of).z()[at.nullifiers[1].clone()].try_into().unwrap()
+    };
+    let mut token = paid.clone();
+    bare(&mut token);
+    let mut token = seated(token);
+    assert!(holds(&token));
+    assert_eq!(nullifier(&token), nullifiers[1]);
+    token.inputs[1].siblings[9][0] ^= 1;
+    assert!(!holds(&token), "it is in no tree");
+    let (mut claim, mut refund) = (paid.clone(), paid.clone());
+    bare(&mut claim);
+    bare(&mut refund);
+    (claim.inputs[1].lock, claim.reveal) = (lock(&sha, &digest(60), 0), [sha, keccak]);
+    (refund.inputs[1].lock, refund.inputs[1].owner) = (lock(&sha, &mine, 0), Some(theirs));
+    refund.not_before = 500;
+    for of in [claim, refund].map(&seated) {
+        assert!(holds(&of));
+        assert_eq!(nullifier(&of), under_r);
+    }
+    // Invariant: what the other parts are told of a note is what its commitment holds, and the second commitment is of
+    // the note the first is: each such word is tied.
+    let witness = made(&paid);
+    let wiring_of = wired(&states(&paid, witness.z()));
+    for word in payment::tied::<2>(&circuit) {
+        let mut z = witness.z().to_vec();
+        z[word] ^= 1;
+        assert!(wiring_of.broken(&batch, &z).is_some(), "word {word}");
+    }
 
     // The same statement hidden: every word beside a random one, the wiring carried over. A first fold of 5
     // keeps the pieces, 128 words each, at 8 leaves once padded; at 6 they would be widened to twice that.
@@ -1822,7 +2368,12 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     // Each output's shadow commitment under BLAKE2b-512 since protocol 14: 50,783 fewer ANDs than SHA-512's.
     // The move key's part of the owner tag is one more permutation an input: 38,400 ANDs each.
     // The random gates are 256 parts an instance, 768 ANDs a part: 196,608 in all.
-    assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_613_104));
+    // What a note holds beside its coins, in the shadow commitments and the balance: 16,843.
+    // The leaf is the pair of the two commitments: a permutation more an input, 38,400 ANDs each.
+    // The hash of the note one for sale is sold for is two permutations, 76,800, and the lock and the links are 1,042.
+    // That a contract's rule takes a note, in a payment that can call one, is 3 an input, and that a refund is of a kind
+    // of lock that has one is 1. That a sale names a note, and has no hash or height, is 2 an input.
+    assert_eq!((signed.k_log(), signed.num_ands()), (27, 75_784_601));
     let at = payment::statement::<2>(&signed);
     let sign = |paid: &Payment<2>, id: &[u8; 64], signature: &[u8; 4627]| {
         payment::signed_witness(&signed, paid, &blinds, &starts, id, signature)
@@ -1977,35 +2528,43 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     wrong.slices[5] += Challenge::ONE;
     assert!(!wrong.holds(&hidden_batch, &public, &hidden_wiring));
 
-    // A move: the first note alone to a new pool, with no signature. The circuit makes the note again, the
-    // same owner tag, value and lock under `r = hash(moved, nk, nullifier)`; the prover chooses nothing of it.
+    // A move: the second note alone to a new pool, with no signature. The circuit makes the note again, the
+    // same owner tag, value, amount, asset and lock under `r = hash(moved, nk, nullifier)`; the prover chooses
+    // nothing of it.
     let moving = payment::moved();
-    assert_eq!((moving.k_log(), moving.num_ands()), (23, 3_175_784)); // one shadow commitment, BLAKE2b since 14
+    // Two second commitments, the old note's opened and the new one's, and an `inner2` for each; and a lock's part of
+    // a sale, 521, of a rule, 3, and of a refund's kind, 1;
+    // that a sale names a note, and has no hash or height, 2.
+    assert_eq!((moving.k_log(), moving.num_ands()), (23, 3_432_546));
     let moved = Payment::<1> {
-        inputs: [note(0)],
+        inputs: [note(1)],
         anchor: root,
         outputs: [Output {
             inner: [0; 64],
             inner2: [0; 64],
-            value: 1_000_000,
+            value: 234_567,
+            amount: 5,
+            asset: digest(80),
         }],
         t_in: 0,
         t_out: 0,
         fee: 0,
+        crosses: [0; 2],
+        crossing: [0; 64],
         reveal: [[0; 4]; 2],
         not_before: 0,
+        call: None,
+        seals: [[0; 80]; 2],
     };
     let remake = |moved: &Payment<1>, starts: &Starts| {
         payment::witness(&moving, core::slice::from_ref(moved), &blinds, starts)
     };
     let (witness, at) = (remake(&moved, &starts), payment::statement::<1>(&moving));
     assert_eq!(witness.z()[at.root.clone()], root);
-    assert_eq!(witness.z()[at.nullifiers[0].clone()], nullifiers[0]);
-    assert_eq!(
-        witness.z()[at.value.expect("a move shows its value")],
-        1_000_000
-    );
-    assert_ne!(witness.z()[at.commitments[0].clone()], leaves[0]);
+    assert_eq!(witness.z()[at.nullifiers[0].clone()], nullifiers[1]);
+    let shown: Vec<u64> = at.moved.iter().map(|&word| witness.z()[word]).collect();
+    assert_eq!(shown, [&[234_567, 5][..], &lanes(digest(80))].concat());
+    assert_ne!(witness.z()[at.commitments[0].clone()], olds[1]);
     let stated: Vec<u64> = at.words().map(|word| witness.z()[word]).collect();
     let mut links = payment::links::<1>(&moving, 0, &starts);
     links.extend(at.public(0, &stated));
@@ -2016,15 +2575,22 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
     );
     let proof = prove_wired(&config, &batch, &public, &wiring, witness, &mut sponge()).unwrap();
     verify_wired(&config, &batch, &public, &wiring, &proof, &mut sponge()).unwrap();
-    // Invariant: a move makes the note it spent and no other. Another value out, another `nk`, or an `r` of
-    // another hash is a broken link, and so is the old note of another lock or owner under this statement.
+    // Invariant: a move makes the note it spent and no other. Another value, amount or thing out, another `nk`,
+    // or an `r` of another hash is a broken link, and so is the old note of another lock or owner under this statement.
     let mut more = moved.clone();
     more.outputs[0].value += 1;
+    let mut bigger = moved.clone();
+    bigger.outputs[0].amount += 1;
+    let mut turned = moved.clone();
+    turned.outputs[0].asset[0] ^= 1;
     let mut keyed = moved.clone();
     keyed.inputs[0].nk[0] ^= 1;
     let mut locked = moved.clone();
     locked.inputs[0].r[0] ^= 1;
-    for other in [more, keyed, locked] {
+    // Nor may the mover name another second owner tag than the one the old note was paid to.
+    let mut owned = moved.clone();
+    owned.inputs[0].owner2[0] ^= 1;
+    for other in [more, bigger, turned, keyed, locked, owned] {
         assert!(wiring.broken(&batch, remake(&other, &starts).z()).is_some());
     }
     let mut renamed = starts.clone();
@@ -2051,10 +2617,36 @@ fn a_payment_has_the_coins_root_nullifiers_and_commitments() {
         of.t_in += 1;
         of.outputs[0].value += 1;
     }));
+    assert!(!stands(&|of| {
+        (of.crosses, of.crossing) = ([1, 0], digest(80));
+        of.outputs[0].amount += 1;
+    }));
+    // Invariant: a note for sale is moved by its owner alone, since nobody pays for it in a move.
+    let offered = |named: u64, owner| {
+        stands(&|of| {
+            (of.inputs[0].lock, of.inputs[0].owner) = (sale(&[named; 8], 2), owner);
+            of.inputs[0].cm2 = remake(of, &starts).z()[payment::opened(&moving)]
+                .try_into()
+                .unwrap();
+            of.anchor = remake(of, &starts).z()[payment::root::<1>(&moving, 0)]
+                .try_into()
+                .unwrap();
+        })
+    };
+    assert!(offered(7, None) && !offered(7, Some(digest(70))));
+    // Nor is one whose lock names no note anybody's, though a move is given zeros for the note its payment makes.
+    assert!(offered(0, None) && !offered(0, Some(digest(70))));
+    for word in payment::sold_for(&moving) {
+        let mut named = remake(&moved, &starts).z().to_vec();
+        named[word] = 7;
+        assert!(wiring.broken(&batch, &named).is_some(), "nor names a price");
+    }
 
     // Hidden, a move's table has too little room past its parts for the block that holds the mask's region:
     // the prover refuses it, as it refuses every shape the block does not fit.
     let padded = moving.padded(log_bits);
+    // It fills 98.6% of this table: the next rule in a move doubles it, which is to be seen here, and timed anew.
+    assert_eq!(padded.k_log(), 24, "a move outgrew its table");
     let hidden_batch = Batch::new(&padded, 0).unwrap();
     let hidden_witness = remake(&moved, &starts).padded(&moving, log_bits, || rng.next_u64());
     let hidden_wiring = wiring.padded(&moving, log_bits);
@@ -2079,16 +2671,22 @@ fn a_balance_is_zero_only_when_both_sides_sum_alike() {
     use super::balance::Balance;
 
     let circuit = Balance::<2>::circuit();
-    let differs = |b: Balance<2>| {
+    let given = |b: Balance<2>| {
         let witness = Balance::witness(&circuit, 0, &[b], &b);
-        Balance::<2>::decode_output(circuit.output_words(witness.z())) != [0, 0]
+        Balance::<2>::decode_output(circuit.output_words(witness.z())).differs
     };
+    let differs = |b: Balance<2>| given(b) != [[0; 2]; 2];
     let fair = Balance {
         notes_in: [700, 50],
         t_in: 9,
         notes_out: [u64::from(u32::MAX), 0],
         t_out: 3,
         fee: 0,
+        amounts_in: [0; 2],
+        enters: 0,
+        amounts_out: [0; 2],
+        leaves: 0,
+        asset: [7; 8],
     };
     let fair = Balance {
         notes_in: [u64::from(u32::MAX), 5],
@@ -2104,7 +2702,8 @@ fn a_balance_is_zero_only_when_both_sides_sum_alike() {
         t_in: 2,
         notes_out: [u64::MAX, u64::MAX],
         t_out: 1,
-        fee: 1
+        fee: 1,
+        ..fair
     }));
     // Two to the 64th and one on one side, one on the other: alike in 64 bits, not as integers.
     assert!(differs(Balance {
@@ -2112,8 +2711,77 @@ fn a_balance_is_zero_only_when_both_sides_sum_alike() {
         t_in: 0,
         notes_out: [1, 0],
         t_out: 0,
-        fee: 0
+        fee: 0,
+        ..fair
     }));
+    // The amounts by themselves, and what holds some of the thing is given it.
+    let fair = Balance {
+        notes_in: [3, 0],
+        t_in: 0,
+        notes_out: [0, 3],
+        t_out: 0,
+        ..fair
+    };
+    let moves = |amounts_in, enters, amounts_out, leaves| Balance {
+        amounts_in,
+        enters,
+        amounts_out,
+        leaves,
+        ..fair
+    };
+    assert!(!differs(moves([0, 5], 0, [2, 3], 0)));
+    assert!(!differs(moves([1, 5], 0, [2, 0], 4)));
+    assert!(!differs(moves([0, 0], 9, [9, 0], 0)));
+    assert!(!differs(moves(
+        [u64::MAX, u64::MAX],
+        2,
+        [u64::MAX, u64::MAX],
+        2
+    )));
+    assert!(differs(moves([0, 5], 0, [2, 4], 0)));
+    assert!(
+        differs(moves([u64::MAX, 2], 0, [1, 0], 0)),
+        "not modulo 2^64"
+    );
+    assert!(
+        given(moves([3, 0], 0, [0, 0], 0))[0] == [0; 2],
+        "not with the coins"
+    );
+    let row = moves([0, 1 << 63], 0, [1 << 40, 0], 0);
+    let witness = Balance::witness(&circuit, 0, &[row], &row);
+    let things = Balance::<2>::decode_output(circuit.output_words(witness.z()));
+    assert_eq!(things.assets_in, [[0; 8], [7; 8]]);
+    assert_eq!(things.assets_out, [[7; 8], [0; 8]]);
+    assert_eq!(things.crossing, [0; 8]);
+    for row in [moves([0; 2], 1, [0; 2], 0), moves([0; 2], 0, [0; 2], 1)] {
+        let witness = Balance::witness(&circuit, 0, &[row], &row);
+        let things = Balance::<2>::decode_output(circuit.output_words(witness.z()));
+        assert_eq!((things.crossing, things.assets_in), ([7; 8], [[0; 8]; 2]));
+        assert_eq!(things.moves, [0; 8], "no rule reads it");
+    }
+
+    // In a payment that can call, the thing it moves at all, wherever the one amount is.
+    let circuit = Balance::<4>::circuit();
+    let moves = |at: usize| {
+        let amount = |from: usize| core::array::from_fn(|note| u64::from(from + note == at) << 63);
+        let one = |from| u64::from(from == at);
+        let row = Balance::<4> {
+            notes_in: [1; 4],
+            t_in: 1,
+            notes_out: [1; 4],
+            t_out: 1,
+            fee: 1,
+            amounts_in: amount(0),
+            enters: one(4),
+            amounts_out: amount(5),
+            leaves: one(9),
+            asset: [7; 8],
+        };
+        let witness = Balance::witness(&circuit, 0, &[row], &row);
+        Balance::<4>::decode_output(circuit.output_words(witness.z())).moves
+    };
+    assert!((0..10).all(|at| moves(at) == [7; 8]));
+    assert_eq!(moves(10), [0; 8], "coins alone");
 }
 
 /// Numbers modulo ML-DSA's prime: the four operations against the integers, at the edges and at random.

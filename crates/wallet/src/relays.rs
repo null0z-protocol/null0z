@@ -206,22 +206,35 @@ pub fn kept_firsts(
 ) -> Vec<([u8; 32], u64)> {
     kept.retain(|(name, drawn)| now < drawn.saturating_add(TERM) && since.iter().any(|(of, ..)| of == name));
     kept.truncate(KEPT);
-    let owner = |name: &[u8; 32]| since.iter().find(|(of, ..)| of == name).map(|(_, owner, _)| *owner);
     while kept.len() < KEPT {
-        let had = |notice: &Notice| kept.iter().any(|(name, _)| *name == keys::node_name(&notice.key));
-        let held: Vec<&Notice> = notices.iter().filter(|notice| had(notice)).collect();
-        // A kept relay with no notice now is still kept apart from by its owner, which the chain names.
-        let owners: Vec<TAddr> = kept.iter().filter_map(|(name, _)| owner(name)).collect();
-        let free = |notice: &&Notice| owner(&keys::node_name(&notice.key)).is_none_or(|of| !owners.contains(&of));
-        let open = notices.iter().filter(|notice| !had(notice) && held.iter().all(|one| apart(notice, one, since)));
-        let open = open.filter(free);
         let lot = hash(Tag::Route, &[randomness, b"kept", &[u8::try_from(kept.len()).unwrap_or(0)]]);
         let lot: [u8; 32] = lot[..32].try_into().unwrap_or(*randomness);
-        let Some(drawn) = first(open.cloned().collect(), &[], since, height, &lot).into_iter().next() else { break };
+        let names: Vec<[u8; 32]> = kept.iter().map(|(name, _)| *name).collect();
+        let Some(drawn) = another(&names, notices, since, height, &lot) else { break };
         let back = u64::from_le_bytes(std::array::from_fn(|at| lot[at])) % (TERM / 10);
         kept.push((keys::node_name(&drawn.key), now.saturating_sub(back)));
     }
     kept
+}
+
+/// A first relay beside those `kept`, drawn by `randomness` among `notices` as [`first`] draws at `height`: of another
+/// owner than theirs, and apart from those of them that have a notice. `None` if there is none.
+#[must_use]
+pub fn another(
+    kept: &[[u8; 32]],
+    notices: &[Notice],
+    since: &[([u8; 32], TAddr, u64)],
+    height: u64,
+    randomness: &[u8; 32],
+) -> Option<Notice> {
+    let owner = |name: &[u8; 32]| since.iter().find(|(of, ..)| of == name).map(|(_, owner, _)| *owner);
+    let held: Vec<&Notice> = notices.iter().filter(|notice| kept.contains(&keys::node_name(&notice.key))).collect();
+    // A kept relay with no notice now is still kept apart from by its owner, which the chain names.
+    let owners: Vec<TAddr> = kept.iter().filter_map(owner).collect();
+    let free = |notice: &&Notice| owner(&keys::node_name(&notice.key)).is_none_or(|of| !owners.contains(&of));
+    // No relay is apart from itself, so none of those kept is drawn.
+    let open = notices.iter().filter(|notice| held.iter().all(|one| apart(notice, one, since)));
+    first(open.filter(free).cloned().collect(), &[], since, height, randomness).into_iter().next()
 }
 
 /// Each of `notices`' group, as the least index of the relays it is joined to: by one owner among `registered`, or

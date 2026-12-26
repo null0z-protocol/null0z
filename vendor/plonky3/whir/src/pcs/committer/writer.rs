@@ -121,6 +121,15 @@ where
                     &unpacked
                 }
             };
+            // A scheme that makes the codeword again when it opens it is spared holding it.
+            let base = EF::flatten_slice_to_base(message);
+            if let Some(committed) = base.zip(dft.encode_coset()).and_then(|(base, encode)| {
+                let message = RowMajorMatrixView::new(base, width * EF::DIMENSION);
+                extension_mmcs.commit_base_cosets(message, encode, log_inv_rate)
+            }) {
+                p3_util::wipe(&mut unpacked);
+                return committed;
+            }
             let encoded = info_span!("dft", height, width).in_scope(|| {
                 dft.encode_extension_batch_borrowed(
                     RowMajorMatrixView::new(message, width),

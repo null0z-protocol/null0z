@@ -1,0 +1,12 @@
+# A thing paid for in parts. The seller puts it in, and the buyer adds a part to it at a time.
+# When no part is left, the buyer takes the thing and the seller the money.
+
+state seller:4 buyer:4 part left
+
+need taken = 1 and taken2 = 0 and goes_on = 1 and goes_on2 = 0
+need after.seller = before.seller and after.buyer = before.buyer and after.part = before.part
+
+need (secret = before.buyer and before.left > 0 and after.left = before.left - 1
+    and out1.value = in.value + before.part and out1.amount = in.amount)
+  or (secret = before.buyer and before.left = 0 and after.left = 0 and out1.value = in.value)
+  or (secret = before.seller and before.left = 0 and after.left = 0 and out1.amount = in.amount)

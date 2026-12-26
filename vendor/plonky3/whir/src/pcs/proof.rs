@@ -171,6 +171,17 @@ pub enum QueryOpenings<F, EF, P> {
 }
 
 impl<F: Clone + Send + Sync, EF, MT: Mmcs<F>> WhirProof<F, EF, MT> {
+    /// Whether every round opened rows: a commitment that no longer makes what it holds opens none
+    /// ([`Mmcs::open_multi_batch`]).
+    pub fn opened(&self) -> bool {
+        (self.rounds.iter().map(|round| &round.openings))
+            .chain([&self.final_openings])
+            .all(|openings| match openings {
+                QueryOpenings::Base(opening) => !opening.rows.is_empty(),
+                QueryOpenings::Extension(opening) => !opening.rows.is_empty(),
+            })
+    }
+
     /// Retrieve the PoW witness at a given round index.
     pub(crate) fn get_pow_after_commitment(&self, round_index: usize) -> Option<F> {
         self.rounds

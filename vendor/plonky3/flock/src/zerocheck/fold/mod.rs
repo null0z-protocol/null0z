@@ -2,7 +2,7 @@
 //!
 //! The map is GF(2)-linear in the row, so it splits into one 8-bit piece per byte.
 //!
-//! - Portable: a 256-entry subset-sum table per byte.
+//! - Halves: two 16-entry tables per input and output byte, read by a shuffle for 64 rows at once.
 //! - Byte-sliced: one `8 x 8` bit matrix per input and output byte, applied to 64 rows at once.
 
 #[cfg(any(all(
@@ -14,17 +14,19 @@
     target_feature = "vpclmulqdq"
 )))]
 mod gfni;
-#[cfg_attr(
-    all(
+#[cfg(any(
+    test,
+    not(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
         target_feature = "avx512bw",
         target_feature = "avx512vbmi",
         target_feature = "gfni",
         target_feature = "vpclmulqdq"
-    ),
-    allow(dead_code)
-)]
+    ))
+))]
+mod halves;
+#[cfg(test)]
 mod portable;
 
 use alloc::vec::Vec;
@@ -46,7 +48,7 @@ mod selected {
     ))]
     pub(super) type Kernel = super::gfni::Fold<p3_binary_field::byteslice::Native>;
 
-    /// The subset-sum tables.
+    /// The fold by the bytes' halves.
     #[cfg(not(all(
         target_arch = "x86_64",
         target_feature = "avx512f",
@@ -55,7 +57,7 @@ mod selected {
         target_feature = "gfni",
         target_feature = "vpclmulqdq"
     )))]
-    pub(super) type Kernel = super::portable::Tables;
+    pub(super) type Kernel = super::halves::Fold;
 }
 
 /// The weights of every bit of a row, prepared for folding.
@@ -151,18 +153,21 @@ mod tests {
             .sum()
     }
 
-    /// Full blocks then a short one, against the definition and the portable tables.
+    /// Full blocks then a short one, both kernels against the definition and the tables.
     fn check<const CHUNKS: usize>(seed: u64) {
         let mut rng = SmallRng::seed_from_u64(seed);
         let weights: Vec<Poly320> = (0..8 * CHUNKS).map(|_| rng.random()).collect();
         let fold = BitFold::new(&weights);
-        let tables = portable::Tables::new(&weights);
+        let (halves, tables) = (halves::Fold::new(&weights), portable::Tables::new(&weights));
         for len in [BLOCK, 5] {
             let rows: Vec<[u8; CHUNKS]> = (0..len)
                 .map(|_| core::array::from_fn(|_| rng.random()))
                 .collect();
             let mut out = [Poly320::ZERO; BLOCK];
             fold.fold_block(&rows, &mut out);
+            let mut by_halves = [Poly320::ONE; BLOCK];
+            halves.fold_block(&rows, &mut by_halves);
+            assert_eq!(by_halves[..len], out[..len], "CHUNKS={CHUNKS}");
             for (p, row) in rows.iter().enumerate() {
                 assert_eq!(out[p], reference(&weights, row), "CHUNKS={CHUNKS}, row {p}");
                 assert_eq!(tables.fold_row(row), out[p], "CHUNKS={CHUNKS}, row {p}");

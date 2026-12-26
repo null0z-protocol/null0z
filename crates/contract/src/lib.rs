@@ -11,6 +11,8 @@
 #![forbid(unsafe_code)]
 #![deny(missing_docs)]
 
+pub mod kit;
+
 use hash::{Digest, Tag, hash};
 use keys::TAddr;
 use tx::Asset;
@@ -28,11 +30,9 @@ pub const WORK: usize = 262_144;
 pub const SCAN: usize = 4;
 /// The most signatures one call checks.
 pub const SIGNED: usize = 4;
-/// How far under a transaction's own block a block lies before code reads its ID: code that names a height not yet
+/// How far under a transaction's own block a block lies before code reads its chance: code that names a height not yet
 /// mined is answered by a block nobody chose, and a short change of the chain's end changes no answer.
 pub const BURIED: u64 = 6;
-/// How far under a transaction's own block code still reads a block's ID: what a node keeps of them.
-pub const PAST: u64 = 2_016;
 /// The first byte of code of this kind. Another kind can come at a height.
 pub const KIND: u8 = 0;
 
@@ -95,8 +95,8 @@ pub mod op {
     pub const TX: u8        = 26;
     /// The height the transaction is valid from.
     pub const FIRST: u8     = 27;
-    /// The ID of the block at the height on top; refuses a block the chain does not show code: one less than
-    /// [`BURIED`](super::BURIED) under the transaction's own, or more than [`PAST`](super::PAST) under it.
+    /// The chance of the block at the height on top ([`chance`](super::chance)); refuses a block the chain does not
+    /// show code: one less than [`BURIED`](super::BURIED) under the transaction's own. A block once shown is shown for good.
     pub const BLOCK: u8     = 28;
     /// How many coins the transaction spends (the byte that follows is 0) or makes (1).
     pub const COUNT: u8     = 29;
@@ -117,13 +117,20 @@ pub mod op {
     pub const HELD: u8      = 36;
     /// How many of them carry a token or an object of this contract's.
     pub const OURS: u8      = 37;
-    /// How many of them carry this contract's token whose name and marks, 17 bytes, are the top.
+    /// How many of them carry this contract's token whose name, marks and places, 18 bytes, are the top.
     pub const OF: u8        = 38;
     /// The sum of that token over them; refuses on overflow.
     pub const TOTAL: u8     = 39;
     /// The height of the block the transaction is in; of the next block, for one that waits. Code that fixes a height
     /// by it says yes at that height alone, so it allows a few heights or its transaction is made again.
     pub const HEIGHT: u8    = 40;
+}
+
+/// What code reads of a block, to draw from: a hash of its ID and never the ID, so that no code comes to need the ID
+/// there.
+#[must_use]
+pub fn chance(id: &Digest) -> Digest {
+    hash(Tag::Chance, &[id])
 }
 
 /// A public coin as code reads it.
@@ -138,7 +145,7 @@ pub struct Coin {
     pub from: Option<(Digest, u32)>,
 }
 
-/// What a contract's code may read: one transaction, and nothing of the chain but the IDs of blocks.
+/// What a contract's code may read: one transaction, and nothing of the chain but its blocks' chances.
 pub struct Call<'a> {
     /// The contract's address.
     pub contract: &'a TAddr,
@@ -154,14 +161,41 @@ pub struct Call<'a> {
     pub spent: &'a [Coin],
     /// The coins it makes, in its order.
     pub made: &'a [Coin],
-    /// The ID of the block at a height, if the chain shows it to code: who calls sees to [`BURIED`] and [`PAST`].
+    /// The chance of the block at a height, if the chain shows it to code: who calls sees to [`BURIED`].
     pub block: &'a dyn Fn(u64) -> Option<Digest>,
 }
 
-/// Whether `code` says yes to `call`: it is of this kind, not too long, and runs to its end.
+/// What code answers a call, the best first and the worst last: a no that read the chain's tip may be another tip's yes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Answer {
+    /// It is of this kind, not too long, and runs to its end, and read nothing that changes with the tip: a yes at every
+    /// tip.
+    Yes,
+    /// It says yes, and read its block's height or a block's chance, which another tip may answer otherwise.
+    Here,
+    /// It does not, and read its block's height or a block's chance, which another tip answers otherwise.
+    NotHere,
+    /// It does not, and read nothing that changes with the tip: so at every tip, as a bad signature.
+    No,
+}
+
+/// What `code` answers `call`.
+#[must_use]
+pub fn answer(code: &[u8], call: &Call) -> Answer {
+    let mut stack = Stack::default();
+    let ran = code.split_first().is_some_and(|(kind, code)| *kind == KIND && run(code, call, &mut stack).is_some());
+    match (code.len() <= SIZE && ran, stack.tip) {
+        (true, false) => Answer::Yes,
+        (true, true) => Answer::Here,
+        (false, true) => Answer::NotHere,
+        (false, false) => Answer::No,
+    }
+}
+
+/// Whether `code` says yes to `call`.
 #[must_use]
 pub fn allows(code: &[u8], call: &Call) -> bool {
-    code.len() <= SIZE && code.split_first().is_some_and(|(kind, code)| *kind == KIND && run(code, call).is_some())
+    answer(code, call) <= Answer::Here
 }
 
 #[derive(Clone, PartialEq)]
@@ -176,6 +210,8 @@ struct Stack {
     values: Vec<Value>,
     held: usize,
     work: usize,
+    /// Whether it read its block's height or a block's chance.
+    tip: bool,
 }
 
 impl Stack {
@@ -224,8 +260,8 @@ fn size(value: &Value) -> usize {
     }
 }
 
-fn run(mut code: &[u8], call: &Call) -> Option<()> {
-    let (mut stack, mut signed) = (Stack::default(), 0);
+fn run(mut code: &[u8], call: &Call, stack: &mut Stack) -> Option<()> {
+    let mut signed = 0;
     while let Some((&op, rest)) = code.split_first() {
         code = rest;
         match op {
@@ -250,10 +286,10 @@ fn run(mut code: &[u8], call: &Call) -> Option<()> {
             }
             _ => {
                 let value = match op {
-                    op::NUMBER..=op::SWAP => moved(op, &mut code, &mut stack)?,
-                    op::ADD..=op::EITHER => counted(op, &mut stack)?,
-                    op::JOIN..=op::HASH => cut(op, &mut stack)?,
-                    _ => read(op, &mut code, &mut stack, call)?,
+                    op::NUMBER..=op::SWAP => moved(op, &mut code, stack)?,
+                    op::ADD..=op::EITHER => counted(op, stack)?,
+                    op::JOIN..=op::HASH => cut(op, stack)?,
+                    _ => read(op, &mut code, stack, call)?,
                 };
                 stack.push(value)?;
             }
@@ -332,6 +368,7 @@ fn read(op: u8, code: &mut &[u8], stack: &mut Stack, call: &Call) -> Option<Valu
         1 => Some(call.made),
         _ => None,
     };
+    stack.tip |= op == op::HEIGHT || op == op::BLOCK;
     Some(match op {
         op::ARG => Bytes(call.args.get(stack.place()?)?.clone()),
         op::ARGS => Number(u64::try_from(call.args.len()).ok()?),
@@ -350,9 +387,9 @@ fn read(op: u8, code: &mut &[u8], stack: &mut Stack, call: &Call) -> Option<Valu
             let ours = |coin: &&Coin| coin.carries.as_ref().is_some_and(|asset| issuer(asset) == call.contract);
             let amounts = |named: Vec<u8>| {
                 coins.iter().filter_map(move |coin| match &coin.carries {
-                    Some(Asset::Token(token, amount)) if token.issuer == *call.contract => {
-                        (named.split_first_chunk() == Some((&token.name, &[token.marks][..]))).then_some(*amount)
-                    }
+                    Some(Asset::Token(token, amount)) if token.issuer == *call.contract => (named.split_first_chunk()
+                        == Some((&token.name, &[token.marks, token.places][..])))
+                    .then_some(*amount),
                     _ => None,
                 })
             };

@@ -2,7 +2,9 @@
 //!
 //! The bits of rows `8s .. 8s + 8` at position `i` form the stripe byte `(s, i)`.
 //!
-//! The fold is GF(2)-linear in each stripe byte, so every kernel maps stripe bytes through a 256-entry sum table or a GFNI matrix.
+//! The fold is GF(2)-linear in each stripe byte, so every kernel maps stripe bytes through a GFNI matrix or, half a
+//! byte at a time, through 16-entry tables read by a shuffle. A 256-entry table serves other fields than the
+//! prover's, and is the reference.
 
 #[cfg(any(
     test,
@@ -16,6 +18,7 @@
     )
 ))]
 mod gfni;
+mod halves;
 #[cfg_attr(
     all(
         target_arch = "x86_64",
@@ -29,7 +32,6 @@ mod gfni;
 )]
 mod portable;
 
-use alloc::vec;
 use alloc::vec::Vec;
 
 #[allow(
@@ -38,8 +40,8 @@ use alloc::vec::Vec;
 )]
 use p3_field::PrimeCharacteristicRing;
 
-use crate::PackedGf2x64;
 use crate::byteslice::transpose_bits;
+use crate::{PackedGf2x64, Poly320};
 
 /// Bits of one packed word, as a base-two logarithm.
 const LOG_WORD_BITS: usize = 6;
@@ -58,20 +60,17 @@ impl<'a> Stripes<'a> {
     ///
     /// # Panics
     ///
-    /// - An instance is not whole words, or the instances do not tile whole stripes.
+    /// - An instance is not whole words, or the words are not whole instances.
     pub(crate) fn new(z: &'a [u64], k_log: usize) -> Self {
         assert!(k_log >= LOG_WORD_BITS, "an instance is whole words");
         let words = 1 << (k_log - LOG_WORD_BITS);
-        assert!(
-            z.len().is_multiple_of(8 * words),
-            "the instances tile whole stripes of eight"
-        );
+        assert!(z.len().is_multiple_of(words), "whole instances");
         Self { z, words }
     }
 
-    /// Stripes, one per eight instances.
+    /// Stripes, one per eight instances. The last may have fewer, and has zeros for the others.
     pub(crate) const fn len(&self) -> usize {
-        self.z.len() / (8 * self.words)
+        self.z.len().div_ceil(8 * self.words)
     }
 
     /// Positions per instance.
@@ -83,7 +82,10 @@ impl<'a> Stripes<'a> {
     #[inline(always)]
     pub(crate) fn bytes(&self, s: usize, g: usize) -> [u8; 64] {
         let first = 8 * s * self.words + g;
-        let rows: [u64; 8] = core::array::from_fn(|r| self.z[first + r * self.words]);
+        let rows: [u64; 8] = core::array::from_fn(|r| {
+            let word = self.z.get(first + r * self.words);
+            word.copied().unwrap_or(0)
+        });
         let bytes = PackedGf2x64::as_bytes(PackedGf2x64::from_bits_slice(&rows));
         transpose_bits(&bytes.as_chunks::<64>().0[0])
     }
@@ -117,45 +119,32 @@ pub fn fold_rows<F: p3_field::Field>(
         "one weight per row"
     );
     assert!(useful_bits <= 1 << log_row_bits, "useful bits fit a row");
-    // Fewer than eight rows fill no stripe.
-    if weights.len() < 8 {
-        return fold_bits(words, log_row_bits, weights);
-    }
-    // The rows past the last whole stripe fold bit by bit, on top of the striped fold.
-    let whole = weights.len() / 8 * 8;
-    if whole < weights.len() {
-        let split = whole * row_words;
-        let mut out = fold_rows(
-            &words[..split],
-            log_row_bits,
-            useful_bits,
-            &weights[..whole],
-        );
-        let tail = fold_bits(&words[split..], log_row_bits, &weights[whole..]);
-        for (out, tail) in out.iter_mut().zip(tail) {
-            *out += tail;
-        }
-        return out;
-    }
+    // Groups of 64 positions holding a useful bit; a straddling group folds its zeros harmlessly. Rows that fill no
+    // stripe are folded whole.
+    let groups = if weights.len() < 8 {
+        row_words
+    } else {
+        useful_bits.div_ceil(64)
+    };
+    // The rows that the last stripe lacks weigh nothing.
+    let mut weights = weights.to_vec();
+    weights.resize(weights.len().next_multiple_of(8), F::ZERO);
     let stripes = Stripes::new(words, log_row_bits);
-    // Groups of 64 positions holding a useful bit; a straddling group folds its zeros harmlessly.
-    let groups = useful_bits.div_ceil(64);
-    #[cfg(all(
-        target_arch = "x86_64",
-        target_feature = "avx512f",
-        target_feature = "avx512bw",
-        target_feature = "avx512vbmi",
-        target_feature = "gfni",
-        target_feature = "vpclmulqdq"
-    ))]
-    {
-        use crate::Poly320;
-        use crate::byteslice::Native;
-        // The sliced kernel is written for the 320-bit field only.
-        if core::any::TypeId::of::<F>() == core::any::TypeId::of::<Poly320>() {
-            // SAFETY: `F` is `Poly320`, so both casts are between identical types.
-            let weights = unsafe { &*(core::ptr::from_ref(weights) as *const [Poly320]) };
-            let same = |v: Vec<Poly320>| unsafe { core::mem::transmute::<Vec<Poly320>, Vec<F>>(v) };
+    // These kernels are written for the 320-bit field only, which the witness of a proof is folded into.
+    if core::any::TypeId::of::<F>() == core::any::TypeId::of::<Poly320>() {
+        // SAFETY: `F` is `Poly320`, so both casts are between identical types.
+        let weights = unsafe { &*(core::ptr::from_ref(&weights[..]) as *const [Poly320]) };
+        let same = |v: Vec<Poly320>| unsafe { core::mem::transmute::<Vec<Poly320>, Vec<F>>(v) };
+        #[cfg(all(
+            target_arch = "x86_64",
+            target_feature = "avx512f",
+            target_feature = "avx512bw",
+            target_feature = "avx512vbmi",
+            target_feature = "gfni",
+            target_feature = "vpclmulqdq"
+        ))]
+        {
+            use crate::byteslice::Native;
             if gfni::fits(&stripes, gfni::WIDE_TILE) {
                 return same(gfni::partial_fold::<Native, { gfni::WIDE_TILE }>(
                     stripes, groups, weights,
@@ -167,33 +156,35 @@ pub fn fold_rows<F: p3_field::Field>(
                 ));
             }
         }
+        return same(halves::fold(&stripes, groups, weights));
     }
-    portable::fold_tables(stripes, groups, weights)
-}
-
-/// The definition, bit by bit.
-fn fold_bits<F: p3_field::Field>(z: &[u64], k_log: usize, eq_outer: &[F]) -> Vec<F> {
-    let mut out = vec![F::ZERO; 1 << k_log];
-    for (o, &eq) in eq_outer.iter().enumerate() {
-        for (i, out) in out.iter_mut().enumerate() {
-            let bit = (o << k_log) + i;
-            if (z[bit / 64] >> (bit % 64)) & 1 == 1 {
-                *out += eq;
-            }
-        }
-    }
-    out
+    portable::fold_tables(stripes, groups, &weights)
 }
 
 #[cfg(test)]
 mod tests {
+    use alloc::vec;
+
     use proptest::prelude::*;
     use rand::rngs::SmallRng;
     use rand::{Rng, RngExt, SeedableRng};
 
     use super::*;
-    use crate::Poly320;
     use crate::byteslice::{Model, SliceRegister, transpose_rows};
+
+    /// The definition, bit by bit.
+    fn fold_bits<F: p3_field::Field>(z: &[u64], k_log: usize, eq_outer: &[F]) -> Vec<F> {
+        let mut out = vec![F::ZERO; 1 << k_log];
+        for (o, &eq) in eq_outer.iter().enumerate() {
+            for (i, out) in out.iter_mut().enumerate() {
+                let bit = (o << k_log) + i;
+                if (z[bit / 64] >> (bit % 64)) & 1 == 1 {
+                    *out += eq;
+                }
+            }
+        }
+        out
+    }
 
     /// A random witness of `2^n_log` instances, zero from `useful` on in each.
     fn witness(rng: &mut SmallRng, k_log: usize, n_log: usize, useful: usize) -> Vec<u64> {
@@ -210,7 +201,8 @@ mod tests {
 
     #[test]
     fn every_kernel_is_the_definition() {
-        // Fixture state, (k_log, n_log, useful): no stripe, a few stripes, narrow and wide tiles, padded instances.
+        // Fixture state, (k_log, n_log, useful): part of a stripe, a few stripes, narrow and wide tiles, padded
+        // instances.
         let cases = [
             (6, 0, 64),
             (6, 2, 40),
@@ -233,15 +225,19 @@ mod tests {
                 want,
                 "dispatch {k_log} {n_log} {useful}"
             );
-            if n_log < 3 {
-                continue;
-            }
+            let mut eq = eq;
+            eq.resize(eq.len().next_multiple_of(8), Poly320::ZERO);
             let stripes = Stripes::new(&z, k_log);
             let groups = useful.div_ceil(64);
             assert_eq!(
                 portable::fold_tables(stripes, groups, &eq),
                 want,
                 "tables {k_log} {n_log} {useful}"
+            );
+            assert_eq!(
+                halves::fold(&stripes, groups, &eq),
+                want,
+                "halves {k_log} {n_log} {useful}"
             );
             assert_eq!(
                 portable::fold_by_positions(&stripes, groups, &eq),

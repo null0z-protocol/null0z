@@ -7,15 +7,19 @@
 //!
 //! The one secret opens both halves, so whoever sees it on one chain finds the other half by it: a swap links
 //! the two payments for anyone who looks.
+//!
+//! Private escrow is the same lock on this chain alone ([`wallet::escrow`]): `escrow-pay` locks the seller's note and
+//! sends the arbiter its secret, `escrow-release` sends the seller the secret, `escrow-claim` takes the note with it,
+//! `escrow-refund` takes it back from the height, and `escrow-list` shows each escrow the wallet is in.
 
-use super::{address, follow, lock_in, locked, number, random, units, usage};
+use super::{address, coins, follow, lock_in, locked, number, payee, random, say, units, usage};
 use note::LockHash;
 use sha2::{Digest as _, Sha256};
 use std::io::{self, Error, ErrorKind};
-use wallet::{Ledger, Spent, Swap, Viewer};
+use wallet::{Ledger, Spent, Swap, Viewer, escrow};
 
 /// What a command on locked notes puts in a payment: whom it pays, the locked note it spends and its swap.
-type Made<'a> = (Vec<(keys::Address, u64, [u8; note::MEMO])>, Option<Spent<'a>>, Option<Swap>);
+pub(super) type Made<'a> = (Vec<(keys::Address, u64, [u8; note::MEMO])>, Option<Spent<'a>>, Option<Swap>);
 
 /// The commands of this file.
 pub const OWN: [&str; 5] = ["swap-secret", "swap-hex", "swap-import", "swap-watch", "swap-htlc"];
@@ -56,35 +60,53 @@ pub fn command(command: &str, rest: &[&str]) -> io::Result<()> {
 /// wallet's again `blocks` from now; `swap-claim <place> <secret file>` takes a note locked to this wallet with
 /// the secret, which the claim shows; `swap-refund <place>` and `take <place>` take one back from its lock's height
 /// (a saving of this wallet's at any time).
+///
+/// `escrow-pay <seller's address file> <amount> <arbiter's address file> <blocks> [memo]` pays the seller a note
+/// locked as `swap-lock` locks one and the arbiter the secret; `escrow-release <place> <seller's address file>` sends
+/// the seller the secret of the escrow at that place, the buyer's or the arbiter's; `escrow-claim <place>` takes the
+/// note there with the secret a release brought; `escrow-refund <place>` is `swap-refund`.
 pub fn made<'a>(command: &str, rest: &[&str], ledger: &'a Ledger) -> io::Result<Made<'a>> {
     match (command, rest) {
+        ("escrow-pay", [seller, amount, arbiter, blocks, memo @ ..]) if memo.len() <= 1 => {
+            let blocks = number(blocks)?;
+            // The seller's claim must be mined before the height, or the secret released would open nothing.
+            if blocks <= MARGIN {
+                return Err(Error::other(format!(
+                    "an escrow is held for more than {MARGIN} blocks, so it can be claimed"
+                )));
+            }
+            let height = ledger.end.height.saturating_add(blocks);
+            let seller = payee(seller, amount, memo.first().copied().unwrap_or_default())?;
+            say(&format!("held for the seller until released; this wallet's again from block {height}"));
+            let to = vec![seller, (address(arbiter)?, escrow::LEAST, [0; note::MEMO])];
+            Ok((to, None, Some(Swap::Escrow { height })))
+        }
+        ("escrow-release", [place, seller]) => {
+            let (secret, owner) = ledger
+                .escrow_secret(number(place)?)
+                .ok_or_else(|| Error::other("this wallet holds the secret of no escrow at that place"))?;
+            let seller = address(seller)?;
+            if owner.is_some_and(|owner| owner != seller.owner) {
+                return Err(Error::other("that address is not the seller's: the escrow pays another"));
+            }
+            Ok((vec![(seller, escrow::LEAST, escrow::memo(&secret))], None, None))
+        }
+        ("escrow-claim", [place]) => {
+            let (coin, _) = locked(ledger, place)?;
+            let secret = ledger.carried().map(|(_, secret)| secret).find(|secret| escrow::unlocks(coin, secret));
+            claim(ledger, place, secret.ok_or_else(|| Error::other("no release has brought the secret yet"))?)
+        }
+        ("escrow-refund", [place]) => made("swap-refund", &[*place], ledger),
         ("swap-lock", [file, amount, lock, blocks]) => {
             let ((hash, with), height) = (self::lock(lock)?, ledger.end.height.saturating_add(number(blocks)?));
-            println!("locked to the hash; this wallet's again from block {height}");
-            println!("{ORDER}");
+            say(&format!("locked to the hash; this wallet's again from block {height}\n{ORDER}"));
             let to = vec![(address(file)?, units(amount)?, [0; note::MEMO])];
             Ok((to, None, Some(Swap::Lock { hash, with, height })))
         }
-        ("swap-claim", [place, secret]) => {
-            let (coin, path) = locked(ledger, place)?;
-            let secret = lock_in('s', secret)?;
-            let opens = coin.note.lock.as_ref().is_some_and(|lock| note::locked_by(lock.with, &secret) == lock.hash);
-            if !ledger.own(coin) || !opens {
-                return Err(Error::other("that secret does not open a note locked to this wallet at that place"));
-            }
-            // A claim shows the secret. Too near the refund's height, the payer can take the note back and the
-            // other chain's coins with the secret too, so it is not made.
-            let refund = coin.note.lock.as_ref().map_or(0, |lock| lock.height);
-            if ledger.end.height.saturating_add(MARGIN) >= refund {
-                return Err(Error::other(format!(
-                    "the payer may take this note back from block {refund}, too near to claim it safely; not claimed"
-                )));
-            }
-            Ok((vec![], Some((coin, path)), Some(Swap::Claim(secret))))
-        }
+        ("swap-claim", [place, secret]) => claim(ledger, place, lock_in('s', secret)?),
         ("swap-refund" | "take", [place]) => {
             let (coin, path) = locked(ledger, place)?;
-            let opens = coin.note.lock.as_ref().map_or(0, |lock| lock.height);
+            let opens = coin.note.swap().map_or(0, |lock| lock.height);
             if !ledger.own(coin) && ledger.end.height < opens {
                 return Err(Error::other(format!("its lock opens to this wallet at block {opens}")));
             }
@@ -92,6 +114,46 @@ pub fn made<'a>(command: &str, rest: &[&str], ledger: &'a Ledger) -> io::Result<
         }
         _ => usage(),
     }
+}
+
+/// Takes the note locked to this wallet at `place` with `secret`, which the claim shows.
+pub(super) fn claim<'a>(ledger: &'a Ledger, place: &str, secret: [u8; 32]) -> io::Result<Made<'a>> {
+    let (coin, path) = locked(ledger, place)?;
+    if !ledger.own(coin) || !escrow::unlocks(coin, &secret) {
+        return Err(Error::other("that secret does not open a note locked to this wallet at that place"));
+    }
+    // A claim shows the secret. Too near the refund's height, the payer can take the note back and the other chain's
+    // coins with the secret too, so it is not made.
+    let refund = coin.note.swap().map_or(0, |lock| lock.height);
+    if ledger.end.height.saturating_add(MARGIN) >= refund {
+        return Err(Error::other(format!(
+            "the payer may take this note back from block {refund}, too near to claim it safely; not claimed"
+        )));
+    }
+    Ok((vec![], Some((coin, path)), Some(Swap::Claim(secret))))
+}
+
+/// `escrow-list`: each escrow the wallet is in. A seller and an arbiter compare the lock: the arbiter holds the
+/// secret of the seller's note only if both show the same one.
+pub fn listed(ledger: &Ledger) {
+    for held in ledger.escrows() {
+        let (place, lock) = (held.place, shown(held.with, &held.lock));
+        let value = held.value.map_or_default(|value| format!(" {} NLZ,", coins(value)));
+        let height = held.height.map_or_default(|height| format!(", the buyer's again from block {height}"));
+        let released = if held.released { ", released" } else { "" };
+        let role = match held.role {
+            escrow::Role::Buyer => "paid",
+            escrow::Role::Seller => "held for this wallet",
+            escrow::Role::Arbiter => "arbiter",
+        };
+        println!("{role}, place {place}:{value} lock {lock}{height}{released}");
+    }
+    println!("read to block {}", ledger.end.height);
+}
+
+/// A lock as text, as a lock file holds it.
+fn shown(with: LockHash, hash: &[u8; 32]) -> String {
+    wallet::lock_text(kind(with), hash)
 }
 
 /// The fewest blocks a claim must leave before the refund's height, for it to be mined in time
@@ -112,7 +174,7 @@ pub fn lock(file: &str) -> io::Result<([u8; 32], LockHash)> {
         .or_else(|_| lock_in('e', file).map(|hash| (hash, LockHash::Keccak256)))
 }
 
-fn kind(with: LockHash) -> char {
+pub(crate) fn kind(with: LockHash) -> char {
     match with {
         LockHash::Sha256 => 'k',
         LockHash::Keccak256 => 'e',
@@ -123,7 +185,13 @@ fn kind(with: LockHash) -> char {
 /// writes it to `secret` if one does: what the other side of a swap learns once its counterpart has claimed here.
 fn watch(node: &str, lock: &str, secret: &str) -> io::Result<()> {
     let (hash, with) = self::lock(lock)?;
-    let (ledger, ..) = follow(None, Ledger::new(Viewer::new(&[0; 32], 0)), false, (node, false), randomx::work())?;
+    let (ledger, ..) = follow(
+        None,
+        Ledger::new(Viewer::new(&[0; 32], 0)),
+        false,
+        (node, false),
+        randomx::work_on(wallet::checkers()),
+    )?;
     match ledger.shown.iter().find(|shown| note::locked_by(with, shown) == hash) {
         Some(shown) => {
             std::fs::write(secret, wallet::lock_text('s', shown))?;

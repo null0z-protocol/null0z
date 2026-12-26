@@ -11,7 +11,7 @@
 //! here, then sent on), `validateaddress <address>` (transparent, or unified for its transparent receiver),
 //! `estimatesmartfee` (the floor of a transaction with two outputs, not a rate a kilobyte), `getmempoolinfo`,
 //! `getconnectioncount`, `getnetworkinfo`, `getmininginfo` and `getnetworkhashps` (the hashes a block takes over
-//! the seconds it is meant to take, beside which an exchange sets Monero's for the share that merge-mines NLZ).
+//! the seconds it is meant to take).
 //! Provisional.
 
 use crate::{Node, hex, lock, random};
@@ -112,8 +112,7 @@ where
         Some("estimatesmartfee") => Ok(format!(r#"{{"feerate":{},"blocks":1}}"#, coins(tx::fee_floor(2, 0)))),
         Some("getmempoolinfo") => Ok(format!(r#"{{"loaded":true,"size":{waiting}}}"#)),
         Some("getconnectioncount") => Ok(peers.to_string()),
-        // Hashes a block takes over the seconds it is meant to take, as Monero's difficulty counts them: what an
-        // exchange sets beside Monero's own rate (its difficulty over 120 s) for the share that merge-mines NLZ.
+        // Hashes a block takes over the seconds it is meant to take.
         Some("getnetworkhashps") => Ok((difficulty / chain::TARGET).to_string()),
         Some("getmininginfo") => {
             let (height, hashps) = (state.height(), difficulty / chain::TARGET);

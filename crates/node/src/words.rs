@@ -81,7 +81,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         let forks = self.chain();
         let last = forks.header(&forks.state().tip()).map_or(0, |last| last.time);
-        if last + chain::WAIT >= now() {
+        if last + chain::WAIT >= self.now() {
             let from = lock(&self.locks).bars(forks.state().height());
             eprintln!("as a relay, this node signs payments from block {from}");
         }

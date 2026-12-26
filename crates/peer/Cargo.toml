@@ -9,12 +9,17 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+calls = { version = "0.1.0", path = "../calls" }
 chain = { version = "0.1.0", path = "../chain" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
+# What a relay's vote says (`Vote`); already under `coinbase`.
+finality = { version = "0.1.0", path = "../finality" }
 forks = { version = "0.1.0", path = "../forks" }
 hash = { version = "0.1.0", path = "../hash" }
 # A relay's name from its key, for which relays may share a path (`apart`); already under `tx`.
 keys = { version = "0.1.0", path = "../keys" }
+# The most bytes under a key of a contract's store, which bounds an answer about one (`CONTRACT`); already under `calls`.
+machine = { version = "0.1.0", path = "../machine" }
 state = { version = "0.1.0", path = "../state" }
 route = { version = "0.1.0", path = "../route" }
 tx = { version = "0.1.0", path = "../tx" }
@@ -22,5 +27,6 @@ tx = { version = "0.1.0", path = "../tx" }
 [dev-dependencies]
 keys = { path = "../keys" }
 coinbase = { path = "../coinbase" }
+link = { path = "../link" }
 money = { path = "../money" }
 note = { path = "../note" }

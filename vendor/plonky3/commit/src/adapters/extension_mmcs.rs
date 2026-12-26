@@ -3,10 +3,11 @@ use core::marker::PhantomData;
 use core::ops::Deref;
 
 use p3_field::{ExtensionField, Field};
+use p3_matrix::dense::RowMajorMatrixView;
 use p3_matrix::extension::FlatMatrixView;
 use p3_matrix::{Dimensions, Matrix};
 
-use crate::{BatchOpening, BatchOpeningRef, HidingMmcs, Mmcs, MmcsProofGeometry};
+use crate::{BatchOpening, BatchOpeningRef, EncodeCoset, HidingMmcs, Mmcs, MmcsProofGeometry};
 
 /// Errors encountered while verifying an extension-field MMCS opening.
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +72,19 @@ where
     EF: ExtensionField<F>,
     InnerMmcs: Mmcs<F>,
 {
+    /// [`Mmcs::commit_cosets`] of a message in its base field coordinates.
+    pub fn commit_base_cosets<M: Matrix<EF>>(
+        &self,
+        message: RowMajorMatrixView<'_, F>,
+        encode: EncodeCoset<F>,
+        log_cosets: usize,
+    ) -> Option<(
+        InnerMmcs::Commitment,
+        InnerMmcs::ProverData<FlatMatrixView<F, EF, M>>,
+    )> {
+        self.inner.commit_cosets(message, encode, log_cosets)
+    }
+
     fn base_dimensions(
         dimensions: &[Dimensions],
     ) -> Result<Vec<Dimensions>, ExtensionMmcsError<InnerMmcs::Error>> {

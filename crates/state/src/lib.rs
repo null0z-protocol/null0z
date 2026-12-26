@@ -15,15 +15,22 @@ use chain::Header;
 use coinbase::bonds::{Held, Return};
 pub use coinbase::checks::Report;
 pub use coinbase::wrong::Wrong;
+use coinbase::wrong::{Proof, Said};
 use coinbase::{Bonds, Checks, Coinbase, Registry};
+use full::{Back, Fulls};
 use hash::{Digest, Tag, hash};
 use keys::TAddr;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use tree::Tree;
-use tx::{Asset, Entry, Paid, Proved, Token, Tx};
+use tree::{Set, Tree};
+use tx::{Asset, Crosses, Entry, Paid, Proved, Token, Tx};
 
+mod full;
+mod root;
 mod saved;
+
+pub use calls::{Machine, longest};
+pub use full::{Asked, Came, Work};
 
 /// Block 0, the same on every node (spec: "Consensus"): at `chain::GENESIS_TIME` after `chain::GENESIS_PREV`,
 /// paying nothing, as the subsidy has it. Its ID is `chain::GENESIS_ID`.
@@ -36,12 +43,14 @@ pub fn genesis() -> Block {
         time: chain::GENESIS_TIME,
         difficulty: chain::START,
         tree: State::default().tree_after(&[]).unwrap_or([0; 64]),
+        state: State::default().root(),
+        last: [0; 64],
         txs: [0; 64],
         nonce: 0,
-        aux: vec![],
     };
     let coinbase = coinbase::pay(0, &[], [0; 32]);
-    let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![], merge: vec![] };
+    let mut b =
+        Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![], merge: vec![], results: vec![] };
     b.header.txs = b.txs_root();
     b
 }
@@ -50,6 +59,9 @@ pub fn genesis() -> Block {
 pub const VERSION: u16 = 1;
 /// How many recent block-end roots a transaction may name as its anchor (about 16.7 hours).
 pub const ANCHORS: usize = 200;
+/// The height relays vote from: from it a header's `last` may name a block, and a block may show two votes of a relay.
+/// Where none is set the tests have one, a few blocks after the first bond can be posted.
+const VOTES_FROM: u64 = if cfg!(test) { money::MATURITY + 7 } else { money::VOTES_FROM };
 
 /// A block: its header, its coinbase and its transactions.
 pub struct Block {
@@ -59,50 +71,62 @@ pub struct Block {
     pub coinbase: Coinbase,
     /// The relays' reports on the relays they checked in the stretch before (`coinbase::checks`).
     pub reports: Vec<Report>,
-    /// Relays' proved wrongs, each taking back the pay the relay still has held (`coinbase::wrong`).
+    /// Relays' proved wrongs, each taking of the relay's pay or bond (`coinbase::wrong`).
     pub wrongs: Vec<Wrong>,
     /// Applied in this order.
     pub txs: Vec<Tx>,
     /// One proof in place of the shielded transactions' own (spec: "Scalability"; `docs/block.md`), or empty.
     /// 64 bytes are its hash, standing where it was.
     pub merge: Vec<u8>,
+    /// What the transactions' calls to full contracts came to ([`calls::results`]), or empty where there are none. It
+    /// stands in blocks from `tx::FULL_FROM` on.
+    pub results: Vec<u8>,
 }
 
 impl Block {
     /// What `Header.txs` must be: a hash of the merge and of the wire bytes of the coinbase and every transaction,
-    /// the merge and each proof as its hash. A block with one corrupted proof has a different ID from the honest
-    /// one, and a block whose proofs were dropped has the same.
+    /// the merge and each proof as its hash and each transparent input's keys and signatures as theirs
+    /// ([`Tx::unsigned`]). A block with one corrupted proof or signature has a different ID from the honest one, and
+    /// a block whose proofs were dropped, or read without its signatures, has the same.
     #[must_use]
     pub fn txs_root(&self) -> Digest {
-        hash(Tag::Txs, &self.parts(true).iter().map(Vec::as_slice).collect::<Vec<_>>())
+        hash(Tag::Txs, &self.parts(Tx::unsigned, true).iter().map(Vec::as_slice).collect::<Vec<_>>())
     }
 
     /// Whether the block is its header's: `Header.txs` is [`Block::txs_root`], or what that was when the block
     /// was mined with its proofs and no merge, if it is held with a merge made later in their place.
     #[must_use]
     pub fn rooted(&self) -> bool {
-        let parts = self.parts(true);
+        let parts = self.parts(Tx::unsigned, true);
         let late = std::iter::once(&[][..]).chain(parts[1..].iter().map(Vec::as_slice)).collect::<Vec<_>>();
         self.header.txs == self.txs_root() || !self.merge.is_empty() && self.header.txs == hash(Tag::Txs, &late)
     }
 
-    /// The wire bytes: the header's fields in order, then the merge, the coinbase, the reports, the wrongs and each
-    /// transaction, each after its length as a `u32`; within the reports and the wrongs, each after its length.
+    /// The wire bytes: the header's fields in order, then the merge, the coinbase, the reports, the wrongs, what the
+    /// calls came to from `tx::FULL_FROM` on, and each transaction, each after its length as a `u32`; within the reports
+    /// and the wrongs, each after its length.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        self.written(false)
+        self.written(Tx::encode, false)
     }
 
     /// The wire bytes with each proof's hash where the proof is: a block that decodes with its transactions
     /// `pruned`, and is still its header's.
     #[must_use]
     pub fn light(&self) -> Vec<u8> {
-        self.written(true)
+        self.written(Tx::light, true)
     }
 
-    fn written(&self, light: bool) -> Vec<u8> {
+    /// The light bytes with each transparent input's keys and signatures as their hash: what a wallet reads, read
+    /// back by [`Block::decode_unsigned`], and still its header's.
+    #[must_use]
+    pub fn unsigned(&self) -> Vec<u8> {
+        self.written(Tx::unsigned, true)
+    }
+
+    fn written(&self, tx: fn(&Tx) -> Vec<u8>, light: bool) -> Vec<u8> {
         let mut b = self.header.encode();
-        for part in self.parts(light) {
+        for part in self.parts(tx, light) {
             b.extend(u32::try_from(part.len()).unwrap_or(u32::MAX).to_le_bytes());
             b.extend(part);
         }
@@ -112,7 +136,18 @@ impl Block {
     /// A block from wire bytes, or `None` unless every byte is used and each part decodes. Whether it follows the
     /// rules is for [`State::apply`] to judge.
     #[must_use]
-    pub fn decode(mut b: &[u8]) -> Option<Block> {
+    pub fn decode(b: &[u8]) -> Option<Block> {
+        Block::decoded(b, Tx::decode)
+    }
+
+    /// A block from its unsigned bytes ([`Block::unsigned`]): one a wallet reads, whose transparent inputs cannot be
+    /// spent as they are.
+    #[must_use]
+    pub fn decode_unsigned(b: &[u8]) -> Option<Block> {
+        Block::decoded(b, Tx::decode_unsigned)
+    }
+
+    fn decoded(mut b: &[u8], tx: fn(&[u8]) -> Option<Tx>) -> Option<Block> {
         let header = Header::decode(&mut b)?;
         let merge = part(&mut b)?.to_vec();
         let coinbase = Coinbase::decode(part(&mut b)?)?;
@@ -124,22 +159,25 @@ impl Block {
         while !proved.is_empty() {
             wrongs.push(Wrong::decode(part(&mut proved)?)?);
         }
+        let begun = (tx::FULL_FROM..).contains(&header.height);
+        let results = if begun { part(&mut b)?.to_vec() } else { vec![] };
         let mut txs = vec![];
         while !b.is_empty() {
-            txs.push(Tx::decode(part(&mut b)?)?);
+            txs.push(tx(part(&mut b)?)?);
         }
-        Some(Block { header, coinbase, reports, wrongs, txs, merge })
+        Some(Block { header, coinbase, reports, wrongs, txs, merge, results })
     }
 
-    /// The merge, the coinbase's wire bytes, the reports', the wrongs', then each transaction's; if `light`, the merge and each
-    /// proof as its hash.
-    fn parts(&self, light: bool) -> Vec<Vec<u8>> {
+    /// The merge, the coinbase's wire bytes, the reports', the wrongs', what the calls came to where a block says it,
+    /// then each transaction's as `tx` writes it; the merge as its hash if `light`.
+    fn parts(&self, tx: fn(&Tx) -> Vec<u8>, light: bool) -> Vec<Vec<u8>> {
         let hashed = light && !self.merge.is_empty() && self.merge.len() != 64;
         let merge = if hashed { hash(Tag::Light, &[&self.merge]).to_vec() } else { self.merge.clone() };
-        let tx = if light { Tx::light } else { Tx::encode };
         let reports = self.reports.iter().flat_map(|report| sized(&report.encode())).collect();
         let wrongs = self.wrongs.iter().flat_map(|wrong| sized(&wrong.encode())).collect();
-        [merge, self.coinbase.encode(), reports, wrongs].into_iter().chain(self.txs.iter().map(tx)).collect()
+        let results = (tx::FULL_FROM..).contains(&self.header.height).then(|| self.results.clone());
+        let before = [merge, self.coinbase.encode(), reports, wrongs].into_iter().chain(results);
+        before.chain(self.txs.iter().map(tx)).collect()
     }
 }
 
@@ -181,6 +219,11 @@ fn part<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
 pub enum Reject {
     /// Unknown consensus version.
     Version,
+    /// `Header.last` is not the ID of a block of the header's own chain below it, or that block is lower than the one
+    /// the block before named. Below the height relays vote from (`money::VOTES_FROM`): it is not zeros.
+    Last,
+    /// `Header.state` is not the hash of the state the block is built on ([`State::root`]).
+    State,
     /// Not the next height.
     Height,
     /// Does not build on the tip.
@@ -219,9 +262,13 @@ pub enum Reject {
     Proof,
     /// A transparent input that names no unspent output, or one spent twice in this block.
     Unspent,
-    /// A transparent input without its owner's key and signature, or a contract's code that says no: as a signature
-    /// does, it holds for the transaction whatever the tip, so a node that is handed one drops who handed it.
+    /// A transparent input without its owner's key and signature, or a contract's code that says no having read
+    /// nothing of the tip: as a signature does, it holds for the transaction whatever the tip, so a node that is
+    /// handed one drops who handed it.
     Signature,
+    /// A contract's code that says no having read its block's height or a block's chance: another tip may say yes, so
+    /// who handed it over is not blamed.
+    Code,
     /// A transaction with nothing shielded whose inputs are not its outputs plus its fee.
     Balance,
     /// More transparent bytes than a block may hold.
@@ -240,14 +287,26 @@ pub enum Reject {
     /// A bond posted below the bond in force, or under a name a live one has; or a change of a bond that is not the
     /// chain's, or without a coin of its owner's spent (`coinbase::Bonds::admits`).
     Relay,
-    /// A wrong that proves nothing, is too old, was proved before, or takes back other than the relay's pay held.
+    /// A wrong that proves nothing, is too old, was proved before, or has nothing to take.
     Wrong,
     /// A block that carries a merge while [`MERGES`] is off.
     Merged,
     /// A transaction that carries tokens or objects below `tx::ASSETS_FROM`; or that spends a coin that carries
-    /// something with a shielded part or a bond; or that makes, changes or destroys
-    /// an issuer's without spending a coin of the issuer's.
+    /// something with a bond; or that makes, changes or destroys an issuer's without spending a coin of the issuer's;
+    /// or whose shielded part takes in other than it says, or more out than its pool holds.
     Asset,
+    /// A call to a full contract below `tx::FULL_FROM`, or to one that is not there; or coins in the open for a full
+    /// contract's address, or a call whose rest goes to one: what a contract has it is given by a call.
+    Contract,
+    /// A call after the last block it may be in.
+    Late,
+    /// The block's calls may take more steps than a block has (`tx::full::BLOCK`), or one fewer than reading the programs
+    /// it names does (`calls::reads`).
+    Steps,
+    /// The block's calls came to something else than it says.
+    Results,
+    /// This computer could not do the block's calls, which says nothing of the block.
+    Machine,
 }
 
 /// Whether a block may carry a merge. Not until a level of the merge's circuit verifies its own merges: until then a
@@ -267,6 +326,7 @@ pub struct Undo {
     tip: Digest,
     /// Each tree the block changed as it was before, or none for a pool it began.
     trees: Vec<(u32, Option<Tree>)>,
+    blocks: Tree,
     pools: Vec<u64>,
     window: Window,
     relay_pool: u64,
@@ -274,8 +334,6 @@ pub struct Undo {
     checks: Checks,
     anchor: Option<Vec<(u32, Digest)>>,
     past: Option<(u64, u64)>,
-    /// The block's ID that left the ones code reads.
-    unseen: Option<Digest>,
     matured: Option<Maturing>,
     spent: HashSet<Digest>,
     t_spent: Vec<((Digest, u32), (u64, TAddr))>,
@@ -283,10 +341,26 @@ pub struct Undo {
     /// What the outputs the block spent carried, and how much of each token it changed there was before.
     carried: Vec<((Digest, u32), Asset)>,
     supply: Vec<(Token, u128)>,
+    /// What the pools held of each thing that crossed in the block.
+    inside: Vec<(Place, Inside)>,
+    full: Back,
     bonds: Vec<(Entry, Option<Held>)>,
     returned: Vec<Return>,
     wronged: Vec<Wronged>,
+    /// The height the block before named in its `last`.
+    last: Option<u64>,
 }
+
+/// A pool and what a thing in it is (`tx::Asset::id`).
+type Place = (u32, Digest);
+
+/// How much of each thing enters each pool in a block, and how much leaves it.
+pub type Crossing = BTreeMap<Place, (u128, u128)>;
+
+/// How much of a thing a pool holds, by what crossed in the open: no more comes out, whatever a proof says. No rule
+/// bounds it, as none bounds [`State::supply`]. Beside it what the thing is, for notes hold its hash alone and a node
+/// that prunes drops the block that said it.
+type Inside = (u128, Asset);
 
 /// A wrong proved: the relay's name and the time of its notices.
 type Wronged = ([u8; 32], u64);
@@ -296,7 +370,7 @@ type Wronged = ([u8; 32], u64);
 struct Maturing {
     /// The height it is due at.
     at: u64,
-    /// The commitments of its notes, which enter the pool that is newest then.
+    /// The leaves of its notes, which enter the pool that is newest then.
     notes: Vec<Digest>,
     /// What those notes hold together, which enters that pool with them.
     value: u64,
@@ -309,11 +383,17 @@ impl Maturing {
         let coins = coinbase::public(coinbase).into_iter().map(|(at, out)| (at, (out.value, out.t_addr)));
         Maturing {
             at: coinbase::matures_at(coinbase.height),
-            notes: coinbase.rewards.iter().map(|reward| reward.output.cm).collect(),
+            notes: coinbase.rewards.iter().map(|reward| tree::leaf(&reward.output.cm, &reward.output.cm2)).collect(),
             value: noted(coinbase),
             coins: coins.collect(),
         }
     }
+}
+
+/// What `tx`, whose ID is `id`, lays on its outputs: what it takes into the pool stands after the last and is on none.
+fn laid(tx: &Tx, id: Digest) -> impl Iterator<Item = ((Digest, u32), Asset)> + '_ {
+    let outputs = tx.carried.iter().filter(|(output, _)| usize::from(*output) < tx.t_outputs.len());
+    outputs.map(move |(output, asset)| ((id, u32::from(*output)), asset.clone()))
 }
 
 /// What the notes of `coinbase` hold together, at most what `coinbase::valid` allows.
@@ -341,7 +421,7 @@ pub fn leaves(tx: &Tx, t_in: u64) -> u64 {
         return 0;
     }
     let moved = tx.moves.iter().map(|made| made.value).sum::<u64>(); // part of `t_out`
-    let fee = tx.fee.saturating_sub(FREE * tx.floor());
+    let fee = tx.fee.saturating_sub(FREE * tx::fee_floor(tx.outputs.len(), tx.transparent()));
     (tx.t_out() - moved + fee).saturating_sub(t_in) // `Tx::decode` checked that they fit together
 }
 
@@ -355,15 +435,22 @@ pub struct State {
     tip: Digest,
     /// Each pool's tree, the first pool's first (spec: "One pool").
     trees: Vec<Tree>,
+    /// Every block's ID, at its height: its root is in each header's `state`, so any old block is shown by a path.
+    blocks: Tree,
     /// The roots each of the last `ANCHORS` blocks left, of the pools it changed and the newest.
     anchors: VecDeque<Vec<(u32, Digest)>>,
-    spent: HashSet<Digest>,
+    /// Every nullifier spent, of every pool.
+    spent: Set<0>,
     maturing: VecDeque<Maturing>,
     genesis: u64,
     anchor: (u64, u64),
     history: VecDeque<(u64, u64)>,
-    /// The IDs of the last blocks, the tip's last, at most `contract::PAST` of them: what code reads.
-    seen: VecDeque<Digest>,
+    /// The ID of every block from the height where outputs carry anything, the tip's last: what code reads, 64
+    /// bytes a block, so that what waits on a block never loses it.
+    seen: Vec<Digest>,
+    /// The height of the block the tip's `last` names, if it names one: the next block names none lower. Not in a
+    /// header's `state`: it is the chain's own, read off its headers.
+    last: Option<u64>,
     /// What each pool holds, by public accounting.
     pools: Vec<u64>,
     window: Window,
@@ -371,8 +458,15 @@ pub struct State {
     /// What unspent outputs carry beside their coins, and how much of each token there is.
     carried: HashMap<(Digest, u32), Asset>,
     supply: HashMap<Token, u128>,
+    /// What the pools hold beside coins, only where there is any.
+    inside: HashMap<Place, Inside>,
+    full: Fulls,
     relays: Registry,
     wronged: HashSet<Wronged>,
+    /// What a header's `state` commits to of the coins in the open, tokens, contracts and wrongs, and of the bonds: the
+    /// hash of each at its place (`root`).
+    entries: Set<64>,
+    bonds: Set<64>,
 }
 
 impl Default for State {
@@ -381,20 +475,26 @@ impl Default for State {
             height: 0,
             tip: [0; 64],
             trees: vec![Tree::default()],
+            blocks: Tree::default(),
             anchors: VecDeque::new(),
-            spent: HashSet::new(),
+            spent: Set::of(Tag::SetSpent, []),
             maturing: VecDeque::new(),
             genesis: 0,
             anchor: (0, 0),
             history: VecDeque::new(),
-            seen: VecDeque::new(),
+            seen: Vec::new(),
+            last: None,
             pools: vec![0],
             window: Window::default(),
             unspent: HashMap::new(),
             carried: HashMap::new(),
             supply: HashMap::new(),
+            inside: HashMap::new(),
+            full: Fulls::default(),
             relays: Registry::default(),
             wronged: HashSet::new(),
+            entries: Set::of(Tag::SetEntries, []),
+            bonds: Set::of(Tag::SetBonds, []),
         }
     }
 }
@@ -472,10 +572,25 @@ impl State {
         self.supply.get(token).copied().unwrap_or(0)
     }
 
-    /// The tokens `tx` makes or destroys, each with the amounts its inputs carried and its outputs carry.
+    /// What `pool` holds of the thing that is `asset` (`tx::Asset::id`).
+    #[must_use]
+    pub fn inside(&self, pool: u32, asset: &Digest) -> u128 {
+        self.inside.get(&(pool, *asset)).map_or(0, |(amount, _)| *amount)
+    }
+
+    /// The thing that is `asset`, if a pool holds some of it, in the amount it first came in: whoever is paid it
+    /// privately learns its hash alone.
+    #[must_use]
+    pub fn form(&self, asset: &Digest) -> Option<&Asset> {
+        (0..=money::pool_at(self.height)).find_map(|pool| self.inside.get(&(pool, *asset))).map(|(_, form)| form)
+    }
+
+    /// The tokens `tx` makes or destroys, each with the amounts its inputs carried and its outputs carry; what it gives
+    /// a full contract is still there.
     fn changes(&self, tx: &Tx) -> (Vec<(Token, u128, u128)>, BTreeSet<TAddr>) {
         let held = tx.t_inputs.iter().filter_map(|input| self.carried.get(&(input.tx, input.index)));
-        tx::asset::changes(held, tx.carried.iter().map(|(_, asset)| asset))
+        let given = tx.full.iter().flat_map(|full| &full.gives);
+        tx::asset::changes(held, tx.carried.iter().map(|(_, asset)| asset).chain(given))
     }
 
     /// The relays' bonds (`coinbase::bonds`).
@@ -489,6 +604,19 @@ impl State {
     #[must_use]
     pub fn bonded(&self) -> Vec<([u8; 32], u64)> {
         self.relays.bonds.counts()
+    }
+
+    /// Of [`State::bonded`] the relays registered since the block at `height` or before, as it was before the last
+    /// blocks, given what takes each of them back, the tip's last.
+    #[must_use]
+    pub fn bonded_before<'a>(
+        &self,
+        undos: impl DoubleEndedIterator<Item = &'a Undo>,
+        height: u64,
+    ) -> Vec<([u8; 32], u64)> {
+        let mut bonds = self.relays.bonds.clone();
+        undos.rev().for_each(|undo| bonds.undo(undo.bonds.clone()));
+        bonds.counted(height)
     }
 
     /// The bond a relay is registered with in this period: paused through the launch year, then set by the
@@ -510,17 +638,16 @@ impl State {
         &self.relays.checks
     }
 
-    /// Coins the transparent pool holds: the total of the unspent outputs.
+    /// Coins the transparent pool holds: the total of the unspent outputs and of what full contracts have.
     #[must_use]
     pub fn transparent(&self) -> u64 {
-        self.unspent.values().map(|&(value, _)| value).sum()
+        self.unspent.values().map(|&(value, _)| value).sum::<u64>() + self.full.coins()
     }
 
     /// The difficulty the next block must carry if its time is `time`.
     #[must_use]
     pub fn difficulty(&self, time: u64) -> u64 {
-        let times: Vec<u64> = self.history.iter().map(|&(time, _)| time).collect();
-        chain::difficulty(self.genesis, self.anchor, self.height, &times, time)
+        chain::difficulty(self.genesis, self.anchor, self.height, &self.times(), time)
     }
 
     /// The root `Header.tree` must carry for a block with `txs` at the next height: over every pool's tree, with
@@ -535,16 +662,17 @@ impl State {
     fn grown(&self, txs: &[Tx]) -> Option<BTreeMap<u32, Tree>> {
         let newest = money::pool_at(self.height);
         let mut grown: BTreeMap<u32, Tree> = BTreeMap::new();
-        let mut add = |pool: u32, cm: &Digest| {
+        let mut add = |pool: u32, leaf: Digest| {
             let tree = grown.entry(pool).or_insert_with(|| self.trees.get(pool as usize).cloned().unwrap_or_default());
-            tree.append(*cm).is_some()
+            tree.append(leaf).is_some()
         };
-        let mut fits = self.due().is_none_or(|due| due.notes.iter().all(|cm| add(newest, cm)));
-        fits &= self.relays.returned.iter().all(|ret| add(ret.pool, &ret.cm));
+        let mut fits = self.due().is_none_or(|due| due.notes.iter().all(|leaf| add(newest, *leaf)));
+        fits &= self.relays.returned.iter().all(|ret| add(ret.pool, tree::leaf(&ret.cm, &ret.cm2)));
         for tx in txs {
             // The outputs of a transaction out of a sealed pool are worth nothing: the proof's shape has them.
-            fits &= money::sealed(tx.pool, self.height) || tx.outputs.iter().all(|out| add(tx.pool, &out.cm));
-            fits &= tx.moves.iter().all(|made| add(newest, &made.output.cm));
+            fits &= money::sealed(tx.pool, self.height)
+                || tx.outputs.iter().all(|out| add(tx.pool, tree::leaf(&out.cm, &out.cm2)));
+            fits &= tx.moves.iter().all(|made| add(newest, tree::leaf(&made.output.cm, &made.output.cm2)));
         }
         // The newest is in the root from its first block, changed or not.
         grown.entry(newest).or_insert_with(|| self.trees.get(newest as usize).cloned().unwrap_or_default());
@@ -595,8 +723,18 @@ impl State {
         self.admitted(tx, |_| true, false)
     }
 
-    /// Whether every contract `tx` calls says yes to it.
-    fn allowed(&self, tx: &Tx, id: &Digest) -> bool {
+    /// Whether the contracts `tx` calls say yes to it at every tip that has the coins it spends, as code does that
+    /// reads neither its block's height nor a block's chance. A call to a full contract has a last block.
+    #[must_use]
+    pub fn stands(&self, tx: &Tx) -> bool {
+        tx.full.is_none() && self.allowed(tx, &tx.id()) == contract::Answer::Yes
+    }
+
+    /// What the contracts `tx` calls answer it together: the worst of their answers.
+    fn allowed(&self, tx: &Tx, id: &Digest) -> contract::Answer {
+        if tx.calls.is_empty() {
+            return contract::Answer::Yes;
+        }
         let coin = |t_addr, value, carries: Option<&Asset>, from| contract::Coin {
             t_addr,
             value,
@@ -607,40 +745,52 @@ impl State {
             let at = (input.tx, input.index);
             self.unspent.get(&at).map(|&(value, t_addr)| coin(t_addr, value, self.carried.get(&at), Some(at)))
         });
-        let carried =
-            |n: usize| tx.carried.iter().find(|(output, _)| usize::from(*output) == n).map(|(_, asset)| asset);
-        let made = tx.t_outputs.iter().enumerate().map(|(n, out)| coin(out.t_addr, out.value, carried(n), None));
+        let made = tx.t_outputs.iter().enumerate().map(|(n, out)| coin(out.t_addr, out.value, tx.carried_by(n), None));
         let (spent, made): (Vec<_>, Vec<_>) = (spent.collect(), made.collect());
-        tx.calls.iter().all(|call| {
-            let (contract, args) = (keys::t_contract(&call.code), &call.args[..]);
-            let call_ = contract::Call {
-                contract: &contract,
-                args,
-                tx: id,
-                first: tx.not_before,
-                height: self.height,
-                spent: &spent,
-                made: &made,
-                block: &|height| self.shown(height),
-            };
-            contract::allows(&call.code, &call_)
-        })
+        tx.calls
+            .iter()
+            .map(|call| {
+                let (contract, args) = (keys::t_contract(&call.code), &call.args[..]);
+                let call_ = contract::Call {
+                    contract: &contract,
+                    args,
+                    tx: id,
+                    first: tx.not_before,
+                    height: self.height,
+                    spent: &spent,
+                    made: &made,
+                    block: &|height| self.shown(height),
+                };
+                contract::answer(&call.code, &call_)
+            })
+            .max()
+            .unwrap_or(contract::Answer::Yes)
     }
 
-    /// The ID of the block at `height`, if code in the next block reads it: `contract::BURIED` under that block at
+    /// The last blocks' times, the latest last.
+    fn times(&self) -> Vec<u64> {
+        self.history.iter().map(|&(time, _)| time).collect()
+    }
+
+    /// The time the next block's contracts are told and its relays' words are judged by: the median of the last blocks',
+    /// which never falls ([`chain::median`]).
+    fn time(&self) -> u64 {
+        chain::median(&self.times())
+    }
+
+    /// The chance of the block at `height`, if code in the next block reads it: `contract::BURIED` under that block at
     /// least, and among the ones kept.
     fn shown(&self, height: u64) -> Option<Digest> {
         let under = self.height.checked_sub(height).filter(|&under| under >= contract::BURIED)?;
         let back = usize::try_from(under).ok()?;
-        self.seen.len().checked_sub(back).and_then(|at| self.seen.get(at)).copied()
+        self.seen.len().checked_sub(back).and_then(|at| self.seen.get(at)).map(contract::chance)
     }
 
-    /// Keeps the ID of the block at `height` for code to read, and gives the one that leaves for it.
-    fn sees(&mut self, height: u64, id: Digest) -> Option<Digest> {
+    /// Keeps the ID of the block at `height` for code to read.
+    fn sees(&mut self, height: u64, id: Digest) {
         if (tx::ASSETS_FROM..).contains(&height) {
-            self.seen.push_back(id);
+            self.seen.push(id);
         }
-        if self.seen.len() as u64 > contract::PAST { self.seen.pop_front() } else { None }
     }
 
     fn admitted(&self, tx: &Tx, proof_ok: impl Fn(Proved<'_>) -> bool, verify: bool) -> Result<u64, Reject> {
@@ -649,38 +799,37 @@ impl State {
         check(!tx.shielded() || !money::stopped(self.height), Reject::Stopped)?;
         let (id, mut t_in) = (tx.id(), 0u64);
         let called: BTreeSet<_> = tx.calls.iter().map(|call| keys::t_contract(&call.code)).collect();
-        let (mut spends, mut held) = (BTreeSet::new(), BTreeSet::new());
+        let (mut spends, mut held, mut owned) = (BTreeSet::new(), BTreeSet::new(), Vec::new());
         for (i, input) in tx.t_inputs.iter().enumerate() {
             let &(value, t_addr) = self.unspent.get(&(input.tx, input.index)).ok_or(Reject::Unspent)?;
-            let before = &tx.t_inputs[..i];
             // A coin at a contract's address is spent by the contract's yes, and by no signature.
-            if input.held() {
+            if input.bare() {
                 check(called.contains(&t_addr), Reject::Signature)?;
                 held.insert(t_addr);
             } else {
-                let authorized = input.authorized_after(before, &t_addr, &id, tx.not_before, self.height, verify);
-                check(authorized, Reject::Signature)?;
                 spends.insert(t_addr);
+                owned.push((i, input, t_addr));
             }
             t_in = t_in.checked_add(value).ok_or(Reject::Balance)?;
         }
-        check(!verify || tx.bond.as_ref().is_none_or(|bond| bond.signed(&id)), Reject::Signature)?;
-        // A relay's word is judged by the last block's time, as a block's transactions are judged by the chain before it.
-        let last = self.history.back().map_or(chain::GENESIS_TIME, |&(time, _)| time);
-        let bond = |bond| self.relays.bonds.admits(bond, (self.relays.bond, last), |owner| spends.contains(owner));
-        check(tx.bond.as_ref().is_none_or(bond), Reject::Relay)?;
         // An issuer's tokens and objects come, change and go only with a coin of the issuer's spent.
-        // And what a coin carries goes to an output in the open, never into a note or a bond with its coin.
         let carries = tx.t_inputs.iter().any(|input| self.carried.contains_key(&(input.tx, input.index)));
         check(tx.carried.is_empty() || (tx::ASSETS_FROM..).contains(&self.height), Reject::Asset)?;
-        check(!carries || !tx.shielded() && tx.bond.is_none(), Reject::Asset)?;
+        check(!carries || tx.bond.is_none(), Reject::Asset)?;
+        self.full.admit(tx, self.height)?;
+        let crosses = tx.crosses().ok_or(Reject::Asset)?;
+        if tx.shielded() && (carries || crosses != Crosses::NONE) {
+            // Nothing is made or destroyed on the way: what the coins spent carry is what the transaction says goes in
+            // and stays in the open, and what comes out comes out of notes alone. No contract has a part in it.
+            let whole = if crosses.enters > 0 { self.changes(tx).1.is_empty() } else { !carries };
+            check(whole && tx.calls.is_empty() && held.is_empty(), Reject::Asset)?;
+            check(u128::from(crosses.leaves) <= self.inside(tx.pool, &crosses.asset), Reject::Asset)?;
+        }
         // A contract gives its leave where its code, brought by the transaction, says yes; none is called for nothing.
-        let needed = self.changes(tx).1;
+        let needed = if tx.shielded() { BTreeSet::new() } else { self.changes(tx).1 };
         check(tx.calls.is_empty() || (tx::ASSETS_FROM..).contains(&self.height), Reject::Asset)?;
         check(called.iter().all(|contract| needed.contains(contract) || held.contains(contract)), Reject::Asset)?;
         check(needed.iter().all(|issuer| spends.contains(issuer) || called.contains(issuer)), Reject::Asset)?;
-        // Code is run again for a transaction that waits: the blocks it reads are not the same at every tip.
-        check(self.allowed(tx, &id), Reject::Signature)?;
         if tx.shielded() {
             let open = tx.moves.is_empty() || !tx.t_inputs.is_empty() || !tx.t_outputs.is_empty() || tx.bond.is_some();
             check(!open || !money::sealed(tx.pool, self.height), Reject::Aged)?;
@@ -689,37 +838,59 @@ impl State {
             // A move leaves a pool before the newest: one within the newest would let any payment carry a move
             // of one unit and so take the room `tx::UNMOVED` keeps for moves.
             check(opens && (tx.moves.is_empty() || tx.pool < money::pool_at(self.height)), Reject::Move)?;
-            check(proof_ok(Proved::Tx(tx, t_in)), Reject::Proof)?;
         } else {
             check(t_in == tx.t_out() + tx.fee, Reject::Balance)?; // `Tx::decode` checked that the sum fits
         }
+        // A relay's word, one signature a transaction, is judged by the time of the chain before the
+        // block, as its transactions are judged by that chain.
+        let bond = |bond| {
+            self.relays.bonds.admits(bond, (self.relays.bond, self.height, self.time()), |owner| spends.contains(owner))
+        };
+        check(tx.bond.as_ref().is_none_or(bond), Reject::Relay)?;
+        // What costs comes last, the signatures, the code and the proof, so that a refusal for any other rule cost
+        // little: a node lets one try such a payment again, and blames no one for it.
+        let authorized = |&(i, input, ref t_addr): &(usize, &tx::TInput, TAddr)| {
+            input.authorized_after(&tx.t_inputs[..i], t_addr, &id, tx.not_before, self.height, verify)
+        };
+        check(owned.iter().all(authorized), Reject::Signature)?;
+        check(!verify || tx.bond.as_ref().is_none_or(|bond| bond.signed(&id)), Reject::Signature)?;
+        // Code is run again for a transaction that waits: the blocks it reads are not the same at every tip.
+        match self.allowed(tx, &id) {
+            contract::Answer::Yes | contract::Answer::Here => {}
+            contract::Answer::NotHere => return Err(Reject::Code),
+            contract::Answer::No => return Err(Reject::Signature),
+        }
+        check(!tx.shielded() || proof_ok(Proved::Tx(tx, t_in)), Reject::Proof)?;
         Ok(t_in)
     }
 
-    /// Checks `block`'s wrongs: at most `wrong::MOST`, of different relays, none proved before, each within
-    /// `money::HOLD` blocks' time of the block, and each taking what its relay has held. The signatures last.
-    fn proved(&self, block: &Block) -> Result<(), Reject> {
-        let (h, mut names) = (&block.header, HashSet::new());
-        check(block.wrongs.len() <= coinbase::wrong::MOST, Reject::Wrong)?;
-        for wrong in &block.wrongs {
-            // Bounded from both sides by the block's time: a pair held back cannot take pay earned long after the
-            // wrong, nor a notice dated ahead stretch the window.
-            let time = wrong.time();
-            let recent =
-                time <= h.time + chain::FUTURE_LIMIT && h.time.saturating_sub(time) <= money::HOLD * chain::TARGET;
-            let new = !self.wronged.contains(&(wrong.name(), wrong.time())) && names.insert(wrong.name());
-            // A wrong takes something, or any key's notices would grow `wronged` by `MOST` a block for nothing;
-            // one that takes all a relay holds leaves the next nothing to take until it is paid again.
-            let held = self.relays.bonds.owed(&wrong.name(), h.height);
-            check(recent && new && held > 0 && wrong.taken == held, Reject::Wrong)?;
-        }
-        check(block.wrongs.iter().all(Wrong::proved), Reject::Wrong)
-    }
-
-    /// Whether a wrong of the relay `name` with notices of `time` is proved on this chain already.
+    /// Whether `wrongs` may go in the next block, of `time`, if each is proved ([`Wrong::proved`]): at most
+    /// `wrong::MOST`, of different relays, each no older than `money::HOLD` blocks and with something to take, or any
+    /// key's would fill blocks for nothing. Two of votes are of different bonds, for one that is cut answers no more, and
+    /// none is taken in a block below the height relays vote from. That height is asked of the block, not of the vote:
+    /// the first decision is named by a block below it, and whoever votes twice in that one is cut like any other.
     #[must_use]
-    pub fn wronged(&self, name: &[u8; 32], time: u64) -> bool {
-        self.wronged.contains(&(*name, time))
+    pub fn takes(&self, wrongs: &[Wrong], time: u64) -> bool {
+        let (mut names, mut cut) = (HashSet::new(), HashSet::new());
+        wrongs.len() <= coinbase::wrong::MOST
+            && wrongs.iter().all(|wrong| {
+                let (name, bonds) = (wrong.name(), &self.relays.bonds);
+                let takes = match &wrong.proof {
+                    // Bounded from both sides by the block's time: a pair held back cannot take pay earned long after
+                    // the wrong, nor a notice dated ahead stretch the window.
+                    Proof::Notices([Said { time: at, .. }, _]) => {
+                        let recent = time.saturating_sub(*at) <= money::HOLD * chain::TARGET;
+                        let new =
+                            *at <= time.saturating_add(chain::FUTURE_LIMIT) && !self.wronged.contains(&(name, *at));
+                        recent && new && bonds.owed(&name, self.height) > 0
+                    }
+                    Proof::Votes(votes) => {
+                        (VOTES_FROM..).contains(&self.height)
+                            && bonds.answers(&name, votes.after.0, self.height).is_some_and(|bond| cut.insert(bond))
+                    }
+                };
+                takes && names.insert(name)
+            })
     }
 
     /// The pools' balances with the `newest` among them, a new pool's at nothing.
@@ -737,10 +908,12 @@ impl State {
     )]
     fn planted(&mut self, grown: BTreeMap<u32, Tree>) -> (Vec<(u32, Option<Tree>)>, Option<Vec<(u32, Digest)>>) {
         // The root a changed pool had until this block too: one quiet for longer than `ANCHORS` has no block among the
-        // last that left it, so of two moves made at that root the first mined would void the second.
+        // last that left it, so of two moves made at that root the first mined would void the second. A pool that opens
+        // had the empty tree's, which a payment that spends no note may name.
         let roots = grown.iter().flat_map(|(pool, tree)| {
-            let until = self.trees.get(*pool as usize).map(Tree::root).filter(|root| *root != tree.root());
-            [until, Some(tree.root())].into_iter().flatten().map(|root| (*pool, root))
+            let until = self.trees.get(*pool as usize).map_or_else(|| Tree::default().root(), Tree::root);
+            let changed = until != tree.root();
+            [until, tree.root()].into_iter().skip(usize::from(!changed)).map(|root| (*pool, root))
         });
         self.anchors.push_back(roots.collect());
         let anchor = if self.anchors.len() > ANCHORS { self.anchors.pop_front() } else { None };
@@ -759,13 +932,54 @@ impl State {
     }
 
     /// Counts into `supply`, how much of each token a block has changed there is so far, what `tx` makes and
-    /// destroys of each.
+    /// destroys of each. What goes into a pool or comes out of it is there all the while.
     fn counted(&self, tx: &Tx, supply: &mut BTreeMap<Token, u128>) {
+        if tx.shielded() {
+            return;
+        }
         for (token, gone, come) in self.changes(tx).0 {
             let there = supply.entry(token).or_insert_with(|| self.supply(&token));
             // What is spent was counted when it was made, and no two transactions of a block spend one output.
             *there = (*there + come).saturating_sub(gone);
         }
+    }
+
+    /// Whether the next block can hold `tx` beside those counted into `crossing`, by what the pools hold of the thing
+    /// that crosses in it, and counts it in if so. Two that each take out no more than there is may take more together.
+    /// All that leaves was there before the block, so the order of its transactions says nothing, nor what else enters.
+    pub fn crossed(&self, tx: &Tx, crossing: &mut Crossing) -> bool {
+        let Some(crosses) = tx.crosses() else { return false };
+        if crosses == Crosses::NONE {
+            return true;
+        }
+        let at = (tx.pool, crosses.asset);
+        let (enters, leaves) = crossing.get(&at).copied().unwrap_or_default();
+        let (enters, leaves) = (enters + u128::from(crosses.enters), leaves + u128::from(crosses.leaves));
+        let fits = leaves <= self.inside(at.0, &at.1);
+        if fits {
+            crossing.insert(at, (enters, leaves));
+        }
+        fits
+    }
+
+    /// Sets what a pool holds of a thing, and gives what it held.
+    fn hold(&mut self, at: Place, (amount, form): Inside) -> Inside {
+        let none = (0, form.clone());
+        let before = if amount == 0 { self.inside.remove(&at) } else { self.inside.insert(at, (amount, form)) };
+        before.unwrap_or(none)
+    }
+
+    /// Applies `crossing`, what crosses in a block's transactions `txs`, and gives what the pools held of each before.
+    fn cross(&mut self, crossing: Crossing, txs: &[Tx]) -> Vec<(Place, Inside)> {
+        let held = |(at, (enters, leaves)): (Place, (u128, u128))| {
+            // A thing the pool has none of comes in with its form: what crosses in a transaction is what it carries
+            // last.
+            let mut come = txs.iter().filter(|tx| tx.shielded()).filter_map(|tx| tx.carried.last());
+            let new = || come.find(|(_, asset)| asset.id() == at.1).map(|(_, asset)| (0, asset.clone()));
+            let (amount, form) = self.inside.get(&at).cloned().or_else(new)?;
+            Some((at, self.hold(at, (amount + enters - leaves, form))))
+        };
+        crossing.into_iter().filter_map(held).collect()
     }
 
     /// Sets how much of `token` there is, and gives how much there was.
@@ -776,6 +990,7 @@ impl State {
 
     /// Takes the tip block off again, given what applying it returned. Only the latest `Undo` fits.
     pub fn undo(&mut self, undo: Undo) {
+        let changed = undo.changed();
         self.height -= 1;
         (self.tip, self.pools, self.window) = (undo.tip, undo.pools, undo.window);
         // The block the difficulty is anchored to taken off: no anchor until another takes its place.
@@ -790,18 +1005,16 @@ impl State {
                 }
             }
         }
+        self.blocks = undo.blocks;
         self.maturing.pop_back();
         undo.matured.into_iter().for_each(|x| self.maturing.push_front(x));
         self.anchors.pop_back();
         undo.anchor.into_iter().for_each(|x| self.anchors.push_front(x));
         self.history.pop_back();
         undo.past.into_iter().for_each(|x| self.history.push_front(x));
-        self.seen.pop_back();
-        undo.unseen.into_iter().for_each(|x| self.seen.push_front(x));
-        // The block's own nullifiers, not a pass over every one ever spent.
-        for nf in &undo.spent {
-            self.spent.remove(nf);
-        }
+        self.seen.pop();
+        self.last = undo.last;
+        self.spent.change(undo.spent.into_iter().map(|nf| (nf, None)));
         for outpoint in &undo.t_made {
             self.unspent.remove(outpoint);
             self.carried.remove(outpoint);
@@ -811,18 +1024,50 @@ impl State {
         for (token, before) in undo.supply {
             self.set(token, before);
         }
+        for (at, before) in undo.inside {
+            self.hold(at, before);
+        }
+        self.full.undo(undo.full);
         self.relays.bonds.undo(undo.bonds);
         (self.relays.pool, self.relays.bond) = (undo.relay_pool, undo.bond);
         (self.relays.checks, self.relays.returned) = (undo.checks, undo.returned);
         for wrong in &undo.wronged {
             self.wronged.remove(wrong);
         }
+        self.renew(&changed);
+    }
+
+    /// The height of the block a header on this tip names in its `last`, if it names one. From the height relays vote
+    /// from it is the ID of a block of this chain, none lower than the one the tip named; below that height, and
+    /// while no block has named one, zeros. Whether the block named has the relays' votes is no rule: a node that
+    /// has not heard them would refuse what others take.
+    fn named(&self, h: &Header) -> Result<Option<u64>, Reject> {
+        if h.last == [0; 64] || h.height < VOTES_FROM {
+            return check(h.last == [0; 64] && self.last.is_none(), Reject::Last).map(|()| None);
+        }
+        let from = self.last.unwrap_or(tx::ASSETS_FROM);
+        let kept = usize::try_from(from - tx::ASSETS_FROM).ok().and_then(|at| self.seen.get(at..)).unwrap_or(&[]);
+        let named = (from..).zip(kept).find(|(_, id)| **id == h.last).ok_or(Reject::Last)?;
+        Ok(Some(named.0))
+    }
+
+    /// The rules for a header alone: that it is the next of this chain, with the work `work` for it. Returns the
+    /// height its `last` names ([`State::named`]).
+    fn follows(&self, h: &Header, work: &[u8; 32], now: u64) -> Result<Option<u64>, Reject> {
+        check(h.version == VERSION, Reject::Version)?;
+        let last = self.named(h)?;
+        check(h.height == self.height, Reject::Height)?;
+        check(h.prev == if h.height == 0 { chain::GENESIS_PREV } else { self.tip }, Reject::Prev)?;
+        check(chain::time_ok(h.time, &self.times(), now), Reject::Time)?;
+        check(h.difficulty == self.difficulty(h.time), Reject::Difficulty)?;
+        check(chain::meets(work, h.difficulty), Reject::Work)?;
+        check(h.state == self.root(), Reject::State).map(|()| last)
     }
 
     /// Checks `block` against every rule and, only if all hold, applies it. `work` is the block's RandomX hash;
     /// `proof_ok` verifies a transaction's proof, given `t_in`, the total of its transparent inputs, or a block's
-    /// merge, given its shielded transactions; `now` is this node's clock. The rules in their order, the cheap
-    /// before the dear: `docs/block.md`.
+    /// merge, given its shielded transactions; `machine` does its calls to full contracts; `now` is this node's clock.
+    /// The rules in their order, the cheap before the dear: `docs/block.md`.
     ///
     /// Returns what [`State::undo`] needs to take it off again.
     ///
@@ -834,15 +1079,10 @@ impl State {
         work: &[u8; 32],
         now: u64,
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
+        machine: &Machine,
     ) -> Result<Undo, Reject> {
         let h = &block.header;
-        let times: Vec<u64> = self.history.iter().map(|&(time, _)| time).collect();
-        check(h.version == VERSION, Reject::Version)?;
-        check(h.height == self.height, Reject::Height)?;
-        check(h.prev == if h.height == 0 { chain::GENESIS_PREV } else { self.tip }, Reject::Prev)?;
-        check(chain::time_ok(h.time, &times, now), Reject::Time)?;
-        check(h.difficulty == self.difficulty(h.time), Reject::Difficulty)?;
-        check(chain::meets(work, h.difficulty), Reject::Work)?;
+        let last = self.follows(h, work, now)?;
         unmerged(block)?;
         check(fits(block), Reject::Size)?;
         let merged = !block.merge.is_empty();
@@ -852,7 +1092,7 @@ impl State {
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
         check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
         let (newest, mut spent, mut t_spent) = (money::pool_at(h.height), HashSet::new(), BTreeSet::new());
-        let mut supply = BTreeMap::new();
+        let (mut supply, mut crossing) = (BTreeMap::new(), Crossing::new());
         let mut pools = self.pools_with(newest);
         // New coins alone make room, not the fees a reward carries, which were in the pools.
         let mut window = self.window_at(noted(&block.coinbase).min(money::reward(h.height)));
@@ -869,11 +1109,13 @@ impl State {
             check(tx.t_inputs.iter().all(|input| t_spent.insert((input.tx, input.index))), Reject::Unspent)?;
             self.counted(tx, &mut supply);
             if tx.shielded() {
+                check(self.crossed(tx, &mut crossing), Reject::Asset)?;
                 paid_in(&mut pools, tx, t_in, newest)?;
                 window.left = window.left.saturating_add(leaves(tx, t_in));
             }
         }
         check(window.left <= self.room(&window), Reject::Window)?;
+        let asked = self.asks(&block.txs).ok_or(Reject::Steps)?;
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;
         check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees), Reject::Coinbase)?;
         // What enters the newest pool's tree with this block enters its balance: the rewards that mature and the bonds
@@ -887,16 +1129,23 @@ impl State {
         check(!merged || proof_ok(Proved::Merge(&shielded, &block.merge)), Reject::Proof)?;
         check(all_hold(&own, &proof_ok), Reject::Proof)?;
         let (id, mut relays) = (h.id(), self.relays.clone());
-        self.proved(block)?;
+        // The signatures last.
+        check(self.takes(&block.wrongs, h.time) && block.wrongs.iter().all(Wrong::proved), Reject::Wrong)?;
         let changed = relays.next((h.height, &id), &block.txs, &block.reports, &block.wrongs).ok_or(Reject::Report)?;
+        let mut came = asked.came(&block.txs, machine).map_err(|_| Reject::Machine)?;
+        check(block.results == came.results, Reject::Results)?;
+        self.issued(&came.done, &mut supply);
 
         let matured = self.maturing.pop_front_if(|due| due.at == h.height);
         self.maturing.push_back(Maturing::of(&block.coinbase));
-        self.spent.extend(&spent);
+        self.spent.change(spent.iter().map(|nf| (*nf, Some([]))));
         let t_spent: Vec<_> = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
         let carried = t_spent.iter().filter_map(|(at, _)| Some((*at, self.carried.remove(at)?))).collect();
         let supply = supply.into_iter().map(|(token, now)| (token, self.set(token, now))).collect();
-        let wronged: Vec<Wronged> = block.wrongs.iter().map(|wrong| (wrong.name(), wrong.time())).collect();
+        let inside = self.cross(crossing, &block.txs);
+        // One by votes needs no place here: the name it is of is taken from its bond.
+        let wronged: Vec<Wronged> =
+            block.wrongs.iter().filter_map(|wrong| Some((wrong.name(), wrong.time()?))).collect();
         self.wronged.extend(&wronged);
         // The treasury's coins that vest here, which no transaction makes (`coinbase::vested`).
         let mut t_made: Vec<(Digest, u32)> = Vec::new();
@@ -906,26 +1155,22 @@ impl State {
             t_made.push(at);
             self.unspent.insert(at, coin);
         }
-        for tx in &block.txs {
-            let id = tx.id();
-            for (at, out) in (0u32..).map(|i| (id, i)).zip(&tx.t_outputs) {
-                t_made.push(at);
-                self.unspent.insert(at, (out.value, out.t_addr));
-            }
-            let carried = tx.carried.iter().map(|(output, asset)| ((id, u32::from(*output)), asset.clone()));
-            self.carried.extend(carried);
-        }
+        t_made.extend(self.paid(&block.txs, std::mem::take(&mut came.done)));
+        let full = self.full.put(&block.txs, came);
         let before = std::mem::replace(&mut self.relays, relays);
         let (trees, anchor) = self.planted(grown);
         self.history.push_back((h.time, h.difficulty));
         let past = if self.history.len() > chain::MEDIAN_OF { self.history.pop_front() } else { None };
-        let unseen = self.sees(h.height, id);
+        self.sees(h.height, id);
+        let blocks = self.blocks.clone();
+        self.blocks.append(id);
         // Undoing these blocks need not restore what they set: no block at or below them reads it.
         self.genesis = if h.height == 0 { h.time } else { self.genesis };
         self.anchor = if h.height == chain::ANCHOR { (h.time, h.difficulty) } else { self.anchor };
         let undo = Undo {
             tip: std::mem::replace(&mut self.tip, id),
             trees,
+            blocks,
             pools: std::mem::replace(&mut self.pools, pools),
             window: std::mem::replace(&mut self.window, window),
             relay_pool: before.pool,
@@ -933,18 +1178,21 @@ impl State {
             checks: before.checks,
             anchor,
             past,
-            unseen,
             matured,
             spent,
             t_spent,
             t_made,
             carried,
             supply,
+            inside,
+            full,
             bonds: changed.before,
             returned: before.returned,
             wronged,
+            last: std::mem::replace(&mut self.last, last),
         };
         self.height += 1;
+        self.renew(&undo.changed());
         Ok(undo)
     }
 }
@@ -953,10 +1201,10 @@ impl State {
 /// the transactions that move nothing, and `tx::UNMOVED_PROOFS` of their proofs, while an older pool's notes are to
 /// move (`money::keeps_room`), so a flood of payments cannot hold them back.
 fn fits(block: &Block) -> bool {
-    let parts = block.parts(false);
+    let parts = block.parts(Tx::encode, false);
     let whole = chain::HEADER + parts.iter().map(|part| 4 + part.len()).sum::<usize>();
     let proofs = block.txs.iter().map(Tx::beside).sum::<usize>() + block.merge.len().saturating_sub(64);
-    let unmoved = block.txs.iter().zip(&parts[4..]).filter(|(tx, _)| tx.moves.is_empty());
+    let unmoved = block.txs.iter().zip(&parts[parts.len() - block.txs.len()..]).filter(|(tx, _)| tx.moves.is_empty());
     let (unmoved, unmoved_proofs) = unmoved
         .fold((0, 0), |(bytes, proofs), (tx, part)| (bytes + 4 + part.len() - tx.beside(), proofs + tx.beside()));
     whole - proofs <= tx::BLOCK
@@ -986,6 +1234,8 @@ mod tests {
     use money::reward as subsidy;
     use note::{Note, send};
 
+    mod full;
+
     const MINER: keys::Seed = [9; 32];
     /// Deriving an address makes an SLH-DSA key, which is slow; tests that run a maturity's worth of blocks derive it
     /// once.
@@ -995,7 +1245,7 @@ mod tests {
     type Spoil = (fn(&mut Block), Reject);
 
     fn time(height: u64) -> u64 {
-        1_000_000 + height * chain::TARGET
+        chain::GENESIS_TIME + height * chain::TARGET
     }
 
     /// The transparent coins of `state` that transactions made: all of them but the treasury's.
@@ -1052,12 +1302,15 @@ mod tests {
             Block::decode(&late.light()).unwrap().rooted() && late.header.id() == merged(&pruned, vec![]).header.id()
         );
         for b in [&good, &light, &late] {
-            assert_eq!(state.clone().apply(b, &WORK, b.header.time, merge_ok).err(), Some(Reject::Merged));
+            assert_eq!(
+                state.clone().apply(b, &WORK, b.header.time, merge_ok, &Machine::here()).err(),
+                Some(Reject::Merged)
+            );
         }
         assert_eq!(asked.load(Relaxed), 0, "nothing of a merge is checked");
         // The same payments with their own proofs and no merge: the block is taken.
         let own = merged(&txs, vec![]);
-        state.apply(&own, &WORK, own.header.time, |proved| matches!(proved, Proved::Tx(..))).unwrap();
+        state.apply(&own, &WORK, own.header.time, |proved| matches!(proved, Proved::Tx(..)), &Machine::here()).unwrap();
     }
 
     #[test]
@@ -1067,7 +1320,7 @@ mod tests {
         grow(&mut state, coinbase::vests(2, 0));
         assert_eq!(state.unspent(&id, index), None, "not before it vests");
         let b = block(&state, vec![]);
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
         assert_eq!(state.unspent(&id, index), Some((money::treasury(2) / 2, coin.t_addr)));
         assert_eq!(state.unspent(&id, 1), None, "the second half waits a year");
         let paid: u64 = (1..state.height()).map(money::treasury).sum();
@@ -1096,7 +1349,7 @@ mod tests {
             grow(&mut state, 1);
         }
         let last = block(&state, vec![]);
-        let undo = state.apply(&last, &WORK, last.header.time, |_| true).unwrap();
+        let undo = state.apply(&last, &WORK, last.header.time, |_| true, &Machine::here()).unwrap();
         assert_eq!(state.unspent(&id, index), Some((due, t_addr)));
         let saved = State::decode(&state.encode()).unwrap();
         assert_eq!(saved.unspent(&id, index), Some((due, t_addr)), "and it is in the snapshot");
@@ -1104,10 +1357,16 @@ mod tests {
         assert_eq!(state.unspent(&id, index), None);
 
         let mut over = block(&state, vec![]);
-        over.coinbase.public.push(tx::TOutput { value: 1, t_addr });
+        over.coinbase.public.push(tx::TOutput { value: tx::LEAST, t_addr });
         assert!(!coinbase::valid(&over.coinbase, 0), "a coin in the open on top of the whole reward");
-        over.coinbase.public[0].value = 0;
-        assert!(!coinbase::valid(&over.coinbase, 0), "nor one of value 0, though the sum is right");
+        let beside = |value| {
+            let (height, whole) = (state.height(), money::reward(state.height()));
+            let mut coinbase = coinbase::pay(height, &[(MINER_ADDRESS.clone(), whole - value)], [1; 32]);
+            coinbase.public.push(tx::TOutput { value, t_addr });
+            coinbase::valid(&coinbase, 0)
+        };
+        assert!(beside(tx::LEAST), "a coin in the open beside a note, the sum right");
+        assert!(!beside(tx::LEAST - 1) && !beside(0), "none that holds less than an output does");
         assert_eq!(coinbase::Coinbase::decode(&b.coinbase.encode()).map(|c| c.public.len()), Some(1));
     }
 
@@ -1118,17 +1377,20 @@ mod tests {
         let mined = money::reward(height);
         let coinbase = coinbase::pay(height, &[(MINER_ADDRESS.clone(), mined + fees)], [1; 32]);
         let header = Header {
-            aux: vec![],
             version: VERSION,
             height,
             prev: if height == 0 { chain::GENESIS_PREV } else { state.tip() },
             time: time(height),
             difficulty: state.difficulty(time(height)),
             tree: state.tree_after(&txs).unwrap(),
+            state: state.root(),
+            last: [0; 64],
             txs: [0; 64],
             nonce: 0,
         };
-        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![] };
+        let came = state.asks(&txs).and_then(|asked| asked.came(&txs, &Machine::here()).ok());
+        let results = came.unwrap_or_default().results;
+        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results };
         b.header.txs = b.txs_root();
         b
     }
@@ -1155,7 +1417,7 @@ mod tests {
     }
 
     fn apply(state: &mut State, b: &Block) -> Result<(), Reject> {
-        state.apply(b, &WORK, b.header.time, |_| true).map(drop)
+        state.apply(b, &WORK, b.header.time, |_| true, &Machine::here()).map(drop)
     }
 
     /// Builds the next block with `txs` and applies it.
@@ -1172,7 +1434,7 @@ mod tests {
 
     fn spend(state: &State, nullifiers: [[u8; 64]; 2], fee: u64) -> Tx {
         let to = keys::address(&[2; 32], 0);
-        let note = |i: u8| Note { value: 1, rho: [i; 64], memo: [0; note::MEMO], lock: None };
+        let note = |i: u8| Note { value: 1, thing: note::Thing::NONE, rho: [i; 64], memo: [0; note::MEMO], lock: None };
         tx::Tx {
             version: tx::VERSION,
             anchor: state.tree().root(),
@@ -1189,6 +1451,8 @@ mod tests {
             bond: None,
             carried: vec![],
             calls: vec![],
+            full: None,
+            seals: vec![],
         }
     }
 
@@ -1219,12 +1483,13 @@ mod tests {
         let input = |&(tx, index): &(Digest, u32)| tx::TInput {
             tx,
             index,
-            key: *keys.ml_dsa.verification_key.as_ref(),
+            key: (*keys.ml_dsa.verification_key.as_ref()).into(),
             other: keys::t_other(keys),
-            signature: [0; keys::T_SIGNATURE],
+            signature: [0; keys::T_SIGNATURE].into(),
             locked: None,
             fallback: None,
             multi: None,
+            unsigned: None,
         };
         let mut tx = Tx {
             nullifiers: vec![],
@@ -1242,7 +1507,7 @@ mod tests {
     fn sign(tx: &mut Tx, keys: &keys::Spend) {
         let id = tx.id();
         let signature = keys::t_sign(keys, &id, [4; 32]);
-        tx.t_inputs.iter_mut().for_each(|input| input.signature = signature);
+        tx.t_inputs.iter_mut().for_each(|input| input.signature = signature.into());
     }
 
     /// Checks in which the relay `name` alone passed every check of a whole period and made every report it owed,
@@ -1250,23 +1515,30 @@ mod tests {
     fn passed(name: [u8; 32], least: u64) -> Checks {
         let (s, one) = (coinbase::checks::STRETCHES.to_le_bytes().repeat(5), 1u64.to_le_bytes());
         let held = [&one[..], &name, &least.to_le_bytes()].concat();
-        Checks::decode(&mut &[&[0; 16][..], &one, &name, &s, &held, &[0; 8]].concat()[..]).unwrap()
+        Checks::decode(&mut &[&[0; 168][..], &one, &name, &s, &held].concat()[..]).unwrap()
     }
 
     /// The word of the relay of seed `relay` that address 0 may hold its bond.
     fn claim(relay: [u8; 32]) -> tx::Claim {
-        tx::Claim::new(
-            &keys::Identity::new(relay),
-            &keys::t_address(t_keys(0)),
-            chain::GENESIS_TIME + tx::Claim::LASTS / 2,
-            [1; 32],
-        )
+        claim_at(relay, chain::GENESIS_TIME)
+    }
+
+    /// As [`claim`], given after a last block of time `last`.
+    fn claim_at(relay: [u8; 32], last: u64) -> tx::Claim {
+        let until = last + tx::Claim::LASTS / 2;
+        tx::Claim::new(&keys::Identity::new(relay), &keys::t_address(t_keys(0)), until, [1; 32])
     }
 
     /// `tx` with the posting of a bond of `value` for the relay of seed `relay`, owned and signed by address 0.
     fn posts(mut tx: Tx, relay: [u8; 32], value: u64) -> Tx {
         let returns = [0, 1].map(|index| {
-            let note = Note { value, rho: tx::Bond::rho(&tx, index).unwrap(), memo: [0; note::MEMO], lock: None };
+            let note = Note {
+                value,
+                thing: note::Thing::NONE,
+                rho: tx::Bond::rho(&tx, index).unwrap(),
+                memo: [0; note::MEMO],
+                lock: None,
+            };
             let (output, inner, inner2) = note::seal(&note, &MINER_ADDRESS, [index; 32]);
             tx::Minted { value, inner, inner2, output }
         });
@@ -1279,7 +1551,7 @@ mod tests {
     /// undone gives back the state before it, and the supply is the subsidies, all of it somewhere.
     fn taken(state: &mut State, txs: Vec<Tx>) {
         let (b, before) = (block(state, txs), state.clone());
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
         assert!(State::decode(&state.encode()).as_ref() == Some(&*state), "saved at {}", b.header.height);
         let mut undone = state.clone();
         undone.undo(Undo::decode(&undo.encode()).unwrap());
@@ -1321,10 +1593,10 @@ mod tests {
         sign(&mut shield, t_keys(0));
         let b = block(&state, vec![shield]);
         assert_eq!(
-            state.apply(&b, &WORK, b.header.time, |asked| !matches!(asked, Proved::Tx(_, 30))).err(),
+            state.apply(&b, &WORK, b.header.time, |asked| !matches!(asked, Proved::Tx(_, 30)), &Machine::here()).err(),
             Some(Reject::Proof)
         );
-        state.apply(&b, &WORK, b.header.time, |asked| matches!(asked, Proved::Tx(_, 30))).unwrap();
+        state.apply(&b, &WORK, b.header.time, |asked| matches!(asked, Proved::Tx(_, 30)), &Machine::here()).unwrap();
         assert_eq!((open(&state), inside(&state)), (60, mined(&state) - 60));
     }
 
@@ -1332,19 +1604,22 @@ mod tests {
     fn nothing_is_carried_below_its_height_and_a_state_that_carries_nothing_is_saved_as_before() {
         let (state, id) = funded();
         let mut tx = pay(&state, &[(id, 0)], vec![pays(90, 0)], 10);
-        tx.carried = vec![(0, Asset::Token(Token { issuer: keys::t_address(t_keys(0)), name: [1; 16], marks: 0 }, 7))];
+        tx.carried = vec![(
+            0,
+            Asset::Token(Token { issuer: keys::t_address(t_keys(0)), name: [1; 16], marks: 0, places: 0 }, 7),
+        )];
         sign(&mut tx, t_keys(0));
         assert_eq!(refusal(&state, tx) == Some(Reject::Asset), !(tx::ASSETS_FROM..).contains(&state.height()));
-        // What is carried and the blocks code reads are written only where there are any: 24 bytes of lengths
+        // What is carried and the blocks code reads are written only where there are any: 32 bytes of lengths
         // otherwise.
         let mut plain = state.clone();
         plain.seen.clear();
         let mut carrying = plain.clone();
-        carrying.supply.insert(Token { issuer: [0; 48], name: [0; 16], marks: 0 }, 1);
-        assert_eq!(carrying.encode().len(), plain.encode().len() + 24 + 81);
+        carrying.supply.insert(Token { issuer: [0; 48], name: [0; 16], marks: 0, places: 0 }, 1);
+        assert_eq!(carrying.encode().len(), plain.encode().len() + 32 + 82);
         assert_eq!(
             state.encode().len(),
-            plain.encode().len() + if state.seen.is_empty() { 0 } else { 24 + 64 * state.seen.len() }
+            plain.encode().len() + if state.seen.is_empty() { 0 } else { 32 + 64 * state.seen.len() }
         );
     }
 
@@ -1359,7 +1634,7 @@ mod tests {
         let split = pay(&state, &[(id, 0)], vec![pays(45, 0), pays(45, 0)], 10);
         let coins = split.id();
         next(&mut state, vec![split]).unwrap();
-        let points = Token { issuer: keys::t_address(t_keys(0)), name: [1; 16], marks: 0 };
+        let points = Token { issuer: keys::t_address(t_keys(0)), name: [1; 16], marks: 0, places: 0 };
         let mint = |coin| {
             let mut tx = pay(&state, &[(coins, coin)], vec![pays(40, 0)], 5);
             tx.carried = vec![(0, Asset::Token(points, u64::MAX))];
@@ -1379,7 +1654,7 @@ mod tests {
         }
         let (mut state, id) = funded();
         let issuer = keys::t_address(t_keys(0));
-        let (points, thing) = (Token { issuer, name: [1; 16], marks: 0 }, |data: &[u8]| Asset::Object {
+        let (points, thing) = (Token { issuer, name: [1; 16], marks: 0, places: 0 }, |data: &[u8]| Asset::Object {
             issuer,
             marks: 0,
             data: data.to_vec(),
@@ -1393,7 +1668,7 @@ mod tests {
         let mut step = |state: &mut State, tx: Tx| {
             let (id, before) = (tx.id(), state.clone());
             let b = block(state, vec![tx]);
-            steps.push((before, state.apply(&b, &WORK, b.header.time, |_| true).unwrap()));
+            steps.push((before, state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap()));
             id
         };
 
@@ -1413,7 +1688,10 @@ mod tests {
             vec![Asset::Token(points, 6), thing(b"one")],
             vec![Asset::Token(points, 7), thing(b"two")],
             vec![Asset::Token(points, 7)],
-            vec![Asset::Token(Token { issuer: keys::t_address(t_keys(1)), name: [1; 16], marks: 0 }, 7), thing(b"one")],
+            vec![
+                Asset::Token(Token { issuer: keys::t_address(t_keys(1)), name: [1; 16], marks: 0, places: 0 }, 7),
+                thing(b"one"),
+            ],
             vec![Asset::Token(Token { marks: tx::PUBLIC_ONLY, ..points }, 7), thing(b"one")],
             vec![Asset::Token(points, 7), Asset::Object { issuer, marks: tx::PUBLIC_ONLY, data: b"one".to_vec() }],
         ] {
@@ -1431,7 +1709,7 @@ mod tests {
         let changed = step(&mut state, changed);
         assert_eq!((state.supply(&points), state.carried(&changed, 0)), (4, Some(&thing(b"two"))));
 
-        // What a coin carries never goes into a note or a bond with it, not even by its issuer.
+        // What a coin carries never goes into a note unsaid, not even by its issuer.
         let mut shield = pay(&state, &[(changed, 0)], vec![], 1);
         let notes = spend(&state, [[8; 64], [9; 64]], 1);
         (shield.nullifiers, shield.outputs, shield.proof) = (notes.nullifiers, notes.outputs, notes.proof);
@@ -1445,6 +1723,92 @@ mod tests {
             assert!(state == before);
         }
         assert_eq!(state.supply(&points), 0);
+    }
+
+    #[test]
+    fn a_token_goes_into_the_shielded_pool_and_no_more_of_it_comes_out() {
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = funded();
+        let issuer = keys::t_address(t_keys(0));
+        let token = |name| Token { issuer, name: [name; 16], marks: 0, places: 0 };
+        let (points, other) = (|n| Asset::Token(token(1), n), |n| Asset::Token(token(2), n));
+        let marked = |n| Asset::Token(Token { marks: tx::PUBLIC_ONLY, ..token(1) }, n);
+        let mut steps = vec![];
+        let mut step = |state: &mut State, txs: Vec<Tx>| {
+            let (ids, before): (Vec<_>, _) = (txs.iter().map(Tx::id).collect(), state.clone());
+            let b = block(state, txs);
+            steps.push((before, state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap()));
+            ids
+        };
+        let mut made = pay(&state, &[(id, 0)], vec![pays(30, 0), pays(30, 0), pays(30, 0)], 10);
+        made.carried = vec![(0, points(7)), (1, marked(5))];
+        sign(&mut made, t_keys(0));
+        let made = step(&mut state, vec![made])[0];
+
+        // Into the pool: what stands after the last output, and what the inputs carry is all there.
+        let enters = |state: &State, from: &[(Digest, u32)], n: u8, outs: Vec<tx::TOutput>, carried| {
+            let notes = spend(state, [[n; 64], [n + 1; 64]], 5);
+            let mut tx = pay(state, from, outs, 5);
+            (tx.nullifiers, tx.outputs, tx.proof, tx.carried) = (notes.nullifiers, notes.outputs, notes.proof, carried);
+            sign(&mut tx, t_keys(0));
+            tx
+        };
+        let first = |state: &State, carried| enters(state, &[(made, 0)], 20, vec![pays(20, 0)], carried);
+        for (carried, why) in [
+            (vec![], "unsaid"),
+            (vec![(1, points(6))], "one gone"),
+            (vec![(1, points(8))], "one made, by its issuer"),
+            (vec![(1, other(7))], "another token"),
+            (vec![(1, Asset::Token(Token { places: 2, ..token(1) }, 7))], "another form"),
+            (vec![(0, points(3)), (1, points(3))], "one gone of two parts"),
+            (vec![(0, points(7))], "out of the pool, with a coin that carries it"),
+        ] {
+            assert_eq!(refusal(&state, first(&state, carried)), Some(Reject::Asset), "{why}");
+        }
+        let public = enters(&state, &[(made, 1)], 20, vec![], vec![(0, marked(5))]);
+        assert_eq!(refusal(&state, public), Some(Reject::Asset), "public only");
+        let unmarked = enters(&state, &[(made, 1)], 20, vec![], vec![(0, points(5))]);
+        assert_eq!(refusal(&state, unmarked), Some(Reject::Asset), "nor without its mark");
+        let part = first(&state, vec![(0, points(3)), (1, points(4))]);
+        let entered = step(&mut state, vec![part])[0];
+        let held = |state: &State, asset: &Asset| state.inside(0, &asset.id());
+        assert_eq!(held(&state, &points(1)), 4);
+        assert_eq!(state.form(&points(1).id()), Some(&points(4)), "whoever is paid some can ask what it is");
+        assert_eq!((state.supply(&token(1)), state.carried(&entered, 0)), (7, Some(&points(3))), "there all the while");
+        assert_eq!(state.carried(&entered, 1), None, "what went in is on no output");
+
+        // Out of it: no more than went in, by one or by the two of a block.
+        let leaves = |state: &State, n: u8, asset: Asset| {
+            let mut tx = unshield(state, n, vec![pays(20, 1)], 5);
+            tx.carried = vec![(0, asset)];
+            tx
+        };
+        assert_eq!(refusal(&state, leaves(&state, 30, points(5))), Some(Reject::Asset), "more than it holds");
+        let waiting = state.admits(&leaves(&state, 30, points(5)), |_| true);
+        assert_eq!(waiting.err(), Some(Reject::Asset), "nor is it held for a block");
+        assert_eq!(refusal(&state, leaves(&state, 30, other(1))), Some(Reject::Asset), "none of that");
+        let three = [30, 40].map(|n| leaves(&state, n, points(3)));
+        assert!(three.iter().all(|tx| state.admits(tx, |_| true).is_ok()), "each alone would do");
+        assert_eq!(next(&mut state.clone(), three.into()), Err(Reject::Asset));
+        // Nor does what enters in the same block make room for them.
+        let more = || enters(&state, &[(entered, 0)], 50, vec![], vec![(0, points(3))]);
+        let both = |state: &State| [30, 40].map(|n| leaves(state, n, points(3))).into_iter().chain([more()]).collect();
+        assert_eq!(next(&mut state.clone(), both(&state)), Err(Reject::Asset));
+        let (out, more) = (leaves(&state, 30, points(3)), more());
+        let out = step(&mut state, vec![out, more])[0];
+        assert_eq!(held(&state, &points(1)), 4);
+        assert_eq!((state.carried(&out, 0), state.supply(&token(1))), (Some(&points(3)), 7));
+        assert!(State::decode(&state.encode()) == Some(state.clone()), "what is inside is saved");
+        let last = leaves(&state, 60, points(4));
+        step(&mut state, vec![last]);
+        assert!(state.inside.is_empty() && state.supply(&token(1)) == 7, "nothing is kept of what is not there");
+
+        for (before, undo) in steps.into_iter().rev() {
+            state.undo(Undo::decode(&undo.encode()).unwrap());
+            assert!(state == before);
+        }
     }
 
     /// A signed payout: the contract's code names a key, and its token is made only on that key's word over
@@ -1462,10 +1826,10 @@ mod tests {
         let zero = [&[op::NUMBER][..], &[0; 8]].concat();
         let code =
             [&[contract::KIND, op::BYTES][..], &long, key, &[op::TX], &zero, &[op::ARG, op::SIGNED, op::MUST]].concat();
-        let slip = Token { issuer: keys::t_contract(&code), name: [1; 16], marks: 0 };
+        let issued = Token { issuer: keys::t_contract(&code), name: [1; 16], marks: 0, places: 0 };
         let paid = |amount: u64| {
             let mut tx = pay(&state, &[(id, 0)], vec![pays(90, 0)], 10);
-            tx.carried = vec![(0, Asset::Token(slip, amount))];
+            tx.carried = vec![(0, Asset::Token(issued, amount))];
             sign(&mut tx, t_keys(0));
             tx
         };
@@ -1495,13 +1859,13 @@ mod tests {
         let before = state.clone();
         let made = calling(paid(7), &code, word(&paid(7)));
         let (made_id, b) = (made.id(), block(&state, vec![made]));
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
-        assert_eq!(state.supply(&slip), 7);
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
+        assert_eq!(state.supply(&issued), 7);
 
         // Its holder pays it on with no contract, and makes no more of it.
         let moved = |amount: u64| {
             let mut tx = pay(&state, &[(made_id, 0)], vec![pays(80, 1)], 10);
-            tx.carried = vec![(0, Asset::Token(slip, amount))];
+            tx.carried = vec![(0, Asset::Token(issued, amount))];
             sign(&mut tx, t_keys(0));
             tx
         };
@@ -1527,18 +1891,18 @@ mod tests {
         let b = block(&state, vec![pay(&state, &[(id, 0)], vec![offer, pays(50, 0)], 10)]);
         let offered = b.txs[0].id();
         let before = state.clone();
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
 
         // The buyer spends the offer's coin with one of their own, which signs.
         let bought = |price: u64, calls: bool| {
             let mut tx = pay(&state, &[(offered, 0), (offered, 1)], vec![pays(price, 1), pays(80 - price, 0)], 10);
-            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY], [0; keys::T_ADDR]);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY].into(), [0; keys::T_ADDR]);
             sign(&mut tx, t_keys(0));
-            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE];
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE].into();
             tx.calls = if calls { vec![tx::Called { code: code.clone(), args: vec![] }] } else { vec![] };
             tx
         };
-        assert!(bought(30, true).t_inputs[0].held() && !bought(30, true).t_inputs[1].held());
+        assert!(bought(30, true).t_inputs[0].bare() && !bought(30, true).t_inputs[1].bare());
         assert_eq!(refusal(&state, bought(30, false)), Some(Reject::Signature), "the contract is not called");
         assert_eq!(refusal(&state, bought(29, true)), Some(Reject::Signature), "under the price");
         let signed = pay(&state, &[(offered, 0), (offered, 1)], vec![pays(80, 0)], 10);
@@ -1553,6 +1917,476 @@ mod tests {
         assert!(state == before);
     }
 
+    /// A coin of 0.001 for address 0: enough that outputs made of it hold the deposit of what they carry.
+    fn kit_funded() -> (State, Digest) {
+        let mut state = State::default();
+        grow(&mut state, PAID);
+        let tx = unshield(&state, 1, vec![pays(100_000, 0)], 5);
+        let id = tx.id();
+        next(&mut state, vec![tx]).unwrap();
+        (state, id)
+    }
+
+    /// The kit's contracts in transactions: an escrow released by its buyer's word or its arbiter's, and a pass
+    /// bought by a payment into its contract, the object made with it.
+    #[test]
+    fn the_kit_s_contracts_say_yes_and_no_to_transactions() {
+        use contract::kit;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = kit_funded();
+        let (buyer, seller, arbiter) = (t_keys(0), t_keys(1), keys::transparent(&[7; 32], 0));
+        let key = |keys: &keys::Spend| kit::key(keys.ml_dsa.verification_key.as_ref());
+        let (to_buyer, to_seller) = (keys::t_address(buyer), keys::t_address(seller));
+        let code = kit::escrow((&to_buyer, &key(buyer)), (&to_seller, &key(seller)), &key(&arbiter), 1_000_000);
+        let escrow = keys::t_contract(&code);
+        let b = block(
+            &state,
+            vec![pay(&state, &[(id, 0)], vec![tx::TOutput { value: 50_000, t_addr: escrow }, pays(40_000, 0)], 10_000)],
+        );
+        let paid = b.txs[0].id();
+        apply(&mut state, &b).unwrap();
+
+        // The escrow's coin first, by no signature; then the caller's own coin, which signs and pays the fee.
+        let place = || 0u64.to_le_bytes().to_vec();
+        let released = |to: usize, by: Option<&keys::Spend>| {
+            let mut tx = pay(&state, &[(paid, 0), (paid, 1)], vec![pays(50_000, to), pays(30_000, 0)], 10_000);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY].into(), [0; keys::T_ADDR]);
+            sign(&mut tx, buyer);
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE].into();
+            let word = |keys: &keys::Spend| {
+                let signature = keys::contract_sign(keys, &kit::word(&escrow, &tx.id()), [1; 32]);
+                vec![signature.to_vec(), keys.ml_dsa.verification_key.as_ref().to_vec()]
+            };
+            let args = [vec![place()], by.map_or_default(word)].concat();
+            tx.calls = vec![tx::Called { code: code.clone(), args }];
+            copy(&tx)
+        };
+        assert_eq!(refusal(&state, released(1, Some(buyer))), None, "the buyer releases to the seller");
+        assert_eq!(refusal(&state, released(0, Some(buyer))), Some(Reject::Signature), "and takes nothing back");
+        assert_eq!(refusal(&state, released(0, Some(&arbiter))), None, "the arbiter gives it back");
+        assert_eq!(refusal(&state, released(1, Some(&arbiter))), None, "or lets it go");
+        assert_eq!(refusal(&state, released(0, None)), Some(Reject::Signature), "no word, before its height");
+        let release = released(1, Some(buyer));
+        next(&mut state, vec![release]).unwrap();
+
+        // A pass: 30 into the contract, and in the coin after it an object that says the height it is good until.
+        let (state, id) = kit_funded();
+        let code = kit::pass(&key(seller), 30_000, 1_000);
+        let pass = keys::t_contract(&code);
+        let bought = |price: u64, until: u64| {
+            let mut tx = pay(
+                &state,
+                &[(id, 0)],
+                vec![tx::TOutput { value: price, t_addr: pass }, pays(90_000 - price, 0)],
+                10_000,
+            );
+            tx.carried = vec![(1, Asset::Object { issuer: pass, marks: 0, data: until.to_le_bytes().to_vec() })];
+            sign(&mut tx, buyer);
+            tx.calls = vec![tx::Called { code: code.clone(), args: vec![place()] }];
+            copy(&tx)
+        };
+        let until = state.height() + 1_000;
+        assert_eq!(refusal(&state, bought(30_000, until)), None);
+        assert_eq!(refusal(&state, bought(29_000, until)), Some(Reject::Signature), "under the price");
+        assert_eq!(
+            refusal(&state, bought(30_000, until + 1)),
+            Some(Reject::Signature),
+            "good for longer than its term"
+        );
+        let mut uncalled = bought(30_000, until);
+        uncalled.calls = vec![];
+        assert_eq!(refusal(&state, uncalled), Some(Reject::Asset), "the contract is not called");
+    }
+
+    /// A call of one of the kit's contracts on `tx`, a payment of address 0's with `carried` on its outputs, as a node
+    /// reads it off the wire. Its first `held` inputs are coins of the contract's and show no key. It brings the
+    /// place 0 and, where `by`, that key's word, signed last.
+    fn kit_call(mut tx: Tx, carried: Vec<(u16, Asset)>, held: usize, code: &[u8], by: Option<&keys::Spend>) -> Tx {
+        tx.carried = carried;
+        let keyless = |input: &mut tx::TInput| (input.key, input.other) = ([0; keys::T_KEY].into(), [0; keys::T_ADDR]);
+        tx.t_inputs[..held].iter_mut().for_each(keyless);
+        sign(&mut tx, t_keys(0));
+        tx.t_inputs[..held].iter_mut().for_each(|input| input.signature = [0; keys::T_SIGNATURE].into());
+        let word = |keys: &keys::Spend| {
+            let word = contract::kit::word(&keys::t_contract(code), &tx.id());
+            vec![keys::contract_sign(keys, &word, [1; 32]).to_vec(), keys.ml_dsa.verification_key.as_ref().to_vec()]
+        };
+        let args = [vec![0u64.to_le_bytes().to_vec()], by.map_or_default(word)].concat();
+        tx.calls = vec![tx::Called { code: code.to_vec(), args }];
+        copy(&tx)
+    }
+
+    fn kit_key(index: usize) -> Digest {
+        contract::kit::key(t_keys(index).ml_dsa.verification_key.as_ref())
+    }
+
+    /// An output of `value` at the address of the contract whose code is `code`.
+    fn at_code(value: u64, code: &[u8]) -> tx::TOutput {
+        tx::TOutput { value, t_addr: keys::t_contract(code) }
+    }
+
+    /// An object of the contract whose code is `code`, saying `number`.
+    fn saying(code: &[u8], number: u64) -> Asset {
+        Asset::Object { issuer: keys::t_contract(code), marks: 0, data: number.to_le_bytes().to_vec() }
+    }
+
+    /// The kit's contracts that hold a coin: an offer bought, a held payment handed over or taken back, a thing lent
+    /// handed back.
+    #[test]
+    fn the_kit_s_contracts_hand_their_coins_to_whom_they_say() {
+        use contract::kit;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = kit_funded();
+        let (first, second, due) = (keys::t_address(t_keys(0)), keys::t_address(t_keys(1)), state.height() + 1);
+        let offer = kit::offer((&second, &kit_key(1)), 15_000);
+        let held = kit::held(&second, &kit_key(0), due);
+        let lent = kit::lent(&first, &second, due);
+        let fund = pay(
+            &state,
+            &[(id, 0)],
+            vec![at_code(20_000, &offer), at_code(20_000, &held), at_code(20_000, &lent), pays(30_000, 0)],
+            10_000,
+        );
+        let funded = fund.id();
+        next(&mut state, vec![fund]).unwrap();
+        // The contract's coin, then the caller's own of 30, which pays the fee of 10.
+        let spent = |n: u32, code: &[u8], to: (u64, usize), by| {
+            let tx = pay(&state, &[(funded, n), (funded, 3)], vec![pays(to.0, to.1), pays(40_000 - to.0, 0)], 10_000);
+            refusal(&state, kit_call(tx, vec![], 1, code, by))
+        };
+        assert_eq!(spent(0, &offer, (15_000, 1), None), None, "the seller is paid the price");
+        assert_eq!(spent(0, &offer, (14_000, 1), None), Some(Reject::Signature), "under the price");
+        assert_eq!(spent(0, &offer, (20_000, 0), None), Some(Reject::Signature), "paid to the buyer");
+        assert_eq!(spent(1, &held, (20_000, 1), None), None, "handed over from its height");
+        assert_eq!(spent(1, &held, (20_000, 0), None), Some(Reject::Signature), "handed to another");
+        assert_eq!(spent(1, &held, (20_000, 0), Some(t_keys(0))), None, "taken back by its payer");
+        assert_eq!(
+            spent(1, &held, (20_000, 0), Some(t_keys(1))),
+            Some(Reject::Signature),
+            "taken by its receiver's word"
+        );
+        assert_eq!(spent(2, &lent, (20_000, 0), None), None, "back to its owner");
+        assert_eq!(spent(2, &lent, (20_000, 1), None), Some(Reject::Signature), "to its borrower");
+    }
+
+    /// An offer in parts, 30 at least: its seller issues what it sells, a buyer takes 40 of 100 and then the 60 left.
+    #[test]
+    fn an_offer_in_parts_is_bought_until_none_is_left() {
+        use contract::kit;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = kit_funded();
+        let seller = keys::t_address(t_keys(1));
+        let points = |n| Asset::Token(Token { issuer: seller, name: [1; 16], marks: 0, places: 0 }, n);
+        let offer = kit::offer_in_parts((&seller, &kit_key(1)), 100, std::num::NonZeroU64::new(30).unwrap());
+        let give = pay(&state, &[(id, 0)], vec![pays(40_000, 1), pays(50_000, 0)], 10_000);
+        let given = give.id();
+        next(&mut state, vec![give]).unwrap();
+        let mut open = pay_as(1, &state, &[(given, 0)], vec![at_code(10_000, &offer), pays(20_000, 1)], 10_000);
+        open.carried = vec![(0, points(100))];
+        sign(&mut open, t_keys(1));
+        let opened = open.id();
+        next(&mut state, vec![open]).unwrap();
+
+        // The buyer's coin, then the offer's of 10,000. Made: what is bought, the price, what is left if any, the change.
+        let buys = |state: &State, (own, coins): ((Digest, u32), u64), lies, bought, price, left: Option<u64>| {
+            let rest = left.map(|_| at_code(10_000, &offer));
+            let change = coins - 10_000 - price - if left.is_some() { 10_000 } else { 0 };
+            let outputs = [vec![pays(10_000, 0), pays(price, 1)], rest.into_iter().collect(), vec![pays(change, 0)]];
+            let mut tx = pay(state, &[own, lies], outputs.into_iter().flatten().collect(), 10_000);
+            tx.carried = [vec![(0, points(bought))], left.map(|n| (2, points(n))).into_iter().collect()].concat();
+            (tx.t_inputs[1].key, tx.t_inputs[1].other) = ([0; keys::T_KEY].into(), [0; keys::T_ADDR]);
+            sign(&mut tx, t_keys(0));
+            tx.t_inputs[1].signature = [0; keys::T_SIGNATURE].into();
+            tx.calls = vec![tx::Called { code: offer.clone(), args: vec![1u64.to_le_bytes().to_vec()] }];
+            copy(&tx)
+        };
+        let first = |bought, price, left| buys(&state, ((given, 1), 50_000), (opened, 0), bought, price, Some(left));
+        assert_eq!(refusal(&state, first(40, 3_999, 60)), Some(Reject::Signature), "under the price");
+        assert_eq!(refusal(&state, first(41, 4_000, 59)), Some(Reject::Signature), "more than paid for");
+        assert_eq!(refusal(&state, first(29, 2_900, 71)), Some(Reject::Signature), "less than its least amount");
+        assert_eq!(refusal(&state, first(40, 4_100, 59)), Some(Reject::Asset), "one of the token gone");
+        let bought = first(40, 4_000, 60);
+        let at = bought.id();
+        next(&mut state, vec![bought]).unwrap();
+        let rest = |price| refusal(&state, buys(&state, ((at, 3), 26_000), (at, 2), 60, price, None));
+        assert_eq!((rest(5_999), rest(6_000)), (Some(Reject::Signature), None), "all that is left");
+    }
+
+    /// The kit's contracts that issue: a payout under its cap, a token up to its most from a count born once, a
+    /// receipt for a payment, and a recipe at its rate.
+    #[test]
+    fn the_kit_s_contracts_issue_what_they_say_and_no_more() {
+        use contract::kit;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = kit_funded();
+        let token = |code: &[u8], name: u8, amount: u64| {
+            Asset::Token(Token { issuer: keys::t_contract(code), name: [name; 16], marks: 0, places: 0 }, amount)
+        };
+        let whole = |state: &State, from: Digest, value: u64| pay(state, &[(from, 0)], vec![pays(value, 0)], 10_000);
+
+        let payout = kit::payout(&kit_key(1), &[1; 16], (0, 0), 500);
+        let paid = |amount: u64, by| {
+            refusal(&state, kit_call(whole(&state, id, 90_000), vec![(0, token(&payout, 1, amount))], 0, &payout, by))
+        };
+        assert_eq!((paid(500, Some(t_keys(1))), paid(501, Some(t_keys(1)))), (None, Some(Reject::Signature)));
+        assert_eq!(paid(500, Some(t_keys(0))), Some(Reject::Signature), "another key's word");
+
+        let receipt = kit::receipt(&kit_key(1));
+        let got = |says: u64| {
+            let tx = pay(&state, &[(id, 0)], vec![at_code(40_000, &receipt), pays(50_000, 0)], 10_000);
+            refusal(&state, kit_call(tx, vec![(1, saying(&receipt, says))], 0, &receipt, None))
+        };
+        assert_eq!((got(40_000), got(40_001)), (None, Some(Reject::Signature)), "a receipt says what was paid");
+
+        // A recipe: its maker issues 9 of the one, and 9 turn into 3 of the other and no more.
+        let plain = |name: u8| std::array::from_fn::<u8, 18, _>(|i| if i < 16 { name } else { 0 });
+        let (used, made) = (plain(1), plain(2));
+        let recipe = kit::recipe(&kit_key(1), &used, &made, std::num::NonZeroU64::new(3).unwrap(), 1);
+        let issue =
+            kit_call(whole(&state, id, 90_000), vec![(0, named(&recipe, used, 9))], 0, &recipe, Some(t_keys(1)));
+        let issued = issue.id();
+        let mut turning = state.clone();
+        next(&mut turning, vec![issue]).unwrap();
+        let turned = |amount: u64| {
+            let carried = vec![(0, named(&recipe, made, amount))];
+            refusal(&turning, kit_call(whole(&turning, issued, 80_000), carried, 0, &recipe, None))
+        };
+        assert_eq!((turned(3), turned(4)), (None, Some(Reject::Signature)), "9 of the one for 3 of the other");
+
+        // A token with a most: its count is born of the one coin named, and every issue raises it by what is made.
+        let most = kit::token(&kit_key(1), &[1; 16], (0, 0), 1_000, (&id, 0));
+        let born = pay(&state, &[(id, 0)], vec![at_code(20_000, &most), pays(70_000, 0)], 10_000);
+        let born = kit_call(born, vec![(0, saying(&most, 0))], 0, &most, None);
+        let count = born.id();
+        next(&mut state, vec![born]).unwrap();
+        let adds = |counted: u64, amount: u64| {
+            let tx = pay(&state, &[(count, 0), (count, 1)], vec![at_code(20_000, &most), pays(60_000, 0)], 10_000);
+            let carried = vec![(0, saying(&most, counted)), (1, token(&most, 1, amount))];
+            refusal(&state, kit_call(tx, carried, 1, &most, Some(t_keys(1))))
+        };
+        assert_eq!((adds(400, 400), adds(1_000, 1_000)), (None, None));
+        assert_eq!(adds(400, 401), Some(Reject::Signature), "more made than counted");
+        assert_eq!(adds(1_001, 1_001), Some(Reject::Signature), "past the most");
+    }
+
+    /// A token of the contract whose code is `code`, by its 16 bytes of name, its byte of marks and its places.
+    fn named(code: &[u8], token: [u8; 18], amount: u64) -> Asset {
+        let (name, [marks, places]) =
+            token.split_first_chunk().map_or(([0; 16], [0; 2]), |(name, rest)| (*name, [rest[0], rest[1]]));
+        Asset::Token(Token { issuer: keys::t_contract(code), name, marks, places }, amount)
+    }
+
+    /// The kit's contracts that wait for a height: a payment that recurs, taken once it is due, and a draw, settled
+    /// by a block not mined when it was made.
+    #[test]
+    fn the_kit_s_contracts_wait_for_their_heights() {
+        use contract::kit;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = kit_funded();
+        let recurring = kit::recurring(&kit_key(0), &kit_key(1), 10_000, 30);
+        let due = state.height();
+        let open = pay(&state, &[(id, 0)], vec![at_code(50_000, &recurring), pays(40_000, 0)], 10_000);
+        let open = kit_call(open, vec![(0, saying(&recurring, due))], 0, &recurring, Some(t_keys(0)));
+        let opened = open.id();
+        let mut paying = state.clone();
+        next(&mut paying, vec![open]).unwrap();
+        let takes = |left: u64, then: u64, by| {
+            let outputs = vec![at_code(left, &recurring), pays(10_000, 1), pays(70_000 - left, 0)];
+            let tx = pay(&paying, &[(opened, 0), (opened, 1)], outputs, 10_000);
+            refusal(&paying, kit_call(tx, vec![(0, saying(&recurring, then))], 1, &recurring, by))
+        };
+        assert_eq!(takes(40_000, due + 30, Some(t_keys(1))), None, "the amount, and the rest due a period on");
+        assert_eq!(takes(39_000, due + 30, Some(t_keys(1))), Some(Reject::Signature), "more than the amount");
+        assert_eq!(takes(40_000, due + 29, Some(t_keys(1))), Some(Reject::Signature), "due again too soon");
+        assert_eq!(takes(40_000, due + 30, None), Some(Reject::Signature), "no word");
+
+        let draw = kit::draw(&kit_key(1), std::num::NonZeroU8::new(2).unwrap(), 2);
+        let holder = keys::t_address(t_keys(0));
+        let data = [&state.height().to_le_bytes()[..], &holder, &111u64.to_le_bytes(), &222u64.to_le_bytes()].concat();
+        let waiting = Asset::Object { issuer: keys::t_contract(&draw), marks: 0, data };
+        let make = pay(&state, &[(id, 0)], vec![at_code(50_000, &draw), pays(40_000, 0)], 10_000);
+        let make = kit_call(make, vec![(0, waiting)], 0, &draw, Some(t_keys(1)));
+        let waits = make.id();
+        next(&mut state, vec![make]).unwrap();
+        let settled = |state: &State, number: u64| {
+            let tx = pay(state, &[(waits, 0), (waits, 1)], vec![pays(50_000, 0), pays(30_000, 0)], 10_000);
+            refusal(state, kit_call(tx, vec![(0, saying(&draw, number))], 1, &draw, None))
+        };
+        let astray = pay(&state, &[(waits, 0), (waits, 1)], vec![pays(50_000, 1), pays(30_000, 0)], 10_000);
+        let astray = kit_call(astray, vec![(0, saying(&draw, 111))], 1, &draw, None);
+        assert_eq!(refusal(&state, astray), Some(Reject::Signature), "paid to another than its holder, at any height");
+        let beside = pay(&state, &[(waits, 0), (waits, 1)], vec![pays(50_000, 0), pays(30_000, 0)], 10_000);
+        let beside = kit_call(beside, vec![(1, saying(&draw, 111))], 1, &draw, None);
+        assert_eq!(refusal(&state, beside), Some(Reject::Signature), "the number drawn on another coin, at any height");
+        assert_eq!(settled(&state, 111), Some(Reject::Code), "its block is not yet mined");
+        grow(&mut state, 8);
+        let drawn = [111, 222].map(|number| settled(&state, number).is_none());
+        assert!(drawn[0] != drawn[1], "one of the two numbers, and not the other: {drawn:?}");
+    }
+
+    /// The kit's auction in transactions: opened with the thing, raised by a bid that pays the one outbid back, and
+    /// closed from its end, the thing to the last bidder and the bid to the seller.
+    #[test]
+    fn the_kit_s_auction_opens_is_raised_and_closes() {
+        use contract::kit;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = kit_funded();
+        let (seller, end) = (keys::t_address(t_keys(0)), state.height() + 5);
+        // The thing: 500 of a token, issued by a payout's contract on its payer's word.
+        let payout = kit::payout(&kit_key(1), &[1; 16], (0, 0), 500);
+        let thing = Asset::Token(Token { issuer: keys::t_contract(&payout), name: [1; 16], marks: 0, places: 0 }, 500);
+        let issue = pay(&state, &[(id, 0)], vec![pays(30_000, 0), pays(69_000, 0)], 1_000);
+        let issue = kit_call(issue, vec![(0, thing.clone())], 0, &payout, Some(t_keys(1)));
+        let issued = issue.id();
+        next(&mut state, vec![issue]).unwrap();
+
+        let auction = kit::auction(&seller, &thing, (&issued, 0), end, std::num::NonZeroU64::new(5_000).unwrap());
+        let bid_of = |who: usize| {
+            let data = keys::t_address(t_keys(who)).to_vec();
+            Asset::Object { issuer: keys::t_contract(&auction), marks: 0, data }
+        };
+        let opened = |state: &State, carried: Vec<(u16, Asset)>| {
+            let tx = pay(state, &[(issued, 0)], vec![at_code(15_000, &auction), at_code(14_000, &auction)], 1_000);
+            kit_call(tx, carried, 0, &auction, None)
+        };
+        let swapped = opened(&state, vec![(0, thing.clone()), (1, bid_of(0))]);
+        assert_eq!(refusal(&state, swapped), Some(Reject::Signature), "the thing where the first bid stands");
+        let open = opened(&state, vec![(0, bid_of(0)), (1, thing.clone())]);
+        let stood = open.id();
+        next(&mut state, vec![open]).unwrap();
+
+        // The standing bid of 15,000 first, by no signature; then the bidder's own coin. A no here has read the height.
+        let raised = |state: &State, back: u64, bid: u64| {
+            let outputs = vec![pays(back, 0), at_code(bid, &auction), pays(83_000 - back - bid, 0)];
+            let tx = pay(state, &[(stood, 0), (issued, 1)], outputs, 1_000);
+            kit_call(tx, vec![(1, bid_of(1))], 1, &auction, None)
+        };
+        assert_eq!(refusal(&state, raised(&state, 15_000, 19_999)), Some(Reject::Signature), "less than a step more");
+        assert_eq!(refusal(&state, raised(&state, 14_999, 20_000)), Some(Reject::Signature), "the one outbid short");
+        let raise = raised(&state, 15_000, 20_000);
+        let bid = raise.id();
+        next(&mut state, vec![raise]).unwrap();
+
+        let again = |state: &State| {
+            let outputs = vec![pays(20_000, 1), at_code(25_000, &auction), pays(22_000, 0)];
+            let tx = pay(state, &[(bid, 1), (bid, 2)], outputs, 1_000);
+            kit_call(tx, vec![(1, bid_of(0))], 1, &auction, None)
+        };
+        // The thing and then the standing bid, by no signature; then the caller's own coin for the fee.
+        let closed = |state: &State, winner: usize, paid: u64| {
+            let outputs = vec![pays(14_000, winner), pays(paid, 0), pays(67_000 - paid, 0)];
+            let tx = pay(state, &[(stood, 1), (bid, 1), (bid, 2)], outputs, 1_000);
+            kit_call(tx, vec![(0, thing.clone())], 2, &auction, None)
+        };
+        assert_eq!(refusal(&state, again(&state)), None, "raised again below its end");
+        assert_eq!(refusal(&state, closed(&state, 1, 20_000)), Some(Reject::Signature), "closed before its end");
+        grow(&mut state, 2);
+        assert_eq!(refusal(&state, again(&state)), Some(Reject::Code), "raised at its end");
+        assert_eq!(refusal(&state, closed(&state, 0, 20_000)), Some(Reject::Signature), "the thing to the one outbid");
+        assert_eq!(refusal(&state, closed(&state, 1, 19_999)), Some(Reject::Signature), "the seller short");
+        let close = closed(&state, 1, 20_000);
+        next(&mut state, vec![close]).unwrap();
+    }
+
+    /// An auction by sealed bids in transactions: two bids opened in one block, the better put up, the thing to it, and
+    /// the other's deposit whole.
+    #[test]
+    fn the_kit_s_sealed_auction_opens_every_bid_in_one_block() {
+        use contract::kit;
+        if !(tx::ASSETS_FROM..).contains(&0) {
+            return; // not on a network where nothing is carried yet
+        }
+        let (mut state, id) = kit_funded();
+        let (seller, close) = (keys::t_address(t_keys(0)), state.height() + 4);
+        let (one, other) = (keys::t_address(t_keys(1)), [7; keys::T_ADDR]);
+        let payout = kit::payout(&kit_key(1), &[1; 16], (0, 0), 500);
+        let thing = Asset::Token(Token { issuer: keys::t_contract(&payout), name: [1; 16], marks: 0, places: 0 }, 500);
+        let issue = pay(&state, &[(id, 0)], vec![pays(12_000, 0), pays(87_000, 0)], 1_000);
+        let issue = kit_call(issue, vec![(0, thing.clone())], 0, &payout, Some(t_keys(1)));
+        let issued = issue.id();
+        next(&mut state, vec![issue]).unwrap();
+
+        let terms = kit::Sealed { close, reveal: 100, settle: 35, deposit: 15_000, tick: 1_000, kept: 4_000 };
+        let code = kit::sealed(&seller, &thing, (&issued, 1), terms).unwrap();
+        let (opens, end) = (close + contract::BURIED, close + contract::BURIED + 135);
+        let says = |data: Vec<u8>| Asset::Object { issuer: keys::t_contract(&code), marks: 0, data };
+        let of = |amount: u64, who: TAddr| [&amount.to_le_bytes()[..], &who].concat();
+        let standing = |amount, who| says([of(amount, who), vec![0]].concat());
+        let sealed = |amount: u64, who: TAddr| {
+            let bid = [&keys::t_contract(&code)[..], &amount.to_le_bytes(), &[9; 32], &who].concat();
+            says([&hash::hash(hash::Tag::Contract, &[&bid])[..], &who].concat())
+        };
+        // The thing's coin pays its deposit and the fee; the coin named starts the auction, once.
+        let outputs = vec![at_code(11_000, &code), at_code(11_000, &code), pays(38_000, 0), pays(38_000, 0)];
+        let start = pay(&state, &[(issued, 1), (issued, 0)], outputs, 1_000);
+        let start = kit_call(start, vec![(0, standing(10_000, seller)), (1, thing.clone())], 0, &code, None);
+        let started = start.id();
+        next(&mut state, vec![start]).unwrap();
+
+        let bid = |state: &State, from: u32, amount, who| {
+            let tx = pay(state, &[(started, from)], vec![at_code(15_000, &code), pays(22_000, 0)], 1_000);
+            kit_call(tx, vec![(0, sealed(amount, who))], 0, &code, None)
+        };
+        let (low, high) = (bid(&state, 2, 12_000, one), bid(&state, 3, 13_000, other));
+        let (lower, higher) = (low.id(), high.id());
+        next(&mut state, vec![low, high]).unwrap();
+
+        // Each opening spends its own bid and the opener's coin for the fee.
+        let opened = |state: &State, of_bid: Digest, amount: u64, who| {
+            let tx = pay(state, &[(of_bid, 0), (of_bid, 1)], vec![at_code(15_000, &code), pays(21_000, 0)], 1_000);
+            let mut tx = kit_call(tx, vec![(0, says(of(amount, who)))], 1, &code, None);
+            tx.calls[0].args.extend([amount.to_le_bytes().to_vec(), vec![9; 32]]);
+            copy(&tx)
+        };
+        assert_eq!(refusal(&state, opened(&state, lower, 12_000, one)), Some(Reject::Signature), "before the openings");
+        let left = opens - state.height();
+        grow(&mut state, left);
+        assert_eq!(refusal(&state, opened(&state, lower, 14_000, one)), Some(Reject::Signature), "another amount");
+        let (low, high) = (opened(&state, lower, 12_000, one), opened(&state, higher, 13_000, other));
+        let (lower, higher) = (low.id(), high.id());
+        next(&mut state, vec![low, high]).expect("both in one block");
+
+        let put_up = |state: &State, back: u64| {
+            let outputs = vec![at_code(15_000, &code), pays(back, 0), pays(31_000 - back, 0)];
+            let tx = pay(state, &[(higher, 0), (started, 0), (higher, 1)], outputs, 1_000);
+            kit_call(tx, vec![(0, standing(13_000, other))], 2, &code, None)
+        };
+        assert_eq!(refusal(&state, put_up(&state, 10_999)), Some(Reject::Signature), "the one beaten short");
+        let up = put_up(&state, 11_000);
+        let stood = up.id();
+        next(&mut state, vec![up]).unwrap();
+
+        // The two held 26,000: the bid to the seller, the rest and the thing to the bidder.
+        let ended = |state: &State, paid: u64| {
+            let outputs = vec![tx::TOutput { value: 26_000 - paid, t_addr: other }, pays(paid, 0), pays(19_000, 0)];
+            let tx = pay(state, &[(stood, 0), (started, 1), (stood, 2)], outputs, 1_000);
+            kit_call(tx, vec![(0, thing.clone())], 2, &code, None)
+        };
+        let returned = |state: &State, back: u64| {
+            let tx = pay(state, &[(lower, 0), (lower, 1)], vec![pays(back, 1), pays(35_000 - back, 0)], 1_000);
+            kit_call(tx, vec![], 1, &code, None)
+        };
+        assert_eq!(refusal(&state, ended(&state, 13_000)), Some(Reject::Signature), "before the end");
+        let left = end - state.height();
+        grow(&mut state, left);
+        assert_eq!(refusal(&state, ended(&state, 12_999)), Some(Reject::Signature), "the seller short");
+        assert_eq!(refusal(&state, returned(&state, 14_999)), Some(Reject::Signature), "a loser short");
+        let done = vec![ended(&state, 13_000), returned(&state, 15_000)];
+        next(&mut state, done).unwrap();
+    }
+
     /// Code that names one coin says yes to the transaction that spends it, and to no other.
     #[test]
     fn code_reads_which_coin_a_transaction_spends() {
@@ -1563,7 +2397,7 @@ mod tests {
         let (mut state, id) = funded();
         let first = block(&state, vec![pay(&state, &[(id, 0)], vec![pays(40, 0), pays(50, 0)], 10)]);
         let named = first.txs[0].id();
-        state.apply(&first, &WORK, first.header.time, |_| true).unwrap();
+        state.apply(&first, &WORK, first.header.time, |_| true, &Machine::here()).unwrap();
         let asks_for = |place: u32| {
             let coin = [&[op::BYTES, 68, 0][..], &named, &place.to_le_bytes()].concat();
             [&[contract::KIND, op::NUMBER][..], &1u64.to_le_bytes(), &[op::FROM], &coin, &[op::SAME, op::MUST]].concat()
@@ -1571,12 +2405,12 @@ mod tests {
         let waits = |place| tx::TOutput { value: 15, t_addr: keys::t_contract(&asks_for(place)) };
         let second = block(&state, vec![pay(&state, &[(named, 0)], vec![waits(1), waits(2)], 10)]);
         let made = second.txs[0].id();
-        state.apply(&second, &WORK, second.header.time, |_| true).unwrap();
+        state.apply(&second, &WORK, second.header.time, |_| true, &Machine::here()).unwrap();
         let takes = |n: u32| {
             let mut tx = pay(&state, &[(made, n), (named, 1)], vec![pays(55, 0)], 10);
-            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY], [0; keys::T_ADDR]);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY].into(), [0; keys::T_ADDR]);
             sign(&mut tx, t_keys(0));
-            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE];
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE].into();
             tx.calls = vec![tx::Called { code: asks_for(n + 1), args: vec![] }];
             tx
         };
@@ -1584,7 +2418,7 @@ mod tests {
         assert_eq!(refusal(&state, takes(1)), Some(Reject::Signature), "the code names another");
     }
 
-    /// Code reads the ID of a block once it is buried and while it is kept, in a block or waiting for one.
+    /// Code reads the chance of a block once it is buried and while it is kept, in a block or waiting for one.
     #[test]
     fn code_reads_a_block_that_is_buried_and_kept() {
         use contract::op;
@@ -1597,35 +2431,34 @@ mod tests {
         let code = [&[contract::KIND][..], &reads].concat();
         let waits = tx::TOutput { value: 40, t_addr: keys::t_contract(&code) };
         let b = block(&state, vec![pay(&state, &[(id, 0)], vec![waits, pays(50, 0)], 10)]);
-        let (made, at, named) = (b.txs[0].id(), state.height(), b.header.id());
+        let (made, at, named) = (b.txs[0].id(), state.height(), contract::chance(&b.header.id()));
         apply(&mut state, &b).unwrap();
         let takes = |state: &State, height: u64, block: Digest| {
             let mut tx = pay(state, &[(made, 0), (made, 1)], vec![pays(80, 0)], 10);
-            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY], [0; keys::T_ADDR]);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY].into(), [0; keys::T_ADDR]);
             sign(&mut tx, t_keys(0));
-            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE];
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE].into();
             tx.calls =
                 vec![tx::Called { code: code.clone(), args: vec![height.to_le_bytes().to_vec(), block.to_vec()] }];
             tx
         };
         grow(&mut state, contract::BURIED - 2);
-        assert_eq!(refusal(&state, takes(&state, at, named)), Some(Reject::Signature), "not yet buried");
+        assert_eq!(refusal(&state, takes(&state, at, named)), Some(Reject::Code), "not yet buried");
         grow(&mut state, 1);
         assert_eq!(refusal(&state, takes(&state, at, named)), None);
-        assert_eq!(refusal(&state, takes(&state, at, [7; 64])), Some(Reject::Signature), "not its ID");
-        assert_eq!(refusal(&state, takes(&state, at + 1, named)), Some(Reject::Signature), "another height");
-        assert_eq!(refusal(&state, takes(&state, state.height(), named)), Some(Reject::Signature), "not mined");
+        assert_eq!(refusal(&state, takes(&state, at, b.header.id())), Some(Reject::Code), "its ID is not its chance");
+        assert_eq!(refusal(&state, takes(&state, at + 1, named)), Some(Reject::Code), "another height");
+        assert_eq!(refusal(&state, takes(&state, state.height(), named)), Some(Reject::Code), "not mined");
         let saved = State::decode(&state.encode()).unwrap();
         assert!(saved == state && refusal(&saved, takes(&saved, at, named)).is_none());
 
-        // It waits while the block is kept, and no longer.
+        // A block once shown is shown for good, and a block taken back off the tip is shown no more.
         let waiting = takes(&state, at, named);
-        grow(&mut state, contract::PAST - contract::BURIED);
+        grow(&mut state, 300);
         assert!(state.still_admits(&waiting).is_ok());
         let before = state.clone();
         let b = block(&state, vec![]);
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
-        assert_eq!(state.still_admits(&waiting), Err(Reject::Signature), "the block is kept no longer");
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
         state.undo(Undo::decode(&undo.encode()).unwrap());
         assert!(state == before && state.still_admits(&waiting).is_ok());
     }
@@ -1648,16 +2481,20 @@ mod tests {
         let made = state.unspent.keys().find(|at| state.unspent[*at].1 == waits(due).t_addr).unwrap().0;
         let takes = |n: u32| {
             let mut tx = pay(&state, &[(made, n), (made, 2)], vec![pays(60, 0)], 10);
-            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY], [0; keys::T_ADDR]);
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) = ([0; keys::T_KEY].into(), [0; keys::T_ADDR]);
             sign(&mut tx, t_keys(0));
-            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE];
+            tx.t_inputs[0].signature = [0; keys::T_SIGNATURE].into();
             tx.calls = vec![tx::Called { code: at(due + u64::from(n)), args: vec![] }];
             tx
         };
         let (now, later) = (takes(0), takes(1));
         assert_eq!(refusal(&state, takes(0)), None);
-        assert_eq!(refusal(&state, takes(1)), Some(Reject::Signature), "a block too soon");
-        assert!(state.still_admits(&now).is_ok() && state.still_admits(&later).is_err());
+        assert_eq!(refusal(&state, takes(1)), Some(Reject::Code), "a block too soon");
+        assert!(state.still_admits(&now).is_ok() && state.still_admits(&later) == Err(Reject::Code));
+        // The same no from code that reads nothing of the tip is a bad signature, whoever hands it over.
+        let mut never = takes(0);
+        never.calls[0].code = vec![contract::KIND, op::NUMBER, 0, 0, 0, 0, 0, 0, 0, 0, op::MUST];
+        assert_eq!(refusal(&state, never), Some(Reject::Signature));
         grow(&mut state, 1);
         assert!(state.still_admits(&now).is_err() && state.still_admits(&later).is_ok(), "a block on");
     }
@@ -1677,7 +2514,7 @@ mod tests {
         let mut thief = pay(&state, &[(id, 0)], vec![pays(90, 1)], 10);
         let keys = t_keys(1);
         (thief.t_inputs[0].key, thief.t_inputs[0].other) =
-            (*keys.ml_dsa.verification_key.as_ref(), keys::t_other(keys));
+            ((*keys.ml_dsa.verification_key.as_ref()).into(), keys::t_other(keys));
         sign(&mut thief, keys);
         assert_eq!(refused(&state, thief), Reject::Signature, "another address's key");
 
@@ -1687,20 +2524,80 @@ mod tests {
         let chained = pay(&state, &[(first.id(), 0)], vec![pays(80, 1)], 10);
         assert_eq!(next(&mut state.clone(), vec![first, chained]), Err(Reject::Unspent), "made in this block");
 
+        // A wallet reads the block without its keys and signatures, and it is still its header's; a copy whose
+        // signature was changed on the way is not, and is refused for it before any signature is checked.
+        let more = unshield(&state, 3, vec![pays(10_000, 0)], 5);
+        let from = more.id();
+        next(&mut state, vec![more]).unwrap();
+        let b = block(&state, vec![pay(&state, &[(from, 0)], vec![pays(9_990, 1)], 10)]);
+        let read = Block::decode_unsigned(&b.unsigned()).unwrap();
+        assert!(read.rooted() && read.header.id() == b.header.id() && b.unsigned().len() + 7_000 < b.light().len());
+        assert!(Block::decode(&b.unsigned()).is_none(), "and no node takes it for a block to apply");
+        let mut changed = Block::decode(&b.encode()).unwrap();
+        changed.txs[0].t_inputs[0].signature[9] ^= 1;
+        assert_eq!(
+            state.clone().apply(&changed, &WORK, changed.header.time, |_| true, &Machine::here()).err(),
+            Some(Reject::Txs)
+        );
+
         let honest = pay(&state, &[(id, 0)], vec![pays(90, 1)], 10);
         next(&mut state, vec![honest]).unwrap();
         assert_eq!(refused(&state, pay(&state, &[(id, 0)], vec![pays(90, 1)], 10)), Reject::Unspent, "spent");
     }
 
+    /// A node lets a payment refused for what costs little be tried again, and blames no one: so nothing that costs may
+    /// have been checked for it but a relay's word, the last of what costs little.
     #[test]
-    fn a_block_holds_a_fifth_in_transparent_bytes() {
+    fn a_payment_refused_for_what_costs_little_has_no_signature_code_or_proof_checked() {
+        let (state, id) = funded();
+        let why = |tx: &Tx| state.admits(tx, |_| panic!("its proof is checked")).unwrap_err();
+        let forged = |from: &[(Digest, u32)], paid: u64| {
+            let mut tx = pay(&state, from, vec![pays(paid, 1)], 10);
+            tx.t_inputs.iter_mut().for_each(|input| input.signature = [0; keys::T_SIGNATURE].into());
+            tx
+        };
+        assert_eq!(why(&forged(&[(id, 0)], 90)), Reject::Signature, "nothing else is wrong");
+        assert_eq!(why(&forged(&[(id, 0), (id, 1)], 90)), Reject::Unspent);
+        assert_eq!(why(&forged(&[(id, 0)], 91)), Reject::Balance);
+
+        // Its public coin goes into notes, under a root the chain never had.
+        let mut shield = Tx { t_inputs: forged(&[(id, 0)], 90).t_inputs, ..spend(&state, [[8; 64], [9; 64]], 1) };
+        assert_eq!(why(&shield), Reject::Signature);
+        shield.anchor = [7; 64];
+        assert_eq!(why(&shield), Reject::Anchor);
+        shield.t_inputs.clear();
+        assert_eq!(why(&shield), Reject::Anchor);
+
+        let mut bond = posts(unshield(&state, 3, vec![], 1), [7; 32], money::BOND - 1);
+        bond.fee += 1; // no longer what its owner and its relay signed
+        assert_eq!(why(&bond), Reject::Relay);
+        bond.anchor = [7; 64];
+        assert_eq!(why(&bond), Reject::Anchor, "before the relay's word");
+
+        if (tx::ASSETS_FROM..).contains(&state.height()) {
+            // A coin at the address of code that says no to anything.
+            let no = vec![contract::KIND, contract::op::MUST];
+            let mut state = state.clone();
+            state.unspent.insert((id, 1), (100, keys::t_contract(&no)));
+            let mut taken = forged(&[(id, 1)], 91);
+            (taken.t_inputs[0].key, taken.t_inputs[0].other) = ([0; keys::T_KEY].into(), [0; keys::T_ADDR]);
+            taken.calls = vec![tx::Called { code: no, args: vec![] }];
+            assert_eq!(state.admits(&taken, |_| true), Err(Reject::Balance));
+            taken.t_outputs[0].value = 90;
+            assert_eq!(state.admits(&taken, |_| true), Err(Reject::Signature), "the code's no");
+        }
+    }
+
+    #[test]
+    fn a_block_holds_three_fifths_in_transparent_bytes() {
         let mut state = State::default();
         grow(&mut state, PAID);
         let before = state.clone();
         let outputs = |nullifier| unshield(&before, nullifier, (0..60_000).map(|_| pays(0, 0)).collect(), 0);
-        assert!(2 * outputs(1).transparent() > tx::TRANSPARENT);
-        assert_eq!(next(&mut state, vec![outputs(1), outputs(3)]), Err(Reject::Transparent));
-        next(&mut state, vec![outputs(1)]).unwrap();
+        assert!(4 * outputs(1).transparent() > tx::TRANSPARENT && 3 * outputs(1).transparent() <= tx::TRANSPARENT);
+        let four = vec![outputs(1), outputs(3), outputs(5), outputs(7)];
+        assert_eq!(next(&mut state, four), Err(Reject::Transparent));
+        next(&mut state, vec![outputs(1), outputs(3), outputs(5)]).unwrap();
     }
 
     /// Every kind of change a block makes, undone newest first, leaves the state exactly as it was.
@@ -1717,12 +2614,163 @@ mod tests {
         for txs in txs {
             let b = block(&state, txs);
             let before = state.clone();
-            steps.push((before, state.apply(&b, &WORK, b.header.time, |_| true).unwrap()));
+            steps.push((before, state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap()));
         }
         for (before, undo) in steps.into_iter().rev() {
             state.undo(undo);
             assert!(state == before);
         }
+    }
+
+    /// What a node reckons for the state's hash, each step on one core.
+    #[test]
+    #[ignore = "a timing, and 8 GB: run alone, with --nocapture"]
+    fn how_long_the_states_hash_takes() {
+        let timed = |what: &str, times: u32, step: &mut dyn FnMut()| {
+            let start = std::time::Instant::now();
+            (0..times).for_each(|_| step());
+            println!("{what}: {:.3} ms", start.elapsed().as_secs_f64() * 1e3 / f64::from(times));
+        };
+        let (mut state, _) = funded();
+        let posting = posts(unshield(&state, 5, vec![pays(9, 1)], 1), [7; 32], state.bond());
+        next(&mut state, vec![posting]).unwrap();
+        let named = |i: u64| hash(Tag::Entry, &[&i.to_le_bytes()]);
+        let held = state.relays.bonds.iter().map(|(_, held)| held.clone()).next().unwrap();
+        for relays in [200, 6_000] {
+            let mut state = state.clone();
+            let one = |i| {
+                let mut one = held.clone();
+                one.name = *named(i).first_chunk().unwrap();
+                (named(i), Some(one))
+            };
+            state.relays.bonds.undo((0..relays).map(one).collect());
+            let (chains, counts) = (state.relays.bonds.chains(), state.relays.bonds.counts());
+            for stretch in 1..4 {
+                state.relays.checks.turn(stretch * money::STRETCH, &[1; 64], &chains);
+                state.relays.checks.hold(1, &counts);
+            }
+            state.gather();
+            println!("{relays} relays: {} bytes a wallet's, {} a node's", state.wallet().len(), state.node().len());
+            timed("  the hash of the state, once a block", 50, &mut || _ = std::hint::black_box(state.root()));
+        }
+        for coins in [1_000_000, 10_000_000] {
+            let mut state = state.clone();
+            state.unspent.extend((0..coins).map(|i| ((named(i), 0), (i, [3; keys::T_ADDR]))));
+            println!("{coins} coins in the open");
+            timed("  both sets made anew, at a node's start", 1, &mut || state.gather());
+            // As many as a block of payments in the open changes, and about twenty times as many.
+            for changed in [320, 6_000] {
+                let mut at = 0;
+                timed(&format!("  {changed} changed by a block"), 10, &mut || {
+                    let these = (at..at + changed).map(|i| (named(coins + i), Some([5; 64])));
+                    state.entries.change(these.collect::<Vec<_>>());
+                    at += changed;
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_header_names_all_of_the_state_its_block_is_built_on() {
+        use calls::wire::Wire;
+        // A change, and which of the four parts it shows in: a wallet's, a node's, the nullifiers, the entries.
+        type Case<'a> = ([u8; 4], &'a dyn Fn(&mut State));
+        let (mut state, _) = funded();
+        let posting = posts(unshield(&state, 5, vec![pays(9, 1)], 1), [7; 32], state.bond());
+        next(&mut state, vec![posting]).unwrap();
+        let points = Token { issuer: [1; 48], name: [2; 16], marks: 0, places: 0 };
+        let full = |coins: u64, value: u8| {
+            let has =
+                calls::Contract { program: [3; 64], long: 1, coins, size: 9, kept: [(vec![1], vec![value])].into() };
+            let mut b = Vec::new();
+            (1u64, (([4; 48], has), 0u64)).put(&mut b);
+            Fulls::get(&mut &b[..]).unwrap()
+        };
+        state.supply.insert(points, 5);
+        state.inside.insert((0, [5; 64]), (6, Asset::Token(points, 1)));
+        state.wronged.insert(([6; 32], 7));
+        state.full = full(8, 1);
+        state.gather();
+        let ret = |value| Return { entry: [1; 64], index: 0, pool: 0, value, cm: [2; 64], cm2: [3; 64] };
+        state.relays.returned = vec![ret(1)];
+        let changed = |change: &dyn Fn(&mut State)| {
+            let mut other = state.clone();
+            change(&mut other);
+            other.gather();
+            let parts = [other.wallet(), other.node(), other.spent.root().to_vec(), other.entries.root().to_vec()];
+            (other.root(), parts)
+        };
+        let coin = *state.unspent.keys().next().unwrap();
+        let bond = |s: &mut State, change: fn(&mut Held)| {
+            let (at, mut held) = s.relays.bonds.iter().map(|(at, held)| (*at, held.clone())).next().unwrap();
+            change(&mut held);
+            s.relays.bonds.undo(vec![(at, Some(held))]);
+        };
+        let cases: [Case; 31] = [
+            ([1, 0, 0, 0], &|s| s.trees[0] = Tree::default()),
+            ([1, 0, 0, 0], &|s| s.trees.push(Tree::default())),
+            ([1, 1, 0, 0], &|s| s.blocks = Tree::default()),
+            ([1, 1, 0, 0], &|s| s.maturing[0].at += 1),
+            ([1, 1, 0, 0], &|s| s.maturing[0].notes[0][0] ^= 1),
+            ([0, 1, 0, 0], &|s| s.maturing[0].value += 1),
+            ([0, 1, 0, 0], &|s| s.maturing[0].coins.push((([1; 64], 0), (1, [1; 48])))),
+            ([0, 1, 0, 0], &|s| s.relays.returned[0].value += 1),
+            ([1, 1, 0, 0], &|s| s.relays.returned[0].cm2[0] ^= 1),
+            ([1, 1, 0, 0], &|s| s.relays.returned.clear()),
+            ([1, 0, 0, 0], &|s| bond(s, |held| held.value += 1)),
+            ([1, 0, 0, 0], &|s| bond(s, |held| held.revoked = true)),
+            ([0, 1, 0, 0], &|s| s.pools[0] += 1),
+            ([0, 1, 0, 0], &|s| s.window.start += 1),
+            ([0, 1, 0, 0], &|s| s.window.minted += 1),
+            ([0, 1, 0, 0], &|s| s.window.left += 1),
+            ([0, 1, 0, 0], &|s| s.anchors[0][0].1[0] ^= 1),
+            ([0, 1, 0, 0], &|s| s.relays.pool += 1),
+            ([0, 1, 0, 0], &|s| s.relays.bond += 1),
+            ([0, 1, 0, 0], &|s| s.relays.checks.hold(1, &[([9; 32], 1)])),
+            ([0, 0, 1, 0], &|s| s.spent.change([([9; 64], Some([]))])),
+            ([0, 0, 0, 1], &|s| s.unspent.get_mut(&coin).unwrap().0 += 1),
+            ([0, 0, 0, 1], &|s| s.unspent.get_mut(&coin).unwrap().1[0] ^= 1),
+            ([0, 0, 0, 1], &|s| s.unspent.retain(|at, _| *at != coin)),
+            ([0, 0, 0, 1], &|s| s.carried = [(coin, Asset::Token(points, 1))].into()),
+            ([0, 0, 0, 1], &|s| s.supply = [(points, 4)].into()),
+            ([0, 0, 0, 1], &|s| s.supply = [(Token { places: 1, ..points }, 5)].into()),
+            ([0, 0, 0, 1], &|s| s.inside.get_mut(&(0, [5; 64])).unwrap().0 += 1),
+            ([0, 0, 0, 1], &|s| s.full = full(9, 1)),
+            ([0, 0, 0, 1], &|s| s.full = full(8, 2)),
+            ([0, 0, 0, 1], &|s| s.wronged.clear()),
+        ];
+        let (root, parts) = changed(&|_| ());
+        assert_eq!(root, state.root(), "made anew it is the same");
+        let mut roots = BTreeSet::from([root]);
+        for (at, (shows, change)) in cases.iter().enumerate() {
+            let (other, now) = changed(change);
+            assert_eq!(std::array::from_fn(|part| u8::from(now[part] != parts[part])), *shows, "change {at}");
+            assert!(roots.insert(other), "change {at} shows as none before it");
+        }
+        // The form of the entries is a rule of the chain: this root was reckoned by pycryptodome's TupleHash256.
+        let mut fixed = State {
+            unspent: [(([1; 64], 2), (3, [4; 48]))].into(),
+            carried: [(([1; 64], 2), Asset::Token(points, 5))].into(),
+            supply: state.supply.clone(),
+            inside: state.inside.clone(),
+            full: full(8, 1),
+            wronged: state.wronged.clone(),
+            ..State::default()
+        };
+        fixed.gather();
+        assert_eq!(fixed.entries.root()[..8], [249, 252, 137, 244, 111, 29, 168, 232]);
+        // The next block names it, whatever that block itself does.
+        assert_eq!(block(&state, vec![]).header.state, root);
+        // And any block of the chain by a path to the root in it.
+        let mut blocks = Tree::default();
+        blocks.append(state.seen[0]);
+        let mut path = blocks.path();
+        for (height, id) in (1..).zip(&state.seen[1..]) {
+            blocks.append(*id);
+            tree::follow([(0, &mut path)], &blocks, id);
+            assert_eq!(blocks.size(), height + 1);
+        }
+        assert!(blocks == state.blocks && tree::holds(&blocks.root(), &state.seen[0], 0, &path));
     }
 
     #[test]
@@ -1731,7 +2779,7 @@ mod tests {
         let id = b.header.id().iter().fold(String::new(), |id, byte| id + &format!("0x{byte:02x}, "));
         assert_eq!(b.header.id(), chain::GENESIS_ID, "a new block 0 (a reset): its ID in chain::GENESIS_ID is {id}");
         let mut state = State::default();
-        state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
         assert!(state.height() == 1 && state.transparent() == 0);
         // No other block 0 is a chain's first, however well formed: here one a second later.
         let mut end = chain::End::new([0; 64], 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]);
@@ -1756,12 +2804,35 @@ mod tests {
         let before = state.clone();
         let b =
             block(&state, vec![pay(&state, &[(id, 0)], vec![pays(95, 1)], 5), spend(&state, [[5; 64], [6; 64]], 0)]);
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
         let bytes = state.encode();
         assert!(State::decode(&bytes) == Some(state.clone()));
         assert!(State::decode(&bytes[1..]).is_none() && State::decode(&[&bytes[..], &[0]].concat()).is_none());
         state.undo(Undo::decode(&undo.encode()).unwrap());
         assert!(state == before);
+    }
+
+    #[test]
+    fn a_relays_word_is_good_until_the_median_of_the_last_times_is_past_it() {
+        let mut state = funded().0;
+        grow(&mut state, 11);
+        let word = |until| {
+            let mut tx = posts(unshield(&state, 3, vec![], 1), [7; 32], money::BOND);
+            let Some(tx::Bond::Post { claim, .. }) = &mut tx.bond else { panic!("no posting") };
+            *claim = tx::Claim::new(&keys::Identity::new([7; 32]), &keys::t_address(t_keys(0)), until, [1; 32]);
+            tx.own(t_keys(0), [2; 32]);
+            next(&mut state.clone(), vec![tx])
+        };
+        // The middle one of eleven, five blocks before the last, whose own time is past it.
+        let ends = time(state.height() - 6);
+        assert_eq!([word(ends), word(ends - 1)], [Ok(()), Err(Reject::Relay)]);
+    }
+
+    /// What the last block's returns of bonds hold, the least first.
+    fn paid_back(state: &State) -> Vec<u64> {
+        let mut value: Vec<u64> = state.relays.returned.iter().map(|ret| ret.value).collect();
+        value.sort_unstable();
+        value
     }
 
     #[test]
@@ -1782,6 +2853,11 @@ mod tests {
         let read = read.clone();
         let copies = |state: &State| {
             let mut copies = [0, 1, 2].map(|_| post(state, 11, name, state.bond()));
+            for copy in &mut copies {
+                // Under the relay's word of now: the one the posting shows has run out by the end.
+                let Some(tx::Bond::Post { claim, .. }) = &mut copy.bond else { panic!("no posting") };
+                *claim = claim_at(name, state.history.back().unwrap().0);
+            }
             copies[0].own(t_keys(1), [2; 32]);
             if let Some(tx::Bond::Post { key, other, .. }) = &mut copies[1].bond {
                 (**key, *other) = (*t_keys(1).ml_dsa.verification_key.as_ref(), keys::t_other(t_keys(1)));
@@ -1816,9 +2892,9 @@ mod tests {
         let coins = moved.id();
         taken(&mut state, vec![moved]);
         let changed = |state: &State, keys, coin: ((Digest, u32), u64), bond| {
-            let mut tx = pay(state, &[coin.0], vec![], coin.1);
-            let t = t_keys(keys);
-            (tx.t_inputs[0].key, tx.t_inputs[0].other) = (*t.ml_dsa.verification_key.as_ref(), keys::t_other(t));
+            let (mut tx, t) = (pay(state, &[coin.0], vec![], coin.1), t_keys(keys));
+            (tx.t_inputs[0].key, tx.t_inputs[0].other) =
+                ((*t.ml_dsa.verification_key.as_ref()).into(), keys::t_other(t));
             tx.bond = Some(bond);
             sign(&mut tx, t);
             tx
@@ -1848,22 +2924,23 @@ mod tests {
         let left = end - state.height();
         grow(&mut state, left);
         taken(&mut state, vec![]);
-        assert_eq!(held(&state, at), Some((0, 0, true)));
+        // From the block relays vote from it is kept whole until the second return, for a wrong vote not yet shown.
+        let kept = (money::VOTES_FROM..).contains(&end);
+        assert_eq!(held(&state, at), Some(if kept { (money::BOND + paid, money::BOND, true) } else { (0, 0, true) }));
         // The other's term ends in the same block, and its owner did not leave: it is returned only if it holds less than
         // the bond in force by then.
         let short = state.bond() > money::BOND;
         assert!(held(&state, open_at).is_some_and(|(.., returning)| returning == short));
-        let mut value: Vec<u64> = state.relays.returned.iter().map(|ret| ret.value).collect();
-        value.sort_unstable();
         let all = if short { vec![money::BOND, money::BOND + paid] } else { vec![money::BOND + paid] };
-        assert_eq!(value, all, "no pay of the last 13 periods, so all of it");
+        let first = if kept { vec![] } else { all.clone() };
+        assert_eq!(paid_back(&state), first, "no pay of the last 13 periods, so all of it");
         let before = state.clone();
         let tx = spend(&state, [[9; 64], [10; 64]], 1);
-        let notes = [tx.outputs[0].cm, tx.outputs[1].cm];
+        let notes = [0, 1].map(|n| tree::leaf(&tx.outputs[n].cm, &tx.outputs[n].cm2));
         let mut tree = before.tree().clone();
-        let reward = &before.due().unwrap().notes;
-        for cm in reward.iter().chain(before.relays.returned.iter().map(|ret| &ret.cm)).chain(&notes) {
-            tree.append(*cm).unwrap();
+        let returned = before.relays.returned.iter().map(|ret| tree::leaf(&ret.cm, &ret.cm2));
+        for leaf in before.due().unwrap().notes.iter().copied().chain(returned).chain(notes) {
+            tree.append(leaf).unwrap();
         }
         taken(&mut state, vec![tx]);
         assert_eq!(state.tree().root(), tree.root());
@@ -1872,13 +2949,13 @@ mod tests {
         grow(&mut state, left);
         taken(&mut state, vec![]);
         assert_eq!(held(&state, at), None, "gone with its second return");
-        assert!(state.relays.returned.is_empty(), "which held nothing");
+        assert_eq!(paid_back(&state), if kept { all } else { vec![] }, "which holds what was kept");
         assert_eq!(copies(&state), [Reject::Signature, Reject::Relay, Reject::Signature], "nor once the name is free");
     }
 
     #[test]
     fn a_proved_wrong_takes_the_pay_still_held_back_into_the_pool_once() {
-        use coinbase::wrong::{PLACE, ROUTE, Said};
+        use coinbase::wrong::{PLACE, ROUTE};
         let relay = keys::Identity::new([9; 32]);
         let name = keys::node_name(relay.key());
         let mut state = State::default();
@@ -1899,30 +2976,126 @@ mod tests {
             let signature = Box::new(relay.notice(&coinbase::wrong::signed(&bond, &place, &route, time), [5; 32]));
             Said { bond, place, route, time, signature }
         };
-        let wrong = |taken, time| Wrong { key: Box::new(*relay.key()), said: [said(1, time), said(2, time)], taken };
-        let with = |state: &State, wrongs: Vec<Wrong>| {
-            let mut b = block(state, vec![]);
-            b.wrongs = wrongs;
-            b.header.txs = b.txs_root();
-            b
+        let wrong = |route, time| {
+            let proof = Proof::Notices([said(1, time), said(route, time)]);
+            Wrong { key: Box::new(*relay.key()), proof }
         };
         let refused = |state: &State, wrongs| apply(&mut state.clone(), &with(state, wrongs)).unwrap_err();
-        assert_eq!(refused(&state, vec![wrong(held - 1, at)]), Reject::Wrong, "taking less than is held");
-        assert_eq!(refused(&state, vec![wrong(held, at + chain::FUTURE_LIMIT + 1)]), Reject::Wrong, "dated ahead");
-        let mut forged = wrong(held, at);
-        *forged.said[1].route = [3; ROUTE];
-        assert_eq!(refused(&state, vec![forged]), Reject::Wrong, "a notice changed after signing");
-        assert_eq!(refused(&state, vec![wrong(held, at), wrong(held, at - 1)]), Reject::Wrong, "one relay twice");
-        let (before, pool, b) = (state.clone(), state.relay_pool(), with(&state, vec![wrong(held, at)]));
-        let undo = state.apply(&b, &WORK, b.header.time, |_| true).unwrap();
+        assert_eq!(refused(&state, vec![wrong(2, at + chain::FUTURE_LIMIT + 1)]), Reject::Wrong, "dated ahead");
+        assert_eq!(refused(&state, vec![wrong(1, at)]), Reject::Wrong, "one notice twice");
+        assert_eq!(refused(&state, vec![wrong(2, at), wrong(2, at - 1)]), Reject::Wrong, "one relay twice");
+        let (before, pool, b) = (state.clone(), state.relay_pool(), with(&state, vec![wrong(2, at)]));
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
         assert_eq!((owed(&state), state.bonds().total()), (0, money::BOND), "taken, and the bond left whole");
         assert_eq!(state.relay_pool(), pool + money::relay_share(b.header.height) + held, "back into the pool");
-        assert!(state.wronged(&name, at));
-        assert_eq!(refused(&state, vec![wrong(0, at)]), Reject::Wrong, "once each");
-        assert_eq!(refused(&state, vec![wrong(0, at - 1)]), Reject::Wrong, "nothing left to take");
+        assert!(state.wronged.contains(&(name, at)));
+        assert_eq!(refused(&state, vec![wrong(2, at - 1)]), Reject::Wrong, "nothing left to take");
+        // Paid again, the same two notices take nothing more, and two others do.
+        let mut paid = state.clone();
+        let entry = paid.bonds().registered()[0].0;
+        let mut step = paid.relays.bonds.take(paid.height, &[], &[]);
+        paid.relays.bonds.settle(paid.height, &[(entry, name, 5)], (money::BOND, &Checks::default()), &mut step);
+        assert!(owed(&paid) == 5 && !paid.takes(&[wrong(2, at)], at) && paid.takes(&[wrong(2, at - 1)], at));
         assert!(State::decode(&state.encode()) == Some(state.clone()));
         state.undo(Undo::decode(&undo.encode()).unwrap());
         assert!(state == before, "undone, the pay is held again");
+    }
+
+    #[test]
+    fn a_block_takes_no_more_wrongs_than_the_most() {
+        use coinbase::wrong::{MOST, PLACE, ROUTE};
+        let mut state = State::default();
+        grow(&mut state, PAID);
+        let posting = posts(unshield(&state, 1, vec![], 1), [9; 32], money::BOND);
+        taken(&mut state, vec![posting]);
+        // One relay more than a block takes wrongs of, each with pay held under its name.
+        let relays: Vec<keys::Identity> = (20..).take(MOST + 1).map(|seed| keys::Identity::new([seed; 32])).collect();
+        let entry = state.bonds().registered()[0].0;
+        let pay: Vec<_> = relays.iter().map(|relay| (entry, keys::node_name(relay.key()), 5)).collect();
+        let mut step = state.relays.bonds.take(state.height, &[], &[]);
+        state.relays.bonds.settle(state.height, &pay, (money::BOND, &Checks::default()), &mut step);
+        let at = time(state.height());
+        let wrong = |relay: &keys::Identity| {
+            let said = |route: u8| {
+                let (bond, place, route) = ([1; 64], [2; PLACE], Box::new([route; ROUTE]));
+                let signature = Box::new(relay.notice(&coinbase::wrong::signed(&bond, &place, &route, at), [5; 32]));
+                Said { bond, place, route, time: at, signature }
+            };
+            Wrong { key: Box::new(*relay.key()), proof: Proof::Notices([said(1), said(2)]) }
+        };
+        let wrongs: Vec<Wrong> = relays.iter().map(wrong).collect();
+        assert!(wrongs.iter().all(|wrong| state.takes(std::slice::from_ref(wrong), at)), "each by itself");
+        assert!(state.takes(&wrongs[..MOST], at) && !state.takes(&wrongs, at));
+    }
+
+    /// `state`'s next block with `wrongs` in it.
+    fn with(state: &State, wrongs: Vec<Wrong>) -> Block {
+        let mut b = block(state, vec![]);
+        b.wrongs = wrongs;
+        b.header.txs = b.txs_root();
+        b
+    }
+
+    #[test]
+    fn two_votes_against_each_other_cut_the_bond_that_had_the_name_and_take_the_name() {
+        use coinbase::wrong::{Votes, voted};
+        use finality::{Message, Said::First};
+        let relay = keys::Identity::new([9; 32]);
+        let name = keys::node_name(relay.key());
+        let mut state = State::default();
+        grow(&mut state, PAID);
+        let from = state.height();
+        let posting = posts(unshield(&state, 1, vec![], 1), [9; 32], money::BOND);
+        taken(&mut state, vec![posting]);
+        let by = |relay: &keys::Identity, after: u64, blocks: [u8; 2]| {
+            let after = (after, [7; 64]);
+            let said = blocks.map(|block| {
+                let message = Message { round: 0, said: First(Some([block; 64]), None) };
+                (message, Box::new(relay.vote(&voted(&after, message), [5; 32])))
+            });
+            Wrong { key: Box::new(*relay.key()), proof: Proof::Votes(Votes { after, said }) }
+        };
+        let wrong = |after, blocks| by(&relay, after, blocks);
+        let refused = |state: &State, wrongs| apply(&mut state.clone(), &with(state, wrongs)).unwrap_err();
+        let low = state.height();
+        grow(&mut state, VOTES_FROM - 1 - low);
+        assert_eq!(refused(&state, vec![wrong(from, [1, 2])]), Reject::Wrong, "below the height relays vote from");
+        grow(&mut state, 1);
+        // From that height on, of a decision named by a block below it too, as the first is.
+        let now = state.height();
+        assert!(from < VOTES_FROM && now == VOTES_FROM);
+        apply(&mut state.clone(), &with(&state, vec![wrong(from, [1, 2])])).unwrap();
+        for (wrongs, why) in [
+            (vec![wrong(from, [1, 1])], "one vote twice"),
+            (vec![wrong(from - 1, [1, 2])], "of before it had the name"),
+            (vec![wrong(now, [1, 2])], "of a block not there yet"),
+            (vec![wrong(from, [1, 2]), wrong(from + 1, [1, 2])], "one relay twice"),
+        ] {
+            assert_eq!(refused(&state, wrongs), Reject::Wrong, "{why}");
+        }
+        // One bond by two names: once cut for the first, it answers for the second no more.
+        let (mut renamed, other) = (state.clone(), keys::Identity::new([8; 32]));
+        let mut rename = spend(&state, [[1; 64], [2; 64]], 0);
+        rename.bond = Some(tx::Bond::Rename(state.bonds().registered()[0].0, claim([8; 32])));
+        renamed.relays.bonds.take(now, &[rename], &[]);
+        renamed.height += 1;
+        let two = [wrong(from, [1, 2]), by(&other, now, [1, 2])];
+        assert!(renamed.takes(&two[..1], time(now)) && renamed.takes(&two[1..], time(now)));
+        assert!(!renamed.takes(&two, time(now)));
+        let mut signed = wrong(from, [1, 2]);
+        if let Proof::Votes(votes) = &mut signed.proof {
+            votes.after.1 = [8; 64];
+        }
+        assert_eq!(refused(&state, vec![signed]), Reject::Wrong, "a vote changed after signing");
+        let (before, pool, b) = (state.clone(), state.relay_pool(), with(&state, vec![wrong(from, [1, 2])]));
+        let undo = state.apply(&b, &WORK, b.header.time, |_| true, &Machine::here()).unwrap();
+        assert_eq!((state.bonds().total(), state.bonds().registered().len()), (0, 0), "all that is bonded did it");
+        assert_eq!(state.relay_pool(), pool + money::relay_share(now) + money::BOND, "into the pool");
+        assert_eq!(refused(&state, vec![wrong(from + 1, [1, 2])]), Reject::Wrong, "its name is gone");
+        assert!(State::decode(&state.encode()) == Some(state.clone()) && state.root() != before.root());
+        state.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(state == before && state.root() == before.root());
+        assert_eq!(state.bonds().registered()[0].1.name, name);
     }
 
     #[test]
@@ -1958,12 +3131,60 @@ mod tests {
     }
 
     #[test]
+    fn a_header_names_a_block_of_its_own_chain_and_none_lower_than_the_block_before_named() {
+        let mut state = State::default();
+        grow(&mut state, VOTES_FROM - 1);
+        let naming = |state: &State, last: Digest| {
+            let mut b = block(state, vec![]);
+            b.header.last = last;
+            b
+        };
+        let early = naming(&state, state.seen[1]);
+        assert_eq!(apply(&mut state, &early), Err(Reject::Last), "below the height relays vote from");
+        grow(&mut state, 1);
+        // Invariant: what a chain's headers name never goes down, and is always a block under the one naming it.
+        let known = state.seen.clone();
+        let own = naming(&state, [0; 64]).header.id();
+        for strange in [[7; 64], own] {
+            let bad = naming(&state, strange);
+            assert_eq!(apply(&mut state, &bad), Err(Reject::Last));
+        }
+        let before = state.clone();
+        let first = naming(&state, known[2]);
+        let undo = state.apply(&first, &WORK, first.header.time, |_| true, &Machine::here()).unwrap();
+        assert_eq!(state.last, Some(2));
+        assert!(State::decode(&state.encode()).unwrap() == state, "kept in a snapshot");
+        for lower in [[0; 64], known[0], known[1]] {
+            let bad = naming(&state, lower);
+            assert_eq!(apply(&mut state, &bad), Err(Reject::Last), "lower than the block before named");
+        }
+        let (same, tip) = (naming(&state, known[2]), naming(&state, state.tip()));
+        assert_eq!(apply(&mut state.clone(), &same), Ok(()));
+        let named = state.clone();
+        let undo_tip = state.apply(&tip, &WORK, tip.header.time, |_| true, &Machine::here()).unwrap();
+        assert_eq!(state.last, Some(VOTES_FROM));
+        // Taken back, the block before's is what counts again.
+        let mut back = state.clone();
+        back.undo(Undo::decode(&undo_tip.encode()).unwrap());
+        assert!(back == named && back.last == Some(2));
+        // A chain that went another way from below the block named does not have it.
+        let mut other = before.clone();
+        grow(&mut other, 1);
+        let strange = naming(&other, state.tip());
+        assert_eq!(apply(&mut other, &strange), Err(Reject::Last), "a block of another chain");
+        let mut back = before.clone();
+        back.apply(&first, &WORK, first.header.time, |_| true, &Machine::here()).unwrap();
+        back.undo(Undo::decode(&undo.encode()).unwrap());
+        assert!(back == before && back.last.is_none());
+    }
+
+    #[test]
     fn bad_headers_are_refused_and_change_nothing() {
         let mut state = State::default();
         grow(&mut state, 2);
         state.genesis += 20 * chain::RAMP; // twenty half-lives behind: a difficulty `[0xff; 32]` work cannot meet
         let good = block(&state, vec![]);
-        let cases: [Spoil; 7] = [
+        let cases: [Spoil; 9] = [
             (|b| b.header.version = 2, Reject::Version),
             (|b| b.header.height += 1, Reject::Height),
             (|b| b.header.prev = [7; 64], Reject::Prev),
@@ -1971,6 +3192,8 @@ mod tests {
             (|b| b.header.difficulty += 1, Reject::Difficulty),
             (|b| b.header.txs = [7; 64], Reject::Txs),
             (|b| b.header.tree = [7; 64], Reject::Tree),
+            (|b| b.header.state = [7; 64], Reject::State),
+            (|b| b.header.last = [7; 64], Reject::Last),
         ];
         for (spoil, why) in cases {
             let mut bad = block(&state, vec![]);
@@ -1979,8 +3202,11 @@ mod tests {
             assert_eq!(apply(&mut state, &bad), Err(why));
             assert_eq!((state.height(), state.tip(), state.pool()), before);
         }
-        assert_eq!(state.apply(&good, &[0xff; 32], good.header.time, |_| true).err(), Some(Reject::Work));
-        let early = state.apply(&good, &WORK, good.header.time - 10_000, |_| true);
+        assert_eq!(
+            state.apply(&good, &[0xff; 32], good.header.time, |_| true, &Machine::here()).err(),
+            Some(Reject::Work)
+        );
+        let early = state.apply(&good, &WORK, good.header.time - 10_000, |_| true, &Machine::here());
         assert_eq!(early.err(), Some(Reject::Time), "from the future");
         apply(&mut state, &good).unwrap();
     }
@@ -1997,13 +3223,21 @@ mod tests {
 
     #[test]
     fn rewards_enter_the_tree_after_maturity() {
-        let mut state = State::default();
-        grow(&mut state, money::MATURITY);
+        let (mut state, mut tree) = (State::default(), Tree::default());
+        let first = [0, 1].map(|_| {
+            let made = block(&state, vec![]);
+            apply(&mut state, &made).unwrap();
+            let [reward] = &made.coinbase.rewards[..] else { panic!("one miner") };
+            tree::leaf(&reward.output.cm, &reward.output.cm2)
+        });
+        grow(&mut state, money::MATURITY - 2);
         assert_eq!(state.tree().size(), 0, "a maturity's worth of rewards, none in the tree yet");
-        grow(&mut state, 1);
-        assert_eq!(state.tree().size(), 1, "block 200 brings in genesis's (zero-value) reward");
-        grow(&mut state, 1);
-        assert_eq!(state.tree().size(), 2, "block 201 brings in block 1's");
+        // Block 200 brings in genesis's reward, of no value, and block 201 block 1's: both commitments of each.
+        for (leaf, size) in first.into_iter().zip(1..) {
+            grow(&mut state, 1);
+            tree.append(leaf).unwrap();
+            assert_eq!((state.tree().size(), state.tree().root()), (size, tree.root()));
+        }
         assert_eq!(state.maturing.len(), usize::try_from(money::MATURITY).unwrap());
     }
 
@@ -2035,14 +3269,20 @@ mod tests {
         assert_eq!(next(&mut state, vec![early]), Err(Reject::Early));
         let tx = spend(&state, [[1; 64], [2; 64]], 1);
         let b = block(&state, vec![tx]);
-        assert_eq!(state.apply(&b, &WORK, b.header.time, |_| false).err(), Some(Reject::Proof));
+        assert_eq!(state.apply(&b, &WORK, b.header.time, |_| false, &Machine::here()).err(), Some(Reject::Proof));
     }
 
     /// A spend from `pool` that moves `value` to the newest, anchored on that pool's root now.
     fn moving(state: &State, pool: u32, nf: u8, value: u64, fee: u64) -> Tx {
         let mut tx = spend(state, [[nf; 64], [nf + 1; 64]], fee);
         (tx.pool, tx.anchor) = (pool, state.trees[pool as usize].root());
-        let note = Note { value, rho: tx::moved_rho(&tx.nullifiers[0], 0), memo: [0; note::MEMO], lock: None };
+        let note = Note {
+            value,
+            thing: note::Thing::NONE,
+            rho: tx::moved_rho(&tx.nullifiers[0], 0),
+            memo: [0; note::MEMO],
+            lock: None,
+        };
         let (output, inner, inner2) = note::seal(&note, &MINER_ADDRESS, [4; 32]);
         tx.moves = vec![tx::Minted { value, inner, inner2, output }];
         tx
@@ -2062,10 +3302,10 @@ mod tests {
     fn a_pool_opens_beside_the_first_and_seals_it_and_its_notes_move_out_at_the_frozen_root() {
         let Some(&(opens, sealed)) = money::OPENINGS.first() else { return };
         let mut state = State::default();
-        // From a pool in the open: a payment of 3 with a fee of 1.
+        // From a pool in the open: a payment of 3,000 with a fee of 1.
         let paying = |state: &State, pool, nf| {
             let mut tx = moving(state, pool, nf, 0, 1);
-            (tx.moves, tx.t_outputs) = (vec![], vec![pays(3, 0)]);
+            (tx.moves, tx.t_outputs) = (vec![], vec![pays(3_000, 0)]);
             tx
         };
         grow(&mut state, opens - 1);
@@ -2081,9 +3321,16 @@ mod tests {
         assert_eq!(refusal(&state, within(&state)), Some(Reject::Move), "none within the newest pool");
         // Both pay, each into its own tree, and notes of the first move to the second.
         let (one, two, three) = (paying(&state, 0, 1), paying(&state, 1, 3), moving(&state, 0, 5, 7, 1));
+        let mut grown = state.trees[1].clone();
+        let made = two.outputs.iter().chain(three.moves.iter().map(|made| &made.output));
+        let made = made.map(|output| tree::leaf(&output.cm, &output.cm2));
+        for leaf in state.due().unwrap().notes.iter().copied().chain(made) {
+            grown.append(leaf).unwrap();
+        }
         taken(&mut state, vec![one, two, three]);
-        assert_eq!((state.pools()[0], state.trees[0].size()), (first - 4 - 8, size + 4));
+        assert_eq!((state.pools()[0], state.trees[0].size()), (first - 3_001 - 8, size + 4));
         assert_eq!(state.trees[1].size(), 2 + 2 + 1, "two rewards, a payment's notes and the move's");
+        assert_eq!(state.trees[1].root(), grown.root(), "both commitments of each");
 
         let left = sealed - 1 - state.height();
         grow(&mut state, left);
@@ -2122,7 +3369,7 @@ mod tests {
         let (mut state, coin) = funded();
         let left = from - 1 - state.height();
         grow(&mut state, left);
-        let last = spend(&state, [[1; 64], [9; 64]], 1);
+        let last = spend(&state, [[3; 64], [9; 64]], 1);
         taken(&mut state, vec![last]);
         let refused = |state: &State| {
             let shields = {

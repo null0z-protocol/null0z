@@ -39,9 +39,6 @@ Classical, and outside the coin's guarantees:
 
 - **Tor** (`--tor`, optional). Its circuits are keyed with X25519: recorded traffic can later show who reached
   whom. The coin's own three-relay paths, on ML-KEM links, are what the privacy of payments and reads rests on.
-- **Monero, when merge mining.** A merge-mined block carries a Monero block whose work counts; the node checks
-  that block's hash and the Keccak commitment in its coinbase, and no Monero signature. A break of Monero's
-  curves does not reach Null0z's coins.
 - **The site and the downloads** go over TLS as browsers make it. The programs' signatures, checked with
   `release-check`, do not rest on it.
 
@@ -88,10 +85,10 @@ spec's 256 and is the owner's to confirm. That figure is:
 | Shielded pool by default, optional transparent pool | Settled (2026-12-07) |
 | Proof soundness error at most 2^-192.5 classically, about 2^-96 against quantum query attacks (see above) | Provisional; 2^-256 and about 2^-128 from protocol 14 |
 | Block limits: 20 MB without proofs, 40 MB of proofs | Provisional |
-| Merged proofs in place of a block's payments' proofs (`docs/block.md`) | Built and run between nodes; provisional |
+| Merged proofs in place of a block's payments' proofs (`docs/block.md`) | A block that carries one is refused; each payment carries its own proof |
 | Fee floor (1,000 units, 0.00001 coin, for 2 outputs, steps for 4 and 16) | Provisional |
 | Difficulty: ASERT, one-hour half-life, falling within a long wait | Built (protocol 4); numbers provisional |
-| Proof of work: RandomX in light mode, Monero's key schedule; merge mining with Monero | Built; a run with a real `P2Pool` not done |
+| Proof of work: RandomX in light mode, settings of its own (`docs/randomx.md`), Monero's key schedule | Built; the settings are provisional |
 | Dandelion++ first leg, three-relay paths for payments and for reads | Built (protocols 3 to 5); numbers provisional |
 | Relays registered by bond | Built; the relays' pool and an equal weekly pay built (protocol 7), the checks that take pay away not built |
 | Transparent spends signed under SLH-DSA too, from a height | Built; no height set |

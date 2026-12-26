@@ -1,9 +1,9 @@
 # Difficulty when a large miner comes and goes
 
 Measured 2026-12-11, at the owner's request after a review recalled CoiledCoin II, a merge-mined chain stalled
-when a large miner left it. Merge mining lets a miner many times this chain's own come and go at no cost: it
-pushes the difficulty up, leaves, and those who stay face it. The rule chosen from these numbers is protocol 4
-(spec, "Consensus"; `chain::difficulty`).
+when a large miner left it. A miner many times this chain's own can come and go: it pushes the difficulty up,
+leaves, and those who stay face it. The rule chosen from these numbers is protocol 4 (spec, "Consensus";
+`chain::difficulty`).
 
 ## The simulation
 
@@ -149,15 +149,14 @@ Only a longer half-life narrows the spread, as its square root, at the cost of r
 
 Recovery is the half-life times log2(m + 1), set by the schedule term. Kept at 36 (provisional, the Planner on the
 Economist's figures): 72 lifts the limit from 0.43 to 0.45 of the work and narrows the hopper's gain (7.3% against
-9.5%, above), but doubles every recovery, and merge-mined work joins and leaves in large steps. The defence is the
+9.5%, above), but doubles every recovery, and work joins and leaves in large steps. The defence is the
 receiver's: `docs/exchanges.md` counts confirmations against these figures.
 
 ## Baseline miners
 
 No rule makes the first block after a 1,000-fold miner leaves come in minutes: some hash rate that does not leave
-is what keeps the chain moving. At launch, a few steady miners (the project's own machines, those who run nodes,
-and merge-mining through `P2Pool`, which brings Monero's small miners who mine all the time) keep the hash rate
-from falling near zero. Exchanges and wallets are given confirmation counts that reflect the hash rate seen.
+is what keeps the chain moving. At launch, a few steady miners (the project's own machines and those who run nodes)
+keep the hash rate from falling near zero. Exchanges and wallets are given confirmation counts that reflect the hash rate seen.
 
 ## Protocol 14: ASERT from the first block
 

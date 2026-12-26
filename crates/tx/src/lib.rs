@@ -7,15 +7,16 @@
 //! or both. With no shielded part there is no proof, and the chain checks the amounts itself.
 //!
 //! Wire format, little-endian: version u16 | anchor 64 | `not_before` u64 | reveal 32 | inputs u8 | nullifiers 64 each
-//! | outputs u8 | (cm 64 | cm2 64 | ML-KEM ciphertext 1,568 | sealed note 704) each | transparent inputs u16 |
+//! | outputs u8 | (cm 64 | cm2 64 | ML-KEM ciphertext 1,568 | sealed note 776) each | transparent inputs u16 |
 //! (transaction ID 64 | index u32 | ML-DSA-87 key 2,592 | what the address holds beside it 48 | signature 4,627) each |
 //! transparent outputs u16 | (value u64 | `t_addr` 48) each | fee u64 | proof length u32 | proof | and, only in a
 //! transaction that posts or changes a bond, its kind u8 and then: a posting (the relay's word | the owner's ML-DSA-87
 //! key 2,592 | what its address holds beside it 48 | two returns, each value u64 | inner 64 | inner2 64 | cm 64 | cm2
-//! 64 | ML-KEM ciphertext 1,568 | sealed note 704 | the owner's signature 4,627); a leave or revoke (the posting's ID
+//! 64 | ML-KEM ciphertext 1,568 | sealed note 776 | the owner's signature 4,627); a leave or revoke (the posting's ID
 //! 64); a rename (the posting's ID 64 | the new relay's word). A relay's word is its ML-DSA-87 key 2,592 | its
 //! signature 4,627. Before the bond, only in a transaction whose outputs carry tokens or objects: 4 u8 | their number
-//! u16 | (the output's index u16 | what it carries, `asset::Asset::encode`) each. The ID leaves out the proof, the
+//! u16 | (the output's index u16 | what it carries, `asset::Asset::encode`) each; and one that calls a full contract: 6 u8 |
+//! `full::Full::encode`. The ID leaves out the proof, the
 //! inputs' signatures and a posting's owner's signature.
 
 use hash::{Digest, Tag, hash};
@@ -23,11 +24,14 @@ use keys::{T_ADDR, T_FALLBACK, T_KEY, T_SIGNATURE, TAddr};
 use libcrux_ml_kem::mlkem1024::MlKem1024Ciphertext;
 use note::{LockHash, Output, SEALED};
 use std::collections::HashSet;
+use std::ops::{Deref, DerefMut};
 
 pub mod address;
 pub mod asset;
+pub mod full;
 
-pub use asset::{ASSETS_FROM, Asset, FREEZABLE, PUBLIC_ONLY, Token};
+pub use asset::{ASSETS_FROM, Asset, CHUNK, Crosses, DATA, DEPOSIT, FREEZABLE, PLACES, PUBLIC_ONLY, Token};
+pub use full::{FULL_FROM, Full, To};
 
 /// The proof format this build understands.
 pub const VERSION: u16 = 1;
@@ -36,12 +40,14 @@ pub const VERSION: u16 = 1;
 /// one, where the bound before, what let the largest transaction fit a block when proofs counted in `BLOCK`, let one
 /// take 0.5 GB (protocol 15).
 pub const MAX_PROOF: usize = 1 << 20;
-/// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: a fifth of a block
-/// (protocol 14; a tenth before), so the shielded pool stays the main one. Out of the block's 20 MB, not added to it;
-/// shielded payments are bounded by the proofs' own room (`PROOFS`), which this leaves alone. About 106 one-input
-/// transparent payments.
-pub const TRANSPARENT: usize = BLOCK / 5;
-/// The network: in every transaction ID, so a transaction from one chain is invalid on any other (a fork, testnet).
+/// Most bytes of transparent inputs and outputs a block, and so a transaction, may hold: three fifths of a block
+/// (a fifth before the reset after protocol 18). Out of the block's 20 MB, not added to it; shielded payments are
+/// bounded by the proofs' own room (`PROOFS`), which this leaves alone, and the 8 MB left hold more of them than
+/// `PROOFS` lets in. About 1,611 one-input transparent payments. A wallet reads them without their keys and
+/// signatures ([`Tx::unsigned`]), so this is not what a phone fetches.
+pub const TRANSPARENT: usize = BLOCK * 3 / 5;
+/// The network: in every transaction ID beside block 0's, so a transaction of one chain is invalid on any other: another
+/// network's, or one of the same name that began again.
 pub const NETWORK: &[u8] =
     if cfg!(feature = "public-test-network") { b"null0z testnet 1" } else { b"null0z testnet 0" };
 
@@ -50,6 +56,10 @@ pub const SHAPES: [(usize, usize); 3] = [(2, 2), (4, 4), (16, 16)];
 /// The fee floor of the smallest shielded shape, in the smallest units: 0.00001 coin (a relay rule; the owner's
 /// number, 2026-12-12).
 pub const STEP: u64 = 1_000;
+
+/// The least value of an output in the open, a step: every node keeps each one until it is spent, and one worth less
+/// than the least fee could not pay for that.
+pub const LEAST: u64 = STEP;
 
 /// The public bytes ([`Tx::transparent`]) a step pays for: a payment of one coin takes 7,448.
 pub const STEP_BYTES: usize = 8_000;
@@ -72,6 +82,8 @@ pub fn open_bytes(coins: usize, addresses: usize, outputs: usize, block: u64) ->
 }
 
 const KEM: usize = 1_568;
+/// Bytes of the seals of a private contract's two notes, one after the other.
+pub const SEALS: usize = 1_280;
 /// Most bytes a block's coinbase and transactions may take, each proof and the merge counted as the 64 bytes of
 /// its hash: what a node keeps of a block for good. Provisional (spec: "Blocks").
 pub const BLOCK: usize = 20_000_000;
@@ -81,6 +93,8 @@ pub const BLOCK: usize = 20_000_000;
 pub const PROOFS: usize = 40_000_000;
 
 const T_INPUT: usize = 64 + 4 + SIGNER + 1;
+/// Bytes of a bare input ([`TInput::bare`]): the output it spends and its kind.
+const BARE: usize = 64 + 4 + 1;
 /// Bytes of a key, what its address holds beside it and its signature.
 const SIGNER: usize = T_KEY + T_ADDR + T_SIGNATURE;
 const T_OUTPUT: usize = 8 + T_ADDR;
@@ -88,6 +102,8 @@ const T_OUTPUT: usize = 8 + T_ADDR;
 const CARRIED: u8 = 4;
 /// The byte that opens the contracts a transaction calls: none a bond's kind.
 const CALLS: u8 = 5;
+/// The byte that opens a call to a full contract: none a bond's kind.
+const FULL: u8 = 6;
 /// The most contracts one transaction calls.
 pub const CALLS_MOST: usize = 4;
 /// The most bytes of a contract's code.
@@ -108,10 +124,6 @@ pub const POST: usize = 1 + CLAIM + T_KEY + T_ADDR + 2 * MINTED + T_SIGNATURE;
 /// Bytes of a key's second leave: the SLH-DSA key, the enroll secret's two commitments and the signature.
 pub const FALLBACK: usize = 64 + 2 * 64 + T_FALLBACK;
 
-/// The height from which a block may spend from a k-of-n address (`keys::t_multi`, protocol 9): block 1,000 on
-/// the public test network, from the start elsewhere. A coin may be paid to one before; it stays there until then.
-pub const MULTI_FROM: u64 = if cfg!(feature = "public-test-network") { 1_000 } else { 0 };
-
 /// The height from which a block takes a spend of an ordinary address only with both its keys' signatures. Below it
 /// ML-DSA-87 signs alone and a spend that carries the second is refused, so at each height a spend has one form. No
 /// height is set: a release names one if ML-DSA is in doubt.
@@ -127,6 +139,31 @@ pub fn both_at(block: u64) -> bool {
 /// `k`, 7,268 bytes each after the first, so an input of 16 of 16 is 117,127 bytes. Provisional.
 pub const MULTI_MOST: usize = 16;
 
+/// The bytes of a key or a signature that may be left out: all zeros then. An input that shows neither is 69 bytes on
+/// the wire and takes no more room for them in memory.
+#[derive(Clone)]
+pub struct Shown<const N: usize>(Option<Box<[u8; N]>>);
+
+impl<const N: usize> From<[u8; N]> for Shown<N> {
+    fn from(bytes: [u8; N]) -> Shown<N> {
+        Shown((bytes != [0; N]).then(|| Box::new(bytes)))
+    }
+}
+
+impl<const N: usize> Deref for Shown<N> {
+    type Target = [u8; N];
+
+    fn deref(&self) -> &[u8; N] {
+        self.0.as_deref().unwrap_or(const { &[0; N] })
+    }
+}
+
+impl<const N: usize> DerefMut for Shown<N> {
+    fn deref_mut(&mut self) -> &mut [u8; N] {
+        self.0.get_or_insert_with(|| Box::new([0; N]))
+    }
+}
+
 /// A transparent input: the output it spends, and its owner's leave to spend it.
 pub struct TInput {
     /// ID of the transaction that made the output.
@@ -134,12 +171,12 @@ pub struct TInput {
     /// Which of that transaction's transparent outputs.
     pub index: u32,
     /// The address's ML-DSA-87 public key.
-    pub key: [u8; T_KEY],
+    pub key: Shown<T_KEY>,
     /// What the address holds beside `key` (`keys::t_other`): its SLH-DSA key, which stays unseen unless ML-DSA
     /// is broken, and its enroll secret, under each hash.
     pub other: TAddr,
     /// By `key`, over the spending transaction's ID.
-    pub signature: [u8; T_SIGNATURE],
+    pub signature: Shown<T_SIGNATURE>,
     /// The rest of the address, when the output is under a hash lock.
     pub locked: Option<Locked>,
     /// The second leave of `key`: on the first input it signs in the transaction, where one is asked for
@@ -148,6 +185,10 @@ pub struct TInput {
     /// The rest of the address, when the output is at a k-of-n address: never with `locked`. `key`,
     /// `other` and `signature` are then the first of its signers' (zeros while no one has signed).
     pub multi: Option<Multi>,
+    /// Where it was read from a transaction's unsigned form ([`Tx::decode_unsigned`]): [`TInput::signer`] and
+    /// [`TInput::signed_hash`], which stand where the keys and signatures were. `key`, `other` and `signature` are
+    /// then zeros, and `fallback` and `multi` are `None`. `None` for an input as it is spent.
+    pub unsigned: Option<(TAddr, Digest)>,
 }
 
 /// What spends an output at a k-of-n address (`keys::t_multi`) besides its first signer's key and signature.
@@ -289,7 +330,7 @@ impl TInput {
         };
         if let Some(multi) = &self.multi {
             // Exactly `k` members sign, each once, in the members' order, so a spend has one form.
-            let first = (&self.key, &self.other, &self.signature, &self.fallback);
+            let first: Signed<'_> = (&self.key, &self.other, &self.signature, &self.fallback);
             let rest = multi.signers.iter().map(|(second, fallback)| (&second.0, &second.1, &second.2, fallback));
             let mut last = None;
             let all = std::iter::once(first).chain(rest).all(|signer| {
@@ -298,10 +339,7 @@ impl TInput {
                 last = place;
                 rising && signed(signer)
             });
-            return (MULTI_FROM..).contains(&block)
-                && multi.address() == *t_addr
-                && multi.signers.len() + 1 == usize::from(multi.k)
-                && all;
+            return multi.address() == *t_addr && multi.signers.len() + 1 == usize::from(multi.k) && all;
         }
         let own = keys::t_addr(&self.key, &self.other);
         let (paid_to, agreed) = match &self.locked {
@@ -316,21 +354,102 @@ impl TInput {
         paid_to == *t_addr && agreed && signed((&self.key, &self.other, &self.signature, &self.fallback))
     }
 
-    /// Whether it is a coin a contract holds: it shows no key and no signature, and is spent where the transaction
-    /// calls the contract at its address and the code says yes (spec: "Contracts"). No key hashes to such an
-    /// address, so nothing signs for it.
+    /// The address whose keys sign it, which the transaction's ID names in place of the keys so that a wallet
+    /// computes the ID from the unsigned form: a k-of-n address's own, or else its key's, which a locked output is
+    /// paid to as one of two. The ID binds the key as the coin does, through the address.
     #[must_use]
-    pub fn held(&self) -> bool {
-        let bare = self.locked.is_none() && self.fallback.is_none() && self.multi.is_none();
-        bare && self.key == [0; T_KEY] && self.other == [0; T_ADDR] && self.signature == [0; T_SIGNATURE]
+    pub fn signer(&self) -> TAddr {
+        match (&self.unsigned, &self.multi) {
+            (Some((address, _)), _) => *address,
+            (None, Some(multi)) => multi.address(),
+            (None, None) => keys::t_addr(&self.key, &self.other),
+        }
+    }
+
+    /// The second hash: of the input's whole wire bytes, its keys and signatures among them. A block's root takes
+    /// it where they were, so a wallet reads a block without them, and a block whose signatures were changed on the
+    /// way is not its header's: a bad copy, not a bad block.
+    #[must_use]
+    pub fn signed_hash(&self) -> Digest {
+        self.unsigned.map_or_else(|| hash(Tag::Signed, &[&self.encode()]), |(_, signed)| signed)
+    }
+
+    /// Whether it shows no key, no signature and nothing else: the output it spends alone, 69 bytes on the wire in
+    /// place of 7,336. It is a coin a contract holds, spent where the transaction calls the contract at its address
+    /// and the code says yes (spec: "Contracts"). No key hashes to such an address, so nothing signs for it.
+    #[must_use]
+    pub fn bare(&self) -> bool {
+        let alone = self.locked.is_none() && self.fallback.is_none() && self.multi.is_none() && self.unsigned.is_none();
+        alone && *self.key == [0; T_KEY] && self.other == [0; T_ADDR] && *self.signature == [0; T_SIGNATURE]
     }
 
     /// Its bytes on the wire.
     fn len(&self) -> usize {
+        if self.bare() {
+            return BARE;
+        }
         let rest = self.locked.as_ref().map_or(0, |_| 8 + T_ADDR + 32)
             + self.fallback.as_ref().map_or(0, |_| FALLBACK)
             + self.multi.as_ref().map_or(0, Multi::len);
         T_INPUT + rest
+    }
+
+    fn encode(&self) -> Vec<u8> {
+        let mut b = [&self.tx[..], &self.index.to_le_bytes()].concat();
+        // 0 for an address of one key, 3 for a locked one claimed with its secret, 4 for a locked one taken back,
+        // 5 for a k-of-n address, 6 for a bare one, which nothing follows; and 8 more when the key has its second
+        // leave after the rest. Before the key, so a bare input need not carry one.
+        let kind = if self.bare() {
+            6
+        } else if self.multi.is_some() {
+            5
+        } else {
+            self.locked_kind()
+        };
+        b.push(kind + 8 * u8::from(self.fallback.is_some()));
+        if !self.bare() {
+            b.extend([&self.key[..], &self.other, &self.signature[..]].concat());
+        }
+        b.extend(self.locked_bytes());
+        if let Some(leave) = &self.fallback {
+            b.extend(leave.encode());
+        }
+        if let Some(multi) = &self.multi {
+            let small = |n: usize| u8::try_from(n).unwrap_or(u8::MAX);
+            b.extend([multi.k, small(multi.members.len()), small(multi.signers.len())]);
+            b.extend(multi.members.concat());
+            for ((key, other, signature), fallback) in
+                multi.signers.iter().map(|(second, fallback)| (&**second, fallback))
+            {
+                b.push(u8::from(fallback.is_some()));
+                b.extend([&key[..], other, signature].concat());
+                b.extend(fallback.as_ref().map_or_else(Vec::new, |leave| leave.encode()));
+            }
+        }
+        b
+    }
+
+    /// The bytes of the unsigned form: the output spent, the signer, the second hash, and a lock's terms, which a
+    /// swap's watcher reads.
+    fn unsigned_bytes(&self) -> Vec<u8> {
+        let mut b = [&self.tx[..], &self.index.to_le_bytes()].concat();
+        if self.bare() {
+            b.push(6);
+            return b;
+        }
+        b.push(self.locked_kind());
+        b.extend([&self.signer()[..], &self.signed_hash()].concat());
+        b.extend(self.locked_bytes());
+        b
+    }
+
+    fn locked_kind(&self) -> u8 {
+        self.locked.as_ref().map_or(0, |locked| 3 + u8::from(locked.secret.is_err()))
+    }
+
+    fn locked_bytes(&self) -> Vec<u8> {
+        let Some(Locked { height, other, secret: Ok(hash) | Err(hash) }) = &self.locked else { return Vec::new() };
+        [&height.to_le_bytes()[..], other, hash].concat()
     }
 }
 
@@ -381,10 +500,22 @@ pub struct Tx {
     pub proof: Vec<u8>,
     /// A relay's bond this transaction posts, or a change its owner makes to one.
     pub bond: Option<Bond>,
-    /// What its transparent outputs carry beside their coins, each by its output's index, in rising order.
+    /// What its transparent outputs carry beside their coins, each by its output's index, in rising order. At the index
+    /// after the last output stands what goes into the shielded pool ([`Tx::crosses`]).
     pub carried: Vec<(u16, Asset)>,
     /// The contracts it calls: those whose tokens and objects it makes, changes or destroys.
     pub calls: Vec<Called>,
+    /// The full contract it calls.
+    pub full: Option<Full>,
+    /// What opens the notes a private contract goes on in, sealed (spec: "Private contracts"): [`seals`] bytes, random
+    /// where no contract is called, so that nobody can tell.
+    pub seals: Vec<u8>,
+}
+
+/// Bytes of [`Tx::seals`] in a transaction of `notes` notes: those of more than two can call a private contract.
+#[must_use]
+pub const fn seals(notes: usize) -> usize {
+    if notes > 2 { SEALS } else { 0 }
 }
 
 /// A note made in the open, its value public and its commitments recomputed by anyone: a miner's reward, or a note
@@ -416,11 +547,12 @@ impl Minted {
         Some(Minted { value, inner, inner2, output: output(b)? })
     }
 
-    /// Whether both commitments open to the public value under `rho`, and the sealed note is of the standard size.
+    /// Whether both commitments open to the public value and nothing beside it under `rho`, and the sealed note is of
+    /// the standard size.
     #[must_use]
     pub fn opens(&self, rho: &Digest) -> bool {
-        self.output.cm == note::commitment(self.value, rho, &self.inner)
-            && self.output.cm2 == note::commitment2(self.value, rho, &self.inner2)
+        self.output.cm == note::commitment(self.value, &note::Thing::NONE, rho, &self.inner)
+            && self.output.cm2 == note::commitment2(self.value, &note::Thing::NONE, rho, &self.inner2)
             && self.output.sealed.len() == SEALED
     }
 }
@@ -481,31 +613,36 @@ pub struct Claim {
     pub key: Box<[u8; T_KEY]>,
     /// The last time, in seconds since 1970, of the chain's last block that the word may go in after.
     pub until: u64,
-    /// Its signature over the owner's address and `until` ([`Claim::of`]).
+    /// The top of the relay's chain of checks (`keys::Identity::step`): each report it makes opens the step below
+    /// the last, which its lot was drawn by.
+    pub top: [u8; 32],
+    /// Its signature over the owner's address, `until` and `top` ([`Claim::of`]).
     pub signature: Box<[u8; T_SIGNATURE]>,
 }
 
 impl Claim {
     /// Bytes on the wire.
-    pub const LEN: usize = T_KEY + 8 + T_SIGNATURE;
+    pub const LEN: usize = T_KEY + 8 + 32 + T_SIGNATURE;
 
     /// The longest a word lasts: a week.
     pub const LASTS: u64 = 7 * 24 * 60 * 60;
 
-    /// What a relay signs for `owner` to hold its bond on this network until `until`.
+    /// What a relay signs for `owner` to hold its bond on this network until `until`, its chain of checks topped by
+    /// `top`.
     #[must_use]
-    pub fn of(owner: &TAddr, until: u64) -> Digest {
-        hash(Tag::Relay, &[NETWORK, b"owner", owner, &until.to_le_bytes()])
+    pub fn of(owner: &TAddr, until: u64, top: &[u8; 32]) -> Digest {
+        hash(Tag::Relay, &[NETWORK, b"owner", owner, &until.to_le_bytes(), top])
     }
 
     /// The word of the relay `relay` that `owner` may hold its bond until `until`. `randomness` must be fresh.
     #[must_use]
     pub fn new(relay: &keys::Identity, owner: &TAddr, until: u64, randomness: [u8; 32]) -> Claim {
-        let signature = Box::new(relay.bond(&Claim::of(owner, until), randomness));
-        Claim { key: Box::new(*relay.key()), until, signature }
+        let top = *relay.step(until, keys::STEPS);
+        let signature = Box::new(relay.bond(&Claim::of(owner, until, &top), randomness));
+        Claim { key: Box::new(*relay.key()), until, top, signature }
     }
 
-    /// Whether the word holds after a last block of time `time`: not past its `until`, which is no more than
+    /// Whether the word holds at `time`, the median of the last blocks': not past its `until`, which is no more than
     /// [`Claim::LASTS`] ahead.
     #[must_use]
     pub fn fresh(&self, time: u64) -> bool {
@@ -521,20 +658,20 @@ impl Claim {
     /// Whether the relay named `owner`.
     #[must_use]
     pub fn holds(&self, owner: &TAddr) -> bool {
-        keys::bond_verify(&self.key, &Claim::of(owner, self.until), &self.signature)
+        keys::bond_verify(&self.key, &Claim::of(owner, self.until, &self.top), &self.signature)
     }
 
     /// The claim as bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        [&self.key[..], &self.until.to_le_bytes(), &self.signature[..]].concat()
+        [&self.key[..], &self.until.to_le_bytes(), &self.top, &self.signature[..]].concat()
     }
 
     /// The claim [`Claim::encode`] wrote, from the front of `b`.
     #[must_use]
     pub fn decode(b: &mut &[u8]) -> Option<Claim> {
         let (key, until) = (Box::new(*take(b)?), u64::from_le_bytes(*take(b)?));
-        Some(Claim { key, until, signature: Box::new(*take(b)?) })
+        Some(Claim { key, until, top: *take(b)?, signature: Box::new(*take(b)?) })
     }
 }
 
@@ -678,8 +815,8 @@ impl Tx {
         }
     }
 
-    /// Every field but the proof, the transparent signatures and a bond's owner's, and the network: what the keys sign
-    /// and the proof is bound to. No signature over it is in it, so nobody can change the ID of a transaction they did not
+    /// Every field but the proof, the transparent signatures and a bond's owner's, the network and block 0's ID: what the
+    /// keys sign and the proof is bound to. No signature over it is in it, so nobody can change the ID of a transaction they did not
     /// make.
     #[must_use]
     pub fn id(&self) -> Digest {
@@ -691,23 +828,20 @@ impl Tx {
         let numbers: Vec<_> = self.t_inputs.iter().map(|input| input.index.to_le_bytes()).collect();
         let values: Vec<_> = self.t_outputs.iter().map(|out| out.value.to_le_bytes()).collect();
         // An input at a k-of-n address names the address, not who signs: the members sign one after another.
-        let multis: Vec<Option<TAddr>> =
-            self.t_inputs.iter().map(|input| input.multi.as_ref().map(Multi::address)).collect();
+        let signers: Vec<TAddr> = self.t_inputs.iter().map(TInput::signer).collect();
         let (pool, moves) = (self.pool.to_le_bytes(), [count(self.moves.len()).to_le_bytes()].concat());
-        let mut parts: Vec<&[u8]> = vec![NETWORK, &version, &self.anchor, &not_before, &self.reveal, &counts];
-        parts.extend([&pool[..], &moves]);
+        let mut parts: Vec<&[u8]> = vec![NETWORK, &chain::GENESIS_ID, &version, &self.anchor];
+        parts.extend([&not_before[..], &self.reveal, &counts, &pool, &moves]);
         parts.extend(self.nullifiers.iter().map(|nf| &nf[..]));
         for out in &self.outputs {
             parts.extend([&out.cm[..], &out.cm2, out.kem.as_slice(), &out.sealed]);
         }
+        parts.extend((!self.seals.is_empty()).then_some(&self.seals[..]));
         // Each move whole: a relay or miner who changed its `inner` would take the coins.
         let made: Vec<Vec<u8>> = self.moves.iter().map(Minted::encode).collect();
         parts.extend(made.iter().map(Vec::as_slice));
-        for ((input, index), multi) in self.t_inputs.iter().zip(&numbers).zip(&multis) {
-            match multi {
-                Some(address) => parts.extend([&input.tx[..], index, address]),
-                None => parts.extend([&input.tx[..], index, &input.key, &input.other]),
-            }
+        for ((input, index), signer) in self.t_inputs.iter().zip(&numbers).zip(&signers) {
+            parts.extend([&input.tx[..], index, signer]);
         }
         for (out, value) in self.t_outputs.iter().zip(&values) {
             parts.extend([&value[..], &out.t_addr]);
@@ -716,6 +850,8 @@ impl Tx {
         // A transaction that carries nothing has the ID it had before outputs carried anything.
         let carried = self.carried_bytes();
         parts.extend((!carried.is_empty()).then_some(&carried[..]));
+        let full = self.full_bytes();
+        parts.extend((!full.is_empty()).then_some(&full[..]));
         // A transaction with no bond has the ID it had before bonds were held.
         let bond = self.bond.as_ref().map(Bond::body);
         parts.extend(bond.as_deref());
@@ -728,10 +864,16 @@ impl Tx {
         !self.nullifiers.is_empty()
     }
 
-    /// The least fee it is relayed for ([`fee_floor`]).
+    /// The least fee it is relayed for ([`fee_floor`]), and no less than the deposit of a thing it takes into a pool:
+    /// every node keeps what the thing is for as long as the pool holds some, when no output holds coins for it. A call
+    /// to a full contract pays for its bytes or its steps, whichever is more. The
+    /// coin that carried it held as much, so it pays its own way in.
     #[must_use]
     pub fn floor(&self) -> u64 {
-        fee_floor(self.outputs.len(), self.transparent())
+        let enters = self.carried.last().filter(|(at, _)| usize::from(*at) == self.t_outputs.len());
+        let steps = self.full.as_ref().map_or(0, Full::floor);
+        let least = fee_floor(self.outputs.len(), self.transparent()).max(steps);
+        least.max(enters.map_or(0, |(_, asset)| asset.deposit()))
     }
 
     /// Bytes of transparent inputs and outputs, which a block may hold only `TRANSPARENT` of, and [`CALLED`] for each
@@ -739,7 +881,8 @@ impl Tx {
     #[must_use]
     pub fn transparent(&self) -> usize {
         let bond = self.bond.as_ref().map_or(0, |bond| bond.encode().len());
-        let carried = self.carried_bytes().len() + self.calls_bytes().len() + self.calls.len() * CALLED;
+        let calls = self.calls_bytes().len() + self.calls.len() * CALLED + self.full_bytes().len();
+        let carried = self.carried_bytes().len() + calls;
         self.t_inputs.iter().map(TInput::len).sum::<usize>() + self.t_outputs.len() * T_OUTPUT + bond + carried
     }
 
@@ -754,6 +897,21 @@ impl Tx {
         if self.calls.is_empty() { Vec::new() } else { [CALLS, number].into_iter().chain(each).collect() }
     }
 
+    /// Its call to a full contract as the wire and the ID have it, or nothing.
+    fn full_bytes(&self) -> Vec<u8> {
+        self.full.as_ref().map_or_else(Vec::new, |full| [&[FULL][..], &full.encode()].concat())
+    }
+
+    /// The full contract it calls, or puts on the chain.
+    #[must_use]
+    pub fn contract(&self) -> Option<TAddr> {
+        let first = self.t_inputs.first();
+        match &self.full.as_ref()?.to {
+            To::At(at) => Some(*at),
+            To::New(new) => first.map(|first| keys::t_full(&full::program(new), &first.tx, first.index)),
+        }
+    }
+
     /// What its outputs carry as the wire and the ID have it, or nothing where they carry nothing.
     fn carried_bytes(&self) -> Vec<u8> {
         let each =
@@ -762,7 +920,8 @@ impl Tx {
         if self.carried.is_empty() { Vec::new() } else { [CARRIED].into_iter().chain(number).chain(each).collect() }
     }
 
-    /// `t_out`: what leaves the pool in the open, the transparent outputs, the moves and a bond posted together: the
+    /// `t_out`: what leaves the pool in the open, the transparent outputs, the moves, a bond posted and what a
+    /// full contract is given together: the
     /// statement's public total, which the proof balances the inputs against.
     #[must_use]
     pub fn t_out(&self) -> u64 {
@@ -771,17 +930,19 @@ impl Tx {
 
     fn opened(&self) -> impl Iterator<Item = u64> {
         let moved = self.moves.iter().map(|made| made.value);
-        self.t_outputs.iter().map(|out| out.value).chain(moved).chain(self.bond.as_ref().map(Bond::posts))
+        let given = self.full.iter().flat_map(|full| [full.coins, full.lays]);
+        let posted = self.bond.as_ref().map(Bond::posts);
+        self.t_outputs.iter().map(|out| out.value).chain(moved).chain(posted).chain(given)
     }
 
     /// The wire bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        self.bytes(&self.proof)
+        self.bytes(&self.proof, true)
     }
 
-    /// The wire bytes with `proof` where the proof is.
-    fn bytes(&self, proof: &[u8]) -> Vec<u8> {
+    /// The wire bytes with `proof` where the proof is, and each input whole if `signed`, else unsigned.
+    fn bytes(&self, proof: &[u8], signed: bool) -> Vec<u8> {
         let head = [&self.version.to_le_bytes()[..], &self.anchor, &self.not_before.to_le_bytes(), &self.reveal];
         let mut b =
             [&head.concat()[..], &self.pool.to_le_bytes(), &count(self.nullifiers.len()).to_le_bytes()[..1]].concat();
@@ -790,35 +951,12 @@ impl Tx {
         for out in &self.outputs {
             b.extend([&out.cm[..], &out.cm2, out.kem.as_slice(), &out.sealed].concat());
         }
+        b.extend(&self.seals); // as long as the number of notes says
         b.push(count(self.moves.len()).to_le_bytes()[0]);
         self.moves.iter().for_each(|made| b.extend(made.encode()));
         b.extend(count(self.t_inputs.len()).to_le_bytes());
         for input in &self.t_inputs {
-            let index = input.index.to_le_bytes();
-            b.extend([&input.tx[..], &index, &input.key, &input.other, &input.signature].concat());
-            // 0 for an address of one key, 3 for a locked one claimed with its secret, 4 for a locked one taken back,
-            // 5 for a k-of-n address; and 8 more when the key has its second leave after the rest.
-            let locked = input.locked.as_ref().map_or(0, |locked| 3 + u8::from(locked.secret.is_err()));
-            let kind = if input.multi.is_some() { 5 } else { locked };
-            b.push(kind + 8 * u8::from(input.fallback.is_some()));
-            if let Some(Locked { height, other, secret: Ok(hash) | Err(hash) }) = &input.locked {
-                b.extend([&height.to_le_bytes()[..], other, hash].concat());
-            }
-            if let Some(leave) = &input.fallback {
-                b.extend(leave.encode());
-            }
-            if let Some(multi) = &input.multi {
-                let small = |n: usize| u8::try_from(n).unwrap_or(u8::MAX);
-                b.extend([multi.k, small(multi.members.len()), small(multi.signers.len())]);
-                b.extend(multi.members.concat());
-                for ((key, other, signature), fallback) in
-                    multi.signers.iter().map(|(second, fallback)| (&**second, fallback))
-                {
-                    b.push(u8::from(fallback.is_some()));
-                    b.extend([&key[..], other, signature].concat());
-                    b.extend(fallback.as_ref().map_or_else(Vec::new, |leave| leave.encode()));
-                }
-            }
+            b.extend(if signed { input.encode() } else { input.unsigned_bytes() });
         }
         b.extend(count(self.t_outputs.len()).to_le_bytes());
         for out in &self.t_outputs {
@@ -829,6 +967,7 @@ impl Tx {
         b.extend(proof);
         b.extend(self.carried_bytes());
         b.extend(self.calls_bytes());
+        b.extend(self.full_bytes());
         b.extend(self.bond.as_ref().map_or_else(Vec::new, Bond::encode));
         b
     }
@@ -840,7 +979,16 @@ impl Tx {
         if self.proof.is_empty() || self.pruned() {
             return self.encode();
         }
-        self.bytes(&self.proof_hash())
+        self.bytes(&self.proof_hash(), true)
+    }
+
+    /// The light form with each input's keys and signatures as its second hash ([`TInput::signed_hash`]): what a
+    /// block's root takes in and a wallet reads, 422 bytes for a payment of one coin in place of 7,577. Read
+    /// back by [`Tx::decode_unsigned`].
+    #[must_use]
+    pub fn unsigned(&self) -> Vec<u8> {
+        let hashed = !self.proof.is_empty() && !self.pruned();
+        self.bytes(&if hashed { self.proof_hash().to_vec() } else { self.proof.clone() }, false)
     }
 
     /// The hash a block carries where the proof was once it is pruned.
@@ -863,16 +1011,30 @@ impl Tx {
 
     /// A transaction from wire bytes, or `None` unless every byte is used and every shape rule holds.
     #[must_use]
-    pub fn decode(mut b: &[u8]) -> Option<Tx> {
+    pub fn decode(b: &[u8]) -> Option<Tx> {
+        Tx::decoded(b, t_input)
+    }
+
+    /// A transaction from its unsigned form ([`Tx::unsigned`]), its inputs' keys and signatures left out: what a
+    /// wallet reads. No input of it can be spent as it is.
+    #[must_use]
+    pub fn decode_unsigned(b: &[u8]) -> Option<Tx> {
+        Tx::decoded(b, unsigned_input)
+    }
+
+    fn decoded(mut b: &[u8], t_input: fn(&mut &[u8]) -> Option<TInput>) -> Option<Tx> {
         let version = u16::from_le_bytes(*take(&mut b)?);
         let anchor = *take(&mut b)?;
         let not_before = u64::from_le_bytes(*take(&mut b)?);
         let reveal = *take(&mut b)?;
         let pool = u32::from_le_bytes(*take(&mut b)?);
         let inputs = take::<1>(&mut b)?[0];
-        let nullifiers = (0..inputs).map(|_| take(&mut b).copied()).collect::<Option<_>>()?;
+        let nullifiers = (0..inputs).map(|_| take(&mut b).copied()).collect::<Option<Vec<_>>>()?;
         let outputs = take::<1>(&mut b)?[0];
-        let outputs = (0..outputs).map(|_| output(&mut b)).collect::<Option<_>>()?;
+        let outputs = (0..outputs).map(|_| output(&mut b)).collect::<Option<Vec<_>>>()?;
+        let (sealed, rest) = b.split_at_checked(seals(outputs.len()))?;
+        let seals = sealed.to_vec();
+        b = rest;
         let moves = take::<1>(&mut b)?[0];
         let moves = (0..moves).map(|_| Minted::decode(&mut b)).collect::<Option<_>>()?;
         let t_inputs = u16::from_le_bytes(*take(&mut b)?);
@@ -884,6 +1046,12 @@ impl Tx {
         let (proof, mut rest) = (b.get(..len)?.to_vec(), &b[len..]);
         let carried = if rest.first() == Some(&CARRIED) { read_carried(&mut rest)? } else { Vec::new() };
         let calls = if rest.first() == Some(&CALLS) { read_calls(&mut rest)? } else { Vec::new() };
+        let full = if rest.first() == Some(&FULL) {
+            rest = &rest[1..];
+            Some(Full::decode(&mut rest)?)
+        } else {
+            None
+        };
         let bond = if rest.is_empty() { None } else { Some(Bond::decode(rest)?) };
         let tx = Tx {
             version,
@@ -901,6 +1069,8 @@ impl Tx {
             bond,
             carried,
             calls,
+            full,
+            seals,
         };
         tx.well_formed().then_some(tx)
     }
@@ -920,9 +1090,11 @@ impl Tx {
             && unique(&self.nullifiers.iter().collect::<Vec<_>>())
             && unique(&cms)
             && self.outputs.iter().all(|out| out.sealed.len() == SEALED)
+            && self.seals.len() == seals(self.outputs.len())
             && spends.len() == self.t_inputs.len()
             && Bond::opens(self)
             && self.transparent() <= TRANSPARENT
+            && self.t_outputs.iter().all(|out| out.value >= LEAST)
             && self.opened().try_fold(self.fee, u64::checked_add).is_some()
             // A move spends a note, whose nullifier fixes its `rho`, and moves something.
             && self.moves.len() <= MOVES
@@ -930,6 +1102,8 @@ impl Tx {
             && self.moves.iter().all(|made| made.value > 0 && made.output.sealed.len() == SEALED)
             && self.carries()
             && self.calls()
+            // Coins from a pool, a bond and the calls of the first kind do not mix with a call to a full contract.
+            && (self.full.is_none() || !self.shielded() && self.bond.is_none() && self.calls.is_empty())
     }
 
     /// Whether the contracts it calls are within their bounds, none twice, and nothing is shielded and no bond is
@@ -947,14 +1121,41 @@ impl Tx {
                 && self.calls.iter().all(within)
     }
 
-    /// Whether what it carries is carried by outputs it has, one thing an output and in their order, each
-    /// holding its deposit, and nothing is shielded and no bond is posted or changed.
+    /// What its transparent output at the place `output` carries. Found by halves, since the list is in the outputs'
+    /// order ([`Tx::decode`]): up to 65,535 outputs may carry something, and each is looked up.
+    #[must_use]
+    pub fn carried_by(&self, output: usize) -> Option<&Asset> {
+        let at = self.carried.binary_search_by_key(&output, |(at, _)| usize::from(*at)).ok()?;
+        self.carried.get(at).map(|(_, asset)| asset)
+    }
+
+    /// What crosses between the open and the pool it spends from. The transaction alone says it: what enters is what it
+    /// carries at the place after its last output, and without that, all that its outputs carry leaves the pool. `None`
+    /// if a transaction with a shielded part carries more than one thing, one that bears a mark, or more of it than a
+    /// note can hold.
+    #[must_use]
+    pub fn crosses(&self) -> Option<Crosses> {
+        let Some((place, last)) = self.carried.last().filter(|_| self.shielded()) else { return Some(Crosses::NONE) };
+        let one = last.marks() == 0 && self.carried.iter().all(|(_, asset)| asset.alike(last));
+        let crosses = if usize::from(*place) == self.t_outputs.len() {
+            Crosses { asset: last.id(), enters: last.amount(), leaves: 0 }
+        } else {
+            let leaves = self.carried.iter().try_fold(0, |sum: u64, (_, asset)| sum.checked_add(asset.amount()))?;
+            Crosses { asset: last.id(), enters: 0, leaves }
+        };
+        one.then_some(crosses)
+    }
+
+    /// Whether what it carries is carried by outputs it has, one thing an output and in their order, each holding its
+    /// deposit, or goes into the pool if it has a shielded part ([`Tx::crosses`]), and no bond is posted or changed.
     fn carries(&self) -> bool {
-        let held = |(output, asset): &(u16, Asset)| {
-            self.t_outputs.get(usize::from(*output)).is_some_and(|out| out.value >= asset.deposit())
+        let placed = |(output, asset): &(u16, Asset)| match self.t_outputs.get(usize::from(*output)) {
+            Some(out) => out.value >= asset.deposit(),
+            None => self.shielded() && usize::from(*output) == self.t_outputs.len(),
         };
         let rising = self.carried.windows(2).all(|pair| pair[0].0 < pair[1].0);
-        self.carried.is_empty() || !self.shielded() && self.bond.is_none() && rising && self.carried.iter().all(held)
+        self.carried.is_empty()
+            || self.bond.is_none() && rising && self.carried.iter().all(placed) && self.crosses().is_some()
     }
 }
 
@@ -966,21 +1167,46 @@ pub fn output(b: &mut &[u8]) -> Option<Output> {
 }
 
 fn t_input(b: &mut &[u8]) -> Option<TInput> {
-    let (tx, index) = (*take(b)?, u32::from_le_bytes(*take(b)?));
-    let (key, other, signature) = (*take(b)?, *take(b)?, *take(b)?);
-    let kind = take::<1>(b)?[0];
+    let (tx, index, kind) = (*take(b)?, u32::from_le_bytes(*take(b)?), take::<1>(b)?[0]);
+    if kind == 6 {
+        return Some(bare(tx, index));
+    }
+    let (key, other, signature) = ((*take(b)?).into(), *take(b)?, (*take(b)?).into());
     let locked = match kind & 7 {
         _ if kind > 15 => return None,
         0 | 5 => None, // 5: a k-of-n address, its rest after the leaves
-        kind @ (3 | 4) => {
-            let (height, other, hash) = (u64::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
-            Some(Locked { height, other, secret: if kind == 3 { Ok(hash) } else { Err(hash) } })
-        }
-        _ => return None,
+        kind => Some(locked(kind, b)?),
     };
     let fallback = if kind & 8 == 0 { None } else { Some(Fallback::decode(b)?) };
     let multi = if kind & 7 == 5 { Some(multi(b)?) } else { None };
-    Some(TInput { tx, index, key, other, signature, locked, fallback, multi })
+    // One that shows nothing has one form, the bare one.
+    let input = TInput { tx, index, key, other, signature, locked, fallback, multi, unsigned: None };
+    (!input.bare()).then_some(input)
+}
+
+fn unsigned_input(b: &mut &[u8]) -> Option<TInput> {
+    let (tx, index, kind) = (*take(b)?, u32::from_le_bytes(*take(b)?), take::<1>(b)?[0]);
+    if kind == 6 {
+        return Some(bare(tx, index));
+    }
+    let unsigned = Some((*take(b)?, *take(b)?));
+    let locked = if kind == 0 { None } else { Some(locked(kind, b)?) };
+    Some(TInput { locked, unsigned, ..bare(tx, index) })
+}
+
+fn bare(tx: Digest, index: u32) -> TInput {
+    let (key, other, signature) = (Shown(None), [0; T_ADDR], Shown(None));
+    TInput { tx, index, key, other, signature, locked: None, fallback: None, multi: None, unsigned: None }
+}
+
+/// A lock's terms after its kind, 3 for a claim with the secret, 4 for a refund.
+fn locked(kind: u8, b: &mut &[u8]) -> Option<Locked> {
+    let (height, other, hash) = (u64::from_le_bytes(*take(b)?), *take(b)?, *take(b)?);
+    match kind {
+        3 => Some(Locked { height, other, secret: Ok(hash) }),
+        4 => Some(Locked { height, other, secret: Err(hash) }),
+        _ => None,
+    }
 }
 
 /// The rest of an input at a k-of-n address: `k`, `n`, how many sign after the first, the members, the signers.
@@ -1045,8 +1271,8 @@ pub fn take<'a, const N: usize>(b: &mut &'a [u8]) -> Option<&'a [u8; N]> {
     Some(head)
 }
 
-/// A count as it goes on the wire: shielded ones are at most 16 and take its low byte. One that does not fit is too
-/// many for `TRANSPARENT` or `SHAPES`, so the bytes fail to decode.
+/// A count as it goes on the wire: shielded ones are at most 16 and take its low byte. One that does not fit makes
+/// bytes that fail to decode.
 fn count(n: usize) -> u16 {
     u16::try_from(n).unwrap_or(u16::MAX)
 }
@@ -1059,7 +1285,13 @@ mod tests {
 
     fn tx() -> Tx {
         let to = keys::address(&[1; 32], 0);
-        let note = |value: u8| Note { value: value.into(), rho: [value; 64], memo: [0; note::MEMO], lock: None };
+        let note = |value: u8| Note {
+            value: value.into(),
+            thing: note::Thing::NONE,
+            rho: [value; 64],
+            memo: [0; note::MEMO],
+            lock: None,
+        };
         Tx {
             version: VERSION,
             anchor: [7; 64],
@@ -1076,6 +1308,8 @@ mod tests {
             bond: None,
             carried: vec![],
             calls: vec![],
+            full: None,
+            seals: vec![],
         }
     }
 
@@ -1083,29 +1317,30 @@ mod tests {
         TInput {
             tx: [5; 64],
             index: 1,
-            key: [0; T_KEY],
+            key: [1; T_KEY].into(),
             other: [0; T_ADDR],
-            signature: [0; T_SIGNATURE],
+            signature: [0; T_SIGNATURE].into(),
             locked: None,
             fallback: None,
             multi: None,
+            unsigned: None,
         }
     }
 
-    /// Spends one transparent output of 100 to two addresses, signed by its owner.
+    /// Spends one transparent output of 100,000 to two addresses, signed by its owner.
     fn payment() -> Tx {
         let keys = keys::transparent(&[1; 32], 0);
         let mut tx = Tx {
             nullifiers: vec![],
             outputs: vec![],
-            t_inputs: vec![TInput { key: *keys.ml_dsa.verification_key.as_ref(), ..input() }],
-            t_outputs: vec![TOutput { value: 60, t_addr: [6; T_ADDR] }, TOutput { value: 30, t_addr: [7; T_ADDR] }],
-            fee: 10,
+            t_inputs: vec![TInput { key: (*keys.ml_dsa.verification_key.as_ref()).into(), ..input() }],
+            t_outputs: [(60_000, 6), (30_000, 7)].map(|(value, n)| TOutput { value, t_addr: [n; T_ADDR] }).into(),
+            fee: 10_000,
             proof: vec![],
             ..tx()
         };
         tx.t_inputs[0].other = keys::t_other(&keys);
-        tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [2; 32]);
+        tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [2; 32]).into();
         tx
     }
 
@@ -1130,7 +1365,13 @@ mod tests {
     fn posted(mut tx: Tx, value: u64) -> Tx {
         let to = keys::address(&[1; 32], 0);
         let ret = |index: u8, tx: &Tx| {
-            let note = Note { value, rho: Bond::rho(tx, index).unwrap(), memo: [0; note::MEMO], lock: None };
+            let note = Note {
+                value,
+                thing: note::Thing::NONE,
+                rho: Bond::rho(tx, index).unwrap(),
+                memo: [0; note::MEMO],
+                lock: None,
+            };
             let (output, inner, inner2) = note::seal(&note, &to, [index; 32]);
             Minted { value, inner, inner2, output }
         };
@@ -1138,6 +1379,11 @@ mod tests {
         tx.bond = Some(Bond::post(claim(), &owner, returns));
         tx.own(&owner, [2; 32]);
         tx
+    }
+
+    #[test]
+    fn a_build_for_a_network_has_that_networks_name_and_block_0_alike() {
+        assert_eq!(cfg!(feature = "public-test-network"), chain::TARGET == 60);
     }
 
     #[test]
@@ -1217,6 +1463,55 @@ mod tests {
     }
 
     #[test]
+    fn a_wallet_reads_a_transaction_without_its_keys_and_signatures_and_its_id_is_the_same() {
+        let mut locked = payment();
+        locked.t_inputs.push(TInput { index: 2, ..input() });
+        locked.t_inputs[1].locked = Some(Locked { height: 9, other: [3; T_ADDR], secret: Ok([4; 32]) });
+        let members = vec![[1; T_ADDR], [2; T_ADDR]];
+        let multi = Tx {
+            t_inputs: vec![TInput { multi: Some(Multi { k: 2, members, signers: vec![] }), ..input() }],
+            ..payment()
+        };
+        for tx in [payment(), locked, multi] {
+            let read = Tx::decode_unsigned(&tx.unsigned()).unwrap();
+            assert!(read.id() == tx.id() && read.unsigned() == tx.unsigned(), "the root and the ID are read alike");
+            assert!(
+                read.t_inputs
+                    .iter()
+                    .zip(&tx.t_inputs)
+                    .all(|(a, b)| a.signer() == b.signer() && a.locked.is_some() == b.locked.is_some())
+            );
+            assert!(
+                Tx::decode(&tx.unsigned()).is_none() && Tx::decode_unsigned(&tx.encode()).is_none(),
+                "no form is read as the other"
+            );
+        }
+        // A coin spent by no signature, as a contract's, is its output alone, in either form.
+        let bare = Tx { t_inputs: vec![TInput { key: [0; T_KEY].into(), ..input() }], ..payment() };
+        assert!(bare.t_inputs[0].bare() && bare.t_inputs[0].len() == 69);
+        assert!(bare.t_inputs[0].key.0.is_none(), "a key of zeros put in is none");
+        let read = Tx::decode(&bare.encode()).unwrap();
+        assert!(
+            read.id() == bare.id()
+                && read.t_inputs[0].bare()
+                && bare.encode().len() + 7_267 == payment().encode().len()
+        );
+        assert!(Tx::decode_unsigned(&bare.unsigned()).is_some_and(|read| read.unsigned() == bare.unsigned()));
+        let mut long = bare.encode();
+        let at = long.len() - bare.t_outputs.len() * T_OUTPUT - 2 - 8 - 4 - 1;
+        long.splice(at.., [0].into_iter().chain([0; SIGNER]).chain(bare.encode()[at + 1..].iter().copied()));
+        assert!(Tx::decode(&long).is_none(), "and has no other");
+        // Nor does it take the room of what it leaves out.
+        assert!(read.t_inputs[0].key.0.is_none() && read.t_inputs[0].signature.0.is_none());
+        assert!(size_of::<TInput>() <= 8 * BARE);
+        let tx = payment();
+        assert_eq!((tx.encode().len(), tx.unsigned().len()), (7_577, 422));
+        let mut changed = payment();
+        changed.t_inputs[0].signature[9] ^= 1;
+        assert!(changed.id() == tx.id() && changed.unsigned() != tx.unsigned(), "a changed signature is seen");
+    }
+
+    #[test]
     fn bytes_round_trip() {
         let (tx, bytes) = (tx(), tx().encode());
         let back = Tx::decode(&bytes).unwrap();
@@ -1229,6 +1524,28 @@ mod tests {
         let without_proof = tx().encode().len() - 4 - 100;
         assert_eq!(without_proof, 2 + 64 + 8 + 32 + 4 + 1 + 2 * 64 + 1 + 2 * (128 + KEM + SEALED) + 1 + 2 + 2 + 8);
         assert_eq!(payment().encode().len(), 2 + 64 + 8 + 32 + 4 + 1 + 1 + 1 + 2 + 7_336 + 2 + 2 * 56 + 8 + 4);
+    }
+
+    /// Four notes and four carry the seals, which the ID covers; two and two, or a payment in the open, carry none.
+    #[test]
+    fn the_seals_of_a_private_contracts_notes_are_there_whenever_one_could_be_called() {
+        let mut four = tx();
+        let to = keys::address(&[1; 32], 0);
+        four.nullifiers = (1..=4).map(|i| [i; 64]).collect();
+        let note = |i| Note { value: 5, thing: note::Thing::NONE, rho: [i; 64], memo: [0; note::MEMO], lock: None };
+        four.outputs = (1..=4).map(|i| send(&note(i), &to, [i; 32])).collect();
+        assert!(Tx::decode(&four.encode()).is_none(), "none");
+        four.seals = vec![6; SEALS];
+        let back = Tx::decode(&four.encode()).unwrap();
+        assert!(back.seals == four.seals && back.id() == four.id());
+        assert_eq!(four.encode().len(), tx().encode().len() + 2 * (64 + 128 + KEM + SEALED) + 1_280);
+        let id = four.id();
+        four.seals[SEALS - 1] ^= 1;
+        assert_ne!(four.id(), id, "a relay cannot change them");
+        four.seals.pop();
+        assert!(Tx::decode(&four.encode()).is_none(), "one byte short");
+        assert!(Tx::decode(&Tx { seals: vec![6; SEALS], ..tx() }.encode()).is_none(), "beside two notes");
+        assert!(Tx::decode(&Tx { seals: vec![6; SEALS], ..payment() }.encode()).is_none(), "beside none");
     }
 
     #[test]
@@ -1245,7 +1562,8 @@ mod tests {
         let signed = |first: usize, then: &[usize]| {
             let mut tx = Tx::decode(&unsigned.encode()).unwrap();
             let input = &mut tx.t_inputs[0];
-            (input.key, input.other, input.signature) = second(first);
+            let (key, other, signature) = second(first);
+            (input.key, input.other, input.signature) = (key.into(), other, signature.into());
             input.fallback = Some(leave(&keys[first], &id));
             input.multi.as_mut().unwrap().signers =
                 then.iter().map(|&i| (Box::new(second(i)), Some(leave(&keys[i], &id)))).collect();
@@ -1253,12 +1571,12 @@ mod tests {
         };
         let spends = |tx: &Tx| {
             let tx = Tx::decode(&tx.encode()).unwrap();
-            tx.t_inputs[0].authorized(&address, &tx.id(), 0, MULTI_FROM)
+            tx.t_inputs[0].authorized(&address, &tx.id(), 0, 0)
         };
         let two = signed(0, &[2]);
         assert_eq!(two.id(), id, "who signs is not in the ID");
         assert!(spends(&two) && spends(&signed(1, &[2])) && spends(&signed(0, &[1])));
-        assert!(!two.t_inputs[0].authorized(&members[0], &id, 0, MULTI_FROM), "another address");
+        assert!(!two.t_inputs[0].authorized(&members[0], &id, 0, 0), "another address");
         assert!(!spends(&signed(2, &[0])), "out of the members' order");
         assert!(!spends(&signed(0, &[0])), "one member twice");
         assert!(!spends(&signed(0, &[])), "one of two");
@@ -1270,9 +1588,9 @@ mod tests {
         let mut one = signed(0, &[]);
         one.t_inputs[0].multi = Some(Multi { k: 1, members: vec![members[0]], signers: vec![] });
         let own = keys::t_multi(1, &members[..1]);
-        assert!(one.t_inputs[0].authorized(&own, &id, 0, MULTI_FROM));
+        assert!(one.t_inputs[0].authorized(&own, &id, 0, 0));
         one.t_inputs[0].fallback = None;
-        assert!(!one.t_inputs[0].authorized(&own, &id, 0, MULTI_FROM), "at every height");
+        assert!(!one.t_inputs[0].authorized(&own, &id, 0, 0), "at every height");
         let stranger = keys::transparent(&[2; 32], 0);
         let mut forged = signed(0, &[2]);
         *forged.t_inputs[0].multi.as_mut().unwrap().signers[0].0 = (
@@ -1290,8 +1608,45 @@ mod tests {
     }
 
     #[test]
+    fn a_call_to_a_full_contract_is_signed_and_paid_for() {
+        let calling = |to: To, most: u64| {
+            let (words, back) = (b"words".to_vec(), [1; T_ADDR]);
+            let names = full::Names::new();
+            let least = (0, vec![]);
+            let full =
+                Full { to, words, coins: 5_000, lays: DEPOSIT, gives: vec![], back, least, until: 9, most, names };
+            Tx { full: Some(full), ..payment() }
+        };
+        let (plain, to) = (payment(), [7; T_ADDR]);
+        let one = calling(To::At(to), 400_000);
+        let read = Tx::decode(&one.encode()).unwrap();
+        assert_eq!((&read.full, read.id(), read.contract()), (&one.full, one.id(), Some(to)));
+        assert_ne!(one.id(), calling(To::At(to), 400_001).id(), "all of it is in the ID");
+        assert_ne!(one.id(), plain.id());
+        assert_eq!(one.t_out(), plain.t_out() + 15_000, "what it is given leaves the open");
+        assert_eq!(one.transparent(), plain.transparent() + one.full.as_ref().unwrap().encode().len() + 1);
+        let steps = |most| calling(To::At(to), most).floor() / STEP;
+        assert_eq!([steps(0), steps(800_000), steps(800_001)], [plain.floor() / STEP, 2, 3], "its steps or its bytes");
+        // The address of a new one is of its program and the first coin spent.
+        let new = |byte: u8| calling(To::New(vec![byte; 10]), 1_000);
+        let mut other = new(1);
+        other.t_inputs[0].index += 1;
+        let at: BTreeSet<_> = [new(1), new(2), other].iter().map(|tx| tx.contract().unwrap()).collect();
+        assert_eq!((at.len(), new(1).contract()), (3, new(1).contract()));
+        // It stands alone.
+        let mut bonds = calling(To::At(to), 0);
+        bonds.bond = Some(Bond::Leave([1; 64]));
+        let mut calls = calling(To::At(to), 0);
+        calls.calls = vec![Called { code: vec![0], args: vec![] }];
+        let hidden = Tx { full: one.full.clone(), ..tx() };
+        assert!([bonds, calls, hidden].iter().all(|tx| Tx::decode(&tx.encode()).is_none()));
+        assert!([Tx { full: None, ..tx() }, one].iter().all(|tx| Tx::decode(&tx.encode()).is_some()));
+    }
+
+    #[test]
     fn what_outputs_carry_goes_over_the_wire_and_into_the_id() {
-        let (plain, token) = (payment(), Token { issuer: [6; T_ADDR], name: *b"points\0\0\0\0\0\0\0\0\0\0", marks: 0 });
+        let (plain, token) =
+            (payment(), Token { issuer: [6; T_ADDR], name: *b"points\0\0\0\0\0\0\0\0\0\0", marks: 0, places: 0 });
         let object = Asset::Object { issuer: [6; T_ADDR], marks: 0, data: vec![7; 257] };
         let carrying = |carried: Vec<(u16, Asset)>| {
             let mut tx = Tx { carried, ..payment() };
@@ -1301,8 +1656,10 @@ mod tests {
         let full = carrying(vec![(0, Asset::Token(token, 9)), (1, object.clone())]);
         let read = Tx::decode(&full.encode()).unwrap();
         assert_eq!((&read.carried, read.id()), (&full.carried, full.id()));
+        let second = carrying(vec![(1, object.clone())]);
+        assert_eq!([0, 1, 2].map(|at| second.carried_by(at)), [None, Some(&object), None]);
         assert_ne!(full.id(), carrying(vec![(0, Asset::Token(token, 8)), (1, object.clone())]).id(), "the ID holds it");
-        assert_eq!(full.transparent(), plain.transparent() + 3 + 2 * 2 + 74 + 309, "and its bytes are paid for");
+        assert_eq!(full.transparent(), plain.transparent() + 3 + 2 * 2 + 75 + 309, "and its bytes are paid for");
         assert_eq!(Tx::decode(&plain.encode()).unwrap().carried, vec![], "a payment that carries nothing is as it was");
         // The contracts it calls cross with it and are no part of its ID, as a signature is none.
         let calling = |calls: Vec<Called>| Tx { calls, ..carrying(vec![(0, Asset::Token(token, 9))]) };
@@ -1342,30 +1699,77 @@ mod tests {
             (vec![(1, Asset::Object { issuer: [6; T_ADDR], marks: 0, data: vec![7; asset::DATA + 1] })], "too long"),
             (vec![(0, Asset::Token(Token { marks: FREEZABLE, ..token }, 9))], "freezable, yet not public only"),
             (vec![(0, Asset::Token(Token { marks: 4, ..token }, 9))], "a mark there is not"),
+            (vec![(0, Asset::Token(Token { places: PLACES + 1, ..token }, 9))], "more places than a token shows"),
             (vec![(1, Asset::Object { issuer: [6; T_ADDR], marks: FREEZABLE, data: vec![7] })], "no object is frozen"),
         ] {
             assert!(Tx::decode(&carrying(carried).encode()).is_none(), "{why}");
         }
         let marked = carrying(vec![
-            (0, Asset::Token(Token { marks: PUBLIC_ONLY | FREEZABLE, ..token }, 9)),
+            (0, Asset::Token(Token { marks: PUBLIC_ONLY | FREEZABLE, places: PLACES, ..token }, 9)),
             (1, Asset::Object { issuer: [6; T_ADDR], marks: PUBLIC_ONLY, data: vec![7] }),
         ]);
-        assert_eq!(Tx::decode(&marked.encode()).unwrap().carried, marked.carried, "the marks are carried");
+        assert_eq!(Tx::decode(&marked.encode()).unwrap().carried, marked.carried, "the marks and places are carried");
         let plain =
             vec![(0, Asset::Token(token, 9)), (1, Asset::Object { issuer: [6; T_ADDR], marks: 0, data: vec![7] })];
         assert_ne!(marked.id(), carrying(plain).id(), "and are in the ID");
-        let mut shielded = Tx { carried: vec![(0, Asset::Token(token, 9))], ..tx() };
-        shielded.t_outputs = vec![TOutput { value: asset::DEPOSIT, t_addr: [6; T_ADDR] }];
-        assert!(Tx::decode(&shielded.encode()).is_none(), "nothing shielded carries anything");
-        shielded.carried = vec![];
-        assert!(Tx::decode(&shielded.encode()).is_some());
+    }
+
+    #[test]
+    fn one_thing_without_a_mark_goes_into_the_shielded_pool_or_comes_out_and_the_transaction_says_which() {
+        let token = |name| Token { issuer: [6; T_ADDR], name: [name; 16], marks: 0, places: 2 };
+        let (nine, other) = (Asset::Token(token(1), 9), Asset::Token(token(2), 9));
+        let id = Asset::Token(token(1), 1).id();
+        let crosses = |carried: Vec<(u16, Asset)>| {
+            let t_outputs = [6, 7].map(|to| TOutput { value: 5 * asset::DEPOSIT, t_addr: [to; T_ADDR] }).into();
+            let read = Tx::decode(&Tx { t_outputs, carried, ..tx() }.encode())?;
+            assert_eq!(read.floor() > STEP, read.crosses()?.enters > 0, "its deposit is the least fee of what goes in");
+            read.crosses().map(|crosses| (crosses.asset, crosses.enters, crosses.leaves))
+        };
+        assert_eq!(crosses(vec![]), Some(([0; 64], 0, 0)));
+        assert_eq!(crosses(vec![(2, nine.clone())]), Some((id, 9, 0)), "in, at the place after the last output");
+        assert_eq!(crosses(vec![(0, nine.clone()), (2, nine.clone())]), Some((id, 9, 0)), "the rest stays in the open");
+        assert_eq!(crosses(vec![(1, nine.clone())]), Some((id, 0, 9)), "out");
+        assert_eq!(crosses(vec![(0, nine.clone()), (1, nine.clone())]), Some((id, 0, 18)), "out, to two");
+        let object = |marks| Asset::Object { issuer: [6; T_ADDR], marks, data: vec![7; 300] };
+        assert_eq!(crosses(vec![(2, object(0))]), Some((object(0).id(), 1, 0)), "there is one of an object");
+        let most = Asset::Token(token(1), u64::MAX);
+        for (carried, why) in [
+            (vec![(3, nine.clone())], "no such place"),
+            (vec![(0, other.clone()), (2, nine.clone())], "two things"),
+            (vec![(0, other), (1, nine.clone())], "two things out"),
+            (vec![(0, nine), (1, most)], "more than a note can hold"),
+            (vec![(2, object(PUBLIC_ONLY))], "public only"),
+            (vec![(1, Asset::Token(Token { marks: PUBLIC_ONLY | FREEZABLE, ..token(1) }, 9))], "freezable"),
+        ] {
+            assert!(crosses(carried).is_none(), "{why}");
+        }
+    }
+
+    /// The first halves of `TupleHash256` (pycryptodome) and of BLAKE2b-512 (Python's hashlib) over the kind, the
+    /// issuer, the name, the marks and the places.
+    #[test]
+    fn what_a_thing_is_rests_on_both_hashes_and_not_on_its_amount() {
+        let mut name = [0; 16];
+        name[..6].copy_from_slice(b"points");
+        let token = Token { issuer: [6; T_ADDR], name, marks: 0, places: 2 };
+        let id = Asset::Token(token, 9).id();
+        assert_eq!(id[..8], [0xf3, 0x36, 0xbb, 0xe6, 0xda, 0x05, 0x36, 0xf2]);
+        assert_eq!(id[32..40], [0x33, 0x33, 0xcb, 0xab, 0xc9, 0xce, 0x41, 0x8e]);
+        assert_eq!(id, Asset::Token(token, 10).id());
+        // An object with a token's bytes is another thing: the kind is hashed too.
+        let object = |data: &[u8]| Asset::Object { issuer: [6; T_ADDR], marks: 0, data: data.to_vec() }.id();
+        let ids = [id, object(b""), object(b"a"), object(b"b"), Asset::Token(Token { places: 3, ..token }, 9).id()];
+        for (i, one) in ids.iter().enumerate() {
+            let differ = |of: std::ops::Range<usize>| ids[..i].iter().all(|other| other[of.clone()] != one[of.clone()]);
+            assert!(differ(0..32) && differ(32..64), "in each half");
+        }
     }
 
     #[test]
     fn an_issuer_s_leave_is_needed_for_what_changes() {
         let (ours, theirs) = (
-            Token { issuer: [1; T_ADDR], name: [0; 16], marks: 0 },
-            Token { issuer: [2; T_ADDR], name: [0; 16], marks: 0 },
+            Token { issuer: [1; T_ADDR], name: [0; 16], marks: 0, places: 0 },
+            Token { issuer: [2; T_ADDR], name: [0; 16], marks: 0, places: 0 },
         );
         let thing = |issuer, data: &[u8]| Asset::Object { issuer: [issuer; T_ADDR], marks: 0, data: data.to_vec() };
         let held = [Asset::Token(ours, 7), Asset::Token(theirs, 5), thing(3, b"a"), thing(3, b"a")];
@@ -1398,7 +1802,7 @@ mod tests {
         let (tx, keys) = (payment(), keys::transparent(&[1; 32], 0));
         let back = Tx::decode(&tx.encode()).unwrap();
         assert_eq!((back.id(), back.encode()), (tx.id(), tx.encode()));
-        assert_eq!((back.t_out(), back.transparent(), back.shielded()), (90, 7_336 + 2 * 56, false));
+        assert_eq!((back.t_out(), back.transparent(), back.shielded()), (90_000, 7_336 + 2 * 56, false));
         let t_addr = keys::t_address(&keys);
         assert!(back.t_inputs[0].authorized(&t_addr, &tx.id(), 0, 0));
         assert!(!back.t_inputs[0].authorized(&[0; T_ADDR], &tx.id(), 0, 0), "another address");
@@ -1414,7 +1818,7 @@ mod tests {
         assert!(!back.t_inputs[0].authorized(&t_addr, &[0; 64], 0, 0), "another transaction");
 
         let mut resigned = payment();
-        resigned.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [6; 32]);
+        resigned.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [6; 32]).into();
         assert_eq!(resigned.id(), tx.id(), "a fresh signature leaves the ID alone");
         let mut redirected = payment();
         redirected.t_outputs[0].t_addr = [0; T_ADDR];
@@ -1444,7 +1848,7 @@ mod tests {
         let steps = |outputs, open| fee_floor(outputs, open) / STEP;
         assert_eq!([steps(0, 0), steps(2, 0), steps(4, 0), steps(16, 0)], [1, 1, 2, 8]);
         assert_eq!([steps(0, STEP_BYTES), steps(0, STEP_BYTES + 1), steps(16, STEP_BYTES + 1)], [1, 2, 8]);
-        assert_eq!(steps(0, TRANSPARENT), 500, "a block's whole public room");
+        assert_eq!(steps(0, TRANSPARENT), 1_500, "a block's whole public room");
         let mut tx = payment();
         assert_eq!((tx.transparent(), tx.floor()), (open_bytes(1, 1, 2, 0), STEP));
         tx.t_inputs[0].fallback = Some(leave(&keys::transparent(&[1; 32], 0), &tx.id()));
@@ -1456,10 +1860,10 @@ mod tests {
         let keys = keys::transparent(&[1; 32], 0);
         let mut tx = payment();
         tx.t_inputs.push(TInput { index: 2, ..input() });
-        (tx.t_inputs[1].key, tx.t_inputs[1].other) = (tx.t_inputs[0].key, tx.t_inputs[0].other);
+        (tx.t_inputs[1].key, tx.t_inputs[1].other) = (tx.t_inputs[0].key.clone(), tx.t_inputs[0].other);
         let (t_addr, id) = (keys::t_address(&keys), tx.id());
-        tx.t_inputs[0].signature = keys::t_sign(&keys, &id, [2; 32]);
-        tx.t_inputs[1].signature = tx.t_inputs[0].signature;
+        tx.t_inputs[0].signature = keys::t_sign(&keys, &id, [2; 32]).into();
+        tx.t_inputs[1].signature = tx.t_inputs[0].signature.clone();
         tx.t_inputs[0].fallback = Some(leave(&keys, &id));
         let ok = |tx: &Tx| {
             (0..2).all(|i| tx.t_inputs[i].authorized_after(&tx.t_inputs[..i], &t_addr, &id, 0, BOTH_FROM, true))
@@ -1494,11 +1898,11 @@ mod tests {
             // Whose turn it is goes by the block's height alone: the claim below the lock's, the refund from it.
             let keys = keys::transparent(&[1; 32], 0);
             let mut signed = payment();
-            signed.t_inputs[0].key = *keys.ml_dsa.verification_key.as_ref();
+            signed.t_inputs[0].key = (*keys.ml_dsa.verification_key.as_ref()).into();
             signed.t_inputs[0].other = keys::t_other(&keys);
             signed.t_inputs[0].locked = Some(Locked { height: 9, other: [3; T_ADDR], secret });
             signed.not_before = if secret.is_ok() { 0 } else { 9 };
-            signed.t_inputs[0].signature = keys::t_sign(&keys, &signed.id(), [2; 32]);
+            signed.t_inputs[0].signature = keys::t_sign(&keys, &signed.id(), [2; 32]).into();
             let own = keys::t_address(&keys);
             let at = match secret {
                 Ok(secret) => keys::t_locked(&own, &[3; T_ADDR], 9, &note::locked_by(LockHash::Sha256, &secret)),
@@ -1525,6 +1929,8 @@ mod tests {
         assert!(spoiled(|tx| tx.t_inputs.clear()), "nothing spent");
         assert!(spoiled(|tx| tx.t_inputs.push(payment().t_inputs.remove(0))), "the same output twice");
         assert!(spoiled(|tx| tx.t_outputs[0].value = u64::MAX), "a total that overflows");
+        assert!(!spoiled(|tx| tx.t_outputs[1].value = LEAST), "the least an output holds");
+        assert!(spoiled(|tx| tx.t_outputs[1].value = LEAST - 1) && spoiled(|tx| tx.t_outputs[1].value = 0));
         let inputs = |n: u32| move |tx: &mut Tx| tx.t_inputs = (0..n).map(|i| TInput { index: i, ..input() }).collect();
         let mut none = payment();
         inputs(0)(&mut none);
@@ -1541,6 +1947,17 @@ mod tests {
         assert!(Tx::decode(&mixed.encode()).is_some(), "unshielding");
         mixed.proof.clear();
         assert!(Tx::decode(&mixed.encode()).is_none(), "notes without a proof");
+    }
+
+    #[test]
+    fn the_id_is_of_this_chain() {
+        // A transaction with nothing in it: the network's name, block 0's ID, then its few numbers.
+        let bare = Tx { nullifiers: vec![], outputs: vec![], ..tx() };
+        let (version, pool, none) = (bare.version.to_le_bytes(), bare.pool.to_le_bytes(), [0; 8]);
+        let (not_before, fee) = (bare.not_before.to_le_bytes(), bare.fee.to_le_bytes());
+        let numbers: [&[u8]; 6] = [&not_before, &bare.reveal, &none, &pool, &none[..2], &fee];
+        let parts = [&[NETWORK, &chain::GENESIS_ID, &version, &bare.anchor][..], &numbers].concat();
+        assert_eq!(bare.id(), hash(Tag::Tx, &parts));
     }
 
     #[test]

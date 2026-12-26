@@ -2,7 +2,7 @@
 //! pin and a relay is registered by, from the identity in the directory (made the first time), for scripts to
 //! read; the start-up lines are for people and may change. `node --word <directory> <owner address>` prints the relay's
 //! word that the owner at that public address may hold its bond, which `wallet relay-bond` posts it with. Otherwise
-//! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place>] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
+//! `node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place>] [--rpc <place>] [--machine <socket>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]...`.
 //!
 //! It keeps the chain in the directory, takes connections at the address and connects to each peer named, again
 //! whenever that link ends. With `--mine` it mines too, paying the address whose text is in the file (`wallet address`
@@ -20,13 +20,17 @@
 //! place, its address on the internet: once a bond for its name is on the chain, posted from its owner's own wallet
 //! (`wallet relay-bond`), it says so to the network every ten minutes and links to every other relay, and
 //! wallets send payments by it. A shielded transaction is taken if its
-//! spend proof checks (`proof::checks`): the whole spend, its signature included.
+//! spend proof checks (`proof::checks`): the whole spend, its signature included. With `--machine` the programs of full
+//! contracts run behind that Unix socket, in what the system starts there as `node machine` under a user of its own.
 
-use node::Node;
+use node::{Machine, Node};
 use std::fs;
 use std::io::{self, ErrorKind, IsTerminal, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+#[cfg(unix)]
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
@@ -42,10 +46,8 @@ fn relaying(rest: &mut Vec<String>) -> io::Result<Option<Relay>> {
     Ok(Some(place.parse().map_err(|_| ErrorKind::InvalidInput)?))
 }
 
-/// A listener at the place after `flag`, if `rest` starts with it. `P2Pool` and an exchange run beside the node:
-/// `P2Pool`'s calls carry no key, so they are taken from this computer alone (from anywhere else, sixteen made-up
-/// jobs would push out the true one, and a made-up seed would cost a RandomX machine under the chain's lock),
-/// and an exchange's cookie is a file on this computer.
+/// A listener at the place after `flag`, if `rest` starts with it. An exchange runs beside the node: its cookie is a
+/// file on this computer.
 fn local(rest: &mut Vec<String>, flag: &str) -> io::Result<Option<TcpListener>> {
     let listener = valued(rest, flag).map(TcpListener::bind).transpose()?;
     if listener.as_ref().map(TcpListener::local_addr).transpose()?.is_some_and(|at| !at.ip().is_loopback()) {
@@ -55,10 +57,54 @@ fn local(rest: &mut Vec<String>, flag: &str) -> io::Result<Option<TcpListener>> 
     Ok(listener)
 }
 
+/// What runs the programs of full contracts: what answers at the socket given, which the system runs under a user of its own,
+/// or this program once more, apart from the node's keys, links and files.
+fn machine(socket: Option<String>) -> io::Result<Machine> {
+    if let Some(socket) = socket {
+        return reached(socket);
+    }
+    // On Linux the one that runs, though an update has put another in its place.
+    let this = if cfg!(target_os = "linux") { PathBuf::from("/proc/self/exe") } else { std::env::current_exe()? };
+    let mut machine = Command::new(this);
+    machine.arg("machine").env_clear();
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut machine, 0x0800_0000); // no window of its own
+    Ok(Machine::apart(machine))
+}
+
+/// Reaches it at once, so that a node with nobody there says so when it starts and not at the first call.
+#[cfg(unix)]
+fn reached(socket: String) -> io::Result<Machine> {
+    let connects = move || UnixStream::connect(&socket).and_then(|to| Ok((to.try_clone()?, to)));
+    connects().map_err(|why| io::Error::new(why.kind(), format!("--machine: nobody answers there: {why}")))?;
+    Ok(Machine::reached(connects))
+}
+
+#[cfg(not(unix))]
+fn reached(_: String) -> io::Result<Machine> {
+    Err(io::Error::new(ErrorKind::Unsupported, "--machine is for a system with Unix sockets"))
+}
+
 /// The value after `flag` at the front of `rest`, both taken off. A flag with nothing after it is left, to be
 /// refused as out of place.
 fn valued(rest: &mut Vec<String>, flag: &str) -> Option<String> {
     (rest.len() > 1 && rest[0] == flag).then(|| rest.drain(..2).nth(1)).flatten()
+}
+
+/// The seconds `--clock <seconds>` sets this node's clock off by, if `rest` starts with it, at most ten minutes: a
+/// notice dated further ahead is taken by no node. Said in the log, so no relay is left with it after its trial.
+#[cfg(feature = "public-test-network")]
+fn clock(rest: &mut Vec<String>) -> io::Result<i64> {
+    let Some(seconds) = valued(rest, "--clock") else { return Ok(0) };
+    let seconds = seconds.parse::<i64>().ok().filter(|seconds| (-600..=600).contains(seconds)).ok_or_else(|| {
+        io::Error::new(ErrorKind::InvalidInput, "--clock takes seconds, from -600 to 600: below 0 is behind")
+    })?;
+    let way = if seconds < 0 { "BEHIND" } else { "AHEAD" };
+    say(
+        "clock",
+        &format!("SET {} SECONDS {way}, for a trial: without --clock the node keeps the right time", seconds.abs()),
+    );
+    Ok(seconds)
 }
 
 /// Where the node takes connections: `at`, or for an unlisted node the same port on this computer alone, so no
@@ -100,6 +146,8 @@ fn called() -> io::Result<Option<(String, String, Vec<String>)>> {
     match (std::env::args().nth(1).as_deref(), std::env::args().nth(2)) {
         (Some("--help" | "-h" | "help"), _) => writeln!(io::stdout(), "{HELP}")?,
         (Some("--version"), _) => version()?,
+        // What a node starts of itself ([`machine`]): it runs contracts and does nothing else.
+        (Some("machine"), None) => calls::apart::serves(io::stdin().lock(), io::stdout().lock())?,
         (Some("--word"), Some(dir)) => {
             let owner = std::env::args().nth(3).unwrap_or_default();
             let word = node::word(Path::new(&dir), &owner)?;
@@ -107,11 +155,12 @@ fn called() -> io::Result<Option<(String, String, Vec<String>)>> {
                 word.ok_or_else(|| io::Error::other("the owner is a public address, from wallet relay-owners"))?;
             writeln!(io::stdout(), "{word}")?;
         }
+        (Some("votes-new"), Some(dir)) => node::votes_new(Path::new(&dir))?,
         (Some("--name"), Some(dir)) => writeln!(io::stdout(), "{}", node::name(Path::new(&dir))?)?,
         _ => {
             let (Some(dir), Some(at)) = (args.next(), args.next()) else {
                 eprintln!(
-                    "usage: node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place>] [--p2pool <place>] [--rpc <place>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]..."
+                    "usage: node <directory> <address to listen on> [--tor <proxy>] [--unlisted] [--until-input-ends] [--relay <place>] [--rpc <place>] [--machine <socket>] [--archive] [--merge [--mergers <address>,...]] [--mine <file> [--threads <number>] [--fast]] [peer]..."
                 );
                 eprintln!("node --help says what each does.");
                 return Err(ErrorKind::InvalidInput.into());
@@ -136,8 +185,8 @@ Settings, in this order:
   --until-input-ends        save the chain and stop when standard input closes: for a program that runs the node
   --relay <place>           be a relay at that public address, once a bond for its name is on the chain
                             (wallet relay-bond, from your own wallet)
-  --p2pool <place>          answer P2Pool's merge-mining calls there, paying --mine's address when P2Pool names none
   --rpc <place>             the exchange interface
+  --machine <socket>        have contracts run behind that Unix socket, under a user of their own (Linux)
   --archive                 keep every block
   --merge                   merge the waiting payments' proofs, once blocks may carry a merge (not yet);
                             --mergers <address>,... has other machines do it
@@ -148,6 +197,8 @@ Other forms:
   node --word <folder> <owner address>
                             print this relay's word that its bond may be held at that address, one of
                             wallet relay-owners: wallet relay-bond takes it from a file
+  node votes-new <folder>   say, once and with the node stopped, that the relay in that folder never voted on a
+                            block: for one made before relays voted. A relay that signs twice loses part of its bond
   node --version            print the build and the protocol
 Ctrl+C stops it, or closing its input with --until-input-ends. docs/running.md says more.
 example: node chain 0.0.0.0:18444 --unlisted --mine my.addr 5.180.151.214:18445";
@@ -162,8 +213,13 @@ fn main() -> io::Result<()> {
     // Tor's proxy, if every link is to go by it.
     let tor = valued(&mut rest, "--tor");
     let relay = relaying(&mut rest)?;
-    // Where P2Pool asks for blocks to merge-mine with Monero, and where an exchange asks under Bitcoin's names.
-    let (p2pool, rpc) = (local(&mut rest, "--p2pool")?, local(&mut rest, "--rpc")?);
+    // Where an exchange asks under Bitcoin's names.
+    let rpc = local(&mut rest, "--rpc")?;
+    let socket = valued(&mut rest, "--machine");
+    let contracts = socket.as_ref().map_or("in a process the node starts".into(), |at| format!("behind {at}"));
+    let machine = machine(socket)?;
+    #[cfg(feature = "public-test-network")]
+    let clock = clock(&mut rest)?;
     let mut flag = |flag: &str| rest.first().is_some_and(|first| first == flag).then(|| rest.remove(0)).is_some();
     let (archive, merging) = (flag("--archive"), flag("--merge") && merging_on());
     // The machines that merge for this one, if any: each does one job at a time.
@@ -175,15 +231,17 @@ fn main() -> io::Result<()> {
         eprintln!("{flag} is out of place: the flags come in the order the usage line gives them");
         return Err(ErrorKind::InvalidInput.into());
     }
-    let mined_to = file.map(fs::read_to_string).transpose()?.map(|text| text.trim().to_string());
-    let miner = mined_to.as_deref().map(|to| node::miner(to).ok_or(ErrorKind::InvalidInput)).transpose()?;
+    let mined_to = file.map(fs::read_to_string).transpose()?;
+    let miner = mined_to.map(|to| node::miner(to.trim()).ok_or(ErrorKind::InvalidInput)).transpose()?;
     let checkers = if miner.is_some() { threads.max(1) } else { 1 }; // as many as mine, to check a peer's headers
     let work = randomx::work_on(checkers);
-    let node = Node::open(Path::new(&dir), archive, &work, proof::proves)?
+    let node = Node::open(Path::new(&dir), archive, machine, &work, proof::proves)?
         .checking(checkers)
         .through(tor.clone())
         .unlisted(unlisted)
         .relaying(relay);
+    #[cfg(feature = "public-test-network")]
+    let node = node.clocked(clock);
     let (free, freed, me) = (Mutex::new(mergers.clone()), Condvar::new(), node::identity(Path::new(&dir))?);
     let ask = |job: &[u8]| ask(&free, &freed, &me, job);
     let merge = |paid: &[tx::Paid<'_>]| {
@@ -202,7 +260,8 @@ fn main() -> io::Result<()> {
     }
     about("LISTENING", &heard_at(listener.local_addr()?, tor.as_deref(), unlisted));
     about("NODE ID", &node.name());
-    linked(relay, [p2pool.as_ref(), rpc.as_ref()], peers)?;
+    about("CONTRACTS", &contracts);
+    linked(relay, rpc.as_ref(), peers)?;
     if let Some(miner) = &miner {
         let mode = if fast { ", fast mode, 2 GB shared" } else { "" };
         about("MINING", &format!("{threads} {}{mode}", if threads == 1 { "thread" } else { "threads" }));
@@ -223,11 +282,6 @@ fn main() -> io::Result<()> {
         for peer in peers {
             let node = &node;
             scope.spawn(move || stay(node, peer));
-        }
-        if let Some(p2pool) = &p2pool {
-            let node = &node;
-            let own = mined_to.as_deref();
-            scope.spawn(move || say("p2pool", &node::p2pool::serve(node, p2pool, own).to_string()));
         }
         if let Some(rpc) = &rpc {
             let (node, dir) = (&node, Path::new(&dir));
@@ -452,13 +506,10 @@ fn logo(under: &str) {
 const TRIES: u64 = 100;
 
 /// One line of what the node is, as it starts: a name in a column and what goes with it.
-/// The start-up lines on where the node links: as a relay, for `P2Pool` and an exchange, to the peers named.
-fn linked(relay: Option<Relay>, [p2pool, rpc]: [Option<&TcpListener>; 2], peers: &[String]) -> io::Result<()> {
+/// The start-up lines on where the node links: as a relay, for an exchange, to the peers named.
+fn linked(relay: Option<Relay>, rpc: Option<&TcpListener>, peers: &[String]) -> io::Result<()> {
     if let Some(place) = relay {
         about("RELAY", &place.to_string());
-    }
-    if let Some(p2pool) = p2pool {
-        about("P2POOL", &format!("http://{}", p2pool.local_addr()?));
     }
     if let Some(rpc) = rpc {
         about("RPC", &format!("http://{}, Bitcoin's calls, the cookie in .cookie", rpc.local_addr()?));
@@ -563,7 +614,7 @@ fn report(
 }
 
 /// Says a relay's report when it makes a new one: the stretch, the relays it checked and how many answered, and
-/// its own count of the period as the chain has it (`coinbase::checks`).
+/// its own count of the period as the chain has it (`coinbase::checks`). And how the tries of each check ended.
 fn checked(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     last: &mut u64,
@@ -573,9 +624,13 @@ fn checked(
         let count = format!("this relay's count of the period {done} of {due}");
         say("relay", &format!("checked {checked} in stretch {stretch}, {answered} answered; {count}"));
     }
+    if let Some(ended) = node.ended() {
+        say("relay", &ended);
+    }
 }
 
 /// Says once a minute what the node dropped since, the links it was for holding all they may: nothing if none was.
+/// And, from a relay's first vote on a block, the highest block it voted for and the newest final block it knows.
 fn dropped(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     last: &mut Instant,
@@ -584,6 +639,9 @@ fn dropped(
         return;
     }
     *last = Instant::now();
+    if let Some((voted, last)) = node.votes() {
+        say("votes", &format!("voted {voted}, final {last}"));
+    }
     let dropped = node.dropped();
     if !dropped.is_empty() {
         let kinds = dropped.iter().map(|(word, (count, size))| format!("{word} {count} ({} kB)", size.div_ceil(1_000)));
@@ -629,6 +687,8 @@ fn version() -> io::Result<()> {
         bond: None,
         carried: vec![],
         calls: vec![],
+        full: None,
+        seals: vec![],
     };
     let refused = !proof::proves(Proved::Tx(&unproven, 0));
     println!("node of {network}, protocol {}, commit {commit}", peer::PROTOCOL);
@@ -797,17 +857,26 @@ mod tests {
         assert_eq!(rest, ["--tor"], "left, to be refused as out of place");
     }
 
+    #[cfg(feature = "public-test-network")]
+    #[test]
+    fn a_clock_is_set_off_by_ten_minutes_at_most_and_either_way() {
+        let set = |seconds: &str| clock(&mut vec!["--clock".into(), seconds.into()]).ok();
+        assert_eq!([set("-180"), set("600"), set("-600")], [Some(-180), Some(600), Some(-600)]);
+        assert_eq!([set("601"), set("-601"), set("3m")], [None; 3]);
+        assert_eq!(clock(&mut vec!["--archive".into()]).unwrap(), 0);
+    }
+
     #[test]
     fn a_block_is_mined_under_randomx() {
         let dir = std::env::temp_dir().join(format!("coin-node-{}-randomx", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
-        let node = Node::open(&dir, false, randomx::work(), |_| false).unwrap();
+        let node = Node::open(&dir, false, Machine::here(), randomx::work(), |_| false).unwrap();
         let mined =
             node.mine(&coinbase::Miner::Shielded(Box::new(keys::address(&[9; 32], 0))), 100, randomx::work()).unwrap();
         assert!(mined, "the first block after block 0 is mined at difficulty 1");
         assert_eq!(node.height(), 2);
         drop(node);
-        let again = Node::open(&dir, false, |_: &[u8; 32], _: &[u8]| [0xff; 32], |_| false).unwrap();
+        let again = Node::open(&dir, false, Machine::here(), |_: &[u8; 32], _: &[u8]| [0xff; 32], |_| false).unwrap();
         assert_eq!(again.height(), 2, "and it is read back from the disk");
     }
 }

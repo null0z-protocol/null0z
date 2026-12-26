@@ -15,6 +15,7 @@ public-test-network = ["chain/public-test-network", "money/public-test-network",
 
 [dependencies]
 getrandom = "=0.4.3" # the operating system's randomness, for the link's key exchange
+calls = { version = "0.1.0", path = "../calls" }
 chain = { version = "0.1.0", path = "../chain" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }

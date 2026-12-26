@@ -69,20 +69,14 @@ impl Onion {
     }
 
     /// Opens this node's layer of `packet` (`route::Keys::peel`) under either key, once.
-    pub(crate) fn peel(
-        &mut self,
-        packet: &[u8],
-        kind: route::Kind,
-        randomness: &[u8; 32],
-    ) -> Option<(route::Peeled, route::Back, u16)> {
+    pub(crate) fn peel(&mut self, packet: &[u8], kind: route::Kind) -> Option<(route::Peeled, route::Back, u16)> {
         let first = *packet.first_chunk::<32>()?;
         let mut keys: Vec<&mut Key> = std::iter::once(&mut self.now).chain(&mut self.before).collect();
         if keys.iter().any(|key| key.known.contains(&first)) {
             return None;
         }
         // Remembered only once it opens, so junk pushes nothing out.
-        let (at, peeled) =
-            (0..).zip(&keys).find_map(|(at, key)| Some((at, key.opens.peel(packet, kind, randomness)?)))?;
+        let (at, peeled) = (0..).zip(&keys).find_map(|(at, key)| Some((at, key.opens.peel(packet, kind)?)))?;
         keys[at].opened(first).then_some(peeled)
     }
 }
@@ -105,7 +99,7 @@ mod tests {
         let start = Instant::now();
         let (mut onion, hour) = (Onion::new(key(1), start), Duration::from_hours(1));
         let packets: Vec<_> = (1..5).map(|n| packet(&onion, n)).collect();
-        let opens = |onion: &mut Onion, n: usize| onion.peel(&packets[n], Packet, &[9; 32]).is_some();
+        let opens = |onion: &mut Onion, n: usize| onion.peel(&packets[n], Packet).is_some();
         assert!(opens(&mut onion, 0) && !opens(&mut onion, 0), "once, however much later");
         assert!(!onion.old(start + 23 * hour) && onion.old(start + 24 * hour));
         let day = start + 24 * hour;
@@ -115,8 +109,8 @@ mod tests {
         assert!(!opens(&mut onion, 0) && !opens(&mut onion, 1), "remembered with its key");
         assert!(!onion.old(day + 2 * hour) && !opens(&mut onion, 2), "the key is gone");
         let new = packet(&onion, 5);
-        assert!(onion.peel(&new, Packet, &[9; 32]).is_some());
-        assert!(onion.peel(&[0; 8], Packet, &[9; 32]).is_none());
+        assert!(onion.peel(&new, Packet).is_some());
+        assert!(onion.peel(&[0; 8], Packet).is_none());
     }
 
     #[test]
@@ -124,7 +118,7 @@ mod tests {
         let start = Instant::now();
         let mut onion = Onion::new(key(1), start);
         let recorded = packet(&onion, 1);
-        assert!(onion.peel(&recorded, Packet, &[9; 32]).is_some());
+        assert!(onion.peel(&recorded, Packet).is_some());
         let first = |n: usize| {
             let mut first = [0xff; 32];
             first[..8].copy_from_slice(&n.to_le_bytes());
@@ -132,12 +126,12 @@ mod tests {
         };
         assert!((1..OPENED).all(|n| onion.now.opened(first(n))) && onion.now.full());
         let later = start + Duration::from_hours(1);
-        assert!(onion.peel(&recorded, Packet, &[9; 32]).is_none(), "the recorded packet is still refused");
-        assert!(onion.peel(&packet(&onion, 2), Packet, &[9; 32]).is_none(), "and a new one under the full key");
+        assert!(onion.peel(&recorded, Packet).is_none(), "the recorded packet is still refused");
+        assert!(onion.peel(&packet(&onion, 2), Packet).is_none(), "and a new one under the full key");
         assert!(onion.old(later), "a turn is due");
         onion.turn(key(2), later);
         assert!(!onion.old(later) && onion.before.is_none(), "the full key is let go at once");
-        assert!(onion.peel(&recorded, Packet, &[9; 32]).is_none(), "nothing opens it any more");
-        assert!(onion.peel(&packet(&onion, 3), Packet, &[9; 32]).is_some());
+        assert!(onion.peel(&recorded, Packet).is_none(), "nothing opens it any more");
+        assert!(onion.peel(&packet(&onion, 3), Packet).is_some());
     }
 }

@@ -6,7 +6,7 @@
 //!
 //! Unlocked, it keeps what reading takes (the store's key, the view keys, `nk`), which shows the balance and the
 //! history and cannot spend. Each payment takes the passphrase again: the spend keys are made for it and wiped
-//! after. After `IDLE` with no request but reads (`balance`, `activity`, `addresses`; `touch` counts) it wipes what it keeps and
+//! after. After `IDLE` with no request but reads (`balance`, `activity`, `addresses`, `items`; `touch` counts) it wipes what it keeps and
 //! says `{"event":"locked"}`. The words are made or taken once, sealed under the passphrase in the file `words`
 //! beside the store, and only `new` gives them out.
 //!
@@ -26,8 +26,8 @@
 //!   "drawn","made","owed"},"pay_at"}`: the relay of that name (64 hex digits) as the chain read so far has it.
 //!   `in_force` the period's bond; `bond` what the relay's bond holds and `until` the block its term ends at (`null`
 //!   with none); `leaving` whether it is then returned and not renewed; `own` whether it is this wallet's; `checks` its
-//!   count this period: checks of it passed, reported and drawn, and reports it made and owed; `pay_at` the block the
-//!   period's pay comes at.
+//!   count this period: checks of it passed and reported, the stretches it was drawn in (`drawn`), and reports it made
+//!   and owed; `pay_at` the block the period's pay comes at.
 //! - `relay-mine` → `{"bonds":[{"name","bond","until","leaving"}]}`: this wallet's own live bonds, each with its relay's
 //!   name, what it holds, the block its term ends at and whether it is then returned: found from the words alone.
 //! - `reach {"port"}` → `{"place","open"}`: the place nodes on the internet see this computer at, with that port, and
@@ -72,39 +72,126 @@
 //!   `mined`, `shielded`, `unshielded`, `moved`, `sent_public` paid from the public coins in the open), `id`, `amount`, `fee`, `height` (`null` while waiting), `memo`, `state`
 //!   (`waiting`, `mined`, `dropped`), `to` for what was sent, `ripens_at` for a reward not yet spendable: the
 //!   `height` of `balance` from which it is. What was received in the open has the `id` `<txid>:<place>`, a note a
-//!   number with no colon, by which an app tells the two.
+//!   number with no colon, by which an app tells the two. A payment in the open has `cancel`, `true` from when it can
+//!   be cancelled, two blocks after it was sent, and `false` while its cancel waits. One `dropped` can be mined no
+//!   longer; it has `cancelled`, `true`, if a block took its cancel or another payment of its coin, and not if its own
+//!   block was on another chain.
+//!   What became of a token or an object is of kind `item`, one for each: `did` is `came`, `made` (this wallet its issuer),
+//!   `bought`, `given`, `offered`, `sold`, `back` (from an offer), `changed` (it says something else now) or `gone`; `with` who
+//!   has it now or was paid for it, an address or `null`; `price`, what is asked for one `offered` or was for one `sold`, else 0;
+//!   and what it is, as in `items`. The first line of a transaction says what it did to the public balance: `amount` is what
+//!   left it beside the `fee`, `got` what came, whatever was done, and `got` less the other two the whole change; the lines
+//!   after it have 0 in all three. The payment that did it, and the coins it brought, have no lines of their own.
+//!   A call to a full contract, `with`, is of kind `call`, the first line of its transaction, and what came of it is in the
+//!   lines after it: `did` is `called`, and `refused` once a block has it and the contract said no. That one took its `fee`
+//!   alone: what else left the balance lies on the first thing it gave, which is back in this wallet.
+//! - `cancel {"passphrase","payment"[,"direct"]}` → `{"txid"}`: cancels the payment in the open whose `id` in
+//!   `activity` is `payment`, as `wallet cancel` does. It is `waiting` until the cancel is mined, and `mined` after all if it was first.
 //! - `addresses` → `{"private":[{"whole","short"}],"public":[{"whole","short"}],"given"}`: `given` the index of the
 //!   last address `new-address` gave out, 0 while only the wallet's own is.
 //! - `login-ask {"link"}` → `{"site","text","ends","address","index","last"}`, locked or not: what a site's `nlz:login`
 //!   link asks, for the person to read, until when, in seconds since 1970, and the address used there last, when;
 //!   those three `null` at a site not signed in to, and while locked. `login {"link","passphrase"[,"address"]}` →
-//!   `{"to","answer","marks","address","index","last"}`, locked or not: the answer signed, where on the web to send it
-//!   as it is, which the app does, and the four numbers the site shows if it asks whether the wallet is the person's.
-//!   The address is the one used there last, at a new site one made for it alone, or with `address` that one of the
-//!   wallet's own, 0 to 3. `logins` → `{"logins":[{"site","address","index","last"}]}`, the
+//!   `{"to","answer","address","index","last"}`, locked or not: the answer signed, and where on the web to send it as
+//!   it is, which the app does. The address is the one used there last, at a new site one made for it alone, or with
+//!   `address` that one of the wallet's own, 0 to 3. `logins` → `{"logins":[{"site","address","index","last"}]}`, the
 //!   last used first.
-//! - `action-ask {"link"}` → `{"site","ends","address","says"}`, locked or not: who asks in a site's `nlz:action` link,
-//!   until when, of which address, and what signing it does, in the wallet's own words, a sentence each. `action
-//!   {"link","passphrase"}` → `{"to","answer"}`, locked or not: the answer signed, and where on the web to send it as it
-//!   is. An action that goes with a transaction is the error `transaction`.
+//! - `action-ask {"link"}` → `{"site","ends","address","says","tokens":[{"name","issuer","marks"}]}`, locked or not: who
+//!   asks in a site's `nlz:action` link, until when, of which address, and what signing it does, in the wallet's own
+//!   words, a sentence each, with the tokens it is on or costs. `action {"link","passphrase"}` → `{"to","answer"}`,
+//!   locked or not: the answer signed, and where on the web to send it as it is.
+//! - An action that goes with a transaction needs the wallet open and an address it used at the site (`address`). Its
+//!   `action-ask` answers `draft` in place of `says` and `tokens`: the web address of the site's draft of the transaction,
+//!   whose text goes as `draft` with `action-ask` again and with `action`. The error `behind` says that the wallet has yet
+//!   to read the block the draft was made at, and to ask once more in a moment. A draft that is not what the link asks is the
+//!   error `draft`, and so is one in which the site's word for a thing stands for another kind than in what was signed
+//!   before, or a kind has another word. Once the site has answered `taken`, with the transaction whole, in hex,
+//!   `action-send {"transaction"}` → what `send` gives: it is signed and sent only if it is the one approved. After
+//!   `node` or `relays` nothing has left, and it may be asked for again. A thing in a transaction that waits goes into
+//!   another action once that one is cancelled, or two blocks after it was sent where no coin of the wallet's cancels
+//!   it: only one of the two is mined.
+//! - `contract-ask {"contract","words"[,"coins"][,"gives":[{"item"[,"amount"]}]]}`, `words` in hex, `coins` in units with
+//!   those that lie on what is given, `amount` as `items` shows a token's → `{"asked","contract","coins","lays","fee","gives":[...],
+//!   "least":{"coins","things":[...]},"beside":[...],"others":[{"to","coins","things":[...]}]}`: a call to a full contract, tried on this computer. It takes `coins`,
+//!   `gives`, what it `lays` for what the contract keeps, and the fee, and brings back no less than `least`, or it takes the
+//!   fee alone, whatever the contract does; `beside` came back here too and may turn out otherwise; `others` is what the
+//!   contracts paid to other addresses when it was tried, which may turn out otherwise too. A token or an object is
+//!   told as in `items`. `contract-call {"asked","passphrase"[,"direct"]}`, `asked` the number in the answer that
+//!   was shown → what `send` gives: it signs that call as it was shown, once, and only the one asked about last.
+//!   The error `asked` says that it does not wait, `contract` that there is none at the address, `refuses` that the
+//!   contract says no or asks for more than a call may do, and `funds` that the coins are too few. After `node` or `relays`
+//!   nothing has left. After any of them it is asked about again.
+//! - `contract-ask {"link"}` → the same of the call a site asks for in an `nlz:call` link, made by the address this wallet
+//!   used there last, with `"site","ends","address","site_pays","site_calls"` in it: `site_pays` says that a coin of the
+//!   site's pays the `fee`, and `site_calls` that the site makes the call too, on what this address gives. The errors are
+//!   those above, and those of `action-ask`; `item` says that the address does not hold what the call gives, `payer` that
+//!   the site pays less than the fee, and `keeps` that the site's call does not give back all it is given.
+//!   `contract-call` then gives `"to","answer"` alone, where on the web the `answer` goes and that, and sends nothing: once
+//!   the site has answered `taken`, with the transaction in hex, that goes with `action-send` as an action's does.
+//! - A private contract's rule is shown before anything is paid into it: `rule-read {"text"}`, a rule's text or a
+//!   contract's → `{"rule","state":[...],"told":[...],"contract"}`, the names of the words it keeps and is told, and
+//!   whether it is a contract's; locked or not. `rule-new {"passphrase","rule"}` → `{"text"}` makes a contract of it, and
+//!   `rule-join {"passphrase","text"}` → `{}` follows another's: who has the text sees what the contract holds and calls it
+//!   as its rule allows. `rule-file {"number"}` → `{"text"}`.
+//! - `rule-list` → `{"contracts":[{"number","rule","own","holds":[{"state":[{"name","value","own"}],"coins","thing","back":{"height","own"},"paid_in","waits"}]}],
+//!   "backs":[{"place","coins","thing","height","waits"}]}`: the contracts this wallet follows, each with its name there
+//!   (`own`), what it holds and in which state, a `value` that is this wallet's name `own`; and what was paid in and comes
+//!   back to it at `height`. `thing` is what lies beside the coins, told as in `items`, `null` with none and `{}` while
+//!   it is not known. `back` is from which block who paid a sum in can take it back, whatever the rule says, and whether
+//!   that is this wallet (`own`); `paid_in` that no call left it so. Where it is `false` nothing is known of that: who may
+//!   end what a contract holds can pay in a sum that looks like what a call left.
+//! - `rule-pay {"passphrase","number","coins","height"[,"item"[,"much"]][,"set":{...}]}` puts `coins` in, which come back
+//!   from the block `height` if nothing was done with them, and `rule-call {"passphrase","number"[,"stays"][,"holds"][,"ends"]
+//!   [,"to":{"address","coins"[,"much"]}][,"item"[,"much"]][,"set":{...}][,"tell":{...}]}` calls it: `stays` the coins it holds
+//!   after and `holds` how much of the thing, both as they are if not given; `ends`, `true` if it does not go on; `to`, whom
+//!   it pays; `item`, the place of a note of this wallet's that holds what is brought; `set`, words of its state by their
+//!   names, and `tell`, those it is told, each a number, a name in hex or `me`. `rule-back {"passphrase","place"}` takes back
+//!   what `backs` lists. Each → what `send` gives. `rule-ask {"for":"rule-pay"|"rule-call",...}`, the same with no passphrase →
+//!   `{"fee","needs":[{"says","holds"}],"then"}`: what it costs, each condition of the rule and whether it holds, all of
+//!   which must, and what the contract holds then, as one of `holds`, or `null`.
 //! - `fee {"for":"send","to","amount"}` or `{"for":"move","direction","amount"}` → `{"fee"}`.
 //! - `send {"passphrase","to","amount","memo"[,"direct"]}`, `to` a private, unified or public address; with
 //!   `"from":"public"` the public coins pay a public `to` in the open, the fewest of one address's coins it needs,
-//!   from the address that pays with the fewest, the change to an address never used (`wallet pay-public`), and `fee`
-//!   takes `from` as `send` does; and
+//!   from the address that pays with the fewest, the change to an address never used (`wallet pay-public`), or a
+//!   private `to` a note in one transaction, the coins and their change in the open (`wallet shield-to`), and `fee`
+//!   takes `from` as `send` does. `"people":[{"to","amount","memo"},...]` in place of `to`, `amount` and `memo` pays
+//!   each a note at a private or unified address, up to 15 of them in one transaction with one proof (`wallet pay` with
+//!   a list), and `fee` takes it too; and
 //!   `move {"passphrase","direction":"shield"|"unshield","amount"[,"direct"]}` → `{"txid","txids"}`: an amount more
 //!   than one transaction holds goes in several, sent together, `txids` all their IDs, `txid` the first's, and `fee`
 //!   is theirs together, with `payments` their number. One stopped part way answers those sent, which stand, with
 //!   `left`, the units not paid, and `why`. Each part says `proving` as it begins. Each says what it
 //!   waits for as it begins, `{"id":n,"event":"reading"|"chain"|"proving"|"sending"}`: the reading under way, the
 //!   chain's last blocks, the proof, the relays. A payment spends the newest pool's notes, or else the pool before's, one pool a payment and its change
-//!   kept there, and never moves a note first. `"direct":true` reads for it from and sends it
-//!   to the node as it is when three relays cannot be drawn; without it that is the error `relays`.
+//!   kept there, and never moves a note first. `"direct":true` sends it to the node as it
+//!   is, whatever relays there are, and reads for it there too when no path of them answers; without it a payment no
+//!   three relays can be drawn for is the error `relays`.
 //! - `move {"passphrase","direction":"pools"[,"now":true]}` → `{}`: the mover's step, as `wallet move` takes it, the
 //!   first note `moves` counts moved, one transaction an unlock, a later call doing nothing (spec: "The pool
 //!   schedule"); with `now`, as `wallet move now`, every note of an older pool, which ties the moves together. The
 //!   wallet keeps no spend key between requests, so the app asks for it after an unlock while `moves` is above 0,
 //!   never with a payment.
+//! - `items {"from","count"[,"issuer"]}` → `{"items":[...],"offers":[...],"of":{"items","offers"}}`: the tokens and objects at the
+//!   wallet's public addresses, and those it offers, of each `count` (50 if not given) from `from` on, the newest first, and how many
+//!   there are; with `issuer`, an address, that one's alone, `of` too. Each has `item`, the code the calls below take; `holds`, the units under it; `issuer`; `marks` as the commands print
+//!   them; `token`, `{"name","amount"}` or `null`; `object`, its data in hex or `null`; `nft`, what that says, `{"kind","number",
+//!   "card","from"}`, or `null` where it is of no form (`docs/nfts.md`); `height`, the block it came there in, or `null`; and
+//!   `waits`, whether a payment on its way spends it. One held has `address`, where it lies (`null` for change). An offer has
+//!   `price`, `seller`, `buyer`, an address or `null`, and `offer`, the text for whoever may buy.
+//! - `items` has `private` too, and `of` its number: the tokens and objects in the wallet's notes, each with `place`, which the
+//!   calls below take, `coins` in the note beside it, `much`, how much of it as those calls take an amount, and `price`, what it is
+//!   for sale for or `null`; one not known yet has no `issuer`, `marks`, `token`, `object` and `nft`. `item-shield {"passphrase","item"}`
+//!   takes one of `items` into a note; `item-pay {"passphrase","place","to"[,"much"[,"memo"]]}` pays it, or `much` of a token, to a
+//!   private address, and `item-unshield {"passphrase","place","to"[,"much"]}` takes it out to a public one.
+//! - A private sale: `sale-make {"passphrase","place","price"[,"much"]}` puts one up; once a block holds that, `sale-file {"place"}`
+//!   → `{"offer","lacks"}` gives the text for whoever is to buy, to be given again after `lacks` more notes on the chain where that is
+//!   above 0; `sale-read {"offer"}` → what it offers, its `price` and the `coins` beside it, locked or not;
+//!   `sale-buy {"passphrase","offer"}`; `sale-cancel {"passphrase","place"}`. All that send give what `send` gives, and `fee`
+//!   takes them with `"for"` the call's name.
+//! - `offer-read {"offer"}` → an offer's text as `offers` lists one but for `height` and `waits`, locked or not.
+//! - `item-give {"passphrase","item","to"}`, `to` a public address; `offer-make {"passphrase","item","price"[,"buyer"]}`;
+//!   `offer-buy {"passphrase","offer"}`, the text; `offer-cancel {"passphrase","item"}` → what `send` gives. `fee` takes the same
+//!   with `"for"` the call's name.
 //! - Events: `{"event":"node","state":"catching_up"|"up_to_date"|"behind"|"unreachable","height","end","peers":null}`
 //!   (`end`: catching up, the node's last block once it gave its last headers, else `null`), once each
 //!   time it changes (a node tells a wallet nothing of its peers), and `{"event":"locked"}`. `behind`: the node's
@@ -118,23 +205,27 @@
 //! Amounts are whole units, 10^-8 NLZ. Error codes: `locked`, `passphrase`, `words`, `funds`, `moving` (the two
 //! newest pools hold too little until older notes move), `processor` (an arm64 processor without PMULL, the one
 //! line before the program ends), `address`, `addresses`, `amount`, `memo`, `relays`, `waits`, `node`, `exists`, `name`, `port`,
-//! `nodes`, `link`, `ended`, `call`.
+//! `payment`, `nodes`, `link`, `ended`, `call`, `place` (none was given), `rule` (it does not say that, or does not allow it), `number` (no such
+//! contract), `item` (none of that code, or a payment on its way spends it), `offer` (not one of this
+//! network, not whole, or to another buyer), `gone` (what the offer was of is sold or taken back).
 //! `waits` is `send`'s or `move`'s when the payment may have left and the node or relay did not say it has it: the
 //! wallet lists it, keeps what it spends and sends it again, so asking for it again would pay twice.
 //! When standard input closes the process wipes what it holds and ends at once, a following under way or not.
 //! Provisional.
 
+use crate::draft::Leave;
+use crate::multi::{marked, placed};
 use crate::rpc::lock as held;
 use crate::{
-    ADDRESSES, END, Followed, HALT, NEXT, PAUSE, REACHED, Reader, SERVING, TOR, again, chain, connect, kept, moved,
-    random, send, short, site, tag, waiting, written,
+    ADDRESSES, END, Followed, HALT, NEXT, PAUSE, REACHED, Reader, SERVING, TOR, WAIT, again, chain, connect, kept,
+    moved, random, send, short, site, tag, waiting, written,
 };
 use coinbase::Bonds;
 use hash::Digest;
 use keys::Seed;
 use peer::Message;
 use rpc::{Json, quote};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::io::{self, ErrorKind, Read, Write};
 use std::net::TcpStream;
@@ -143,8 +234,15 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use wallet::arriving::{Arriving, Words};
-use wallet::{Ledger, Node, Received, Sent};
+use wallet::calling::{Calling, Ready, within};
+use wallet::offer::Lot;
+use wallet::ruled::Contracted;
+use wallet::told::Told;
+use wallet::{Ledger, Node, Paid, Received, Sent};
 use zeroize::{Zeroize, Zeroizing};
+
+/// The calls about private contracts that send nothing.
+const RULES: [&str; 6] = ["rule-read", "rule-new", "rule-join", "rule-file", "rule-list", "rule-ask"];
 
 /// How long the wallet stays unlocked with no request.
 const IDLE: Duration = Duration::from_secs(600);
@@ -165,14 +263,43 @@ const TICK: Duration = Duration::from_millis(500);
 type Relays = (Bonds, Vec<([u8; 32], keys::TAddr, u64)>, u64, Vec<[u8; 32]>);
 /// Every call this program answers, which `calls` lists so an app asks what it may use.
 #[rustfmt::skip]
-const CALLS: [&str; 32] = [
+const CALLS: [&str; 64] = [
     "new", "restore", "unlock", "lock", "change-passphrase", "touch", "new-address", "request", "aside", "asides", "back",
     "balance", "activity", "addresses", "fee", "send", "move", "calls", "use-node", "words-match", "relay-state",
-    "relay-mine", "relay-owners", "reach", "relay-bond", "relay-end", "pays_public", "login-ask", "login", "logins",
-    "action-ask", "action",
+    "relay-mine", "relay-owners", "reach", "relay-bond", "relay-end", "pays_public", "escrow-list", "escrow-pay",
+    "escrow-release", "escrow-claim", "escrow-refund", "login-ask", "login", "logins", "action-ask", "action", "action-send",
+    "cancel", "items", "offer-read", "item-give", "offer-make", "offer-buy", "offer-cancel", "contract-ask",
+    "contract-call", "item-shield", "item-pay", "item-unshield", "sale-make", "sale-file", "sale-read", "sale-buy",
+    "sale-cancel", "rule-read", "rule-new", "rule-join", "rule-file", "rule-list", "rule-ask", "rule-pay", "rule-call",
+    "rule-back",
 ];
-/// The longest request, in bytes.
-const LONGEST: usize = 1 << 16;
+/// The calls that make, prove and send a payment, each as the wallet's command [`order`] gives.
+const PAYING: [&str; 22] = [
+    "send",
+    "move",
+    "relay-bond",
+    "relay-end",
+    "escrow-pay",
+    "escrow-release",
+    "escrow-claim",
+    "escrow-refund",
+    "cancel",
+    "item-give",
+    "offer-make",
+    "offer-buy",
+    "offer-cancel",
+    "item-shield",
+    "item-pay",
+    "item-unshield",
+    "sale-make",
+    "sale-buy",
+    "sale-cancel",
+    "rule-pay",
+    "rule-call",
+    "rule-back",
+];
+/// The longest request, in bytes: one that holds a transaction in hex.
+const LONGEST: usize = 1 << 18;
 
 /// What an answer holds: its `ok` object, or the error's code and why.
 pub type Answer = Result<Zeroizing<String>, Wrong>;
@@ -197,6 +324,8 @@ pub fn serve(store: &Path, node: &str) -> io::Result<()> {
         relays: Mutex::new(None),
         told: Mutex::new(String::new()),
         words_on: Mutex::default(),
+        leave: Mutex::new(None),
+        call: Mutex::new(None),
         link: Mutex::new(None),
         listening: std::sync::atomic::AtomicBool::new(false),
         reading: std::sync::atomic::AtomicBool::new(false),
@@ -248,6 +377,12 @@ struct Service<'a> {
     told: Mutex<String>,
     /// The relays' words on public payments, and what they name.
     words_on: Mutex<Words>,
+    /// The account's leave for the transaction of the action approved last, until the site brings that (`action-send`)
+    /// or the wallet locks.
+    leave: Mutex<Option<Leave>>,
+    /// The call to a full contract tried last and the request that asked for it, until it is signed (`contract-call`) or
+    /// the wallet locks.
+    call: Mutex<Option<Called>>,
     /// The link a following ended with, for the listener to take, and whether it listens on one.
     link: Mutex<Option<Node<TcpStream>>>,
     listening: std::sync::atomic::AtomicBool,
@@ -312,7 +447,7 @@ impl Service<'_> {
             };
             // Only what the person does keeps the wallet open: an app that reads the balance on a timer would
             // otherwise keep it open for good.
-            if !matches!(request.get("call").text(), Some("balance" | "activity" | "addresses")) {
+            if !matches!(request.get("call").text(), Some("balance" | "activity" | "addresses" | "items")) {
                 *held(&self.last) = Instant::now();
             }
             let id = request.get("id").number();
@@ -374,8 +509,7 @@ impl Service<'_> {
             Some("new-address") => self.given(),
             // The test `restore` makes where the words are already, alone: locked or not, nothing written.
             Some("words-match") => {
-                let seed = wallet::seed(text("words").unwrap_or_default());
-                let matches = seed.is_some_and(|seed| self.holds(&seed));
+                let matches = wallet::seed(text("words").unwrap_or_default()).is_some_and(|seed| self.holds(&seed));
                 Ok(Zeroizing::new(format!(r#"{{"matches":{matches}}}"#)))
             }
             Some("use-node") => {
@@ -414,13 +548,8 @@ impl Service<'_> {
                 let (reading, moved) = open.unwrap_or_default();
                 self.shown(|view, reader| Ok(balance(view, reader, reading, moved, &self.arriving(view))))
             }
-            Some("activity") => {
-                let (from, count) = (request.get("from").number().unwrap_or(0), request.get("count").number());
-                self.shown(|view, reader| {
-                    Ok(activity(view, home(reader), (from, count.unwrap_or(50)), &self.arriving(view)))
-                })
-            }
-            Some(call) if site::CALLS.contains(&call) => self.site(call, request, passphrase),
+            Some(call @ ("activity" | "items")) => self.listed(call, request),
+            Some(call) if site::CALLS.contains(&call) => self.site(id, call, request, passphrase),
             Some("addresses") => {
                 let open = held(&self.open);
                 let reader = &open.as_ref().ok_or_else(|| wrong("locked", "the wallet is locked"))?.reader;
@@ -429,13 +558,20 @@ impl Service<'_> {
             Some("calls") => Ok(Zeroizing::new(format!(r#"{{"calls":[{}]}}"#, CALLS.map(quote).join(",")))),
             Some("fee") => {
                 let opened = requested(request)?;
-                self.viewed(|view, _| fee(view, opened.as_ref().unwrap_or(request)))
+                self.viewed(|view, reader| fee(view, reader, opened.as_ref().unwrap_or(request)))
             }
             Some("move") if request.get("direction").text() == Some("pools") => {
                 let seed = self.seed(passphrase()?)?;
                 self.pools(&seed, request.get("now") == &Json::Bool(true))
             }
-            Some(call @ ("send" | "move" | "relay-bond" | "relay-end")) => {
+            Some("escrow-list") => self.shown(|view, _| Ok(escrows(view))),
+            Some("sale-read") => Ok(read(&for_sale(request)?)),
+            Some("sale-file") => self.viewed(|view, _| to_hand_on(view, request)),
+            Some("offer-read") => Ok(Zeroizing::new(format!("{{{}}}", offered(&lot(request)?)))),
+            Some(call) if RULES.contains(&call) => self.rules(call, request, passphrase),
+            Some("contract-ask") => self.tries(request),
+            Some("contract-call") => self.calls(id, request, &*self.seed(passphrase()?)?),
+            Some(call) if PAYING.contains(&call) => {
                 let seed = self.seed(passphrase()?)?;
                 let opened = requested(request)?;
                 let (command, rest) = self.viewed(|view, _| order(view, call, opened.as_ref().unwrap_or(request)))?;
@@ -444,6 +580,48 @@ impl Service<'_> {
             }
             _ => Err(wrong("call", "no such call")),
         }
+    }
+
+    /// The answer to a call of [`RULES`].
+    fn rules<'a>(&self, call: &str, request: &Json, passphrase: impl Fn() -> Result<&'a str, Wrong>) -> Answer {
+        let text = |key| request.get(key).text().unwrap_or_default();
+        match call {
+            "rule-read" => ruled(text("text")),
+            "rule-list" => self.shown(|view, _| Ok(contracts(view))),
+            "rule-ask" => self.viewed(|view, reader| rule_asked(view, reader, request)),
+            "rule-file" => self.viewed(|view, _| {
+                let number = request.get("number").number().unwrap_or(0).to_string();
+                let text = crate::rules::known(view, &number).map_err(|e| refused(&e))?.text();
+                Ok(Zeroizing::new(format!(r#"{{"text":{}}}"#, quote(&text))))
+            }),
+            _ => {
+                let seed = self.seed(passphrase()?)?;
+                let key = wallet::store_key(&seed);
+                if call == "rule-join" {
+                    crate::rules::join(&seed, &key, self.store, text("text")).map_err(|e| refused(&e))?;
+                    return Ok(Zeroizing::new("{}".into()));
+                }
+                let new = |view: &Ledger, _: &Reader| {
+                    crate::rules::new(&seed, &key, self.store, view, text("rule")).map_err(|e| refused(&e))
+                };
+                Ok(Zeroizing::new(format!(r#"{{"text":{}}}"#, quote(&self.viewed(new)?))))
+            }
+        }
+    }
+
+    /// What became of the wallet's coins and things, or the things it has: `count` of them after the `from` newest.
+    fn listed(&self, call: &str, request: &Json) -> Answer {
+        let number = |field| request.get(field).number();
+        let part = (number("from").unwrap_or(0), number("count").unwrap_or(50));
+        if call == "items" {
+            let issuer = issuer(request)?;
+            return self.shown(|view, _| Ok(items(view, part, issuer)));
+        }
+        self.shown(|view, reader| {
+            let sent = crate::unmined(&reader.key, self.store);
+            let sent: Vec<_> = sent.iter().filter_map(|tx| tx::Tx::decode(tx)).collect();
+            Ok(activity(view, home(reader), part, &self.arriving(view), &sent))
+        })
     }
 
     /// Makes the wallet, from `words` or new, seals its words under `passphrase` and unlocks it: the new words, or
@@ -489,8 +667,9 @@ impl Service<'_> {
         Ok(ok)
     }
 
-    /// The answer to `call`, one of [`site::CALLS`]: none opens the wallet, and `logins` alone needs it open.
-    fn site<'a>(&self, call: &str, request: &Json, passphrase: impl Fn() -> Result<&'a str, Wrong>) -> Answer {
+    /// The answer to `call`, one of [`site::CALLS`], numbered `id`: none opens the wallet, and `logins` alone needs it
+    /// open.
+    fn site<'a>(&self, id: u64, call: &str, request: &Json, passphrase: impl Fn() -> Result<&'a str, Wrong>) -> Answer {
         let link = request.get("link").text().unwrap_or_default();
         match call {
             "login-ask" => {
@@ -508,25 +687,37 @@ impl Service<'_> {
                 site::asked(link, None, self.store)?;
                 let answer = site::login(&*self.seed(passphrase()?)?, self.store, link, own)?;
                 if let Some(open) = held(&self.open).as_ref() {
-                    open.reader.watch(self.store);
+                    // Each reading asks for it again.
+                    let _ = open.reader.watch(self.store);
                 }
                 Ok(answer)
             }
-            "action-ask" => site::action_asked(link),
-            "action" => {
-                site::action_asked(link)?;
-                site::act(&*self.seed(passphrase()?)?, link)
+            "action-ask" | "action" => {
+                let draft = request.get("draft").text();
+                let drafted = |ledger: &Ledger, reader: &Reader| site::drafted(link, draft, ledger, reader, self.store);
+                let drafted = if site::goes(link)? { self.viewed(drafted)? } else { None };
+                let asked = site::action_asked(link, drafted.as_ref())?;
+                if call == "action-ask" {
+                    return Ok(asked);
+                }
+                let (answer, leave) = site::act(&*self.seed(passphrase()?)?, link, drafted.as_ref(), self.store)?;
+                *held(&self.leave) = leave;
+                Ok(answer)
+            }
+            "action-send" => {
+                ASKED.store(id, Ordering::Relaxed);
+                self.acted(request.get("transaction").text().unwrap_or_default())
             }
             _ => {
                 let open = held(&self.open);
                 let reader = &open.as_ref().ok_or_else(|| wrong("locked", "the wallet is locked"))?.reader;
-                Ok(site::listed(&reader.key, self.store))
+                site::listed(&reader.key, self.store)
             }
         }
     }
 
     /// Every file this program keeps for the wallet, the words last: what `aside` and `back` move.
-    fn files(&self) -> [PathBuf; 12] {
+    fn files(&self) -> [PathBuf; 15] {
         let store = self.store;
         [
             store.to_path_buf(),
@@ -536,6 +727,9 @@ impl Service<'_> {
             store.with_extension("last"),
             store.with_extension("sent"),
             store.with_extension("logins"),
+            store.with_extension("kinds"),
+            store.with_extension("forms"),
+            store.with_extension("contracts"),
             crate::beside(store),
             crate::rpc::beside(store, "firsts"),
             crate::rpc::beside(store, "firsts.new"),
@@ -594,7 +788,8 @@ impl Service<'_> {
     /// Seals `seed` under `passphrase` in the `words` file, synced before it takes the name, so a crash leaves the
     /// words whole or as they were.
     fn sealed(&self, seed: &Seed, passphrase: &str) -> Result<(), Wrong> {
-        let sealed = wallet::lock(seed, passphrase, *random::<28>().map_err(|e| failed(&e))?);
+        let sealed = wallet::lock(seed, passphrase, *random::<28>().map_err(|e| failed(&e))?)
+            .ok_or_else(|| wrong("passphrase", "use only letters, digits and signs on an English keyboard"))?;
         let new = self.words.with_extension("new");
         let mut file = std::fs::File::create(&new).map_err(|e| failed(&e))?;
         file.write_all(sealed.as_bytes()).and_then(|()| file.sync_all()).map_err(|e| failed(&e))?;
@@ -604,7 +799,7 @@ impl Service<'_> {
     /// Whether the store is this seed's: it opens under the key the seed makes.
     fn holds(&self, seed: &Seed) -> bool {
         let sealed = std::fs::read(self.store).unwrap_or_default();
-        wallet::stored(&wallet::store_key(seed), &sealed).is_some()
+        wallet::stored(&wallet::store_key(seed), wallet::Kept::View, &sealed).is_some()
     }
 
     /// The next of the wallet's addresses not given out yet, private and public of one index, counted in the file
@@ -634,30 +829,36 @@ impl Service<'_> {
     fn seed(&self, passphrase: &str) -> Result<Zeroizing<Seed>, Wrong> {
         let sealed =
             std::fs::read_to_string(&self.words).map_err(|_| wrong("words", "no words yet: new or restore"))?;
-        wallet::unlock(sealed.trim(), passphrase).ok_or_else(|| wrong("passphrase", "not this wallet's passphrase"))
+        wallet::unlock(sealed.trim(), passphrase).map_err(|why| match why {
+            wallet::Unlocked::Passphrase => wrong("passphrase", &why.to_string()),
+            _ => wrong("words", &why.to_string()),
+        })
     }
 
     /// Keeps what reading takes for the wallet of `seed`, and the store's view, which answers until the chain is
     /// read; the chain is followed from the store at once.
     fn opened(&self, seed: &Seed) {
         let reader = Arc::new(Reader::new(seed, self.store));
-        reader.watch(self.store);
-        let kept = |file: &Path| {
-            let view = wallet::stored(&reader.key, &std::fs::read(file).ok()?)?;
+        // Each reading asks for it again.
+        let _ = reader.watch(self.store);
+        let kept = |file: &Path, kind| {
+            let view = wallet::stored(&reader.key, kind, &std::fs::read(file).ok()?)?;
             let mut view = Ledger::decode(reader.viewer.clone(), &view)?;
             view.sites = Arc::clone(&reader.sites);
             Some(view)
         };
-        let (view, early) = match kept(self.store) {
+        let (view, early) = match kept(self.store, wallet::Kept::View) {
             Some(kept) => (Some(kept), None),
             None => (None, born(&reader, self.store)),
         };
-        let last = kept(&self.store.with_extension("last"));
+        let last = kept(&self.store.with_extension("last"), wallet::Kept::Shown);
         let last = last.filter(|last| view.as_ref().is_none_or(|view| last.end.height > view.end.height));
         // A following stopped by the last lock ends at its next block: it has, once this is held, so clearing the
         // flag lets no read go on with the keys of before.
         let _one = held(&self.following);
         HALT.store(false, Ordering::Relaxed);
+        // A lock that came while a call was tried may have left it kept: an opening keeps none.
+        held(&self.call).take();
         *held(&self.open) =
             Some(Open { reader, view, early, last, read: false, went: false, moved: false, ready: None });
         held(&self.told).clear();
@@ -667,6 +868,8 @@ impl Service<'_> {
     /// whether the wallet was open.
     fn shut(&self) -> bool {
         HALT.store(true, Ordering::Relaxed);
+        held(&self.leave).take();
+        held(&self.call).take();
         held(&self.open).take().is_some()
     }
 
@@ -714,7 +917,9 @@ impl Service<'_> {
         let nodes = held(&self.node).clone();
         let at = nodes.split(',').next().unwrap_or(&nodes);
         // Change goes to an address never used, and the store's view may not have the last one used.
-        let first = first && !matches!(command, "pay-public" | "shield");
+        let first = first
+            && !matches!(command, "pay-public" | "shield" | "shield-to" | "cancel")
+            && !crate::offers::COMMANDS.contains(&command);
         let kept = if first && self.unread() {
             kept(&reader, self.store, at, None).unwrap_or_else(|_| None)
         } else {
@@ -728,7 +933,10 @@ impl Service<'_> {
             eprintln!("reading the chain");
             chain(&reader, self.store, &nodes, &[], !direct).map_err(|e| unreached(&e))?
         };
-        followed.1.direct |= direct;
+        if direct {
+            followed.1 = crate::itself(followed.1, &nodes).map_err(|e| unreached(&e))?;
+        }
+        followed.0.sent.extend(self.awaited());
         let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
         // A payment never moves a note first; what waits to move is the refusal's reason.
         let (before, height) = (followed.0.sent.clone(), followed.0.end.height);
@@ -772,14 +980,22 @@ impl Service<'_> {
     /// A payment in the open has no anchor, so nothing else of the view goes stale in that time. Taken, so a link
     /// serves one payment.
     fn ready(&self, reader: &Arc<Reader>) -> Option<Followed> {
-        let saved = std::fs::read(self.store).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed))?;
+        let saved = std::fs::read(self.store)
+            .ok()
+            .and_then(|sealed| wallet::stored(&reader.key, wallet::Kept::View, &sealed))?;
         let stored = Ledger::decode(reader.viewer.clone(), &saved)?;
         let mut open = held(&self.open);
         let open = open.as_mut().filter(|open| open.read && Arc::ptr_eq(&open.reader, reader))?;
         let (_, node) = open.ready.take().filter(|(at, _)| at.elapsed() < FRESH)?;
         let mut view = open.view.as_ref()?.copied()?;
         view.sent_since(&stored);
+        view.sent.extend(self.awaited());
         Some((view, node, Some(saved)))
+    }
+
+    /// The transaction of the action approved last, as one sent, while the site may still bring it (`Leave::waits`).
+    fn awaited(&self) -> Option<Sent> {
+        held(&self.leave).as_ref()?.waits().cloned()
     }
 
     /// Whether the chain is not read yet since the unlock. A payment asks once it holds `following`: what it waited for
@@ -795,10 +1011,15 @@ impl Service<'_> {
     /// one that answers has not that block, the chains are read from the store on and compared.
     fn onward(&self, reader: &Reader, all: bool) -> Option<Followed> {
         let nodes = held(&self.node).clone();
+        let contracts = crate::rules::kept(&reader.key, self.store).ok()?;
         let mut most = None::<Followed>;
         for at in nodes.split(',') {
             // A copy, so the view goes on answering meanwhile.
             let view = held(&self.open).as_ref().filter(|open| open.read)?.view.as_ref()?.copied()?;
+            // One followed since is read for from where it began.
+            if !view.follows(&contracts) {
+                return None;
+            }
             match kept(reader, self.store, at, Some(view)) {
                 Ok(Some(followed)) if !all => return Some(followed),
                 Ok(Some(followed)) if most.as_ref().is_none_or(|most| followed.0.end.total > most.0.end.total) => {
@@ -813,18 +1034,127 @@ impl Service<'_> {
         most
     }
 
-    /// Takes into the open view what the store says was sent, so a payment shows at once and not from the next
-    /// following: also one whose sending ended in an error. Returns whether anything was sent at `height` or
-    /// later that is not in `before`, or true if the store does not say.
+    /// Whether anything was sent at `height` or later that is not in `before`, as [`Self::lists`] says it.
     fn went(&self, reader: &Arc<Reader>, before: &[Sent], height: u64) -> bool {
-        let stored = std::fs::read(self.store).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
+        self.lists(reader, |sent| sent.at >= height && before.iter().all(|of| of.key != sent.key))
+    }
+
+    /// Takes into the open view what the store says was sent, so a payment shows at once and not from the next
+    /// following: also one whose sending ended in an error. Returns whether the store lists one that `is`, or true if
+    /// it does not say.
+    fn lists(&self, reader: &Arc<Reader>, is: impl Fn(&Sent) -> bool) -> bool {
+        let stored =
+            std::fs::read(self.store).ok().and_then(|sealed| wallet::stored(&reader.key, wallet::Kept::View, &sealed));
         let Some(stored) = stored.and_then(|saved| Ledger::decode(reader.viewer.clone(), &saved)) else { return true };
         let mut open = held(&self.open);
         let open = open.as_mut().filter(|open| Arc::ptr_eq(&open.reader, reader));
         if let Some(view) = open.and_then(|open| open.view.as_mut()) {
             view.sent_since(&stored);
         }
-        stored.sent.iter().any(|sent| sent.at >= height && before.iter().all(|of| of.key != sent.key))
+        stored.sent.iter().any(is)
+    }
+
+    /// Signs and sends the transaction `wire`, in hex, which the site gave once it took the answer to the action
+    /// approved last. It is taken only as the one approved, and the leave for it serves once; where nothing has left the
+    /// wallet it stays, to be asked for again.
+    fn acted(&self, wire: &str) -> Answer {
+        let leave = held(&self.leave).take().filter(|leave| leave.waits().is_some());
+        let leave = leave.ok_or_else(|| wrong("draft", "no action waits for a transaction"))?;
+        let signed = login::bytes(wire).and_then(|wire| leave.signed(&wire));
+        let (tx, paid) = signed.ok_or_else(|| wrong("draft", "the site's transaction is not the one approved"))?;
+        let nonce = crate::stamp(&tx);
+        let (_one, _write) = (held(&self.following), held(&self.writing));
+        match self.at_end(false) {
+            Ok((reader, followed)) => self.left(&reader, followed, (tx, nonce, paid), leave),
+            Err(why) => {
+                self.stays(leave);
+                Err(why)
+            }
+        }
+    }
+
+    /// The chain read to its end, and the link to the node that gave it, or to the node itself where a transaction goes to
+    /// it as it is. Asked for under `following` and `writing`.
+    fn at_end(&self, direct: bool) -> Result<(Arc<Reader>, Followed), Wrong> {
+        let reader = held(&self.open).as_ref().map(|open| Arc::clone(&open.reader));
+        let reader = reader.ok_or_else(|| wrong("locked", "the wallet is locked"))?;
+        let nodes = held(&self.node).clone();
+        let read = || chain(&reader, self.store, &nodes, &[], !direct);
+        let mut followed = self.onward(&reader, false).map_or_else(read, Ok).map_err(|e| unreached(&e))?;
+        if direct {
+            followed.1 = crate::itself(followed.1, &nodes).map_err(|e| unreached(&e))?;
+        }
+        Ok((reader, followed))
+    }
+
+    /// Tries the call to a full contract that `request`, numbered `id`, names and keeps it for `contract-call`: what it
+    /// does.
+    fn tries(&self, request: &Json) -> Answer {
+        *held(&self.call) = None;
+        let (_one, _write) = (held(&self.following), held(&self.writing));
+        let (reader, (ledger, mut node, _)) = self.at_end(false)?;
+        let (calling, site) = if let Some(link) = request.get("link").text() {
+            let (calling, asked, to) = site::call(link, &ledger, &reader.key, self.store)?;
+            (calling, Some((asked, to)))
+        } else {
+            (calling(&ledger, request)?, None)
+        };
+        let asks = within(Instant::now() + WAIT, |question| node.answer(question));
+        let ready = calling.ready(&ledger, asks).map_err(|e| refused(&e))?;
+        Ok(self.waits(ready, site))
+    }
+
+    /// Keeps a call that was tried until it is signed, and tells what it does and the number it waits under.
+    fn waits(&self, ready: Ready, site: Option<(login::Request, String)>) -> Zeroizing<String> {
+        static CALLS: AtomicU64 = AtomicU64::new(1);
+        let number = CALLS.fetch_add(1, Ordering::Relaxed);
+        let does = called(number, &ready, site.as_ref().map(|(asked, _)| asked));
+        *held(&self.call) = held(&self.open).is_some().then_some(Called { number, ready, site });
+        does
+    }
+
+    /// Signs the call that `request`, numbered `id`, names, which is then gone whatever comes of it, and sends it.
+    fn calls(&self, id: u64, request: &Json, seed: &Seed) -> Answer {
+        ASKED.store(id, Ordering::Relaxed);
+        let asked = request.get("asked").number();
+        let waits = held(&self.call).take_if(|call| Some(call.number) == asked);
+        let Called { ready, site, .. } = waits.ok_or_else(|| wrong("asked", "that call does not wait to be signed"))?;
+        // Any page can ask in a site's name. So the site named takes the call first, and it goes with `action-send`.
+        if let Some((request, to)) = site {
+            let (leave, tx) = Leave::call(seed, &request, ready).map_err(|e| failed(&e))?;
+            let answer = site::answers(seed, &request, &tx)?;
+            self.stays(leave);
+            return Ok(Zeroizing::new(format!(r#"{{"to":{},"answer":{}}}"#, quote(&to), quote(&answer))));
+        }
+        let made = crate::contracts::signed(ready, seed).map_err(|e| failed(&e))?;
+        let key = made.0.id();
+        let (_one, _write) = (held(&self.following), held(&self.writing));
+        let (reader, (ledger, mut node, saved)) = self.at_end(request.get("direct") == &Json::Bool(true))?;
+        step("sending");
+        let sent = crate::public_sent(&reader, self.store, (&ledger, &mut node, saved), vec![made]);
+        answered(sent, self.lists(&reader, |sent| sent.key == key))
+    }
+
+    /// Sends the transaction `made` by `leave`, which stays unless it may have left the wallet.
+    fn left(&self, reader: &Arc<Reader>, followed: Followed, made: (tx::Tx, u64, Paid), leave: Leave) -> Answer {
+        let (ledger, mut node, saved) = followed;
+        let id = made.0.id();
+        step("sending");
+        let sent = crate::public_sent(reader, self.store, (&ledger, &mut node, saved), vec![made]);
+        // Brought a second time it is listed since the first, by which it may be mined though no relay takes it now.
+        let went = self.lists(reader, |sent| sent.key == id);
+        let answer = answered(sent, went).map_err(|(code, why)| (if went { "waits" } else { code }, why));
+        if answer.as_ref().is_err_and(|(code, _)| *code != "waits") {
+            self.stays(leave);
+        }
+        answer
+    }
+
+    /// Keeps `leave` for when the site's transaction is brought again, but not in a wallet locked meanwhile.
+    fn stays(&self, leave: Leave) {
+        if held(&self.open).is_some() {
+            *held(&self.leave) = Some(leave);
+        }
     }
 
     /// The mover's step, as `wallet move` takes it: the first note due moved. The wallet keeps no spend key
@@ -963,7 +1293,8 @@ impl Service<'_> {
         // leaves the store's view to show.
         let shown = held(&self.open).as_ref().and_then(|open| open.view.as_ref().map(|shown| shown.end.id));
         if shown != Some(view.end.id) {
-            let last = random::<12>().map(|nonce| wallet::store(&reader.key, &view.encode(), *nonce));
+            let last =
+                random::<12>().map(|nonce| wallet::store(&reader.key, wallet::Kept::Shown, &view.encode(), *nonce));
             let at = self.store.with_extension("last");
             if let Err(e) = last.and_then(|last| crate::alone(self.store, || crate::replace(self.store, &at, &last))) {
                 eprintln!("{e}");
@@ -990,7 +1321,8 @@ impl Service<'_> {
     /// sent, so `again`, which keeps only the payments the view lists, does not drop that one; then
     /// what is sent and not mined goes again.
     fn sent_again(&self, reader: &Reader, view: &mut Ledger, node: &mut Node<TcpStream>) {
-        let stored = std::fs::read(self.store).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
+        let stored =
+            std::fs::read(self.store).ok().and_then(|sealed| wallet::stored(&reader.key, wallet::Kept::View, &sealed));
         if let Some(stored) = stored.and_then(|stored| Ledger::decode(reader.viewer.clone(), &stored)) {
             view.sent_since(&stored);
         }
@@ -1122,12 +1454,12 @@ fn listed(arriving: &[Arriving]) -> String {
     format!("[{}]", arriving.iter().map(one).collect::<Vec<_>>().join(","))
 }
 
-/// What the wallet sent from its notes and is not yet mined, with the fees: a shielding, which pays address 0,
-/// spends none of them.
+/// What the wallet sent from its notes and is not yet mined, with the fees: what public coins paid, a shielding or a
+/// note to another, spends none of them.
 fn pending_out(view: &Ledger, reader: &Reader) -> u64 {
     let home = home(reader);
     let out = view.paid.iter().filter(|paid| view.waits(paid));
-    out.filter(|paid| Some(paid.owner) != home && !paid.open).map(|paid| paid.amount + paid.fee).sum()
+    out.filter(|paid| Some(paid.owner) != home && !paid.open && !paid.public).map(|paid| paid.amount + paid.fee).sum()
 }
 
 /// The owner tag of address 0, which a shielding pays.
@@ -1142,8 +1474,15 @@ fn activity(
     home: Option<Digest>,
     (from, count): (u64, u64),
     arriving: &[Arriving],
+    sent: &[tx::Tx],
 ) -> Zeroizing<String> {
     let mut items: Vec<(u64, String)> = vec![];
+    // What each transaction did with tokens and objects, those on their way as the view stands.
+    let mut did: BTreeMap<Digest, Vec<Told>> = BTreeMap::new();
+    for told in &view.history {
+        did.entry(told.tx).or_default().push(told.clone());
+    }
+    let on_way: BTreeMap<Digest, Vec<Told>> = sent.iter().map(|tx| (tx.id(), view.tells(tx, None, 0))).collect();
     // What came to the wallet: its notes, and those it has spent since.
     let kept = view.notes.iter().filter(|(coin, _)| view.own(coin) && !view.change(coin)).map(|(coin, _)| {
         let (position, height, value, memo) = (coin.position, coin.height, coin.note.value, coin.note.memo);
@@ -1180,30 +1519,60 @@ fn activity(
         };
         let t_addr = paid.owner[keys::T_ADDR..].iter().all(|byte| *byte == 0).then(|| &paid.owner[..keys::T_ADDR]);
         let (kind, to) = match t_addr.and_then(|t_addr| t_addr.try_into().ok()) {
-            _ if paid.public => ("shielded", String::new()),
+            _ if paid.public && Some(paid.owner) == home => ("shielded", String::new()),
             Some(t_addr) if paid.open => ("sent_public", format!(r#","to":{}"#, quote(&wallet::t_text(&t_addr)))),
             _ if moved(&paid) => ("moved", String::new()),
             Some(t_addr) => ("unshielded", format!(r#","to":{}"#, quote(&wallet::t_text(&t_addr)))),
             None => ("sent", format!(r#","to":"{}""#, tag(&paid.owner))),
         };
-        let (id, amount, fee, memo) = (rpc::hex(&paid.nullifier), paid.amount, paid.fee, quote(&written(&paid.memo)));
         let mined = paid.mined.map_or("null".into(), |at| at.to_string());
         let by = arriving.iter().find(|to| to.sent && paid.mined.is_none() && to.tx == paid.nullifier);
         let by = by.map_or_else(String::new, |Arriving { signed, relays, confirmed, .. }| {
             format!(r#","signed":{signed},"relays":{relays},"confirmed":{confirmed}"#)
         });
+        let cancel = match () {
+            () if view.cancelled(&paid.nullifier) => r#","cancel":false"#,
+            () if view.cancels(&paid.nullifier).is_some() => r#","cancel":true"#,
+            () if paid.ended => r#","cancelled":true"#,
+            () => "",
+        };
+        // One in the open is named by its transaction's ID.
+        let things = did.remove(&paid.nullifier).or_else(|| on_way.get(&paid.nullifier).cloned());
+        if let Some(things) = things.filter(|things| !things.is_empty() && state != "dropped") {
+            let rest = format!(r#""height":{mined},"state":"{state}"{by}{cancel}"#);
+            items.extend(happened(&things, &rest).map(|item| (at, item)));
+            continue;
+        }
+        let (id, amount, fee, memo) = (rpc::hex(&paid.nullifier), paid.amount, paid.fee, quote(&written(&paid.memo)));
         let item = format!(
-            r#""kind":"{kind}","id":"{id}","amount":{amount},"fee":{fee},"height":{mined},"memo":{memo},"state":"{state}"{to}{by}"#
+            r#""kind":"{kind}","id":"{id}","amount":{amount},"fee":{fee},"height":{mined},"memo":{memo},"state":"{state}"{to}{by}{cancel}"#
         );
         items.push((at, item));
     }
-    // What came to a public address, but for what the wallet's own unshielding paid it and change in the open.
+    // What others did, and what a wallet made again from its words did before.
+    for things in did.values() {
+        let at = things[0].height;
+        items.extend(happened(things, &format!(r#""height":{at},"state":"mined""#)).map(|item| (at, item)));
+    }
+    items.extend(came(view));
+    items.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
+    let page =
+        items.into_iter().skip(usize::try_from(from).unwrap_or(usize::MAX)).take(usize::try_from(count).unwrap_or(0));
+    let page: Vec<String> = page.map(|(_, item)| format!("{{{item}}}")).collect();
+    Zeroizing::new(format!(r#"{{"items":[{}]}}"#, page.join(",")))
+}
+
+/// The lines of `activity` for the coins that came to a public address, each with its height: not what the wallet's own
+/// unshielding paid it, change in the open, or what came with a token or an object, which that one's line counts.
+fn came(view: &Ledger) -> Vec<(u64, String)> {
+    let mut items = vec![];
+    let told: HashSet<_> = view.history.iter().map(|told| told.tx).collect();
     let change = |tx: &Digest| view.moves.iter().any(|coin| coin.spent && coin.tx == *tx);
     for coin in view.moves.iter().filter(|coin| !coin.spent && !change(&coin.tx)) {
         let Some(t_addr) = view.payable(coin.address) else { continue };
         let listed = crate::listed(&t_addr);
         let own = view.paid.iter().any(|p| p.owner == listed && p.mined == Some(coin.height) && p.amount == coin.value);
-        if !own {
+        if !own && !told.contains(&coin.tx) {
             let (id, amount, at) = (format!("{}:{}", rpc::hex(&coin.tx), coin.index), coin.value, coin.height);
             items.push((
                 at,
@@ -1213,11 +1582,22 @@ fn activity(
             ));
         }
     }
-    items.sort_by_key(|(at, _)| std::cmp::Reverse(*at));
-    let page =
-        items.into_iter().skip(usize::try_from(from).unwrap_or(usize::MAX)).take(usize::try_from(count).unwrap_or(0));
-    let page: Vec<String> = page.map(|(_, item)| format!("{{{item}}}")).collect();
-    Zeroizing::new(format!(r#"{{"items":[{}]}}"#, page.join(",")))
+    items
+}
+
+/// The lines of `activity` for one transaction, its call to a contract and what it did with tokens and objects, `rest` being
+/// what they share.
+fn happened<'a>(things: &'a [Told], rest: &'a str) -> impl Iterator<Item = String> + 'a {
+    (0..).zip(things).map(move |(n, told)| {
+        let id = rpc::hex(&told.tx) + &if n == 0 { String::new() } else { format!("-{n}") };
+        let Told { price, amount, got, fee, .. } = told;
+        let (did, kind) = (told.did.word(), if told.asset.is_some() { "item" } else { "call" });
+        let is = told.asset.as_ref().map_or_else(String::new, |asset| format!(",{}", thing(asset)));
+        let with = told.with.map_or("null".into(), |with| quote(&wallet::t_text(&with)));
+        format!(
+            r#""kind":"{kind}","did":"{did}","id":"{id}","amount":{amount},"got":{got},"fee":{fee},"price":{price},"memo":"",{rest},"with":{with}{is}"#
+        )
+    })
 }
 
 /// The wallet's addresses, each whole and short.
@@ -1310,7 +1690,7 @@ fn relayed(view: &Ledger, name: &[u8; 32]) -> Zeroizing<String> {
         own,
         count.passed,
         count.judged,
-        count.drawn,
+        count.stretches,
         count.made,
         count.owed,
         paid_at
@@ -1413,18 +1793,58 @@ fn unescaped(text: &str) -> Option<String> {
 }
 
 /// The fee a `send` or `move` would pay, its coins chosen as the payment chooses them: of every transaction it goes in.
-fn fee(view: &Ledger, request: &Json) -> Answer {
-    let amount = request.get("amount").number().ok_or_else(|| wrong("amount", "a whole number of units"))?;
+fn fee(view: &Ledger, reader: &Reader, request: &Json) -> Answer {
+    if let Some(call) = request.get("for").text().filter(|call| crate::items::PRIVATE.contains(call)) {
+        let (command, rest) = order(view, call, request)?;
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let own = reader.viewer.addresses().into_iter().next().ok_or_else(|| wrong("node", "no address"))?;
+        let fee = crate::items::fee(command, &rest, own, view).map_err(|e| refused(&e))?;
+        return Ok(Zeroizing::new(format!(r#"{{"fee":{fee},"payments":1}}"#)));
+    }
+    if let Some(call) = request.get("for").text().filter(|call| crate::offers::COMMANDS.contains(call)) {
+        let (command, rest) = order(view, call, request)?;
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let fee = crate::offers::fee(command, &rest, view).map_err(|e| refused(&e))?;
+        return Ok(Zeroizing::new(format!(r#"{{"fee":{fee},"payments":1}}"#)));
+    }
     let scale = view.scale();
+    if let (Some("send"), Json::List(people)) = (request.get("for").text(), request.get("people")) {
+        let amounts: Vec<u64> = people.iter().map(|one| one.get("amount").number().unwrap_or(0)).collect();
+        let (pays, all) = (several(people)?.len(), amounts.iter().try_fold(0u64, |sum, one| sum.checked_add(*one)));
+        let (fee, payments) = if request.get("from").text() == Some("public") {
+            let loose: Vec<_> = view.loose().cloned().collect();
+            let gathered = all.and_then(|all| wallet::gather(&loose, all, pays, view.end.height, scale));
+            (gathered.ok_or_else(|| refused(&short(view)))?.1, 1)
+        } else {
+            let room = all.map_or(pays, |all| view.room(pays, all));
+            let chosen = crate::chosen(view, None, (room, 0), &amounts, true).map_err(|e| refused(&e))?;
+            let fee = chosen.iter().try_fold(0u64, |sum, (_, fee, ..)| sum.checked_add(*fee));
+            (fee.ok_or_else(|| wrong("amount", "the fees are more than an amount holds"))?, chosen.len())
+        };
+        return Ok(Zeroizing::new(format!(r#"{{"fee":{fee},"payments":{payments}}}"#)));
+    }
+    let amount = request.get("amount").number().ok_or_else(|| wrong("amount", "a whole number of units"))?;
     // A payment spends the two newest pools' notes, so its fee is reckoned on them.
     let chosen = |pays| wallet::parts(view.free(), pays, amount, 0, scale).and_then(|parts| fees(&parts));
     let open = |coins, outputs| tx::open_bytes(coins, 1, outputs, view.end.height);
+    let (from_public, to_public) =
+        (request.get("from").text() == Some("public"), request.get("to").text().is_some_and(public));
     let fee = match (request.get("for").text(), request.get("direction").text()) {
-        (Some("send"), _) if request.get("from").text() == Some("public") => {
+        (Some("send"), _) if from_public && !to_public => {
+            let loose: Vec<_> = view.loose().cloned().collect();
+            let chosen = wallet::gather(&loose, amount, 1, view.end.height, scale).map(|(_, fee)| (fee, 1));
+            chosen.or_else(|| Some((wallet::fee_at(0, 1, open(1, 1), scale)?, 1)))
+        }
+        (Some("send"), _) if from_public => {
             let chosen = wallet::public_parts(&view.public, amount, view.end.height, scale);
             chosen.map_or_else(|| Some((wallet::fee_at(0, 0, open(1, 2), scale)?, 1)), |parts| fees(&parts))
         }
-        (Some("send"), _) => chosen(usize::from(!request.get("to").text().is_some_and(public))),
+        (Some("send"), _) => chosen(if to_public { 0 } else { view.room(1, amount) }),
+        // One transaction: the seller's note, its pointer and the arbiter's note.
+        (Some("escrow-pay"), _) => amount
+            .checked_add(wallet::escrow::LEAST)
+            .and_then(|paid| wallet::choose(view.free(), 3, paid, 0, scale))
+            .map(|(_, fee)| (fee, 1)),
         (Some("move"), Some("unshield")) => chosen(0),
         (Some("move"), Some("shield")) => {
             let loose: Vec<_> = view.loose().cloned().collect();
@@ -1433,25 +1853,326 @@ fn fee(view: &Ledger, request: &Json) -> Answer {
             // With no coins to shield, the fee one coin's shielding would pay.
             parts.map_or_else(|| Some((wallet::shield_fee(amount, open(1, 1), scale)?, 1)), |parts| fees(&parts))
         }
-        _ => return Err(wrong("call", "for is send or move, and a move's direction shield or unshield")),
+        _ => return Err(wrong("call", "for is send, move or escrow-pay, and a move's direction shield or unshield")),
     };
     let (fee, payments) = fee.ok_or_else(|| refused(&waiting(view)))?;
     Ok(Zeroizing::new(format!(r#"{{"fee":{fee},"payments":{payments}}}"#)))
 }
 
+/// Each escrow the wallet is in, as `escrow-list` shows it: amounts in units, the lock as a lock file holds it, and
+/// what an arbiter does not see as null.
+fn escrows(view: &Ledger) -> Zeroizing<String> {
+    let shown = |number: Option<u64>| number.map_or_else(|| "null".to_owned(), |number| number.to_string());
+    let each: Vec<String> = view
+        .escrows()
+        .iter()
+        .map(|held| {
+            let role = match held.role {
+                wallet::escrow::Role::Buyer => "buyer",
+                wallet::escrow::Role::Seller => "seller",
+                wallet::escrow::Role::Arbiter => "arbiter",
+            };
+            format!(
+                r#"{{"place":{},"role":"{role}","amount":{},"lock":{},"return_height":{},"released":{}}}"#,
+                held.place,
+                shown(held.value),
+                quote(&wallet::lock_text(crate::swap::kind(held.with), &held.lock)),
+                shown(held.height),
+                held.released
+            )
+        })
+        .collect();
+    Zeroizing::new(format!(r#"{{"escrows":[{}]}}"#, each.join(",")))
+}
+
+/// The wallet's tokens and objects, and those it offers, as `items` shows them, all or those of one `issuer`: of each
+/// `count` from `from` on, the newest first.
+fn items(view: &Ledger, (from, count): (u64, u64), issuer: Option<keys::TAddr>) -> Zeroizing<String> {
+    let [from, count] = [from, count].map(|n| usize::try_from(n).unwrap_or(usize::MAX));
+    let since: BTreeMap<Digest, u64> = view.history.iter().map(|told| (told.tx, told.height)).collect();
+    let lies = |coin: &wallet::Public| {
+        let height = since.get(&coin.tx).map_or("null".into(), u64::to_string);
+        format!(r#""height":{height},"waits":{}"#, !view.unsent(&coin.mark()))
+    };
+    let of = |asset: &tx::Asset| issuer.is_none_or(|issuer| issuer == *wallet::told::issuer(asset));
+    let held: Vec<_> = view.items.iter().rev().filter(|(_, asset)| of(asset)).collect();
+    let open: Vec<_> = view.offers.iter().rev().filter(|lot| of(&lot.asset)).collect();
+    let items = held.iter().skip(from).take(count).map(|(coin, asset)| {
+        let at = view.payable(coin.address).map_or("null".into(), |at| quote(&wallet::t_text(&at)));
+        format!(r#"{{{},"address":{at},{}}}"#, item(coin, asset), lies(coin))
+    });
+    let offers = open.iter().skip(from).take(count);
+    let offers = offers.map(|lot| format!("{{{},{}}}", offered(lot), lies(&lot.coin)));
+    let (items, offers) = (items.collect::<Vec<_>>().join(","), offers.collect::<Vec<_>>().join(","));
+    let notes: Vec<_> = view.things().filter(|(_, form)| form.as_ref().map_or(issuer.is_none(), &of)).collect();
+    let private = notes.iter().rev().skip(from).take(count).map(|(coin, form)| {
+        let price = view.sales().find(|(sale, _)| sale.nullifier == coin.nullifier).map(|(_, price)| price);
+        let price = price.map_or("null".into(), |price| price.to_string());
+        let (amount, waits) = (coin.note.thing.amount, !view.unsent(&coin.nullifier));
+        let much =
+            if let Some(tx::Asset::Token(token, _)) = form { placed(amount, token.places) } else { amount.to_string() };
+        let what = form.as_ref().map_or_else(String::new, |form| format!(",{}", thing(form)));
+        let (place, coins, height) = (coin.position, coin.note.value, coin.height);
+        format!(
+            r#"{{"place":{place},"coins":{coins},"much":{},"price":{price},"height":{height},"waits":{waits}{what}}}"#,
+            quote(&much)
+        )
+    });
+    let private = private.collect::<Vec<_>>().join(",");
+    let (held, open, notes) = (held.len(), open.len(), notes.len());
+    let of = format!(r#"{{"items":{held},"offers":{open},"private":{notes}}}"#);
+    Zeroizing::new(format!(r#"{{"items":[{items}],"offers":[{offers}],"private":[{private}],"of":{of}}}"#))
+}
+
+/// The issuer a request for `items` names, if it does.
+fn issuer(request: &Json) -> Result<Option<keys::TAddr>, Wrong> {
+    let named = request.get("issuer");
+    if named == &Json::Null {
+        return Ok(None);
+    }
+    let issuer = named.text().and_then(|text| wallet::t_parse(text.trim()));
+    issuer.map(Some).ok_or_else(|| wrong("address", "an issuer is a public address"))
+}
+
+/// The fields of what `asset` is, with the `coin` under it.
+fn item(coin: &wallet::Public, asset: &tx::Asset) -> String {
+    format!(r#""item":"{}","holds":{},{}"#, crate::items::code(coin), coin.value, thing(asset))
+}
+
+/// What `rule-read` answers of `text`, a rule or a contract.
+fn ruled(text: &str) -> Answer {
+    let contracted = wallet::ruled::Contracted::parse(text.trim());
+    let contract = contracted.is_some();
+    let rule = contracted.map_or_else(|| rule::text::Rule::read(text), |contracted| Ok(contracted.rule));
+    let rule = rule.map_err(|why| wrong("rule", &why))?;
+    let names = |names: &[(String, _)]| names.iter().map(|(name, _)| quote(name)).collect::<Vec<_>>().join(",");
+    let (state, told) = (names(&rule.state), names(&rule.told));
+    let text = quote(&rule.text);
+    Ok(Zeroizing::new(format!(r#"{{"rule":{text},"state":[{state}],"told":[{told}],"contract":{contract}}}"#)))
+}
+
+/// What lies beside the coins of a note, as `items` tells a thing.
+fn beside(view: &Ledger, thing_: &note::Thing) -> String {
+    if thing_.amount == 0 {
+        return "null".into();
+    }
+    format!("{{{}}}", crate::rules::beside(view, thing_).map_or_else(String::new, |asset| thing(&asset)))
+}
+
+/// What a contract holds: its state by name, the coins and the thing beside them.
+fn holds(view: &Ledger, contracted: &Contracted, state: &rule::State, (coins, its): (u64, &note::Thing)) -> String {
+    let words = crate::rules::told(contracted, state)
+        .map(|(name, value, own)| format!(r#"{{"name":{},"value":{},"own":{own}}}"#, quote(name), quote(&value)));
+    let words = words.collect::<Vec<_>>().join(",");
+    format!(r#""state":[{words}],"coins":{coins},"thing":{}"#, beside(view, its))
+}
+
+/// The private contracts the wallet follows, and what was paid into one and comes back to it.
+fn contracts(view: &Ledger) -> Zeroizing<String> {
+    let waits = |coin: &wallet::Owned| !view.unsent(&coin.nullifier);
+    let each = (1..).zip(&view.contracts).map(|(number, contracted): (u32, _)| {
+        let held = contracted.held.iter().map(|(state, (coin, _))| {
+            let its = holds(view, contracted, state, (coin.note.value, &coin.note.thing));
+            let (paid_in, own) = (contracted.paid_in.contains(&coin.nullifier), crate::rules::own(view, coin));
+            let back = format!(r#"{{"height":{},"own":{own}}}"#, crate::rules::back(coin));
+            format!(r#"{{{its},"back":{back},"paid_in":{paid_in},"waits":{}}}"#, waits(coin))
+        });
+        let held = held.collect::<Vec<_>>().join(",");
+        let (text, own) = (quote(&contracted.rule.text), quote(&crate::rules::worded(&contracted.own)));
+        format!(r#"{{"number":{number},"rule":{text},"own":{own},"holds":[{held}]}}"#)
+    });
+    let backs = view.backs.iter().map(|(coin, _)| {
+        let (its, height) = (beside(view, &coin.note.thing), crate::rules::back(coin));
+        let (place, coins, waits) = (coin.position, coin.note.value, waits(coin));
+        format!(r#"{{"place":{place},"coins":{coins},"thing":{its},"height":{height},"waits":{waits}}}"#)
+    });
+    let (each, backs) = (each.collect::<Vec<_>>().join(","), backs.collect::<Vec<_>>().join(","));
+    Zeroizing::new(format!(r#"{{"contracts":[{each}],"backs":[{backs}]}}"#))
+}
+
+/// What a payment into a private contract, or a call of one, would do, by the view.
+fn rule_asked(view: &Ledger, reader: &Reader, request: &Json) -> Answer {
+    let call = request.get("for").text().filter(|call| ["rule-pay", "rule-call"].contains(call));
+    let (command, rest) = order(view, call.ok_or_else(|| wrong("call", "for is rule-pay or rule-call"))?, request)?;
+    let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+    let person = home(reader).ok_or_else(|| wrong("node", "the chain is not read yet"))?;
+    let asked = crate::rules::asked(command, &rest, None, &person, view).map_err(|e| refused(&e))?;
+    let (contracted, calling, needs) = asked;
+    let needs = needs.iter().map(|(says, holds)| format!(r#"{{"says":{},"holds":{holds}}}"#, quote(says)));
+    let needs = needs.collect::<Vec<_>>().join(",");
+    let then = calling.next[0].map_or("null".into(), |goes| {
+        let its = note::Thing { amount: goes.amount, asset: calling.asset() };
+        format!("{{{}}}", holds(view, contracted, &goes.state, (goes.value, &its)))
+    });
+    Ok(Zeroizing::new(format!(r#"{{"fee":{},"needs":[{needs}],"then":{then}}}"#, calling.fee)))
+}
+
+/// The words of `rule-pay` or `rule-call` after the command, as `request` has them.
+fn calling_rule(pays: bool, request: &Json) -> Result<Vec<String>, Wrong> {
+    let number = |key: &str, why| request.get(key).number().ok_or_else(|| wrong("amount", why));
+    let much = |of: &Json| of.get("much").text().map(str::to_owned);
+    let mut words = vec![number("number", "a contract's number as rule-list gives it")?.to_string()];
+    if pays {
+        words.push(wallet::coins(number("coins", "a whole number of units")?));
+        words.push(number("height", "the block it comes back from")?.to_string());
+    }
+    if let Some(stays) = request.get("stays").number() {
+        words.push(format!("stays={}", wallet::coins(stays)));
+    }
+    if let Some(holds) = request.get("holds").text() {
+        words.push(format!("amount={holds}"));
+    }
+    if let Some(place) = request.get("item").number() {
+        words.push(format!("item={place}{}", much(request).map_or_else(String::new, |much| format!(":{much}"))));
+    }
+    if let to @ Json::Object(_) = request.get("to") {
+        let address = to.get("address").text().map(str::trim).filter(|to| wallet::parse(to).is_some());
+        let address = address.ok_or_else(|| wrong("address", "a contract pays a private address"))?;
+        words.push(format!("to={address}:{}", wallet::coins(to.get("coins").number().unwrap_or(0))));
+        words.extend(much(to).map(|much| format!("gives={much}")));
+    }
+    for (key, before) in [("set", "after"), ("tell", "told")] {
+        let Json::Object(given) = request.get(key) else { continue };
+        for (name, value) in given {
+            let value = value.text().map(str::to_owned).or(value.number().map(|value| value.to_string()));
+            let value = value.ok_or_else(|| wrong("rule", "a word is a number, a name in hex or me"))?;
+            words.push(format!("{before}.{name}={value}"));
+        }
+    }
+    words.extend((request.get("ends") == &Json::Bool(true)).then(|| "ends".to_owned()));
+    Ok(words)
+}
+
+/// The call to a full contract that `request` names.
+fn calling(view: &Ledger, request: &Json) -> Result<Calling, Wrong> {
+    let to = request.get("contract").text().and_then(tx::address::t_parse);
+    let to = tx::To::At(to.ok_or_else(|| wrong("address", "a contract is a public address"))?);
+    let words = login::bytes(request.get("words").text().unwrap_or_default());
+    let words = words.ok_or_else(|| wrong("call", "a call's words are bytes in hex"))?;
+    let gives = if let Json::List(gives) = request.get("gives") { &gives[..] } else { &[] };
+    let part = |give: &Json| {
+        let code = give.get("item").text().ok_or_else(|| wrong("item", "an item's code as items gives it"))?;
+        let part = give.get("amount").text().map_or_else(|| code.to_owned(), |amount| format!("{code}={amount}"));
+        crate::contracts::part(view, &part).map_err(|_| wrong("item", "no such item, or not so much of it"))
+    };
+    let (from, gives) = gives.iter().map(part).collect::<Result<_, _>>()?;
+    Ok(Calling { by: 0, to, words, coins: request.get("coins").number().unwrap_or(0), gives, from, payer: None })
+}
+
+/// A call to a full contract tried and not signed yet.
+struct Called {
+    /// The number it waits under, which no other call of this program has.
+    number: u64,
+    ready: Ready,
+    /// The request of the site that asks for it, if one does, and where on the web the answer goes.
+    site: Option<(login::Request, String)>,
+}
+
+/// What a call does, as `contract-ask` answers it, and what site `asked` for it.
+fn called(number: u64, ready: &Ready, asked: Option<&login::Request>) -> Zeroizing<String> {
+    let Some(full) = &ready.tx.full else { return Zeroizing::new("null".into()) };
+    let list = |things: &mut dyn Iterator<Item = &tx::Asset>| {
+        things.map(|asset| format!("{{{}}}", thing(asset))).collect::<Vec<_>>().join(",")
+    };
+    let (gives, least) = (list(&mut full.gives.iter()), list(&mut full.least.1.iter()));
+    // What leaves for another address is shown as well: a contract may pay out what it holds for whoever calls it.
+    let others = ready.done.outs.iter().filter(|out| out.to != full.back).map(|out| {
+        let (to, things) = (quote(&wallet::t_text(&out.to)), list(&mut out.carries.iter()));
+        format!(r#"{{"to":{to},"coins":{},"things":[{things}]}}"#, out.coins)
+    });
+    let others = others.collect::<Vec<_>>().join(",");
+    let head = asked.map_or_else(String::new, |asked| {
+        let (site, address) = (quote(&asked.site), shown(&wallet::t_text(&asked.address)));
+        let (pays, calls) = (!ready.tx.t_inputs.is_empty(), ready.theirs);
+        format!(
+            r#""site":{site},"ends":{},"address":{address},"site_pays":{pays},"site_calls":{calls},"#,
+            asked.expires
+        )
+    });
+    Zeroizing::new(format!(
+        r#"{{"asked":{number},{head}"contract":{},"coins":{},"lays":{},"fee":{},"gives":[{gives}],"least":{{"coins":{},"things":[{least}]}},"beside":[{}],"others":[{others}]}}"#,
+        quote(&wallet::t_text(&ready.at)),
+        full.coins,
+        full.lays,
+        ready.tx.fee,
+        full.least.0,
+        list(&mut ready.beside()),
+    ))
+}
+
+/// The fields of what `asset` is.
+fn thing(asset: &tx::Asset) -> String {
+    let hex = |bytes: &[u8]| quote(&rpc::hex(bytes));
+    let (issuer, marks, what) = match asset {
+        tx::Asset::Token(token, amount) => {
+            let (name, amount) = (quote(&crate::draft::name(token)), quote(&placed(*amount, token.places)));
+            let token_ = format!(r#""token":{{"name":{name},"amount":{amount}}},"object":null,"nft":null"#);
+            (token.issuer, token.marks, token_)
+        }
+        tx::Asset::Object { issuer, marks, data } => {
+            let nft = nft::Form::read(data).map_or("null".into(), |(form, _)| {
+                let (kind, number, card, from) = (form.kind, form.number, hex(&form.card), quote(&form.from));
+                format!(r#"{{"kind":{kind},"number":{number},"card":{card},"from":{from}}}"#)
+            });
+            (*issuer, *marks, format!(r#""token":null,"object":{},"nft":{nft}"#, hex(data)))
+        }
+    };
+    let (issuer, marks) = (quote(&wallet::t_text(&issuer)), quote(marked(marks).trim_matches([' ', '(', ')'])));
+    format!(r#""issuer":{issuer},"marks":{marks},{what}"#)
+}
+
+/// The fields of an offer: what is offered, and what it asks.
+fn offered(lot: &Lot) -> String {
+    let (what, price, text) = (item(&lot.coin, &lot.asset), lot.offer.price, quote(&lot.text()));
+    let seller = quote(&wallet::t_text(&lot.offer.seller));
+    let buyer = lot.offer.buyer.map_or("null".into(), |buyer| quote(&wallet::t_text(&buyer)));
+    format!(r#"{what},"price":{price},"seller":{seller},"buyer":{buyer},"offer":{text}"#)
+}
+
+/// What a private offer says it sells, and for how much.
+fn read(offer: &wallet::sale::Offer) -> Zeroizing<String> {
+    let (price, coins, what) = (offer.price, offer.value, thing(&offer.asset));
+    Zeroizing::new(format!(r#"{{"price":{price},"coins":{coins},{what}}}"#))
+}
+
+/// The text of the private offer of what is for sale at the place a request names, and how many blocks until it is good
+/// for as long as the item is there.
+fn to_hand_on(view: &Ledger, request: &Json) -> Answer {
+    let offer = request.get("place").number().and_then(|place| view.offer_of(place));
+    let (offer, lacks) = offer.ok_or_else(|| wrong("item", "nothing for sale at that place, or not known yet"))?;
+    Ok(Zeroizing::new(format!(r#"{{"offer":{},"lacks":{lacks}}}"#, quote(&offer.text()))))
+}
+
+/// The private offer whose text a request brings.
+fn for_sale(request: &Json) -> Result<wallet::sale::Offer, Wrong> {
+    let offer = request.get("offer").text().and_then(|text| wallet::sale::Offer::parse(text.trim()));
+    offer.ok_or_else(|| wrong("offer", "no offer of this network, or not whole"))
+}
+
+/// The offer whose text a request brings.
+fn lot(request: &Json) -> Result<Lot, Wrong> {
+    let lot = request.get("offer").text().and_then(Lot::parse);
+    lot.ok_or_else(|| wrong("offer", "the offer cannot be read: it is of another network, or not whole"))
+}
+
 /// The answer to a payment, `went` whether it left: a payment too large for one transaction goes in several, `txids`
 /// the ID of each, `txid` the first's. One stopped part way answers those sent, which stand, with `left`, the units
-/// not paid, and `why`: the rest is what to pay again, not the whole.
+/// not paid, and `why`: the rest is what to pay again, not the whole. `waits` is there if the part that failed may have
+/// left: its units, in neither. If that was the first part, `txids` is empty and `txid` is null.
 fn answered(sent: io::Result<Vec<Digest>>, went: bool) -> Answer {
     let (ids, partly) = match sent {
         Ok(ids) => (ids, String::new()),
         Err(e) => match e.get_ref().and_then(|inner| inner.downcast_ref::<crate::Partly>()) {
-            Some(partly) => (partly.ids.clone(), format!(r#","left":{},"why":{}"#, partly.left, quote(&partly.why))),
+            Some(partly) => {
+                let waits = if partly.waits > 0 { format!(r#","waits":{}"#, partly.waits) } else { String::new() };
+                (partly.ids.clone(), format!(r#","left":{}{waits},"why":{}"#, partly.left, quote(&partly.why)))
+            }
             None => return Err(ended(&e, went)),
         },
     };
     let ids: Vec<String> = ids.iter().map(|id| quote(&rpc::hex(id))).collect();
-    let first = ids.first().ok_or_else(|| wrong("amount", "nothing to pay"))?;
+    let first = ids.first().map(String::as_str).or((!partly.is_empty()).then_some("null"));
+    let first = first.ok_or_else(|| wrong("amount", "nothing to pay"))?;
     Ok(Zeroizing::new(format!(r#"{{"txid":{first},"txids":[{}]{partly}}}"#, ids.join(","))))
 }
 
@@ -1460,15 +2181,62 @@ fn fees<T, U>(parts: &[(T, u64, U)]) -> Option<(u64, usize)> {
     Some((parts.iter().try_fold(0u64, |sum, (_, fee, _)| sum.checked_add(*fee))?, parts.len()))
 }
 
-/// The wallet command a `send`, `move`, `relay-bond` or `relay-end` is, and what follows it as the command's own words
-/// would.
+/// The wallet command a `send`, `move`, `relay-bond`, `relay-end` or escrow call is, and what follows it as the
+/// command's own words would.
 fn order(view: &Ledger, call: &str, request: &Json) -> Result<(&'static str, Vec<String>), Wrong> {
     let relay = || {
         let name = request.get("name").text().and_then(crate::release::name);
         name.map(|name| crate::release::hex(&name)).ok_or_else(|| wrong("name", "a relay's name is 64 hex digits"))
     };
-    if call == "relay-end" {
-        return Ok(("relay-end", vec![relay()?]));
+    let private = |key| {
+        let to = request.get(key).text().map(str::trim).filter(|to| wallet::parse(to).is_some());
+        to.map(String::from).ok_or_else(|| wrong("address", "not a private address"))
+    };
+    let item = || {
+        let item = request.get("item").text().map(str::to_owned);
+        item.ok_or_else(|| wrong("item", "an item's code as items gives it"))
+    };
+    let open = |key| {
+        let to = request.get(key).text().map(str::trim).filter(|to| public(to));
+        to.map(String::from).ok_or_else(|| wrong("address", "a token or an object goes to a public address"))
+    };
+    match call {
+        "item-shield" => return Ok(("item-shield", vec![item()?])),
+        "item-pay" => return Ok(("item-pay", passed(request, Some(private("to")?))?)),
+        "item-unshield" => return Ok(("item-unshield", passed(request, Some(open("to")?))?)),
+        "sale-make" => {
+            let price = request.get("price").number().filter(|price| *price > 0);
+            let price = price.ok_or_else(|| wrong("amount", "a price is a whole number of units above 0"))?;
+            return Ok(("sale-make", passed(request, Some(wallet::coins(price)))?));
+        }
+        "sale-buy" => return Ok(("sale-buy", vec![for_sale(request)?.text()])),
+        "sale-cancel" => return Ok(("sale-cancel", passed(request, None)?)),
+        "item-give" => return Ok(("item-give", vec![item()?, open("to")?])),
+        "offer-make" => {
+            let price = request.get("price").number().filter(|price| *price >= tx::LEAST);
+            let price = price.ok_or_else(|| wrong("amount", &format!("a price is {} units at least", tx::LEAST)))?;
+            let buyer = if request.get("buyer") == &Json::Null { None } else { Some(open("buyer")?) };
+            let rest = [item()?, wallet::coins(price), "-".into()];
+            return Ok(("offer-make", rest.into_iter().chain(buyer).collect()));
+        }
+        "offer-buy" => return Ok(("offer-buy", vec![lot(request)?.text()])),
+        "offer-cancel" => return Ok(("offer-cancel", vec![item()?])),
+        "relay-end" => return Ok(("relay-end", vec![relay()?])),
+        "rule-pay" => return Ok(("rule-pay", calling_rule(true, request)?)),
+        "rule-call" => return Ok(("rule-call", calling_rule(false, request)?)),
+        "rule-back" => return Ok(("rule-back", vec![place(request)?])),
+        "escrow-release" => return Ok(("escrow-release", vec![place(request)?, private("to")?])),
+        "escrow-claim" => return Ok(("escrow-claim", vec![place(request)?])),
+        "escrow-refund" => return Ok(("escrow-refund", vec![place(request)?])),
+        "cancel" => {
+            let id = request.get("payment").text().map(str::to_owned);
+            return Ok(("cancel", vec![id.ok_or_else(|| wrong("payment", "a payment's id as activity gives it"))?]));
+        }
+        _ => {}
+    }
+    if let ("send", Json::List(people)) = (call, request.get("people")) {
+        let from_public = request.get("from").text() == Some("public");
+        return Ok((if from_public { "shield-to" } else { "pay" }, several(people)?.concat()));
     }
     let amount = request.get("amount").number().filter(|amount| *amount > 0);
     let coins = wallet::coins(amount.ok_or_else(|| wrong("amount", "a whole number of units above 0"))?);
@@ -1478,22 +2246,23 @@ fn order(view: &Ledger, call: &str, request: &Json) -> Result<(&'static str, Vec
             let word = word.ok_or_else(|| wrong("word", "not what node --word prints"))?;
             Ok(("relay-bond", vec![word.into(), coins]))
         }
-        ("send", _) => {
-            let to = request.get("to").text().map(str::trim).ok_or_else(|| wrong("address", "no address"))?;
-            if request.get("from").text() == Some("public") {
-                let to =
-                    public(to).then_some(to).ok_or_else(|| wrong("address", "public coins pay a public address"))?;
-                return Ok(("pay-public", vec![to.into(), coins]));
-            }
-            if public(to) {
-                return Ok(("unshield", vec![to.into(), coins]));
-            }
-            wallet::parse(to).ok_or_else(|| wrong("address", "not an address"))?;
+        ("escrow-pay", _) => {
+            let blocks = request.get("blocks").number().filter(|blocks| *blocks > 0);
+            let blocks = blocks.ok_or_else(|| wrong("blocks", "a whole number of blocks above 0"))?;
             let memo = request.get("memo").text().unwrap_or_default();
             if memo.len() > note::MEMO {
                 return Err(wrong("memo", &format!("a memo is {} bytes at most", note::MEMO)));
             }
-            Ok(("pay", vec![to.into(), coins, memo.into()]))
+            let (to, arbiter) = (private("to")?, private("arbiter")?);
+            Ok(("escrow-pay", vec![to, coins, arbiter, blocks.to_string(), memo.into()]))
+        }
+        ("send", _) => {
+            let to = request.get("to").text().map(str::trim).ok_or_else(|| wrong("address", "no address"))?;
+            let from_public = request.get("from").text() == Some("public");
+            if public(to) {
+                return Ok((if from_public { "pay-public" } else { "unshield" }, vec![to.into(), coins]));
+            }
+            Ok((if from_public { "shield-to" } else { "pay" }, payee(request)?.to_vec()))
         }
         ("move", Some("shield")) => {
             let loose: Vec<_> = view.loose().cloned().collect();
@@ -1506,6 +2275,44 @@ fn order(view: &Ledger, call: &str, request: &Json) -> Result<(&'static str, Vec
         }
         _ => Err(wrong("call", "a move's direction is shield or unshield")),
     }
+}
+
+/// The place of a note, as a command takes it.
+fn place(request: &Json) -> Result<String, Wrong> {
+    let place = request.get("place").number().map(|place| place.to_string());
+    place.ok_or_else(|| wrong("place", "a place as the list it is in gives it"))
+}
+
+/// What a note holds at a place, or so much of it, and to whom it goes or for what.
+fn passed(request: &Json, to: Option<String>) -> Result<Vec<String>, Wrong> {
+    let much = request.get("much").text().map(str::to_owned);
+    let memo = request.get("memo").text().filter(|memo| !memo.is_empty()).map(str::to_owned);
+    if memo.is_some() && much.is_none() {
+        return Err(wrong("amount", "with a memo, how much of it goes too"));
+    }
+    Ok([Some(place(request)?), to, much, memo].into_iter().flatten().collect())
+}
+
+/// One paid privately, as the command's own words name it: the address, the amount in coins and the memo.
+fn payee(request: &Json) -> Result<[String; 3], Wrong> {
+    let to = request.get("to").text().map(str::trim).filter(|to| wallet::parse(to).is_some());
+    let to = to.ok_or_else(|| wrong("address", "not a private address"))?;
+    let amount = request.get("amount").number().filter(|amount| *amount > 0);
+    let amount = amount.ok_or_else(|| wrong("amount", "a whole number of units above 0"))?;
+    let memo = request.get("memo").text().unwrap_or_default();
+    if memo.len() > note::MEMO {
+        return Err(wrong("memo", &format!("a memo is {} bytes at most", note::MEMO)));
+    }
+    Ok([to.into(), wallet::coins(amount), memo.into()])
+}
+
+/// Each of `people` paid by one `send`; what is wrong with one says which, counted from 1.
+fn several(people: &[Json]) -> Result<Vec<[String; 3]>, Wrong> {
+    if people.is_empty() {
+        return Err(wrong("people", "nobody to pay"));
+    }
+    let one = |(at, one)| payee(one).map_err(|(code, why)| (code, format!("payee {at}: {why}")));
+    (1..).zip(people).map(one).collect()
 }
 
 /// Whether `to` is a public address alone: a unified one is paid at its private receiver.
@@ -1529,8 +2336,47 @@ fn refused(e: &io::Error) -> Wrong {
     let code = match () {
         () if why.starts_with("too little until older notes move") => "moving",
         () if why.starts_with("too little") => "funds",
-        () if why.starts_with("a bond is") => "amount",
+        () if why.starts_with("a bond is") || why.starts_with("a public payment is") => "amount",
         () if why.starts_with("relays") => "relays",
+        () if [
+            "no one item",
+            "the item is in",
+            "a token its issuer can freeze",
+            "no note",
+            "its issuer keeps",
+            "not an amount",
+        ]
+        .iter()
+        .any(|no| why.starts_with(no)) =>
+        {
+            "item"
+        }
+        () if ["the offer is gone", "the chain holds no such note"].iter().any(|no| why.starts_with(no)) => "gone",
+        () if why.starts_with("the offer") => "offer",
+        () if why.starts_with("there is no contract") => "contract",
+        () if ["the contract says no", "the call comes to more", "no transaction may"]
+            .iter()
+            .any(|no| why.starts_with(no)) =>
+        {
+            "refuses"
+        }
+        () if [
+            "the rule",
+            "the contract holds nothing",
+            "a call of it",
+            "say what",
+            "it comes back",
+            "the block it",
+        ]
+        .iter()
+        .any(|no| why.starts_with(no)) =>
+        {
+            "rule"
+        }
+        () if why.starts_with("no contract") => "number",
+        () if why.starts_with("the site pays") => "payer",
+        () if why.starts_with("the site's call keeps") => "keeps",
+        () if why.starts_with("this network's blocks") => "call",
         () if e.kind() == ErrorKind::InvalidInput => "address",
         () => "node",
     };
@@ -1642,7 +2488,20 @@ fn own(stream: &impl std::os::windows::io::AsHandle) -> io::Result<std::fs::File
 mod tests {
     use super::*;
     use keys::Identity;
-    use wallet::{Paid, Viewer};
+    use wallet::Viewer;
+    use wallet::told::Did;
+
+    /// The link to a node that takes it and says nothing.
+    fn silent() -> Node<TcpStream> {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let other = std::thread::spawn(move || {
+            link::accept(&mut listener.accept().unwrap().0, [3; 32]).unwrap();
+        });
+        let node = Node::connect(TcpStream::connect(at).unwrap(), [5; 64]).unwrap();
+        other.join().unwrap();
+        node
+    }
 
     /// A service over a store in a folder of its own, with no node.
     fn service(store: &Path) -> Service<'_> {
@@ -1658,11 +2517,18 @@ mod tests {
             relays: Mutex::new(None),
             told: Mutex::new(String::new()),
             words_on: Mutex::default(),
+            leave: Mutex::new(None),
+            call: Mutex::new(None),
             link: Mutex::new(None),
             listening: std::sync::atomic::AtomicBool::new(false),
             reading: std::sync::atomic::AtomicBool::new(false),
             done: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    /// The view keys of a wallet whose store is nowhere.
+    fn reader() -> Reader {
+        Reader::new(&[7; 32], &std::env::temp_dir().join("coin-serve-no-store"))
     }
 
     fn asked(service: &Service, text: &str) -> Result<String, &'static str> {
@@ -1672,19 +2538,30 @@ mod tests {
 
     #[test]
     fn the_stores_balance_answers_at_once_marked_reading() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-kept-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-kept");
         let store = folder.join("store");
         let seed = [4; 32];
         let mut view = Ledger::new(Viewer::new(&seed, ADDRESSES));
         view.end.height = 42;
-        std::fs::write(&store, wallet::store(&Reader::new(&seed, &store).key, &view.encode(), [1; 12])).unwrap();
+        view.items = vec![(wallet::Public { tx: [2; 64], index: 0, address: 0, value: 10_000 }, boat())];
+        std::fs::write(
+            &store,
+            wallet::store(&Reader::new(&seed, &store).key, wallet::Kept::View, &view.encode(), [1; 12]),
+        )
+        .unwrap();
         let service = service(&store);
         let words = wallet::words(&seed);
         asked(&service, &format!(r#"{{"call":"restore","words":"{}","passphrase":"one"}}"#, *words)).unwrap();
         let balance = rpc::parse(&asked(&service, r#"{"call":"balance"}"#).unwrap()).unwrap();
         assert_eq!(balance.get("height").number(), Some(42));
         assert!(asked(&service, r#"{"call":"balance"}"#).unwrap().ends_with(r#""reading":true}"#));
+        let held = |issuer: &str| {
+            let items = asked(&service, &format!(r#"{{"call":"items"{issuer}}}"#))?;
+            Ok(rpc::parse(&items).unwrap().get("of").get("items").number().unwrap())
+        };
+        let of = |issuer: u8| held(&format!(r#","issuer":"{}""#, wallet::t_text(&[issuer; keys::T_ADDR])));
+        assert_eq!((held(""), of(8), of(9)), (Ok(1), Ok(1), Ok(0)), "all, or one issuer's");
+        assert_eq!((held(r#","issuer":"here""#), held(r#","issuer":8"#)), (Err("address"), Err("address")));
         let relay = asked(&service, &format!(r#"{{"call":"relay-state","name":"{}"}}"#, "ab".repeat(32))).unwrap();
         let relay = rpc::parse(&relay).unwrap();
         assert_eq!((relay.get("in_force").number(), relay.get("bond").number()), (Some(money::BOND), Some(0)));
@@ -1704,7 +2581,7 @@ mod tests {
         let open = Ledger::decode(Viewer::new(&seed, ADDRESSES), &view.encode());
         assert!(kept(&reader, &store, "127.0.0.1:1", open).is_err(), "one just read is paid from at any block");
         view.end.height = wallet::STEP + 1;
-        std::fs::write(&store, wallet::store(&reader.key, &view.encode(), [2; 12])).unwrap();
+        std::fs::write(&store, wallet::store(&reader.key, wallet::Kept::View, &view.encode(), [2; 12])).unwrap();
         assert!(
             kept(&reader, &store, "127.0.0.1:1", None).is_err(),
             "block 60 is: the node is asked, and is not there"
@@ -1714,8 +2591,8 @@ mod tests {
 
     #[test]
     fn a_payment_in_the_open_goes_from_a_fresh_following_once_with_what_the_store_says_was_sent() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-ready-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        use crate::draft::tests::{drafted, input, leave};
+        let folder = crate::tests::folder("coin-serve-ready");
         let store = folder.join("store");
         let reader = Arc::new(Reader::new(&[6; 32], &store));
         let mut view = Ledger::new(Viewer::new(&[6; 32], ADDRESSES));
@@ -1724,18 +2601,7 @@ mod tests {
         // Another program paid from this store since the following.
         let mut stored = Ledger::decode(reader.viewer.clone(), &view.encode()).unwrap();
         stored.sent.push(sent);
-        std::fs::write(&store, wallet::store(&reader.key, &stored.encode(), [1; 12])).unwrap();
-        let linked = || {
-            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            let at = listener.local_addr().unwrap();
-            let other = std::thread::spawn(move || {
-                let mut stream = listener.accept().unwrap().0;
-                link::accept(&mut stream, [3; 32]).unwrap();
-            });
-            let node = Node::connect(TcpStream::connect(at).unwrap(), [5; 64]).unwrap();
-            other.join().unwrap();
-            node
-        };
+        std::fs::write(&store, wallet::store(&reader.key, wallet::Kept::View, &stored.encode(), [1; 12])).unwrap();
         let service = service(&store);
         let open = |read, ended| Open {
             reader: Arc::clone(&reader),
@@ -1745,7 +2611,7 @@ mod tests {
             read,
             went: true,
             moved: false,
-            ready: Some((ended, linked())),
+            ready: Some((ended, silent())),
         };
         let now = Instant::now();
         *held(&service.open) = Some(open(true, now));
@@ -1753,6 +2619,11 @@ mod tests {
         assert_eq!((paid_from.end.height, paid_from.sent.len()), (42, 1), "its view, and what was sent since");
         assert!(saved.is_some());
         assert!(service.ready(&reader).is_none(), "a link serves one payment");
+        let mut leave = leave(drafted(vec![input([2; 64], None)], ([9; keys::T_ADDR], 9_000, None), None));
+        leave.ends = u64::MAX;
+        *held(&service.leave) = Some(leave);
+        *held(&service.open) = Some(open(true, Instant::now()));
+        assert_eq!(service.ready(&reader).unwrap().0.sent.len(), 2, "with the transaction a site may still bring");
         let stale = now.checked_sub(FRESH).unwrap();
         *held(&service.open) = Some(open(true, stale));
         assert!(service.ready(&reader).is_none(), "a following that ended too long ago is not paid from");
@@ -1763,8 +2634,7 @@ mod tests {
 
     #[test]
     fn a_payment_sent_while_a_following_asks_the_node_stays_in_the_list_and_the_view() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-meanwhile-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-meanwhile");
         let store = folder.join("store");
         let reader = Reader::new(&[7; 32], &store);
         let tx = tx::Tx {
@@ -1779,12 +2649,13 @@ mod tests {
             t_inputs: vec![tx::TInput {
                 tx: [2; 64],
                 index: 0,
-                key: [0; keys::T_KEY],
+                key: [0; keys::T_KEY].into(),
                 other: [0; keys::T_ADDR],
-                signature: [0; keys::T_SIGNATURE],
+                signature: [0; keys::T_SIGNATURE].into(),
                 locked: None,
                 fallback: None,
                 multi: None,
+                unsigned: None,
             }],
             t_outputs: vec![],
             fee: 1_000,
@@ -1792,24 +2663,18 @@ mod tests {
             bond: None,
             carried: vec![],
             calls: vec![],
+            full: None,
+            seals: vec![],
         };
         // The following took its view, then a payment from a fresh view was kept in the store and the list.
         let mut view = Ledger::new(Viewer::new(&[7; 32], ADDRESSES));
         view.end.height = 42;
         let mut stored = Ledger::decode(reader.viewer.clone(), &view.encode()).unwrap();
         stored.sent.push(Sent { key: tx.id(), at: 42, pool: None, ends: None, aged: None, id: None, spends: vec![] });
-        std::fs::write(&store, wallet::store(&reader.key, &stored.encode(), [1; 12])).unwrap();
+        std::fs::write(&store, wallet::store(&reader.key, wallet::Kept::View, &stored.encode(), [1; 12])).unwrap();
         assert!(tx::Tx::decode(&tx.encode()).is_some(), "a payment as the list keeps it");
         crate::keep(&reader.key, &store, &[tx.encode()]).unwrap();
-        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let at = listener.local_addr().unwrap();
-        let other = std::thread::spawn(move || {
-            let mut stream = listener.accept().unwrap().0;
-            link::accept(&mut stream, [3; 32]).unwrap();
-        });
-        let mut node = Node::connect(TcpStream::connect(at).unwrap(), [5; 64]).unwrap();
-        other.join().unwrap();
-        service(&store).sent_again(&reader, &mut view, &mut node);
+        service(&store).sent_again(&reader, &mut view, &mut silent());
         assert!(view.sent.iter().any(|sent| sent.key == tx.id()), "the view the following puts up shows it");
         assert_eq!(crate::unmined(&reader.key, &store), [tx.encode()], "and the list to send again keeps it");
         std::fs::remove_dir_all(&folder).unwrap();
@@ -1817,35 +2682,49 @@ mod tests {
 
     #[test]
     fn an_unlock_shows_where_the_wallet_last_read_until_it_reads_again() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-last-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-last");
         let store = folder.join("store");
         let reader = Reader::new(&[4; 32], &store);
-        let at = |height| {
+        let at = |height, kind| {
             let mut view = Ledger::new(Viewer::new(&[4; 32], ADDRESSES));
             view.end.height = height;
-            wallet::store(&reader.key, &view.encode(), [1; 12])
+            wallet::store(&reader.key, kind, &view.encode(), [1; 12])
         };
         let service = service(&store);
         let shown = || service.shown(|view, _| Ok(view.end.height)).unwrap();
-        std::fs::write(&store, at(60)).unwrap();
-        std::fs::write(store.with_extension("last"), at(97)).unwrap();
+        std::fs::write(&store, at(60, wallet::Kept::View)).unwrap();
+        std::fs::write(store.with_extension("last"), at(97, wallet::Kept::Shown)).unwrap();
         service.opened(&[4; 32]);
         assert_eq!(shown(), 97, "the last reading's figures, not the store's");
         assert!(service.viewed(|view, _| Ok(view.end.height == 60)).unwrap(), "a payment goes from the store's");
         held(&service.open).as_mut().unwrap().read = true;
         assert_eq!(shown(), 60, "once read, the view the reading left");
         // One older than the store, as after the command-line wallet read on, is not shown.
-        std::fs::write(store.with_extension("last"), at(40)).unwrap();
+        std::fs::write(store.with_extension("last"), at(40, wallet::Kept::Shown)).unwrap();
         service.opened(&[4; 32]);
         assert_eq!(shown(), 60);
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// A payment in parts that stopped: what may have left stands apart from what was not paid.
+    #[test]
+    fn a_payment_stopped_part_way_tells_what_waits_and_what_is_left() {
+        let told = |sent: &[u8], waits| {
+            let ids = sent.iter().map(|id| [*id; 64]).collect();
+            let partly = crate::Partly { ids, count: 3, waits, left: 4, why: "why".into() };
+            rpc::parse(&answered(Err(io::Error::other(partly)), true).unwrap()).unwrap()
+        };
+        let some = told(&[1, 2], 0);
+        assert_eq!((some.get("left").number(), some.get("waits")), (Some(4), &Json::Null));
+        assert_eq!(some.get("txid").text().map(str::len), Some(128));
+        let none = told(&[], 7);
+        assert_eq!((none.get("left").number(), none.get("waits").number()), (Some(4), Some(7)));
+        assert_eq!((none.get("txid"), none.get("txids")), (&Json::Null, &Json::List(vec![])));
+    }
+
     #[test]
     fn a_move_refused_before_it_left_is_not_the_unlocks_move_and_one_that_may_have_left_is() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-went-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-went");
         let store = folder.join("store");
         let reader = Arc::new(Reader::new(&[4; 32], &store));
         let mut view = Ledger::new(Viewer::new(&[4; 32], ADDRESSES));
@@ -1861,7 +2740,7 @@ mod tests {
         };
         view.sent = vec![sent(1, 40)];
         let keep = |view: &Ledger| {
-            std::fs::write(&store, wallet::store(&reader.key, &view.encode(), [1; 12])).unwrap();
+            std::fs::write(&store, wallet::store(&reader.key, wallet::Kept::View, &view.encode(), [1; 12])).unwrap();
         };
         keep(&view);
         let service = service(&store);
@@ -1907,8 +2786,7 @@ mod tests {
 
     #[test]
     fn the_passphrase_changes_a_forgotten_one_is_replaced_by_the_words_and_addresses_go_out_in_turn() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-pass-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-pass");
         let store = folder.join("store");
         let (seed, other) = ([5; 32], [6; 32]);
         let restore = |words: &str, passphrase: &str| {
@@ -1923,7 +2801,11 @@ mod tests {
         // Forgotten: only this wallet's words, which open its store, seal again; no store, nothing to show it.
         assert_eq!(asked(&service, &restore(&wallet::words(&seed), "three")), Err("exists"), "no store yet");
         let view = Ledger::new(Viewer::new(&seed, ADDRESSES));
-        std::fs::write(&store, wallet::store(&Reader::new(&seed, &store).key, &view.encode(), [1; 12])).unwrap();
+        std::fs::write(
+            &store,
+            wallet::store(&Reader::new(&seed, &store).key, wallet::Kept::View, &view.encode(), [1; 12]),
+        )
+        .unwrap();
         assert_eq!(asked(&service, &restore(&wallet::words(&other), "three")), Err("exists"), "another wallet's");
         let matched = |words: &str| asked(&service, &format!(r#"{{"call":"words-match","words":"{words}"}}"#));
         assert_eq!(matched(&wallet::words(&seed)).as_deref(), Ok(r#"{"matches":true}"#));
@@ -1977,8 +2859,7 @@ mod tests {
 
     #[test]
     fn a_site_is_signed_in_to_by_an_address_of_its_own_and_by_the_same_again() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-login-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-login");
         let store = folder.join("store");
         let (service, now, address) = (service(&store), wallet::clock(), [0; keys::T_ADDR]);
         let link = |site: &str, expires| {
@@ -2012,7 +2893,6 @@ mod tests {
         assert_eq!(signed.get("to").text(), Some("https://play.example/nlz/login"));
         let answer = login::Answer::parse(signed.get("answer").text().unwrap()).unwrap();
         assert!(answer.answers(site, &there, wallet::clock()), "what the site checks");
-        assert_eq!(signed.get("marks").text(), Some(&*answer.request.marks()), "and what it shows");
         assert_eq!(wallet::t_text(&answer.request.address), whole(&signed));
         assert_eq!(answer.request.address, keys::t_address(&keys::transparent(&[7; 32], index(&signed))));
         assert!(wallet::SITES.contains(&index(&signed)));
@@ -2021,16 +2901,16 @@ mod tests {
         // Looked for at once; and the store is read again for it, since these words may have been paid there before.
         let reader = Arc::clone(&held(&service.open).as_ref().unwrap().reader);
         assert_eq!(*held(&reader.sites), [(index(&signed), answer.request.address)]);
-        assert!(reader.watch(&store));
-        site::read(&reader.key, &store).unwrap();
+        assert!(reader.watch(&store).unwrap());
+        site::looked(&reader.key, &store).unwrap();
         assert_eq!(index(&signs(&there, "one", "").unwrap()), index(&signed), "the same address again");
-        assert!(!reader.watch(&store), "read once");
+        assert!(!reader.watch(&store).unwrap(), "read once");
 
         // So it is in a wallet made here, whose words another device may have signed in with first.
         std::fs::write(wallet::birthday_file(&store), "300").unwrap();
         let other = signs(&link("https://other.example", now + 300), "one", "").unwrap();
         assert_ne!(whole(&other), whole(&signed), "another site's is another");
-        assert!(reader.watch(&store));
+        assert!(reader.watch(&store).unwrap());
         assert_eq!(index(&signs(&there, "one", r#","address":0"#).unwrap()), 0, "one of the wallet's own, if asked");
         assert_eq!(index(&signs(&there, "one", "").unwrap()), 0, "then that one, the last used there");
         let listed = rpc::parse(&asked(&service, r#"{"call":"logins"}"#).unwrap()).unwrap();
@@ -2048,8 +2928,7 @@ mod tests {
 
     #[test]
     fn an_action_is_told_in_the_wallets_words_and_signed_by_the_address_it_names() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-action-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-action");
         let store = folder.join("store");
         let (service, now, site) = (service(&store), wallet::clock(), "https://play.example");
         let words = wallet::words(&[7; 32]);
@@ -2073,6 +2952,7 @@ mod tests {
             deposit: 0,
             pays: vec![],
             uses: vec![(20, "old rope".into()), (3, "tar".into())],
+            transaction: None,
         };
         let bare = login::Action { word: None, with: 0, part: None, uses: vec![], ..boat.clone() };
         let link = |address, action: &login::Action, expires| {
@@ -2114,7 +2994,7 @@ mod tests {
         ];
         for (action, says) in said {
             let answer = asks(&link(own(7, 2), &action, ends)).unwrap();
-            assert!(answer.ends_with(&format!(r#""says":[{says}]}}"#)), "{answer}");
+            assert!(answer.ends_with(&format!(r#""says":[{says}],"tokens":[]}}"#)), "{answer}");
             assert!(answer.starts_with(&format!(r#"{{"site":"{site}","ends":{ends},"address":{{"whole":""#)));
         }
 
@@ -2138,9 +3018,9 @@ mod tests {
         assert!(signs(&link_of(account), "one").is_ok(), "locked, and with its list lost");
 
         let now = wallet::clock();
-        let paid = login::Action { nlz: 1, fee: 1, ..boat.clone() };
-        assert_eq!(asks(&link(own(7, 2), &paid, ends)), Err("transaction"));
-        assert_eq!(signs(&link(own(7, 2), &paid, ends), "one"), Err("transaction"));
+        let paid = login::Action { transaction: Some([7; 64]), ..boat.clone() };
+        assert_eq!(asks(&link(own(7, 2), &paid, ends)), Err("locked"), "one with a transaction needs the chain");
+        assert_eq!(signs(&link(own(7, 2), &paid, ends), "one"), Err("locked"));
         assert!(asks(&link(own(7, 2), &boat, now - 60)).is_ok(), "a clock a minute fast");
         assert_eq!(asks(&link(own(7, 2), &boat, now - 130)), Err("ended"));
         assert_eq!(asks(&sign_in), Err("link"), "no sign-in is an action");
@@ -2149,10 +3029,167 @@ mod tests {
         std::fs::remove_dir_all(&folder).unwrap();
     }
 
+    /// A thing given by a transaction the site drafts and pays the fee of.
+    #[test]
+    fn a_transaction_is_signed_only_as_it_was_compared_and_shown() {
+        use crate::draft::tests::{acts, drafted, input};
+        let folder = crate::tests::folder("coin-serve-draft");
+        let store = folder.join("store");
+        let (service, now, site) = (service(&store), wallet::clock(), "https://play.example");
+        let words = wallet::words(&[7; 32]);
+        asked(&service, &format!(r#"{{"call":"restore","words":"{}","passphrase":"one"}}"#, *words)).unwrap();
+        let (mine, theirs) = (keys::transparent(&[7; 32], 0), keys::transparent(&[8; 32], 0));
+        let (address, to) = (keys::t_address(&mine), keys::t_address(&theirs));
+        let request = |address, asks| login::Request {
+            site: site.into(),
+            address,
+            nonce: [9; 32],
+            // As late as a wallet takes one: making keys is slow in a test.
+            issued: now + 60,
+            expires: now + 180,
+            asks,
+        };
+        let sign_in = request(address, login::Asks::SignIn("Sign in to Example".into())).link("/in");
+        let call = |call: &str, link: &str, more: &str| {
+            asked(&service, &format!(r#"{{"call":"{call}","link":"{link}","passphrase":"one"{more}}}"#))
+        };
+        call("login", &sign_in, r#","address":0"#).unwrap();
+
+        let boat = tx::Asset::Object { issuer: to, marks: 0, data: [&[1][..], &412u64.to_le_bytes()].concat() };
+        let mut view = Ledger::new(Viewer::new(&[7; 32], ADDRESSES));
+        view.end.height = 41;
+        view.t_addrs = vec![address, keys::t_address(&keys::transparent(&[7; 32], 1))];
+        let coin = |tx: u8, value| wallet::Public { tx: [tx; 64], index: 0, address: 0, value };
+        view.items = vec![(coin(2, 70_000), boat.clone())];
+        held(&service.open).as_mut().unwrap().view = Some(view);
+
+        let of = |[own, site]: [Option<keys::TAddr>; 2], value| {
+            let spent = vec![input([2; 64], own), input([3; 64], site)];
+            tx::Tx { not_before: 42, ..drafted(spent, (to, value, Some(boat.clone())), None) }
+        };
+        let drafted = |value| of([Some(address), Some(to)], value);
+        let text = |tx| {
+            let draft = login::Draft { tx, made: vec![], key: keys::public(&mine).0, other: keys::t_other(&mine) };
+            format!(r#","draft":{}"#, quote(&draft.text()))
+        };
+        let id = drafted(70_000).id();
+        let give = |address, what: &str| {
+            let action = login::Action { what: Some(what.into()), ..acts(login::Kind::Give, id) };
+            let action = login::Action { count: 1, offer: 0, to: Some(to), nlz: 0, fee: 0, ..action };
+            request(address, login::Asks::Approve(Box::new(action))).link("/act")
+        };
+        let link = give(address, "boat");
+        let from = format!(r#""draft":"{site}/act?draft={}"}}"#, "09".repeat(32));
+        assert!(call("action-ask", &link, "").unwrap().ends_with(&from), "where the draft is");
+        assert_eq!(call("action", &link, ""), Err("draft"), "nothing is signed without it");
+        assert_eq!(call("action-ask", &give(to, "boat"), ""), Err("address"), "nor asked for by another's address");
+        let good = text(drafted(70_000));
+        let (whole, beside) = (wallet::t_text(&to), wallet::coins(70_000 - boat.deposit()));
+        let says = format!(
+            r#""says":["Give boat 412 to {whole}.","{beside} NLZ lies on it and goes with it."],"tokens":[]}}"#
+        );
+        assert_eq!(call("action-ask", &link, &good), Err("behind"), "a block the wallet has yet to read");
+        held(&service.open).as_mut().unwrap().view.as_mut().unwrap().end.height = 42;
+        let asks = call("action-ask", &link, &good).unwrap();
+        assert!(asks.ends_with(&says), "{asks}");
+        assert_eq!(call("action-ask", &link, &text(drafted(69_999))), Err("draft"), "another transaction");
+        let waits = |at| {
+            let waits = Sent::of(&tx::Tx { not_before: at, ..of([None, None], 9) }, at);
+            held(&service.open).as_mut().unwrap().view.as_mut().unwrap().sent = vec![waits];
+            // A word that was shown for it is not yet one signed for it.
+            call("action-ask", &give(address, "sail"), &good).map(drop)
+        };
+        assert_eq!([waits(41), waits(40)], [Err("draft"), Ok(())], "in another action, which may never be mined");
+        held(&service.open).as_mut().unwrap().view.as_mut().unwrap().sent.clear();
+        assert_eq!(asked(&service, r#"{"call":"action-send","transaction":"00"}"#), Err("draft"), "none approved yet");
+
+        call("action", &link, &good).unwrap();
+        assert_eq!(asked(&service, r#"{"call":"action-send","transaction":"00"}"#), Err("draft"));
+        assert!(held(&service.leave).is_none(), "a leave serves once");
+        assert_eq!(call("action-ask", &give(address, "sail"), &good), Err("draft"), "which it signed for as a boat");
+        let mut whole = of([None, None], 70_000);
+        (whole.t_inputs[1].key, whole.t_inputs[1].other) = (keys::public(&theirs).0.into(), keys::t_other(&theirs));
+        whole.t_inputs[1].signature = keys::t_sign(&theirs, &id, [5; 32]).into();
+        let send = format!(r#"{{"call":"action-send","transaction":"{}"}}"#, login::hex(&whole.encode()));
+        call("action", &link, &good).unwrap();
+        ASKED.store(0, Ordering::Relaxed);
+        assert_eq!(asked(&service, &send), Err("node"));
+        assert_ne!(ASKED.load(Ordering::Relaxed), 0, "what it says at work is of this call");
+        assert!(held(&service.leave).is_some(), "until a node can be reached");
+        call("action", &link, &good).unwrap();
+        let mut paying = held(&service.open).as_ref().unwrap().view.as_ref().unwrap().copied().unwrap();
+        assert!(paying.unsent(&coin(2, 70_000).mark()));
+        paying.sent.extend(service.awaited());
+        assert!(!paying.unsent(&coin(2, 70_000).mark()), "it pays for no other while the site may bring it");
+        // Its node names no relays. The store may list another that spends the same coin, and may not be written.
+        let other = || Some(Sent::of(&tx::Tx { not_before: 40, ..of([None, None], 9) }, 40));
+        unsent(&service, &whole, None, "relays");
+        unsent(&service, &whole, other(), "relays");
+        std::fs::create_dir(store.with_extension("new")).unwrap();
+        unsent(&service, &whole, other(), "node");
+        // An action approved keeps the site's word, which needs a disk that takes it.
+        std::fs::remove_dir(store.with_extension("new")).unwrap();
+        for _ in 0..2 {
+            again(&service, &whole, &Sent::of(&drafted(70_000), 40));
+            call("action", &link, &good).unwrap();
+        }
+        ends(&service, &|| drop(call("action", &link, &good).unwrap()));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The leave there is ends with its time, and one that `approve` gives when the wallet is locked.
+    fn ends(service: &Service, approve: &dyn Fn()) {
+        held(&service.leave).as_mut().unwrap().ends = 0;
+        assert!(service.awaited().is_none(), "and may again once it cannot");
+        assert_eq!(asked(service, r#"{"call":"action-send","transaction":"00"}"#), Err("draft"));
+        approve();
+        let sending = held(&service.leave).take().unwrap();
+        approve();
+        asked(service, r#"{"call":"lock"}"#).unwrap();
+        assert!(held(&service.leave).is_none(), "and ends with the wallet locked");
+        service.stays(sending);
+        assert!(held(&service.leave).is_none(), "one that was being sent too");
+    }
+
+    /// Sends `whole` by the leave there is, with `other` listed as sent in the store: it goes nowhere, and the leave
+    /// stays.
+    fn unsent(service: &Service, whole: &tx::Tx, other: Option<Sent>, code: &str) {
+        assert_eq!(sends(service, whole, other), code);
+        assert_eq!(held(&service.open).as_ref().unwrap().view.as_ref().unwrap().paid.len(), 0, "listed as sent");
+        assert!(held(&service.leave).is_some(), "{code}: until a relay takes it");
+    }
+
+    /// Sends `whole` once more after `first`, a sending that may have left: that one stays as it was, and may yet be mined.
+    fn again(service: &Service, whole: &tx::Tx, first: &Sent) {
+        assert_eq!(sends(service, whole, Some(first.clone())), "waits");
+        let reader = Arc::clone(&held(&service.open).as_ref().unwrap().reader);
+        let stored = std::fs::read(service.store).unwrap();
+        let stored = wallet::stored(&reader.key, wallet::Kept::View, &stored).unwrap();
+        let stored = Ledger::decode(reader.viewer.clone(), &stored).unwrap();
+        assert_eq!((stored.sent, stored.paid.len()), (vec![first.clone()], 0));
+        assert_eq!(crate::unmined(&reader.key, service.store).len(), 1, "sent again as one");
+        assert!(held(&service.leave).is_none());
+    }
+
+    /// The error that sending `whole` ends with, by the leave there is and a node that names no relays, with `other`
+    /// listed as sent in the store.
+    fn sends(service: &Service, whole: &tx::Tx, other: Option<Sent>) -> &'static str {
+        let reader = Arc::clone(&held(&service.open).as_ref().unwrap().reader);
+        let mut view = held(&service.open).as_ref().unwrap().view.as_ref().unwrap().copied().unwrap();
+        let saved = other.map(|sent| {
+            view.sent = vec![sent];
+            let sealed = wallet::store(&reader.key, wallet::Kept::View, &view.encode(), [1; 12]);
+            std::fs::write(service.store, sealed).unwrap();
+            view.encode()
+        });
+        let leave = held(&service.leave).take().unwrap();
+        let (tx, paid) = leave.signed(&whole.encode()).unwrap();
+        service.left(&reader, (view, silent(), saved), (tx, 0, paid), leave).unwrap_err().0
+    }
+
     #[test]
     fn a_restore_without_a_birthday_leaves_none_from_a_wallet_before() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-born-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-born");
         let store = folder.join("store");
         std::fs::write(wallet::birthday_file(&store), "300").unwrap();
         let service = service(&store);
@@ -2165,8 +3202,7 @@ mod tests {
 
     #[test]
     fn a_wallet_set_aside_leaves_room_for_another_and_comes_back_whole() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-aside-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve-aside");
         let store = folder.join("store");
         let service = service(&store);
         let name =
@@ -2203,8 +3239,7 @@ mod tests {
 
     #[test]
     fn the_words_are_made_once_sealed_and_the_passphrase_is_asked_again() {
-        let folder = std::env::temp_dir().join(format!("coin-serve-{}", std::process::id()));
-        std::fs::create_dir_all(&folder).unwrap();
+        let folder = crate::tests::folder("coin-serve");
         let store = folder.join("store");
         let service = service(&store);
         assert_eq!(asked(&service, r#"{"call":"unlock","passphrase":"one"}"#), Err("words"), "no words yet");
@@ -2214,7 +3249,7 @@ mod tests {
         let sealed = std::fs::read_to_string(folder.join("words")).unwrap();
         assert_eq!(
             wallet::unlock(sealed.trim(), "one").map(|seed| wallet::words(&seed).to_string()),
-            Some(words.clone())
+            Ok(words.clone())
         );
         let again = format!(r#"{{"call":"restore","words":"{words}","passphrase":"two"}}"#);
         assert_eq!(asked(&service, &again), Err("exists"), "the words are given once");
@@ -2271,8 +3306,15 @@ mod tests {
                 height: 1,
                 address: 0,
                 owner,
-                note: note::Note { value: 1_000_000, rho: [n; 64], memo: [0; note::MEMO], lock: None },
+                note: note::Note {
+                    value: 1_000_000,
+                    thing: note::Thing::NONE,
+                    rho: [n; 64],
+                    memo: [0; note::MEMO],
+                    lock: None,
+                },
                 r: Zeroizing::new([0; 64]),
+                cm2: [0; 64],
                 nullifier: [n; 64],
                 returned: false,
             };
@@ -2342,6 +3384,34 @@ mod tests {
         let of = (100, 7, view.end.height);
         view.paid = vec![Paid { open: true, ..Paid::sent([9; 64], [0; 64], of, [0; note::MEMO]) }];
         assert_eq!(shown(view), [Some(15_893), Some(6_000)], "its change is the wallet's, and not ready");
+        let cancel = |view: &Ledger| {
+            let listed = activity(view, None, (0, 1), &[], &[]);
+            ["true", "false"].into_iter().find(|is| {
+                listed.contains(&format!(
+                    r#""state":"waiting","to":"{}","cancel":{is}"#,
+                    wallet::t_text(&[0; keys::T_ADDR])
+                ))
+            })
+        };
+        assert_eq!(cancel(view), None, "just sent");
+        view.end.height += wallet::AGAIN;
+        assert_eq!(cancel(view), Some("true"));
+        let request = format!(r#"{{"id":7,"call":"cancel","payment":"{}"}}"#, "09".repeat(64));
+        let ordered = order(view, "cancel", &rpc::parse(&request).unwrap()).map_err(|(code, _)| code);
+        assert_eq!(ordered, Ok(("cancel", vec!["09".repeat(64)])));
+        assert_eq!(order(view, "cancel", &Json::Null).unwrap_err().0, "payment");
+        view.sent.push(spends(10, view, 0));
+        assert_eq!(cancel(view), Some("false"), "its cancel waits");
+        // Once a block took the cancel; with no block that took either, as on another chain, it is dropped.
+        let waiting = std::mem::take(&mut view.sent);
+        for ended in [true, false] {
+            view.paid[0].ended = ended;
+            let listed = activity(view, None, (0, 1), &[], &[]);
+            assert!(listed.contains(r#""state":"dropped""#) && listed.contains(r#","cancelled":true"#) == ended);
+        }
+        view.sent = waiting;
+        view.sent.pop();
+        view.end.height -= wallet::AGAIN;
         assert!(shield(view).is_ok());
         view.sent.push(spends(8, view, 1));
         assert_eq!(shield(view).unwrap_err(), ("funds", true), "refused, and why, in place of a payment never mined");
@@ -2356,7 +3426,7 @@ mod tests {
         view.paid = vec![Paid { open: true, ..Paid::sent(nullifier, owner, (90, 7, 99), [0; note::MEMO]) }];
         let by = [Arriving { tx: nullifier, amount: 90, sent: true, signed: 3, relays: 4, confirmed: true }];
         let says = |view: &Ledger, by: &[Arriving]| {
-            activity(view, None, (0, 10), by).contains(r#""signed":3,"relays":4,"confirmed":true"#)
+            activity(view, None, (0, 10), by, &[]).contains(r#""signed":3,"relays":4,"confirmed":true"#)
         };
         assert!(says(&view, &by) && !says(&view, &[]));
         assert!(!says(&view, &[Arriving { sent: false, ..by[0] }]));
@@ -2365,7 +3435,7 @@ mod tests {
         view.t_addrs = vec![[8; keys::T_ADDR]];
         view.moves = vec![wallet::Move { tx: [3; 64], index: 1, address: 0, value: 5, height: 60, spent: false }];
         view.received = vec![Received { position: 7, height: 50, value: 6, mined: false, memo: [0; note::MEMO] }];
-        let history = activity(&view, None, (0, 10), &[]);
+        let history = activity(&view, None, (0, 10), &[], &[]);
         assert!(history.contains(&format!(r#""id":"{}:1""#, "03".repeat(64))) && history.contains(r#""id":"7""#));
         assert!(listed(&by).contains(r#""amount":90,"sent":true,"signed":3,"relays":4,"confirmed":true}"#));
     }
@@ -2384,8 +3454,9 @@ mod tests {
             height: 1,
             address: 0,
             owner: own,
-            note: note::Note { value, rho: [n; 64], memo: [0; note::MEMO], lock: None },
+            note: note::Note { value, thing: note::Thing::NONE, rho: [n; 64], memo: [0; note::MEMO], lock: None },
             r: Zeroizing::new([0; 64]),
+            cm2: [0; 64],
             nullifier: [n; 64],
             returned: false,
         };
@@ -2404,11 +3475,696 @@ mod tests {
         assert_eq!(["private", "private_ready"].map(|key| ready.get(key).number()), [Some(5_593), Some(2_500)]);
     }
 
+    /// A rule read, a contract made of it and followed, paid into and called: what the app is told, and that the command
+    /// it asks for makes that call.
+    #[test]
+    fn a_private_contract_is_shown_followed_and_called_as_its_rule_allows() {
+        let folder = crate::tests::folder("coin-serve-rules");
+        let (store, seed) = (folder.join("store"), [5; 32]);
+        let service = service(&store);
+        let rule = "# Whoever has the secret takes a part at a time.\n\nstate holder:4 to part\n\n\
+            need taken = 1 and taken2 = 0 and goes_on2 = 0\nneed secret = before.holder\n\
+            need out1.value + before.part >= in.value and after.part = before.part\n";
+        let read = rpc::parse(&asked(&service, &format!(r#"{{"call":"rule-read","text":{}}}"#, quote(rule))).unwrap());
+        let read = read.unwrap();
+        let names = |of: &Json| if let Json::List(names) = of { names.len() } else { 0 };
+        assert_eq!((read.get("rule").text(), names(read.get("state"))), (Some(rule), 3));
+        assert_eq!((names(read.get("told")), read.get("contract")), (0, &Json::Bool(false)));
+        assert_eq!(asked(&service, r#"{"call":"rule-read","text":"need nothing"}"#), Err("rule"));
+
+        let mut view = Ledger::new(Viewer::new(&seed, ADDRESSES));
+        view.end.height = 100;
+        let text = crate::rules::new(&seed, &wallet::store_key(&seed), &store, &view, rule).unwrap();
+        let reader = Reader::new(&seed, &store);
+        let kept = || crate::rules::kept(&reader.key, &store).unwrap();
+        assert!(!view.follows(&kept()));
+        view = view.following(kept(), None);
+        assert!(view.follows(&kept()) && view.end.height == 100);
+        crate::rules::join(&seed, &reader.key, &store, &text).unwrap();
+        assert_eq!(kept().len(), 1, "one followed is not followed twice");
+        assert!(crate::rules::join(&seed, &reader.key, &store, rule).is_err(), "a rule is no contract");
+
+        let note = |n: u8, value, lock| wallet::Owned {
+            pool: 0,
+            position: n.into(),
+            height: 1,
+            address: 0,
+            owner: keys::address(&seed, 0).owner,
+            note: note::Note { value, thing: note::Thing::NONE, rho: [n; 64], memo: [0; note::MEMO], lock },
+            r: Zeroizing::new([0; 64]),
+            cm2: [0; 64],
+            nullifier: [n; 64],
+            returned: false,
+        };
+        view.notes = vec![(note(1, money::COIN, None), [[0; 64]; tree::DEPTH])];
+        let request = |text: &str| rpc::parse(text).unwrap();
+        let asks = |view: &Ledger, text: &str| {
+            rule_asked(view, &reader, &request(text)).map(|ok| request(&ok)).map_err(|(code, _)| code)
+        };
+        let pay =
+            r#"{"for":"rule-pay","number":1,"coins":50000000,"height":300,"set":{"holder":"me","to":7,"part":100}}"#;
+        let then = asks(&view, pay).unwrap();
+        assert_eq!((names(then.get("needs")), then.get("then").get("coins").number()), (0, Some(50_000_000)));
+        let Json::List(state) = then.get("then").get("state") else { panic!("its state") };
+        assert_eq!((state[0].get("own"), state[1].get("value").text()), (&Json::Bool(true), Some("7")));
+        assert_eq!(asks(&view, &pay.replace(r#""to":7,"#, "")), Err("rule"), "a word not said");
+        assert_eq!(asks(&view, &pay.replace("300", "100")), Err("rule"), "a block that has been");
+        assert_eq!(asks(&view, &pay.replace("50000000", "100000000")), Err("funds"));
+        assert_eq!(asks(&view, r#"{"for":"rule-call","number":1}"#), Err("rule"), "it holds nothing");
+        assert_eq!(asks(&view, r#"{"for":"rule-call","number":2}"#), Err("number"));
+
+        let mut state = [0; rule::STATE];
+        state[..4].copy_from_slice(&view.contracts[0].own[..4]);
+        state[5] = 100;
+        let back = note::Back { secret: [1; 32], height: 300, person: [2; 64] };
+        let held = || (note(2, 50_000_000, Some(note::Terms::Rule(back.clone()))), [[0; 64]; tree::DEPTH]);
+        view.contracts[0].held = vec![(state, held())];
+        view.backs = vec![held()];
+        let list = request(&contracts(&view));
+        let Json::List(each) = list.get("contracts") else { panic!("a list") };
+        let Json::List(holds) = each[0].get("holds") else { panic!("a list") };
+        assert_eq!((each[0].get("number").number(), holds[0].get("coins").number()), (Some(1), Some(50_000_000)));
+        assert_eq!((holds[0].get("thing"), holds[0].get("waits")), (&Json::Null, &Json::Bool(false)));
+        let its = |view: &Ledger| {
+            let list = request(&contracts(view));
+            let Json::List(each) = list.get("contracts") else { panic!("a list") };
+            let Json::List(holds) = each[0].get("holds") else { panic!("a list") };
+            let (back, paid_in) = (holds[0].get("back"), holds[0].get("paid_in") == &Json::Bool(true));
+            (back.get("height").number(), back.get("own") == &Json::Bool(true), paid_in)
+        };
+        assert_eq!(its(&view), (Some(300), true, false));
+        view.contracts[0].paid_in = vec![[2; 64]];
+        let backs = std::mem::take(&mut view.backs);
+        assert_eq!(its(&view), (Some(300), false, true), "another's, paid in");
+        view.backs = backs;
+        let Json::List(backs) = list.get("backs") else { panic!("a list") };
+        assert_eq!((backs[0].get("place").number(), backs[0].get("height").number()), (Some(2), Some(300)));
+
+        let to = wallet::text(&keys::address(&[9; 32], 0));
+        let call = |stays: u64, coins: u64| {
+            format!(r#"{{"for":"rule-call","number":1,"stays":{stays},"to":{{"address":"{to}","coins":{coins}}}}}"#)
+        };
+        let all = |asked: &Json| {
+            let Json::List(needs) = asked.get("needs") else { panic!("a list") };
+            needs.iter().map(|need| need.get("holds") == &Json::Bool(true)).collect::<Vec<_>>()
+        };
+        assert_eq!(all(&asks(&view, &call(49_999_900, 100)).unwrap()), [true; 3]);
+        assert_eq!(all(&asks(&view, &call(49_999_899, 101)).unwrap()), [true, true, false], "more than a part");
+        view.contracts[0].own[0] ^= 1;
+        assert_eq!(all(&asks(&view, &call(49_999_900, 100)).unwrap()), [true, false, true], "another's name");
+        view.contracts[0].own[0] ^= 1;
+
+        let (command, rest) = order(&view, "rule-call", &request(&call(49_999_900, 100))).unwrap();
+        let to = format!("to={to}:0.000001");
+        assert_eq!((command, rest), ("rule-call", vec!["1".into(), "stays=0.499999".into(), to]));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A call to a full contract gives some of the wallet's oars; what it is said to do is what the transaction says.
+    #[test]
+    fn a_call_to_a_full_contract_is_told_as_its_transaction_has_it() {
+        let address = |seed: u8| keys::t_address(&keys::transparent(&[seed; 32], 0));
+        let mut view = Ledger::new(wallet::Viewer::new(&[7; 32], 1));
+        (view.t_addrs, view.end.height) = (vec![address(7)], tx::full::FULL_FROM);
+        let coin = |of: u8, value| wallet::Public { tx: [of; 64], index: 1, address: 0, value };
+        view.public = vec![coin(1, 9 * money::COIN)];
+        let thing = |number| tx::Asset::Object { issuer: address(8), marks: 0, data: vec![number] };
+        let token = tx::Token { issuer: address(8), name: [b'o'; 16], places: 2, marks: 0 };
+        view.items = vec![(coin(4, 10_000), tx::Asset::Token(token, 150))];
+        let shares = crate::items::code(&view.items[0].0);
+        let named = |rest: &str| {
+            let at = wallet::t_text(&[6; keys::T_ADDR]);
+            calling(&view, &rpc::parse(&format!(r#"{{"contract":"{at}",{rest}}}"#)).unwrap()).map_err(|(code, _)| code)
+        };
+        let some = named(&format!(r#""words":"0aff","coins":10000,"gives":[{{"item":"{shares}","amount":"0.50"}}]"#));
+        let Calling { to: whom, words, coins, gives, from, .. } = some.unwrap();
+        let half = tx::Asset::Token(token, 50);
+        assert_eq!((whom, words, coins, &gives), (tx::To::At([6; keys::T_ADDR]), vec![10, 255], 10_000, &vec![half]));
+        assert_eq!(from, [view.items[0].clone()]);
+        let code = |why| refused(&io::Error::other(why)).0;
+        assert_eq!(
+            [
+                "there is no contract at",
+                "the contract says no",
+                "the call comes to more",
+                "the site pays",
+                "the site's call keeps",
+                "this network's blocks",
+                "the call cannot be"
+            ]
+            .map(code),
+            ["contract", "refuses", "refuses", "payer", "keeps", "call", "node"]
+        );
+        let refused = |rest: &str| named(rest).err();
+        assert_eq!(refused(r#""words":"0a""#), None, "it gives nothing");
+        assert_eq!(refused(r#""words":"0""#), Some("call"));
+        assert_eq!(refused(&format!(r#""gives":[{{"item":"{shares}","amount":"1.51"}}]"#)), Some("item"));
+        assert_eq!(refused(r#""gives":[{"item":"09:1"}]"#), Some("item"));
+        assert_eq!(calling(&view, &rpc::parse(r#"{"contract":"here"}"#).unwrap()).err().unwrap().0, "address");
+        let full = tx::Full {
+            to: tx::To::At([6; keys::T_ADDR]),
+            words: vec![],
+            coins: 10_000,
+            lays: 20_000,
+            gives,
+            back: address(7),
+            least: (9_900, vec![thing(1)]),
+            until: 9,
+            most: 0,
+            names: tx::full::Names::new(),
+        };
+        let out = |thing: &tx::Asset| calls::Out { to: address(7), coins: 10_000, carries: Some(thing.clone()) };
+        let ready = || {
+            let rest = tx::TOutput { value: 9 * money::COIN - 1_000, t_addr: address(7) };
+            let mut tx = wallet::pay(&[7; 32], &view.public, vec![rest], None, 1_000, 9, [0; 32]).unwrap();
+            tx.full = Some(full.clone());
+            let away = calls::Out { to: address(8), coins: 5_000, carries: None };
+            let outs = vec![out(&thing(1)), out(&thing(2)), away];
+            let done = calls::Done { yes: true, steps: 1, outs, made: vec![] };
+            Ready { at: [6; keys::T_ADDR], tx, paid: vec![], theirs: false, done }
+        };
+        let says = rpc::parse(&called(4, &ready(), None)).unwrap();
+        let units = |field| says.get(field).number();
+        assert_eq!(["coins", "lays", "fee"].map(units), [Some(10_000), Some(20_000), Some(1_000)]);
+        assert_eq!(says.get("gives").param(0).get("token").get("amount").text(), Some("0.50"));
+        let (least, beside) = (says.get("least"), says.get("beside"));
+        let object = |things: &Json| things.param(0).get("object").text().map(str::to_owned);
+        assert_eq!((least.get("coins").number(), object(least.get("things"))), (Some(9_900), Some("01".into())));
+        assert_eq!((object(beside), beside.param(1)), (Some("02".into()), &Json::Null), "the first is promised");
+        let others = says.get("others");
+        let to = wallet::t_text(&address(8));
+        assert_eq!(
+            (others.param(0).get("to").text(), others.param(0).get("coins").number()),
+            (Some(&*to), Some(5_000))
+        );
+        assert_eq!(others.param(1), &Json::Null, "what came back here is not another's");
+        // What is signed is what was shown, once.
+        let service = service(Path::new("no store"));
+        let waits = || Some(Called { number: 4, ready: ready(), site: None });
+        *held(&service.call) = waits();
+        let signs = |asked| service.calls(9, &rpc::parse(asked).unwrap(), &[7; 32]).err().unwrap().0;
+        assert_eq!(
+            ["{}", r#"{"asked":5}"#, r#"{"asked":4}"#, r#"{"asked":4}"#].map(signs),
+            ["asked", "asked", "locked", "asked"]
+        );
+        // It waits no longer once another is asked about, or the wallet is locked.
+        *held(&service.call) = waits();
+        assert!(service.tries(&Json::Null).is_err() && held(&service.call).is_none());
+        *held(&service.call) = waits();
+        service.shut();
+        assert!(held(&service.call).is_none());
+        *held(&service.call) = waits();
+        service.opened(&[7; 32]);
+        assert!(held(&service.call).is_none(), "nor once it is opened again");
+        let waits = || rpc::parse(&service.waits(ready(), None)).unwrap().get("asked").number().unwrap();
+        let (before, now) = (waits(), waits());
+        assert_eq!(signs(&format!(r#"{{"asked":{before}}}"#)), "asked", "each has a number of its own");
+        assert_eq!(held(&service.call).as_ref().map(|call| call.number), Some(now));
+    }
+
+    /// Any page can ask in a site's name, so a call the site does not pay for goes to that site first too, and only what it
+    /// gives back is signed and sent, with the fee as the wallet's own.
+    #[test]
+    fn a_call_a_site_asks_for_and_does_not_pay_waits_for_the_site() {
+        use crate::draft::tests::drafted;
+        let folder = crate::tests::folder("coin-serve-asked");
+        let store = folder.join("store");
+        let service = service(&store);
+        let restore = format!(r#"{{"call":"restore","words":"{}","passphrase":"one"}}"#, *wallet::words(&[7; 32]));
+        asked(&service, &restore).unwrap();
+        let (address, contract) = (keys::t_address(&keys::transparent(&[7; 32], 0)), [6; keys::T_ADDR]);
+        let call =
+            login::Call { contract, words: vec![1], coins: 10_000, tokens: vec![], objects: vec![], payer: None };
+        let (site, issued) = ("https://play.example", wallet::clock());
+        let request = login::Request {
+            site: site.into(),
+            address,
+            nonce: [9; 32],
+            issued,
+            expires: issued + 120,
+            asks: login::Asks::Call(Box::new(call)),
+        };
+        let mut tx = drafted(vec![], (address, 40_000, None), None);
+        tx.fee = 1_000;
+        tx.full = Some(tx::Full {
+            to: tx::To::At(contract),
+            words: vec![1],
+            coins: 10_000,
+            lays: 0,
+            gives: vec![],
+            back: address,
+            least: (0, vec![]),
+            until: 9,
+            most: 0,
+            names: tx::full::Names::new(),
+        });
+        let done = calls::Done { yes: true, steps: 1, outs: vec![], made: vec![] };
+        let paid = vec![wallet::Public { tx: [2; 64], index: 0, address: 0, value: 51_000 }];
+        let ready = Ready { at: contract, tx, paid, theirs: false, done };
+        let link = request.link("/call");
+        *held(&service.call) = Some(Called { number: 4, ready, site: Some((request, format!("{site}/call"))) });
+
+        let said = asked(&service, r#"{"call":"contract-call","asked":4,"passphrase":"one"}"#).unwrap();
+        let said = rpc::parse(&said).unwrap();
+        assert_eq!((said.get("to").text(), said.get("txid")), (Some("https://play.example/call"), &Json::Null));
+        let answer = said.get("answer").text().unwrap();
+        let (answer, tx) = login::called(site, &link, answer, wallet::clock()).unwrap();
+        let (id, back) = (tx.id(), login::back(&answer, tx).unwrap());
+        let (sent, paid) = held(&service.leave).as_ref().unwrap().signed(&back.encode()).expect("the one answered");
+        assert_eq!((sent.id(), paid.amount, paid.fee), (id, 10_000, 1_000));
+        assert!(sent.t_inputs[0].authorized_after(&[], &address, &sent.id(), 1, 1, true));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// A site asks for a call and pays its fee: the wallet's answer goes to the site, which signs its coin, and what the
+    /// site brings then is signed as it was answered.
+    #[test]
+    fn a_site_asks_for_a_call_and_signs_its_own_coin_before_the_wallet_sends_it() {
+        [false, true].into_iter().for_each(asks_and_signs);
+    }
+
+    /// The same whether the account makes the call or the site `calls`.
+    fn asks_and_signs(calls: bool) {
+        use crate::draft::tests::{drafted, input};
+        let folder = crate::tests::folder("coin-serve-call");
+        let store = folder.join("store");
+        let (service, now, site) = (service(&store), wallet::clock(), "https://play.example");
+        let words = wallet::words(&[7; 32]);
+        asked(&service, &format!(r#"{{"call":"restore","words":"{}","passphrase":"one"}}"#, *words)).unwrap();
+        let own = |seed, index| keys::t_address(&keys::transparent(&[seed; 32], index));
+        let (address, theirs, contract) = (own(7, 0), own(8, 2), [6; keys::T_ADDR]);
+        let request = |address, asks, issued| login::Request {
+            site: site.into(),
+            address,
+            nonce: [9; 32],
+            issued,
+            expires: issued + 120,
+            asks,
+        };
+        // As late as a wallet takes one: making keys is slow in a test.
+        let late = now + 60;
+        let sign_in = |address| request(address, login::Asks::SignIn("Sign in to Example".into()), late).link("/in");
+        let log = format!(r#"{{"call":"login","link":"{}","passphrase":"one","address":0}}"#, sign_in(address));
+        asked(&service, &log).unwrap();
+
+        let payer = login::Payer { coin: ([3; 64], 0), value: 90_000, most: 5_000, address: theirs, calls };
+        let boat = tx::Asset::Object { issuer: theirs, marks: 0, data: vec![4] };
+        let (tokens, objects) = (vec![], vec![boat.id()]);
+        let call = login::Call { contract, words: vec![1], coins: 10_000, tokens, objects, payer: Some(payer) };
+        let asks = |address, at| request(address, login::Asks::Call(Box::new(call.clone())), at);
+        let reader = Arc::clone(&held(&service.open).as_ref().unwrap().reader);
+        let mut view = Ledger::new(Viewer::new(&[7; 32], ADDRESSES));
+        let made = |view: &Ledger, link: &str| site::call(link, view, &reader.key, &store).map_err(|(code, _)| code);
+        let link = asks(address, late).link("/call");
+        assert_eq!(made(&view, &link).err(), Some("item"), "it has no boat");
+        view.items = vec![(wallet::Public { tx: [2; 64], index: 0, address: 0, value: 10_000 }, boat.clone())];
+        let (calling, of, to) = made(&view, &link).unwrap();
+        assert_eq!((calling.by, of.address, &*to), (0, address, "https://play.example/call"));
+        assert_eq!(made(&view, &asks(own(7, 1), late).link("/call")).err(), Some("address"), "not used at the site");
+        let elsewhere = login::Request { site: "https://other.example".into(), ..asks(address, late) };
+        assert_eq!(made(&view, &elsewhere.link("/call")).err(), Some("address"), "used at another site");
+        assert_eq!(made(&view, &sign_in(address)).err(), Some("link"));
+        assert_eq!(made(&view, &asks(address, now - 300).link("/call")).err(), Some("ended"));
+
+        let gives = vec![boat];
+        let ready = || {
+            let mut tx = drafted(vec![input([3; 64], Some(theirs))], (theirs, 89_995, None), None);
+            tx.full = Some(tx::Full {
+                to: tx::To::At(contract),
+                words: vec![1],
+                coins: 10_000,
+                lays: 0,
+                gives: gives.clone(),
+                back: address,
+                least: (0, vec![]),
+                until: 9,
+                most: 0,
+                names: tx::full::Names::new(),
+            });
+            let done = calls::Done { yes: true, steps: 1, outs: vec![], made: vec![] };
+            let paid = view.items.iter().map(|(coin, _)| coin.clone()).collect();
+            Ready { at: contract, tx, paid, theirs: calls, done }
+        };
+        let says = rpc::parse(&called(4, &ready(), Some(&of))).unwrap();
+        assert_eq!((says.get("site").text(), says.get("ends").number()), (Some(site), Some(late + 120)));
+        assert_eq!(says.get("address").get("whole").text(), Some(wallet::t_text(&address).as_str()));
+        assert_eq!((says.get("site_pays"), says.get("site_calls")), (&Json::Bool(true), &Json::Bool(calls)));
+        let (answers, mut other) =
+            (|tx: &tx::Tx| site::answers(&[7; 32], &of, tx).map_err(|(code, _)| code), ready().tx);
+        other.full.as_mut().unwrap().words = vec![2];
+        assert_eq!(answers(&other).err(), Some("call"), "no answer goes with another call");
+        let waits =
+            || *held(&service.call) = Some(Called { number: 4, ready: ready(), site: Some((of.clone(), to.clone())) });
+        let signs = || {
+            waits();
+            rpc::parse(&asked(&service, r#"{"call":"contract-call","asked":4,"passphrase":"one"}"#).unwrap()).unwrap()
+        };
+        let signed = signs();
+        assert_eq!(signed.get("to").text(), Some(&*to));
+        let (answer, tx) = login::called(site, &link, signed.get("answer").text().unwrap(), wallet::clock()).unwrap();
+        let id = tx.id();
+        let [first, second] = if calls { [theirs, address] } else { [address, theirs] };
+        assert!(tx.t_inputs.iter().all(|input| input.unsigned.is_some()), "no one's leave is in the answer");
+        let again = tx::Tx::decode_unsigned(&tx.unsigned()).unwrap();
+        assert!(site::signs(&[9; 32], &answer.request, again).is_err(), "the coin of other words");
+        let whole = site::signs(&[8; 32], &answer.request, tx).unwrap();
+        let (sent, paid) = held(&service.leave).as_ref().unwrap().signed(&whole.encode()).expect("the one answered");
+        assert_eq!((sent.id(), paid.nullifier, paid.amount, paid.fee), (id, id, 10_000, 0));
+        for (at, signer) in [first, second].iter().enumerate() {
+            assert!(sent.t_inputs[at].authorized_after(&sent.t_inputs[..at], signer, &id, 1, 1, true), "coin {at}");
+        }
+        let brings = |tx: &tx::Tx| {
+            asked(&service, &format!(r#"{{"call":"action-send","transaction":"{}"}}"#, login::hex(&tx.encode())))
+        };
+        assert_eq!(brings(&whole), Err("node"), "to a node that cannot be reached");
+        let mut other = whole;
+        other.t_outputs[0].value -= 1;
+        assert_eq!(brings(&other), Err("draft"), "another than was answered");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    #[test]
+    fn what_the_wallet_holds_and_offers_is_listed_and_given_offered_and_bought_by_its_code() {
+        let address = |seed: u8| keys::t_address(&keys::transparent(&[seed; 32], 0));
+        let mut view = Ledger::new(wallet::Viewer::new(&[7; 32], 1));
+        view.t_addrs = vec![address(7)];
+        let coin = |of: u8, value| wallet::Public { tx: [of; 64], index: 1, address: 0, value };
+        view.public = vec![coin(1, 9 * money::COIN)];
+        let form = nft::Form { kind: 3, number: 412, card: [5; 64], from: "https://files.example/".into() };
+        let thing = |data: Vec<u8>| tx::Asset::Object { issuer: address(8), marks: tx::PUBLIC_ONLY, data };
+        let token = tx::Token { issuer: address(8), name: *b"Oa\nrs\xe2\x80\xae\0\0\0\0\0\0\0\0", places: 2, marks: 0 };
+        let boat = thing(form.data(&[]).unwrap());
+        view.items = vec![
+            (coin(2, 10_000), boat.clone()),
+            (coin(3, 10_000), thing(vec![1])),
+            (coin(4, 10_000), tx::Asset::Token(token, 150)),
+        ];
+        let list = |view: &Ledger, of: &str| list_of(&items(view, (0, 50), None), of);
+        let text = |json: &Json, field: &str| json.get(field).text().map(str::to_owned);
+        let [oars, object, nft] = &list(&view, "items")[..] else { panic!("three") };
+        let code = text(nft, "item").unwrap();
+        assert_eq!((&*code, nft.get("holds").number()), ("0202020202020202:1", Some(10_000)));
+        assert_eq!(
+            (text(nft, "marks"), text(nft, "issuer")),
+            (Some("Public only".into()), Some(wallet::t_text(&address(8))))
+        );
+        let says = nft.get("nft");
+        assert_eq!((says.get("kind").number(), says.get("number").number()), (Some(3), Some(412)));
+        assert_eq!((text(says, "card"), text(says, "from")), (Some(rpc::hex(&[5; 64])), Some(form.from.clone())));
+        assert_eq!((text(object, "object"), object.get("nft")), (Some("01".into()), &Json::Null));
+        assert_eq!(
+            (text(oars.get("token"), "name"), text(oars.get("token"), "amount")),
+            (Some("Oa rs".into()), Some("1.50".into())),
+            "in one line, with nothing that turns the words beside it"
+        );
+        assert_eq!((oars.get("object"), nft.get("token")), (&Json::Null, &Json::Null));
+
+        assert_eq!((text(nft, "address"), nft.get("height")), (Some(wallet::t_text(&address(7))), &Json::Null));
+        let came = |tx, height| Told { height, ..told(tx, Did::Came, 0) };
+        view.history = vec![came([2; 64], 31), came([9; 64], 32)];
+        assert_eq!(list(&view, "items")[2].get("height").number(), Some(31), "since when it lies there");
+        view.history.clear();
+        let page = rpc::parse(&items(&view, (1, 1), None)).unwrap();
+        let of = |of: &str| page.get("of").get(of).number();
+        let Json::List(one) = page.get("items") else { panic!("a list") };
+        assert_eq!(
+            (one.len(), one[0].get("object").text(), of("items"), of("offers")),
+            (1, Some("01"), Some(3), Some(0))
+        );
+
+        let asks = |view: &Ledger, call: &str, rest: &str| {
+            let order = order(view, call, &rpc::parse(&format!("{{{rest}}}")).unwrap()).map_err(|(code, _)| code);
+            let fee = fee(view, &reader(), &rpc::parse(&format!(r#"{{"for":"{call}",{rest}}}"#)).unwrap())
+                .map_err(|(code, _)| code);
+            let fee = fee.map(|fee| rpc::parse(&fee).unwrap().get("fee").number().unwrap());
+            order.map(|(command, rest)| (command, rest, fee))
+        };
+        let to = wallet::t_text(&address(9));
+        let given = asks(&view, "item-give", &format!(r#""item":"{code}","to":"{to}""#)).unwrap();
+        assert_eq!((given.0, &given.1, given.2.is_ok()), ("item-give", &vec![code.clone(), to.clone()], true));
+        let private = wallet::text(&keys::address(&[9; 32], 0));
+        assert_eq!(asks(&view, "item-give", &format!(r#""item":"{code}","to":"{private}""#)).unwrap_err(), "address");
+        assert_eq!(asks(&view, "item-give", &format!(r#""to":"{to}""#)).unwrap_err(), "item");
+        let none = asks(&view, "item-give", &format!(r#""item":"09:1","to":"{to}""#)).unwrap();
+        assert_eq!(none.2, Err("item"), "no such item");
+        let offers = |rest: &str| asks(&view, "offer-make", &format!(r#""item":"{code}",{rest}"#));
+        assert_eq!(offers(r#""price":50000000"#).unwrap().1, [&code, "0.5", "-"]);
+        assert_eq!(offers(&format!(r#""price":50000000,"buyer":"{to}""#)).unwrap().1, [&code, "0.5", "-", &to]);
+        assert_eq!((offers(r#""price":999"#), offers(r#""price":5000,"buyer":7"#)), (Err("amount"), Err("address")));
+
+        let (offer, change) = (view.offer(50_000_000, None).unwrap(), (address(7), 2_000, 0));
+        let made = offer.makes(&[7; 32], (&coin(2, 10_000), boat), &view.public, change, [1; 32]).unwrap();
+        let lot = Lot::of(&made, &offer.seller, &offer.key).unwrap();
+        (view.items, view.offers) = (vec![], vec![lot.clone()]);
+        view.sent.push(Sent::of(&lot.takes(address(9), false, 0), 0));
+        let [listed] = &list(&view, "offers")[..] else { panic!("one") };
+        assert_eq!((listed.get("price").number(), listed.get("waits")), (Some(50_000_000), &Json::Bool(true)));
+        assert_eq!((text(listed, "offer"), listed.get("buyer")), (Some(lot.text()), &Json::Null));
+        assert_eq!(listed.get("nft").get("number").number(), Some(412));
+        let code = text(listed, "item").unwrap();
+        assert_eq!(asks(&view, "offer-cancel", &format!(r#""item":"{code}""#)).unwrap().2, Err("item"), "it was sold");
+        view.sent.clear();
+        assert!(asks(&view, "offer-cancel", &format!(r#""item":"{code}""#)).unwrap().2.is_ok());
+        let said = quote(&lot.text());
+        let bought = asks(&view, "offer-buy", &format!(r#""offer":{said}"#)).unwrap();
+        assert_eq!((bought.0, &bought.1, bought.2.is_ok()), ("offer-buy", &vec![lot.text()], true));
+        assert_eq!(asks(&view, "offer-buy", r#""offer":"a boat""#).unwrap_err(), "offer");
+        view.gone = vec![(3, (lot.coin.tx, 0))];
+        assert_eq!(asks(&view, "offer-buy", &format!(r#""offer":{said}"#)).unwrap().2, Err("gone"));
+    }
+
+    #[test]
+    fn what_lies_in_the_notes_is_listed_paid_put_up_for_sale_and_taken_out_by_its_place() {
+        let address = |seed: u8| keys::t_address(&keys::transparent(&[seed; 32], 0));
+        let token = tx::Token { issuer: address(8), name: *b"Oars\0\0\0\0\0\0\0\0\0\0\0\0", places: 2, marks: 0 };
+        let oars = tx::Asset::Token(token, 150);
+        let mut view = Ledger::new(wallet::Viewer::new(&[7; 32], 1));
+        let note = |n: u8, value, thing| wallet::Owned {
+            pool: 0,
+            position: n.into(),
+            height: 30,
+            address: 0,
+            owner: keys::address(&[7; 32], 0).owner,
+            note: note::Note { value, thing, rho: [n; 64], memo: [0; note::MEMO], lock: None },
+            r: Zeroizing::new([0; 64]),
+            cm2: [0; 64],
+            nullifier: [n; 64],
+            returned: false,
+        };
+        let held = |n, amount, asset| (note(n, 90_000, note::Thing { amount, asset }), [[0; 64]; tree::DEPTH]);
+        view.notes = vec![held(4, 150, oars.id()), held(5, 1, [3; 64])];
+        view.notes.push((note(6, money::COIN, note::Thing::NONE), [[0; 64]; tree::DEPTH]));
+        view.forms = vec![oars];
+        let listed = rpc::parse(&items(&view, (0, 50), None)).unwrap();
+        let Json::List(private) = listed.get("private") else { panic!("a list") };
+        let [unknown, oars] = &private[..] else { panic!("two") };
+        assert_eq!((unknown.get("place").number(), unknown.get("issuer")), (Some(5), &Json::Null));
+        assert_eq!((oars.get("much").text(), oars.get("coins").number()), (Some("1.50"), Some(90_000)));
+        assert_eq!((oars.get("price"), oars.get("waits")), (&Json::Null, &Json::Bool(false)));
+        assert_eq!(oars.get("token").get("name").text(), Some("Oars"));
+        let theirs = rpc::parse(&items(&view, (0, 50), Some(address(8)))).unwrap();
+        assert_eq!(theirs.get("of").get("private").number(), Some(1), "of the one known to be its");
+
+        let (private, public) = (wallet::text(&keys::address(&[9; 32], 0)), wallet::t_text(&address(9)));
+        let asks = |call: &str, rest: String| {
+            let request = |text: String| rpc::parse(&text).unwrap();
+            let (command, rest) =
+                order(&view, call, &request(format!("{{{rest}}}"))).map_err(|(code, _)| code).and_then(|order| {
+                    let fee = fee(&view, &reader(), &request(format!(r#"{{"for":"{call}",{rest}}}"#)));
+                    fee.map(|_| order).map_err(|(code, _)| code)
+                })?;
+            assert_eq!(command, call);
+            Ok::<_, &str>(rest)
+        };
+        let words = |words: &[&str]| Ok(words.iter().map(|word| (*word).to_owned()).collect::<Vec<_>>());
+        let pays = |rest: &str| asks("item-pay", format!(r#""place":4,"to":"{private}"{rest}"#));
+        assert_eq!(pays(""), words(&["4", &private]));
+        assert_eq!(pays(r#","much":"0.50","memo":"two of them""#), words(&["4", &private, "0.50", "two of them"]));
+        assert_eq!(pays(r#","memo":"all""#), Err("amount"));
+        assert_eq!(pays(r#","much":"1.51""#), Err("funds"));
+        assert_eq!(asks("item-pay", format!(r#""place":4,"to":"{public}""#)), Err("address"));
+        assert_eq!(asks("item-pay", format!(r#""place":6,"to":"{private}""#)), Err("item"), "coins alone");
+        assert_eq!(asks("item-unshield", format!(r#""place":4,"to":"{public}""#)), words(&["4", &public]));
+        assert_eq!(asks("sale-make", r#""place":4,"price":50000000,"much":"1""#.into()), words(&["4", "0.5", "1"]));
+        assert_eq!(asks("sale-make", r#""place":4,"price":0"#.into()), Err("amount"));
+        assert_eq!(asks("sale-cancel", r#""place":4"#.into()), Err("item"), "not for sale");
+        assert_eq!(asks("sale-buy", r#""offer":"nlz""#.into()), Err("offer"));
+        assert_eq!(asked(&service(Path::new("none")), r#"{"call":"sale-read","offer":"nlz"}"#), Err("offer"));
+    }
+
+    #[test]
+    fn one_issuers_things_are_listed_and_counted_alone() {
+        let home = keys::t_address(&keys::transparent(&[7; 32], 0));
+        let mut view = Ledger::new(wallet::Viewer::new(&[7; 32], 1));
+        view.t_addrs = vec![home];
+        let coin = |of: u8, value| wallet::Public { tx: [of; 64], index: 0, address: 0, value };
+        let thing = |of: u8| tx::Asset::Object { issuer: [of; keys::T_ADDR], marks: 0, data: vec![9] };
+        view.items = [(1, 5), (2, 8), (3, 8), (4, 5), (6, 8)].map(|(at, of)| (coin(at, 10_000), thing(of))).into();
+        let offer = view.offer(5_000, None).unwrap();
+        let made = [8, 5, 8].map(|of| {
+            let held = (&coin(of, 10_000), thing(of));
+            offer.makes(&[7; 32], held, &[coin(9, 90_000)], (home, 2_000, 0), [1; 32]).unwrap()
+        });
+        view.offers = made.iter().map(|made| Lot::of(made, &offer.seller, &offer.key).unwrap()).collect();
+        let by = |from, of: Option<u8>| {
+            let page = items(&view, (from, 2), of.map(|of| [of; keys::T_ADDR]));
+            let codes = |of: &str| {
+                let first = |one: &Json| one.get("item").text().unwrap()[..2].to_owned();
+                list_of(&page, of).iter().map(first).collect::<Vec<_>>()
+            };
+            let count = rpc::parse(&page).unwrap();
+            let [held, open] = ["items", "offers"].map(|of| count.get("of").get(of).number().unwrap());
+            (codes("items"), codes("offers").len(), held, open)
+        };
+        let codes = |of: &[&str]| of.iter().map(|of| (*of).to_owned()).collect::<Vec<_>>();
+        assert_eq!(by(0, None), (codes(&["06", "04"]), 2, 5, 3));
+        assert_eq!(by(0, Some(5)), (codes(&["04", "01"]), 1, 2, 1));
+        assert_eq!(by(1, Some(5)), (codes(&["01"]), 0, 2, 1));
+        assert_eq!(by(2, Some(8)), (codes(&["02"]), 0, 3, 2));
+        assert_eq!(by(0, Some(4)), (vec![], 0, 0, 0), "none of that one's");
+    }
+
+    #[test]
+    fn what_became_of_an_item_stands_in_the_activity_in_place_of_its_payment() {
+        let (mut view, with) = (Ledger::new(wallet::Viewer::new(&[7; 32], 1)), [9; keys::T_ADDR]);
+        (view.end.height, view.t_addrs) = (60, vec![keys::t_address(&keys::transparent(&[7; 32], 0))]);
+        let coin = |of: u8, value| wallet::Public { tx: [of; 64], index: 0, address: 0, value };
+        (view.public, view.items) = (vec![coin(1, 90_000)], vec![(coin(2, 10_000), boat())]);
+        let to = tx::TOutput { value: 10_000, t_addr: with };
+        let given = wallet::give(&[7; 32], (&coin(2, 10_000), boat()), &view.public, (to, [3; 48]), (700, 60), [1; 32]);
+        let given = given.unwrap();
+        let paid = |tx, mined| {
+            let paid = Paid::sent(tx, crate::listed(&with), (10_000, 700, 59), [0; note::MEMO]);
+            Paid { open: true, mined, ..paid }
+        };
+        let lines = |view: &Ledger, sent: &[tx::Tx]| {
+            let lines = list_of(&activity(view, None, (0, 50), &[], sent), "items");
+            let text = |line: &Json, of: &str| line.get(of).text().unwrap_or_default().to_owned();
+            let line = |line: &Json| {
+                (text(line, "kind"), text(line, "did"), text(line, "state"), line.get("fee").number().unwrap())
+            };
+            (lines.iter().map(line).collect::<Vec<_>>(), lines)
+        };
+        let line = |kind: &str, did: &str, state: &str, fee| (kind.to_owned(), did.to_owned(), state.to_owned(), fee);
+
+        // On its way, then mined, then in a wallet made again from its words, which has no list of what it paid.
+        (view.paid, view.sent) = (vec![paid(given.id(), None)], vec![Sent::of(&given, 59)]);
+        assert_eq!(lines(&view, &[]).0, [line("sent_public", "", "waiting", 700)]);
+        let (shown, whole) = lines(&view, std::slice::from_ref(&given));
+        assert_eq!(shown, [line("item", "given", "waiting", 700)]);
+        assert_eq!((whole[0].get("with").text(), whole[0].get("height")), (Some(&*wallet::t_text(&with)), &Json::Null));
+        assert_eq!(
+            (whole[0].get("object").text(), whole[0].get("id").text()),
+            (Some("820102"), Some(&*rpc::hex(&given.id())))
+        );
+        view.sent.clear();
+        assert_eq!(lines(&view, std::slice::from_ref(&given)).0, [line("sent_public", "", "dropped", 700)]);
+        view.history = view.tells(&given, None, 60);
+        for listed in [vec![paid(given.id(), Some(60))], vec![]] {
+            view.paid = listed;
+            assert_eq!(lines(&view, std::slice::from_ref(&given)).0, [line("item", "given", "mined", 700)]);
+        }
+
+        // A call to a contract has a line of its own, whatever came of it.
+        let call = |did| Told { asset: None, fee: 700, ..told(given.id(), did, 0) };
+        (view.paid, view.history) = (vec![paid(given.id(), Some(60))], vec![call(Did::Refused)]);
+        let (shown, whole) = lines(&view, &[]);
+        assert_eq!(shown, [line("call", "refused", "mined", 700)]);
+        assert_eq!(whole[0].get("issuer"), &Json::Null);
+        view.history = vec![call(Did::Called), Told { fee: 0, ..told(given.id(), Did::Bought, 0) }];
+        let two = [line("call", "called", "mined", 700), line("item", "bought", "mined", 0)];
+        assert_eq!(lines(&view, &[]).0, two);
+        view.paid.clear();
+
+        // Two sold at once have a line each, the first with all the coins that came; a coin of another transaction has its
+        // own line.
+        let sold = |price, got| Told { got, height: 61, ..told([4; 64], Did::Sold, price) };
+        view.history = vec![sold(5_000, 11_000), sold(6_000, 0)];
+        let came = |of, index, value| wallet::Move { tx: [of; 64], index, address: 0, value, height: 61, spent: false };
+        view.moves = vec![came(4, 0, 5_000), came(4, 1, 6_000), came(5, 0, 7_000)];
+        let (shown, whole) = lines(&view, &[]);
+        let state = "mined";
+        assert_eq!(
+            shown,
+            [line("item", "sold", state, 0), line("item", "sold", state, 0), line("received", "", state, 0)]
+        );
+        let money = |line: &Json| ["amount", "got", "price"].map(|of| line.get(of).number());
+        assert_eq!(
+            (money(&whole[0]), money(&whole[1])),
+            ([Some(0), Some(11_000), Some(5_000)], [Some(0), Some(0), Some(6_000)])
+        );
+        assert_eq!(whole[2].get("amount").number(), Some(7_000));
+        assert_eq!(whole[1].get("id").text(), Some(&*format!("{}-1", "04".repeat(64))));
+    }
+
+    /// The list `of` of an answer.
+    fn list_of(answer: &str, of: &str) -> Vec<Json> {
+        let Some(Json::Object(fields)) = rpc::parse(answer) else { panic!("an object") };
+        let Some((_, Json::List(list))) = fields.into_iter().find(|(name, _)| name == of) else { panic!("a list") };
+        list
+    }
+
+    /// What `tx` did with the boat, `price` asked, and no more.
+    fn told(tx: Digest, did: Did, price: u64) -> Told {
+        Told { tx, height: 0, did, asset: Some(boat()), price, amount: 0, got: 0, fee: 0, with: None }
+    }
+
+    fn boat() -> tx::Asset {
+        tx::Asset::Object { issuer: [8; keys::T_ADDR], marks: 0, data: vec![130, 1, 2] }
+    }
+
+    #[test]
+    fn public_coins_sent_to_a_private_address_are_a_shield_to() {
+        let view = Ledger::new(Viewer::new(&[5; 32], ADDRESSES));
+        let theirs = wallet::text(&keys::address(&[0x42; 32], 0));
+        let request = format!(r#"{{"from":"public","to":"{theirs}","amount":150000000,"memo":"m"}}"#);
+        let ordered = order(&view, "send", &rpc::parse(&request).unwrap()).map_err(|(code, _)| code);
+        assert_eq!(ordered, Ok(("shield-to", vec![theirs, "1.5".to_owned(), "m".to_owned()])));
+    }
+
+    #[test]
+    fn several_people_are_paid_by_one_send() {
+        let mut view = Ledger::new(Viewer::new(&[5; 32], ADDRESSES));
+        let [a, b] = [1, 2].map(|seed| wallet::text(&keys::address(&[seed; 32], 0)));
+        let open = wallet::t_text(&[9; keys::T_ADDR]);
+        let people = |list: &str| rpc::parse(&format!(r#"{{"for":"send","people":[{list}]}}"#)).unwrap();
+        let one = |to: &str, amount: u64, memo: &str| format!(r#"{{"to":"{to}","amount":{amount},"memo":"{memo}"}}"#);
+        let both = people(&[one(&a, 150_000_000, "two words\\nand a line"), one(&b, 5, "")].join(","));
+        let (command, rest) = order(&view, "send", &both).unwrap();
+        assert_eq!((command, rest.len()), ("pay", 6));
+        // What the command makes of those words: each their own amount and memo, a line break in one and all.
+        let rest: Vec<&str> = rest.iter().map(String::as_str).collect();
+        let paid = crate::payees(&rest).unwrap();
+        assert_eq!(paid.iter().map(|(_, amount, _)| *amount).collect::<Vec<_>>(), [150_000_000, 5]);
+        let owner = |to: &str| wallet::parse(to).unwrap().owner;
+        assert!(paid[0].0.owner == owner(&a) && paid[1].0.owner == owner(&b));
+        assert!(paid[0].2.starts_with(b"two words\nand a line\0") && paid[1].2 == [0; note::MEMO]);
+        assert!(crate::payees(&rest[..5]).is_err(), "one of them without a memo's place");
+        for (list, code, why) in [
+            (String::new(), "people", "nobody"),
+            ([one(&a, 5, ""), one("x", 5, "")].join(","), "address", "payee 2"),
+            ([one(&a, 5, ""), one(&open, 5, "")].join(","), "address", "payee 2"),
+            ([one(&a, 0, ""), one(&b, 5, "")].join(","), "amount", "payee 1"),
+            (one(&a, 5, &"m".repeat(note::MEMO + 1)), "memo", "payee 1"),
+        ] {
+            let (is, says) = order(&view, "send", &people(&list)).unwrap_err();
+            assert!(is == code && says.starts_with(why), "{is} {says}");
+            assert_eq!(fee(&view, &reader(), &people(&list)).unwrap_err().0, code);
+        }
+        assert_eq!(fee(&view, &reader(), &both).unwrap_err().0, "funds", "no notes");
+        // From the public coins: one transaction, and the fee of a transaction with that many notes.
+        let from = |list: &str| rpc::parse(&format!(r#"{{"for":"send","from":"public","people":[{list}]}}"#)).unwrap();
+        let both = from(&[one(&a, 500_000, ""), one(&b, 500_000, "")].join(","));
+        assert_eq!(order(&view, "send", &both).unwrap().0, "shield-to");
+        view.public = vec![wallet::Public { tx: [1; 64], index: 0, address: 0, value: 5_000_000 }];
+        let priced = wallet::gather(&view.public, 1_000_000, 2, view.end.height, view.scale()).unwrap().1;
+        assert_eq!(*fee(&view, &reader(), &both).unwrap(), format!(r#"{{"fee":{priced},"payments":1}}"#));
+    }
+
     #[test]
     fn the_balance_and_the_history_as_the_app_shows_them() {
         let seed = [5; 32];
-        let missing = std::env::temp_dir().join(format!("coin-serve-none-{}", std::process::id()));
-        let reader = Reader::new(&seed, &missing);
+        let reader = Reader::new(&seed, &std::env::temp_dir().join(format!("coin-serve-none-{}", std::process::id())));
         let mut view = Ledger::new(Viewer::new(&seed, ADDRESSES));
         view.t_addrs = reader.t_addrs[..ADDRESSES as usize].to_vec();
         view.end.height = 100;
@@ -2423,6 +4179,7 @@ mod tests {
             memo: [0; note::MEMO],
             public: owner == own,
             open: false,
+            ended: false,
         };
         let elsewhere = crate::listed(&[9; keys::T_ADDR]);
         view.paid = vec![
@@ -2456,7 +4213,7 @@ mod tests {
         assert_eq!((balance.get("private").number(), balance.get("height").number()), (Some(0), Some(100)));
         assert_eq!((balance.get("moving").number(), balance.get("moves").number()), (Some(0), Some(0)));
         the_public_part_with_a_coin_in_a_waiting_payment(&mut view, &reader);
-        let listed = rpc::parse(&activity(&view, Some(own), (0, 10), &[])).unwrap();
+        let listed = rpc::parse(&activity(&view, Some(own), (0, 10), &[], &[])).unwrap();
         let items = |key: &str| {
             (0..6)
                 .map(|at| listed.get("items").param(at).get(key).text().unwrap_or_default().to_owned())
@@ -2469,10 +4226,11 @@ mod tests {
         let states = items("state");
         assert_eq!(states, ["waiting", "waiting", "mined", "mined", "mined", "dropped"]);
         assert_eq!(listed.get("items").param(2).get("to").text(), Some(wallet::t_text(&[9; keys::T_ADDR]).as_str()));
-        let page = rpc::parse(&activity(&view, Some(own), (5, 10), &[])).unwrap();
+        let page = rpc::parse(&activity(&view, Some(own), (5, 10), &[], &[])).unwrap();
         assert_eq!(page.get("items").param(0).get("amount").number(), Some(1_000));
-        let fee =
-            |text: &str| fee(&view, &rpc::parse(text).unwrap()).map(|ok| ok.to_string()).map_err(|(code, _)| code);
+        let fee = |text: &str| {
+            fee(&view, &reader, &rpc::parse(text).unwrap()).map(|ok| ok.to_string()).map_err(|(code, _)| code)
+        };
         assert_eq!(fee(r#"{"for":"send","to":"x","amount":5}"#), Err("funds"), "no notes");
         assert!(
             fee(r#"{"for":"move","direction":"shield","amount":500000}"#).is_ok_and(|ok| ok.starts_with(r#"{"fee":"#))
@@ -2496,7 +4254,7 @@ mod tests {
         let sending = |text: String| super::order(&view, "send", &rpc::parse(&text).unwrap()).map_err(|(code, _)| code);
         let paid = sending(format!(r#"{{"from":"public","to":"{home}","amount":150000000}}"#)).unwrap();
         assert_eq!(paid, ("pay-public", vec![home.clone(), "1.5".to_owned()]));
-        assert_eq!(sending(r#"{"from":"public","to":"x","amount":5}"#.into()), Err("address"), "a private address");
+        assert_eq!(sending(r#"{"from":"public","to":"x","amount":5}"#.into()), Err("address"), "not an address");
         let name = "ab".repeat(32);
         let relay =
             |call: &str, text: String| super::order(&view, call, &rpc::parse(&text).unwrap()).map_err(|(code, _)| code);

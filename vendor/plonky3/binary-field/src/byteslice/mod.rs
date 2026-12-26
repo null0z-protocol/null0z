@@ -7,16 +7,21 @@
 //! The kernels are generic over the register, so a scalar model runs them on every target.
 
 mod gfni;
+mod halves;
 mod lanes;
 #[cfg(any(test, feature = "test-utils"))]
 mod model;
 
-#[allow(unused_imports, reason = "used by the 512-bit kernels and the tests, not the portable build")]
+#[allow(
+    unused_imports,
+    reason = "used by the 512-bit kernels and the tests, not the portable build"
+)]
 use p3_field::PrimeCharacteristicRing;
 
 pub use self::gfni::{
     IDENTITY, OUT_BYTES, Stage, plane_matrices, store_f320, transpose_rows, weight_matrices,
 };
+pub use self::halves::{Halves, Planes, across, values};
 pub use self::lanes::SliceRegister;
 #[cfg(any(test, feature = "test-utils"))]
 pub use self::model::Model;

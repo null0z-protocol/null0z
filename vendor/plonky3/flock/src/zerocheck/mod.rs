@@ -26,7 +26,7 @@ mod multilinear;
 ))]
 mod planar;
 mod prover;
-mod round1;
+pub(crate) mod round1;
 mod transcript;
 mod verifier;
 

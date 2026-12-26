@@ -30,8 +30,8 @@ pub const TARGET: u64 = 6_000;
 /// "Decided: the launch year's pay").
 pub const LAUNCH: u64 = 52;
 
-/// What a relay is paid a period per coin of bond at full weight, in parts per million: 0.07%, a yield of 3.6% a
-/// year at a weight of 1 and 7.3% at the cap of 2 (spec: "How a relay is paid").
+/// What a relay is paid a period per coin of bond at most, in parts per million: 0.07%, 3.65% a year (spec: "How a
+/// relay is paid").
 pub const YIELD: u64 = 700;
 
 /// The bond through the launch year: a fifth of the supply at `height` shared by `TARGET` relays, the floor at
@@ -82,14 +82,18 @@ pub fn supply(end: u64) -> u64 {
         .fold(0, u64::saturating_add)
 }
 /// The fewest blocks a relay's bond stays locked from the block that posts it: 26 periods, half a year (protocol 15;
-/// spec: "How a relay is paid"). Its term weight is 1 at this and 2 at twice it. The test networks keep their short
-/// periods, so their terms are 26 of those.
+/// spec: "How a relay is paid"). The test networks keep their short periods, so their terms are 26 of those.
 pub const TERM: u64 = 26 * WEEK;
 
 /// How long a relay's pay stays locked after the period's end that earns it: 13 periods, a quarter. It leaves the
 /// pool when it is earned and waits at an address of the relay's, so a wrong proved within the quarter takes it
-/// back; evidence of a wrong is admissible as long.
+/// back; evidence of a wrong is admissible as long. How old a final block a node still takes votes after (`node`'s `HELD`)
+/// stays under this by the time evidence needs to reach a block.
 pub const HOLD: u64 = 13 * WEEK;
+
+/// The block from which relays vote on blocks: not set but on the test network. From it a bond that ends is returned
+/// whole only `HOLD` blocks later, for a wrong vote of its last days may be shown until then.
+pub const VOTES_FROM: u64 = if cfg!(feature = "test-network") { 60 } else { u64::MAX };
 
 /// Blocks in a relay's pay period: a week, 2,016; 388 on the public test network, six and a half hours, so that a
 /// term, 26 of them, is a week there; 20 blocks on the test network, so a payout is seen soon.

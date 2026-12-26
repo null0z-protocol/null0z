@@ -4,8 +4,12 @@
 //!
 //! The sender wraps from the last node back. A layer is a secret sealed to that node's key, then under the
 //! secret the name of the next node and the layer inside. A node opens its layer, learns only the next node,
-//! and hands on what was inside, filled with fresh random bytes to the size it came at. So on every link of the
-//! path the packet has the same size and no byte in common with what it was a link before.
+//! and hands on what was inside, filled to the size it came at with bytes drawn from its layer's secret. So on every
+//! link of the path the packet has the same size and no byte in common with what it was a link before.
+//!
+//! Every layer seals a body of one length, the packet's less one layer, as Sphinx's do: the sender knows the bytes
+//! each node will fill with, so it seals the layers inside around them. No node reads how many layers lie before or
+//! after it, and a check that comes home by a fourth node is a payment's three to the three it passes.
 //!
 //! A node is named by its identity (`keys::node_name`), which its links prove, and its layer's ciphers hash that
 //! name (protocol 15): a node that names another's key as its own opens nothing sealed for it, and the
@@ -20,9 +24,8 @@
 //! node's wait, and each node reads its own alone. Of the packets a node holds at a time, whoever watches its links
 //! cannot tell which is which as they leave.
 //!
-//! What a node still learns: the node before it, the node after it, and how many layers it took off before the
-//! size ran out, so about where on the path it is. The one-way packet is the base: a payment's first leg and a
-//! message are each one of these.
+//! What a node still learns: the node before it, the node after it, and whether it is the last. The one-way packet
+//! is the base: a payment's first leg and a message are each one of these.
 //!
 //! A packet may ask for an answer (spec: "Network", two-way circuits): each layer's secret also gives its node a
 //! key for the way back (`Back`). The path's last seals the answer in chunks of one size; each node on the way
@@ -32,7 +35,7 @@
 //! this way: the node that serves the blocks sees a relay, and the relay that sees the wallet sees only chunks.
 
 use aes_gcm::Aes256Gcm;
-use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Nonce, Payload};
+use aes_gcm::aead::{Aead, AeadInOut, KeyInit, Nonce, Payload, Tag as Sealed};
 use hash::{Tag, hash};
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024Ciphertext, MlKem1024KeyPair, MlKem1024PublicKey};
 use zeroize::Zeroizing;
@@ -41,28 +44,40 @@ use zeroize::Zeroizing;
 pub const KEY: usize = 1568;
 /// Bytes sealing adds.
 const SEAL: usize = 16;
-/// Bytes of a layer's sealed head: the next node's name, the length of what is inside and the node's wait.
-const HEAD: usize = 32 + 4 + 2 + SEAL;
+/// Bytes of a layer's sealed head: the next node's name, the node's wait and the seal of the body.
+const HEAD: usize = 32 + 2 + SEAL + SEAL;
+/// Bytes a layer takes, and its node fills again: the sealed secret and the head.
+const LAYER: usize = KEY + HEAD;
+/// Bytes that go beside a packet or a chunk on a link: the message's kind, the question's number, the chunk's, and the
+/// length a padded message has in front.
+const BESIDE: usize = 1 + 8 + 4 + 4;
 /// The sizes a packet may have, so its size says little of what it carries: a question, a small public payment, a
-/// private payment of any shape, a large public one. Provisional.
-pub const SIZES: [usize; 4] = [1 << 13, 1 << 16, 10 << 16, 1 << 20];
+/// private payment of any shape, a large public one. Each with what goes beside it fills a step of a link's padding, and
+/// no byte of the next, which is twice as long. Provisional.
+pub const SIZES: [usize; 4] = [(1 << 13) - BESIDE, (1 << 16) - BESIDE, (10 << 16) - BESIDE, (1 << 20) - BESIDE];
 /// The longest message a packet carries past three nodes, in bytes.
-pub const MOST: usize = SIZES[3] - 3 * (KEY + HEAD + SEAL) - 4;
+pub const MOST: usize = SIZES[3] - 3 * LAYER - 4;
 /// The mean of a node's wait, in seconds: a third of a block on the public test network, so a payment is mined about
 /// a block and a half after it leaves. Provisional.
 const WAIT: f64 = 20.0;
-/// The longest wait drawn for one node, in seconds. Provisional.
+/// The longest wait drawn for one node, and the longest a node holds a packet, in seconds. Provisional.
 pub const LONGEST: u16 = 120;
-/// The longest a node holds a packet, in seconds: what wallets drew up to before the waits were shortened, so their
-/// payments still pass. Provisional, down to `LONGEST` once no wallet draws more.
-pub const TAKEN: u16 = 600;
 /// The longest a path's three nodes hold a packet together, in seconds: past it, a payment not in a block is sent
 /// again. Provisional.
 pub const HELD: u16 = 300;
 /// Bytes of a chunk of an answer on its way back.
 pub const CHUNK: usize = SIZES[1];
-/// The most chunks one answer takes: more than the largest answer a wallet asks for.
-pub const CHUNKS: u32 = 640;
+/// The most chunks one answer takes: half of what a node holds for a link slower than what comes for it, past which it
+/// drops the rest (`node`'s `AHEAD`), so two answers over one link at once both come whole. Who asks for more asks again.
+pub const CHUNKS: u32 = 8;
+/// The most bytes of one answer: what `CHUNKS` chunks hold beside its length.
+pub const ANSWER: usize = room(CHUNKS);
+
+/// The most bytes of an answer `chunks` chunks hold beside its length.
+#[must_use]
+pub const fn room(chunks: u32) -> usize {
+    chunks as usize * (CHUNK - SEAL) - 8
+}
 
 /// What a packet is to the nodes it passes, bound into each of its layers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,11 +123,18 @@ fn bound(kind: Kind, size: usize) -> Option<[u8; 5]> {
     Some([u8::from(kind == Kind::Ask), a, b, c, d])
 }
 
-/// `bytes` and then random bytes drawn from `seed`, to `size` in all.
-fn filled(mut bytes: Vec<u8>, size: usize, seed: &[u8; 32]) -> Vec<u8> {
-    let more = size.saturating_sub(bytes.len());
-    bytes.extend(hash::shake(136, seed).take(more));
-    bytes
+/// The bytes the node of a layer fills the packet it hands on with, from the layer's secret: known to it and to the
+/// sender alone.
+fn fill(secret: &[u8; 32], sealed: &[u8], name: &Name) -> Vec<u8> {
+    hash::shake(136, &hash(Tag::Route, &[secret, sealed, name, b"fill"])).take(LAYER).collect()
+}
+
+/// The stream `cipher` covers `len` bytes with: what sealing zeros gives.
+fn stream(cipher: &Aes256Gcm, len: usize) -> Vec<u8> {
+    let mut stream = vec![0; len];
+    // Only a body over 64 GB is refused.
+    let _ = cipher.encrypt_inout_detached(&Nonce::<Aes256Gcm>::default(), b"", stream.as_mut_slice().into());
+    stream
 }
 
 /// The waits of a private payment's three nodes, in seconds, drawn from `seed`, which must be fresh and secret. Each has
@@ -146,32 +168,46 @@ pub fn wrap(
     kind: Kind,
     mut random: impl FnMut() -> [u8; 32],
 ) -> Option<(Vec<u8>, Vec<Back>)> {
-    // Each layer adds a sealed secret, a head and the body's seal; the size is chosen first, since each head holds it.
-    let layers = path.len().checked_mul(KEY + HEAD + SEAL)?;
-    let need = layers.checked_add(4)?.checked_add(message.len())?;
+    let need = path.len().checked_mul(LAYER)?.checked_add(4)?.checked_add(message.len())?;
     let size = SIZES.into_iter().find(|size| *size >= need).filter(|_| !path.is_empty())?;
-    let aad = bound(kind, size)?;
-    // The message fills the packet under its innermost layer, its length in front, so the length each head holds
-    // follows from the packet's size and the layer's place: the first node, which sees who sent the packet, read
-    // a payment's length to the byte there, and a payment's length tells it from every other.
-    let mut inside = [&u32::try_from(message.len()).ok()?.to_le_bytes()[..], message].concat();
-    inside.resize(size - layers, 0);
-    let (mut next, mut backs) = ([0; 32], vec![]);
-    for (at, (name, key)) in path.iter().enumerate().rev() {
+    let (aad, body) = (bound(kind, size)?, size - LAYER);
+    let mut layers = vec![];
+    for (name, key) in path {
         if !is_key(key) {
             return None;
         }
         let (sealed, secret) = mlkem1024::encapsulate(&MlKem1024PublicKey::from(*key), random());
-        let (secret, len) = (Zeroizing::new(secret), u32::try_from(inside.len()).ok()?);
-        let [head, body] = ciphers(&secret, sealed.as_slice(), name);
-        backs.insert(0, Back::of(&secret, sealed.as_slice()));
-        let wait = waits.get(at).copied().unwrap_or_default();
-        let said = [&next[..], &len.to_le_bytes(), &wait.to_le_bytes()].concat();
-        let head = head.encrypt(&Nonce::<Aes256Gcm>::default(), Payload { msg: &said, aad: &aad }).ok()?;
-        let body = body.encrypt(&Nonce::<Aes256Gcm>::default(), &inside[..]).ok()?;
-        (inside, next) = ([&sealed.as_slice()[..], &head, &body].concat(), *name);
+        let [head, cipher] = ciphers(&secret, sealed.as_slice(), name);
+        layers.push((sealed, Zeroizing::new(secret), head, cipher));
     }
-    Some((filled(inside, size, &random()), backs))
+    // The end of the last node's body is what the nodes before it fill with, as each covered it in turn.
+    let mut tail = vec![];
+    for ((sealed, secret, _, cipher), (name, _)) in layers.iter().zip(path).take(path.len() - 1) {
+        let cover = stream(cipher, body);
+        let from = body - tail.len();
+        tail.iter_mut().zip(&cover[from..]).for_each(|(byte, cover)| *byte ^= cover);
+        tail.extend(fill(secret, sealed.as_slice(), name));
+    }
+    // The message fills the last body under its length, then bytes no node can tell from the fillings after them: the
+    // first node, which sees who sent the packet, read a payment's length to the byte there, and the last where its
+    // padding ended, how many nodes the packet passed.
+    let (last, fresh) = (layers.last()?, random());
+    let mut inside = [&u32::try_from(message.len()).ok()?.to_le_bytes()[..], message].concat();
+    inside.extend(hash::shake(136, &fresh).take(body - tail.len() - inside.len()));
+    let cover = stream(&last.3, body);
+    inside.extend(tail.iter().zip(&cover[inside.len()..]).map(|(byte, cover)| byte ^ cover));
+    let mut next = [0; 32];
+    for (at, ((sealed, _, head, cipher), (name, _))) in layers.iter().zip(path).enumerate().rev() {
+        let mut sealed_body = inside[..body].to_vec();
+        let nonce = Nonce::<Aes256Gcm>::default();
+        let seal = cipher.encrypt_inout_detached(&nonce, &aad, sealed_body.as_mut_slice().into()).ok()?;
+        let wait = waits.get(at).copied().unwrap_or_default();
+        let said = [&next[..], &wait.to_le_bytes(), &seal].concat();
+        let head = head.encrypt(&nonce, Payload { msg: &said, aad: &aad }).ok()?;
+        (inside, next) = ([&sealed.as_slice()[..], &head, &sealed_body].concat(), *name);
+    }
+    let backs = layers.iter().map(|(sealed, secret, ..)| Back::of(secret, sealed.as_slice())).collect();
+    Some((inside, backs))
 }
 
 /// Whether `key` is an ML-KEM-1024 key, which [`wrap`] can seal a layer to: a relay states its own, so it may be any
@@ -279,29 +315,32 @@ impl Keys {
     }
 
     /// Opens this node's layer of `packet`, which came as `kind`, with its key for an answer and the seconds it is to
-    /// hold what it found. `randomness` must be fresh: it fills the packet handed on. `None` if the packet is not of a
-    /// size packets have, its layer was not wrapped for this node, under its key and its name, at this size and kind, or
-    /// it asks for a wait over `TAKEN`, or for one with an answer; the bytes come from strangers.
+    /// hold what it found. `None` if the packet is not of a size packets have, its layer was not wrapped for this node,
+    /// under its key and its name, at this size and kind, or it asks for a wait over `LONGEST`, or for one with an
+    /// answer; the bytes come from strangers.
     #[must_use]
-    pub fn peel(&self, packet: &[u8], kind: Kind, randomness: &[u8; 32]) -> Option<(Peeled, Back, u16)> {
+    pub fn peel(&self, packet: &[u8], kind: Kind) -> Option<(Peeled, Back, u16)> {
         let (sealed, rest) = packet.split_first_chunk::<KEY>().filter(|_| SIZES.contains(&packet.len()))?;
-        let (head, rest) = rest.split_first_chunk::<HEAD>()?;
+        let (head, body) = rest.split_first_chunk::<HEAD>()?;
         let secret = Zeroizing::new(mlkem1024::decapsulate(self.0.private_key(), &MlKem1024Ciphertext::from(*sealed)));
-        let [opens, body] = ciphers(&secret, sealed, &self.1);
-        let aad = bound(kind, packet.len())?;
-        let head = opens.decrypt(&Nonce::<Aes256Gcm>::default(), Payload { msg: &head[..], aad: &aad }).ok()?;
-        let (next, len) = head.split_first_chunk::<32>()?;
-        let (len, wait) = len.split_first_chunk::<4>()?;
-        let (len, wait) = (usize::try_from(u32::from_le_bytes(*len)).ok()?, u16::from_le_bytes(wait.try_into().ok()?));
-        if wait > if kind == Kind::Ask { 0 } else { TAKEN } {
+        let [opens, cipher] = ciphers(&secret, sealed, &self.1);
+        let (aad, nonce) = (bound(kind, packet.len())?, Nonce::<Aes256Gcm>::default());
+        let head = opens.decrypt(&nonce, Payload { msg: &head[..], aad: &aad }).ok()?;
+        let (next, rest) = head.split_first_chunk::<32>()?;
+        let (wait, seal) = rest.split_first_chunk::<2>()?;
+        let wait = u16::from_le_bytes(*wait);
+        if wait > if kind == Kind::Ask { 0 } else { LONGEST } {
             return None;
         }
-        let inside = body.decrypt(&Nonce::<Aes256Gcm>::default(), rest.get(..len.checked_add(SEAL)?)?).ok()?;
+        let mut inside = body.to_vec();
+        let seal = Sealed::<Aes256Gcm>::try_from(seal).ok()?;
+        cipher.decrypt_inout_detached(&nonce, &aad, inside.as_mut_slice().into(), &seal).ok()?;
         let peeled = if *next == [0; 32] {
             let (len, message) = inside.split_first_chunk::<4>()?;
             Peeled::Last(message.get(..usize::try_from(u32::from_le_bytes(*len)).ok()?)?.to_vec())
         } else {
-            Peeled::Next(*next, filled(inside, packet.len(), randomness))
+            inside.extend(fill(&secret, sealed, &self.1));
+            Peeled::Next(*next, inside)
         };
         Some((peeled, Back::of(&secret, sealed), wait))
     }
@@ -325,15 +364,11 @@ mod tests {
         // Invariant: the packet has one size on every link and shares no run of bytes with what it was before.
         for (at, node) in nodes.iter().enumerate() {
             // A layer is the node's alone, and a changed byte of it opens nothing.
-            assert!(nodes[(at + 1) % 3].peel(&packet, Kind::Packet, &[9; 32]).is_none());
+            assert!(nodes[(at + 1) % 3].peel(&packet, Kind::Packet).is_none());
             let mut changed = packet.clone();
             changed[KEY + HEAD + 3] ^= 1;
-            assert!(
-                node.peel(&changed, Kind::Packet, &[9; 32]).is_none()
-                    && node.peel(&packet[1..], Kind::Packet, &[9; 32]).is_none()
-            );
-            // Each node fills with bytes of its own: the same randomness twice would show as the same filling.
-            match node.peel(&packet, Kind::Packet, &[10 + u8::try_from(at).unwrap(); 32]).unwrap().0 {
+            assert!(node.peel(&changed, Kind::Packet).is_none() && node.peel(&packet[1..], Kind::Packet).is_none());
+            match node.peel(&packet, Kind::Packet).unwrap().0 {
                 Peeled::Next(next, inside) => {
                     assert_eq!((next, inside.len()), (path[at + 1].0, packet.len()));
                     assert!(!packet.windows(32).any(|run| inside.windows(32).any(|other| run == other)));
@@ -342,14 +377,14 @@ mod tests {
                 Peeled::Last(read) => assert_eq!((at, read), (2, message.clone())),
             }
         }
-        // The message fills the packet under its innermost layer, whatever its length, so no layer's head tells a
-        // short one from a long one: the packet's last byte is the sealed body's, and a change to it opens nothing.
+        // The message fills the packet under its innermost layer, whatever its length: the packet's last byte is the
+        // sealed body's, and a change to it opens nothing.
         let mut packet = wrap(&path[2..], &[], &[5; 10], Kind::Packet, || [4; 32]).unwrap().0;
         assert_eq!(packet.len(), SIZES[0]);
-        let read = nodes[2].peel(&packet, Kind::Packet, &[9; 32]).map(|(peeled, ..)| peeled);
+        let read = nodes[2].peel(&packet, Kind::Packet).map(|(peeled, ..)| peeled);
         assert_eq!(read, Some(Peeled::Last(vec![5; 10])));
         *packet.last_mut().unwrap() ^= 1;
-        assert!(nodes[2].peel(&packet, Kind::Packet, &[9; 32]).is_none());
+        assert!(nodes[2].peel(&packet, Kind::Packet).is_none());
         // No path, a key that is not one, or more than the largest size holds: nothing is wrapped.
         assert!(wrap(&[], &[], &message, Kind::Packet, || [4; 32]).is_none());
         assert!(wrap(&[([1; 32], [0xff; KEY])], &[], &message, Kind::Packet, || [4; 32]).is_none());
@@ -363,20 +398,17 @@ mod tests {
         let path = nodes.each_ref().map(|node| (*node.name(), node.public()));
         let (packet, _) = wrap(&path, &[], b"a stem", Kind::Packet, || [6; 32]).unwrap();
         assert_eq!(packet.len(), SIZES[0]);
-        let Some((Peeled::Next(_, inside), ..)) = nodes[0].peel(&packet, Kind::Packet, &[7; 32]) else { panic!() };
+        let Some((Peeled::Next(_, inside), ..)) = nodes[0].peel(&packet, Kind::Packet) else { panic!() };
         // The first node pads what it hands on to the next size, so the last would know the packet by it.
-        let padded = filled(inside.clone(), SIZES[1], &[8; 32]);
-        assert!(nodes[1].peel(&padded, Kind::Packet, &[9; 32]).is_none(), "padded");
-        let trimmed = filled(inside[..SIZES[0] - 1].to_vec(), SIZES[0] - 1, &[8; 32]);
-        assert!(nodes[1].peel(&trimmed, Kind::Packet, &[9; 32]).is_none(), "trimmed");
-        assert!(nodes[1].peel(&inside, Kind::Ask, &[9; 32]).is_none(), "handed on as asking for an answer");
-        assert!(nodes[1].peel(&inside, Kind::Packet, &[9; 32]).is_some());
+        let padded = [&inside[..], &vec![8; SIZES[1] - SIZES[0]]].concat();
+        assert!(nodes[1].peel(&padded, Kind::Packet).is_none(), "padded");
+        assert!(nodes[1].peel(&inside[..SIZES[0] - 1], Kind::Packet).is_none(), "trimmed");
+        assert!(nodes[1].peel(&inside, Kind::Ask).is_none(), "handed on as asking for an answer");
+        assert!(nodes[1].peel(&inside, Kind::Packet).is_some());
         // One wrapped at the size the message needs is that size on every link.
         let (big, _) = wrap(&path, &[], &vec![1; SIZES[1]], Kind::Ask, || [6; 32]).unwrap();
         assert_eq!(big.len(), SIZES[2]);
-        assert!(
-            nodes[0].peel(&big, Kind::Packet, &[7; 32]).is_none() && nodes[0].peel(&big, Kind::Ask, &[7; 32]).is_some()
-        );
+        assert!(nodes[0].peel(&big, Kind::Packet).is_none() && nodes[0].peel(&big, Kind::Ask).is_some());
     }
 
     #[test]
@@ -385,12 +417,9 @@ mod tests {
         // honest node's key under the copier's name, which the copier cannot open and the honest node will not.
         let (honest, copier) = (Keys::new([1; 64], [1; 32]), Keys::new([2; 64], [2; 32]));
         let for_copier = wrap(&[(*copier.name(), honest.public())], &[], b"check", Kind::Packet, || [3; 32]).unwrap().0;
-        assert!(
-            copier.peel(&for_copier, Kind::Packet, &[4; 32]).is_none()
-                && honest.peel(&for_copier, Kind::Packet, &[4; 32]).is_none()
-        );
+        assert!(copier.peel(&for_copier, Kind::Packet).is_none() && honest.peel(&for_copier, Kind::Packet).is_none());
         let for_honest = wrap(&[(*honest.name(), honest.public())], &[], b"check", Kind::Packet, || [3; 32]).unwrap().0;
-        assert_eq!(honest.peel(&for_honest, Kind::Packet, &[4; 32]).unwrap().0, Peeled::Last(b"check".to_vec()));
+        assert_eq!(honest.peel(&for_honest, Kind::Packet).unwrap().0, Peeled::Last(b"check".to_vec()));
     }
 
     #[test]
@@ -400,7 +429,7 @@ mod tests {
         let (mut packet, backs) = wrap(&path, &[], b"headers after block 7", Kind::Ask, || [3; 32]).unwrap();
         let mut theirs = vec![];
         for node in &nodes {
-            let (peeled, back, _) = node.peel(&packet, Kind::Ask, &[8; 32]).unwrap();
+            let (peeled, back, _) = node.peel(&packet, Kind::Ask).unwrap();
             theirs.push(back);
             match peeled {
                 Peeled::Next(_, inside) => packet = inside,
@@ -429,38 +458,38 @@ mod tests {
         chunks[1].1[5] ^= 1;
         assert_eq!(read(&backs, &chunks), None);
         // An answer longer than `CHUNKS` chunks is not sent.
-        assert!(super::answer(&theirs[2], &vec![0; CHUNKS as usize * CHUNK]).is_none());
+        assert_eq!(super::answer(&theirs[2], &vec![0; ANSWER]).unwrap().len(), CHUNKS as usize);
+        assert!(super::answer(&theirs[2], &vec![0; ANSWER + 1]).is_none());
     }
 
     #[test]
-    fn each_node_reads_its_own_wait_and_none_is_held_longer_than_it_may() {
+    fn each_node_reads_its_own_wait_and_nothing_of_where_it_is() {
         let nodes = [1, 2, 3, 4].map(|seed| Keys::new([seed; 64], [seed; 32]));
         let path = nodes.each_ref().map(|node| (*node.name(), node.public()));
-        // A path of four, as a check that comes home: the second node reads the same length as on a path of three, so
-        // nothing it can read tells the two apart.
-        let lengths = [&path[..3], &path[..]].map(|path| {
+        // A path of four, as a check that comes home, and one of three, as a payment: at every node of either the head
+        // holds the next node, the wait and the body's seal, and the body is the packet less one layer, so the third
+        // of four, which hands on, reads nothing that tells it from the second of three.
+        for path in [&path[..3], &path[..]] {
             let mut packet = wrap(path, &[30, 0, LONGEST], b"a stem", Kind::Packet, || [6; 32]).unwrap().0;
-            let mut lengths = vec![];
-            for (node, asked) in nodes.iter().zip([30, 0, LONGEST, 0]).take(path.len()) {
+            for (at, (node, asked)) in nodes.iter().zip([30, 0, LONGEST, 0]).take(path.len()).enumerate() {
                 let sealed = packet.first_chunk::<KEY>().unwrap();
                 let secret = mlkem1024::decapsulate(node.0.private_key(), &MlKem1024Ciphertext::from(*sealed));
-                let head = Payload { msg: &packet[KEY..KEY + HEAD], aad: &bound(Kind::Packet, packet.len()).unwrap() };
+                let head = Payload { msg: &packet[KEY..LAYER], aad: &bound(Kind::Packet, packet.len()).unwrap() };
                 let head = ciphers(&secret, sealed, node.name())[0].decrypt(&Nonce::<Aes256Gcm>::default(), head);
-                lengths.push(head.unwrap()[32..36].to_vec());
-                let (peeled, _, wait) = node.peel(&packet, Kind::Packet, &[7; 32]).unwrap();
+                assert_eq!((head.unwrap().len(), packet.len() - LAYER), (32 + 2 + SEAL, SIZES[0] - LAYER));
+                let (peeled, _, wait) = node.peel(&packet, Kind::Packet).unwrap();
                 assert_eq!(wait, asked);
-                if let Peeled::Next(_, inside) = peeled {
-                    packet = inside;
+                match peeled {
+                    Peeled::Next(_, inside) => packet = inside,
+                    Peeled::Last(read) => assert_eq!((at + 1, &read[..]), (path.len(), &b"a stem"[..])),
                 }
             }
-            lengths
-        });
-        assert_eq!(lengths[0][..], lengths[1][..3]);
+        }
         // Longer than a node holds one, or a question held at all: dropped.
-        let (long, _) = wrap(&path, &[TAKEN + 1], b"a stem", Kind::Packet, || [6; 32]).unwrap();
+        let (long, _) = wrap(&path, &[LONGEST + 1], b"a stem", Kind::Packet, || [6; 32]).unwrap();
         let (asks, _) = wrap(&path, &[1], b"a question", Kind::Ask, || [6; 32]).unwrap();
-        assert!(nodes[0].peel(&long, Kind::Packet, &[7; 32]).is_none());
-        assert!(nodes[0].peel(&asks, Kind::Ask, &[7; 32]).is_none());
+        assert!(nodes[0].peel(&long, Kind::Packet).is_none());
+        assert!(nodes[0].peel(&asks, Kind::Ask).is_none());
     }
 
     #[test]

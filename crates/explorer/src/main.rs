@@ -11,6 +11,8 @@ use std::net::TcpStream;
 use std::path::Path;
 use std::time::Duration;
 
+use calls::Done;
+use calls::apart::ended;
 use chain::Header;
 use coinbase::bonds::Return;
 use coinbase::registry::Registry;
@@ -19,7 +21,7 @@ use link::{Open, Seal};
 use peer::Message;
 use state::Block;
 use tx::address::t_text;
-use tx::{Bond, Entry};
+use tx::{Asset, Bond, Entry, To, Tx};
 
 /// How long the node may take to answer.
 const WAIT: Duration = Duration::from_secs(60);
@@ -141,7 +143,7 @@ fn relays(block: &Block, registry: &mut Registry) -> Option<Relays> {
     Some(Relays { share: money::relay_share(height), pool: registry.pool, paid, stakes, returned })
 }
 
-/// A block's part in the relays' registry: what it set aside (pay a proved wrong takes back is not new), the pool
+/// A block's part in the relays' registry: what it set aside (what a proved wrong takes is not new), the pool
 /// after it, each bond it paid with the name that earned it, the bonds registered as it came, each with its relay's
 /// name, what it holds and the height it ends, and the returns it minted.
 struct Relays {
@@ -155,22 +157,24 @@ struct Relays {
 /// The block as JSON: what anyone may know of it. A shielded transaction shows how many notes it spends and
 /// makes, its fee and its transparent part, and no more is on the chain. Amounts are in the smallest unit; the
 /// nonce is text, since it need not fit the numbers of JSON's readers. `bytes` counts each proof as its hash.
-/// `merged` says a Monero block carries the work; `protocol` is the one the node it came from runs. `treasury` is
+/// `protocol` is the one the node it came from runs. `treasury` is
 /// the treasury's share of this block, and `treasury_coin` the treasury's coins that vest at it, which every node
 /// makes and no transaction carries (`coinbase::vested`), each as `id:index:value`, joined by commas,
 /// `treasury_vested` their sum, and `treasury_to` their address as text. `reward` is the miner's, notes and coins in
 /// the open together, and `mined` the coins in the open, which no transaction carries either (`coinbase::public`).
 /// A transaction's `pool` is the pool it pays in and `moved` the value of each note it moves to the newest, which the
 /// chain shows. A transparent input spent by k of n members' signatures carries `k` and `n`. Each transparent output
-/// is its value and address. A transaction's `bond` is the posting of a relay's bond, with the relay's name, the
-/// bond's value and its owner's address, or a change of one, `of` the bond by the transaction that posted it.
+/// is its value and address, those that come out of a call to a full contract after the transaction's own; `call` says
+/// which contract, whether it was put there, `by` whom where the inputs show it, its words, the coins it was given, the
+/// address for what comes `back` and the `least` of it, the last block and the most steps it allowed, how it ended, how
+/// many of the outputs `came` out of it, and which tokens and objects contracts `made` or destroyed in it. A
+/// transaction's `bond` is the posting of a relay's bond, with the relay's name, the bond's value and its owner's address, or a change of one, `of` the bond by the transaction that posted it.
 /// `relay_share` is what the block set aside for the relays, `relay_pool` what the pool holds after it, `relay_paid`
 /// the pay it put into bonds, `relays` the bonds registered as it came, each with its relay's name, what it holds and
 /// the height it ends, and `returned` the bonds' returns it minted, each a note of that value in that pool from the
 /// next block. No transaction carries any of these.
 fn json(block: &Block, id: &Digest, protocol: u32, relays: &Relays) -> String {
-    let Header { version, height, prev, time, difficulty, nonce, aux, .. } = &block.header;
-    let merged = !aux.is_empty();
+    let Header { version, height, prev, time, difficulty, nonce, .. } = &block.header;
     let share = money::treasury(*height);
     let vesting = coinbase::vested(*height);
     let coin: Vec<String> =
@@ -184,7 +188,7 @@ fn json(block: &Block, id: &Digest, protocol: u32, relays: &Relays) -> String {
     let mut out = format!(
         "{{\"height\":{height},\"id\":\"{}\",\"prev\":\"{}\",\"time\":{time},\"difficulty\":{difficulty},\
          \"nonce\":\"{nonce}\",\"version\":{version},\"bytes\":{},\"reward\":{reward},\"fees\":{fees},\
-         \"merged\":{merged},\"protocol\":{protocol},\"treasury\":{share},\"treasury_coin\":\"{coin}\",\
+         \"protocol\":{protocol},\"treasury\":{share},\"treasury_coin\":\"{coin}\",\
          \"treasury_vested\":{vested},\"treasury_to\":\"{}\",\"mined\":[{}],\"relay_share\":{},\
          \"relay_pool\":{},\"relay_paid\":[{}],\"relays\":[{}],\"returned\":[{}],\"txs\":[",
         hex(id),
@@ -220,7 +224,9 @@ fn json(block: &Block, id: &Digest, protocol: u32, relays: &Relays) -> String {
             ret.pool
         )),
     );
+    let mut calls = ended(&block.results).unwrap_or_default().into_iter();
     for (at, tx) in block.txs.iter().enumerate() {
+        let done = tx.full.as_ref().and_then(|_| calls.next());
         let spent: Vec<String> = tx
             .t_inputs
             .iter()
@@ -232,16 +238,16 @@ fn json(block: &Block, id: &Digest, protocol: u32, relays: &Relays) -> String {
                 format!("{{\"tx\":\"{}\",\"index\":{}{multi}}}", hex(&input.tx), input.index)
             })
             .collect();
-        let made: Vec<String> = tx
-            .t_outputs
-            .iter()
-            .map(|output| format!("{{\"value\":{},\"to\":\"{}\"}}", output.value, t_text(&output.t_addr)))
-            .collect();
+        let came = done.iter().flat_map(|done| &done.outs).map(|out| (out.coins, out.to));
+        let made = tx.t_outputs.iter().map(|out| (out.value, out.t_addr)).chain(came);
+        let made: Vec<String> =
+            made.map(|(value, to)| format!("{{\"value\":{value},\"to\":\"{}\"}}", t_text(&to))).collect();
         let bond = tx.bond.as_ref().map_or("null".to_string(), bond);
+        let call = done.and_then(|done| call(tx, &done)).unwrap_or("null".to_string());
         let _ = write!(
             out,
             "{}{{\"id\":\"{}\",\"inputs\":{},\"outputs\":{},\"pool\":{},\"moved\":[{}],\"fee\":{},\
-             \"t_in\":[{}],\"t_out\":[{}],\"bond\":{bond}}}",
+             \"t_in\":[{}],\"t_out\":[{}],\"bond\":{bond},\"call\":{call}}}",
             if at == 0 { "" } else { "," },
             hex(&tx.id()),
             tx.nullifiers.len(),
@@ -259,6 +265,38 @@ fn json(block: &Block, id: &Digest, protocol: u32, relays: &Relays) -> String {
 /// `items` as the inside of a JSON list.
 fn joined<T>(items: &[T], one: impl Fn(&T) -> String) -> String {
     items.iter().map(one).collect::<Vec<_>>().join(",")
+}
+
+/// What a transaction's call to a full contract asks and came to, as JSON.
+fn call(tx: &Tx, done: &Done) -> Option<String> {
+    let full = tx.full.as_ref()?;
+    // The chain goes by the address of the first coin. A locked one's is not the address of the key that signs for it.
+    let by = tx.t_inputs.first().filter(|input| input.locked.is_none() && !input.bare());
+    let by = by.map_or(String::new(), |input| format!("\"by\":\"{}\",", t_text(&input.signer())));
+    let made = joined(&done.made, |(made, asset)| {
+        let of = |issuer, what: &str| format!("{{\"destroyed\":{},\"issuer\":\"{}\",{what}}}", !made, t_text(issuer));
+        match asset {
+            Asset::Token(token, amount) => {
+                of(&token.issuer, &format!("\"name\":\"{}\",\"amount\":{amount}", hex(&token.name)))
+            }
+            Asset::Object { issuer, .. } => of(issuer, "\"object\":true"),
+        }
+    });
+    Some(format!(
+        "{{\"contract\":\"{}\",\"new\":{},{by}\"words\":\"{}\",\"coins\":{},\"back\":\"{}\",\"least\":{},\"until\":{},\
+         \"most\":{},\"yes\":{},\"steps\":{},\"came\":{},\"made\":[{made}]}}",
+        t_text(&tx.contract()?),
+        matches!(full.to, To::New(_)),
+        hex(&full.words),
+        full.coins,
+        t_text(&full.back),
+        full.least.0,
+        full.until,
+        full.most,
+        done.yes,
+        done.steps,
+        done.outs.len()
+    ))
 }
 
 /// A bond's posting or change as JSON.
@@ -317,9 +355,24 @@ fn bytes(text: &str) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use calls::apart::results;
+    use calls::{Contracts, Out};
+    use std::collections::BTreeMap;
+    use tx::{Full, TOutput, Token};
 
     fn header(height: u64, prev: Digest) -> Header {
-        Header { version: 1, height, prev, time: 0, difficulty: 1, tree: [0; 64], txs: [0; 64], nonce: 0, aux: vec![] }
+        Header {
+            version: 1,
+            height,
+            prev,
+            time: 0,
+            difficulty: 1,
+            tree: [0; 64],
+            state: [0; 64],
+            last: [0; 64],
+            txs: [0; 64],
+            nonce: 0,
+        }
     }
 
     fn registry(pool: u64) -> Registry {
@@ -336,9 +389,63 @@ mod tests {
         assert_eq!(place(&[], &header(9, [8; 64])), Some(0));
     }
 
+    /// The JSON of a block with one transaction that pays 5 in the open, and this call.
+    fn paying(full: Option<Full>, results: Vec<u8>) -> String {
+        let tx = Tx {
+            version: tx::VERSION,
+            anchor: [0; 64],
+            not_before: 0,
+            reveal: [0; 32],
+            pool: 0,
+            nullifiers: vec![],
+            outputs: vec![],
+            moves: vec![],
+            t_inputs: vec![],
+            t_outputs: vec![TOutput { value: 5, t_addr: [2; 48] }],
+            fee: 0,
+            proof: vec![],
+            bond: None,
+            carried: vec![],
+            calls: vec![],
+            full,
+            seals: vec![],
+        };
+        let coinbase = coinbase::pay(1, &[], [0; 32]);
+        let (reports, wrongs, merge) = (vec![], vec![], vec![]);
+        let block = Block { header: header(1, [0; 64]), coinbase, reports, wrongs, txs: vec![tx], merge, results };
+        json(&block, &[0; 64], 1, &Relays { share: 0, pool: 0, paid: vec![], stakes: vec![], returned: vec![] })
+    }
+
+    #[test]
+    fn what_comes_out_of_a_call_stands_after_the_transactions_own() {
+        let (to, gives, names) = (To::At([3; 48]), vec![], BTreeMap::new());
+        let least = (0, vec![]);
+        let full =
+            Full { to, words: vec![0, 171], coins: 9, lays: 0, gives, back: [2; 48], least, until: 9, most: 1, names };
+        let outs = vec![Out { to: [4; 48], coins: 6, carries: None }];
+        let token = Token { issuer: [3; 48], name: [5; 16], marks: 0, places: 0 };
+        let object = Asset::Object { issuer: [3; 48], marks: 0, data: vec![6] };
+        let made = vec![(true, Asset::Token(token, 8)), (false, object)];
+        let ended = results(&[Done { yes: true, steps: 7, outs, made }], &Contracts::new());
+        let text = paying(Some(full), ended);
+        let [own, contract, came] = [[2; 48], [3; 48], [4; 48]].map(|at| t_text(&at));
+        let outs = format!(r#""t_out":[{{"value":5,"to":"{own}"}},{{"value":6,"to":"{came}"}}]"#);
+        let made = format!(
+            r#"{{"destroyed":false,"issuer":"{contract}","name":"{}","amount":8}},{{"destroyed":true,"issuer":"{contract}","object":true}}"#,
+            "05".repeat(16)
+        );
+        // Who calls is not said: the transaction spends nothing here.
+        let call = format!(
+            r#""call":{{"contract":"{contract}","new":false,"words":"00ab","coins":9,"back":"{own}","least":0,"until":9,"most":1,"yes":true,"steps":7,"came":1,"made":[{made}]}}"#
+        );
+        assert!(text.contains(&outs) && text.contains(&call), "{text}");
+        assert!(paying(None, vec![]).contains(r#""call":null"#));
+    }
+
     #[test]
     fn the_end_of_the_chain_is_read_back_as_written() {
         let to = std::env::temp_dir().join(format!("coin-explorer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&to);
         std::fs::create_dir_all(&to).unwrap();
         assert_eq!(kept(&to), vec![]);
         let known = vec![(7, [0xab; 64], registry(0)), (8, [0x01; 64], registry(1_234))];

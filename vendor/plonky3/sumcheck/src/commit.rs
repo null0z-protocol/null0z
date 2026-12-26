@@ -129,6 +129,12 @@ where
     MT: Mmcs<F>,
 {
     let message = RowMajorMatrixView::new(message, 1 << folding);
+    // A scheme that makes the codeword again when it opens it is spared holding it.
+    if let Some(committed) = (encoder.encode_coset())
+        .and_then(|encode| mmcs.commit_cosets(message, encode, starting_log_inv_rate))
+    {
+        return committed;
+    }
     let codeword_height = message.height() << starting_log_inv_rate;
 
     // The scheme hashes each codeword row as the encoder finishes it.

@@ -9,15 +9,15 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use p3_binary_field::{BinaryChallenger, BinaryField64, BinaryField128};
-use p3_challenger::HashChallenger;
+use p3_challenger::{CanObserve, HashChallenger};
 use p3_commit::{Mmcs, MultilinearPcs};
 use p3_keccak::Keccak256Hash;
-use p3_merkle_tree::MerkleTreeMmcs;
+use p3_merkle_tree::{MerkleTreeHidingMmcs, MerkleTreeMmcs};
 use p3_sumcheck::layout::{Layout, SuffixProver, Table};
 use p3_sumcheck::{OpeningBatch, OpeningProtocol, TableShape, TableSpec};
 use p3_symmetric::{CompressionFunctionFromHasher, SerializingHasher};
 use rand::SeedableRng;
-use rand::rngs::SmallRng;
+use rand::rngs::{SmallRng, StdRng};
 
 use crate::params::{BinaryPcsConfig, BinaryPcsParams};
 use crate::pcs::BinaryPcs;
@@ -27,6 +27,7 @@ type F = BinaryField128;
 type MyHash = SerializingHasher<Keccak256Hash>;
 type MyCompress = CompressionFunctionFromHasher<Keccak256Hash, 2, 32>;
 pub(crate) type MyMmcs = MerkleTreeMmcs<F, u8, MyHash, MyCompress, 2, 32>;
+pub(crate) type SaltedMmcs = MerkleTreeHidingMmcs<F, u8, MyHash, MyCompress, StdRng, 2, 32, 4>;
 pub(crate) type NarrowMmcs = MerkleTreeMmcs<BinaryField64, u8, MyHash, MyCompress, 2, 32>;
 pub(crate) type MyChallenger = BinaryChallenger<F, HashChallenger<u8, Keccak256Hash, 32>>;
 pub(crate) type NarrowChallenger =
@@ -43,6 +44,16 @@ pub(crate) const fn mmcs() -> MyMmcs {
         MyHash::new(Keccak256Hash),
         MyCompress::new(Keccak256Hash),
         0,
+    )
+}
+
+/// The same scheme with a salt in every leaf.
+pub(crate) fn salted_mmcs() -> SaltedMmcs {
+    SaltedMmcs::new(
+        MyHash::new(Keccak256Hash),
+        MyCompress::new(Keccak256Hash),
+        0,
+        StdRng::seed_from_u64(1),
     )
 }
 
@@ -85,19 +96,25 @@ const fn params() -> BinaryPcsParams {
     }
 }
 
-/// Commits a random single-column table, opens column 0 at a transcript-sampled point, and
-/// returns everything a caller needs to replay or mutate the proof: the PCS instance (reusable
-/// for a fresh verify call), the commitment, the genuine proof, and the opening protocol that
-/// produced it.
-#[allow(clippy::type_complexity)]
-pub(crate) fn run_lifecycle(
-    num_variables: usize,
-) -> (
-    BinaryPcs<F, F, MyMmcs, MyMmcs>,
-    <MyMmcs as Mmcs<F>>::Commitment,
-    BinaryPcsProof<F, F, MyMmcs, MyMmcs>,
+/// Everything a caller needs to replay or mutate a proof: the PCS instance (reusable for a fresh
+/// verify call), the commitment, the genuine proof, and the opening protocol that produced it.
+pub(crate) type Lifecycle<MT> = (
+    BinaryPcs<F, F, MT, MT>,
+    <MT as Mmcs<F>>::Commitment,
+    BinaryPcsProof<F, F, MT, MT>,
     OpeningProtocol,
-) {
+);
+
+/// Commits a random single-column table and opens column 0 at a transcript-sampled point.
+pub(crate) fn run_lifecycle(num_variables: usize) -> Lifecycle<MyMmcs> {
+    lifecycle(num_variables, mmcs())
+}
+
+/// [`run_lifecycle`] under any scheme.
+pub(crate) fn lifecycle<MT: Mmcs<F>>(num_variables: usize, mmcs: MT) -> Lifecycle<MT>
+where
+    MyChallenger: CanObserve<MT::Commitment>,
+{
     let mut rng = SmallRng::seed_from_u64(0xB1DA_u64);
     let table = Table::rand(&mut rng, 1, num_variables);
     let witness = SuffixProver::<F, F>::new_witness(vec![table], 0);
@@ -108,7 +125,7 @@ pub(crate) fn run_lifecycle(
     )]);
 
     let config = BinaryPcsConfig::try_new::<F, F>(num_variables, params()).unwrap();
-    let pcs = BinaryPcs::new(config, mmcs(), mmcs()).unwrap();
+    let pcs = BinaryPcs::new(config, mmcs.clone(), mmcs).unwrap();
 
     let mut prover_challenger = challenger();
     let (commitment, prover_data) = pcs.commit(witness, &mut prover_challenger).unwrap();

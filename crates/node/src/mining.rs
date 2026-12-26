@@ -1,15 +1,19 @@
 //! Blocks this node makes (spec: "Blocks"): merged proofs, a template of the waiting transactions that pay most, mining
-//! in light mode, and the jobs `P2Pool` asks for and solves.
+//! in light mode.
 
-use crate::{JOB, JOBS, Job, MERGED, Node, lock, miner, now, random};
+use crate::{MERGED, Node, lock, random};
 use chain::Header;
 use coinbase::Miner;
+use coinbase::wrong::Proof;
 use forks::Refused;
 use mempool::Room;
-use state::{Block, Report, Wrong};
-use std::io::{self, ErrorKind};
+use state::{Block, Crossing, Report, Wrong};
+use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use tx::{Paid, Proved, Tx};
+
+/// The bytes of what a block says of its calls beside how each ended: its length, how many, and a hash.
+const RESULTS: usize = 4 + 8 + 64;
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
     /// Merges the waiting payments that pay most, at most [`MERGED`] of them and each shape twice or more, for
@@ -99,50 +103,6 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(false)
     }
 
-    /// A block for Monero miners to commit to (merge mining, spec: "Consensus"): the commitment and header of the
-    /// next block of the active chain, paying the address written `to`. The same is given again for `JOB` seconds
-    /// while the chain's last block stays, so a miner need not start over at every ask. `None` if the chain changed
-    /// while it was made.
-    ///
-    /// # Errors
-    /// If `to` is no address, or the operating system gives no randomness.
-    pub fn job(&self, to: &str) -> io::Result<Option<([u8; 32], Header)>> {
-        let tip = self.chain().state().tip();
-        let fresh = |(_, block, paid, made): &&Job| block.header.prev == tip && paid == to && now() < made + JOB;
-        if let Some((commitment, block, ..)) = lock(&self.jobs).iter().find(fresh) {
-            return Ok(Some((*commitment, block.header.clone())));
-        }
-        let miner = miner(to).ok_or(ErrorKind::InvalidInput)?;
-        let Some((block, _)) = self.template(&miner)? else { return Ok(None) };
-        let (commitment, header) = (chain::monero::commitment(&block.header), block.header.clone());
-        let mut jobs = lock(&self.jobs);
-        jobs.truncate(JOBS - 1);
-        jobs.push_front((commitment, block, to.to_string(), now()));
-        Ok(Some((commitment, header)))
-    }
-
-    /// Takes a Monero block that commits to job `commitment` as `P2Pool` hands it over ([`chain::monero::Block`]),
-    /// and the block of this chain whose work it is joins the chain if the work is enough. Returns whether it did;
-    /// a job is taken once.
-    ///
-    /// # Errors
-    /// If the disk fails.
-    pub fn solved(&self, commitment: &[u8; 32], blob: &[u8], seed: [u8; 32], aux: Vec<[u8; 32]>) -> io::Result<bool> {
-        let Some(monero) = chain::monero::Block::from_blob(blob, seed, aux) else { return Ok(false) };
-        let mut jobs = lock(&self.jobs);
-        let job = jobs.iter().position(|job| job.0 == *commitment).and_then(|at| jobs.remove(at));
-        drop(jobs);
-        let Some(mut job) = job else { return Ok(false) };
-        job.1.header.aux = monero.encode();
-        let joined = self.found(&job.1, &self.work)?;
-        if !joined {
-            // Not this one's work: the job stays for another.
-            job.1.header.aux.clear();
-            lock(&self.jobs).push_back(job);
-        }
-        Ok(joined)
-    }
-
     /// The next block of the active chain with nonce 0, paying `to` its reward and fees, and the RandomX key it is
     /// mined under; `None` if the chain changed while it was made.
     pub(crate) fn template(&self, to: &Miner) -> io::Result<Option<(Block, [u8; 32])>> {
@@ -150,6 +110,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let told = |tx: &&Tx| !hidden.contains(&tx.id());
         let forks = self.chain();
         let (state, height) = (forks.state(), forks.state().height());
+        let Some(end) = forks.end(&state.tip()) else { return Ok(None) };
+        // A block mined within the second of the one before may need a later time than the clock's.
+        let time = self.now().max(end.earliest());
         let subsidy = money::reward(height);
         let pay = |fees| Ok::<_, io::Error>(coinbase::mined(height, to, fees, *random()?));
         // The reports that count in it, and those of stretches past dropped.
@@ -158,21 +121,25 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         held.retain(|report| report.stretch + 1 >= height / money::STRETCH);
         let reports: Vec<Report> = held.iter().filter(|report| checks.count(height, report)).cloned().collect();
         drop(held);
-        // The wrongs not yet proved on this chain, each taking what its relay has held now; those too old dropped. One
-        // with nothing to take, or dated ahead, waits: a block with it is refused, and so would every next one be.
-        let mut wrongs = lock(&self.wrongs);
-        wrongs.retain(|wrong| now().saturating_sub(wrong.time()) <= money::HOLD * chain::TARGET);
-        let wrongs: Vec<Wrong> = wrongs
-            .iter()
-            .filter(|wrong| !state.wronged(&wrong.name(), wrong.time()) && wrong.time() <= now() + chain::FUTURE_LIMIT)
-            .map(|wrong| Wrong { taken: state.bonds().owed(&wrong.name(), height), ..wrong.clone() })
-            .filter(|wrong| wrong.taken > 0)
-            .take(coinbase::wrong::MOST)
-            .collect();
+        // The wrongs that may go in it; those too old dropped. One proved already, with nothing to take or dated ahead
+        // waits: a block with it is refused, and so would every next one be.
+        let mut held = lock(&self.wrongs);
+        held.retain(|wrong| match &wrong.proof {
+            Proof::Notices([said, _]) => time.saturating_sub(said.time) <= money::HOLD * chain::TARGET,
+            Proof::Votes(votes) => height.saturating_sub(votes.after.0) <= money::HOLD,
+        });
+        let mut wrongs: Vec<Wrong> = vec![];
+        for wrong in held.iter() {
+            wrongs.push(wrong.clone());
+            if !state.takes(&wrongs, time) {
+                wrongs.pop();
+            }
+        }
+        drop(held);
         let reported = (reports.iter().map(Report::encode).chain(wrongs.iter().map(Wrong::encode)))
             .map(|bytes| 4 + bytes.len())
             .sum::<usize>();
-        let beside = chain::HEADER + 16 + reported + pay(0)?.encode().len();
+        let beside = chain::HEADER + 16 + RESULTS + reported + pay(0)?.encode().len();
         // A reward in the open makes no room for coins to leave.
         let minted = if matches!(to, Miner::Shielded(_)) { subsidy } else { 0 };
         let room = Room { block: tx::BLOCK - beside, ..Room::of(state, minted) };
@@ -184,33 +151,56 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         // pools may leave: those first, in the merge's order and without their proofs, then what else fits.
         merged.take_if(|(of, _)| !of.iter().all(|tx| pool.proof(tx).is_some()));
         let leaves = |of: &[Tx]| of.iter().map(|tx| pool.leaves(&tx.id())).fold(0, u64::saturating_add);
-        if let Some((of, bytes)) = merged.as_ref().filter(|(of, _)| leaves(of) <= room.leaving) {
+        let crossed =
+            |of: &[Tx]| of.iter().try_fold(Crossing::new(), |mut all, tx| state.crossed(tx, &mut all).then_some(all));
+        let fit = |of: &[Tx]| leaves(of) <= room.leaving && crossed(of).is_some();
+        if let Some((of, bytes)) = merged.as_ref().filter(|(of, _)| fit(of)) {
             let taken = 64 + of.iter().map(|tx| 4 + tx.encode().len()).sum::<usize>();
-            let (ids, proofs): (Vec<_>, _) = (of.iter().map(Tx::id).collect(), tx::PROOFS.saturating_sub(bytes.len()));
+            let proofs = tx::PROOFS.saturating_sub(bytes.len());
             // The merged payments' transparent parts count against the block's room for them.
             let transparent = tx::TRANSPARENT.saturating_sub(of.iter().map(Tx::transparent).sum());
             let (block, leaving) = (room.block.saturating_sub(taken), room.leaving - leaves(of));
-            let rest = pool.template(Room { block, proofs, transparent, leaving, ..room }).into_iter();
-            let rest = rest.filter(told).filter(|tx| !ids.contains(&tx.id()));
+            let rest = pool.template(Room { block, proofs, transparent, leaving, first: of, ..room });
+            let rest = rest.into_iter().filter(told);
             (txs, merge) = (of.iter().chain(rest).filter_map(again).collect(), bytes.clone());
         }
         drop((pool, merged));
-        let (Some(end), Some(tree)) = (forks.end(&state.tip()), state.tree_after(&txs)) else { return Ok(None) };
-        // A block mined within the second of the one before may need a later time than the clock's.
-        let time = now().max(end.earliest());
+        let Some(tree) = state.tree_after(&txs) else { return Ok(None) };
         let (version, prev, difficulty) = (state::VERSION, state.tip(), state.difficulty(time));
+        let (calls, before, last) = (state.asks(&txs), state.root(), crate::finals::names(&forks));
         drop(forks);
-        let header = Header { aux: vec![], version, height, prev, time, difficulty, tree, txs: [0; 64], nonce: 0 };
+        let (txs, results) = self.called(calls, txs);
+        let header =
+            Header { version, height, prev, time, difficulty, tree, state: before, last, txs: [0; 64], nonce: 0 };
         let coinbase = pay(subsidy + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
-        let mut block = Block { header, coinbase, reports, wrongs, txs, merge };
+        let mut block = Block { header, coinbase, reports, wrongs, txs, merge, results };
         block.header.txs = block.txs_root();
         Ok(Some((block, end.key())))
+    }
+
+    /// Does the calls of a block's transactions `txs` to full contracts and gives what the block says of them. If this
+    /// computer cannot, the block goes without any, and those it cannot do by themselves wait here no more: another's
+    /// may.
+    fn called(&self, calls: Option<state::Asked>, mut txs: Vec<Tx>) -> (Vec<Tx>, Vec<u8>) {
+        if let Some(Ok(came)) = calls.map(|calls| calls.came(&txs, &self.machine)) {
+            return (txs, came.results);
+        }
+        for tx in txs.iter().filter(|tx| tx.full.is_some()) {
+            let one = std::slice::from_ref(tx);
+            let asked = self.chain().state().asks(one);
+            if asked.is_none_or(|asked| asked.came(one, &self.machine).is_err()) {
+                eprintln!("a waiting call to a contract could not be done here and is dropped");
+                lock(&self.pool).drops(&tx.id());
+            }
+        }
+        txs.retain(|tx| tx.full.is_none());
+        (txs, vec![])
     }
 
     /// Adds a block just mined, whose work `work` gives, and tells every peer. Returns whether it joined the chain.
     pub(crate) fn found(&self, block: &Block, work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> io::Result<bool> {
         let mut forks = self.chain();
-        let added = forks.add(block, work, now(), |asked| self.proven(asked));
+        let added = forks.add(block, work, self.now(), |asked| self.proven(asked));
         self.settled(&forks);
         match added {
             Ok(true) => {

@@ -108,8 +108,9 @@ impl<'a> Wallet<'a> {
         for index in addrs.len()..given {
             addrs.push(keys::t_address(&keys::transparent(seed, u32::try_from(index).map_err(Error::other)?)));
         }
-        let sent =
-            std::fs::read(beside(store, "withdrawals")).ok().and_then(|sealed| wallet::stored(&reader.key, &sealed));
+        let sent = std::fs::read(beside(store, "withdrawals"))
+            .ok()
+            .and_then(|sealed| wallet::stored(&reader.key, wallet::Kept::Withdrawals, &sealed));
         let sent = sent.map_or_else(Vec::new, |bytes| read_sent(&bytes));
         let wallet = Wallet {
             seed,
@@ -146,6 +147,9 @@ impl<'a> Wallet<'a> {
                 let to = tx::address::t_parse(text).or_else(|| tx::address::u_parse(text).map(|(t_addr, _)| t_addr));
                 let to = to.ok_or_else(|| wrong(-5, "Invalid address"))?;
                 let amount = rpc::units(params.param(1)).ok_or_else(|| wrong(-3, "Invalid amount"))?;
+                if amount < tx::LEAST {
+                    return Err(wrong(-4, "Transaction amount too small"));
+                }
                 self.pay(to, amount).map(|id| quote(&rpc::hex(&id)))
             }
             Some("gettransaction") => {
@@ -225,12 +229,12 @@ impl<'a> Wallet<'a> {
         let parts = || wallet::public_parts(&coins, amount, height, scale);
         let short = || match enough.then(parts).flatten() {
             Some(_) => {
-                let most = wallet::coins(wallet::at_most(&coins, height, scale));
+                let most = wallet::coins(wallet::at_most(&coins, 0, height, scale));
                 (-4, format!("Transaction too large: too many coins, {most} NLZ at most in one now"))
             }
             None => (-6, "Insufficient funds".to_owned()),
         };
-        let (spent, fee) = wallet::gather(&coins, amount, height, scale).ok_or_else(short)?;
+        let (spent, fee) = wallet::gather(&coins, amount, 0, height, scale).ok_or_else(short)?;
         let change = wallet::total(&spent).ok_or((-4, "not paid".into()))? - amount - fee;
         let mut outputs = vec![TOutput { value: amount, t_addr: to }];
         if change > 0 {
@@ -262,7 +266,12 @@ impl<'a> Wallet<'a> {
 
     /// Keeps the payments made here sealed beside the store.
     fn written(&self) -> io::Result<()> {
-        let sealed = wallet::store(&self.reader.key, &write_sent(&lock(&self.sent)), *crate::random::<12>()?);
+        let sealed = wallet::store(
+            &self.reader.key,
+            wallet::Kept::Withdrawals,
+            &write_sent(&lock(&self.sent)),
+            *crate::random::<12>()?,
+        );
         std::fs::write(beside(self.store, "withdrawals"), sealed)
     }
 

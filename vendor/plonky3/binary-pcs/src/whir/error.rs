@@ -228,6 +228,9 @@ pub enum CommitmentError {
         /// Supplied.
         actual: usize,
     },
+    /// A codeword made again for its opening is not the one committed to.
+    #[error("a codeword did not come out twice the same")]
+    Remade,
     /// The prover was asked to open a claim the witness does not satisfy.
     #[error("claim {index} is not the witness's value")]
     FalseClaim {

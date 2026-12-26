@@ -1,9 +1,10 @@
+use alloc::vec;
 use alloc::vec::Vec;
 
 use itertools::Itertools;
-use p3_commit::{BatchOpening, BatchOpeningRef, HidingMmcs, Mmcs};
+use p3_commit::{BatchOpening, BatchOpeningRef, EncodeCoset, HidingMmcs, Mmcs};
 use p3_field::PackedValue;
-use p3_matrix::dense::RowMajorMatrix;
+use p3_matrix::dense::{RowMajorMatrix, RowMajorMatrixView};
 use p3_matrix::stack::HorizontalPair;
 use p3_matrix::{Dimensions, Matrix};
 use p3_symmetric::{CryptographicHasher, PseudoCompressionFunction};
@@ -14,8 +15,10 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use spin::Mutex;
 
+use crate::lean::{Cosets, LEAST, LeanTree};
 use crate::mmcs::check_widths;
 use crate::pruning::PrunedMerklePaths;
+use crate::salts::Salts;
 use crate::{MerkleCap, MerkleTree, MerkleTreeError, MerkleTreeMmcs};
 
 /// A vector commitment scheme backed by a `MerkleTree`.
@@ -88,6 +91,14 @@ impl<P, PW, H, C, R, const N: usize, const DIGEST_ELEMS: usize, const SALT_ELEMS
     }
 }
 
+/// What a committer keeps of a salted tree: all of it, or what makes its leaves again.
+pub enum HidingTree<F, W, M, const N: usize, const DIGEST_ELEMS: usize> {
+    /// Every leaf beside its salt, and every digest.
+    Whole(MerkleTree<F, W, HorizontalPair<M, RowMajorMatrix<F>>, N, DIGEST_ELEMS>),
+    /// The codeword's message in place of its leaves.
+    Lean(LeanTree<F, W, DIGEST_ELEMS>),
+}
+
 /// Cloning forks the RNG stream by drawing a fresh seed from the source RNG, so the clone and the
 /// original never salt two commitments with the same sequence. This mirrors `HidingFriPcs`, and it
 /// is also what lets `R` be a generator that deliberately withholds `Clone`.
@@ -141,13 +152,7 @@ where
     [PW::Value; DIGEST_ELEMS]: Serialize + for<'de> Deserialize<'de>,
     StandardUniform: Distribution<P::Value>,
 {
-    type ProverData<M> = MerkleTree<
-        P::Value,
-        PW::Value,
-        HorizontalPair<M, RowMajorMatrix<P::Value>>,
-        N,
-        DIGEST_ELEMS,
-    >;
+    type ProverData<M> = HidingTree<P::Value, PW::Value, M, N, DIGEST_ELEMS>;
     type Commitment = MerkleCap<P::Value, [PW::Value; DIGEST_ELEMS]>;
     /// The first item is salts; the second is the usual Merkle proof (sibling digests).
     type Proof = (Vec<Vec<P::Value>>, Vec<[PW::Value; DIGEST_ELEMS]>);
@@ -178,12 +183,36 @@ where
                 })
                 .collect()
         };
-        self.inner.commit(salted_inputs)
+        let (commitment, tree) = self.inner.commit(salted_inputs);
+        (commitment, HidingTree::Whole(tree))
     }
 
-    /// The leaves and their salts, side by side in the inner tree's matrices.
+    /// A codeword of long cosets, under a binary tree with a bare root. The salts are drawn from a seed of 512 bits
+    /// that the generator gives.
+    fn commit_cosets<M: Matrix<P::Value>>(
+        &self,
+        message: RowMajorMatrixView<'_, P::Value>,
+        encode: EncodeCoset<P::Value>,
+        log_cosets: usize,
+    ) -> Option<(Self::Commitment, Self::ProverData<M>)> {
+        let rows = message.height();
+        if rows < LEAST || N != 2 || self.cap_height() != 0 {
+            return None;
+        }
+        let salts = Salts::new(&mut *self.rng.lock());
+        let MerkleTreeMmcs { hash, compress, .. } = &self.inner;
+        let codeword = Cosets::new(message, encode);
+        let salts = (salts, SALT_ELEMS);
+        let tree = LeanTree::new::<P, PW, H, C, N>(hash, compress, codeword, log_cosets, salts);
+        Some((MerkleCap::new(vec![tree.root()]), HidingTree::Lean(tree)))
+    }
+
+    /// The leaves and their salts, side by side in the inner tree's matrices, or what they are made of.
     fn wipe<M: Matrix<P::Value>>(&self, prover_data: &mut Self::ProverData<M>) {
-        self.inner.wipe(prover_data);
+        match prover_data {
+            HidingTree::Whole(tree) => self.inner.wipe(tree),
+            HidingTree::Lean(tree) => tree.wipe(),
+        }
     }
 
     fn open_batch<M: Matrix<P::Value>>(
@@ -191,7 +220,19 @@ where
         index: usize,
         prover_data: &Self::ProverData<M>,
     ) -> BatchOpening<P::Value, Self> {
-        let (salted_openings, siblings) = self.inner.open_batch(index, prover_data).unpack();
+        let tree = match prover_data {
+            HidingTree::Whole(tree) => tree,
+            HidingTree::Lean(_) => {
+                // One leaf's paths are its own, from the leaves up.
+                let (mut openings, (mut salts, paths)) =
+                    self.open_multi_batch(&[index], prover_data);
+                return BatchOpening::new(
+                    openings.pop().unwrap_or_default(),
+                    (salts.pop().unwrap_or_default(), paths.sibling_hashes),
+                );
+            }
+        };
+        let (salted_openings, siblings) = self.inner.open_batch(index, tree).unpack();
         let (openings, salts) = salted_openings
             .into_iter()
             .map(|row| {
@@ -206,7 +247,10 @@ where
         &self,
         prover_data: &'a Self::ProverData<M>,
     ) -> Vec<&'a M> {
-        prover_data.leaves.iter().map(|mat| &mat.left).collect()
+        match prover_data {
+            HidingTree::Whole(tree) => tree.leaves.iter().map(|mat| &mat.left).collect(),
+            HidingTree::Lean(_) => Vec::new(),
+        }
     }
 
     fn verify_batch(
@@ -225,8 +269,19 @@ where
         indices: &[usize],
         prover_data: &Self::ProverData<M>,
     ) -> (Vec<Vec<Vec<P::Value>>>, Self::MultiProof) {
+        let MerkleTreeMmcs { hash, compress, .. } = &self.inner;
+        let tree = match prover_data {
+            HidingTree::Whole(tree) => tree,
+            HidingTree::Lean(tree) => {
+                let (opened, paths) = tree.open::<P, PW, H, C, N>(hash, compress, indices);
+                let (rows, salts) = (opened.into_iter())
+                    .map(|(row, salt)| (vec![row], vec![salt]))
+                    .unzip();
+                return (rows, (salts, paths));
+            }
+        };
         // The inner tree opens salted rows: each row is `real_row ++ salt`.
-        let (salted_values, pruned) = self.inner.open_multi_batch(indices, prover_data);
+        let (salted_values, pruned) = self.inner.open_multi_batch(indices, tree);
 
         // Split every salted row back into its unsalted prefix and its salt suffix.
         let (opened_values, salts): (Vec<_>, Vec<_>) = salted_values

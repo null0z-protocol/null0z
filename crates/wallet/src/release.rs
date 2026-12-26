@@ -86,7 +86,8 @@ pub fn name(hex: &str) -> Option<[u8; 32]> {
     bytes(hex)?.try_into().ok()
 }
 
-fn bytes(hex: &str) -> Option<Vec<u8>> {
+/// The bytes written in `hex`.
+pub fn bytes(hex: &str) -> Option<Vec<u8>> {
     let hex = hex.trim().as_bytes();
     let pairs = hex.chunks(2).map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok());
     pairs.collect::<Option<_>>().filter(|_| hex.len().is_multiple_of(2))

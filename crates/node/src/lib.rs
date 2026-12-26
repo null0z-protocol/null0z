@@ -21,12 +21,12 @@
 
 mod chained;
 mod check;
+mod finals;
 mod line;
 mod locks;
 mod mining;
 mod mix;
 mod onion;
-pub mod p2pool;
 mod packets;
 mod peers;
 mod relays;
@@ -34,6 +34,7 @@ pub mod rpc;
 #[cfg(feature = "privacy-tests")]
 mod trace;
 mod transactions;
+mod votes;
 mod words;
 
 pub use crate::line::Dropped;
@@ -47,8 +48,10 @@ use link::{Open, Seal};
 use locks::Locks;
 use mempool::Mempool;
 use peer::{Message, Notice};
-use state::{Block, Report, Wrong};
+pub use state::Machine;
+use state::{Report, Wrong};
 use std::collections::VecDeque;
+use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -57,6 +60,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tx::{Proved, Tx};
+use votes::Voting;
 use zeroize::Zeroizing;
 
 /// The most peers at once.
@@ -116,6 +120,8 @@ const MERGED: usize = 8;
 const AHEAD: usize = 1 << 20;
 /// How many of a peer's messages its link's reader may hold ahead. Provisional.
 const AHEAD_MESSAGES: usize = 1_024;
+// Two answers a relay hands back over one link at once both have room there, however slow the link.
+const _: () = assert!(2 * route::CHUNKS as usize * route::CHUNK <= AHEAD);
 /// How many work hashes a node remembers, about a megabyte: more than two batches of headers. Provisional.
 const REMEMBERED: usize = 8_192;
 /// How long a stop waits for the chain to save it. Provisional.
@@ -160,10 +166,12 @@ const PROOFS: u32 = 180;
 const PACKETS: u32 = 600;
 /// How long a node keeps the way back of a packet that asks for an answer, and the most it keeps for one peer, whose
 /// oldest goes for a new one, and in all: an answer comes within seconds, and a peer cannot fill the node with ways.
-/// Provisional.
+/// Between two relays go the questions of every wallet whose path holds both, eight at once for one that reads on: of 32
+/// such wallets none loses the way of an answer still to come. In all it is 64 peers' most, so that a few peers of one
+/// person do not take every wallet's room. Provisional.
 const BACK: u64 = 120;
-const BACKS: usize = 64;
-const WAYS_BACK: usize = 4_096;
+const BACKS: usize = 256;
+const WAYS_BACK: usize = 64 * BACKS;
 /// Points against an address for what no honest node sends: a transaction with a proof or signature that does
 /// not hold, or no stamp; a block or answer that breaks the chain's rules. At `BAN` its links are refused for
 /// `BANNED` seconds (an hour on the public test network, where a home's nodes share an address and are updated at
@@ -189,19 +197,19 @@ const COVER: u8 = 10;
 /// How often a relay signs a new notice. One more than three times as old is no longer passed on: its relay is
 /// down, or no longer has that key. Provisional.
 const NOTICE: u64 = if cfg!(test) { 2 } else { 600 };
-/// Seconds a block handed out to be merge-mined is given again while the chain stays: fees that came since wait
-/// at most this long to be in one.
-const JOB: u64 = 30;
-/// Blocks handed out to be merge-mined that are kept, so a solution for one handed out a little earlier is taken.
-const JOBS: usize = 16;
-
 /// A relay's name and its lasting key.
 type Known = ([u8; 32], Box<[u8; keys::T_KEY]>);
+/// How often the votes on final blocks have their turn.
+const VOTES: Duration = Duration::from_millis(200);
 
 /// A node: its chain and the peers it is talking to. `W` is RandomX and `P` verifies a transaction's proof, both
 /// as for [`Forks::add`].
 pub struct Node<W, P> {
+    /// This program's hold on its directory.
+    _held: File,
     forks: Mutex<Forks>,
+    /// Runs the programs of full contracts: the one `forks` has.
+    machine: Arc<Machine>,
     /// Locked only after `forks`, or alone.
     pool: Mutex<Mempool>,
     /// Each peer's link behind a lock of its own, so that writing to one that does not read holds up no other.
@@ -296,6 +304,16 @@ pub struct Node<W, P> {
     notices: Mutex<Vec<Notice>>,
     /// The relays' words on waiting public payments (`locks.rs`). Locked after `forks` and `pool`, or alone.
     locks: Mutex<Locks>,
+    /// This node's part in the relays' votes on final blocks (`votes`, `finals`). Locked after `forks`, or alone.
+    votes: Mutex<Voting>,
+    /// The peers that speak of votes (`peer::VOTES`), each with whether it was sent what a peer that arrives is.
+    /// Locked alone.
+    voting: Mutex<Vec<(SocketAddr, bool)>>,
+    /// Of peers whose final blocks are on another chain than this node's: how far back they were followed. By
+    /// machine (`peers::host`), and for an hour whether it is still linked. Locked alone.
+    parted: Mutex<Vec<(std::net::IpAddr, finals::Walk)>>,
+    /// The last block the relays voted final that this node could not mark so: said in its log once. Locked alone.
+    unmarked: Mutex<Option<hash::Digest>>,
     /// The lasting keys of the relays whose notices came, which their words are checked by: kept when a notice is
     /// forgotten, while the relay is registered. Locked alone.
     known: Mutex<Vec<Known>>,
@@ -311,7 +329,7 @@ pub struct Node<W, P> {
     guards: (PathBuf, Mutex<Vec<Guard>>),
     /// Relays' reports that may go in the next block, for the blocks this node mines. Locked alone.
     reports: Mutex<Vec<Report>>,
-    /// Relays' wrongs seen here, two notices of one key for one time, that may go in the next block. Locked alone.
+    /// Relays' wrongs seen here (`coinbase::wrong`) that may go in the next block. Locked alone.
     wrongs: Mutex<Vec<Wrong>>,
     /// The file that keeps the time of this relay's last notice, and that time: a notice is signed only for a later
     /// one, so a clock set back or a restart within the second never makes two (a wrong, `coinbase::wrong`).
@@ -319,6 +337,8 @@ pub struct Node<W, P> {
     signed: (PathBuf, Mutex<u64>),
     /// This relay's last report: its stretch, the relays it checked and how many answered. Locked alone.
     made: Mutex<(u64, usize, usize)>,
+    /// How the tries of its last check ended, in words, until they are asked for ([`Node::ended`]). Locked alone.
+    ended: Mutex<Option<String>>,
     /// What its links dropped since it was last asked ([`Node::dropped`]). Locked alone.
     dropped: Arc<Mutex<Dropped>>,
     /// Who each peer showed it is. Locked alone, or before `notices` and `gone`.
@@ -330,9 +350,6 @@ pub struct Node<W, P> {
     /// Whether a notice named a bond this chain does not hold, as every relay's may while the chain is still
     /// behind: the peers are asked for their notices again once its last block is a late one.
     unknown: AtomicBool,
-    /// The blocks handed out to be merge-mined with Monero, newest last, each under what a Monero coinbase is to
-    /// commit to, with who it pays and when it was made, newest first. Locked alone.
-    jobs: Mutex<VecDeque<Job>>,
     /// When its last peer left, or it started: 0 while it has a peer.
     lone: AtomicU64,
     /// The newest protocol a peer has said it runs.
@@ -346,6 +363,11 @@ pub struct Node<W, P> {
     heard: AtomicBool,
     /// When the node started.
     started: u64,
+    /// The seconds its clock is set off by (`Node::clocked`): 0 in every build but the public test network's.
+    clock: i64,
+    /// The time its clock shows in a test that sets it, else 0.
+    #[cfg(test)]
+    set: AtomicU64,
     /// The height and ID of each block this node mined.
     mined: Mutex<Vec<(usize, [u8; 64])>>,
     /// The nodes that run another protocol, each told once, and those not yet told. Locked alone.
@@ -355,9 +377,6 @@ pub struct Node<W, P> {
 /// The names of the nodes found to run another protocol, and the places of those not yet told with the protocol
 /// each runs.
 type Odd = (Vec<[u8; 32]>, Vec<(String, u32)>);
-
-/// A block handed out to be merge-mined: what commits to it, the block, who it pays and when it was made.
-type Job = ([u8; 32], Block, String, u64);
 
 /// Whether chunk `n` of an answer may pass on a way back whose next chunk is `next`, which then moves on: each
 /// number passes once and in order, so no cover covers two chunks under one number, whose difference would show
@@ -410,16 +429,20 @@ struct Book {
 }
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
-    /// A node keeping its chain in `dir`, with no peers yet; every block of it for good if `archive`.
+    /// A node keeping its chain in `dir`, with no peers yet; every block of it for good if `archive`. `machine` runs the
+    /// programs of full contracts: one apart from this process, since a node has keys.
     ///
     /// # Errors
     /// As for [`Forks::open`].
-    pub fn open(dir: &Path, archive: bool, work: W, proof_ok: P) -> io::Result<Self> {
-        let mut forks = chain_in(dir, archive, &proof_ok)?;
+    pub fn open(dir: &Path, archive: bool, machine: Machine, work: W, proof_ok: P) -> io::Result<Self> {
+        let held = held(dir)?;
+        let (machine, identity) = (Arc::new(machine), identity(dir)?);
+        let mut forks = chain_in(dir, archive, &machine, &proof_ok)?;
         // The snapshots are written with the chain let go, and each node's first after a random number of blocks,
         // so relays that started together do not all write at one height.
         forks.save_aside(u64::from_le_bytes(*random()?));
         let locks = Locks::open(dir);
+        let votes = Voting::open(dir, zero(), finals::latest(&forks));
         if locks.unread() {
             eprintln!("the file locks cannot be read: as a relay, this node signs no payment for a day of blocks");
         }
@@ -435,14 +458,16 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let later = Mutex::default();
         let (lot, seed) = (u64::from_le_bytes(*random()?), random::<64>()?);
         let tor = None;
-        let (identity, pins) = (identity(dir)?, Mutex::default());
+        let pins = Mutex::default();
         let key = route::Keys::new(*seed, keys::node_name(identity.key()));
         let onion = Mutex::new(onion::Onion::new(key, Instant::now()));
         // One onion key for packets, the one its notice names; its name is its identity's.
         Ok(Node {
+            _held: held,
             identity,
             pins,
             forks,
+            machine,
             pool,
             peers,
             book,
@@ -478,6 +503,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             mix: Mutex::default(),
             notices,
             locks: Mutex::new(locks),
+            votes: Mutex::new(votes),
+            voting: Mutex::default(),
+            parted: Mutex::default(),
+            unmarked: Mutex::default(),
             known: Mutex::default(),
             reads: Mutex::default(),
             missed: AtomicBool::new(false),
@@ -487,17 +516,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             wrongs: Mutex::default(),
             signed: (dir.join("notice-time"), Mutex::new(noticed_at(dir))),
             made: Mutex::default(),
+            ended: Mutex::default(),
             dropped: Arc::default(),
             who,
             gone,
             unknown: AtomicBool::new(false),
-            jobs: Mutex::default(),
             lone: AtomicU64::new(now()),
             newest: AtomicU32::new(peer::PROTOCOL),
             best: AtomicU64::new(0),
             claimed: AtomicU64::new(0),
             heard: AtomicBool::new(false),
             started: now(),
+            clock: 0,
+            #[cfg(test)]
+            set: AtomicU64::new(0),
             mined: Mutex::default(),
             odd: Mutex::default(),
             meeting: Mutex::new(vec![]),
@@ -513,6 +545,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     #[must_use]
     pub fn relaying(mut self, place: Option<SocketAddr>) -> Self {
         self.relay = place;
+        let me = keys::node_name(self.identity.key());
+        let votes = self.votes.get_mut().unwrap_or_else(PoisonError::into_inner);
+        if place.is_some() && !votes.relays(me) {
+            eprintln!(
+                "there is no file of this relay's votes: it votes again once a block made after this start is final"
+            );
+        }
         self
     }
 
@@ -545,6 +584,25 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     pub fn unlisted(self, unlisted: bool) -> Self {
         self.unlisted.store(unlisted, Relaxed);
         self
+    }
+
+    /// The node with its clock `seconds` ahead, or behind if below 0: a relay whose clock is wrong, tried on the public
+    /// test network, whose build alone has this.
+    #[cfg(feature = "public-test-network")]
+    #[must_use]
+    pub fn clocked(mut self, seconds: i64) -> Self {
+        self.clock = seconds;
+        self
+    }
+
+    /// The time blocks and relays' notices are dated and judged by. What only measures how long this node waits, or is
+    /// for its log, goes by the computer's clock (`now`).
+    pub(crate) fn now(&self) -> u64 {
+        #[cfg(test)]
+        if self.set.load(Relaxed) != 0 {
+            return self.set.load(Relaxed);
+        }
+        now().saturating_add_signed(self.clock)
     }
 
     /// The node's name: what another node's operator puts after a `=` behind this node's address to be sure
@@ -630,7 +688,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 let state = forks.state();
                 (state.height(), forks.header(&state.tip()).map_or(0, |header| header.time))
             };
-            let fresh = now().saturating_sub(time) <= chain::WAIT;
+            let fresh = self.now().saturating_sub(time) <= chain::WAIT;
             return self.best() < height && (fresh || self.claimed.load(Relaxed) < height);
         }
         !lock(&self.peers).is_empty() && now().saturating_sub(self.started) >= UNTOLD
@@ -656,6 +714,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         (*lock(&self.made), (count.passed + count.made, count.judged + count.owed))
     }
 
+    /// How each try of this relay's last check ended, in words, once: a check too few of whose tries were run makes no
+    /// report, and this alone says why.
+    pub fn ended(&self) -> Option<String> {
+        lock(&self.ended).take()
+    }
+
     /// What the node's links dropped since this was last asked, each message to a link that held all it may.
     pub fn dropped(&self) -> Dropped {
         std::mem::take(&mut *lock(&self.dropped))
@@ -664,7 +728,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// What a person watching the node is shown: the next block's difficulty, the transactions waiting and the
     /// peers.
     pub fn status(&self) -> (u64, usize, usize) {
-        let difficulty = self.chain().state().difficulty(now());
+        let difficulty = self.chain().state().difficulty(self.now());
         (difficulty, lock(&self.pool).waiting(), lock(&self.peers).len())
     }
 
@@ -729,6 +793,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     self.tell(None, &Message::Quiet.encode());
                 }
             });
+            if finals::FROM != u64::MAX {
+                peers.spawn(|| {
+                    loop {
+                        thread::sleep(VOTES);
+                        self.decided();
+                    }
+                });
+            }
             peers.spawn(|| self.cover());
             if let Some(place) = self.relay {
                 peers.spawn(move || {
@@ -800,6 +872,44 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 }
 
+/// Writes the file `votes` of the relay whose directory is `dir`, which says that it never voted on a block (spec:
+/// "Network", final blocks). Whoever makes a relay's key has it written; this is for a key from before there were votes.
+///
+/// # Errors
+/// If there is such a file, a node runs in `dir`, the last final block kept there has this relay's vote, or the disk
+/// fails.
+pub fn votes_new(dir: &Path) -> io::Result<()> {
+    let (_held, me) = (held(dir)?, keys::node_name(identity(dir)?.key()));
+    let proof = forks::last(dir)?.and_then(|last| peer::Final::decode(&last.proof));
+    if proof.is_some_and(|proof| proof.votes.iter().any(|(relay, _)| *relay == me)) {
+        return Err(io::Error::other("this relay has voted: it votes again by itself once a new block is final"));
+    }
+    if dir.join("votes").exists() {
+        return Err(io::Error::other("there is a file of this relay's votes already"));
+    }
+    votes::never(dir, &zero())
+}
+
+/// The ID of block 0.
+fn zero() -> [u8; 64] {
+    state::genesis().header.id()
+}
+
+/// Takes the directory `dir` for this program alone, for as long as the file returned is open: two nodes in one would
+/// write over each other's chain, and as a relay sign apart. The lock is the operating system's, so it ends with the
+/// program however that ends.
+fn held(dir: &Path) -> io::Result<File> {
+    std::fs::create_dir_all(dir)?;
+    let lock = File::create(dir.join("lock"))?;
+    match lock.try_lock() {
+        Err(std::fs::TryLockError::WouldBlock) => {
+            Err(io::Error::other(format!("another node runs in {}", dir.display())))
+        }
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+        Ok(()) => Ok(lock),
+    }
+}
+
 /// The name of the node whose directory is `dir`, in hex: what peers pin and a relay is registered by. Its
 /// identity is made the first time, as the node makes it.
 ///
@@ -829,6 +939,8 @@ pub fn word(dir: &Path, owner: &str) -> io::Result<Option<String>> {
 pub fn identity(dir: &Path) -> io::Result<keys::Identity> {
     let seed = dir.join("identity");
     if !seed.exists() {
+        // A new key has signed nothing.
+        votes::never(dir, &zero())?;
         // Readable by its owner alone, and whole or not there: a crash leaves no short seed.
         let new = dir.join("identity.new");
         let mut options = std::fs::OpenOptions::new();
@@ -902,19 +1014,24 @@ fn random<const N: usize>() -> io::Result<Zeroizing<[u8; N]>> {
     Ok(bytes)
 }
 
-/// This node's clock, in seconds.
+/// This computer's clock, in seconds.
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
 /// The chain in `dir`, as [`Forks::open`] has it.
-fn chain_in(dir: &Path, archive: bool, proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync)) -> io::Result<Forks> {
+fn chain_in(
+    dir: &Path,
+    archive: bool,
+    machine: &Arc<Machine>,
+    proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync),
+) -> io::Result<Forks> {
     // A chain this build cannot read is set aside and fetched anew, so an update never leaves a node stopped.
-    match Forks::open(dir, archive, proof_ok) {
+    match Forks::open(dir, archive, machine.clone(), proof_ok) {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             let aside = forks::set_aside(dir)?;
             eprintln!("the chain could not be read ({e}); it is set aside in {} and fetched again", aside.display());
-            Forks::open(dir, archive, proof_ok)
+            Forks::open(dir, archive, machine.clone(), proof_ok)
         }
         forks => forks,
     }

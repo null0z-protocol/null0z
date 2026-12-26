@@ -19,8 +19,10 @@ public-test-network = ["chain/public-test-network", "money/public-test-network",
 privacy-tests = []
 
 [dependencies]
+calls = { version = "0.1.0", path = "../calls" }
 chain = { version = "0.1.0", path = "../chain" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
+finality = { version = "0.1.0", path = "../finality" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 money = { version = "0.1.0", path = "../money" }

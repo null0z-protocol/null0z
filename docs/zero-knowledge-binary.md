@@ -8,8 +8,8 @@ itself it does not hide. This document describes what is added so that a proof t
 notes, keys and signature behind it: the construction, the argument for it, what is proven and what is
 measured, and what it costs.
 
-Only a wallet's proof hides. A block's merged proof (`recursion.md`) is made from payment proofs and needs no
-hiding of its own.
+Only a wallet's proof hides. A merge of payments' proofs (`recursion.md`) is a proof about proofs that are
+public, so it needs no hiding of its own.
 
 ## What a verifier sees
 
@@ -51,11 +51,13 @@ Four additions, each in `vendor/plonky3/flock`.
    two mix from the first round. The masks are committed before any challenge is drawn.
 4. **Salted leaves** (feature `salt`). Each leaf of each Merkle tree is hashed with 1,024 random bits of its
    own, sent when the leaf is opened. The salt is twice the 512-bit digest's length, which the argument below
-   requires.
+   requires. A tree whose codeword is not held (`merkle-tree/src/lean.rs`) does not hold its salts either: they are
+   cSHAKE256 of a seed of 512 bits and the leaf's number, under the name `null0z-salt`
+   (`merkle-tree/src/salts.rs`). A seed is one tree's, is never sent and is wiped with it.
 
-All of the randomness (pad, random gates, masks, salts) is read from the operating system, 64 kB at a time
-(`preset::keccak320::OsWords`, `proof::random`). None is derived from the proof's own hash, and no value is a
-function of another. If the operating system gives no randomness, no proof is made.
+All of the randomness (pad, random gates, masks, the other salts and the seeds) is read from the operating system,
+64 kB at a time (`preset::keccak320::OsWords`, `proof::random`), and none of it is a function of the witness or of
+another part of it. If the operating system gives no randomness, no proof is made.
 
 Two rules of layout are enforced by the prover (`hidden::prove` returns `ProvingError::TooSmall` otherwise):
 
@@ -104,21 +106,28 @@ random-oracle model, a uniform string independent of the leaf's cells, against a
 of queries. A shorter salt would hide only against a bounded number of queries: a leaf would have fewer inputs
 than the digest has values, and an unbounded distinguisher could invert it.
 
+**The salts of a seed.** Under a name of its own, cSHAKE256 is an oracle of its own beside the leaves', the nodes' and
+the transcript's. To whoever has not asked it at a tree's seed, that tree's salts are uniform and independent, and
+nothing sent depends on the seed but through them. So `q` queries tell them from drawn ones with an advantage of
+at most `q·2^-512` a tree, and `q` quantum queries with at most `q·2^-255` (one-way to hiding: Unruh, Journal of the
+ACM 62, 2015). With them the proof hides against a bounded number of queries, as the commitments, nullifiers and owner
+tags of a transaction do, and not against any number.
+
 **Composition.** A public-coin interactive proof that is honest-verifier zero-knowledge with error `z` compiles,
 by Merkle trees with salted leaves and the Fiat–Shamir transform, to a non-interactive proof that is
 statistically zero-knowledge with error `z + n·2^(−λ/4+2)` in the random-oracle model (Ben-Sasson, Chiesa and
 Spooner, TCC 2016-B, Theorem 7.1), `n` the number of committed leaves and `λ` the digest's length: `2^-126` a
 leaf at 512 bits. The same construction is statistically zero-knowledge in the quantum random-oracle model with
 no further loss (Chiesa, Manohar and Spooner, TCC 2019, Theorem 8.6), because the classical guarantee already
-holds against unbounded distinguishers. This is why the salts are 1,024 bits and why no mask or salt is drawn
-from the hash the model replaces.
+holds against unbounded distinguishers. The advantage against the salts of each seed is added to it. This is why the
+salts are 1,024 bits, and why no mask is drawn from a hash.
 
 ### What is proven and what is measured
 
 | Step | Status |
 |---|---|
 | The masked values are uniform | Proven: a one-time pad on disjoint words |
-| The hashes hide, classically and against quantum queries | Proven in the random-oracle model, from the two cited theorems, at the salt length used |
+| The hashes hide, classically and against quantum queries | Proven in the random-oracle model, from the two cited theorems, at the salt length used; for the salts of a seed, up to the advantage above |
 | The random gates' weights span the field | Proven for the layout of `gadgets/blind.rs`: aligned blocks, 256 copies; the span tested at the payment's own layout |
 | The pad's image covers the witness's in the linear view | Measured on small instances; not proven for all challenges or at the payment's size |
 

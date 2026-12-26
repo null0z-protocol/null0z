@@ -4,7 +4,10 @@
 
 use crate::check;
 use crate::{GUARD, GUARDS, NOTICE, Node, SENT, draw, hex, lock, lot, named, now, random, unhex};
+use coinbase::checks::Chain;
+use coinbase::wrong::Proof;
 use forks::Forks;
+use hash::Digest;
 use peer::{Message, Notice};
 use state::{Report, Wrong};
 use std::net::SocketAddr;
@@ -13,6 +16,7 @@ use std::sync::atomic::Ordering::Relaxed;
 use std::thread;
 use std::time::{Duration, Instant};
 use tx::Proved;
+use zeroize::Zeroizing;
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
     /// The bond the chain registers for this node's name, if any.
@@ -27,7 +31,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (Some(bond), Ok(lot)) = (bond, random::<32>()) else { return false };
         let (key, route, signature) = (Box::new(*self.identity.key()), self.hop().1, Box::new([0; peer::AM_SIGNATURE]));
         let mut last = lock(&self.signed.1);
-        let time = now().max(*last + 1);
+        let time = self.now().max(*last + 1);
         // Kept on disk before signing: a notice is never signed for a time one was signed for before.
         if std::fs::write(&self.signed.0, time.to_le_bytes()).is_err() {
             return false;
@@ -68,7 +72,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// named another's key and left would keep the other out for good.
     pub(crate) fn copies(&self, notice: &Notice) -> bool {
         let (notices, gone) = (lock(&self.notices), lock(&self.gone));
-        let aside = gone.iter().map(|(_, last)| last).filter(|last| last.time + 3 * NOTICE >= now());
+        let aside = gone.iter().map(|(_, last)| last).filter(|last| last.time + 3 * NOTICE >= self.now());
         claimed(notices.iter().chain(aside), notice)
     }
 
@@ -80,22 +84,24 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let name = keys::node_name(&notice.key);
         // Another notice of the same key for the same time that says something else is a wrong: kept for a block.
         let twin = lock(&self.notices).iter().find(|n| n.key == notice.key && n.time == notice.time).cloned();
-        if let Some(twin) = twin.filter(|twin| twin.signed() != notice.signed() && self.registered(&notice, now())) {
-            let wrong = Wrong { key: notice.key.clone(), said: [twin.said(), notice.said()], taken: 0 };
+        if let Some(twin) = twin.filter(|twin| twin.signed() != notice.signed() && self.registered(&notice, self.now()))
+        {
+            let wrong = Wrong { key: notice.key.clone(), proof: Proof::Notices([twin.said(), notice.said()]) };
             let mut wrongs = lock(&self.wrongs);
             // Those too old to prove are dropped here too, or on a node that mines nothing an old one would keep a
             // name's place for good.
-            wrongs.retain(|wrong| now().saturating_sub(wrong.time()) <= money::HOLD * chain::TARGET);
+            let recent = |at: u64| self.now().saturating_sub(at) <= money::HOLD * chain::TARGET;
+            wrongs.retain(|wrong| wrong.time().is_none_or(recent));
             if !wrongs.iter().any(|known| known.name() == name) {
                 wrongs.push(wrong);
             }
             return false;
         }
         let usable = || !self.copies(&notice) && route::is_key(&notice.route);
-        if !self.later(&name, &notice) || !usable() || !self.registered(&notice, now()) {
+        if !self.later(&name, &notice) || !usable() || !self.registered(&notice, self.now()) {
             let forks = self.chain();
             // Not on a chain that has caught up, where a made-up notice would have every peer asked at each block.
-            if !late(&forks) && forks.state().bonds().get(&notice.bond).is_none() {
+            if !late(&forks, self.now()) && forks.state().bonds().get(&notice.bond).is_none() {
                 self.unknown.store(true, Relaxed);
             }
             return false;
@@ -105,7 +111,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         notices.push(notice.clone());
         lock(&self.gone).retain(|(of, _)| *of != name);
         drop(notices);
-        let registered: Vec<[u8; 32]> = self.chain().state().bonded().iter().map(|(name, _)| *name).collect();
+        let mut registered: Vec<[u8; 32]> = self.chain().state().bonded().iter().map(|(name, _)| *name).collect();
+        registered.extend(lock(&self.votes).relays_of());
         let mut known = lock(&self.known);
         self.missed.fetch_or(known.iter().all(|(of, _)| *of != name), Relaxed);
         known.retain(|(of, _)| *of != name && registered.contains(of));
@@ -115,24 +122,29 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         true
     }
 
-    /// Makes this relay's checks (`check`): each relay the lot drew for it in this stretch is tried with what wallets
-    /// send, at times drawn over the stretch; in the next, once every packet is home that will be, what the tries say
-    /// is signed as a report and told to every peer, for a miner to put in a block. Sends cover beside them.
+    /// Makes this relay's checks (`check`): the relay the lot of its step drew for it in this stretch is tried with
+    /// what wallets send, at times drawn over the stretch; in the next, once every packet is home that will be, what
+    /// the tries say is signed as a report and told to every peer, for a miner to put in a block. Sends cover beside.
     pub(crate) fn check(&self) {
         let me = keys::node_name(self.identity.key());
         let forks = self.chain();
         let state = forks.state();
         let last = state.height().saturating_sub(1);
-        let (stretch, drawn) = (last / money::STRETCH, state.checks().checks(&me));
+        let stretch = last / money::STRETCH;
+        let (chain, (id, field)) = (state.checks().chain(&me).copied(), state.checks().stretch());
+        let (id, field) = (*id, field.to_vec());
         drop(forks);
-        let (now, mut checking) = (Instant::now(), lock(&self.checking));
-        if checking.stretch != stretch {
-            let end = (stretch + 1) * money::STRETCH;
-            checking.turn(stretch, drawn.into_iter().map(|name| check::Check::new(name, last, end)).collect());
+        if lock(&self.checking).stretch != stretch {
+            let (drawn, step) = self.drawn(chain, stretch, &id, &field);
+            let check = drawn.map(|name| check::Check::new(name, last, (stretch + 1) * money::STRETCH));
+            lock(&self.checking).turn(stretch, check, step);
         }
+        let (now, mut checking) = (Instant::now(), lock(&self.checking));
         let (judged, due) = (checking.judged(last), checking.due(last, now));
         drop(checking);
-        self.report(stretch.saturating_sub(1), &judged);
+        if let Some((check, step)) = judged {
+            self.report(stretch.saturating_sub(1), &check, step);
+        }
         for due in due {
             self.tried(due);
         }
@@ -146,7 +158,18 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let check::Due { name, kind, but, begun } = due;
         let Some(path) = self.path(Some(&name), &but).filter(|path| path.len() == 3 || kind == check::Kind::Question)
         else {
-            lock(&begun).ended = Some(check::Outcome::NoPath);
+            // No path leads to a relay that is switched off, whose notice went with its link: a guard is asked for it
+            // instead, or it would go unjudged.
+            let guard = self.path(None, &but).filter(|_| kind == check::Kind::Question);
+            let Some(guard) = guard.map(|path| path[0].clone()) else {
+                lock(&begun).ended = Some(check::Outcome::NoPath);
+                return;
+            };
+            lock(&begun).helpers = vec![named(&guard)];
+            thread::spawn(move || {
+                let ended = check::listed(&guard, &name);
+                lock(&begun).ended = Some(ended);
+            });
             return;
         };
         lock(&begun).helpers = path.iter().map(named).filter(|relay| *relay != name).collect();
@@ -158,23 +181,29 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             if lot(2) == 0 {
                 hops[1..].reverse();
             }
-            // As many of the period's last blocks as a wallet is behind: few often, many seldom.
-            let end = usize::try_from(forks.state().height()).unwrap_or(0).saturating_sub(check::DEEP);
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                clippy::cast_precision_loss,
-                reason = "a week of blocks to the power of at most one, far below 2^52"
-            )]
-            let behind = (money::WEEK as f64).powf(lot(1_001) as f64 / 1_000.0) as usize;
-            let first = end.saturating_sub(behind).max(1);
-            let Some(from) = forks.at(first - 1) else { return lock(&begun).ended = Some(check::Outcome::NotRun) };
-            let deep: Vec<[u8; 64]> = (first..end).take(peer::BATCH).filter_map(|height| forks.at(height)).collect();
+            let end = forks.state().height();
+            let (start, paying) = check::start(end.saturating_sub(1));
+            let start = usize::try_from(start).unwrap_or(0);
+            let Some(from) = forks.at(start) else { return lock(&begun).ended = Some(check::Outcome::NotRun) };
+            let tip = forks.state().tip();
+            let tip = forks.header(&tip).cloned().zip(forks.end(&tip));
+            let end = usize::try_from(end).unwrap_or(0).saturating_sub(check::DEEP);
+            let deep: Vec<[u8; 64]> = (start + 1..end).filter_map(|height| forks.at(height)).collect();
             drop(forks);
-            let last = hops.last().is_some_and(|(hop, _)| *hop == name);
+            // A wallet takes no block before its header's work is hashed: a hash of this computer's gives that time, and
+            // the check makes no more of them. On one thread as a phone does, or on more, by lot for each reading: read at
+            // one pace alone, checks would leave a relay free to fail the wallets of any other.
+            let began = Instant::now();
+            _ = tip.map(|(tip, end)| chain::work_of(&tip, &end.key(), &self.work));
+            let pace = (1 + draw(wallet::checkers()), began.elapsed());
+            let (last, asked) = (hops.last().is_some_and(|(hop, _)| *hop == name), Instant::now());
+            lock(&begun).by = Some(asked + check::READ);
+            let by = asked + check::READ.saturating_sub(check::ENDS);
             thread::spawn(move || {
-                let ended = check::question(&guard, &hops, from, &deep, last);
-                lock(&begun).ended = Some(ended);
+                let from = (from, start as u64);
+                let reading = check::Reading { from, deep: &deep, paying, by };
+                let ended = check::question(&guard, &hops, reading, last, pace);
+                lock(&begun).ends(ended, Instant::now());
             });
             return;
         }
@@ -255,19 +284,37 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Some([guard, second].into_iter().chain(third).collect())
     }
 
-    /// Signs the report of the checks of `stretch` and tells every peer. A relay too few of whose tries were run to judge
-    /// is left out, which the chain counts against this relay's reports made and not against it.
-    pub(crate) fn report(&self, stretch: u64, checks: &[check::Check]) {
+    /// The relay this one checks in `stretch`, whose first block's ID is `id` and whose field is `field`, by the lot of
+    /// its step down `chain`, and that step. None while the chain has not seen its word, or once the step is further
+    /// below the last opened than a report may reach: then only a new word, with a new chain, counts its reports.
+    fn drawn(
+        &self,
+        chain: Option<Chain>,
+        stretch: u64,
+        id: &Digest,
+        field: &[[u8; 32]],
+    ) -> (Option<[u8; 32]>, Zeroizing<[u8; 32]>) {
+        let Some(chain) = chain else { return (None, Zeroizing::default()) };
+        let index = chain.index(stretch).filter(|index| u64::from(chain.last.0 - index) <= coinbase::checks::SKIPS);
+        let Some(index) = index else {
+            eprintln!("this relay's checks no longer count: its word needs a new chain (node --word)");
+            return (None, Zeroizing::default());
+        };
+        let step = self.identity.step(chain.until, index);
+        (coinbase::checks::lot(&step, id, field, &keys::node_name(self.identity.key())), step)
+    }
+
+    /// Signs the report of `check`, of `stretch`, drawn by `step`, and tells every peer. A relay too few of whose
+    /// tries were run to judge is left out, which the chain counts against this relay's reports made and not against
+    /// it.
+    pub(crate) fn report(&self, stretch: u64, check: &check::Check, step: [u8; 32]) {
         let now = Instant::now();
-        let checked: Vec<([u8; 32], bool)> =
-            checks.iter().filter_map(|check| check.verdict(now).map(|passed| (check.name, passed))).collect();
+        *lock(&self.ended) = Some(format!("check of stretch {stretch}: {}", check.told(now)));
+        let Some(passed) = check.verdict(now) else { return };
         let Ok(lot) = random::<32>() else { return };
-        if checked.is_empty() {
-            return;
-        }
-        let made = (stretch, checked.len(), checked.iter().filter(|(_, passed)| *passed).count());
+        let made = (stretch, 1, usize::from(passed));
         let (key, signature) = (Box::new(*self.identity.key()), Box::new([0; keys::T_SIGNATURE]));
-        let mut report = Report { key, stretch, checked, signature };
+        let mut report = Report { key, stretch, step, name: check.name, passed, signature };
         report.signature = Box::new(self.identity.report(&report.signed(), *lot));
         *lock(&self.made) = made;
         self.reported(report, None);
@@ -302,7 +349,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// The notices of the relays registered now, said lately, at most `peer::RELAYS`.
     pub(crate) fn relays(&self) -> Vec<Notice> {
-        let (now, notices) = (now(), lock(&self.notices).clone());
+        let (now, notices) = (self.now(), lock(&self.notices).clone());
         let live = |n: &&Notice| n.time + 3 * NOTICE >= now && self.bonded(n);
         notices.iter().filter(live).take(peer::RELAYS).cloned().collect()
     }
@@ -311,9 +358,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 /// A relay whose link this relay's checks and cover enter by: its name, and when it was drawn.
 pub(crate) type Guard = ([u8; 32], u64);
 
-/// Whether the chain's last block is a late one, so that the chain has caught up with the network's.
-pub(crate) fn late(forks: &Forks) -> bool {
-    forks.header(&forks.state().tip()).map_or(0, |last| last.time) + chain::WAIT >= now()
+/// Whether the chain's last block is a late one at the time `now`, so that the chain has caught up with the network's.
+pub(crate) fn late(forks: &Forks, now: u64) -> bool {
+    forks.header(&forks.state().tip()).map_or(0, |last| last.time) + chain::WAIT >= now
 }
 
 /// The guards the file of `dir` keeps: none if it is not there, and a line that is not a guard is passed over.

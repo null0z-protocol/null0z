@@ -11,6 +11,8 @@ use p3_binary_dft::{BasisNtt, RijndaelLde};
 use p3_binary_field::{Poly64, Poly320, Rijndael8b};
 use p3_field::{Field, PrimeCharacteristicRing};
 
+use crate::zerocheck::round1::Extension;
+
 /// Variables the univariate skip binds at once: the bit inside a packed word.
 pub(crate) const K_SKIP: usize = 6;
 
@@ -114,7 +116,10 @@ pub(crate) fn round1_at(z: Poly320, message: &[Poly320]) -> Poly320 {
 /// The extension from `S` to `Lambda`, as one byte table and as two lifted transforms.
 #[derive(Clone, Debug)]
 pub(crate) struct SkipLde {
-    /// Packed Boolean rows to their AES-field values on `Lambda`.
+    /// Eight packed Boolean rows to their AES-field values on `Lambda`.
+    pub(crate) rows: Extension,
+    /// The same of one row, read from a table at the row's own bytes: for no witness.
+    #[cfg(test)]
     pub(crate) bytes: RijndaelLde,
     /// Interpolation on `S`, lifted through `phi8`.
     source: BasisNtt<Poly64>,
@@ -134,6 +139,8 @@ impl SkipLde {
         Self {
             source: bytes.source().map(embed),
             target: bytes.target().map(embed),
+            rows: Extension::new(&bytes),
+            #[cfg(test)]
             bytes,
         }
     }

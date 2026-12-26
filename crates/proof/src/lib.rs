@@ -1,16 +1,17 @@
 //! A payment's proof by the binary-field prover (spec: "Transaction and spend circuit", "Scalability"): the whole
 //! spend statement, the ML-DSA signature over the transaction's id included, over `GF(2)` with the coin's fork of
 //! Plonky3's Flock (`vendor/plonky3`), hidden by a mask. Each output's second commitment is in the statement:
-//! the circuit works it out under BLAKE2b-512 from the value and `rho` of the first.
+//! the circuit works it out under BLAKE2b-512 from what the first holds and its `rho`.
 
 use hash::{Second, Tag, hash_start, pair_start, second_start};
 use p3_flock::gadgets::blind::{self, Blind};
 use p3_flock::gadgets::payment::{self, Input, Output, Payment, Starts};
+use p3_flock::gadgets::rule::{self as rules, Call};
 use p3_flock::{Batch, Circuit, FlockChallenger, FlockConfig, Link, PublicPorts, Wiring, hidden};
 use p3_keccak::Shake256Hash;
 use std::cell::Cell;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use tx::{Proved, Tx};
+use tx::{Crosses, Proved, Tx};
 use zeroize::{Zeroize, Zeroizing};
 
 pub mod merge;
@@ -46,11 +47,20 @@ fn starts() -> Starts {
     };
     Starts {
         node: pair(Tag::Node),
+        leaf: pair(Tag::Leaf),
         nf: pair(Tag::Nf),
         dummy: pair(Tag::Dummy),
         hashes: [Tag::NkCm, Tag::Owner, Tag::Inner, Tag::Cm, Tag::Rho].map(hash_start),
+        sale: hash_start(Tag::Sale),
         moved: [0; 25], // a move's alone, which is not a payment's circuit
         shadow: second_start(Second::Cm),
+        inner2: second_start(Second::Inner),
+        rule: rules::Starts {
+            hashes: [Tag::Rule, Tag::RuleState, Tag::RuleOwner].map(hash_start),
+            told: hash_start(Tag::RuleTold),
+            pads: [Tag::RuleKey, Tag::RuleBack].map(hash_start),
+            owner2: second_start(Second::Rule),
+        },
     }
 }
 
@@ -72,23 +82,27 @@ fn sponge() -> FlockChallenger {
 fn shape<const N: usize>(circuit: &Circuit, log_bits: usize) -> (Wiring, usize) {
     let at = payment::statement::<N>(circuit);
     let digests = [at.root].into_iter().chain(at.nullifiers).chain(at.commitments).chain(at.shadows).chain(at.id);
-    let words: Vec<usize> = digests.flatten().chain(at.amounts).chain(at.locks).collect();
+    let words = digests.flatten().chain(at.amounts).chain(at.crossing).chain(at.locks);
+    let words: Vec<usize> = words.chain(at.seals.into_iter().flatten()).collect();
     let (mut links, pins) = (payment::links::<N>(circuit, 0, &starts()), words.len());
     links.extend(words.into_iter().map(|word| Link::fixed((0, word), 0)));
     (Wiring::new(0, links).padded(circuit, log_bits), pins)
 }
 
 /// What `tx` makes public of a payment: the anchor, the nullifiers, the commitments, the second commitments, the
-/// id, the transparent values and the fee, the two hashes of `reveal` and `not_before`.
+/// id, the transparent values and the fee, what crosses beside coins, the two hashes of `reveal`, `not_before` and the
+/// seals of a private contract's notes.
 fn stated(tx: &Tx, t_in: u64) -> Vec<u64> {
     let reveal = [note::LockHash::Sha256, note::LockHash::Keccak256].map(|with| note::locked_by(with, &tx.reveal));
     let digests = [tx.anchor].into_iter().chain(tx.nullifiers.iter().copied());
     let outputs = || tx.outputs.iter();
     let digests = digests.chain(outputs().map(|output| output.cm)).chain(outputs().map(|output| output.cm2));
     let digests = digests.chain([tx.id()]);
-    let amounts = [t_in, tx.t_out(), tx.fee];
+    let Crosses { asset, enters, leaves } = tx.crosses().unwrap_or(Crosses::NONE); // `Tx::decode` checked it
+    let amounts = [t_in, tx.t_out(), tx.fee, enters, leaves];
     let locks = reveal.iter().flat_map(|hash| lanes::<4>(hash)).chain([tx.not_before]);
-    digests.flat_map(|digest| lanes::<8>(&digest)).chain(amounts).chain(locks).collect()
+    let words = digests.flat_map(|digest| lanes::<8>(&digest)).chain(amounts).chain(lanes::<8>(&asset)).chain(locks);
+    words.chain(tx.seals.as_chunks().0.iter().map(|word| u64::from_le_bytes(*word))).collect()
 }
 
 /// The links of the payment `tx` states.
@@ -99,7 +113,6 @@ fn wiring<const N: usize>(circuit: &Circuit, log_bits: usize, tx: &Tx, t_in: u64
 /// The payment of `witness` in `tx`, as the circuit takes it.
 fn payment<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Option<Payment<N>> {
     let input = |input: &spend::Input| {
-        let spender = keys::owner_tag(&witness.ml_dsa, &witness.slh_dsa, &witness.nk, &witness.beside, input.index);
         Input {
             ml_dsa: witness.ml_dsa.to_vec(),
             slh_dsa: witness.slh_dsa.to_vec(),
@@ -109,14 +122,25 @@ fn payment<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Opti
             nk: *witness.nk,
             r: *input.r,
             value: input.note.value,
+            amount: input.note.thing.amount,
+            asset: input.note.thing.asset,
             rho: input.note.rho,
-            owner: (spender != input.owner).then_some(input.owner),
+            owner: Some(input.owner), // given also where it is the spender's, so that nothing turns on which
             lock: note::lock_bytes(input.note.lock.as_ref()).as_slice().try_into().expect("a lock's bytes"),
+            cm2: lanes(&input.cm2),
+            owner2: [0; 64], // read by a move alone
             position: input.position,
             siblings: input.path.iter().map(|sibling| lanes(sibling)).collect(),
         }
     };
-    let output = |output: &spend::Output| Output { inner: output.inner, inner2: output.inner2, value: output.value };
+    let output = |output: &spend::Output| Output {
+        inner: output.inner,
+        inner2: output.inner2,
+        value: output.value,
+        amount: output.thing.amount,
+        asset: output.thing.asset,
+    };
+    let Crosses { asset, enters, leaves } = tx.crosses()?;
     let reveal =
         [note::LockHash::Sha256, note::LockHash::Keccak256].map(|with| lanes(&note::locked_by(with, &tx.reveal)));
     if witness.inputs.len() != N || witness.outputs.len() != N {
@@ -130,9 +154,35 @@ fn payment<const N: usize>(tx: &Tx, t_in: u64, witness: &spend::Witness) -> Opti
         t_in,
         t_out: tx.t_out(),
         fee: tx.fee,
+        crosses: [enters, leaves],
+        crossing: asset,
         reveal,
         not_before: tx.not_before,
+        call: witness.call.as_ref().map(called),
+        seals: std::array::from_fn(|place| tx.seals.chunks(rule::SEALED).nth(place).map_or([0; _], lanes)),
     })
+}
+
+/// A call of a private contract, as the circuit takes it.
+fn called(call: &rule::Call) -> Call {
+    let next = |place: usize| call.next[place].as_ref();
+    let places = |from: &dyn Fn(usize) -> rule::State| std::array::from_fn(from);
+    let which = |place: usize| u64::from(call.taken[place].is_some()) | u64::from(next(place).is_some()) << 1;
+    let back = |next: &rule::Next| note::lock_bytes(Some(&note::Terms::Rule(next.back.clone())));
+    Call {
+        program: call.contract.program.orders().to_vec(),
+        key: call.contract.key,
+        states: [
+            places(&|place| call.taken[place].unwrap_or_default()),
+            places(&|place| next(place).map_or_default(|next| next.state)),
+        ],
+        which: std::array::from_fn(which),
+        r: std::array::from_fn(|place| next(place).map_or([0; 64], |next| *next.r)),
+        locks: std::array::from_fn(|place| {
+            next(place).map_or([0; note::LOCK], |next| back(next).as_slice().try_into().expect("a lock's bytes"))
+        }),
+        told: call.told,
+    }
 }
 
 /// [`prove`] for a transaction of `N` notes in and out.
@@ -252,9 +302,11 @@ pub fn proves(asked: Proved<'_>) -> bool {
 mod tests {
     use super::*;
     use hash::{Digest, pair};
-    use note::{MEMO, Note};
+    use note::{Back, MEMO, Note, Terms, Thing};
+    use rule::{Contract, Next, Program};
     use std::time::Instant;
     use tree::{DEPTH, Tree};
+    use tx::{Asset, Token};
 
     /// The path of `position`, worked out from every leaf.
     fn path(leaves: &[Digest], position: usize) -> [Digest; DEPTH] {
@@ -276,6 +328,24 @@ mod tests {
 
     /// The same spend, good from the height `not_before`: each height's is another transaction.
     fn spent_from(notes: usize, not_before: u64) -> (Tx, spend::Witness) {
+        let nothing = vec![Thing::NONE; notes];
+        spent_with([&nothing, &nothing], |tx| tx.not_before = not_before)
+    }
+
+    /// The same spend of notes that hold `held` beside their coins, into notes that hold `made`, `change` made to the
+    /// transaction before it is signed.
+    fn spent_with(things: [&[Thing]; 2], change: impl FnOnce(&mut Tx)) -> (Tx, spend::Witness) {
+        spent_for(things, None, change)
+    }
+
+    /// The same, the first note another's (its owner tag) and for `sale`, and the first note made at that one's place:
+    /// its `inner` and `inner2`.
+    fn spent_for(
+        [held, made]: [&[Thing]; 2],
+        sale: Option<&(Terms, Digest, [Digest; 2])>,
+        change: impl FnOnce(&mut Tx),
+    ) -> (Tx, spend::Witness) {
+        let notes = held.len();
         let seed = [1; 32];
         let (keys, nk) = (keys::spend(&seed), keys::nk(&seed));
         let (ml_dsa, slh_dsa) = keys::public(&keys);
@@ -286,24 +356,40 @@ mod tests {
         let to = keys::Address { kem: keys::view(&seed, 0).public_key().clone(), owner, owner2 };
         let byte = |i: usize| u8::try_from(i).unwrap();
         let value = |i: usize| if i == 0 { 70 } else { 30 };
-        let coin = |i: usize| Note { value: value(i), rho: [100 + byte(i); 64], memo: [0; MEMO], lock: None };
+        let coin = |i: usize| Note {
+            value: value(i),
+            thing: held[i].clone(),
+            rho: [100 + byte(i); 64],
+            memo: [0; MEMO],
+            lock: sale.filter(|_| i == 0).map(|(terms, ..)| terms.clone()),
+        };
+        let owner_of = |i: usize| sale.filter(|_| i == 0).map_or(owner, |(_, seller, _)| *seller);
         let r = |i: usize| Zeroizing::new([20 + byte(i); 64]);
-        let leaves: Vec<Digest> = (0..notes).map(|i| note::commit(&coin(i), &owner, &r(i))).collect();
+        let cm2 = |i: usize| [40 + byte(i); 64];
+        let leaves: Vec<Digest> =
+            (0..notes).map(|i| tree::leaf(&note::commit(&coin(i), &owner_of(i), &r(i)), &cm2(i))).collect();
         let mut tree = Tree::default();
-        for cm in &leaves {
-            assert!(tree.append(*cm).is_some());
+        for leaf in &leaves {
+            assert!(tree.append(*leaf).is_some());
         }
         let nullifiers: Vec<Digest> = (0..notes).map(|i| note::nullifier(&coin(i), &nk, &r(i))).collect();
-        let made = |i: usize| value(i) - if i == 0 { 5 } else { 0 };
+        let kept = |i: usize| value(i) - if i == 0 { 5 } else { 0 };
         let seal = |i: usize| {
             let rho = note::rho(&nullifiers[0], u32::from(byte(i)));
-            note::seal(&Note { value: made(i), rho, memo: [0; MEMO], lock: None }, &to, [3; 32])
+            let note = Note { value: kept(i), thing: made[i].clone(), rho, memo: [0; MEMO], lock: None };
+            let (mut output, mut inner, mut inner2) = note::seal(&note, &to, [3; 32]);
+            if let Some((.., place)) = sale.filter(|_| i == 0) {
+                [inner, inner2] = *place;
+                output.cm = note::commitment(note.value, &note.thing, &rho, &inner);
+                output.cm2 = note::commitment2(note.value, &note.thing, &rho, &inner2);
+            }
+            (output, inner, inner2)
         };
         let (outputs, inners, seconds): (Vec<_>, Vec<_>, Vec<_>) = (0..notes).map(seal).collect();
-        let tx = Tx {
+        let mut tx = Tx {
             version: tx::VERSION,
             anchor: tree.root(),
-            not_before,
+            not_before: 0,
             reveal: [0; 32],
             pool: 0,
             moves: vec![],
@@ -316,20 +402,82 @@ mod tests {
             bond: None,
             carried: vec![],
             calls: vec![],
+            full: None,
+            seals: vec![0xa5; tx::seals(notes)],
         };
+        change(&mut tx);
         let signature = keys::sign(&keys, &tx.id(), [5; 32]);
         let input = |i: usize| spend::Input {
             note: coin(i),
-            owner,
+            owner: owner_of(i),
             r: r(i),
+            cm2: cm2(i),
             position: i as u64,
             path: path(&leaves, i),
             index: 0,
         };
         let inputs = (0..notes).map(input).collect();
-        let output = |(i, (inner, inner2))| spend::Output { value: made(i), inner, inner2 };
+        let output = |(i, (inner, inner2))| spend::Output { value: kept(i), thing: made[i].clone(), inner, inner2 };
         let outputs = inners.into_iter().zip(seconds).enumerate().map(output).collect();
-        (tx, spend::Witness { ml_dsa, slh_dsa, beside, nk, signature, inputs, outputs })
+        (tx, spend::Witness { ml_dsa, slh_dsa, beside, nk, signature, inputs, outputs, call: None })
+    }
+
+    /// A contract that counts: whoever calls it adds one to its state's first word and pays 5 out of it, the fee; its
+    /// second word is what the caller tells it.
+    fn counter() -> Contract {
+        // Its bits: what, the two numbers, the result, whether the last 48 bits or the word at hand is the second.
+        let read = |thing: u64, a: u64, to: u64| thing | a << 3 | to << 11 | 1 << 16;
+        let own = |thing: u64, a: u64, own: u64, to: u64| thing | a << 3 | to << 11 | 1 << 15 | own << 16;
+        let two = |thing: u64, a: u64, b: u64, to: u64| thing | a << 3 | b << 7 | to << 11;
+        let (and, xor, add, sub, down, compare, copy) = (0, 1, 2, 3, 5, 6, 7);
+        let mut orders = vec![0; 1_024];
+        // The states before and after are the list's words from 0 and 16, the value taken word 65, the first output's
+        // word 90, what the caller tells it from word 147.
+        (orders[0], orders[1], orders[16]) = (read(copy, 0, 1), own(add, 1, 1, 1), read(xor, 1, 1));
+        (orders[17], orders[147]) = (read(copy, 0, 2), read(xor, 2, 2));
+        (orders[65], orders[90], orders[91]) = (read(copy, 0, 3), read(sub, 3, 3), own(xor, 3, 5, 3));
+        for (at, number) in [(200, 2), (203, 3)] {
+            orders[at] = two(and, 1, number, 4);
+            (orders[at + 1], orders[at + 2]) = (two(xor, 1, number, 1), two(xor, 1, 4, 1));
+        }
+        (orders[300], orders[301]) = (own(compare, 1, 0, 0), own(down, 0, 1, 0));
+        Contract { program: Program::new(orders).unwrap(), key: [77; 32] }
+    }
+
+    /// A call of [`counter`] in a transaction of `notes` notes, its count going from 6 to `count`, by one who tells it
+    /// 9: the first note is the contract's before and after.
+    fn called(notes: usize, count: u64) -> (Tx, spend::Witness) {
+        let nothing = vec![Thing::NONE; notes];
+        let (mut tx, mut witness) = spent_with([&nothing, &nothing], |_| ());
+        let (contract, back) = (counter(), Back { secret: [5; 32], height: 9_000, person: [6; 64] });
+        let state = |words: [u64; 2]| std::array::from_fn(|at| words.get(at).copied().unwrap_or(0));
+        let (before, mut told) = (state([6, 1]), [0; rule::STATE]);
+        told[0] = 9;
+        let next = Next { state: state([count, 9]), r: Zeroizing::new([8; 64]), back: back.clone() };
+        let taken = &mut witness.inputs[0];
+        (taken.owner, taken.note.lock) = (contract.owners(&before)[0], Some(Terms::Rule(back)));
+        tx.nullifiers[0] = note::taken(&taken.note, &taken.r);
+        let leaf = |input: &spend::Input| tree::leaf(&note::commit(&input.note, &input.owner, &input.r), &input.cm2);
+        let leaves: Vec<Digest> = witness.inputs.iter().map(leaf).collect();
+        for (at, input) in witness.inputs.iter_mut().enumerate() {
+            input.path = path(&leaves, at);
+        }
+        let mut tree = Tree::default();
+        for leaf in &leaves {
+            assert!(tree.append(*leaf).is_some());
+        }
+        tx.anchor = tree.root();
+        [witness.outputs[0].inner, witness.outputs[0].inner2] = next.inners(&contract);
+        for (at, (made, output)) in (0..).zip(witness.outputs.iter().zip(&mut tx.outputs)) {
+            let rho = note::rho(&tx.nullifiers[0], at);
+            output.cm = note::commitment(made.value, &made.thing, &rho, &made.inner);
+            output.cm2 = note::commitment2(made.value, &made.thing, &rho, &made.inner2);
+        }
+        let seals = next.seals(&contract, witness.outputs[0].value, &Thing::NONE, &tx.outputs[0].cm);
+        tx.seals[..rule::SEALED].copy_from_slice(&seals);
+        witness.call = Some(rule::Call { contract, taken: [Some(before), None], next: [Some(next), None], told });
+        witness.signature = keys::sign(&keys::spend(&[1; 32]), &tx.id(), [5; 32]);
+        (tx, witness)
     }
 
     /// The transactions as a merger takes them, the second's transparent inputs bringing `t_in`.
@@ -358,7 +506,7 @@ mod tests {
     /// Payments proved, merged into one proof as a block carries it, and checked as a node checks a block: from
     /// the transactions without their proofs. Two, and with `MERGE_PAYMENTS` set, that many.
     #[test]
-    #[ignore = "minutes of work and gigabytes"]
+    #[ignore = "merging is off"]
     fn payments_are_merged_and_the_merge_is_checked() {
         let count: usize = std::env::var("MERGE_PAYMENTS").map_or(2, |count| count.parse().expect("a count"));
         let kept = std::env::var("MERGE_FILE").ok();
@@ -512,7 +660,7 @@ mod tests {
 
     /// Makes the mergers as a node does at its start and waits, for the memory held to be read from outside.
     #[test]
-    #[ignore = "a minute and gigabytes"]
+    #[ignore = "merging is off"]
     fn the_mergers_are_made() {
         let time = Instant::now();
         merge::ready();
@@ -636,17 +784,110 @@ mod tests {
         assert!(checks(&tx, 0));
     }
 
-    /// The circuit holds the second commitment to the first's value and `rho` by itself: a transaction that
-    /// states another, signed for and all, has no proof, though the prover is handed the witness unjudged.
+    /// `amount` of the token `name`, as a transaction carries it and as a note holds it.
+    fn token(name: u8, amount: u64) -> (Asset, Thing) {
+        let token = Token { issuer: [4; keys::T_ADDR], name: [name; 16], marks: 0, places: 0 };
+        let asset = Asset::Token(token, amount);
+        let thing = Thing { amount, asset: asset.id() };
+        (asset, thing)
+    }
+
+    /// Whether `tx` has a proof though the prover is handed `witness` unjudged.
+    fn proof_of(mut tx: Tx, witness: &spend::Witness) -> bool {
+        tx.proof = proven::<2>(&tx, 0, witness).unwrap_or_default();
+        checks(&tx, 0)
+    }
+
+    /// The circuit holds the second commitment to what the first is of by itself: a transaction that states another
+    /// value, amount or thing there, signed for and all, has no proof.
     #[test]
-    fn a_second_commitment_to_another_value_has_no_proof() {
-        let (mut tx, mut witness) = spent(2);
-        let rho = note::rho(&tx.nullifiers[0], 0);
-        tx.outputs[0].cm2 = note::commitment2(66, &rho, &witness.outputs[0].inner2);
-        witness.signature = keys::sign(&keys::spend(&[1; 32]), &tx.id(), [5; 32]);
-        assert!(!spend::holds(&tx, 0, &witness));
-        tx.proof = proven::<2>(&tx, 0, &witness).unwrap_or_default();
-        assert!(!checks(&tx, 0));
+    fn a_second_commitment_to_another_note_has_no_proof() {
+        for (value, thing) in [(66, Thing::NONE), (65, token(1, 1).1)] {
+            let (mut tx, mut witness) = spent(2);
+            let (rho, inner2) = (note::rho(&tx.nullifiers[0], 0), witness.outputs[0].inner2);
+            tx.outputs[0].cm2 = note::commitment2(value, &thing, &rho, &inner2);
+            witness.signature = keys::sign(&keys::spend(&[1; 32]), &tx.id(), [5; 32]);
+            assert!(!spend::holds(&tx, 0, &witness) && !proof_of(tx, &witness));
+        }
+    }
+
+    /// 5 of a token in, and 9 from the open: 14 to two notes. The proof is of what crosses, as the transaction says it.
+    #[test]
+    fn a_token_that_crosses_into_the_pool_is_proven_and_checked() {
+        let (enters, nothing) = (|tx: &mut Tx| tx.carried = vec![(0, token(1, 9).0)], Thing::NONE);
+        let held = [token(1, 5).1, nothing.clone()];
+        let (mut tx, witness) = spent_with([&held, &[token(1, 12).1, token(1, 2).1]], enters);
+        tx.proof = prove(&tx, 0, &witness).expect("the spend holds");
+        assert!(checks(&tx, 0));
+        for (carried, why) in [
+            (vec![(0, token(1, 8).0)], "less than its notes have"),
+            (vec![(0, token(2, 9).0)], "another token"),
+            (vec![], "none at all"),
+        ] {
+            tx.carried = carried;
+            assert!(!checks(&tx, 0), "{why}");
+        }
+        // Signed for and all, each has no proof either, though the prover is handed the witness unjudged.
+        for (held, made) in [
+            ([token(1, 5).1, nothing.clone()], [token(1, 12).1, token(1, 3).1]),
+            ([token(2, 5).1, nothing.clone()], [token(1, 14).1, nothing.clone()]),
+            ([token(1, 5).1, nothing.clone()], [token(2, 14).1, nothing.clone()]),
+            ([nothing.clone(), nothing.clone()], [token(1, 9).1, token(2, 0).1]),
+        ] {
+            let (tx, witness) = spent_with([&held, &made], enters);
+            assert!(!spend::holds(&tx, 0, &witness) && !proof_of(tx, &witness));
+        }
+        // Out of the pool, the rest to a note.
+        let leaves = |tx: &mut Tx| {
+            tx.t_outputs = vec![tx::TOutput { value: 1, t_addr: [7; keys::T_ADDR] }];
+            (tx.fee, tx.carried) = (4, vec![(0, token(1, 5).0)]);
+        };
+        let held = [token(1, 3).1, token(1, 4).1];
+        let (mut tx, witness) = spent_with([&held, &[nothing.clone(), token(1, 2).1]], leaves);
+        tx.proof = prove(&tx, 0, &witness).expect("the spend holds");
+        assert!(checks(&tx, 0));
+        let (tx, witness) = spent_with([&held, &[nothing.clone(), token(1, 3).1]], leaves);
+        assert!(!spend::holds(&tx, 0, &witness) && !proof_of(tx, &witness));
+    }
+
+    /// Five tokens another holds, bought for the 65 coins it sells them for, in one payment.
+    #[test]
+    fn a_note_for_sale_is_bought_in_one_proof() {
+        let (tokens, nothing) = (token(1, 5).1, Thing::NONE);
+        let place = [note::inner(&[7; 64], &[8; 64], None), note::inner2(&[9; 64], &[8; 64], None)];
+        let sale = |price| (Terms::Sale(note::sold_for(price, &Thing::NONE, &place[0], &place[1])), [7; 64], place);
+        let things = [[tokens.clone(), nothing.clone()], [nothing, tokens]];
+        let (tx, witness) = spent_for([&things[0], &things[1]], Some(&sale(65)), |_| ());
+        assert!(spend::holds(&tx, 0, &witness));
+        let bought = proof_of(tx, &witness);
+        assert!(bought);
+        let (tx, witness) = spent_for([&things[0], &things[1]], Some(&sale(66)), |_| ());
+        assert!(!spend::holds(&tx, 0, &witness) && prove(&tx, 0, &witness).is_none(), "for less than its price");
+    }
+
+    /// A private contract called in a transaction of 4 and in one of 16, which one who has the contract's key opens again.
+    #[test]
+    fn a_private_contract_is_called_in_one_proof() {
+        for notes in [4, 16] {
+            let (tx, witness) = called(notes, 7);
+            assert!(spend::holds(&tx, 0, &witness));
+            let (cms, rho) = ([&tx.outputs[0].cm, &tx.outputs[0].cm2], note::rho(&tx.nullifiers[0], 0));
+            let seals = tx.seals[..rule::SEALED].try_into().unwrap();
+            let opened = counter().open(seals, cms, &rho).expect("the contract's note");
+            assert_eq!((opened.state.unwrap()[..2].to_vec(), opened.note.value), (vec![7, 9], 65));
+            // A word of the seals changed on the way is another transaction's.
+            let mut changed = Tx::decode(&{
+                let mut tx = tx;
+                tx.proof = prove(&tx, 0, &witness).expect("the call holds");
+                assert!(checks(&tx, 0));
+                tx.encode()
+            })
+            .unwrap();
+            *changed.seals.last_mut().unwrap() ^= 1;
+            assert!(!checks(&changed, 0));
+        }
+        let (tx, witness) = called(4, 8);
+        assert!(!spend::holds(&tx, 0, &witness) && prove(&tx, 0, &witness).is_none(), "the count is not its rule's");
     }
 
     #[test]

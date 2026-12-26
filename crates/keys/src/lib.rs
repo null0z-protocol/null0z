@@ -87,6 +87,12 @@ pub fn transparent(seed: &Seed, index: u32) -> Spend {
     pair(seed, [b"t ml-dsa", b"t slh-dsa", b"t slh-dsa pk", b"t enroll"], index)
 }
 
+/// The ML-DSA key of transparent address `index`, the one contracts know: made without the slow pair beside it.
+#[must_use]
+pub fn t_ml_dsa(seed: &Seed, index: u32) -> [u8; T_KEY] {
+    *ml_dsa_pair(seed, b"t ml-dsa", index).verification_key.as_ref()
+}
+
 /// The nullifier key. Spending needs it, and whoever holds it can tell when the wallet's notes are spent.
 #[must_use]
 pub fn nk(seed: &Seed) -> Zeroizing<Digest> {
@@ -150,15 +156,40 @@ pub fn address(seed: &Seed, index: u32) -> Address {
 /// Several addresses at once. Making the spend keys is slow (SLH-DSA), so they are made once for all of them.
 #[must_use]
 pub fn addresses(seed: &Seed, indices: impl IntoIterator<Item = u32>) -> Vec<Address> {
-    let (keys, nk, [move_cm, move2]) = (spend(seed), nk(seed), moving(seed));
-    let ((ml_dsa, slh_dsa), beside) = (public(&keys), [enroll_cm(&keys), move_cm]);
-    let seconds = [nk2(&nk), enroll2(&keys), move2];
-    let address = |index| Address {
-        kem: view(seed, index).public_key().clone(),
-        owner: owner_tag(&ml_dsa, &slh_dsa, &nk, &beside, index),
-        owner2: owner2(&ml_dsa, &slh_dsa, &seconds, index),
+    let tags = Tags::new(seed);
+    let address = |index| {
+        let (owner, owner2) = tags.of(index);
+        Address { kem: view(seed, index).public_key().clone(), owner, owner2 }
     };
     indices.into_iter().map(address).collect()
+}
+
+/// What a wallet's owner tags are made of, made once: nothing in it spends.
+#[derive(Clone)]
+pub struct Tags {
+    ml_dsa: Box<[u8; T_KEY]>,
+    slh_dsa: [u8; 64],
+    nk_cm: Digest,
+    beside: [Digest; 2],
+    seconds: [Digest; 3],
+}
+
+impl Tags {
+    /// Those of `seed`. Making the spend keys is slow (SLH-DSA).
+    #[must_use]
+    pub fn new(seed: &Seed) -> Tags {
+        let (keys, nk, [move_cm, move2]) = (spend(seed), nk(seed), moving(seed));
+        let (ml_dsa, slh_dsa) = public(&keys);
+        let (beside, seconds) = ([enroll_cm(&keys), move_cm], [nk2(&nk), enroll2(&keys), move2]);
+        Tags { ml_dsa: Box::new(ml_dsa), slh_dsa, nk_cm: nk_cm(&nk), beside, seconds }
+    }
+
+    /// The two owner tags of address `index`.
+    #[must_use]
+    pub fn of(&self, index: u32) -> (Digest, Digest) {
+        let owner = owner_tag_of(&self.ml_dsa[..], &self.slh_dsa, &self.nk_cm, &self.beside, index);
+        (owner, owner2(&self.ml_dsa, &self.slh_dsa, &self.seconds, index))
+    }
 }
 
 /// The public keys of `keys`, ML-DSA then SLH-DSA: what an owner tag binds and the spend proof takes as witness.
@@ -367,6 +398,15 @@ pub fn t_contract(code: &[u8]) -> TAddr {
     halves(hash(Tag::TContract, &[code]), second(Second::TContract, &[code]))
 }
 
+/// `hash(t_full, program, transaction, index)`, and the same under the second hash: the transparent address of a full
+/// contract, from its program's hash and the first coin spent by the transaction that puts it on the chain (spec: "Full
+/// contracts"). A coin is spent once, so no two contracts share an address and nobody else can take one.
+#[must_use]
+pub fn t_full(program: &Digest, tx: &Digest, index: u32) -> TAddr {
+    let of: [&[u8]; 3] = [program, tx, &index.to_le_bytes()];
+    halves(hash(Tag::TFull, &of), second(Second::TFull, &of))
+}
+
 /// The first [`HALF`] bytes of each digest, as one.
 fn halves(first: Digest, second: Digest) -> TAddr {
     std::array::from_fn(|i| if i < HALF { first[i] } else { second[i - HALF] })
@@ -502,11 +542,40 @@ impl Identity {
         signed(LOCK_CONTEXT, &self.0, lock, randomness)
     }
 
+    /// Step `index` of the chain of checks of this relay's word to hold a bond until `until`, `c_index`: from a seed
+    /// only its identity's secret makes, each step hashed from the one below, so a step shown opens every step above
+    /// it and none below. Each word starts a chain of its own, so a relay that can no longer report under one takes
+    /// another. `index` is at most [`STEPS`]; the top, `c_STEPS`, is what the word carries (spec: "Who judges a relay
+    /// down").
+    #[must_use]
+    pub fn step(&self, until: u64, index: u32) -> Zeroizing<[u8; 32]> {
+        let name = node_name(self.key());
+        let seed = Zeroizing::new(hash(Tag::CheckSeed, &[self.0.signing_key.as_ref(), &until.to_le_bytes()]));
+        let mut c = Zeroizing::new(std::array::from_fn(|i| seed[i]));
+        // Each step below is a secret yet to open, so each is wiped as the next is made.
+        for _ in 0..index.min(STEPS) {
+            let next = Zeroizing::new(hash(Tag::CheckStep, &[&name, &c[..]]));
+            c.copy_from_slice(&next[..32]);
+        }
+        c
+    }
+
     /// Signs the hash of a relay's vote for a block. `randomness` must be fresh.
     #[must_use]
     pub fn vote(&self, vote: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {
         signed(VOTE_CONTEXT, &self.0, vote, randomness)
     }
+}
+
+/// The steps in a relay's chain of checks: at a stretch a block's ID can set, about 3,100 a year on the main network,
+/// they last 21 years.
+pub const STEPS: u32 = 1 << 16;
+
+/// The step after `c` in the chain of the relay `name`: its name is in each step, so no two relays' chains meet.
+#[must_use]
+pub fn check_step(name: &[u8; 32], c: &[u8; 32]) -> [u8; 32] {
+    let next = hash(Tag::CheckStep, &[name, c]);
+    std::array::from_fn(|i| next[i])
 }
 
 /// Whether `signature` is the relay's with lasting `key` over the hash of who may hold its bond.
@@ -542,7 +611,8 @@ pub fn notice_verify(key: &[u8; T_KEY], notice: &Digest, signature: &[u8; T_SIGN
 /// A node's name: the first half of the hash of its identity key. What an operator gives out and a peer pins.
 #[must_use]
 pub fn node_name(key: &[u8; T_KEY]) -> [u8; 32] {
-    std::array::from_fn(|i| hash(Tag::Name, &[key])[i])
+    let name = hash(Tag::Name, &[key]);
+    std::array::from_fn(|i| name[i])
 }
 
 /// Whether `signature` is the node's with identity `key` over the link's `name`.

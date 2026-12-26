@@ -816,8 +816,7 @@ impl<F: TowerLevel, EF: BitCoordinates + ExtensionField<F>> BitRingSwitch<F, EF>
     /// Every block of every run reads the same inner weights, so the sweep splits over all the
     /// runs' blocks at once rather than over one run at a time.
     ///
-    /// A block of zero elements adds nothing to its bank, so it is read but never summed.
-    /// A stacked trace leaves the slots past its last column zero, so its tail costs one read.
+    /// A block of zero elements is summed as any other: which are zero is the witness's to know.
     pub(super) fn bank_tensors_over<S: Borrow<[F]>>(
         packing: &BitPacking<F, S>,
         offset: usize,
@@ -840,9 +839,6 @@ impl<F: TowerLevel, EF: BitCoordinates + ExtensionField<F>> BitRingSwitch<F, EF>
                 // The scratch is what a block accumulates into, so only a fold arm holds one.
                 || (alloc::vec![BitTensor::zero(); banks], None),
                 |(mut totals, mut scratch), (index, values)| {
-                    if values.iter().all(F::is_zero) {
-                        return (totals, scratch);
-                    }
                     let (bank, block) = (index / blocks, index % blocks);
                     totals[bank].add_scaled_columns(
                         &inner.sum(values, &mut scratch),

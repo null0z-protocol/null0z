@@ -1,7 +1,7 @@
 //! What a payment pays (spec: "Wallets"): its fee by the shape of its notes and how full blocks are, the coins chosen
 //! to pay it, and the transparent coins gathered for one.
 
-use crate::{Coin, Public, Spent, total};
+use crate::{Coin, Owned, Public, Spent, total};
 use std::cmp::Reverse;
 use std::collections::BTreeSet;
 
@@ -43,6 +43,13 @@ pub fn shield_fee(amount: u64, open: usize, scale: u64) -> Option<u64> {
     fee_at(0, digits(amount).clamp(1, tx::SHAPES[tx::SHAPES.len() - 1].1) - 1, open, scale)
 }
 
+/// What a rest of `left` in the open adds to the fee: all of it where it is less than an output holds
+/// ([`tx::LEAST`]), or else nothing.
+#[must_use]
+pub fn crumbs(left: u64) -> u64 {
+    if left < tx::LEAST { left } else { 0 }
+}
+
 /// The most public coins of one transaction in the open: a relay's largest packet ([`route::MOST`]) holds 142.
 pub(crate) const TOGETHER: usize = 128;
 /// The most beside a proof: that packet holds 45 beside the proof of 16 notes.
@@ -66,8 +73,8 @@ fn worth(coins: &[Public], address: u32, scale: u64) -> Vec<Public> {
 }
 
 /// The shieldings that move `amount` of the public coins `coins` in the block at height `block` at `scale`, or with no
-/// amount every coin of `first` that one shielding takes ([`together`]): `first`'s coins, then those of the addresses
-/// that hold most, each transaction of one address's coins, [`PROVEN`] at most, with its fee and the change it
+/// amount every coin of `first` that one shielding takes (`together`): `first`'s coins, then those of the addresses
+/// that hold most, each transaction of one address's coins, `PROVEN` at most, with its fee and the change it
 /// leaves in the open. Coins that hold less than what is left go whole; the last leaves the rest as change. One
 /// address a transaction keeps the others out of it, though shieldings that go out together show their addresses to
 /// be one wallet's. `None` if the coins hold too little.
@@ -91,11 +98,12 @@ pub fn shieldings(
         for these in worth(coins, address, scale).chunks(PROVEN) {
             let (held, open) = (total(these)?, |outputs| tx::open_bytes(these.len(), 1, outputs, block));
             let fee = shield_fee(left, open(1), scale)?;
-            if let Some(change) = held.checked_sub(left).and_then(|rest| rest.checked_sub(fee)) {
+            let change = held.checked_sub(left).and_then(|rest| rest.checked_sub(fee));
+            if let Some(change) = change.filter(|change| crumbs(*change) == 0) {
                 parts.push((these.to_vec(), fee, change));
                 return Some(parts);
             }
-            // Short of the rest and a change: with none, what is over the rest's fee is fee too.
+            // Short of the rest and a change an output holds: with none, what is over the rest's fee is fee too.
             let exact = shield_fee(left, open(0), scale)?;
             if held.checked_sub(left).is_some_and(|over| over >= exact) {
                 parts.push((these.to_vec(), held - left, 0));
@@ -114,7 +122,7 @@ pub fn shieldings(
     None
 }
 
-/// The address whose public coins, [`together`] at `scale`, hold the most: the one a shielding takes when none is named.
+/// The address whose public coins, `together` at `scale`, hold the most: the one a shielding takes when none is named.
 /// `None` if no address holds any worth their place.
 #[must_use]
 pub fn fullest(coins: &[Public], scale: u64) -> Option<u32> {
@@ -127,39 +135,81 @@ fn addresses(coins: &[Public]) -> BTreeSet<u32> {
     coins.iter().map(|coin| coin.address).collect()
 }
 
-/// The public coins worth their place at `scale`, each address's [`TOGETHER`] largest, those of the address that holds
-/// most first.
-fn ranked(coins: &[Public], scale: u64) -> Vec<Public> {
+/// The public coins worth their place at `scale`, each address's `most` largest, those of the address that holds most
+/// first.
+fn ranked(coins: &[Public], scale: u64, most: usize) -> Vec<Public> {
     let addresses = addresses(coins).into_iter();
-    let mut held: Vec<Vec<Public>> = addresses.map(|address| together(coins, address, scale, TOGETHER)).collect();
+    let mut held: Vec<Vec<Public>> = addresses.map(|address| together(coins, address, scale, most)).collect();
     held.sort_by_key(|these| Reverse(total(these)));
     held.concat()
 }
 
 /// The public bytes of a payment of `coins` to `outputs` outputs in the open in the block at height `block`. `None` if
-/// they are more than one transaction takes: [`TOGETHER`] of one address, and fewer of several where each signs twice.
-fn open(coins: &[Public], outputs: usize, block: u64) -> Option<usize> {
+/// they are more than one transaction takes: `most` of one address, and fewer of several where each signs twice.
+fn open(coins: &[Public], outputs: usize, most: usize, block: u64) -> Option<usize> {
     let open = tx::open_bytes(coins.len(), addresses(coins).len(), outputs, block);
-    (open <= tx::open_bytes(TOGETHER, 1, 2, block)).then_some(open)
+    (open <= tx::open_bytes(most, 1, 2, block)).then_some(open)
 }
 
-/// The public coins that pay `amount` in the open in the block at height `block`, and the fee at `scale`: the fewest
-/// of one address's coins [`together`], the largest first, from the address that pays with the fewest, or the coins
-/// of those that hold most, the last as far as it needs, or, where those are too many, the largest of any. The rest of
-/// an address's coins wait for the next payment, so an address holding several pays several times a block: a coin of a
-/// payment not yet mined is spent by no other, and its change only once it is mined. What is left is change, for an
-/// address never used ([`Ledger::next`](crate::Ledger::next)). `None` if they hold too little, or too little in the
-/// coins one transaction takes.
+/// The outputs in the open of a payment of `notes` notes, and the most coins it takes: notes to pay leave the change
+/// alone in the open, and need a proof.
+fn room(notes: usize) -> (usize, usize) {
+    if notes > 0 { (1, PROVEN) } else { (2, TOGETHER) }
+}
+
+/// The public coins that pay `amount` in the open in the block at height `block`, or as `notes` notes to private
+/// addresses, and the fee at `scale`: the fewest of one address's coins `together`, the largest first, from the
+/// address that pays with the fewest, or the coins of those that hold most, the last as far as it needs, or, where
+/// those are too many, the largest of any. The rest of an address's coins wait for the next payment, so an address
+/// holding several pays several times a block: a coin of a payment not yet mined is spent by no other, and its change
+/// only once it is mined. What is left is change, for an address never used
+/// ([`Ledger::next`](crate::Ledger::next)), or fee where an output cannot hold so little (`crumbs`). `None` if they
+/// hold too little, or too little in the coins one transaction takes: `TOGETHER`, or `PROVEN` with notes.
 #[must_use]
-pub fn gather(coins: &[Public], amount: u64, block: u64, scale: u64) -> Option<(Vec<Public>, u64)> {
+pub fn gather(coins: &[Public], amount: u64, notes: usize, block: u64, scale: u64) -> Option<(Vec<Public>, u64)> {
+    let (outputs, most) = room(notes);
+    let fee = |these: &[Public]| fee_at(0, notes, open(these, outputs, most, block)?, scale);
+    fewest(coins, most, scale, false, |these| Some((amount, fee(these)?)))
+}
+
+/// What [`gather`] gives for a transaction in the open that spends `held` with the coins and takes `beside` bytes more, as
+/// long as the longest of `gather` at most; and, where `each` is set, has an output of [`tx::LEAST`] at least for every
+/// one of the coins, as [`crate::offer::taken`] wants, which keep whatever is left.
+#[must_use]
+pub fn gather_beside(
+    coins: &[Public],
+    held: &[Public],
+    (beside, each): (usize, bool),
+    amount: u64,
+    block: u64,
+    scale: u64,
+) -> Option<(Vec<Public>, u64)> {
+    fewest(coins, TOGETHER, scale, each, |these| {
+        let (all, outputs) = ([these, held].concat(), if each { these.len() } else { 0 });
+        let open = tx::open_bytes(all.len(), addresses(&all).len(), outputs, block) + beside;
+        let fee = fee_at(0, 0, open, scale).filter(|_| open <= tx::open_bytes(TOGETHER, 1, 2, block))?;
+        Some((amount.checked_add(tx::LEAST * outputs as u64)?, fee))
+    })
+}
+
+/// The coins [`gather`] tells of, `most` at most, where `costs` is what some of them have to pay and the fee, and `kept`
+/// whether that leaves outputs to hold any rest.
+fn fewest(
+    coins: &[Public],
+    most: usize,
+    scale: u64,
+    kept: bool,
+    costs: impl Fn(&[Public]) -> Option<(u64, u64)>,
+) -> Option<(Vec<Public>, u64)> {
     let pays = |these: &[Public]| {
-        let fee = fee_at(0, 0, open(these, 2, block)?, scale)?;
-        (total(these)? >= amount.checked_add(fee)?).then_some((these.to_vec(), fee))
+        let (amount, fee) = costs(these)?;
+        let left = total(these)?.checked_sub(amount.checked_add(fee)?)?;
+        Some((these.to_vec(), fee + if kept { 0 } else { crumbs(left) }))
     };
-    let fewest = |these: &[Public]| (1..=these.len().min(TOGETHER)).find_map(|n| pays(&these[..n]));
-    let of = addresses(coins).into_iter().filter_map(|address| fewest(&together(coins, address, scale, TOGETHER)));
+    let fewest = |these: &[Public]| (1..=these.len().min(most)).find_map(|n| pays(&these[..n]));
+    let of = addresses(coins).into_iter().filter_map(|address| fewest(&together(coins, address, scale, most)));
     of.min_by_key(|(these, _)| these.len()).or_else(|| {
-        let mut ranked = ranked(coins, scale);
+        let mut ranked = ranked(coins, scale, most);
         fewest(&ranked).or_else(|| {
             ranked.sort_by_key(|coin| Reverse(coin.value));
             fewest(&ranked)
@@ -167,24 +217,26 @@ pub fn gather(coins: &[Public], amount: u64, block: u64, scale: u64) -> Option<(
     })
 }
 
-/// As many of `coins`, from the first, as one payment in the open takes with `outputs` outputs in the block at height
-/// `block`.
-fn front(mut coins: Vec<Public>, outputs: usize, block: u64) -> Vec<Public> {
-    coins.truncate(TOGETHER);
-    while open(&coins, outputs, block).is_none() {
+/// As many of `coins`, from the first, as one payment to `outputs` outputs in the open takes in the block at height
+/// `block`, `most` at most ([`open`]).
+fn front(mut coins: Vec<Public>, outputs: usize, most: usize, block: u64) -> Vec<Public> {
+    coins.truncate(most);
+    while open(&coins, outputs, most, block).is_none() {
         coins.pop();
     }
     coins
 }
 
-/// The most [`gather`] pays from `coins` in the block at height `block` at `scale`: what the largest of them that one
-/// transaction takes hold, less its fee. What a person whose payment needs more of them is told.
+/// The most [`gather`] pays from `coins`, in the open or as `notes` notes, in the block at height `block` at `scale`:
+/// what the largest of them that one transaction takes hold, less its fee. What a person whose payment needs more of
+/// them is told.
 #[must_use]
-pub fn at_most(coins: &[Public], block: u64, scale: u64) -> u64 {
-    let mut ranked = ranked(coins, scale);
+pub fn at_most(coins: &[Public], notes: usize, block: u64, scale: u64) -> u64 {
+    let (outputs, most) = room(notes);
+    let mut ranked = ranked(coins, scale, most);
     ranked.sort_by_key(|coin| Reverse(coin.value));
-    let these = front(ranked, 2, block);
-    let fee = open(&these, 2, block).and_then(|open| fee_at(0, 0, open, scale));
+    let these = front(ranked, outputs, most, block);
+    let fee = open(&these, outputs, most, block).and_then(|open| fee_at(0, notes, open, scale));
     total(&these).zip(fee).map_or(0, |(held, fee)| held.saturating_sub(fee))
 }
 
@@ -196,21 +248,22 @@ pub fn at_most(coins: &[Public], block: u64, scale: u64) -> u64 {
 pub fn public_parts(coins: &[Public], amount: u64, block: u64, scale: u64) -> Option<Vec<(Vec<Public>, u64, u64)>> {
     let (mut left, mut owed, mut parts) = (coins.to_vec(), amount, vec![]);
     loop {
-        if let Some((these, fee)) = gather(&left, owed, block, scale) {
+        if let Some((these, fee)) = gather(&left, owed, 0, block, scale) {
             parts.push((these, fee, owed));
             return Some(parts);
         }
-        let these = front(ranked(&left, scale), 1, block);
-        let (held, fee) = (total(&these)?, fee_at(0, 0, open(&these, 1, block)?, scale)?);
+        let these = front(ranked(&left, scale, TOGETHER), 1, TOGETHER, block);
+        let (held, fee) = (total(&these)?, fee_at(0, 0, open(&these, 1, TOGETHER, block)?, scale)?);
         // Enough for the rest without a change's bytes: what is over is fee.
         if held.checked_sub(fee).is_some_and(|rest| rest >= owed) {
             parts.push((these, held - owed, owed));
             return Some(parts);
         }
-        let paid = held.checked_sub(fee).filter(|paid| *paid > 0)?;
-        owed = owed.checked_sub(paid)?;
+        // The rest is a payment too, so this one leaves it what an output holds: what is then over is fee.
+        let paid = held.checked_sub(fee)?.min(owed.checked_sub(tx::LEAST)?);
+        owed = owed.checked_sub(paid).filter(|_| paid >= tx::LEAST)?;
         left.retain(|coin| !these.contains(coin));
-        parts.push((these, fee, paid));
+        parts.push((these, held - paid, paid));
     }
 }
 
@@ -221,7 +274,8 @@ pub(crate) fn digits(value: u64) -> usize {
 
 /// The fewest of `notes`, largest first, that hold `amount` for `pays` payments and the fee of the shape they
 /// take, with `open` public bytes, at `scale` times the floor (`Ledger::scale`), and that fee. A locked note is left
-/// out: a saved note is spent on purpose. `None` if they hold too little, or more notes than a transaction spends.
+/// out, for a saved note is spent on purpose, and one that holds something beside its coins comes last (`plain`).
+/// `None` if they hold too little, or more notes than a transaction spends.
 #[must_use]
 pub fn choose<'a>(
     notes: impl IntoIterator<Item = &'a Coin>,
@@ -231,6 +285,51 @@ pub fn choose<'a>(
     scale: u64,
 ) -> Option<(Vec<Spent<'a>>, u64)> {
     picked(&plain(notes), pays, amount, open, scale)
+}
+
+/// The notes of `notes` to pay `amount` and the fee of `pays` payments with `open` public bytes at `scale`, where
+/// `passing` of a token or an object goes on: the note at `place`, others that hold the same if it holds too little
+/// of it, then notes of coins alone, all of one pool. With the fee and what they pay, less than `amount` if they hold
+/// no more: what goes on needs no coins beside it. Where a part is paid to another, half of what they hold at most, so
+/// that the rest can be paid on too. The note at `place` may be one for sale: any other locked note is left out. `None`
+/// if they hold too little of it, or not the fee.
+#[must_use]
+pub fn holding<'a>(
+    notes: impl IntoIterator<Item = &'a Coin>,
+    (place, passing): (u64, u64),
+    (pays, amount, open): (usize, u64, usize),
+    scale: u64,
+) -> Option<(Vec<Spent<'a>>, u64, u64)> {
+    let sold = |coin: &Owned| coin.position == place && coin.note.swap().is_none();
+    let notes: Vec<&Coin> = notes.into_iter().filter(|(coin, _)| coin.note.lock.is_none() || sold(coin)).collect();
+    let (named, _) = notes.iter().find(|(coin, _)| coin.position == place && coin.note.thing.amount > 0)?;
+    let pool = notes.iter().filter(|(coin, _)| coin.pool == named.pool);
+    let (mut alike, mut plain): (Vec<&Coin>, Vec<&Coin>) = pool.partition(|(coin, _)| coin.note.thing.amount > 0);
+    alike.retain(|(coin, _)| coin.note.thing.asset == named.note.thing.asset);
+    alike.sort_by_key(|(coin, _)| (coin.position != place, Reverse(coin.note.thing.amount)));
+    plain.sort_by_key(|(coin, _)| Reverse(coin.note.value));
+    let (mut chosen, mut of_it, mut held) = (vec![], 0u64, 0u64);
+    let mut alike = alike.into_iter();
+    while of_it < passing {
+        let (coin, path) = alike.next()?;
+        of_it = of_it.saturating_add(coin.note.thing.amount);
+        held = held.checked_add(coin.note.value)?;
+        chosen.push((coin, *path));
+    }
+    let shares = if pays > 0 && of_it > passing { 2 } else { 1 };
+    let mut plain = plain.into_iter().filter(|(coin, _)| coin.note.value > 0);
+    let mut best = None;
+    // A note more can cost a larger shape's fee, more than it holds, so the most paid is kept, not the last.
+    while let Some(fee) = fee_at(chosen.len(), pays, open, scale) {
+        let paid = held.checked_sub(fee).map(|left| (left / shares).min(amount));
+        best = best.max(paid.map(|paid| (paid, Reverse(chosen.len()), fee)));
+        let Some((coin, path)) = plain.next().filter(|_| paid != Some(amount)) else { break };
+        held = held.checked_add(coin.note.value)?;
+        chosen.push((coin, *path));
+    }
+    let (paid, Reverse(count), fee) = best?;
+    chosen.truncate(count);
+    Some((chosen, fee, paid))
 }
 
 /// The transactions that pay `amount` to the same `pays` payments, with `open` public bytes each, at `scale`, each
@@ -260,8 +359,9 @@ pub fn parts<'a>(
             left.drain(..left.iter().take_while(|(coin, _)| coin.pool == pool).count().min(most)).collect();
         let fee = fee_at(these.len(), pays, open, scale)?;
         let held = these.iter().try_fold(0u64, |sum, (coin, _)| sum.checked_add(coin.note.value))?;
-        let paid = round(held.checked_sub(fee)?);
-        owed = owed.checked_sub(paid).filter(|_| paid > 0)?;
+        // Each part may be paid in the open, so each is what an output holds, the last too.
+        let paid = round(held.checked_sub(fee)?).min(owed.checked_sub(tx::LEAST)?);
+        owed = owed.checked_sub(paid).filter(|_| paid >= tx::LEAST)?;
         parts.push((these, fee, paid));
     }
 }
@@ -273,11 +373,22 @@ fn round(value: u64) -> u64 {
 }
 
 /// The notes of `notes` a payment may spend, the newest pool's first and the largest first in each: a locked note is
-/// spent on purpose.
+/// spent on purpose. Those that hold something beside their coins come after a pool's others and are of one thing,
+/// the first's: a transaction has room for one and returns it to the wallet. Left out, the coins of a note would be of
+/// no use whenever its payer put a token nobody asked for in it.
 fn plain<'a>(notes: impl IntoIterator<Item = &'a Coin>) -> Vec<Spent<'a>> {
     let plain = notes.into_iter().filter(|(coin, _)| coin.note.lock.is_none() && coin.note.value > 0);
     let mut plain: Vec<Spent> = plain.map(|(coin, path)| (coin, *path)).collect();
-    plain.sort_by_key(|(coin, _)| (Reverse(coin.pool), Reverse(coin.note.value)));
+    plain.sort_by_key(|(coin, _)| (Reverse(coin.pool), coin.note.thing.amount > 0, Reverse(coin.note.value)));
+    let one = plain.iter().find(|(coin, _)| coin.note.thing.amount > 0).map(|(coin, _)| coin.note.thing.asset);
+    let mut sum = 0u64;
+    plain.retain(|(coin, _)| {
+        let thing = &coin.note.thing;
+        // No more of it than one note can hold: it all comes back in one.
+        let more = sum.checked_add(thing.amount).filter(|_| thing.amount == 0 || Some(thing.asset) == one);
+        sum = more.unwrap_or(sum);
+        more.is_some()
+    });
     plain
 }
 

@@ -4,7 +4,7 @@
 use crate::{Owned, POINTER, RENEW, SAVE};
 use hash::{Digest, Tag, hash};
 use keys::{Address, Seed};
-use note::{Lock, LockHash, Note, Output};
+use note::{Lock, LockHash, Note, Output, Terms};
 use zeroize::Zeroizing;
 
 /// A saved note as its backup wallet knows it: all it needs to spend the note from the lock's height on.
@@ -56,7 +56,8 @@ pub(crate) fn saving(
     let own = keys::address(seed, index);
     let hash = note::locked_by(LockHash::Sha256, &secret(seed, &rhos[0]));
     let lock = Lock { hash, height: height.saturating_add(SAVE), refund: backup.owner, with: LockHash::Sha256 };
-    let saved = Note { value, rho: rhos[0], memo: [0; note::MEMO], lock: Some(lock.clone()) };
+    let saved =
+        Note { value, thing: note::Thing::NONE, rho: rhos[0], memo: [0; note::MEMO], lock: Some(Terms::Swap(lock)) };
     let sealed = note::send(&saved, &own, randomness);
     let opened = note::receive(&sealed, &keys::view(seed, index), &own.owner, &own.owner2);
     let (_, r) = opened.expect("sealed to this address");
@@ -66,12 +67,15 @@ pub(crate) fn saving(
 }
 
 /// A note of value 0 whose memo opens the locked note `locked`, of randomness `r` and owner tag `owner`, to the
-/// wallet its lock refunds: how that wallet's view finds a note it cannot open (`Viewer::saved`).
+/// wallet its lock refunds: how that wallet's view finds a note it cannot open (`Viewer::saved`). The rest of the
+/// memo carries the front of the locked note's own, which a trade's terms fit in.
 pub(crate) fn pointer(locked: &Note, r: &Digest, owner: &Digest) -> Note {
     let (value, lock) = (locked.value.to_le_bytes(), note::lock_bytes(locked.lock.as_ref()));
     let opening = Zeroizing::new([POINTER, &value, &locked.rho, &r[..], owner, &lock].concat());
-    let mut pointer = Note { value: 0, rho: [0; 64], memo: [0; note::MEMO], lock: None };
-    pointer.memo[..opening.len()].copy_from_slice(&opening);
+    let mut pointer = Note { value: 0, thing: note::Thing::NONE, rho: [0; 64], memo: [0; note::MEMO], lock: None };
+    let (front, back) = pointer.memo.split_at_mut(opening.len());
+    front.copy_from_slice(&opening);
+    back.copy_from_slice(&locked.memo[..back.len()]);
     pointer
 }
 
@@ -97,5 +101,5 @@ pub(crate) fn opens(saving: &Digest, rho: &Digest) -> Zeroizing<[u8; 32]> {
 /// `RENEW` blocks.
 #[must_use]
 pub fn stale(note: &Owned, height: u64) -> bool {
-    note.note.lock.as_ref().is_some_and(|lock| height.saturating_add(RENEW) >= lock.height)
+    note.note.swap().is_some_and(|lock| height.saturating_add(RENEW) >= lock.height)
 }

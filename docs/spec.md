@@ -58,10 +58,10 @@ user's own device. There is no delegated or third-party proving.
   288's time and difficulty with a half-life of 36 targets (three hours at 300 s), so that lead is dropped. Block
   288 itself is reckoned from the median of the last eleven times, so one time set ahead cannot anchor the chain
   low for good (alone, ten minutes ahead made it 29% easier). The ramp's first miners take its lead once:
-  about `4 * log2(hashes a target)` blocks early, 73 at a thousand hashes a second and 160 at Monero's rate, bounded
+  about `4 * log2(hashes a target)` blocks early, 73 at a thousand hashes a second and 153 at a thousand million, bounded
   and never again; whether the ramp's blocks pay less on the main network is open (the owner's).
   Anchored at the first block for good, a chain had to stay `36 * log2(hashes a target)` targets ahead, days at
-  Monero's rate. Either way the difficulty is the anchor's times two to the power of how far the parent is behind
+  a large rate. Either way the difficulty is the anchor's times two to the power of how far the parent is behind
   a block a target from the anchor, in half-lives, and halved again for every half-life a block's time is more than
   six targets after its parent's. It is a function of five numbers (the first block's time, block 288's time and
   difficulty, the parent's time and the block's own), worked from the anchor each time, so no rounding compounds:
@@ -70,8 +70,8 @@ user's own device. There is no delegated or third-party proving.
   difficulty is 0.57 to 1.62 of the miners' in 90% of simulated starts. After a day with no block the chain is back
   to its pace within the blocks the day lost and four half-lives' worth more (tested). The fall within a wait is
   undone by the next block, whose parent's time counts in full; a time set two targets ahead gains at most an
-  eighteenth of a halving, once. Why the fall (2026-12-11, `docs/difficulty.md`): merge mining lets a miner far
-  larger than the chain come and go at no cost, and no rule that sets a block's difficulty before it is mined can
+  eighteenth of a halving, once. Why the fall (2026-12-11, `docs/difficulty.md`): a miner far
+  larger than the chain can come and go, and no rule that sets a block's difficulty before it is mined can
   lower it while it is mined. Why three hours (2026-12-13, provisional; `chain` tests): a miner that comes in
   while the difficulty is below the steady one and leaves when it passes 1.1 or 1.3 of it gains, a hash, 12 to 20%
   over the miners always there at a one-hour half-life, 5 to 12% at two hours, 1 to 9.5% at three and up to 7% at
@@ -97,7 +97,7 @@ user's own device. There is no delegated or third-party proving.
 | Validity proofs | STARK (FRI) built only on SHAKE256 | no NIST ZK standard exists |
 | Node transport | ML-KEM-1024 + AES-256-GCM | FIPS 203 |
 | Release signing | ML-DSA-87 plus SLH-DSA dual signature | FIPS 204, 205 |
-| Proof of work | Monero's RandomX, SHAKE256-512 block ID | n/a |
+| Proof of work | RandomX with settings of its own, SHAKE256-512 block ID | n/a |
 
 - Why 512-bit digests: STARK soundness rests on collision resistance. NIST rates collisions on a 256-bit hash at
   category 2 and on a 384-bit hash at category 4, so only 512-bit outputs match category 5.
@@ -164,10 +164,12 @@ already needs the shared secret. Cost: one decapsulation per output per active a
 
 Public fields: version (2 B), anchor (64 B), `not_before` (8 B, see Swaps), reveal (32 B, see Swaps), pool (4 B, protocol 15,
 see "The pool schedule"), nullifiers (64 B each), output commitments (64 B each), second commitments (64 B each),
-output ciphertexts (2,273 B each: ML-KEM 1,568 + sealed note 705), moves (protocol 15: value 8 B, `inner` and
-`inner2` 64 B each, and an output as above), fee (8 B, public), transparent inputs and outputs (see Transparent pool), proof. The signature is a private witness
+output ciphertexts (2,344 B each: ML-KEM 1,568 + sealed note 776), seals (1,280 B with 4 or 16 outputs, see "Private
+contracts"), moves (protocol 15: value 8 B, `inner` and
+`inner2` 64 B each, and an output as above), fee (8 B, public), transparent inputs and outputs (see Transparent pool), what crosses of a token or an object (see
+"Tokens and objects in a note"), proof. The signature is a private witness
 and is never published. The transaction ID hashes every
-field but the proof, together with the network name, so a transaction is valid on one chain only. ML-DSA signs the
+field but the proof, together with the network's name and block 0's ID, so a transaction is valid on one chain only. ML-DSA signs the
 ID with the fixed context string "null0z-tx", so a spend key's signature can never be taken for anything else.
 
 The anchor must be a root of the transaction's pool's tree (protocol 15; before it, of the one tree, `Header.tree`):
@@ -177,26 +179,30 @@ last synced or how slow its computer proves.
 
 The STARK proves, for each input:
 
-1. The commitment is a leaf under the anchor (binary Merkle tree, depth 40: 2^40 leaves, room for thousands of
-   years of full blocks).
-2. The commitment opening is correct: `cm = hash(cm, value, rho, inner)`, `inner = hash(inner, owner tag, r, lock)`.
+1. The leaf `pair(leaf, cm, cm2)` is under the anchor (binary Merkle tree, depth 40: 2^40 leaves, room for thousands
+   of years of full blocks). A payment opens `cm` alone and takes `cm2` as the leaf holds it.
+2. The commitment opening is correct: `cm = hash(cm, value, amount, asset, rho, inner)`, `inner = hash(inner, owner tag,
+   r, lock)`, where `amount` and `asset` are what the note holds beside its coins ("Tokens and objects in a note").
 3. The owner tag is correct, and the `nk` of step 5 is the one under its `nk_cm`.
 4. A valid ML-DSA-87 signature over the transaction ID: one for the whole transaction, by the one key every
    input's owner tag is checked against (a wallet's inputs share its spend key). A check per input would cost
    about 315 Keccak permutations each (`docs/benchmarks.md`).
 5. `nf = pair(nf, nk, rho)` for a plain note, `pair(nf, r, rho)` for a locked one (see Swaps), and
-   `pair(dummy, nk, rho)` for a note of value 0.
+   `pair(dummy, nk, rho)` for a note that holds nothing, its value and its amount both 0.
 6. The lock, if any: either the owner spends and the lock's hash function (SHA-256 or Keccak-256) of `reveal` is
    the lock's hash, or the refund owner spends
-   (steps 3 and 4 against the refund owner tag) and `not_before` is at least the lock's height.
+   (steps 3 and 4 against the refund owner tag) and `not_before` is at least the lock's height. A sale's lock: the owner
+   spends, or the first output is the note the lock names ("Private sales"). A contract's: the contract's program allows
+   the transaction, or the person the note goes back to spends from the lock's height on ("Private contracts").
 
-A dummy input of value 0 skips the membership check, as in Zcash's Sapling, so wallets can pad to a standard shape.
+A dummy input, of value 0 and amount 0, skips the membership check, as in Zcash's Sapling, so wallets can pad to a
+standard shape.
 Nothing ties a dummy's `rho` to a transaction, so its nullifier has a tag of its own. Under the real tag, a swap
 party, who knows a locked note's `r` and `rho`, could publish that note's nullifier with a made-up note of no value
 and leave the real one unspendable. The whole statement is written out as code in `crates/spend` (`holds`), which
 the circuit is tested against.
-The circuit computes `cm` from the note's opening; it never takes `cm` as a free input, so the all-zero empty leaf
-can never be spent. Positions are range-checked below 2^40.
+The circuit computes `cm` from the note's opening and the leaf from `cm`; it takes neither as a free input, so the
+all-zero empty leaf can never be spent. Positions are range-checked below 2^40.
 
 And for the whole transaction:
 
@@ -204,9 +210,11 @@ And for the whole transaction:
 - Inputs + `t_in` = outputs + `t_out` + fee, checked as integers with explicit carries (no field wraparound).
   `t_in` and `t_out` are the public totals of the transparent inputs and outputs, zero in a fully shielded
   transaction.
+- The same sum over what the notes hold beside their coins, one thing in the whole transaction, with what enters and
+  leaves the pool of it ("Tokens and objects in a note").
 - Each output's `rho = hash(rho, first nullifier, output index)`, so nullifiers are unique.
 - Standard shapes only: 2 inputs and 2 outputs, 4 and 4, or 16 and 16 (provisional, set with benchmarks), padded
-  with dummy inputs and zero-value outputs, so the shape says little.
+  with dummy inputs and outputs that hold nothing, so the shape says little.
 - Standard fee steps by transaction size, so a 16-output transaction pays for the scanning it costs every wallet.
   The steps are a relay rule: 1,000 units for 2 outputs, 2,000 for 4, 8,000 for 16 (the owner's number, 2026-12-12). A proof is
   about 1 MB at every shape, so the steps follow the outputs, not the bytes. Wallets pay exactly the step, so the
@@ -219,6 +227,44 @@ before mainnet, ready to switch to, not left as a plan.
 
 Open decision: the proof field (ML-DSA needs arithmetic mod 8,380,417, Keccak suits binary fields). Benchmark
 Plonky3, Binius and Stwo; choose the fastest that meets the soundness target.
+
+### Tokens and objects in a note
+
+A note holds coins and an amount of at most one other thing, a token or an object (`docs/contracts.md`), so either may be
+held and paid as privately as coins are, in a transaction of the same size and shape as any other.
+
+- A note's fields are `value` (8 B, coins), `amount` (8 B) and `asset` (64 B). `asset` is a hash of the thing's form on the
+  wire without its amount, which starts with its kind: 32 bytes of `hash(asset, form)`, then 32 of `second(asset2,
+  form)`, so that a second form for one hash needs both functions broken. An object's amount is 1. A note of coins
+  alone has `amount` 0, and then `asset` is 0 (`note::Thing`).
+- `cm` and `cm2` both commit to the two fields beside `value`, not through `inner`, which a payer gives as it likes. The
+  sealed note carries them, and the randomness it is sealed with is drawn from them too.
+- The proof shows a second sum, over the amounts: those of the notes spent and what enters from the open are those of the
+  notes made and what leaves. One `asset` serves the whole transaction: every note with an amount above 0 is of it. A
+  note is a dummy only if its value and its amount are both 0.
+- Two amounts and an asset are public words of the proof (`tx::Crosses`), all 0 when nothing crosses, so a private
+  payment of a token shows nothing of it. The transaction alone says what they are: an entry of `carried` at the place
+  after its last transparent output stands for the pool, with the thing's whole form and the amount that enters;
+  without such an entry, what the transparent outputs of a shielded transaction carry leaves the pool. Never both
+  ways in one transaction, and one thing only.
+- A transaction with a shielded part makes and destroys nothing: what the transparent coins it spends carry is what its
+  entries say. It calls no contract, spends no contract's coin and posts no bond when something crosses. A thing with a mark
+  (`PUBLIC_ONLY`, `FREEZABLE`) never enters.
+- The state keeps how much of each thing each pool holds (`State::inside`), and its form for as long as that is not 0
+  (`State::form`). An output's deposit does not stay with it, so the least fee of a transaction that takes a thing into a
+  pool is the thing's deposit, where that is more (`Tx::floor`, a rule of relaying): the coin that carried it pays its
+  way in. What leaves a pool in a block, over all its transactions, must have been in it before the block, whatever a
+  proof says; what enters in the same block makes no room for it, so the transactions of a block are checked in any
+  order. A miner's template keeps the same count. A token's supply does not change when some of it crosses.
+- Who is paid a thing learns its hash. `GetAsset` asks a node for the form, which every node has in its state; a wallet
+  asks it by three relays, as it reads the chain, once for each thing, and of no node in the open but its own computer's.
+- Nothing becomes a public word of the proof that the transaction's ID does not fix, with what its transparent inputs
+  bring: those inputs are named in it, and what each holds and carries is fixed by its name. So a proof once found good
+  for an ID stays so.
+- A wallet's payment of coins spends a note that holds something beside its coins only when the others are too little, and
+  those of one thing alone; what they hold returns to the wallet.
+- A move of a note to a newer pool carries coins alone (`tx::Minted`), so a release that seals a pool must first give moves
+  the two fields.
 
 ## Proof versions
 
@@ -264,13 +310,13 @@ What is not, in order of what a break would cost:
 
        owner2 = H2(owner2, ML-DSA key, SLH-DSA key, H2(nk), index, H2(s), H2(move key))   beside the owner tag
        inner2 = H2(inner2, owner2, r, lock)                                 given by the payer, as `inner` is
-       cm2    = H2(cm2, value, rho, inner2)                                 in every output, beside `cm`
+       cm2    = H2(cm2, value, amount, asset, rho, inner2)                  in every output, beside `cm`
 
    The first name in each is its tag (`hash::Second`), not a value of the first chain: no value under SHAKE goes
    into the second chain, so it stands if SHAKE falls.
 
-   The spend circuit computes `cm2` from the same `value` and `rho` as `cm`, so no value exists under one
-   hash that does not under the other. The receiver's wallet checks `inner2` against its own `owner2` when it
+   The spend circuit computes `cm2` from the same `value`, `amount`, `asset` and `rho` as `cm`, so no value exists
+   under one hash that does not under the other. The receiver's wallet checks `inner2` against its own `owner2` when it
    reads the note, as it checks `inner`. Nothing reads `cm2` today. If SHAKE falls, a proof version built on
    H2 builds its tree from the `cm2` already on chain and opens only the H2 chain: owner, value and the
    enroll secret are all bound there without SHAKE. The nullifier stays as it is: what stops a double spend
@@ -279,14 +325,16 @@ What is not, in order of what a break would cost:
    H2 is BLAKE2b-512 (RFC 7693) since protocol 14, SHA-512 before: 512 bits out as the coin's own digests are,
    of another family (ARX, not a sponge), already under `argon2` (`blake2`). BLAKE3 is fewer products but its
    256-bit strength is under the coin's level.
-   Cost, measured in the binary prover: `cm2` is the name's block, whose state is a constant, then 136 bytes in
-   two blocks: 61,018 products an output under BLAKE2b (`flock/src/gadgets/blake2b.rs` and `shadow.rs`, checked
-   against RFC 7693's vector and `blake2`), 111,801 under SHA-512. A signed payment of two notes is 75,351,984
-   products (75,229,948 without the second commitment) and stays 2^27 bits; a move is 2,953,064 and stays
-   2^23. On chain 64 bytes an output; 64 bytes an address.
-   Open: a move makes its output itself, but `inner2` it must be given, since the tree's leaf is `cm` alone
-   and nothing in a spend can read the old note's `cm2`. A wrong one harms only the note's own holder, and
-   only after a break. Binding it would need the leaf to be of both commitments, one permutation more an input.
+   Cost, measured in the binary prover: `cm2` is the name's block, whose state is a constant, then 208 bytes in
+   two blocks: 67,714 products an output under BLAKE2b (`flock/src/gadgets/blake2b.rs` and `shadow.rs`, checked
+   against RFC 7693's vector and `blake2`). A signed payment of two notes is 75,784,595
+   products, 135,428 of them the two second commitments, in 2^27 bits; a move is 3,432,543 in 2^23. On chain
+   64 bytes an output; 64 bytes an address.
+   A move makes its output itself, both commitments of it. The tree's leaf is of `cm` and `cm2` together, so a move
+   opens the old note's `cm2`, takes `owner2` from it and works out the new `inner2`: whoever makes the move, which may
+   be a computer beside the hardware wallet that holds the spend key, cannot leave a note its owner could not spend
+   after a switch to H2. It costs one permutation more an input (38,400 products), and in a move the two
+   `inner2` and the old `cm2` under BLAKE2b.
    Limits, said plainly: (a) it must be in at genesis, since a note made without `cm2` has no H2 chain;
    (b) between a break of SHAKE and the switch, proofs can be forged, and forged notes would carry good
    `cm2`; the weekly pool close and the turnstile bound that to the pool and show it, they do not undo it;
@@ -448,7 +496,10 @@ Added 2026-12-07 by the owner's decision: with privacy forced on every transacti
 coin. The model is Zcash's: two pools, coins move between them in the open.
 
 - A transparent output is a value (8 B) and a transparent address (48 B, since protocol 10; 128 B before). Unspent ones are a public set, as in
-  Bitcoin; the set's total is the transparent pool's balance, exact and checkable by anyone.
+  Bitcoin; the set's total is the transparent pool's balance, exact and checkable by anyone. One holds 1,000 units at
+  least (`tx::LEAST`, 0.00001 coin): every node keeps each until it is spent, and that is the least fee, so one worth
+  less could not pay for its own spending. A transaction with less in one is not a transaction: no node reads it. A
+  block's miner makes none smaller either. In a wallet a rest smaller than that is fee.
 - Transparent address `t_addr = hash(t_addr, hash of an ML-DSA-87 public key, other)` with
   `other = hash(t_other, hash of an SLH-DSA public key, enroll_cm)`, each address with an enroll secret of its own.
   Since 2026-12-10 that is the address's first half. Its second half is the same under the second hash (BLAKE2b-512 since protocol 14),
@@ -471,10 +522,13 @@ coin. The model is Zcash's: two pools, coins move between them in the open.
   through a hub waits in (`channels.md`, "Through a hub"). An input that spends from one is 88 bytes longer.
 - A transparent input names the output it spends (transaction ID 64 B, index 4 B) and carries the ML-DSA-87 public
   key (2,592 B), what the address holds beside it (48 B) and a signature over the transaction ID (4,627 B),
-  context string "null0z-transparent": 7,336 bytes.
+  context string "null0z-transparent": 7,336 bytes. A block holds 12,000,000 bytes of transparent inputs and
+  outputs, three fifths of its 20 MB, about 1,611 payments of one coin (from the reset after protocol 18; 4,000,000
+  before). The kind byte comes before the key, and an input that shows no key and no signature, the coin of a
+  contract, is the output it spends and its kind alone: 69 bytes.
 - A spend of an ordinary transparent address is signed under ML-DSA-87 alone. It shows `other`, the hash that holds
-  the address's SLH-DSA key and its enroll secret, and neither of them. A one-input, two-output payment is 7,572
-  bytes, so a block's 4 MB of transparent room holds 537 of them.
+  the address's SLH-DSA key and its enroll secret, and neither of them. A one-input, two-output payment is 7,577
+  bytes, 7,448 of them transparent, so a block's 12 MB of transparent room holds about 1,611 of them (537 in the 4 MB before).
 - From `tx::BOTH_FROM`, a height a release names if ML-DSA is in doubt, such a spend carries both signatures: the
   input shows the SLH-DSA key (64 B), the enroll secret's two commitments (128 B), which with the key open `other`,
   and the SLH-DSA-SHAKE-256s signature over the transaction ID (29,792 B): 29,984 bytes more a key
@@ -510,10 +564,10 @@ Rules that keep the shielded pool the main one (where this differs from Zcash):
 
 - Coinbase is shielded only. Every coin is born hidden and reaches a transparent address only by a deliberate
   unshielding. (Zcash began the other way round: coinbase had to be transparent.)
-- At most 4,000,000 bytes of a block (a fifth, out of the 20 MB, not added to it; the owner's decision
-  2026-12-13, a tenth before) may be transparent inputs and outputs: 527 one-input transparent payments a block
-  since protocol 18 (7,577 bytes each, one signature; 106 at 37,561 bytes with both signatures from protocol 14),
-  enough for exchange deposits and withdrawals, too little to become the everyday rail. The other nine tenths can only be filled by shielded transactions.
+- At most 12,000,000 bytes of a block (three fifths of its 20 MB, not added to it; a fifth before the reset after
+  protocol 18) may be transparent inputs and outputs: 1,611 one-input transparent payments (7,577 bytes each, one
+  signature; 320 with both). The rest can only be filled by shielded transactions, whose proofs have 40 MB of
+  their own beside the block.
 - No discount for giving up privacy: a transaction with a transparent input or output pays at least the fee of
   the smallest shielded shape, whatever its size (relay rule, with the fee steps).
 - One shielded pool from genesis, entered and left only through these public crossings, with standard shapes
@@ -567,6 +621,18 @@ Wallet rules, to keep the default private:
     look for pieces that add up to it; and with few wallets crossing there is little to hide among.
 - An address is used once; wallets derive a new one per request.
 
+### Full contracts
+
+A program that somebody puts on the chain, with a store, coins, tokens and objects of its own (`full-contracts.md`). A
+transaction with public coins calls one from `tx::FULL_FROM` on: it names what the call reads and writes and the most steps it
+takes, gives coins and what they carry, and says the least that must come back, and what the program pays out are further
+outputs of the transaction. A no undoes all of it and gives back what was given. The block says what its calls came to, and
+every node does them again.
+
+The time a program is told is the median of the last eleven blocks' times, and not the last block's own,
+which may lie before that of the one under it. A block has to be later than that median ("Consensus"), so what a program is told
+never goes back. Today it runs five or six blocks behind.
+
 ### Transparent addresses (protocol 10, 2026-12-12)
 
 The owner asked for a transparent address short enough for an exchange's form, as a hash of the key with the
@@ -619,12 +685,11 @@ wrapped coins, which needs no further change to the rules (no vault or bridge is
   `tx::MULTI_MOST` (16) members, no two alike. Only ML-DSA-87 and SLH-DSA: no elliptic curve.
 - *The ID* names the input's address, not who signs: members sign one after another, in any order and on
   separate machines, and one signature serves every coin of the address the transaction spends.
-- *Cost.* An input is 7,419 bytes, 128 more for each member and 7,348 more for each signer after the first,
-  and each signer's SLH-DSA leave, 29,984 bytes, once a transaction: a one-coin spend of
-  2 of 3 is 75,119 bytes, 5 of 9 is 187,883, 16 of 16 is 599,431. Checking is `k` ML-DSA-87 and `k` SLH-DSA
-  verifications. A block's transparent room (4 MB) holds 21 one-coin spends of 5 of 9. It pays the fee floor of its size.
-- *Activation:* from `tx::MULTI_FROM`, block 1,000 on the public test network and from the first block
-  elsewhere. A coin may be paid to such an address before; it can be spent from then on.
+- *Cost.* An input is 7,339 bytes, 48 more for each member and 7,268 more for each signer after the first,
+  and each signer's SLH-DSA leave, 29,984 bytes, once a transaction: the transparent bytes of a one-coin spend of
+  2 of 3 to two outputs are 74,831, of 5 of 9 186,875, of 16 of 16 596,983. Checking is `k` ML-DSA-87 and `k`
+  SLH-DSA verifications. A block's transparent room (12 MB) holds 64 one-coin spends of 5 of 9. It pays the fee
+  floor of its size.
 - *Wallet:* `multi-address` makes the address from the members' public addresses, `multi-spend` writes the
   spend of its coins (no words), `multi-sign` shows what the spend pays and, given the code it shows, adds one member's signature (a
   member signs only a spend it has seen), `multi-send` sends it.
@@ -675,7 +740,13 @@ disclosure, and so is change, which `rho` shows to be an output of the wallet's 
 - `Header.txs` commits to the wire bytes of the coinbase and every transaction, each proof as its hash (tag
   `light`). A block with a corrupted proof has a different ID from the honest one and cannot get the honest block
   refused, and a block is still its header's without its proofs: each proof's hash stands where the proof was.
-  A proof is never 64 bytes, so a hash is never taken for one.
+  A proof is never 64 bytes, so a hash is never taken for one. From the reset after protocol 18 each transparent
+  input's keys and signatures are taken in as their hash too (tag `signed`, over the input's whole wire bytes),
+  beside the address that signs (`TInput::signer`): the unsigned form, which a wallet reads (`GetBody`, answered
+  with `Body`). A payment of one coin is 422 bytes there and 7,577 whole. A block whose signatures were changed on
+  the way is not its header's, as with a proof, and a node refuses it as a bad copy, not as a bad block. The
+  transaction's ID names each input's signer, the address, in place of its key and `other`, so a wallet computes
+  IDs from the unsigned form; the address is their hash, so the ID binds the key as the coin does.
 - A waiting transaction is told of by its ID (`Have`) and sent only to a peer that asks (`GetTx`), so its proof
   comes to a node once, not once from each peer that holds it. A node asks one peer; if nothing comes it asks
   the next peer that tells of it after 60 seconds, and a block that holds it is fetched whole.
@@ -693,11 +764,12 @@ disclosure, and so is change, which `rho` shows to be an output of the wallet's 
   waited. The cost is traffic and a pruning node's disk: a full block is 121 MB, 0.4 MB a second to each
   node, and one to two days of full blocks' proofs are 35 to 70 GB. Until this day the one limit of 20 MB
   counted the proofs, a block held 49 payments, and hundreds needed a merge inside the block's time, which
-  takes 16 computers. The merge stays for what it is good at:
+  takes 16 computers. The merge stays for what it is good at, once blocks may carry one:
   an archive node replacing old proofs at leisure, and a miner that has one may still carry it.
 - A block must verify (every proof in it) in a small fraction of the 300 seconds, or slow verification raises the
   orphan rate and favours large miners. Block size is lowered if measured verification time requires it.
-- A block may carry one merge in place of its shielded transactions' proofs (provisional, `docs/block.md`):
+- A block that carries a merge is refused while `state::MERGES` is off, and each payment carries its own proof. Once it
+  is on, a block may carry one merge in place of its shielded transactions' proofs (provisional, `docs/block.md`):
   a proof that each of them has a proof. `Header.txs` commits to it as it does to a proof, by its hash, and
   each merged transaction carries 64 bytes where its proof was. A node checks the merge once, after every
   cheaper rule, from the transactions alone. A merge covers the block's payments of each
@@ -706,7 +778,7 @@ disclosure, and so is change, which `rho` shows to be an output of the wallet's 
   merge adds a recursion circuit to audit (threat 1), and making it takes far longer than checking it, so a
   miner merges only if asked to (`--merge`), a few payments a block, and never holds a payment back for it.
 - Nodes check nullifiers against the spent set and append commitments.
-- A block on the wire: the header's fields in order (226 B), then the merge (empty if none), the coinbase and
+- A block on the wire: the header's fields in order (354 B), then the merge (empty if none), the coinbase and
   each transaction, each after its length as a `u32`. A node keeps blocks in numbered files that only grow, each block after its RandomX hash.
 - A node prunes by default. A block it has verified is needed again only to undo a reorganization or to serve a
   peer, so a node keeps the last 2,016 blocks (about a week) and,
@@ -727,6 +799,36 @@ disclosure, and so is change, which `rho` shows to be an output of the wallet's 
   The signature check is not in the circuit yet and will add to the proving time more than to the size.
 - The nullifier set grows at most ~5.6 GB per year and is never pruned.
 - Validating nodes keep the tree frontier, nullifier set and headers. Archive nodes keep ciphertexts for scanning.
+
+### The state in every block
+
+A header names the hash of the state its block is built on, the one the block before it left (`state::State::root`;
+block 0 names the empty state's). So whoever has checked the headers can check anything a node says of the chain's
+state without having read the chain: a wallet its trees and the relays, that a coin is unspent, what a contract holds,
+or that a block of long ago is of this chain. It is the state before the block and not after it: nothing in it then
+depends on the block's own ID, and a miner reckons it once for each new last block.
+
+    state = hash(state, wallet part, node part, root of the nullifiers, root of the entries)
+
+- **Wallet part** (tag `state_wallet`), what a wallet needs to pay and be paid: each pool's tree as its frontier; the
+  root of a tree of every block's ID, each at its height; of each block whose rewards still mature its height and
+  leaves; the leaves of the bonds the last block returned; the root of the relays' bonds.
+- **Node part** (`state_node`): each pool's balance, the window of the limit on leaving, the frontier of the blocks'
+  tree, the roots the last 200 blocks left, the maturing rewards and the last returns whole, the relays' pool, the bond
+  in force and the relays' checks.
+- **Nullifiers:** all that were spent, of every pool.
+- **Entries:** each coin in the open with what it carries, each token's supply, what each pool holds beside coins, each full
+  contract, each place in a contract's store, each wrong proved against a relay. An entry stands at
+  `hash(entry, kind, name)`, and what stands there is `hash(content, bytes)`.
+
+Heights, times and difficulties are not in it, for the headers give them, nor the contracts' programs, which each
+contract names by its hash.
+
+**A set's root** (`tree::Set`) is the same whatever order its entries came in. A set of at most 16 entries is one hash of
+their places and contents, in the order of the places, under a tag of that set (`set_spent`, `set_entries`, `set_bonds`). A
+larger one is `pair(fork, left, right)`: the entries whose place has a 0 as its next bit, and those with a 1. A change costs
+the group it falls in and one hash for each level above. The group and the halves beside its path show what stands at a place,
+or that nothing does; whoever checks takes the sides of the path from the bits of the place asked about, never from the answer.
 
 ## Swaps (hash lock and time lock)
 
@@ -795,23 +897,157 @@ The wallet (2026-12-12, provisional; `crates/wallet/src/swap.rs`):
   must be 32 bytes on both sides (`OP_SIZE 32`), as a `reveal` is, so a secret that opens one side opens the
   other. Signing on the other chain is that chain's wallet's work: no elliptic-curve code is in Null0z.
 
+## Private sales
+
+A note is sold in one transaction that pays the seller and takes the note, with the seller away: both happen or neither.
+On the chain it is a payment of its shape and nothing more.
+
+- A note for sale carries a lock of a third kind: the hash of the note it is sold for, `hash(sale, value, amount, asset,
+  inner, inner2)`, where a swap's lock has its refund owner, the byte 2 for its kind, and zeros elsewhere
+  (`note::Terms`). What it names is all of that note but its `rho`, which the buyer's transaction makes. A lock of this
+  kind with anything but zeros there opens for nobody, and one that names zeros for its owner alone.
+- Two may spend it: its owner as if it had no lock, or anyone whose transaction makes the note it names as its first
+  output. The proof shows that one of the two holds and not which. It works the hash out from the first output in every
+  payment, so that whether anything was sold in one stays hidden. A move of a note to a newer pool works none out:
+  nobody pays in it, and its owner alone moves a note that is for sale.
+- The seller chooses `inner` and `inner2`, of an owner tag and an `r` that the buyer never learns, so the note the buyer
+  makes is the seller's alone. Nothing the buyer seals to that output matters: the seller works the note out from the
+  transaction's first nullifier, and the lock binds what else the note holds, so none can be slipped into it.
+- Its nullifier comes from its `r`, as every locked note's does, so a sale and the seller's taking it back have the same
+  one, and only the first of them is mined.
+- `inner` and `inner2` are made anew for each sale. Two sales for one note would be two notes for the seller all the same,
+  since `rho` differs, but a buyer of both in one transaction would pay once.
+
+The wallet (`crates/wallet/src/sale.rs`, provisional):
+
+- The seller pays the note to an owner tag of its own address at an index drawn for the sale from the words and the
+  note's `rho`, sealed to address 0's key, with the price in the memo; the note it is sold for takes its `r` from the same
+  two. So the words alone find what is for sale, at which price, and what was paid for it, and an offer shows no address
+  of the wallet's and nothing its other offers show.
+- The offer is text: the note's opening, the price, `inner` and `inner2`, what is sold in full, and the first 8 siblings of
+  the note's leaf. Whoever has it can buy, and can tell from the nullifier when the note is gone, but not to whom.
+- A wallet keeps the roots of each tree's full branches of 256 leaves and the leaves of the last (`tree::Branches`): 64
+  bytes for each 256 notes. No later note changes the first 8 siblings of a leaf in a full branch, so the buyer's wallet
+  makes the rest of the path itself, under its own newest root, and asks no node about the note. An offer written after
+  its branch is full is good for as long as the note is for sale; one written before is good until it fills.
+- The buyer's wallet checks that its view of the chain holds the note at that place with what the offer says. A note that
+  was sold since is refused by the nodes, and the buyer's coins stay its own.
+
+## Private contracts
+
+A note may belong to a rule and not to a person. Whoever has the contract's key can take such a note, if the
+transaction does what the rule asks; the proof shows that it does. Nobody else learns that a contract was called, which
+one, what it holds or what its rule says: the call is a payment of 4 or of 16 notes like any other.
+
+**A contract** is a program and a key of 32 bytes. Those who take part have both. Each of its notes also carries a state,
+sixteen words of 64 bits.
+
+- The note's owner tag is `hash(rule_owner, hash(rule, program), hash(rule_state, state), key)`, and its second owner tag
+  is BLAKE2b under the name `rule2` over the same three.
+- Its lock is of a fourth kind: where a swap's lock has its hash, 32 bytes that the way back's seal is under; the height it
+  comes back at; the owner tag of the person it comes back to; and the byte 3.
+- Taken by its rule it counts as holding something whatever it holds, so it is under the anchor, and its nullifier is
+  `pair(nf, r, rho)`. Its person takes it back as any locked note, with the same nullifier; one that holds nothing is
+  then a dummy like any other.
+
+**A call,** in a payment of 4 or 16 notes, has its places:
+
+| Place | In | Out |
+|---|---|---|
+| First and second | The contract's notes | What the contract goes on in |
+| Third | The caller's own note | Seen by the program |
+| Fourth | | Seen by the program |
+
+- One transaction calls one contract. Each of its two places has a state of its own and may be empty.
+- Of each of the first two outputs the caller says whether it is the contract's. If so, the proof works out its owner tags
+  from the same program and key and the state after, and with them `inner`, `inner2` and the seals below. Its lock is that
+  of the note taken at the same place, or else of the one taken at the other; only where none is taken does the caller
+  choose it. So a call cannot change to whom a contract's notes go back, or when. Where both places take a note and one
+  goes on, that one has its own place's: what the other held is then with its rule.
+- With no note taken the program is not asked: whoever pays in says the state. Nor does a program that is told nothing
+  goes on learn whether the caller pays into the contract anew: a rule whose notes are to stay says `goes_on`.
+- So a contract's note does not show how it came to its state: its payer may have said it, and whoever may end a note can
+  pay in one that looks like what a call left. A wallet shows which were paid in, as far as that is sure, and of each from
+  which height it goes back and whether to this wallet.
+- The proof does the same work in every payment of 4 and of 16, called or not.
+
+**The program** is 4,096 orders of 8 bytes on sixteen numbers of 64 bits, which begin as zeros. It says yes if the first
+number is 1 at the end. An order's bits, from the lowest:
+
+| Bits | What they say |
+|---|---|
+| 0 to 2 | What is done: 0 and, 1 exclusive or, 2 sum, 3 difference, 4 shift up, 5 shift down, 6 compare (1 if the first is less, 2 if they are equal, else 0), 7 the second alone |
+| 3 to 6 | The first number |
+| 7 to 10 | The second |
+| 11 to 14 | Where the result goes |
+| 15 | The second is bits 16 to 63 of the order instead |
+| 16 | The second is the word at hand instead, if bit 15 is 0 |
+
+The word at hand for order `i` is word `i mod 256` of the list:
+
+| Words | What they hold |
+|---|---|
+| 0 to 15, 16 to 31 | The state before and after at the first place |
+| 32 to 47, 48 to 63 | The same at the second place |
+| 64 to 76, 77 to 89 | For each place: whether a note was taken, its value and amount, whether it goes on, the height it comes back at, the owner tag it comes back to |
+| 90 to 129 | For each of the first four outputs: value, amount, `inner` |
+| 130 to 137 | The asset, or zeros if no amount is in, out or crossing |
+| 138 to 145 | The caller's owner tag, or zeros if the third note holds nothing, has a lock or is not its spender's own |
+| 146 | `not_before` |
+| 147 to 162 | Sixteen words the caller gives |
+| 163 to 170 | `hash(rule_told, those words)` |
+| 171 to 255 | Zeros |
+
+A state is zeros where there is no note.
+
+**The seals.** Whoever takes part must learn what a contract goes on in, and no address belongs to it. A transaction of 4 or
+16 notes carries 1,280 bytes for the first two outputs, 640 for each, random where nothing goes on:
+
+- 384 bytes under the contract's key: the state, value, amount, asset, `r` and the lock;
+- 256 bytes under the lock's 32 bytes: the owner tag, value, amount, asset, `r` and the height, then zeros.
+
+Each 64 bytes are the plain ones xored with `hash(tag, key, cm, i)`, the tag `rule_key` and `i` from 0 to 5 for the
+first, `rule_back` and 6 to 9 for the second. They have no tag of their own: the proof shows that they hold what the note
+holds, and whoever opens them works out `cm` from them.
+
+**The way back.** From the lock's height on, the person it names spends the note as a swap's refund, in a payment of any
+shape. Until then only the rule moves it. Its 32 bytes and its owner tag come from that person's words and the note's `rho`,
+so the words alone find the note on the chain, whether the contract is known or not. A contract's note stays in the pool
+it was made in, and a wallet pays into none that would come back only after its pool is sealed.
+
+**A rule as text** (`crates/rule/src/text.rs`) is what a person reads, and the program is made from it, so a wallet shows the
+text and not a description of the program. A line names words of the state (`state`) or of what the caller tells (`told`),
+or gives a condition (`need`); all conditions must hold. `crates/rule/rules` has three: a sum held between two and a judge,
+money put aside for another, and a thing paid for in parts. A person is named in a state by the hash of a secret, which a
+call shows to the proof alone.
+
+A contract crosses between those who take part as text: how programs are made of texts (version 1), its key, the height it
+began at and its rule. A wallet makes the program itself, and finds the contract's notes by an owner made of that program:
+a text shown beside notes it does not rule finds none of them.
+
+**Payments of the shape of a call.** A call has at least 4 notes in and out, and most payments need 2. So a wallet makes
+one private payment in four, of those that 2 would do for, one of 4, and fills it with notes of value 0 (`Ledger::room`,
+provisional). Which ones is drawn under `nk` from the first note a payment spends, so one made again has the same shape,
+and nobody else can tell a payment of 4 that needed it from one that did not.
+
 ## Capacity
 
 Each proof costs about the same whether its transaction pays one person or fifteen, so capacity is counted in
 payments, not transactions.
 
 - Transparent and shielded room are apart. Shielded: the proofs' own 40 MB beside the block, unchanged by the
-  signatures. Transparent: 4 MB a block since protocol 14 (`tx::TRANSPARENT`, the owner's decision 2026-12-13;
-  2 MB before), out of the block's 20 MB without proofs; shielded transactions without their proofs are a few
-  kilobytes each, so the 16 MB left for them is not what bounds them. Where a key's SLH-DSA leave
-  (29,984 bytes) is asked for, it is carried once a transaction, by the first input the key signs:
+  signatures. Transparent: 12 MB a block (`tx::TRANSPARENT`; 4 MB before the reset after protocol 18), counted
+  in the bytes of its transparent inputs and outputs, out of the block's 20 MB without proofs; shielded
+  transactions without their proofs are a few kilobytes each, so the 8 MB left for them is not what bounds
+  them. Where a key's SLH-DSA leave (29,984 bytes) is asked for, it is carried once a transaction, by the
+  first input the key signs:
 
-  | Transaction | Bytes | In a block (4 MB) |
+  | Transaction | Bytes | In a block (12 MB) |
   |---|---|---|
-  | Payment, 1 input, 2 outputs | 7,577 | 527 |
-  | Payment, 4 inputs, 2 outputs | 29,585 | 135 |
-  | Payment, 1 input, 2 outputs, with both signatures | 37,561 | 106 |
-  | Claim or refund of a locked output, 1 output | 7,604 | 535 |
+  | Payment, 1 input, 2 outputs | 7,577 | 1,611 |
+  | Payment, 4 inputs, 2 outputs | 29,585 | 407 |
+  | Payment, 1 input, 2 outputs, with both signatures | 37,561 | 320 |
+  | Claim or refund of a locked output, 1 output | 7,609 | 1,604 |
 
 - Wallets batch: an exchange, pool or merchant paying many people uses one 16-output transaction. At 4.4 to 6.1 MB
   a proof and 20 MB blocks, a day's 288 blocks hold about 1,150 two-output transactions, or about 860 of sixteen
@@ -1090,63 +1326,18 @@ point). Provisional. What can be traced depends on where the fault was:
 
 ## Consensus
 
-- Monero's RandomX, unchanged, with merge mining. Any CPU miner can point at a CPU proof of work whatever its
-  hash, so a changed RandomX would not keep Monero's miners away; it would only keep their help away. Merge
-  mining brings honest hashrate from launch. The risk that stays: a large Monero pool can attack at little cost.
-  Exchanges and users are given confirmation counts that reflect the merged hashrate actually seen.
-- The block ID is SHAKE256-512(header). RandomX is only the work function: it hashes the header's wire bytes.
-- RandomX's key follows Monero's schedule (the owner's decision, 2026-12-07). It changes every 2,048 blocks, to the
+- RandomX with settings no other chain uses (`docs/randomx.md`), and no merge mining (the owner's decision, 2026-12-23,
+  in place of exact RandomX merge-mined with Monero). Every block's work is RandomX over its own header's blob. Hash
+  rate that is switched or sold by an algorithm's name does not work here; ordinary processors rented by the hour do,
+  and no setting changes that. Exchanges and users are given confirmation counts that reflect the hash rate seen.
+- The block ID is SHAKE256-512(header). RandomX is only the work function: it hashes the header's work blob. The ID has
+  no network's name: it covers block 0, which differs by network. Whatever signs or shows an ID outside its chain hashes
+  the network's name beside it.
+- RandomX's key follows Monero's schedule (the owner's decision, 2026-12-07): it changes every 2,048 blocks, to the
   ID of a block 64 back, so miners can prepare for it: the block at height `h` is mined under the ID of its chain's
   block at `h - 65` rounded down to a multiple of 2,048, and under block 0's for heights up to 2,112. An ID is 64
   bytes and a key at most 60, so the key is the ID's first 32 bytes. The first block has none before it: its key
   is 32 zero bytes. The key is a block of the chain the block is on, so a fork is checked under its own.
-- Merge mining with Monero (on since 2026-12-11, from the first block; `crates/chain/src/monero.rs`). A header's
-  `aux` is empty, and the block's work is RandomX over the header's work blob under the chain's key, or it holds a
-  Monero block that commits to the header, and the block's work is that Monero block's: RandomX under the key the Monero
-  block was mined with, over Monero's hashing blob (its header, the root of its transactions, their number),
-  judged against the header's difficulty by the same rule. Either kind may follow the other; the difficulty
-  adjusts over both alike. What `aux` holds: the RandomX key (32 bytes), the Monero header (major and minor
-  version and time as varints, the previous block's ID, the 4-byte nonce) after its length in 2 bytes, the number
-  of transactions (8 bytes), the coinbase after its length in 4 bytes, then two branches, each a count in one byte
-  and that many 32-byte hashes: from the coinbase's hash to the transaction root, and from this chain's
-  commitment to the root in the coinbase's merge-mining tag. Decoding is strict: what does not encode back to the
-  same bytes is no `aux`.
-  - The commitment is the first 32 bytes of `TupleHash(merged, "block", ID)`: the ID leaves `aux` out, so the
-    Monero block can commit to it.
-  - The coinbase is a version 2 transaction: one input that makes coins, at most 4,096 outputs to keys (with or
-    without a view tag), an extra field, and RingCT type none. Its hash is Monero's: Keccak-256 of the prefix's
-    hash, the hash of the one byte of RingCT type, and 32 zero bytes. Its extra field holds only fields Monero
-    knows (padding to the end, public keys, a nonce, the tag) and exactly one merge-mining tag, whose parameters
-    and root are laid out as `P2Pool` lays out several chains under one tag: three bits for the width of the
-    number of chains, the number less one, then a 32-bit nonce. This chain's place among `n` chains is the first
-    four bytes, little-endian, of `SHA-256(chain_id, nonce in 4 bytes, "m")` modulo `n`, and `chain_id` is the
-    first 32 bytes of `TupleHash(merged, "chain", network name)`. Both trees are Monero's `tree_hash` over
-    Keccak-256, which pairs the last leaves first when the count is not a power of two; a branch must have exactly
-    as many hashes as the tree has levels at that place.
-  - Not checked, on purpose: that the Monero block is valid on Monero, and which key it was mined under (the ID of
-    a Monero block, which this chain does not see). Neither loosens the binding: the work is RandomX over bytes
-    that commit to this block, so it was done after the commitment was known, and one Monero block commits to at
-    most one block of this chain (one tag, one place). Nor is one Monero block's work counted twice on one
-    chain, since each header has its own ID.
-  - The cost: a header under a key the node has no machine for makes it build one (0.31 s measured, light mode) before
-    it can judge the work; a peer whose header falls short is dropped. Nothing a merged block says of Monero is
-    taken on trust (protocol 15; before it the chain kept the Monero height of its last merged block
-    and a key per Monero epoch, so one block naming a height far on, or the next epoch under a key of its own,
-    shut honest merged blocks out): a new key always fits, and a key serves from its first merged block for
-    two of Monero's epochs at Monero's pace, 491,520 s of this chain's time (`chain::monero::Seen`, `LIFE`,
-    provisional), so Monero's own key fits for as long as Monero uses it and no key lasts long enough for a
-    dataset built into hardware to pay. The chain keeps the two keys used last and when each was first used; a
-    key pushed out comes back as new. A header under a new key costs the node one machine (0.31 s) and, if its
-    work falls short, its sender the link, as it always could near an epoch's end.
-  - On the wire a header's `aux` length is 2 bytes below 65,535 and, from there, 65,535 followed by the length in
-    4 bytes, so headers from before keep their bytes; at most 1 MiB, since a `P2Pool` coinbase pays each miner of
-    its window, about 40 bytes each. A `Headers` message carries at most 32 MiB; one that might have been cut by
-    size is followed by another ask, as one of 2,000 headers is.
-  - The node: `node ... --p2pool <place>` answers the three calls `P2Pool` makes of a chain it merge-mines
-    (`merge_mining_get_chain_id`, `merge_mining_get_aux_block`, `merge_mining_submit_solution`, JSON over HTTP),
-    so a `P2Pool` node started with `--merge-mine http://<place> <address>` mines this chain with Monero, the
-    rewards to that address. A block handed out is handed out again for 30 seconds while the chain's last block
-    stays; 16 are kept; each is taken once (provisional numbers).
 - The active chain is the valid chain with the most work, the largest sum of `Header.difficulty`; of two with equal
   work, the one a node saw first. A node keeps a block off the active chain if it is within the size limit, has
   the height, difficulty and time its own chain requires, and shows the work for that difficulty; it checks the
@@ -1162,7 +1353,12 @@ point). Provisional. What can be traced depends on where the fault was:
   days cannot be stored cheaply: a node asks for a block only once the headers of its chain have shown more work
   than the node's own ("Network").
 - `Header.tree` must be the tree root after the block's matured rewards and its transactions' commitments are
-  appended, so a header alone fixes the anchor a proof may use.
+  appended, so a header alone fixes the anchor a proof may use. `Header.state` must be the hash of the state the
+  block is built on ("The state in every block").
+- `Header.last` names the newest final block ("Final blocks") its miner knows: the ID of a block of its own chain
+  below it, none lower than the block before named, or 64 zero bytes while none before it named one. Below the height
+  relays vote from it is zeros. Whether the block named is final is no rule for the block that names it: a node that
+  has not heard the votes yet would refuse what others take. So the field alone proves nothing to a wallet.
 - Grover's algorithm gives quantum miners no practical advantage, and difficulty adjusts.
 
 ## Network
@@ -1270,12 +1466,11 @@ point). Provisional. What can be traced depends on where the fault was:
       (`state::State::relay_pool`); at the end of each period (`money::WEEK`: 2,016 blocks, 360 on the public test
       network) `coinbase::relay_pay` pays each relay registered as the block comes what it earned by the checks
       below of its pay, as a transparent coin that no transaction made, as the treasury's is. Since protocol 15
-      relay `j`, of weight `w` (its term's, 1 to 2,
-      `coinbase::weight`) and bond `b`, is paid the larger of: approved, `Y w min(b, B) k`, with `Y` 0.07%
+      relay `j`, of bond `b`, is paid the larger of: approved, `Y min(b, B) k`, with `Y` 0.07%
       a period (`money::YIELD`), `B` the period's bond and `k` scaling the total down to the payout `ρ Q`; and own,
-      `min(ρ Q / max(n, T_n), Y w b)`, `T_n` 600 through the launch year and rising to 6,000 over six years after it
+      `min(ρ Q / max(n, T_n), Y b)`, `T_n` 600 through the launch year and rising to 6,000 over six years after it
       (`money::relays_least`). A period pays at most `2 ρ Q`, and no coin bonded earns more
-      than `Y w`, 7.3% a year at the weight's cap. The bond `B` (`state::State::bond`) is paused at a fifth of the
+      than `Y`, 3.65% a year. The bond `B` (`state::State::bond`) is paused at a fifth of the
       supply over 6,000 relays, one coin at least, through the 52 periods of the launch year, then set each period
       by the controller (`money::bond_step`): up `1 + (r − T)/(8T)` to 9/8, down to 15/16 at `T/2` and 7/8 at `T/4`,
       `r` the relays registered, each counting its bond over `B`, one at most, and `T` 6,000. A relay registers with
@@ -1346,8 +1541,7 @@ point). Provisional. What can be traced depends on where the fault was:
           period, falling in a straight line over each halving's 208 periods towards 0.1% plus half what it
           was above it, and 0.1% from period 2,289 (year 44), in parts per million
           `1,000 + (4,000 >> k) (416 - j) / 416` of period `w`, `k = w / 208`, `j = w % 208`. It is shared by
-          the relays in proportion to their term weights, each paid by its checks, at most 0.7 a weight; the
-          rest stays. Pay follows the pool's inflow as it halves; nothing is stranded. Registration fees go into the same pool
+          the relays as said above, each paid by its checks; the rest stays. Pay follows the pool's inflow as it halves; nothing is stranded. Registration fees go into the same pool
           once the registry takes them. Superseded:
         - *The pool takes what the relays' pay needs, up to 0.5% (the owner's decision, 2026-12-12, in place
           of `2 × need`).* Each block sets aside `min(relays × 0.7 / 2016, 0.5% of its subsidy)` NLZ; the rest
@@ -1360,10 +1554,11 @@ point). Provisional. What can be traced depends on where the fault was:
           `p`. Between 50% and 90%: `p` in proportion. Under 50%: nothing that week, and the unpaid amount
           stays in the pool. A relay may be down about 16 hours a week at no cost, and about three and a
           half days before a week pays nothing.
-        - *The bond is never taken; the pay earned is (the owner's decision, 2026-12-12).* What a relay can
-          lose is the pay held at its bond, for two things, neither a single bad week: a proved wrong, two
+        - *For its work as a relay the bond is never taken; the pay earned is (the owner's decision, 2026-12-12).* What
+          a relay can lose for that is the pay held at its bond, for two things, neither a single bad week: two
           routing-key notices for the same time signed by the relay's lasting key, which anyone can put in
-          a block and needs no vote; or four weeks in a row under 50%, while its term runs. A relay that
+          a block and needs no vote; or four weeks in a row under 50%, while its term runs. Two votes on blocks
+          that no honest relay signs both cost it a part of the bond itself ("Two votes" below). A relay that
           means to stop lets its term end and takes its bond and pay back. The bond itself is the relay's
           stake against many false relays and, since a relay always runs a hub, the hub's money.
         - *Terms.* One rule for every relay: at least 1,000 NLZ (200 on the public test network) locked at
@@ -1374,14 +1569,17 @@ point). Provisional. What can be traced depends on where the fault was:
           signature. The relay's word is its lasting key, a time and its signature, under the context
           `null0z-bond`, over the hash of the network's name, the owner's address and that time: the relay's name
           is worked out from that key, so nobody posts for a relay that did not name them. A posting or a renaming
-          carrying the word goes in only while the chain's last block is no later than the time and the time is no
-          more than a week past it (`tx::Claim::fresh`; protocol 18), so an owner a relay named once cannot take
-          its name back whenever it is free. `node --word` signs a time six days on. The owner's signature is over the transaction's ID, under the context
-          `null0z-bond-owner`; the ID covers the whole posting but that signature, so a word or a posting read in
+          carrying the word goes in only while the median of the last eleven blocks' times is no later than the time
+          and the time is no more than a week past it (`tx::Claim::fresh`; protocol 18, by the median since protocol
+          20), so an owner a relay named once cannot take its name back whenever it is free, and a word that ran out
+          is good at no later block. The median runs five or six blocks behind the clock, so a word ends that much
+          later, about half an hour on the main network. `node --word` signs a time six days on. The owner's
+          signature is over the transaction's ID, under the context `null0z-bond-owner`; the ID covers the whole posting but that signature, so a word or a posting read in
           the chain is of no use in another transaction. It is checked, and a block's header commits to it, as an
           input's signature is. The returns are notes sealed to the owner's wallet at the value posted, which
           the chain mints when the bond ends, at what it then holds: the bond first, and the pay of its last
-          `money::HOLD` blocks that much later, less what a proved wrong took. The owner's changes (no renewal at
+          `money::HOLD` blocks that much later, less what a proved wrong took (all of it that much later, where a
+          vote may still cost it: "Two votes" below). The owner's changes (no renewal at
           the term's end, another relay's word in the first one's place, the relay registered no longer) are
           transactions that spend a coin at the owner's address, whose signature is the owner's. A bond ends on a
           period's end, and is renewed for `money::TERM` unless its owner said otherwise, its value is under the
@@ -1471,33 +1669,71 @@ point). Provisional. What can be traced depends on where the fault was:
         - What is lost, the relay's pay still held, goes back to the relays' pool (`coinbase::wrong`, protocol
           15; the treasury's address before), so no one party gains by another's fall: it is paid out over the
           periods to every relay as the pool is.
+        - *Two votes (built 2026-12-24, the owner's decision 2026-12-25).* A relay's vote on a block is a message of
+          `crates/finality`, signed by its lasting key under the context `null0z-vote` over `hash(vote, network,
+          height, ID, message)`, the height and ID being the last final block's as it was given. Two votes of one
+          relay with the same last final block prove a wrong (`Message::against`) if they are of one kind and one
+          round and differ, or if one is a second vote for a block and the other, of a later round, a first vote for
+          another block that names no round since the first of the two. A first vote that names a round counts only
+          with that round's two thirds for its block, so two blocks can be final after one block only if relays
+          with more than a third of what is bonded gave two such votes. Anyone who has the two can put them in a block, as
+          a second kind of `coinbase::Wrong`, within `money::HOLD` blocks of the block they name; whoever does gets nothing.
+          - *What a node keeps of them.* A proof has the fewest signatures that are enough, those of the most coins
+            first, and no more than the decision has relays: never more than the honest ones while they have two
+            thirds, however many others there are and stay silent. One message carries 12,878; of a decision that
+            needs more no block is final, and blocks go on. A node shows two votes of a relay that it holds while the
+            decision runs. A proof that another block is final after the same one than the block it has final is kept
+            beside its own, on the disk too, and both go to every peer: of one round, the two hold two second votes of
+            every relay that signed both. Two nodes that were cut apart and both made more blocks final find the two
+            where they parted: shown a proof named by a block that is not its own at that height, a node asks that
+            peer for the proof of that block, and so back, one at a time, 288 at most and once an hour for a machine. A
+            node keeps on the disk the proofs of its last 288 final blocks, 100 MB at most, and what it has to show of
+            a relay. Of different rounds they show no wrong by themselves, and the first votes that would are not kept
+            once a decision is over. Nor is a vote sure to be kept in a decision of more than ten rounds: what may be
+            lost there is the cut of a bond, not a final block.
+          - The bond that answers is the one whose relay had that name after the block named, whatever the name
+            is now. An entry keeps the names it had for `money::HOLD` blocks, eight at most: a ninth renaming in that
+            time is refused.
+          - It loses three times the part that all bonds cut for votes within `money::HOLD` blocks make of
+            what was bonded, of what it held, at least a hundredth and at most all. With each new proof the part is
+            reckoned again for each of them, so the order of the proofs changes nothing. What is taken goes to the
+            relays' pool, of the pay still held first.
+          - The relay is off the registry from the next block. A bond that was cut is registered again only with
+            another relay's word and at least half the bond in force left.
+          - `money::VOTES_FROM` is the block relays' votes begin at, and is not set. No block below it shows two
+            votes of a relay; from it on one may, of the first decision too, which a block below it names. From it a
+            bond that had a name in the last `money::HOLD` blocks comes back whole only `money::HOLD` blocks after its
+            end, so that no bond leaves before a vote of it can be shown. A bond that was cut stays as long before it
+            too.
       - **Who judges a relay down: the network, and no one party (the owner's decision, 2026-12-10;
         built 2026-12-12 as protocol 13, `coinbase::checks`, numbers provisional).**
-        - *Checkers are drawn by lot.* A period is cut into 24 stretches (`money::STRETCH`: 84 blocks, seven
-          hours; 15 on the public test network, 5 on the test network). At a stretch's first block the
-          block's ID draws for each registered relay one of the others to check it. A relay cannot pick who
-          checks it, and a checker cannot pick whom it checks; a miner could grind its block's ID to choose,
-          at the cost of the work of the blocks it throws away. Built with one checker a relay; the chain
-          does not know where a relay is, so the lot does not keep checkers in different /16s (open).
+        - *Checkers draw by a secret lot.* A period is cut into 24 stretches (`money::STRETCH`: 84 blocks,
+          seven hours; 15 on the public test network, 5 on the test network). A relay's word to hold its bond
+          carries the top of a hash chain of 65,536 steps seeded by its lasting key and the word's time; each
+          stretch it takes the next step down, and the step with the stretch's first block's ID draws one of
+          the other registered relays for it to check. A relay cannot pick whom it checks or who checks it, and
+          no one, a miner included, knows or grinds the pair before the report opens the step. The chain does
+          not know where a relay is, so the lot does not keep checkers in different /16s (open).
         - *A check is a packet that asks for an answer* (`Message::Ask`, `crates/route`), wrapped for the
-          checked relay's routing key from its notice and asking for headers, as a wallet's question does,
+          checked relay's routing key from its notice and asking all that a wallet asks which reads the chain on,
           sent at a time drawn in the stretch's first half (or as soon after as the two are linked). Only the
           holder of the routing key can open it and seal the answer, so an answer shows the relay is up,
           holds the key it announced and answers packets. Built sent straight over the checker's link to the
           relay, not by a path of others: a relay that knows the other relays' links can tell a check from a
           wallet's question (open).
         - *Reports are signed and put in blocks,* so the count is on the chain for anyone to recount. When
-          a stretch ends the checker signs, with its lasting key, which relays it checked and whether each
-          answer came, and tells every peer; a miner puts it in a block of the next stretch, in the block's
-          reports, between the coinbase and the transactions. A block whose report names a pair the lot did
-          not draw for that checker in the stretch before, names one twice, or is not signed by the checker,
-          is refused (`Reject::Report`). About 7.3 kB a report; at 100 relays, 2,400 reports a week, about
-          9 kB a block.
+          a stretch ends the checker signs, with its lasting key, its step, the relay it checked and whether
+          the answer came, and tells every peer; a miner puts it in a block of the next stretch, in the block's
+          reports, between the coinbase and the transactions. A block whose report's step does not hash up to
+          the last its chain opened, within two periods' stretches, names a relay its lot did not draw in the
+          stretch before, or is not signed by the checker, is refused (`Reject::Report`). A step opens once.
+          About 7.3 kB a report; at 100 relays, 2,400 reports a week, about 9 kB a block.
         - *A checker that does not report is counted as failing a check of its own,* so checking is part of
           the work: a relay's count of a period is its checks passed and its reports made, out of the checks
-          of it reported and the reports it owed. 90% or more pays the whole `p`, from half that share of
-          it, under half nothing; what is not paid stays in the pool. A relay no one checked and that owed
-          nothing, the only one registered, is paid in full. The count starts again each period.
+          of it reported and the reports it owed, and its stretches registered among two or more out of 24. The
+          pay is `p` times the three shares, each whole at 90% or more; what is not paid stays in the pool. A
+          relay no report judged is paid nothing: drawn by none for a whole period of 24 stretches happens less
+          than once in 10^10. The count starts again each period.
         - *Not built yet:* losing the pay held at the bond after four periods running under half, and a
           proved wrong (two notices for one time) put in a block.
       - **What is left weak, and how far each reaches.**
@@ -1517,9 +1753,11 @@ point). Provisional. What can be traced depends on where the fault was:
     - **Built 2026-12-10: the one-way packet** (`crates/route`). A message wrapped for a path of nodes, a
       layer each: a secret sealed to the node's ML-KEM-1024 key, and under it the next node's name and the
       layer inside (AES-256-GCM, two keys a layer from the secret). A node opens its layer and hands on what
-      was inside, filled with fresh random bytes to the size it came at: 8 kB, 64 kB or 1 MB (provisional),
-      so a packet has one size along its path and no bytes in common from link to link. A node learns the
-      node before, the node after, and about where on the path it is.
+      was inside, filled to the size it came at with bytes drawn from its layer's secret: 8 kB, 64 kB or 1 MB
+      (provisional), so a packet has one size along its path and no bytes in common from link to link. Every
+      layer seals a body of one length, as Sphinx's do, the sender sealing each around the fillings it knows
+      will come: a node learns the node before, the node after and whether it is the last, and nothing of how
+      many layers lie before or after it.
     - **Built 2026-12-10: payments use it, by three nodes.** A node makes a routing key each time it starts.
       It tells every peer its key and its peers' keys (`Message::Routes`, at most 8 of them), again whenever
       they change, so a node knows whom each peer can hand a packet on to over a link that is up. A wallet
@@ -1534,8 +1772,9 @@ point). Provisional. What can be traced depends on where the fault was:
       that bounds the work a peer can ask of a node. It also slows an honest busy relay; payment is the cure.
       A question about the chain counts as a tenth of a packet: a wallet reading a long part asks about once a second,
       and between two relays go the questions of every wallet whose path holds both.
-      A wallet past the count is told so and goes by another relay. A payment in a packet that shows no stamp is let
-      go before any check, and one whose proof or signature is false counts as ten packets of the peer it came by.
+      A wallet past the count is told so, for a question too, and goes by another relay. A payment in a packet that
+      shows no stamp is let go before any check, and one whose proof or signature is false counts as ten packets of the
+      peer it came by.
     - **What is still wrong, plainly.**
       - *Lying about keys.* The wallet's own node can name keys it made itself and read the payment: the
         wallet is then where it was with no wrapping, no worse. The second node can do the same for the
@@ -1617,8 +1856,8 @@ point). Provisional. What can be traced depends on where the fault was:
     | Merging, at its most | 25.2 GB | 22.1 GB |
     | Merging six payments | 98 s | 80 s |
 
-  - So a node needs about 2 GB to check merged blocks, and a machine that merges needs 32 GB. A node makes its
-    mergers as it starts, on its own thread, so no block waits for them.
+  - So a node needs about 2 GB to check merged blocks, and a machine that merges needs 32 GB. While a block that
+    carries a merge is refused, a node makes no mergers and needs neither.
   - Not done: what merging itself holds (22 GB), which is the prover's working memory and not the links.
 - **The verifiers tried on spoiled input, 2026-12-10.** 400 spoiled payment proofs and 100 spoiled merges, each
   refused and each check returned (37 s and 21 s): a byte changed anywhere, the first 512 bytes (where lengths
@@ -1672,10 +1911,11 @@ point). Provisional. What can be traced depends on where the fault was:
     by a payment that was itself locked, so that no coin leaves the chain with its block. A payment mined before its
     words were enough is still held while its block is among the five newest, and words that come for it then are
     taken and passed on as before: once they are enough it counts as locked, so a relay that heard of them late does
-    not refuse what the payment made until it is six blocks deep. Only spends of ordinary and
-    k-of-n addresses, whose validity cannot run out: not a swap's lock or a shared address, nor a transaction that
-    spends notes or registers a relay. Of those that wait it signs the best paying that fit two blocks, which bounds
-    what a flood of cheap payments costs. All it has seen since its last word goes in one, at most one a second.
+    not refuse what the payment made until it is six blocks deep. Only spends of ordinary and k-of-n addresses and of
+    contracts' coins, whose validity cannot run out: not a swap's lock or a shared address, nor a transaction that
+    spends notes, registers a relay, or calls a contract whose code read its block's height or a block's chance. Of those
+    that wait it signs the best paying that fit two blocks, which bounds what a flood of cheap payments costs. All it
+    has seen since its last word goes in one, at most one a second.
   - Kept before sent: the coins, the payment and the height are written to the file `locks` and synced before the
     word is signed, so a restart cannot make a relay sign a second payment of a coin. If the write fails it signs
     nothing. If the file cannot be read it relays as before and signs nothing for 294 blocks, counted from the height
@@ -1700,6 +1940,50 @@ point). Provisional. What can be traced depends on where the fault was:
     how many relays signed it: confirmed by the relays above two thirds, arriving below. Neither is called final. A
     lock stops a payer who sends two payments of one coin, not one who has a miner's help. With nearly all bonds under
     one owner, it is that owner's word.
+- Final blocks (protocol 20; `crates/finality`, `crates/node/src/votes.rs` and `finals.rs`; from the height
+  `money::VOTES_FROM`, not set): the relays vote on mined blocks, and one voted final is never left, whatever work
+  another chain has. Mining goes on as before; if relays with a third of the coins bonded are away, no block becomes
+  final until they are back.
+  - Decisions follow one another. Each is named by the last final block, its height and ID, which every vote signs
+    with it; the first by the block 288 below the height votes begin at. The relays bonded after the block named, by
+    bonds that stood 288 blocks before it, vote in it, each with the coins it counts there (`State::bonded_before`).
+    The list is kept with the final block in the file `final`, however many blocks come before the next is final.
+  - What is proposed is the highest block with another on it. A relay votes for a block it has checked whole, above the
+    last final one, or for one that more than two thirds of a round's first votes stand behind, of which one at least is
+    an honest relay's that checked it. The rounds, and why two blocks cannot both be final while relays with more than two thirds of the
+    coins are honest, are in `crates/finality`. A round waits 4 seconds for a proposal and 2 for each vote, 2 more in
+    each round, a minute at most (provisional).
+  - A vote: the relay's name, the decision, the message and the signature of its lasting key, 4.8 kB. It goes on to
+    every other peer once. Votes of the decisions to come are kept, 16 a relay. A vote or proof whose signature is not
+    its relay's ends the link it came by; no other counts against a peer.
+  - A proof that a block is final: the second votes for it of one round, by relays with more than two thirds of the
+    coins. Whoever has the chain and the proof takes the block as final, whether or not it heard the votes. A node
+    keeps the last 288 and gives the one after a block to whoever asks. A node that was away takes them in order. It
+    leaves decisions out only for a proof whose naming block is on its chain above its last final block, and whose
+    relays have more than two thirds of the coins of that decision's list and of the list kept with its own last final
+    block: one of them at least is honest, and none such votes in a decision before the block that names it is final.
+  - Votes and proofs are taken only until 12 periods after the last final block, by the node's clock from that block's
+    time and by the blocks since. A wrong vote on what comes after that block is punished for 13 (`money::HOLD`), and
+    its proof needs time to reach a block: the two times together stay under those 13. The chain runs ahead of its
+    schedule by some 36 blocks for each doubling of the work, some 360 for a thousand times as much, so a period is
+    enough. After that a relay that left has nothing to lose, and its key could sign another chain. The node then
+    stays at its last final block, says so, and goes on by the one a newer release names (`chain::CHECKPOINT`), from
+    which a new node starts too. A chain with another block there is not taken.
+  - A node keeps to a final block from then on, and saves it with its proof in the file `final`. If the block is on
+    another chain, it changes to the heaviest one through it, fetched if need be though it has less work. Where that
+    would take back more than 288 blocks it keeps its chain, says so and votes no more: its operator decides.
+  - Kept before sent: the decision a relay signs in and the votes it rests on there, its own among them, are in the
+    file `votes`, synced before the vote leaves. After a start it goes on in that decision where it last signed, with
+    what it had not yet signed there, bound by what bound it. The file is made with the relay's key. With none that can
+    be read, or once a proof shows a later vote of its own than the file has, it votes only in a decision named by a
+    block made after its start: one whose time is more than three targets later than each of these: its clock at the
+    start; the latest time on its chain at the start, and again when the chain has first caught up; and its clock when it
+    last took a block that came with others on it, or below the highest header any peer showed it with its work. A header
+    too far ahead of its clock counts too, by up to a half-life of the difficulty, so a clock that far behind does not
+    mislead it; one further ahead does not, for its work may be next to none. `node votes-new <folder>` writes the file
+    for a key from before there were votes. One node runs in a folder at a time.
+  - Two votes no honest relay signs both cost its bond (above, *Two votes*). A node that hears them keeps them for
+    the next block it mines.
 - Releases are dual-signed.
 
 ## Wallets (most secure mode only)
@@ -1721,7 +2005,8 @@ point). Provisional. What can be traced depends on where the fault was:
   the one its header names, and that the tree is the header's. So a node that lies about the chain must do the
   chain's work; no transaction is checked, and no second node is asked whether a heavier chain exists. It keeps
   its view (the tree, the rewards still maturing, its notes and their paths) in one file, sealed with AES-256-GCM
-  under a key from the seed, saved as of the last block whose height is a multiple of 60 and at least 20 blocks
+  under a key from the seed, the file's kind, the store's version and the network bound to the seal (so no file of
+  the wallet reads as another, nor one of another version or network: those are read again), saved as of the last block whose height is a multiple of 60 and at least 20 blocks
   before the chain's end, so that a change of the last blocks leaves it good and the saved root is one every wallet
   shares; if the node's chain left it deeper than that, the wallet reads from the first block again. A session's
   first payment, asked for before the chain is read on, is proven against that saved root (always a 60th block's,
@@ -1733,19 +2018,28 @@ point). Provisional. What can be traced depends on where the fault was:
   notes of a payment it sent are left alone for as long as a block can take it: until it, or another that spends one
   of them, is mined, or its anchor has been too old for 20 blocks (`state::ANCHORS` after that pool's root is
   another), or its pool is too old for what it does. The transparent coins a payment in the open spends wait until a
-  block spends them. Till then the wallet sends the payment again, at waits that grow with its age. It writes a
+  block spends them. Till then the wallet sends the payment again, at waits that grow with its age. No age ends a
+  payment in the open, which names no anchor, so one no block can take would hold its coins for good: from two
+  blocks after it was sent, and only when asked, the wallet cancels it by paying one of its coins back to itself,
+  and sends that again in its place. Coins let go by the clock could pay twice (2026-12-21, provisional). It writes a
   payment down, synced to the disk, before it sends it.
   Through relays (protocol 5, 2026-12-12, provisional): the wallet keeps the relays' notices from its last run beside
   its store, and when the node it is told of is not on the same machine it links to one of those relays instead, takes
   its notices fresh (a relay's key for packets is new each time it starts) and draws two more. Each question goes
-  wrapped for the three (`peer::Message::Ask`, at most 256 questions, 16 blocks a packet, each with its header's
-  Monero block, which the headers come without: one long answer would not fit what a relay holds); the third answers
-  from its own chain, in chunks of 64 KiB sealed under a key from its layer's secret, and each relay before it covers
-  each chunk once more under its own on the way back (`Back`), keeping the way back two minutes, at most 64 for one
-  peer, whose oldest goes for a new one. So the node that serves the blocks sees a relay, and the relay that sees the
-  wallet sees only chunks of one size. Timing at the two ends still matches a read to a wallet, as on any fast
-  circuit. A reading whose first relay goes away goes on by the next one the wallet keeps, from the last block it
-  took. The first run, and any run that none of the kept relays answers, reads from the node itself and says so.
+  wrapped for the three (`peer::Message::Ask`, at most 256 questions, 16 blocks a packet); the third answers from its own chain, in chunks that with what goes
+  beside them fill a step of 64 KiB on a padded link, sealed under a key from its layer's secret, and each relay
+  before it covers each chunk once more under its own on the way back (`Back`), keeping the way back two minutes, at
+  most 256 for one peer, whose oldest goes for a new one. An answer takes eight chunks at most, or as many fewer as the
+  question says, half of what a relay
+  holds for a link that is slow to take it, and says how long the answers are in all: a wallet asks for the rest from
+  the byte it has, and asks again by another middle and last when nothing comes for three seconds. When nothing comes
+  for ten more, it goes on by the next first relay it keeps, round and round until no block came for a minute and a
+  half. So the node that serves the blocks sees a relay, and the relay that sees the wallet sees only chunks of one
+  size. Timing at the two ends still matches a read to a wallet, as on any fast circuit. A reading whose first relay
+  goes away goes on by the next one the wallet keeps, from the last block it took. One that none of the kept relays
+  answers, though it tried them once more after five seconds, goes by another, drawn as they were and apart from them,
+  two such at most (`docs/network.md`, section 4). The first run, and any run that none of these answers, reads from
+  the node itself and says so.
   After sending a transaction the wallet waits for the node's answer to one more question, so that the link is
   not closed under it.
 - A silent peer (built 2026-12-08, provisional): a node drops a peer it hears nothing from for 20 minutes, and
@@ -1767,8 +2061,8 @@ point). Provisional. What can be traced depends on where the fault was:
 1. Circuit soundness bug, so invisible inflation: formal verification of balance, range and nullifier constraints,
    two independent audits, an inflation bug bounty, public coinbase, turnstiles per proof version, no recursion
    at launch.
-2. 51% attacks while hashrate is small: merge mining, per-block difficulty, confirmation guidance. A large Monero
-   pool attacking cheaply is an accepted risk.
+2. 51% attacks while hashrate is small: RandomX settings of its own, per-block difficulty, confirmation guidance.
+   Processors rented for an attack are an accepted risk.
 3. Quantum attacks (Shor, harvest-now-decrypt-later): no EC anywhere; dual-key owner tags with a ready SLH-DSA
    proof version; `nk` as a second, hash-based spend secret.
 4. Chain analysis and network observers: full-chain membership (no decoys), standard shapes, unlinkable
@@ -1970,3 +2264,16 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-16 | Relay locks, first stage (protocol 16): relays sign the first public payment they see of a coin; signed for more than two thirds of the coins bonded, it is locked and held over a rival; no block is refused | The owner: public payments confirmed by the relays in seconds, as Dash has them, in place of payment channels |
 | 2026-12-16 | From protocol 18 the chain holds a relay's bond as an entry of its state, not as an output; the relay signs which address may own its bond (context `null0z-bond`), and the owner signs the posting over the transaction's ID (context `null0z-bond-owner`); payment channels are gone with the bond's outputs (provisional) | No fee or coin joins a bond from outside and no rule needs an address of its own for it. Without the relay's word anyone could take a relay's name; without the owner's signature whoever read that word in the chain could post with it, the returns sealed to themselves |
 | 2026-12-18 | The treasury's share of block h is two coins: half its own at h + MATURITY, the rest at h + `YEAR` (`money::YEAR`, `HALVING / 4`, 105,000 blocks), all by year 5. It replaces `max(h + MATURITY, 2h)` and year 8 (protocol 15, the launch release) | The owner: "8 years just seem long, i have no issue with 1 year for half of it", and yes to the rule |
+| 2026-12-22 | An output in the open holds 1,000 units (0.00001 coin) at least, a rule of the chain (`tx::LEAST`; provisional) | Every node keeps each one until it is spent; one worth less than the least fee could not pay for that |
+| 2026-12-22 | A merged block may name any RandomX key, from the next reset; a header is judged by the fields its ID covers and by its own work alone (provisional) | One rule for every header; a merged block's own words are taken nowhere |
+| 2026-12-23 | A contract's code reads a block's chance, the hash of its ID under the tag `chance`, not the ID (`BLOCK`, `contract::chance`), from the next reset (provisional) | Code can never be changed; what a draw rests on can be |
+| 2026-12-23 | Full contracts: programs in WebAssembly with a store of their own, read by an interpreter (`wasmi`), called with public coins; the call names beforehand what it reads and writes, its steps and the least that must come back (owner; the numbers provisional) | A contract that says yes or no to one transaction cannot keep a pool, a market's list or a count. An interpreter gives one answer on every computer; what is named beforehand bounds a block's work before any of it is done, and what a call can cost whoever signs it |
+| 2026-12-23 | No merge mining, from the first block of the next reset: a header has no `aux`, and the proof of work is RandomX 2.0.1 with settings of the chain's own (the owner: "Yes, own settings"; the settings are in `docs/randomx.md`, provisional) | Merge mining let any large Monero pool turn its work on the chain at no cost, and left the chain's pace to pools that come and go; settings of its own keep out hash rate that is switched by an algorithm's name |
+| 2026-12-24 | Each header names the hash of the state its block is built on, and has the place of the newest final block (provisional) | A wallet or a new node checks what it is told of the chain's state against the headers' work; relays' votes then need no new header |
+| 2026-12-24 | Two votes on blocks that no honest relay signs both cost the bond that had the name a part of itself: a hundredth at least, three times the part of all bonded coins that did so in 13 weeks, at most all (provisional) | One relay with a stolen key loses little; a third together, the least that can make two blocks final, lose everything. Taken from the bond, for the pay alone is less than a double spend can bring |
+| 2026-12-24 | Relays' votes make mined blocks final, from a height a release sets (protocol 20, provisional) | A payment in a final block cannot be taken back by any amount of work; mining still says which blocks there are, so relays that are away cost finality and not payments |
+| 2026-12-24 | A payment's prover holds what it commits to and not the table made of it: a sixteenth of the table at a time is made, hashed and let go, and the sixteenths the proof opens are made again; the first seven rounds of the lincheck are worked without tables. The proof is the same, byte for byte (the owner's decision) | A payment took too much memory for a phone. One of 2 notes takes 0.99 GB at its most, not 2.60; one of 4 takes 1.93 GB, not 5.03; one of 16, 1.94 GB, not 5.07; the time is about the same |
+| 2026-12-24 | The salts of a payment's large trees are drawn from a seed of 512 bits, by cSHAKE256 under a name of its own (`null0z-salt`, the prover's own beside its transcript, outside the tag table of `crates/hash`); each seed is the operating system's, for one tree. The masks and the pad stay the operating system's own (provisional) | Held, the salts were a third of what a payment takes. One of 2 notes takes 0.74 GB at its most, one of 4 1.43 GB, one of 16 1.44 GB. A proof hides against a bounded number of queries, as the commitments beside it do, and no longer against any number (`zero-knowledge-binary.md`) |
+| 2026-12-24 | A note may be put up for sale under a lock that names the note it is sold for, and is bought in one private payment (provisional) | A trade by two locks to one secret needs both sides at hand, takes four transactions and shows the item's path; one lock that names the seller's own note needs neither side to wait for the other |
+| 2026-12-25 | A relay's bond is cut for two votes on blocks that no honest relay signs both: the rule of 2026-12-24, no longer provisional | The owner's decision. It changes that of 2026-12-12 in this one case: for its work as a relay the bond is still never taken, only the pay earned |
+| 2026-12-25 | The cache of the vendored randomx-rs is made `Send` and `Sync` as well (two lines), so threads that check work share one 256 MB table; a machine whose memory cannot be had is an error and no longer a null pointer | The owner's decision. A cache is written once, before any thread has it. A wallet checks the work of the headers it reads on up to four threads, a phone on one, for 256 MB and not 256 MB each |

@@ -61,14 +61,14 @@ open. A shielded payment to an exchange is not seen by these calls.
 
 ## Confirmations
 
-NLZ is merge-mined with Monero: its blocks take Monero miners' RandomX work, 300 seconds a block. A deposit is as
-safe as the work an attacker cannot match. The work that counts against an exchange is the largest RandomX
-hashrate that is not mining NLZ and could be turned on it: the largest Monero pool that does not merge-mine NLZ, or
-RandomX hashrate for hire.
+NLZ is mined with RandomX under settings of its own (`docs/randomx.md`), 300 seconds a block, so no other chain's
+miners work on it as they are. A deposit is as safe as the work an attacker cannot match. The work that counts against
+an exchange is what could be turned on NLZ without being there already: processors rented by the hour, running this
+chain's program.
 
 1. NLZ's rate: the node's `getnetworkhashps`.
-2. Monero's rate: `monerod`'s `get_info`, its `difficulty` over 120.
-3. The attacker's rate: the largest of those not merge-mining NLZ, from the pools' published rates.
+2. The attacker's rate: what one rented processor makes (`docs/randomx.md`, "Measured") times how many could be had at
+   once.
 
 Depth for the attacker's rate as a share of NLZ's, with a block every five minutes:
 
@@ -107,7 +107,8 @@ with the fewest coins, or from several if none holds enough, and sends the chang
 transparent address or a unified one, which it pays at its transparent receiver; a shielded address it refuses (-5).
 The fee is 0.00001 NLZ for each 8,000 bytes begun, one coin being 7,336 bytes, and up to 16 times that as blocks fill.
 Each paying address signs under ML-DSA-87. A withdrawal takes 128 coins at most: an amount that needs more is refused
-(-4) with the most one can send, and goes in two.
+(-4) with the most one can send, and goes in two. One of less than 0.00001 NLZ is refused too (-4), and a change
+smaller than that is paid as fee.
 
 Coins a waiting payment spends, its change among them, leave `getbalance` until it is mined. To pay many at once,
 keep the hot wallet's balance at several addresses, or wait a block between payments.

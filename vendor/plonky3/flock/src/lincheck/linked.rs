@@ -11,9 +11,13 @@ use p3_field::{Field, PrimeCharacteristicRing};
 use p3_maybe_rayon::prelude::*;
 use p3_multilinear_util::poly::Poly;
 
+use super::early::{add_set, set};
 use super::sumcheck::ProductSumcheck;
 use crate::Challenge;
 use crate::skip::SKIP_SIZE;
+
+/// Words summed at the skip weights at once.
+const TOGETHER: usize = 256;
 
 /// Add each linked word's weight to its bits, spread by the skip weights.
 pub(super) fn add_links(comb: &mut [Challenge], words: &[Challenge], skip: &[Challenge]) {
@@ -49,28 +53,14 @@ impl Linked {
         let eq = Poly::new_from_point(blocks, Challenge::ONE);
         let words = weights.len() / SKIP_SIZE;
         let block = words << slot.len();
-        // A value of every block's words from `at`, folded over the blocks.
-        let folded = |at: usize, value: &(dyn Fn(&[u64]) -> Challenge + Sync)| -> Challenge {
-            match eq.as_slice() {
-                [_] => value(&z[at..]),
-                each => (each.iter().enumerate())
-                    .map(|(of, &e)| e * value(&z[of * block + at..]))
-                    .sum(),
-            }
-        };
-        let set = |mut word: u64, of: &[Challenge]| -> Challenge {
-            let mut sum = Challenge::ZERO;
-            while word != 0 {
-                sum += of[word.trailing_zeros() as usize];
-                word &= word - 1;
-            }
-            sum
-        };
+        // The bits are the witness's, a spender's secrets among them: each is read, and its weight masked.
         let sums = (0..1usize << slot.len()).into_par_iter().map(|slot| {
-            folded(slot * words, &|bits| {
-                let each = bits.iter().zip(weights.chunks_exact(SKIP_SIZE));
-                each.map(|(&word, of)| set(word, of)).sum()
-            })
+            let at = |(of, &e): (usize, &Challenge)| -> Challenge {
+                let bits = z[of * block + slot * words..].iter();
+                let each = bits.zip(weights.chunks_exact(SKIP_SIZE));
+                e * each.map(|(&word, of)| set(word, of)).sum::<Challenge>()
+            };
+            eq.as_slice().iter().enumerate().map(at).sum()
         });
         let circuit = ProductSumcheck::new(
             Poly::new_from_point(slot, Challenge::ONE)
@@ -79,19 +69,20 @@ impl Linked {
             sums.collect(),
         );
         let links = links.map(|(weights, skip)| {
-            // A word's sum a byte at a time.
-            let bytes: Vec<Vec<Challenge>> = skip
-                .chunks(8)
-                .map(|of| (0..256).map(|byte| set(byte, of)).collect())
-                .collect();
-            let sum = |bits: &[u64]| {
-                let each = bits[0].to_le_bytes().into_iter().zip(&bytes);
-                each.map(|(byte, of)| of[usize::from(byte)]).sum()
-            };
-            let read = (0..block)
-                .into_par_iter()
-                .map(|at| folded(at, &sum))
-                .collect();
+            let spread: &[Challenge; SKIP_SIZE] =
+                skip.as_slice().try_into().expect("a word's bits");
+            let mut read = Challenge::zero_vec(block);
+            let parts = read.par_chunks_mut(TOGETHER).enumerate();
+            parts.for_each(|(part, read)| {
+                for (of, &e) in eq.as_slice().iter().enumerate() {
+                    let mut sums = [Challenge::ZERO; TOGETHER];
+                    let sums = &mut sums[..read.len()];
+                    add_set(sums, z[of * block + part * TOGETHER..].iter(), spread);
+                    read.iter_mut()
+                        .zip(sums)
+                        .for_each(|(read, sum)| *read += e * *sum);
+                }
+            });
             (ProductSumcheck::new(weights, read), skip)
         });
         Self {

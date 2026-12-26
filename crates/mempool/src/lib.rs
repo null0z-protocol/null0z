@@ -11,7 +11,7 @@
 //! them again).
 
 use hash::{Digest, Tag, hash};
-use state::{Reject, State};
+use state::{Crossing, Reject, State, Work};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{self, AtomicU64};
@@ -25,7 +25,7 @@ const ROOM: usize = if cfg!(test) { 250_000 } else { 2 * tx::PROOFS };
 /// Most bytes of transparent parts held, the same share of `ROOM` as a block's transparent room is of the block: a
 /// transparent payment at the floor pays fifteen times a shielded one's fee a byte, so without a share of its own
 /// a flood of them at the floor took the whole pool from shielded payments.
-const T_ROOM: usize = ROOM / (tx::BLOCK / tx::TRANSPARENT);
+const T_ROOM: usize = ROOM * tx::TRANSPARENT / tx::BLOCK;
 /// Most bytes held of payments that leave the shielded pools: on a day when little more may leave, those waiting to
 /// would else push out the ones that leave nothing.
 const L_ROOM: usize = ROOM / 4;
@@ -35,7 +35,7 @@ const C_ROOM: usize = if cfg!(test) { 20_000 } else { tx::TRANSPARENT };
 
 /// What a block has room for.
 #[derive(Clone, Copy)]
-pub struct Room {
+pub struct Room<'a> {
     /// Bytes of it beside the proofs.
     pub block: usize,
     /// Bytes of proofs.
@@ -46,12 +46,17 @@ pub struct Room {
     pub leaving: u64,
     /// Whether it keeps a part for transactions that move notes (`money::keeps_room`).
     pub keeps: bool,
+    /// The state it comes after, which says what may leave the pools beside coins (`State::crossed`): anything with
+    /// none.
+    pub after: Option<&'a State>,
+    /// The transactions it holds already, a merge's: counted there first, and not given again.
+    pub first: &'a [Tx],
 }
 
-impl Room {
+impl Room<'_> {
     /// A whole block's, the next on `state`, that pays `minted` new coins to notes.
     #[must_use]
-    pub fn of(state: &State, minted: u64) -> Room {
+    pub fn of(state: &State, minted: u64) -> Room<'_> {
         let (left, most, _) = state.leaving(minted);
         Room {
             block: tx::BLOCK,
@@ -59,6 +64,8 @@ impl Room {
             transparent: tx::TRANSPARENT,
             leaving: most.saturating_sub(left),
             keeps: money::keeps_room(state.height()),
+            after: Some(state),
+            first: &[],
         }
     }
 }
@@ -107,12 +114,18 @@ struct Held {
     locked: bool,
     /// From when a relay may sign it: none while only the nodes of its first leg may know of it.
     open: Option<Instant>,
+    /// Whether the contracts it calls let it pass at every tip ([`State::stands`]).
+    stands: bool,
 }
 
+/// The steps of a call to a full contract that cost what one byte does.
+const BYTE_STEPS: u64 = tx::full::FEE_STEPS / tx::STEP_BYTES as u64;
+
 impl Held {
-    /// How what this pays per byte compares with what `other` pays.
+    /// How what this pays per byte compares with what `other` pays, or per [`BYTE_STEPS`] where it takes more of those.
     fn rate(&self, other: &Held) -> Ordering {
-        let paid = |a: &Held, b: &Held| u128::from(a.tx.fee) * b.size as u128;
+        let steps = |of: &Held| of.tx.full.as_ref().map_or(0, |full| full.most / BYTE_STEPS);
+        let paid = |a: &Held, b: &Held| u128::from(a.tx.fee) * u128::from(steps(b).max(b.size as u64));
         paid(self, other).cmp(&paid(other, self))
     }
 
@@ -201,7 +214,7 @@ impl Mempool {
         let t_in = tx.t_inputs.iter().filter_map(|input| state.unspent(&input.tx, input.index)).map(|(value, _)| value);
         let leaves = state::leaves(&tx, t_in.fold(0, u64::saturating_add));
         check(leaves <= money::most_room(state.height()), Refused::Window)?;
-        let mut new = Held { tx, nonce, size: wire.len(), t_in: 0, leaves, locked: false, open: None };
+        let mut new = Held { tx, nonce, size: wire.len(), t_in: 0, leaves, locked: false, open: None, stands: false };
         let mut out =
             self.crowded(&new, Room::of(state, money::reward(state.height())).leaving).ok_or(Refused::Full)?;
         let mut cheapest: Vec<(&Digest, &Held)> =
@@ -227,6 +240,7 @@ impl Mempool {
         }
         check(over == [0; 3], Refused::Full)?;
         new.t_in = state.admits(&new.tx, proof_ok).map_err(Refused::Invalid)?;
+        new.stands = state.stands(&new.tx);
         for id in &out {
             self.remove(id);
         }
@@ -295,16 +309,17 @@ impl Mempool {
         self.txs.get(id).map(|held| held.tx.t_inputs.iter().map(coin).collect())
     }
 
-    /// The waiting payments that spend only coins of ordinary and k-of-n addresses, which no height can make
-    /// unspendable, and neither post nor change a bond, which the registry's rules could refuse later: each with its ID and
-    /// those coins, the best paying per byte that two blocks have room for and every node may know of: what relays
-    /// sign (spec: "Network", relay locks).
+    /// The waiting payments that spend only coins of ordinary and k-of-n addresses and of contracts, which no height can
+    /// make unspendable, neither post nor change a bond, which the registry's rules could refuse later, and call no
+    /// contract that could say no at a later tip: relays' words would hold the coins of one no block can take. Each with
+    /// its ID and those coins, the best paying per byte that two blocks have room for and every node may know of: what
+    /// relays sign (spec: "Network", relay locks).
     #[must_use]
     pub fn public(&self) -> Vec<(Digest, Vec<(Digest, u32)>)> {
         let open = |(_, held): &(&Digest, &Held)| {
             let Tx { t_inputs, nullifiers, bond, .. } = &held.tx;
             let plain = t_inputs.iter().all(|input| input.locked.is_none());
-            plain && !t_inputs.is_empty() && nullifiers.is_empty() && bond.is_none()
+            plain && !t_inputs.is_empty() && nullifiers.is_empty() && bond.is_none() && held.stands
         };
         let mut best: Vec<_> = self.txs.iter().filter(open).collect();
         best.sort_by(|(_, a), (_, b)| b.rate(a));
@@ -379,21 +394,29 @@ impl Mempool {
     /// leave; one that does not is passed over, and no room is held for it. If the block keeps a part for moves, those
     /// that move no note stay in `tx::UNMOVED` and their proofs in `tx::UNMOVED_PROOFS`.
     #[must_use]
-    pub fn template(&self, room: Room) -> Vec<&Tx> {
-        let Room { block: mut room, mut proofs, mut transparent, leaving, keeps } = room;
-        let (mut leave, stay): (Vec<&Held>, Vec<&Held>) = self.txs.values().partition(|held| held.leaves > 0);
+    pub fn template(&self, room: Room<'_>) -> Vec<&Tx> {
+        let Room { block: mut room, mut proofs, mut transparent, leaving, keeps, after, first } = room;
+        let there: Vec<Digest> = first.iter().map(Tx::id).collect();
+        let others = self.txs.iter().filter(|(id, _)| !there.contains(id)).map(|(_, held)| held);
+        let (mut leave, stay): (Vec<&Held>, Vec<&Held>) = others.partition(|held| held.leaves > 0);
         leave.sort_by(|a, b| b.leaving_rate(a));
         let mut best = split(leave, leaving, |held| held.leaves).0;
         best.extend(stay);
         best.sort_by(|a, b| b.rate(a));
         let (mut unmoved, mut unmoved_proofs) =
             if keeps { (tx::UNMOVED, tx::UNMOVED_PROOFS) } else { (usize::MAX, usize::MAX) };
+        let (mut crossing, mut work) = (Crossing::new(), Work::default());
+        let mut crossed = |tx: &Tx| after.is_none_or(|after| after.crossed(tx, &mut crossing) && work.fits(tx));
+        for tx in first {
+            crossed(tx);
+        }
         let fits = |held: &&Held| {
             let (beside, t) = (held.tx.beside(), held.tx.transparent());
-            let size = 4 + held.size - beside;
+            // What its call comes to stands in the block too.
+            let size = 4 + held.size - beside + held.tx.full.as_ref().map_or(0, state::longest);
             let moving = !held.tx.moves.is_empty();
             let kept = moving || size <= unmoved && beside <= unmoved_proofs;
-            let fits = size <= room && beside <= proofs && t <= transparent && kept;
+            let fits = size <= room && beside <= proofs && t <= transparent && kept && crossed(&held.tx);
             if fits {
                 (room, proofs, transparent) = (room - size, proofs - beside, transparent - t);
                 if !moving {
@@ -403,6 +426,11 @@ impl Mempool {
             fits
         };
         best.into_iter().filter(fits).map(|held| &held.tx).collect()
+    }
+
+    /// Drops the waiting transaction `id`: this computer could not do its call.
+    pub fn drops(&mut self, id: &Digest) {
+        self.remove(id);
     }
 
     /// Drops what `state`, the new tip, would no longer have: transactions now in a block, or clashing with one.
@@ -483,33 +511,41 @@ mod tests {
     }
 
     /// Room for anything.
-    const ALL: Room =
-        Room { block: usize::MAX, proofs: usize::MAX, transparent: tx::TRANSPARENT, leaving: u64::MAX, keeps: false };
+    const ALL: Room<'_> = Room {
+        block: usize::MAX,
+        proofs: usize::MAX,
+        transparent: tx::TRANSPARENT,
+        leaving: u64::MAX,
+        keeps: false,
+        after: None,
+        first: &[],
+    };
 
     fn apply(state: &mut State, txs: Vec<Tx>) {
         let height = state.height();
         let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
         let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height) + fees)], [1; 32]);
         let header = chain::Header {
-            aux: vec![],
             version: state::VERSION,
             height,
             prev: state.tip(),
-            time: 1_000_000 + height * chain::TARGET,
-            difficulty: state.difficulty(1_000_000 + height * chain::TARGET),
+            time: chain::GENESIS_TIME + height * chain::TARGET,
+            difficulty: state.difficulty(chain::GENESIS_TIME + height * chain::TARGET),
             tree: state.tree_after(&txs).unwrap(),
+            state: state.root(),
+            last: [0; 64],
             txs: [0; 64],
             nonce: 0,
         };
-        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![] };
+        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![] };
         b.header.txs = b.txs_root();
-        state.apply(&b, &[0; 32], b.header.time, |_| true).unwrap();
+        state.apply(&b, &[0; 32], b.header.time, |_| true, &state::Machine::here()).unwrap();
     }
 
     /// A shielded transaction spending two notes told apart by `n`, with no real proof.
     fn spend(state: &State, n: u8, fee: u64) -> Tx {
         let to = keys::address(&[2; 32], 0);
-        let note = |i: u8| Note { value: 1, rho: [i; 64], memo: [0; note::MEMO], lock: None };
+        let note = |i: u8| Note { value: 1, thing: note::Thing::NONE, rho: [i; 64], memo: [0; note::MEMO], lock: None };
         Tx {
             version: tx::VERSION,
             anchor: state.tree().root(),
@@ -526,6 +562,8 @@ mod tests {
             bond: None,
             carried: vec![],
             calls: vec![],
+            full: None,
+            seals: vec![],
         }
     }
 
@@ -537,7 +575,8 @@ mod tests {
             let (mut tx, owner) = (spend(&state, n, 2 * STEP), &owners[owner]);
             let returns = [0, 1].map(|index| {
                 let rho = tx::Bond::rho(&tx, index).unwrap();
-                let note = Note { value: money::BOND, rho, memo: [0; note::MEMO], lock: None };
+                let note =
+                    Note { value: money::BOND, thing: note::Thing::NONE, rho, memo: [0; note::MEMO], lock: None };
                 let (output, inner, inner2) = note::seal(&note, &keys::address(&[2; 32], 0), [index; 32]);
                 tx::Minted { value: money::BOND, inner, inner2, output }
             });
@@ -607,6 +646,7 @@ mod tests {
         let (mut wide, more) = (spend(&state, 2, 2 * STEP - 1), spend(&state, 3, 0));
         wide.nullifiers.extend(more.nullifiers);
         wide.outputs.extend(more.outputs);
+        wide.seals = vec![0; tx::SEALS];
         assert_eq!(add(&mut pool, &state, &wide), Err(Refused::Fee), "four outputs pay two steps");
     }
 
@@ -660,17 +700,17 @@ mod tests {
     fn payments_that_leave_wait_in_a_share_of_their_own_and_go_by_what_they_pay_per_coin() {
         let (mut pool, state) = (Mempool::default(), chain());
         let room = Room::of(&state, money::reward(state.height()));
-        // `value` leaves; 79 more outputs of nothing make it large.
+        // `value` leaves; 79 more outputs of the least one holds make it large.
         let out = |n: u8, fee: u64, value: u64| {
             let mut tx = spend(&state, n, fee);
-            tx.t_outputs = (0..80).map(|_| tx::TOutput { value: 0, t_addr: [n; keys::T_ADDR] }).collect();
-            tx.t_outputs[0].value = value;
+            tx.t_outputs = (0..80).map(|_| tx::TOutput { value: tx::LEAST, t_addr: [n; keys::T_ADDR] }).collect();
+            tx.t_outputs[0].value = value - 79 * tx::LEAST;
             tx
         };
         let never = out(1, 9 * STEP, money::most_room(state.height()) + 1);
         assert_eq!(add(&mut pool, &state, &never), Err(Refused::Window), "no window lets it out");
         // Payments that can not go in the next block, at a high rate, until they fill the share.
-        let held = L_ROOM / out(1, STEP, 1).encode().len();
+        let held = L_ROOM / out(1, STEP, room.leaving).encode().len();
         let large = |n: u8| out(n, 9_000_000 * STEP, room.leaving + 1);
         for n in 0..held {
             assert_eq!(add(&mut pool, &state, &large(u8::try_from(n).unwrap())), Ok(()));
@@ -694,20 +734,38 @@ mod tests {
     #[test]
     fn transparent_parts_fill_their_share_of_the_pool_and_no_more() {
         // A flood of transparent payments at the floor, each paying more a byte than a shielded one,
-        // took the whole pool. Here unshielding spends with 800 transparent outputs, two of which pass the share.
-        let (mut pool, state) = (Mempool::default(), chain());
-        let open = |n: u8, fee: u64| {
-            let mut tx = spend(&state, n, fee);
-            tx.t_outputs = (0..800).map(|_| tx::TOutput { value: 1, t_addr: [n; keys::T_ADDR] }).collect();
+        // took the whole pool. Here spends of one public coin to 1,600 outputs, two of which pass the share.
+        let (mut pool, mut state) = (Mempool::default(), chain());
+        let keys = keys::transparent(&[5; 32], 0);
+        let mut coins = spend(&state, 9, STEP);
+        coins.t_outputs = (0..3).map(|_| tx::TOutput { value: 10_000_000, t_addr: keys::t_address(&keys) }).collect();
+        let made = coins.id();
+        apply(&mut state, vec![coins]);
+        let open = |n: u32, fee: u64| {
+            let mut tx = Tx { nullifiers: vec![], outputs: vec![], proof: vec![], fee, ..spend(&state, 0, fee) };
+            tx.t_inputs = vec![tx::TInput {
+                tx: made,
+                index: n,
+                key: (*keys.ml_dsa.verification_key.as_ref()).into(),
+                other: keys::t_other(&keys),
+                signature: [0; keys::T_SIGNATURE].into(),
+                locked: None,
+                fallback: None,
+                multi: None,
+                unsigned: None,
+            }];
+            tx.t_outputs = (0..1_600).map(|_| tx::TOutput { value: tx::LEAST, t_addr: [7; keys::T_ADDR] }).collect();
+            tx.t_outputs[0].value = 10_000_000 - 1_599 * tx::LEAST - fee;
+            tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [1; 32]).into();
             tx
         };
-        assert!(2 * open(1, STEP).transparent() > T_ROOM && open(1, STEP).transparent() <= T_ROOM);
-        // 44,800 public bytes: six steps of the floor.
-        let floor = open(1, 0).floor();
-        assert_eq!(floor, 6 * STEP);
-        assert_eq!(add(&mut pool, &state, &open(1, floor + STEP)), Ok(()));
-        assert_eq!(add(&mut pool, &state, &open(2, floor + STEP)), Err(Refused::Full), "no better than the one held");
-        assert_eq!(add(&mut pool, &state, &open(3, floor + 2 * STEP)), Ok(()), "a better one takes its place");
+        assert!(2 * open(0, STEP).transparent() > T_ROOM && open(0, STEP).transparent() <= T_ROOM);
+        // 96,936 public bytes: thirteen steps of the floor.
+        let floor = open(0, 0).floor();
+        assert_eq!(floor, 13 * STEP);
+        assert_eq!(add(&mut pool, &state, &open(0, floor + STEP)), Ok(()));
+        assert_eq!(add(&mut pool, &state, &open(1, floor + STEP)), Err(Refused::Full), "no better than the one held");
+        assert_eq!(add(&mut pool, &state, &open(2, floor + 2 * STEP)), Ok(()), "a better one takes its place");
         assert_eq!(pool.template(ALL).len(), 1);
         assert_eq!(add(&mut pool, &state, &spend(&state, 4, STEP)), Ok(()), "a shielded one at the floor still fits");
         assert_eq!(pool.template(ALL).len(), 2);
@@ -727,7 +785,16 @@ mod tests {
         assert!(2 * calling(1, 0).transparent() < T_ROOM);
         let fee = calling(1, 0).floor() + STEP;
         let held = calling(1, fee);
-        pool.put(Held { size: held.encode().len(), tx: held, nonce: 0, t_in: 0, leaves: 0, locked: false, open: None });
+        pool.put(Held {
+            size: held.encode().len(),
+            tx: held,
+            nonce: 0,
+            t_in: 0,
+            leaves: 0,
+            locked: false,
+            open: None,
+            stands: true,
+        });
         let tried = |pool: &mut Mempool, tx: Tx| {
             let nonce = stamp(&tx);
             pool.add(tx, nonce, &state, |_| true)
@@ -736,5 +803,184 @@ mod tests {
         assert!(matches!(tried(&mut pool, calling(3, fee + STEP)), Err(Refused::Invalid(_))), "room made");
         assert_eq!((pool.waiting(), pool.called), (1, C_ROOM * 2 / 3));
         assert_eq!(tried(&mut pool, spend(&state, 4, STEP)), Ok(()), "a payment that calls nothing still fits");
+    }
+
+    #[test]
+    fn a_block_takes_no_more_of_a_token_out_of_the_pool_than_is_there() {
+        let (mut pool, mut state) = (Mempool::default(), chain());
+        if !(tx::ASSETS_FROM..).contains(&state.height()) {
+            return; // not on a network where nothing is carried yet
+        }
+        let keys = keys::transparent(&[5; 32], 0);
+        let issuer = keys::t_address(&keys);
+        let points = |n| tx::Asset::Token(tx::Token { issuer, name: [1; 16], marks: 0, places: 0 }, n);
+        let mut coins = spend(&state, 9, STEP);
+        coins.t_outputs = vec![tx::TOutput { value: 100_000, t_addr: issuer }];
+        // Made in the open, then five into the pool, each from the last one's first output.
+        let from = |state: &State, made: Digest, notes: Tx, fee: u64| {
+            let mut tx = Tx { not_before: state.height(), fee, ..notes };
+            tx.t_inputs = vec![tx::TInput {
+                tx: made,
+                index: 0,
+                key: (*keys.ml_dsa.verification_key.as_ref()).into(),
+                other: keys::t_other(&keys),
+                signature: [0; keys::T_SIGNATURE].into(),
+                locked: None,
+                fallback: None,
+                multi: None,
+                unsigned: None,
+            }];
+            tx.carried = vec![(0, points(5))];
+            tx
+        };
+        let signed = |mut tx: Tx| {
+            tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [1; 32]).into();
+            tx
+        };
+        let coins = {
+            let id = coins.id();
+            apply(&mut state, vec![coins]);
+            id
+        };
+        let open = Tx { nullifiers: vec![], outputs: vec![], proof: vec![], ..spend(&state, 0, 0) };
+        let mut made = from(&state, coins, open, 9 * STEP);
+        made.t_outputs = vec![tx::TOutput { value: 100_000 - 9 * STEP, t_addr: issuer }];
+        let made = signed(made);
+        let id = made.id();
+        apply(&mut state, vec![made]);
+        let into = |asset: tx::Asset, fee: u64| {
+            signed(Tx { carried: vec![(0, asset)], ..from(&state, id, spend(&state, 20, fee), fee) })
+        };
+        // What goes in is what the coins spent carry, no more, no less and nothing else; the least fee is its deposit.
+        let another = tx::Asset::Token(tx::Token { issuer, name: [2; 16], marks: 0, places: 0 }, 5);
+        for wrong in [points(4), points(6), another] {
+            let refused = add(&mut Mempool::default(), &state, &into(wrong, tx::asset::DEPOSIT));
+            assert_eq!(refused, Err(Refused::Invalid(Reject::Asset)));
+        }
+        let cheap = into(points(5), tx::asset::DEPOSIT - 1);
+        assert_eq!(add(&mut Mempool::default(), &state, &cheap), Err(Refused::Fee));
+        let enters = into(points(5), tx::asset::DEPOSIT);
+        assert_eq!(add(&mut Mempool::default(), &state, &enters), Ok(()));
+        apply(&mut state, vec![enters]);
+        assert_eq!(state.inside(0, &points(1).id()), 5);
+
+        let leaves = |n: u8, fee: u64| {
+            let mut tx = spend(&state, n, fee);
+            tx.t_outputs = vec![tx::TOutput { value: tx::asset::DEPOSIT, t_addr: [n; keys::T_ADDR] }];
+            tx.carried = vec![(0, points(3))];
+            tx
+        };
+        let (best, next) = (leaves(30, 6 * STEP), leaves(31, 5 * STEP));
+        for tx in [&next, &best, &spend(&state, 32, 2 * STEP)] {
+            assert_eq!(add(&mut pool, &state, tx), Ok(()));
+        }
+        let room = Room::of(&state, money::reward(state.height()));
+        let ids = |room| pool.template(room).into_iter().map(Tx::id).collect::<Vec<_>>();
+        assert!(ids(room).len() == 2 && ids(room)[0] == best.id(), "the one that pays more, and what takes out none");
+        apply(&mut state.clone(), pool.template(room).into_iter().map(copy).collect());
+        // A merge with the other one leaves no room for it, and is not given again.
+        let first = [copy(&next)];
+        assert_eq!(ids(Room { first: &first, ..room }), [spend(&state, 32, 2 * STEP).id()]);
+    }
+
+    #[test]
+    fn calls_to_full_contracts_wait_until_their_last_block_and_fill_a_block_s_steps_and_no_more() {
+        let (mut pool, mut state) = (Mempool::default(), chain());
+        if !(tx::FULL_FROM..).contains(&state.height()) {
+            return; // not on a network where they have yet to begin
+        }
+        let keys = keys::transparent(&[5; 32], 0);
+        let mut coins = spend(&state, 9, STEP);
+        coins.t_outputs = (0..11).map(|_| tx::TOutput { value: 1_000_000, t_addr: keys::t_address(&keys) }).collect();
+        let made = coins.id();
+        apply(&mut state, vec![coins]);
+        // Each puts a contract on the chain; no program is run while it waits.
+        let calls = |n: u32, most: u64, until: u64| {
+            let mut tx = Tx { nullifiers: vec![], outputs: vec![], proof: vec![], ..spend(&state, 0, 0) };
+            tx.t_inputs = vec![tx::TInput {
+                tx: made,
+                index: n,
+                key: (*keys.ml_dsa.verification_key.as_ref()).into(),
+                other: keys::t_other(&keys),
+                signature: [0; keys::T_SIGNATURE].into(),
+                locked: None,
+                fallback: None,
+                multi: None,
+                unsigned: None,
+            }];
+            let (words, gives, names) = (vec![], vec![], tx::full::Names::new());
+            let (to, back) = (tx::To::New(b"a program".to_vec()), [7; keys::T_ADDR]);
+            tx.full =
+                Some(tx::Full { to, words, coins: 0, lays: 0, gives, back, least: (0, vec![]), until, most, names });
+            tx.fee = tx.floor();
+            tx.t_outputs = vec![tx::TOutput { value: 1_000_000 - tx.fee, t_addr: back }];
+            tx.fee = tx.floor();
+            tx.t_outputs[0].value = 1_000_000 - tx.fee;
+            tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [1; 32]).into();
+            tx
+        };
+        let now = state.height();
+        let light = calls(0, 1_000_000, now);
+        assert_eq!(light.fee, 3 * STEP, "one step of the fee for each 400,000 of the call");
+        let mut cheap = copy(&light);
+        cheap.fee = 2 * STEP;
+        assert_eq!(add(&mut pool, &state, &cheap), Err(Refused::Fee));
+        for tx in (1..11).map(|n| calls(n, tx::full::STEPS, now + 5)).chain([copy(&light)]) {
+            assert_eq!(add(&mut pool, &state, &tx), Ok(()));
+            pool.opens(&tx.id(), Instant::now());
+        }
+        assert!(pool.public().is_empty(), "no relay signs for what has a last block");
+        let ids = |room| pool.template(room).into_iter().map(Tx::id).collect::<Vec<_>>();
+        let room = Room::of(&state, money::reward(now));
+        assert_eq!((ids(room).len(), ids(room)[0]), (10, light.id()), "it pays more for each step, and one waits");
+        assert_eq!(ids(Room { block: 500_000, ..room }), [light.id()], "what a call may come to has room too");
+        apply(&mut state, vec![]);
+        pool.settle(&state);
+        assert_eq!((pool.waiting(), pool.held(&light.id()).is_none()), (10, true));
+        let one = pool.template(ALL)[0].id();
+        pool.drops(&one);
+        assert_eq!(pool.waiting(), 9);
+    }
+
+    #[test]
+    fn relays_are_given_no_payment_whose_contract_read_the_tip() {
+        use contract::{KIND, op};
+        let (mut pool, mut state) = (Mempool::default(), chain());
+        if !(tx::ASSETS_FROM..).contains(&state.height()) {
+            return; // not on a network where nothing is carried yet
+        }
+        let keys = keys::transparent(&[5; 32], 0);
+        let mut coins = spend(&state, 9, STEP);
+        coins.t_outputs = (0..2).map(|_| tx::TOutput { value: 100_000, t_addr: keys::t_address(&keys) }).collect();
+        let made = coins.id();
+        apply(&mut state, vec![coins]);
+        // Each makes a token by the leave of the code it brings.
+        let calls = |n: u32, code: &[u8]| {
+            let token = tx::Token { issuer: keys::t_contract(code), name: [b'a'; 16], marks: 0, places: 0 };
+            let mut tx = Tx { nullifiers: vec![], outputs: vec![], proof: vec![], ..spend(&state, 0, 20 * STEP) };
+            tx.t_inputs = vec![tx::TInput {
+                tx: made,
+                index: n,
+                key: (*keys.ml_dsa.verification_key.as_ref()).into(),
+                other: keys::t_other(&keys),
+                signature: [0; keys::T_SIGNATURE].into(),
+                locked: None,
+                fallback: None,
+                multi: None,
+                unsigned: None,
+            }];
+            tx.t_outputs = vec![tx::TOutput { value: 100_000 - 20 * STEP, t_addr: [7; keys::T_ADDR] }];
+            tx.carried = vec![(0, tx::Asset::Token(token, 1))];
+            tx.calls = vec![tx::Called { code: code.to_vec(), args: vec![] }];
+            tx.t_inputs[0].signature = keys::t_sign(&keys, &tx.id(), [1; 32]).into();
+            tx
+        };
+        let (stands, ends) = (calls(0, &[KIND]), calls(1, &[KIND, op::HEIGHT, op::DROP]));
+        for tx in [&stands, &ends] {
+            assert_eq!(add(&mut pool, &state, tx), Ok(()));
+            pool.opens(&tx.id(), Instant::now());
+        }
+        let ids: Vec<Digest> = pool.public().into_iter().map(|(id, _)| id).collect();
+        assert_eq!((pool.template(ALL).len(), ids), (2, vec![stands.id()]));
     }
 }

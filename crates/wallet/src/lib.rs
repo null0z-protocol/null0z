@@ -8,26 +8,39 @@
 
 pub mod arriving;
 mod backup;
+pub mod calling;
 mod disclosure;
+pub mod escrow;
 mod fees;
 mod ledger;
 mod node;
+pub mod offer;
 mod public;
 mod relays;
+pub mod ruled;
+pub mod sale;
 mod savings;
 mod spending;
 mod text;
+pub mod told;
+pub mod trade;
 
-pub use backup::{lock, seed, unlock, words};
+pub use backup::{Unlocked, lock, seed, unlock, words};
 pub use disclosure::{Disclosure, report};
-pub use fees::{at_most, choose, fee, fee_at, fullest, gather, parts, public_parts, shield_fee, shieldings, spread};
-pub use ledger::{AHEAD, BONDS, CHANGE, Ledger, Move, SITES, Sites, store, store_key, stored};
+pub use fees::{
+    at_most, choose, crumbs, fee, fee_at, fullest, gather, gather_beside, holding, parts, public_parts, shield_fee,
+    shieldings, spread,
+};
+pub use ledger::{AHEAD, BONDS, CHANGE, Kept, Ledger, Move, SITES, Sites, forms, store, store_key, stored};
 #[cfg(feature = "ask-times")]
 pub use node::unix;
-pub use node::{Checkpoint, Keep, Node, UNDER, arrives, birthday, birthday_file, born_now, checkpoint, clock, hand};
-pub use public::{Public, give, held, pay, transparent};
+pub use node::{
+    ASKED, Checkpoint, Keep, Level, Node, Reads, SPOILT, UNDER, arrives, birthday, birthday_file, born_now, checkers,
+    checkpoint, clock, hand,
+};
+pub use public::{Came, Public, carry, give, held, pay, transparent};
 pub use relays::{
-    FIRSTS, KEPT, REFUSED, TERM, TOO_LARGE, UNTAKEN, UNWRAPPED, apart, backed, cover, draw, first, kept_firsts,
+    FIRSTS, KEPT, REFUSED, TERM, TOO_LARGE, UNTAKEN, UNWRAPPED, another, apart, backed, cover, draw, first, kept_firsts,
 };
 pub use savings::{Saved, save, secret, stale};
 pub use spending::{prove, spend, total};
@@ -35,11 +48,13 @@ pub use text::{lock_parse, lock_text, parse, text};
 
 use hash::Digest;
 use keys::{Address, Seed};
-use note::{LockHash, MEMO, Note, Output};
+use note::{LockHash, MEMO, Note, Output, Terms};
 use public::mark;
 use savings::{opens, secrets};
+use std::panic::resume_unwind;
+use std::thread;
 use tree::DEPTH;
-use tx::{TOutput, Tx, take};
+use tx::{Asset, TOutput, Tx, take};
 use zeroize::Zeroizing;
 
 /// Blocks a saved note is its wallet's alone, about a year (a day on the public test network). From then on
@@ -63,6 +78,9 @@ pub const RENEW: u64 = if cfg!(feature = "test-network") {
 /// Blocks before the end of what a node gave at which the view is saved: a chain that changes its last blocks
 /// leaves the saved view good. Provisional.
 pub const SETTLED: usize = 20;
+/// Blocks a payment may go unmined before the wallet sends it again: wrapped for a path of nodes, it is lost
+/// if one of them drops it, and nothing says so. One in the open can be cancelled from then on. Provisional.
+pub const AGAIN: u64 = 2;
 /// Blocks between the views a long reading hands over as it goes ([`Node::part`]), a multiple of `STEP`: a
 /// reading that is stopped, by a lock or with the program, goes on from the last of them. Provisional.
 pub const PART: u64 = 5 * STEP;
@@ -77,6 +95,9 @@ pub fn saved_at(last: u64) -> Option<u64> {
     last.checked_sub(SETTLED as u64).map(|height| height - height % STEP)
 }
 
+/// The fewest outputs a thread of its own tries ([`Viewer::each`]). Provisional.
+const SHARE: usize = 32;
+
 /// Whether `ledger`'s last block is one a view is saved at, so a payment may name its root before the chain is
 /// read on.
 #[must_use]
@@ -85,7 +106,7 @@ pub fn rounded(ledger: &Ledger) -> bool {
 }
 /// Bytes of a note in a saved view: its place, address, owner tag, `r`, nullifier, whether a bond's return and path,
 /// then the note.
-const COIN: usize = 4 + 8 + 8 + 4 + 64 + 64 + 64 + 1 + DEPTH * 64 + 8 + 64 + MEMO + note::LOCK;
+const COIN: usize = 4 + 8 + 8 + 4 + 64 + 64 + 64 + 64 + 1 + DEPTH * 64 + 8 + 8 + 64 + 64 + MEMO + note::LOCK;
 /// Bytes of a sent payment in a saved view.
 const PAID: usize = 64 + 64 + 4 * 8 + MEMO;
 /// The bytes of a move in the store: its transaction, index, address, value, height and whether it was spent.
@@ -137,6 +158,8 @@ pub struct Owned {
     pub note: Note,
     /// Its randomness, the rest of the opening the spend proof needs.
     pub r: Zeroizing<Digest>,
+    /// Its second commitment, which its leaf in the tree holds beside the first.
+    pub cm2: Digest,
     /// The nullifier that will mark it spent.
     pub nullifier: Digest,
     /// Whether it is a bond's return, whose value the chain shows as a reward's.
@@ -150,15 +173,28 @@ pub struct Viewer {
     nk: Zeroizing<Digest>,
     /// What the secrets of the wallet's saved notes come from.
     saving: Zeroizing<Digest>,
+    /// What the secrets of the escrows it paid come from.
+    escrow: Zeroizing<Digest>,
+    /// What its private sales and what it paid into private contracts are found by; `None` in a view read with no words,
+    /// which finds nothing.
+    sales: Option<sale::Sales>,
+    /// The key of transparent address 0 as contracts know it, which takes the wallet's offers back.
+    selling: Digest,
 }
 
 impl Viewer {
     /// Watches addresses `0..count` of `seed`.
     #[must_use]
     pub fn new(seed: &Seed, count: u32) -> Viewer {
-        let watched = |(index, to): (u32, Address)| (keys::view(seed, index), to.owner, to.owner2);
-        let addresses = (0..).zip(keys::addresses(seed, 0..count)).map(watched).collect();
-        Viewer { addresses, nk: keys::nk(seed), saving: secrets(seed) }
+        let tags = keys::Tags::new(seed);
+        let watched = |index| {
+            let (owner, owner2) = tags.of(index);
+            (keys::view(seed, index), owner, owner2)
+        };
+        let addresses = (0..count).map(watched).collect();
+        let selling = contract::kit::key(&keys::t_ml_dsa(seed, 0));
+        let (saving, escrow, sales) = (secrets(seed), escrow::key(seed), Some(sale::Sales::new(seed, tags)));
+        Viewer { addresses, nk: keys::nk(seed), saving, escrow, sales, selling }
     }
 
     /// The addresses watched, as a payer is given them.
@@ -173,35 +209,65 @@ impl Viewer {
     }
 
     /// Whether the note is the wallet's to spend: under no lock, or under one the wallet made when it saved the
-    /// note. Anyone can pay an address a note under a lock of their own choosing and take it back when they
-    /// like, so such a note is no part of a balance.
+    /// note or put it up for sale. Anyone can pay an address a note under a lock of their own choosing and take it back
+    /// when they like, so such a note is no part of a balance.
     fn spendable(&self, note: &Note) -> bool {
-        note.lock.as_ref().is_none_or(|lock| lock.hash == note::locked_by(lock.with, &opens(&self.saving, &note.rho)))
+        match &note.lock {
+            // Found only where the wallet itself pays one ([`Viewer::scan`]).
+            None | Some(Terms::Sale(_)) => true,
+            Some(Terms::Rule(_)) => false,
+            Some(Terms::Swap(lock)) => lock.hash == note::locked_by(lock.with, &opens(&self.saving, &note.rho)),
+        }
     }
 
     /// The wallet's notes among `outputs`, given with their tree positions. Each output costs one ML-KEM
-    /// decapsulation per watched address (spec: "Receiving").
+    /// decapsulation per watched address (spec: "Receiving"). A note for sale is the wallet's only at the owner tags made
+    /// for that sale, which its words alone tell.
     #[must_use]
     pub fn scan<'a>(&self, outputs: impl IntoIterator<Item = (u64, &'a Output)>) -> Vec<Owned> {
         let mut found = Vec::new();
         for (position, output) in outputs {
             for (address, (view, owner, owner2)) in (0u32..).zip(&self.addresses) {
-                if let Some((note, r)) = note::receive(output, view, owner, owner2) {
+                let mut at = (address, *owner, *owner2);
+                let tags = |note: &Note| {
+                    if let (Some(Terms::Sale(_)), Some(sales)) = (&note.lock, &self.sales) {
+                        at = sales.at(&note.rho);
+                    }
+                    (at.1, at.2)
+                };
+                // With no words, one for sale could as well be a stranger's lock on a note paid to the address.
+                let known = |(note, _): &(Note, _)| self.sales.is_some() || !matches!(note.lock, Some(Terms::Sale(_)));
+                if let Some((note, r)) = note::receive_at(output, view, tags).filter(known) {
                     let nullifier = note::nullifier(&note, &self.nk, &r);
-                    let owner = *owner;
+                    let ((address, owner, _), cm2) = (at, output.cm2);
                     let (pool, height, returned) = (0, 0, false);
-                    found.push(Owned { pool, position, height, address, owner, note, r, nullifier, returned });
+                    found.push(Owned { pool, position, height, address, owner, note, r, cm2, nullifier, returned });
                 }
             }
         }
         found
     }
 
+    /// [`Viewer::scan`] of each of `outputs` apart, their positions left 0: on half the processors where they are many, or
+    /// a full block's take longer than its work.
+    pub(crate) fn each(&self, outputs: &[&Output]) -> Vec<Vec<Owned>> {
+        let threads = thread::available_parallelism().map_or(1, usize::from).div_ceil(2);
+        let share = outputs.len().div_ceil(threads).max(SHARE);
+        let one = |outputs: &[&Output]| outputs.iter().map(|output| self.scan([(0, *output)])).collect::<Vec<_>>();
+        if outputs.len() <= share {
+            return one(outputs);
+        }
+        thread::scope(|scope| {
+            let parts: Vec<_> = outputs.chunks(share).map(|part| scope.spawn(move || one(part))).collect();
+            parts.into_iter().flat_map(|part| part.join().unwrap_or_else(|e| resume_unwind(e))).collect()
+        })
+    }
+
     /// The notes saved with this wallet as their backup, from the pointers among `found`. Anyone can send a
     /// pointer, so each is good only once the chain holds its `cm`, and unspent while it lacks its `nullifier`.
     #[must_use]
     pub fn saved(&self, found: &[Owned]) -> Vec<Saved> {
-        found.iter().filter(|owned| owned.note.value == 0).filter_map(|owned| self.pointed(&owned.note.memo)).collect()
+        found.iter().filter(|owned| owned.note.empty()).filter_map(|owned| self.pointed(&owned.note.memo)).collect()
     }
 
     /// The saved note a pointer's memo opens, if the memo is one and the note comes back to this wallet.
@@ -209,9 +275,11 @@ impl Viewer {
         let b = &mut memo.strip_prefix(POINTER)?;
         let value = u64::from_le_bytes(*tx::take(b)?);
         let (rho, r, owner) = (*tx::take(b)?, Zeroizing::new(*tx::take(b)?), *tx::take(b)?);
-        let lock = note::lock_from(b.get(..note::LOCK)?)?;
+        let Terms::Swap(lock) = note::lock_from(tx::take::<{ note::LOCK }>(b)?)? else { return None };
         let ours = self.addresses.iter().any(|(_, tag, _)| *tag == lock.refund);
-        let note = Note { value, rho, memo: [0; note::MEMO], lock: Some(lock) };
+        let mut memo = [0; note::MEMO];
+        memo[..b.len()].copy_from_slice(b);
+        let note = Note { value, thing: note::Thing::NONE, rho, memo, lock: Some(Terms::Swap(lock)) };
         // A locked note's nullifier comes from `r`, whoever spends it: no `nk` goes in. Not so at value 0.
         let (cm, nullifier) = (note::commit(&note, &owner, &r), note::nullifier(&note, &r, &r));
         (ours && value > 0).then_some(Saved { note, owner, r, cm, nullifier })
@@ -219,6 +287,7 @@ impl Viewer {
 }
 
 /// What one shielded transaction spends and pays.
+#[derive(Default)]
 pub struct Payment<'a> {
     /// The wallet's notes to spend, each with its path under the anchor.
     pub coins: &'a [Spent<'a>],
@@ -230,12 +299,26 @@ pub struct Payment<'a> {
     pub t_to: Vec<TOutput>,
     /// The fee: [`fee`] for these coins and payments, a saving counted as two payments.
     pub fee: u64,
-    /// A swap's lock on the one payment, or the secret that claims the locked coin spent (spec: "Swaps").
+    /// A swap's lock on the one payment, an escrow's on the first of two, or the secret that claims the locked coin
+    /// spent (spec: "Swaps").
     pub swap: Option<Swap>,
     /// Savings to make, as [`save`] does: the backup wallet's address and the value.
     pub save: Option<(&'a Address, u64)>,
     /// A relay's bond to post.
     pub bond: Option<Posting>,
+    /// What of the one token or object the coins hold goes on: the rest stays with the wallet.
+    pub passing: Option<Passing>,
+}
+
+/// Where a payment takes a token or an object (spec: "Tokens and objects in a note").
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Passing {
+    /// This amount of what the notes hold, to the first address paid.
+    Paid(u64),
+    /// What the one transparent coin spent carries, into the pool.
+    Entering(Asset),
+    /// This of what the notes hold, out of the pool on the first transparent output.
+    Leaving(Asset),
 }
 
 /// A relay's bond to post, whose returns come back to the wallet's address 0.
@@ -265,6 +348,32 @@ pub enum Swap {
     },
     /// The secret that opens the lock of the one locked coin spent, as the transaction's `reveal`.
     Claim([u8; 32]),
+    /// An escrow ([`escrow`]): the first of two payments is locked as [`Swap::Lock`] locks one, to the hash of a secret
+    /// the wallet's words make from its `rho`, and the second, the arbiter's, carries that secret in its memo.
+    Escrow {
+        /// The height from which this wallet takes it back.
+        height: u64,
+    },
+    /// A trade's payment ([`trade`]): the one payment is locked as [`Swap::Lock`] locks one, to the hash of a secret
+    /// the wallet's words make from its `rho`, which the seller learns when this wallet takes the item.
+    Trade {
+        /// The height from which this wallet takes it back.
+        height: u64,
+    },
+    /// Puts what the one payment passes on up for sale ([`sale`]): it goes to an address of this wallet's made for the
+    /// sale, whichever is named, under a lock that opens to whoever pays the price.
+    Sale {
+        /// The price.
+        price: u64,
+    },
+    /// Pays the price of an [`Offer`](sale::Offer) at its place, in the transaction's first output, which lets the note
+    /// for sale among the coins go. It stands for a payment: there is no other.
+    Buy {
+        /// The price.
+        price: u64,
+        /// The place.
+        place: sale::Place,
+    },
 }
 
 /// A note with its path under the newest root.
@@ -296,6 +405,9 @@ pub struct Paid {
     /// Whether the wallet's public coins paid it in the open (`pay-public`): its `nullifier` is then the
     /// transaction's ID, which no nullifier is.
     pub open: bool,
+    /// Whether a block gave a coin of one paid in the open to another transaction, as its cancel: it can be mined no
+    /// longer. One not mined only because its block is on another chain is not ended.
+    pub ended: bool,
 }
 
 /// A transaction the wallet sent that can still be mined, and what it spends: none of that pays for another before
@@ -311,8 +423,8 @@ pub struct Sent {
     pub pool: Option<u32>,
     /// The height from which no block takes its anchor, known once that pool's root is another.
     pub ends: Option<u64>,
-    /// The height from which its pool is too old for what it does: only notes leave a pool older than the one before
-    /// the newest. `None` if it does nothing else.
+    /// The height from which no block takes it: its pool is too old for what it does, since only notes leave a pool older
+    /// than the one before the newest, or it is a call past its last block ([`tx::Full::until`]). `None` if it is neither.
     pub aged: Option<u64>,
     /// What it spends: notes by their nullifier, transparent coins by [`Public::mark`].
     pub spends: Vec<Digest>,
@@ -331,12 +443,13 @@ impl Sent {
         let coins = tx.t_inputs.iter().map(|input| mark(input.tx, input.index));
         let only = tx.t_inputs.is_empty() && tx.t_outputs.is_empty() && tx.bond.is_none();
         let pool = tx.shielded().then_some(tx.pool);
+        let sealed = pool.filter(|_| !only).and_then(|pool| Some(money::OPENINGS.get(pool as usize)?.1));
         Sent {
             key: tx.nullifiers.first().copied().unwrap_or_else(|| tx.id()),
             at,
             pool,
             ends: None,
-            aged: pool.filter(|_| !only).and_then(|pool| Some(money::OPENINGS.get(pool as usize)?.1)),
+            aged: tx.full.as_ref().map(|full| full.until.saturating_add(1)).or(sealed),
             spends: tx.nullifiers.iter().copied().chain(coins).collect(),
             id: Some(tx.id()),
         }
@@ -373,7 +486,7 @@ impl Paid {
     /// A payment sent at `at` with `amount` and `fee`, not mined yet: neither a shielding nor paid in the open.
     #[must_use]
     pub fn sent(nullifier: Digest, owner: Digest, (amount, fee, at): (u64, u64, u64), memo: [u8; MEMO]) -> Paid {
-        Paid { nullifier, owner, amount, fee, at, mined: None, memo, public: false, open: false }
+        Paid { nullifier, owner, amount, fee, at, mined: None, memo, public: false, open: false, ended: false }
     }
 
     /// A payment as [`Ledger::encode`] wrote it, before its kind (`public`, `open`) is read from its own chunk.
@@ -382,7 +495,7 @@ impl Paid {
         let (nullifier, owner) = (*take(b)?, *take(b)?);
         let [amount, fee, at, mined] = take::<32>(b)?.as_chunks().0.first_chunk()?.map(u64::from_le_bytes);
         let (mined, memo) = ((mined != u64::MAX).then_some(mined), *take(b)?);
-        Some(Paid { nullifier, owner, amount, fee, at, mined, memo, public: false, open: false })
+        Some(Paid { nullifier, owner, amount, fee, at, mined, memo, public: false, open: false, ended: false })
     }
 }
 

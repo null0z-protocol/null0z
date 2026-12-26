@@ -1,0 +1,13 @@
+# Money one person puts aside for another, who may take so much of it at a time and then has to wait.
+# Whoever put it aside may do as they like with it at any time.
+
+state giver:4 taker:4 at_a_time wait next
+
+need taken = 1 and taken2 = 0 and goes_on2 = 0
+
+need secret = before.giver
+  or (secret = before.taker and goes_on = 1 and out1.amount = in.amount
+    and out1.value + before.at_a_time >= in.value
+    and height >= before.next and after.next = before.next + before.wait
+    and after.giver = before.giver and after.taker = before.taker
+    and after.at_a_time = before.at_a_time and after.wait = before.wait)

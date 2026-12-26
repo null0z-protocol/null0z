@@ -1,15 +1,16 @@
-//! The convert by 256-entry tables, one per medium position: the reference.
+//! The convert by each byte's halves, one map per medium position: no table is read at a place the witness says.
 
 use alloc::vec::Vec;
 
 use p3_binary_field::Poly320;
+use p3_binary_field::byteslice::{Halves, OUT_BYTES, values};
 use p3_field::PrimeCharacteristicRing;
 
 use crate::skip::{SKIP_SIZE, phi8};
 use crate::zerocheck::fixed::{MEDIUM_VALUES, gamma_powers};
 
-/// `g^b phi8(v)` for every medium position `b` and byte `v`.
-pub(crate) struct ConvertTables(Vec<[Poly320; 256]>);
+/// The map `v` to `g^b phi8(v)` for every medium position `b`.
+pub(crate) struct ConvertTables(Vec<Halves<OUT_BYTES>>);
 
 impl ConvertTables {
     /// The tables, built once per sweep.
@@ -17,7 +18,7 @@ impl ConvertTables {
         Self(
             gamma_powers()
                 .iter()
-                .map(|&g| core::array::from_fn(|v| g * phi8(v as u8)))
+                .map(|&g| Halves::weighted(&core::array::from_fn(|bit| g * phi8(1 << bit))))
                 .collect(),
         )
     }
@@ -50,15 +51,14 @@ impl Convert {
         eq_lo: Poly320,
     ) {
         debug_assert!(ab.len() <= MEDIUM_VALUES);
-        for lane in 0..SKIP_SIZE {
-            let mut cf_ab = Poly320::ZERO;
-            let mut cf_c = Poly320::ZERO;
-            for ((row, ab), c) in tables.0.iter().zip(ab).zip(c) {
-                cf_ab += row[usize::from(ab[lane])];
-                cf_c += row[usize::from(c[lane])];
+        for (lanes, rows) in [(&mut self.ab, ab), (&mut self.c, c)] {
+            let mut sums = [[0; SKIP_SIZE]; OUT_BYTES];
+            for (map, row) in tables.0.iter().zip(rows) {
+                map.add(row, &mut sums);
             }
-            self.ab[lane] += cf_ab * eq_lo;
-            self.c[lane] += cf_c * eq_lo;
+            for (lane, value) in lanes.iter_mut().zip(values(&sums)) {
+                *lane += value * eq_lo;
+            }
         }
     }
 

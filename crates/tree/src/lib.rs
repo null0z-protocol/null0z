@@ -3,7 +3,14 @@
 //! A node keeps only the frontier, the last left child on each level, so an append costs 40 hashes and nothing grows
 //! with the tree. Each wallet keeps the paths of its own notes. Empty leaves are 64 zero bytes; no commitment is.
 
+use std::hint::black_box;
+
 use hash::{Digest, Tag, pair};
+
+mod branches;
+mod set;
+pub use branches::{Branches, NEAR};
+pub use set::Set;
 
 /// Levels from leaf to root: room for 2^40 commitments, thousands of years of full blocks.
 pub const DEPTH: usize = 40;
@@ -15,6 +22,12 @@ pub const ENCODED: usize = 8 + 64 + DEPTH * 64;
 #[must_use]
 pub fn over(roots: &[Digest]) -> Digest {
     hash::hash(Tag::Pools, &roots.iter().map(|root| &root[..]).collect::<Vec<_>>())
+}
+
+/// The leaf of an output: its two commitments as one, so that a note is in the tree with both or not at all.
+#[must_use]
+pub fn leaf(cm: &Digest, cm2: &Digest) -> Digest {
+    pair(Tag::Leaf, cm, cm2)
 }
 
 /// The tree, kept as its frontier.
@@ -98,24 +111,31 @@ impl Tree {
 #[must_use]
 pub fn holds(root: &Digest, cm: &Digest, position: u64, path: &[Digest; DEPTH]) -> bool {
     let top = path.iter().enumerate().fold(*cm, |node, (level, sibling)| {
-        if position >> level & 1 == 0 { pair(Tag::Node, &node, sibling) } else { pair(Tag::Node, sibling, &node) }
+        // No branch on the side: a spender's own check runs this too, and the position is their secret.
+        let right = black_box(u8::from(position >> level & 1 == 1)).wrapping_neg();
+        let side = |mask: u8| -> Digest { std::array::from_fn(|at| node[at] ^ (node[at] ^ sibling[at]) & mask) };
+        pair(Tag::Node, &side(right), &side(!right))
     });
     top == *root
 }
 
-/// Brings `path`, of the commitment at `position`, up to date with `tree`, which has just had the later `cm` added.
-/// A wallet does this for each note it holds as each commitment arrives, so its paths always lead to the newest
-/// root. One sibling changes: the one whose part of the tree `cm` fell in.
-pub fn follow(path: &mut [Digest; DEPTH], position: u64, tree: &Tree, cm: &Digest) {
+/// Brings `paths`, each with the position of its commitment, up to date with `tree`, which has just had the later `cm`
+/// added. A wallet does this for the notes it holds as each commitment arrives, so their paths always lead to the newest
+/// root. One sibling of each changes: the one whose part of the tree `cm` fell in. What is hashed is the same for any
+/// number of paths, so the time a wallet takes does not tell how many notes it has.
+pub fn follow<'a>(paths: impl IntoIterator<Item = (u64, &'a mut [Digest; DEPTH])>, tree: &Tree, cm: &Digest) {
     let (last, siblings) = (tree.size.saturating_sub(1), tree.path());
-    let mut node = *cm;
-    for level in 0..DEPTH {
-        if (position >> level) ^ (last >> level) == 1 {
-            path[level] = node;
-            return;
+    // The node over `cm` at each level.
+    let mut nodes = [*cm; DEPTH];
+    for level in 1..DEPTH {
+        let (node, sibling) = (nodes[level - 1], &siblings[level - 1]);
+        let left = last >> (level - 1) & 1 == 0;
+        nodes[level] = if left { pair(Tag::Node, &node, sibling) } else { pair(Tag::Node, sibling, &node) };
+    }
+    for (position, path) in paths {
+        if let Some(level) = (position ^ last).checked_ilog2() {
+            path[level as usize] = nodes[level as usize];
         }
-        let sibling = &siblings[level];
-        node = if last >> level & 1 == 0 { pair(Tag::Node, &node, sibling) } else { pair(Tag::Node, sibling, &node) };
     }
 }
 
@@ -157,9 +177,7 @@ mod tests {
         let leaves = leaves(11);
         for cm in &leaves {
             tree.append(*cm);
-            for (position, path) in (0..).zip(&mut paths) {
-                follow(path, position, &tree, cm);
-            }
+            follow((0..).zip(&mut paths), &tree, cm);
             paths.push(tree.path());
             for (position, path) in paths.iter().enumerate() {
                 assert!(holds(&tree.root(), &leaves[position], position as u64, path));

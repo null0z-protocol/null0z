@@ -11,9 +11,10 @@ workspace = true
 [features]
 # The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
 # own, so its transactions are no other network's.
-public-test-network = []
+public-test-network = ["chain/public-test-network"] # its block 0 too, which every transaction's ID binds
 
 [dependencies]
+chain = { version = "0.1.0", path = "../chain" } # block 0's ID, which every transaction's ID binds
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # the types of the encapsulations an output carries

@@ -377,6 +377,9 @@ where
         {
             return Err(CommitmentError::FalseClaim { index });
         }
+        if !proof.opening.opened() {
+            return Err(CommitmentError::Remade);
+        }
         Ok(proof)
     }
 
@@ -438,8 +441,10 @@ mod tests {
     use alloc::vec::Vec;
 
     use p3_binary_field::{Poly64, Poly192, fold_rows};
+    use p3_commit::{BatchOpening, BatchOpeningRef, MmcsProofGeometry};
     use p3_field::PrimeCharacteristicRing;
     use p3_keccak::Keccak256Hash;
+    use p3_matrix::{Dimensions, Matrix};
     use p3_multilinear_util::point::Point;
     use p3_sumcheck::ring_switch::bits::BitPacking;
     use p3_whir::{QueryOpenings, WhirConfigError};
@@ -723,6 +728,16 @@ mod tests {
         verify(&commitment, &proof).unwrap();
         assert!(verify(&pcs().masking(), &proof).is_err());
 
+        // A round that opened nothing is told from the rest: its commitment came out otherwise.
+        assert!(proof.opening.opened());
+        let mut changed = proof.clone();
+        match &mut changed.opening.rounds[0].openings {
+            QueryOpenings::Extension(opened) => opened.rows.clear(),
+            QueryOpenings::Base(opened) => opened.rows.clear(),
+        }
+        assert!(!changed.opening.opened());
+        assert!(verify(&commitment, &changed).is_err());
+
         let mut changed = proof.clone();
         changed.opening.final_mask.as_mut().unwrap().word[0] += Poly192::ONE;
         assert!(verify(&commitment, &changed).is_err());
@@ -761,6 +776,101 @@ mod tests {
             .as_mut()
             .unwrap() += Poly192::ONE;
         assert!(verify(&commitment, &changed).is_err());
+    }
+
+    /// The preset's tree, which opens no rows: as one does whose codeword did not come out twice the same.
+    #[derive(Clone)]
+    struct Unopened(keccak64::Mmcs);
+
+    impl Mmcs<Poly64> for Unopened {
+        type ProverData<M> = <keccak64::Mmcs as Mmcs<Poly64>>::ProverData<M>;
+        type Commitment = <keccak64::Mmcs as Mmcs<Poly64>>::Commitment;
+        type Proof = <keccak64::Mmcs as Mmcs<Poly64>>::Proof;
+        type MultiProof = <keccak64::Mmcs as Mmcs<Poly64>>::MultiProof;
+        type Error = <keccak64::Mmcs as Mmcs<Poly64>>::Error;
+
+        fn proof_geometry(&self, log_height: usize) -> Option<MmcsProofGeometry> {
+            self.0.proof_geometry(log_height)
+        }
+
+        fn commit<M: Matrix<Poly64>>(
+            &self,
+            inputs: Vec<M>,
+        ) -> (Self::Commitment, Self::ProverData<M>) {
+            self.0.commit(inputs)
+        }
+
+        fn open_batch<M: Matrix<Poly64>>(
+            &self,
+            _: usize,
+            _: &Self::ProverData<M>,
+        ) -> BatchOpening<Poly64, Self> {
+            unreachable!("an opening's rows are asked for together")
+        }
+
+        fn get_matrices<'a, M: Matrix<Poly64>>(&self, data: &'a Self::ProverData<M>) -> Vec<&'a M> {
+            self.0.get_matrices(data)
+        }
+
+        fn verify_batch(
+            &self,
+            _: &Self::Commitment,
+            _: &[Dimensions],
+            _: usize,
+            _: BatchOpeningRef<'_, Poly64, Self>,
+        ) -> Result<(), Self::Error> {
+            unreachable!("nothing is verified")
+        }
+
+        fn open_multi_batch<M: Matrix<Poly64>>(
+            &self,
+            indices: &[usize],
+            data: &Self::ProverData<M>,
+        ) -> (Vec<Vec<Vec<Poly64>>>, Self::MultiProof) {
+            (Vec::new(), self.0.open_multi_batch(indices, data).1)
+        }
+
+        fn verify_multi_batch<R: AsRef<[Poly64]> + PartialEq>(
+            &self,
+            _: &Self::Commitment,
+            _: &[Dimensions],
+            _: &[usize],
+            _: &[Vec<R>],
+            _: &Self::MultiProof,
+        ) -> Result<(), Self::Error> {
+            unreachable!("nothing is verified")
+        }
+    }
+
+    /// The prover gives no proof if a commitment opened no rows, true as its claims are.
+    #[test]
+    fn a_commitment_that_opens_nothing_gives_no_proof() {
+        let mut rng = SmallRng::seed_from_u64(17);
+        let words: Vec<u64> = (0..1 << (N - 6)).map(|_| rng.next_u64()).collect();
+        let opening = WeightedOpening::at_point(&point(&mut rng, N), 6);
+        let value = reference(&words, &opening);
+        let commitment = BitCommitment::<Poly64, Poly192, Unopened, Challenger>::new(
+            N,
+            &CommitmentParams::default(),
+            1,
+            |cap_height| {
+                Unopened(keccak64::Mmcs::new(
+                    keccak64::Hash::new(Keccak256Hash),
+                    keccak64::Compress::new(Keccak256Hash),
+                    cap_height,
+                ))
+            },
+        )
+        .unwrap();
+        let mut challenger = sponge();
+        let (_, data) = commitment.commit(words, &mut challenger).unwrap();
+        let proof = commitment.open(
+            data,
+            &[WeightedClaim { opening, value }],
+            &[],
+            &mut challenger,
+        );
+        assert!(matches!(proof, Err(CommitmentError::Remade)));
     }
 
     /// The dense word folded at `gamma`, its low bits first.

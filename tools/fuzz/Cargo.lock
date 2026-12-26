@@ -166,6 +166,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
+name = "calls"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "keys",
+ "machine",
+ "tx",
+]
+
+[[package]]
 name = "cc"
 version = "1.14.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -208,8 +218,7 @@ name = "chain"
 version = "0.1.0"
 dependencies = [
  "hash",
- "sha2",
- "sha3",
+ "money",
 ]
 
 [[package]]
@@ -262,6 +271,7 @@ dependencies = [
 name = "coinbase"
 version = "0.1.0"
 dependencies = [
+ "finality",
  "hash",
  "keys",
  "money",
@@ -274,6 +284,15 @@ name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "be95d4a884358a21a199689323c29e9256b4a1b315e22f183d155422041d3a9a"
+
+[[package]]
+name = "contract"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "keys",
+ "tx",
+]
 
 [[package]]
 name = "core-models"
@@ -427,10 +446,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826"
 
 [[package]]
+name = "finality"
+version = "0.1.0"
+
+[[package]]
 name = "find-msvc-tools"
 version = "0.1.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "4bdf85a5bc8b49a7a104626cda0d7687a65acf630529b5486b88f92a0d1160c1"
+
+[[package]]
+name = "foldhash"
+version = "0.1.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d9c4f5dac5e15c24eb999c26181a6ca40b39fe946cbe4c263c7209467bc83af2"
 
 [[package]]
 name = "foldhash"
@@ -444,6 +473,7 @@ version = "0.1.0"
 dependencies = [
  "chain",
  "hash",
+ "money",
  "state",
  "store",
  "tx",
@@ -528,13 +558,22 @@ dependencies = [
 
 [[package]]
 name = "hashbrown"
+version = "0.15.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "9229cfe53dfd69f0609a49f65461bd93001ea1ef889cd5529dd176593f5338a1"
+dependencies = [
+ "foldhash 0.1.5",
+]
+
+[[package]]
+name = "hashbrown"
 version = "0.17.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc"
 dependencies = [
  "allocator-api2",
  "equivalent",
- "foldhash",
+ "foldhash 0.2.0",
 ]
 
 [[package]]
@@ -642,6 +681,16 @@ checksum = "bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89"
 dependencies = [
  "typenum",
  "zeroize",
+]
+
+[[package]]
+name = "indexmap"
+version = "2.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78"
+dependencies = [
+ "equivalent",
+ "hashbrown 0.17.2",
 ]
 
 [[package]]
@@ -859,6 +908,24 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
+name = "login"
+version = "0.1.0"
+dependencies = [
+ "contract",
+ "hash",
+ "keys",
+ "tx",
+]
+
+[[package]]
+name = "machine"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "wasmi",
+]
+
+[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -883,6 +950,16 @@ checksum = "68354c5c6bd36d73ff3feceb05efa59b6acb7626617f4962be322a825e61f79a"
 [[package]]
 name = "money"
 version = "0.1.0"
+
+[[package]]
+name = "nft"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "login",
+ "rpc",
+ "tx",
+]
 
 [[package]]
 name = "nom"
@@ -949,7 +1026,7 @@ dependencies = [
 name = "p3-air"
 version = "0.8.0"
 dependencies = [
- "hashbrown",
+ "hashbrown 0.17.2",
  "p3-field",
  "p3-matrix",
  "serde",
@@ -1048,7 +1125,7 @@ dependencies = [
  "p3-matrix",
  "p3-maybe-rayon",
  "p3-util",
- "spin",
+ "spin 0.12.3",
  "tracing",
 ]
 
@@ -1128,15 +1205,17 @@ dependencies = [
  "itertools",
  "p3-commit",
  "p3-field",
+ "p3-keccak",
  "p3-matrix",
  "p3-maybe-rayon",
  "p3-symmetric",
  "p3-util",
  "rand",
  "serde",
- "spin",
+ "spin 0.12.3",
  "thiserror 2.0.21",
  "tracing",
+ "zeroize",
 ]
 
 [[package]]
@@ -1226,7 +1305,7 @@ dependencies = [
  "p3-zk-codes",
  "rand",
  "serde",
- "spin",
+ "spin 0.12.3",
  "thiserror 2.0.21",
  "tracing",
 ]
@@ -1267,11 +1346,14 @@ checksum = "2ee67f1008b1ba2321834326597b8e186293b049a023cdef258527550b9935b4"
 name = "peer"
 version = "0.1.0"
 dependencies = [
+ "calls",
  "chain",
  "coinbase",
+ "finality",
  "forks",
  "hash",
  "keys",
+ "machine",
  "route",
  "state",
  "tx",
@@ -1385,6 +1467,7 @@ dependencies = [
  "p3-flock",
  "p3-keccak",
  "postcard",
+ "rule",
  "spend",
  "tx",
  "zeroize",
@@ -1503,6 +1586,15 @@ name = "rpc"
 version = "0.1.0"
 dependencies = [
  "money",
+ "zeroize",
+]
+
+[[package]]
+name = "rule"
+version = "0.1.0"
+dependencies = [
+ "hash",
+ "note",
  "zeroize",
 ]
 
@@ -1648,10 +1740,17 @@ dependencies = [
  "hash",
  "keys",
  "note",
+ "rule",
  "tree",
  "tx",
  "zeroize",
 ]
+
+[[package]]
+name = "spin"
+version = "0.9.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "3763264f6b73151db08c50ff20d7d8a0b8796e021cdea7ceedad07b80155fa0e"
 
 [[package]]
 name = "spin"
@@ -1681,10 +1780,13 @@ checksum = "3a0219bd7d979d58245a4f41f695e1ac9f8befdffadd7f61f1bae9e39abc6620"
 name = "state"
 version = "0.1.0"
 dependencies = [
+ "calls",
  "chain",
  "coinbase",
+ "contract",
  "hash",
  "keys",
+ "machine",
  "money",
  "tree",
  "tx",
@@ -1693,6 +1795,16 @@ dependencies = [
 [[package]]
 name = "store"
 version = "0.1.0"
+
+[[package]]
+name = "string-interner"
+version = "0.19.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "23de088478b31c349c9ba67816fa55d9355232d63c3afea8bf513e31f0f1d2c0"
+dependencies = [
+ "hashbrown 0.15.5",
+ "serde",
+]
 
 [[package]]
 name = "syn"
@@ -1804,6 +1916,7 @@ dependencies = [
 name = "tx"
 version = "0.1.0"
 dependencies = [
+ "chain",
  "hash",
  "keys",
  "libcrux-ml-kem",
@@ -1850,21 +1963,26 @@ dependencies = [
  "aes-gcm",
  "argon2",
  "bip39",
+ "calls",
  "chain",
  "coinbase",
+ "contract",
  "getrandom",
  "hash",
  "keys",
  "libcrux-ml-kem",
  "link",
+ "login",
  "mempool",
  "money",
+ "nft",
  "note",
  "peer",
  "proof",
  "randomx",
  "route",
  "rpc",
+ "rule",
  "sha2",
  "spend",
  "state",
@@ -1915,6 +2033,56 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e"
 dependencies = [
  "unicode-ident",
+]
+
+[[package]]
+name = "wasmi"
+version = "2.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f3f534336d3e3b8dbb46536709482591cfecfc1efa060424242c2a7b0ad1a5ce"
+dependencies = [
+ "spin 0.9.9",
+ "wasmi_collections",
+ "wasmi_core",
+ "wasmi_ir",
+ "wasmparser",
+]
+
+[[package]]
+name = "wasmi_collections"
+version = "2.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8b07dc3cdaeec8e0502b5fb00e92dbf1db10ee8c5324972b7045e68f896289f3"
+dependencies = [
+ "string-interner",
+]
+
+[[package]]
+name = "wasmi_core"
+version = "2.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "330754f7444461731da70bfb6f675be079745f1489effa33050907dda71a0a4e"
+dependencies = [
+ "libm",
+]
+
+[[package]]
+name = "wasmi_ir"
+version = "2.0.6"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1087dd09108e51ea829e584f80443c1c424b811898eda4a832c660294051a3b0"
+dependencies = [
+ "wasmi_core",
+]
+
+[[package]]
+name = "wasmparser"
+version = "0.228.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4abf1132c1fdf747d56bbc1bb52152400c70f336870f968b85e89ea422198ae3"
+dependencies = [
+ "bitflags 2.13.2",
+ "indexmap",
 ]
 
 [[package]]

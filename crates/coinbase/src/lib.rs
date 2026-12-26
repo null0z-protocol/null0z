@@ -13,7 +13,7 @@
 //! no transaction made ([`treasury`]), and the coinbase pays the rest.
 //!
 //! Wire format, little-endian: height u64 | outputs u8 | (value u64 | inner 64 | inner2 64 | cm 64 | cm2 64 |
-//! ML-KEM ciphertext 1,568 | sealed note 704) each | public outputs u8 | (value u64 | address 48) each.
+//! ML-KEM ciphertext 1,568 | sealed note 776) each | public outputs u8 | (value u64 | address 48) each.
 
 use hash::{Digest, Tag, hash};
 use keys::{Address, TAddr};
@@ -111,7 +111,13 @@ pub fn pay(height: u64, to: &[(Address, u64)], randomness: [u8; 32]) -> Coinbase
         .iter()
         .zip(0u32..)
         .map(|((address, value), index)| {
-            let note = Note { value: *value, rho: rho(height, index), memo: [0; note::MEMO], lock: None };
+            let note = Note {
+                value: *value,
+                thing: note::Thing::NONE,
+                rho: rho(height, index),
+                memo: [0; note::MEMO],
+                lock: None,
+            };
             let (output, inner, inner2) = note::seal(&note, address, randomness);
             Reward { value: *value, inner, inner2, output }
         })
@@ -132,8 +138,8 @@ pub fn mined(height: u64, miner: &Miner, value: u64, randomness: [u8; 32]) -> Co
     }
 }
 
-/// The coins `coinbase`'s public outputs become, as inputs name them. Like the relays' pay, each id is a hash of the
-/// height, the place, the value and the address, so it fixes the value on every chain that reaches the height.
+/// The coins `coinbase`'s public outputs become, as inputs name them. Each id is a hash of the height, the place, the
+/// value and the address, so it fixes the value on every chain that reaches the height.
 #[must_use]
 pub fn public(coinbase: &Coinbase) -> Vec<Made> {
     (0u32..)
@@ -148,15 +154,15 @@ pub fn public(coinbase: &Coinbase) -> Vec<Made> {
 /// Whether `coinbase` is valid in a block whose transactions pay `fees`: its notes and its public outputs together
 /// pay exactly the miner's part of the subsidy (`money::reward`) plus the fees, both commitments of every note open
 /// to its public value and the height's `rho`, every sealed note has the standard size, every coin in the open holds
-/// something (one of value 0 would sit in every node's unspent set for nothing, made free), and there are at most
-/// `OUTPUTS` outputs of both kinds.
+/// what an output of a transaction does at least ([`tx::LEAST`]), and there are at most `OUTPUTS` outputs of both
+/// kinds.
 #[must_use]
 pub fn valid(coinbase: &Coinbase, fees: u64) -> bool {
     let due = money::reward(coinbase.height).checked_add(fees);
     let values = coinbase.rewards.iter().map(|reward| reward.value).chain(coinbase.public.iter().map(|out| out.value));
     let paid = values.into_iter().try_fold(0u64, u64::checked_add);
     let opens = coinbase.rewards.iter().zip(0u32..).all(|(reward, index)| reward.opens(&rho(coinbase.height, index)));
-    let held = coinbase.public.iter().all(|out| out.value > 0);
+    let held = coinbase.public.iter().all(|out| out.value >= tx::LEAST);
     coinbase.rewards.len() + coinbase.public.len() <= OUTPUTS && due.is_some() && paid == due && opens && held
 }
 
@@ -183,7 +189,7 @@ pub fn counted(bonds: &Bonds, checks: &Checks) -> Vec<Counted> {
 /// - own, `min(ρ Q / max(n, T_n), Y b)`, `T_n` the least relays (`money::relays_least`).
 ///
 /// So the total is at most `2 ρ Q`, and pay per coin bonded at most `Y`. Each relay is paid what it earned
-/// ([`Checks::earned`]) of its pay, into its entry ([`Bonds::next`]), never more than the pool holds. What is not
+/// ([`Checks::earned`]) of its pay, into its entry ([`Bonds::settle`]), never more than the pool holds. What is not
 /// earned stays in the pool. Returns each entry's pay with the name that earned it, and what the pool keeps.
 #[must_use]
 pub fn relay_pay(
@@ -311,7 +317,7 @@ mod tests {
         // A second commitment to another value than the first's: a coin of one worth under each hash.
         let mut coinbase = pay(HEIGHT, &[(miner(), subsidy(HEIGHT))], [1; 32]);
         let reward = &mut coinbase.rewards[0];
-        reward.output.cm2 = note::commitment2(reward.value + 1, &rho(HEIGHT, 0), &reward.inner2);
+        reward.output.cm2 = note::commitment2(reward.value + 1, &note::Thing::NONE, &rho(HEIGHT, 0), &reward.inner2);
         assert!(!valid(&coinbase, 0));
     }
 

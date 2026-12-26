@@ -101,7 +101,8 @@ pub mod keccak320 {
     pub const SALT: usize = if cfg!(feature = "salt") { 16 } else { 0 };
 
     /// Merkle commitment to committed elements, each leaf hashed with 1,024 random bits of its own ([`SALT`]
-    /// words): an unopened leaf's hash shows nothing of it.
+    /// words): an unopened leaf's hash shows nothing of it. A codeword that is not held has its salts from 512
+    /// random bits of the commitment's own, by cSHAKE256.
     #[cfg(feature = "salt")]
     pub type Mmcs = p3_merkle_tree::MerkleTreeHidingMmcs<
         Val,
@@ -114,9 +115,8 @@ pub mod keccak320 {
         16,
     >;
 
-    /// The salts' source: the operating system, read 64 kB at a time, each word wiped from the block once handed
-    /// out (protocol 14; ChaCha12 from one 256-bit seed a commitment before), so no salt is a function of another
-    /// and hiding owes nothing to a generator. Seeding is ignored: every copy reads the operating system itself.
+    /// The source of the salts and of their seeds: the operating system, read 64 kB at a time, each word wiped from
+    /// the block once handed out. Seeding is ignored: every copy reads the operating system itself.
     /// Panics if the operating system gives no randomness; the coin's prover turns that into no proof.
     #[cfg(feature = "salt")]
     pub struct OsWords {

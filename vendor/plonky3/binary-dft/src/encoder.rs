@@ -5,10 +5,12 @@ use core::marker::PhantomData;
 use p3_binary_field::{
     BinaryField8, BinaryField16, BinaryField32, BinaryField64, BinaryField128, Poly64, TowerLevel,
 };
-use p3_commit::{Encoder, RowSink};
+use p3_commit::{EncodeCoset, Encoder, RowSink};
 use p3_field::PrimeCharacteristicRing;
+use p3_matrix::Matrix;
 use p3_matrix::dense::{RowMajorMatrix, RowMajorMatrixView};
 
+use crate::domain::domain_point;
 use crate::lch::LchNtt;
 use crate::poly::PolyBasisNtt;
 use crate::traits::{AdditiveNtt, padded_len};
@@ -74,7 +76,9 @@ impl EncodableLevel for BinaryField8 {
 // A blanket implementation over every level would overlap the two-adic one in the commit crate.
 macro_rules! impl_additive_rs_encoder {
     ($($field:ty),* $(,)?) => {$(
-        impl<Ntt: AdditiveNtt<$field> + Sync> Encoder<$field> for AdditiveRsEncoder<$field, Ntt> {
+        impl<Ntt: AdditiveNtt<$field> + Default + Sync> Encoder<$field>
+            for AdditiveRsEncoder<$field, Ntt>
+        {
             fn encode_batch(
                 &self,
                 mut message: RowMajorMatrix<$field>,
@@ -112,6 +116,13 @@ macro_rules! impl_additive_rs_encoder {
             ) -> RowMajorMatrix<$field> {
                 self.ntt.ntt_batch_borrowed_with(message, log_inv_rate, sink)
             }
+
+            fn encode_coset(&self) -> Option<EncodeCoset<$field>> {
+                Some(|message, at| {
+                    let shift = domain_point(at * message.height());
+                    Ntt::default().shifted_ntt_batch(message, shift)
+                })
+            }
         }
     )*};
 }
@@ -128,6 +139,7 @@ impl_additive_rs_encoder!(
 #[cfg(test)]
 mod tests {
     use alloc::vec;
+    use alloc::vec::Vec;
 
     use p3_binary_field::{BinaryField128, TowerLevel};
     use p3_commit::Encoder;
@@ -184,6 +196,20 @@ mod tests {
         let encoded = AdditiveRsEncoder::<F>::default().encode_batch(message.clone(), 1);
         let direct = AdditiveRsEncoder::<F>::default().encode_batch(message, 0);
         assert_eq!(&encoded.values[..direct.values.len()], &direct.values[..]);
+    }
+
+    /// The cosets made alone, one after another, are the codeword.
+    #[test]
+    fn the_cosets_are_the_codeword() {
+        for (log_n, width, rate) in [(0, 1, 2), (3, 5, 0), (5, 2, 1), (7, 3, 4)] {
+            let message = matrix(log_n, width, 7);
+            let encoder = AdditiveRsEncoder::<F>::default();
+            let encode = encoder.encode_coset().unwrap();
+            let cosets: Vec<F> = (0..1 << rate)
+                .flat_map(|at| encode(message.clone(), at).values)
+                .collect();
+            assert_eq!(cosets, encoder.encode_batch(message, rate).values);
+        }
     }
 
     #[test]

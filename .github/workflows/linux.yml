@@ -97,6 +97,12 @@ jobs:
       # The servers' build: the public test network's node, which the workspace's own runs do not build.
       - run: cargo clippy --locked -p node --all-targets -j 2 --features node/public-test-network -- -D warnings
       - run: cargo test --locked -p node -j 2 --features node/public-test-network -- --test-threads=1
+      # What contracts are written with, a workspace of its own: each is built for the chain's machine and run on it.
+      - name: The contracts' kit
+        working-directory: kit
+        run: |
+          rustup target add wasm32-unknown-unknown
+          cargo fetch --locked && cargo test --locked -j 2 -p tests
       - name: What ended it
         if: failure()
         run: |

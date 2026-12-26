@@ -1,0 +1,41 @@
+# Runs contracts for the node that calls at null0z-machine.socket: a process for each connection, under a user that
+# exists only while it runs. The node's program is named twice, in ExecStart and in BindReadOnlyPaths.
+[Unit]
+Description=Contracts of the Null0z node
+CollectMode=inactive-or-failed
+
+[Service]
+DynamicUser=yes
+ExecStart=/home/null0z/null0z/target/public-test/release/node machine
+StandardInput=socket
+StandardOutput=socket
+StandardError=journal
+PrivateNetwork=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/home/null0z/null0z/target/public-test/release/node
+PrivateTmp=yes
+NoNewPrivileges=yes
+MemoryDenyWriteExecute=yes
+PrivateDevices=yes
+PrivateUsers=yes
+ProtectProc=invisible
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictAddressFamilies=none
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+SystemCallErrorNumber=EPERM
+TasksMax=4
+UMask=0077
+MemoryMax=2G
+RuntimeMaxSec=600

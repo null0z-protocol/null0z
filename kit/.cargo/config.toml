@@ -1,0 +1,9 @@
+# The first standard's steps alone and sign extension, which is what the chain's machine takes; four pages of memory from
+# the start, which is all a call ever has, one of them the stack.
+[target.wasm32-unknown-unknown]
+rustflags = [
+  "-Ctarget-feature=-bulk-memory,-nontrapping-fptoint,-multivalue,-reference-types,+sign-ext",
+  "-Clink-arg=-zstack-size=65536",
+  "-Clink-arg=--initial-memory=262144",
+  "-Clink-arg=--max-memory=262144",
+]

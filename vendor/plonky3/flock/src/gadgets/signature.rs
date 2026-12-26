@@ -172,6 +172,18 @@ impl Signature {
     }
 }
 
+/// The kinds that have more copies than the check uses, each with those it uses.
+#[cfg(test)]
+pub(super) fn used() -> [(usize, usize); 4] {
+    let blocks: usize = HASHES.iter().map(|parts| sponge::blocks_plain(parts)).sum();
+    [
+        (ROUNDS, PIECES * (K * L * BLOCKS + blocks)),
+        (SAMPLE, K * L * SAMPLES),
+        (RESPONSE, L * N / 16),
+        (HINTS, PLACES),
+    ]
+}
+
 /// The check's kinds, in the order [`Signature::part`] names them, each with its copies as a power of two.
 pub(super) fn kinds() -> Vec<(Circuit, usize)> {
     {
@@ -454,6 +466,40 @@ impl Signature {
             ));
         }
         links
+    }
+
+    /// The words the signature is: the challenge's hash, which the last hash must come back to, the response, and the
+    /// hints with their counts, whose form the parts refuse.
+    #[cfg(test)]
+    pub(super) fn chosen(&self) -> Vec<usize> {
+        let mut words: Vec<usize> = self.hash(2).part(0).collect();
+        words.extend((0..5 * L * N / 16).map(|at| self.input(RESPONSE, at / 5, at % 5)));
+        words.extend((0..PLACES).map(|copy| self.input(HINTS, copy, 4 * K)));
+        // The rest of the counts: every copy reads the first's, and refuses counts that fall or end above the most.
+        words.push(self.input(HINTS, 0, 4 * K + 3));
+        // The word before the first: that copy starts a row at its first place, so it does not compare the two.
+        words.push(self.input(HINTS, 0, 4 * K + 1));
+        words
+    }
+
+    /// The links that settle no word and refuse what is no signature, by their words.
+    #[cfg(test)]
+    pub(super) fn refusals(&self) -> Vec<Vec<usize>> {
+        // The last hash is the challenge's.
+        let digest = self.hash(3).output(HASHES[3]).zip(self.hash(2).part(0));
+        let mut words: Vec<Vec<usize>> = digest.map(|(a, b)| vec![a, b]).collect();
+        // A response out of bounds, hints packed as none are, too few picks, an entry with too few numbers.
+        words.extend((0..L * N / 16).map(|copy| vec![self.output(RESPONSE, copy, 16)]));
+        words.extend((0..PLACES).map(|copy| vec![self.output(HINTS, copy, 4 * K)]));
+        words.push(vec![self.output(TAKE, PICKS - 1, 8)]);
+        let sample = self.part(SAMPLE);
+        let short = sample
+            .kind()
+            .port(Port::Output(GIVEN + 1))
+            .expect("a sample")
+            .start;
+        words.extend((0..K * L * SAMPLES).map(|copy| vec![sample.word(copy, short)]));
+        words
     }
 
     /// The witness of `signature` by `key` over the transaction `id`, one instance. A signature that is not

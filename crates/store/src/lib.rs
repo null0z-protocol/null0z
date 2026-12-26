@@ -73,8 +73,7 @@ impl Store {
     pub fn read(&self, (number, at): At) -> io::Result<Vec<u8>> {
         let mut file = File::open(path(&self.dir, number))?;
         let size = file.metadata()?.len();
-        let len = usize::try_from(len(&mut file, at, size)?).map_err(|_| ErrorKind::InvalidInput)?;
-        let mut record = vec![0; len];
+        let mut record = vec![0; usize::try_from(len(&mut file, at, size)?).map_err(|_| ErrorKind::InvalidInput)?];
         file.read_exact(&mut record)?;
         Ok(record)
     }

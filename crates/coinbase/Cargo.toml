@@ -9,6 +9,7 @@ publish.workspace = true
 workspace = true
 
 [dependencies]
+finality = { version = "0.1.0", path = "../finality" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 money = { version = "0.1.0", path = "../money" }

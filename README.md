@@ -21,8 +21,7 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
   classically and about 2^129 quantum queries. For two notes in and two out it is about 645 kB, takes 8 to 9 s to make on
   a 16-thread desktop processor and 0.3 s to verify.
 - **Transparent pool:** optional public addresses and coins, with shielding and unshielding between the pools.
-- **Proof of work:** RandomX, mined directly or merged with Monero, 300-second blocks, ASERT difficulty from the first
-  block.
+- **Proof of work:** RandomX with settings of its own, 300-second blocks, ASERT difficulty from the first block.
 - **Supply:** Bitcoin's issuance schedule at 300-second blocks, 20,835,912.5 NLZ, followed by a tail of
   0.3 NLZ a block. No coins exist before the first mined block. For blocks 1 to 419,999, 6.9% of the subsidy
   is paid to a treasury address and 6.9% to the relays' pool, then 10% to the pool.
@@ -74,7 +73,7 @@ cd null0z
 cargo build --release --features test-network -p node -p wallet --target-dir target/test-network
 ```
 
-This gives `node`, `merger` and `wallet` in `target/test-network/release`. Replace `test-network` with
+This gives `node` and `wallet` in `target/test-network/release`. Replace `test-network` with
 `public-test-network` for the 60-second build, or leave the feature out for the standard parameters. The three
 builds use different consensus parameters and cannot share a chain.
 
@@ -126,8 +125,9 @@ Each primitive is tested against official vectors. The proof tests take several 
 - [docs/spec.md](docs/spec.md): the protocol specification
 - [docs/running.md](docs/running.md): running a node, mining and the wallet
 - [docs/benchmarks.md](docs/benchmarks.md): measured sizes and times
-- [docs/block.md](docs/block.md): block limits and proof merging
+- [docs/block.md](docs/block.md): what a block holds, its limits and the order it is checked in
 - [docs/difficulty.md](docs/difficulty.md): difficulty when a large miner comes and goes
+- [docs/nfts.md](docs/nfts.md): making NFTs that every wallet shows
 - [docs/limits.md](docs/limits.md): what a user has to trust, what is still classical, what is not finished
 - [docs/zero-knowledge-binary.md](docs/zero-knowledge-binary.md): how the proof hides the spender's secrets
 - [null0z.org/technology](https://null0z.org/technology): an overview of the protocol

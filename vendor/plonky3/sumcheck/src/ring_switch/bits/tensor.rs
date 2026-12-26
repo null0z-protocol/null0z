@@ -182,7 +182,7 @@ impl<EF: BitCoordinates, R: BitCoordinates> BitTensor<EF, R> {
     /// ```
     ///
     /// That is one multiplication per coordinate, whatever the element was accumulated from.
-    /// A zero row scales to nothing, so its multiplication is never formed.
+    /// A zero row is scaled as any other: which are zero is the witness's to know.
     pub fn add_scaled_columns(&mut self, other: &Self, a: EF) {
         if a == EF::ZERO {
             return;
@@ -197,12 +197,8 @@ impl<EF: BitCoordinates, R: BitCoordinates> BitTensor<EF, R> {
             target_feature = "avx512f",
             target_feature = "avx512bw"
         ))]
-        if Self::DIMENSION == 128
-            && Coefficients::<R>::DIMENSION == 128
-            && other.rows.iter().all(|&row| row != R::ZERO)
-        {
+        if Self::DIMENSION == 128 && Coefficients::<R>::DIMENSION == 128 {
             // The sum of these exterior products is exactly the scalar row expansion below.
-            // Sparse tensors retain that expansion, which skips their zero rows cheaply.
             let images: [EF; 128] = core::array::from_fn(|u| {
                 let mut basis = Coefficients::<EF>::zero();
                 basis.set(u);
@@ -212,11 +208,9 @@ impl<EF: BitCoordinates, R: BitCoordinates> BitTensor<EF, R> {
             return;
         }
         for (u, &row) in other.rows.iter().enumerate() {
-            if row != R::ZERO {
-                let mut basis = Coefficients::<EF>::zero();
-                basis.set(u);
-                self.add_exterior_product(a * basis.element(), row);
-            }
+            let mut basis = Coefficients::<EF>::zero();
+            basis.set(u);
+            self.add_exterior_product(a * basis.element(), row);
         }
     }
 

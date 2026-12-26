@@ -7,14 +7,16 @@
 //! relay that only helps cannot fail the one checked. A kind that fails twice by tries that shared no helper fails the
 //! relay; all three passed pass it; anything else says nothing.
 
-use crate::{lot, random};
+use crate::{lot, named, random};
 use link::{Open, Seal};
-use peer::{Asking, Message, Notice};
+use peer::{Message, Notice};
 use route::Name;
+use state::Block;
 use std::io::{self, ErrorKind};
 use std::net::TcpStream;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use zeroize::Zeroizing;
 
 /// How long each step of a link to a guard may take, and how long a packet may take beyond its waits.
 pub(crate) const WAIT: Duration = Duration::from_secs(60);
@@ -25,6 +27,27 @@ const AFTER: u64 = money::STRETCH * chain::TARGET / 8;
 /// The block of the next stretch, the first of them 0, at which a stretch's checks are judged: a private packet's waits
 /// may take it past its own stretch, and the report must still be in a block of the next.
 pub(crate) const JUDGED: u64 = money::STRETCH * 5 / 8;
+
+/// How long a question's reading may take: a second one, begun once the first failed, is then over when the check is
+/// judged, each begun up to `AFTER` after its block. A minute at least.
+pub(crate) const READ: Duration = {
+    let left = (JUDGED * chain::TARGET - 2 * AFTER) / 2;
+    Duration::from_secs(if left < 60 { 60 } else { left })
+};
+
+/// How long before its try's time is over a question's reading ends: more than its last answer may take to come.
+pub(crate) const ENDS: Duration = Duration::from_secs(10);
+
+/// One question in this many reads on from anywhere in what every relay keeps, as a wallet long away does. None can
+/// tell which before it is over, so a relay that serves short readings alone fails. Provisional.
+const LONG: u64 = 8;
+
+/// The most blocks back a question reads on from: those a relay that is no archive node keeps, but for as many as may
+/// come before the check is judged.
+const KEPT: u64 = forks::KEEP as u64 - JUDGED;
+
+/// The addresses a check tries each note for: as many as the wallet program watches.
+const WATCHED: u32 = 4;
 
 /// One public packet in this many is of the largest size, a payment with many coins.
 const LARGE: u64 = 5;
@@ -78,18 +101,25 @@ impl Try {
     fn stands(&self, now: Instant) -> Option<Outcome> {
         self.ended.or_else(|| self.by.is_some_and(|by| by <= now).then_some(Outcome::Failed))
     }
+
+    /// Ends it with `outcome`, unless it ended before or its time is over.
+    pub(crate) fn ends(&mut self, outcome: Outcome, now: Instant) {
+        self.ended = self.stands(now).or(Some(outcome));
+    }
 }
 
 pub(crate) type Shared = Arc<Mutex<Try>>;
 
 /// One kind's tries of a check: when the next start, each a height and, once that block is here, a time; those begun;
-/// the relays the next ones go by only if there are no others; and whether there was ever no path.
+/// the relays the next ones go by only if there are no others; whether there was ever no path; and how many were not
+/// run and drawn again.
 struct Tries {
     kind: Kind,
     starts: Vec<(u64, Option<Instant>)>,
     begun: Vec<Shared>,
     spent: Vec<Name>,
     none: bool,
+    unrun: u32,
 }
 
 impl Tries {
@@ -98,7 +128,7 @@ impl Tries {
     fn new(kind: Kind, height: u64, end: u64) -> Self {
         let count = if kind == Kind::Private { 2 } else { 1 };
         let starts = (0..count).map(|_| (height + lot(end - height), None)).collect();
-        Self { kind, starts, begun: vec![], spent: vec![], none: false }
+        Self { kind, starts, begun: vec![], spent: vec![], none: false, unrun: 0 }
     }
 
     /// The try that starts now, if one does.
@@ -112,6 +142,7 @@ impl Tries {
             let lost = crate::lock(&shared);
             self.none |= lost.ended == Some(Outcome::NoPath);
             self.spent.extend(&lost.helpers);
+            self.unrun += 1;
             self.starts.push((height, Some(again())));
         }
         let failed = |shared: &Shared| crate::lock(shared).stands(now) == Some(Outcome::Failed);
@@ -201,20 +232,45 @@ impl Check {
         let passed = packets.iter().all(|said| matches!(said, Outcome::Passed | Outcome::NoPath));
         (passed && question == Outcome::Passed).then_some(true)
     }
+
+    /// How its tries ended, in words for this node's log: each kind's in the order they began, and how many were not
+    /// run and drawn again. It names no relay.
+    pub(crate) fn told(&self, now: Instant) -> String {
+        let said = |tries: &Tries| {
+            let kind = match tries.kind {
+                Kind::Question => "question",
+                Kind::Private => "private",
+                Kind::Public(_) => "public",
+            };
+            let ended = tries.begun.iter().map(|shared| match crate::lock(shared).stands(now) {
+                Some(Outcome::Passed) => " passed",
+                Some(Outcome::Failed) => " failed",
+                Some(Outcome::NotRun | Outcome::NoPath) => " not run",
+                None => " open",
+            });
+            let again = if tries.unrun == 0 { String::new() } else { format!(" ({} drawn again)", tries.unrun) };
+            format!("{kind}{}{again}", ended.collect::<String>())
+        };
+        self.tries.iter().map(said).collect::<Vec<_>>().join(", ")
+    }
 }
 
-/// The checks of the stretch there is, and of the one before until they are judged.
+/// The check of the stretch there is, and of the one before until it is judged, each with the step that drew it: a
+/// secret until the report opens it, since whoever knows it knows whom this relay checks.
 #[derive(Default)]
 pub(crate) struct Checking {
     pub(crate) stretch: u64,
     checks: Vec<Check>,
     before: Vec<Check>,
+    steps: [Zeroizing<[u8; 32]>; 2],
 }
 
 impl Checking {
-    /// Goes on to `stretch`, whose checks `drawn` gives: the one before waits to be judged.
-    pub(crate) fn turn(&mut self, stretch: u64, checks: Vec<Check>) {
-        self.before = std::mem::replace(&mut self.checks, checks);
+    /// Goes on to `stretch`, whose check `drawn` gives, drawn by `step`: the one before waits to be judged.
+    pub(crate) fn turn(&mut self, stretch: u64, drawn: Option<Check>, step: Zeroizing<[u8; 32]>) {
+        self.before = std::mem::replace(&mut self.checks, drawn.into_iter().collect());
+        self.steps.swap(0, 1);
+        self.steps[0] = step;
         // After a run of blocks that came at once, the ones held are of no stretch a report may name.
         if self.stretch + 1 != stretch {
             self.before.clear();
@@ -222,9 +278,10 @@ impl Checking {
         self.stretch = stretch;
     }
 
-    /// The checks of the stretch before, once they are to be judged.
-    pub(crate) fn judged(&mut self, height: u64) -> Vec<Check> {
-        if height % money::STRETCH < JUDGED { vec![] } else { std::mem::take(&mut self.before) }
+    /// The check of the stretch before and the step that drew it, once it is to be judged.
+    pub(crate) fn judged(&mut self, height: u64) -> Option<(Check, [u8; 32])> {
+        let check = if height % money::STRETCH < JUDGED { None } else { self.before.pop() };
+        check.map(|check| (check, *self.steps[1]))
     }
 
     /// The tries that start now, with the chain at `height`.
@@ -239,7 +296,7 @@ impl Checking {
         for shared in checks.flat_map(|check| &check.tries).flat_map(|tries| &tries.begun) {
             let mut begun = crate::lock(shared);
             if begun.id == *id {
-                begun.ended = begun.stands(now).or(Some(Outcome::Passed));
+                begun.ends(Outcome::Passed, now);
                 return true;
             }
         }
@@ -287,34 +344,196 @@ pub(crate) fn hand(guard: &Notice, packet: Vec<u8>) -> io::Result<()> {
     }
 }
 
-/// Asks by `path`, whose first is `guard`, what a wallet behind asks: the headers after the block `from`, then some of
-/// those blocks. `deep` are the IDs this relay's own chain has there, none of its last `DEEP`, and `last` says whether
-/// the relay checked is the path's last, which alone answers for what the answer says.
-pub(crate) fn question(guard: &Notice, path: &[route::Hop], from: [u8; 64], deep: &[[u8; 64]], last: bool) -> Outcome {
-    let Ok((mut link, mut seal, mut open)) = entered(guard) else { return Outcome::NotRun };
-    let mut ask = |asks: &[Message]| -> io::Result<Vec<Message>> {
-        let (mut asking, packet) = Asking::new(path, asks, &*random()?).ok_or(ErrorKind::InvalidData)?;
-        seal.send(&mut link, &packet.encode())?;
+/// Asks `guard` for its relays, as a wallet does, where this relay holds no notice of the one it checks, `name`. One
+/// that is not listed failed: no wallet that asks there finds it. One that is was not tried, and neither was any if the
+/// list may be short: it is full, or the guard, just started, is not on it.
+pub(crate) fn listed(guard: &Notice, name: &Name) -> Outcome {
+    let said = || -> io::Result<Vec<Notice>> {
+        let (mut link, mut seal, mut open) = entered(guard)?;
+        seal.send(&mut link, &Message::GetRelays.encode())?;
         loop {
-            let said = Message::decode(&open.receive(&mut link)?).ok_or(ErrorKind::InvalidData)?;
-            if let Some(answers) = asking.take(said)? {
-                return Ok(answers);
+            match Message::decode(&open.receive(&mut link)?) {
+                Some(Message::Relays(notices)) => return Ok(notices),
+                Some(_) => {}
+                None => return Err(ErrorKind::InvalidData.into()),
             }
         }
     };
-    let wrong = if last { Outcome::Failed } else { Outcome::NotRun };
-    match ask(&[Message::GetHeaders(vec![from])]).as_deref() {
-        Err(_) => return Outcome::Failed,
-        Ok([Message::Headers(headers)])
-            if deep.iter().eq(headers.iter().map(chain::Header::id).collect::<Vec<_>>().iter().take(deep.len())) => {}
-        Ok(_) => return wrong,
+    let Ok(notices) = said() else { return Outcome::NotRun };
+    let lists = |name: &Name| notices.iter().any(|notice| named(notice) == *name);
+    let whole = notices.len() < peer::RELAYS && lists(&named(guard));
+    if whole && !lists(name) { Outcome::Failed } else { Outcome::NotRun }
+}
+
+/// The height of the block a question reads on from, with the chain's last at `last`: that of a wallet which was up to
+/// date as many of the period's last blocks ago, few often and many seldom, or, opened again since, of the view it
+/// saved then; one in `LONG`, of any saved view in what every relay keeps. With it whether it asks as before a payment,
+/// which from far behind reads no block: a long one does not.
+pub(crate) fn start(last: u64) -> (u64, bool) {
+    if lot(LONG) == 0 {
+        let read = last.saturating_sub(lot(KEPT));
+        let first = last.saturating_sub(KEPT).next_multiple_of(wallet::STEP);
+        return (wallet::saved_at(read).unwrap_or(0).max(first).min(last), false);
     }
-    let Some(id) = deep.get(crate::draw(deep.len())) else { return Outcome::Passed };
-    match ask(&[Message::GetLight(*id)]).as_deref() {
-        Err(_) => Outcome::Failed,
-        Ok([Message::Light(block)]) if block.header.id() == *id && block.rooted() => Outcome::Passed,
-        Ok(_) => wrong,
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        clippy::cast_precision_loss,
+        reason = "a week of blocks to the power of at most one, far below 2^52"
+    )]
+    let behind = (money::WEEK as f64).powf(lot(1_001) as f64 / 1_000.0) as u64 - 1;
+    let read = last.saturating_sub(behind);
+    let saved = wallet::saved_at(read).filter(|_| lot(2) == 0);
+    (saved.map_or(read, |saved| saved.max(last.saturating_sub(money::WEEK))), lot(2) == 0)
+}
+
+/// What a question reads.
+#[derive(Clone, Copy)]
+pub(crate) struct Reading<'a> {
+    /// The ID and height of the block it reads on from.
+    pub(crate) from: ([u8; 64], u64),
+    /// This relay's IDs after it, but for its last `DEEP`.
+    pub(crate) deep: &'a [[u8; 64]],
+    /// Whether it asks as a wallet about to pay does.
+    pub(crate) paying: bool,
+    /// When it ends, wherever it is.
+    pub(crate) by: Instant,
+}
+
+/// The chain a check reads, held against this relay's own as a wallet's view is built: each block is tried for notes
+/// of a key drawn for the check, and nothing is kept.
+struct Against<'a> {
+    end: ([u8; 64], u64),
+    /// This relay's IDs from the next block on, but for its last `DEEP`.
+    deep: &'a [[u8; 64]],
+    viewer: wallet::Viewer,
+    /// When the reading ends, and whether it did so.
+    by: Instant,
+    over: bool,
+}
+
+impl wallet::Reads for Against<'_> {
+    fn end(&self) -> ([u8; 64], u64) {
+        self.end
     }
+
+    fn total(&self) -> u128 {
+        0
+    }
+
+    fn take(&mut self, block: Block, _: u64, work: Option<&impl Fn(&[u8; 32], &[u8]) -> [u8; 32]>) -> bool {
+        self.over = Instant::now() >= self.by;
+        if self.over {
+            return false;
+        }
+        let (header, (last, height)) = (&block.header, self.end);
+        if let Some(work) = work {
+            chain::work_of(header, &[0; 32], work);
+        }
+        let rewards = block.coinbase.rewards.iter().map(|reward| &reward.output);
+        let outputs = rewards.chain(block.txs.iter().flat_map(|tx| &tx.outputs));
+        _ = self.viewer.scan((0..).zip(outputs));
+        let id = header.id();
+        let ours = self.deep.split_off_first();
+        self.end = (id, height + 1);
+        header.prev == last && header.height == height && block.rooted() && ours.is_none_or(|ours| *ours == id)
+    }
+
+    fn chain(&self) -> Option<chain::End> {
+        None
+    }
+
+    fn view(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::default()
+    }
+}
+
+/// Makes `reading` by `path`, whose first is `guard`, with the wallet's own reader ([`read`]), on as many threads as
+/// `pace` says, a work hash taking the time it says. `last` says whether the relay checked is the path's last, which
+/// alone answers for what the answers say.
+pub(crate) fn question(
+    guard: &Notice,
+    path: &[route::Hop],
+    reading: Reading<'_>,
+    last: bool,
+    (threads, pace): (usize, Duration),
+) -> Outcome {
+    let entered = || -> io::Result<_> {
+        let stream = link::reached(&guard.place, WAIT)?;
+        stream.set_nodelay(true)?;
+        stream.set_read_timeout(Some(WAIT))?;
+        stream.set_write_timeout(Some(WAIT))?;
+        let mut node = wallet::Node::connect(stream, *random::<64>()?)?.pinned(&named(guard))?;
+        node.client()?;
+        // By this path alone, and no longer waited for than a wallet waits: another way round a relay that stalls, or a
+        // long wait for it, would pass it.
+        (node.path, node.checkpoint) = (path.to_vec(), None);
+        node.arrives = Some(wallet::arrives);
+        (node.once, node.checkers) = (true, threads);
+        Ok((node, wallet::Viewer::new(&*random()?, WATCHED)))
+    };
+    let Ok((mut node, viewer)) = entered() else { return Outcome::NotRun };
+    let work = |_: &[u8; 32], _: &[u8]| {
+        std::thread::sleep(pace);
+        [0; 32]
+    };
+    match read(&mut node, viewer, reading, work) {
+        Ok(true) => Outcome::Passed,
+        // The guard has no room for a question, whoever comes after it.
+        Err(e) if e.kind() == ErrorKind::ResourceBusy => Outcome::NotRun,
+        Err(e) if !answered(&e) => Outcome::Failed,
+        _ if last => Outcome::Failed,
+        _ => Outcome::NotRun,
+    }
+}
+
+/// Whether a reading that ended with `e` had answers, and they were at fault: only the path's last can have made them.
+fn answered(e: &io::Error) -> bool {
+    let kind = matches!(e.kind(), ErrorKind::InvalidData | ErrorKind::NotFound | ErrorKind::WouldBlock);
+    // A stream's own wait ends as `WouldBlock` too on some systems.
+    kind && e.raw_os_error().is_none() && e.to_string() != wallet::SPOILT
+}
+
+/// Reads the chain on by `node` as a wallet does, whose own reader it is, so that a relay which answers checks answers
+/// wallets: if it is `paying`, how far behind it is and the relays, as before a payment, and no more unless a wallet
+/// about to pay would read on from there; then every block after it, and the relays. Says whether the answers are
+/// right: each header after the one before, those of `deep` first, the IDs this relay's own chain has there but for its
+/// last `DEEP`. One whose time is over is judged by the blocks it took, one at least.
+///
+/// # Errors
+/// As [`wallet::Node::follow`]: if a question gets no answer, or one that is wrong or comes slower than a wallet waits
+/// for. `TimedOut` too if the time is over with no block taken.
+pub(crate) fn read<S: io::Read + io::Write>(
+    node: &mut wallet::Node<S>,
+    viewer: wallet::Viewer,
+    Reading { from: (from, height), deep, paying, by }: Reading<'_>,
+    work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
+) -> io::Result<bool> {
+    if paying {
+        let Some((headers, Some(_))) = node.level(from)? else { return Ok(false) };
+        let ids: Vec<[u8; 64]> = headers.iter().map(chain::Header::id).collect();
+        let follows = headers.iter().zip([from].iter().chain(&ids)).all(|(header, before)| header.prev == *before);
+        let (ours, more) = (&deep[..deep.len().min(ids.len())], peer::full(&headers));
+        if !follows || !ids.starts_with(ours) || !(more || ours.len() == deep.len()) {
+            return Ok(false);
+        }
+        // A wallet about to pay reads on by this link only from a few blocks behind: further behind it reads by
+        // another, and up to date it pays. Reading on from further would tell a check at its second question.
+        if more || !(1..=wallet::SETTLED).contains(&ids.len()) {
+            return Ok(true);
+        }
+    }
+    let mut against = Against { end: (from, height + 1), deep, viewer, by, over: false };
+    let followed = node.follow(&mut against, wallet::clock, work);
+    // What it read it read no slower than a wallet needs: a slower relay has failed the reading before.
+    if against.over {
+        return if against.end.1 > height + 1 { Ok(true) } else { Err(ErrorKind::TimedOut.into()) };
+    }
+    followed?;
+    // A chain that ends under this relay's own is short.
+    let whole = against.deep.is_empty();
+    node.notices()?;
+    Ok(whole)
 }
 
 #[cfg(test)]
@@ -324,6 +543,40 @@ mod tests {
     /// A try that ended so.
     fn ended(outcome: Outcome) -> Shared {
         Arc::new(Mutex::new(Try { id: [0; 32], helpers: vec![], by: None, ended: Some(outcome) }))
+    }
+
+    #[test]
+    fn a_check_of_four_layers_is_of_the_size_a_payment_of_three_takes() {
+        let path: Vec<route::Hop> = (1..=4)
+            .map(|seed| route::Keys::new([seed; 64], [seed; 32]))
+            .map(|keys| (*keys.name(), keys.public()))
+            .collect();
+        for kind in [Kind::Private, Kind::Public(1), Kind::Public(2), Kind::Public(3)] {
+            let size = if let Kind::Public(size) = kind { size } else { 2 };
+            let message = kind.message(&[7; 32]);
+            let wrapped = |path| route::wrap(path, &[], &message, route::Kind::Packet, || [5; 32]).unwrap().0.len();
+            assert_eq!((wrapped(&path[..3]), wrapped(&path)), (route::SIZES[size], route::SIZES[size]));
+        }
+    }
+
+    #[test]
+    fn a_question_reads_on_from_where_wallets_do() {
+        let last = 5_000;
+        let drawn: Vec<(u64, bool)> = (0..4_000).map(|_| start(last)).collect();
+        let starts: Vec<u64> = drawn.iter().map(|(at, _)| *at).collect();
+        let kept = last - forks::KEEP as u64;
+        assert!(starts.iter().all(|at| (kept..=last).contains(at)), "no block a relay may have dropped");
+        // Evenly over what is kept, one in eight: about 250 in its older half, and none of them as before a payment.
+        let far = |at: u64| at < last - forks::KEEP as u64 / 2;
+        assert!(starts.iter().filter(|at| far(**at)).count() > 120, "a wallet long away");
+        if money::WEEK < forks::KEEP as u64 / 2 {
+            assert!(drawn.iter().all(|(at, paying)| !far(*at) || !paying && at % wallet::STEP == 0));
+        }
+        let near = starts.iter().filter(|at| last - **at < 10).count();
+        let saved = starts.iter().filter(|at| *at % wallet::STEP == 0).count();
+        assert!(near > 350, "an open wallet is a few blocks behind: {near}");
+        assert!(saved > 1_200, "one opened again reads from a view it saved: {saved}");
+        assert_eq!((start(0).0, start(1).0 <= 1), (0, true), "a chain's first blocks");
     }
 
     #[test]
@@ -360,25 +613,47 @@ mod tests {
     }
 
     #[test]
+    fn a_log_says_how_each_try_of_a_check_ended() {
+        let (mut check, now) = (Check::new([1; 32], 0, money::STRETCH), Instant::now());
+        let open = Arc::new(Mutex::new(Try { id: [0; 32], helpers: vec![], by: Some(now + WAIT), ended: None }));
+        check.tries[0].begun = vec![ended(Outcome::Passed)];
+        check.tries[1].begun = vec![ended(Outcome::Failed), open];
+        check.tries[2].unrun = 2;
+        assert_eq!(check.told(now), "question passed, private failed open, public (2 drawn again)");
+        assert_eq!(
+            check.told(now + WAIT),
+            "question passed, private failed failed, public (2 drawn again)",
+            "too late"
+        );
+    }
+
+    #[test]
     fn a_try_not_run_is_begun_again_by_other_relays_and_one_that_failed_once_more() {
         let later = |step: u64| Duration::from_secs(step * (AFTER + 1));
-        let (mut tries, now) = (Tries::new(Kind::Question, 3, 4), Instant::now());
-        assert!(tries.due(2, now).is_none(), "not before its block");
-        assert!(tries.due(3, now).is_none_or(|_| AFTER > 0));
-        let first = tries.begun.first().cloned().or_else(|| tries.due(3, now + later(1))).expect("in time after it");
-        assert!(tries.due(9, now + later(2)).is_none(), "one at a time");
-        (crate::lock(&first).helpers, crate::lock(&first).ended) = (vec![[2; 32]], Some(Outcome::NotRun));
-        assert!(tries.due(9, now + later(2)).is_none() || AFTER == 0, "it waits again");
-        let second = tries.due(9, now + later(3)).expect("drawn again");
-        assert_eq!(tries.helped(), [[2; 32]], "by others");
-        (crate::lock(&second).helpers, crate::lock(&second).ended) = (vec![[3; 32]], Some(Outcome::Failed));
-        _ = tries.due(9, now + later(3));
-        let third =
-            tries.begun.get(1).cloned().or_else(|| tries.due(9, now + later(4))).expect("a failed one once more");
-        assert_eq!(tries.helped(), [[2; 32], [3; 32]]);
-        crate::lock(&third).ended = Some(Outcome::Failed);
-        assert!(tries.due(99, now + later(9)).is_none(), "and no more");
-        assert_eq!(tries.verdict(now), Outcome::Failed);
+        let mut waited = 0;
+        for _ in 0..64 {
+            let (mut tries, now) = (Tries::new(Kind::Question, 3, 4), Instant::now());
+            assert!(tries.due(2, now).is_none(), "not before its block");
+            assert!(tries.due(3, now).is_none_or(|_| AFTER > 0));
+            let first =
+                tries.begun.first().cloned().or_else(|| tries.due(3, now + later(1))).expect("in time after it");
+            assert!(tries.due(9, now + later(2)).is_none(), "one at a time");
+            (crate::lock(&first).helpers, crate::lock(&first).ended) = (vec![[2; 32]], Some(Outcome::NotRun));
+            // The wait is drawn, and none is one of its lengths.
+            let at_once = tries.due(9, now + later(2));
+            waited += u32::from(at_once.is_none());
+            let second = at_once.or_else(|| tries.due(9, now + later(3))).expect("drawn again");
+            assert_eq!((tries.helped(), tries.unrun), (vec![[2; 32]], 1), "by others");
+            (crate::lock(&second).helpers, crate::lock(&second).ended) = (vec![[3; 32]], Some(Outcome::Failed));
+            _ = tries.due(9, now + later(3));
+            let third =
+                tries.begun.get(1).cloned().or_else(|| tries.due(9, now + later(4))).expect("a failed one once more");
+            assert_eq!(tries.helped(), [[2; 32], [3; 32]]);
+            crate::lock(&third).ended = Some(Outcome::Failed);
+            assert!(tries.due(99, now + later(9)).is_none(), "and no more");
+            assert_eq!(tries.verdict(now), Outcome::Failed);
+        }
+        assert!(waited > 0, "it waits again");
     }
 
     #[test]
@@ -388,7 +663,7 @@ mod tests {
         let mut check = Check::new([1; 32], 0, money::STRETCH);
         check.tries[1].begun = vec![Arc::new(Mutex::new(on_way(5))), Arc::new(Mutex::new(on_way(6)))];
         let mut checking = Checking::default();
-        checking.turn(1, vec![check]);
+        checking.turn(1, Some(check), Zeroizing::default());
         assert!(!checking.home(&Kind::Private.message(&[7; 32]), now), "another's packet");
         assert!(checking.home(&Kind::Private.message(&[5; 32]), now) && checking.home(&[6; 32], now + WAIT));
         let ended: Vec<_> = checking.checks[0].tries[1].begun.iter().map(|shared| crate::lock(shared).ended).collect();
@@ -402,13 +677,16 @@ mod tests {
     #[test]
     fn a_stretchs_checks_are_judged_once_and_late_enough_for_a_private_packet_to_come_home() {
         let mut checking = Checking::default();
-        checking.turn(1, vec![Check::new([1; 32], money::STRETCH, 2 * money::STRETCH)]);
-        checking.turn(2, vec![Check::new([2; 32], 2 * money::STRETCH, 3 * money::STRETCH)]);
+        let check = |name: u8, stretch: u64| {
+            Some(Check::new([name; 32], stretch * money::STRETCH, (stretch + 1) * money::STRETCH))
+        };
+        checking.turn(1, check(1, 1), Zeroizing::new([5; 32]));
+        checking.turn(2, check(2, 2), Zeroizing::new([6; 32]));
         let (early, time) = (2 * money::STRETCH + JUDGED - 1, 2 * money::STRETCH + JUDGED);
-        assert_eq!(checking.judged(early).len(), 0);
-        assert_eq!(checking.judged(time).iter().map(|check| check.name).collect::<Vec<_>>(), [[1; 32]]);
-        assert_eq!(checking.judged(time).len(), 0, "once");
-        checking.turn(5, vec![]);
-        assert_eq!(checking.judged(6 * money::STRETCH - 1).len(), 0, "no block takes a report of a stretch long past");
+        assert!(checking.judged(early).is_none());
+        assert_eq!(checking.judged(time).map(|(check, step)| (check.name, step)), Some(([1; 32], [5; 32])));
+        assert!(checking.judged(time).is_none(), "once");
+        checking.turn(5, None, Zeroizing::default());
+        assert!(checking.judged(6 * money::STRETCH - 1).is_none(), "no block takes a report of a stretch long past");
     }
 }

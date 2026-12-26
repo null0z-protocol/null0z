@@ -228,6 +228,10 @@ version = "0.1.17"
 criteria = "safe-to-deploy"
 
 [[exemptions.foldhash]]
+version = "0.1.5"
+criteria = "safe-to-deploy"
+
+[[exemptions.foldhash]]
 version = "0.2.0"
 criteria = "safe-to-deploy"
 
@@ -249,6 +253,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.glob]]
 version = "0.3.4"
+criteria = "safe-to-deploy"
+
+[[exemptions.hashbrown]]
+version = "0.15.5"
 criteria = "safe-to-deploy"
 
 [[exemptions.hashbrown]]
@@ -293,6 +301,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.hybrid-array]]
 version = "0.4.15"
+criteria = "safe-to-deploy"
+
+[[exemptions.indexmap]]
+version = "2.15.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.inout]]
@@ -500,6 +512,10 @@ version = "0.2.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.spin]]
+version = "0.9.9"
+criteria = "safe-to-deploy"
+
+[[exemptions.spin]]
 version = "0.12.3"
 criteria = "safe-to-deploy"
 
@@ -509,6 +525,10 @@ criteria = "safe-to-deploy"
 
 [[exemptions.sponge-cursor]]
 version = "0.1.0"
+criteria = "safe-to-deploy"
+
+[[exemptions.string-interner]]
+version = "0.19.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.syn]]
@@ -577,6 +597,26 @@ criteria = "safe-to-deploy"
 
 [[exemptions.wasm-bindgen-shared]]
 version = "0.2.130"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasmi]]
+version = "2.0.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasmi_collections]]
+version = "2.0.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasmi_core]]
+version = "2.0.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasmi_ir]]
+version = "2.0.6"
+criteria = "safe-to-deploy"
+
+[[exemptions.wasmparser]]
+version = "0.228.0"
 criteria = "safe-to-deploy"
 
 [[exemptions.zerocopy]]

@@ -11,17 +11,19 @@
 //! The sweep's output is the message without the factor `C_s`, which the caller restores.
 
 mod convert;
+mod extend;
 
 use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 
+use p3_binary_field::Poly320;
 use p3_binary_field::byteslice::transpose_bits;
-use p3_binary_field::{Poly320, Rijndael8b};
 use p3_field::PrimeCharacteristicRing;
 use p3_maybe_rayon::prelude::*;
 
 use self::convert::{Convert, ConvertTables};
+pub(crate) use self::extend::Extension;
 use super::fixed::{MEDIUM_VALUES, N_FIXED, c_s, d_inv};
 use super::{EqHalves, Padding};
 use crate::skip::{K_SKIP, SKIP_SIZE, SkipLde};
@@ -34,18 +36,6 @@ const MEDIUM_BYTES: usize = 64;
 
 /// Most variables of the high eq table: one task per high index, enough to balance every worker.
 const EQ_HIGH_VARS: usize = 9;
-
-/// The weights `x^k` that sum the eight rows of a medium position.
-const ROW_POWERS: [Rijndael8b; 8] = [
-    Rijndael8b::from_byte(1),
-    Rijndael8b::from_byte(2),
-    Rijndael8b::from_byte(4),
-    Rijndael8b::from_byte(8),
-    Rijndael8b::from_byte(16),
-    Rijndael8b::from_byte(32),
-    Rijndael8b::from_byte(64),
-    Rijndael8b::from_byte(128),
-];
 
 /// Which medium positions of a window can hold a nonzero bit.
 #[derive(Clone, Debug)]
@@ -252,7 +242,7 @@ impl Sweep<'_> {
             let at = base + b_med;
             let [a, b] = [self.a, self.b].map(|p| &p.as_chunks::<MEDIUM_BYTES>().0[at]);
             // `a b`: extended, multiplied, and summed over the rows by powers of `x`.
-            state.ab_rows[b_med] = product_bytes(self.lde, a, b);
+            state.ab_rows[b_med] = self.lde.rows.product_sum(a, b);
             // `c = a AND b`, linear: transposed so lane `s` holds skip point `s` of each row.
             let c: [u8; MEDIUM_BYTES] = core::array::from_fn(|i| a[i] & b[i]);
             state.c_rows[b_med] = transpose_bits(&c);
@@ -266,20 +256,9 @@ impl Sweep<'_> {
     }
 }
 
-/// The `a b` bytes of one medium position: `sum_k x^k LDE(a_k) LDE(b_k)` per point of `Lambda`.
-#[inline]
-pub(crate) fn product_bytes(
-    lde: &SkipLde,
-    a: &[u8; MEDIUM_BYTES],
-    b: &[u8; MEDIUM_BYTES],
-) -> [u8; SKIP_SIZE] {
-    let mut out = [Rijndael8b::ZERO; SKIP_SIZE];
-    lde.bytes.weighted_product_sum(a, b, &ROW_POWERS, &mut out);
-    out.map(Rijndael8b::to_byte)
-}
-
 #[cfg(test)]
 mod tests {
+    use p3_binary_field::Rijndael8b;
     use proptest::prelude::*;
     use rand::rngs::SmallRng;
     use rand::{RngExt, SeedableRng};
@@ -340,10 +319,10 @@ mod tests {
                 lde.bytes.apply(&a[8 * k..8 * k + 8], &mut ea);
                 lde.bytes.apply(&b[8 * k..8 * k + 8], &mut eb);
                 for l in 0..SKIP_SIZE {
-                    want[l] += ea[l] * eb[l] * ROW_POWERS[k];
+                    want[l] += ea[l] * eb[l] * Rijndael8b::from_byte(1 << k);
                 }
             }
-            prop_assert_eq!(product_bytes(&lde, &a, &b), want.map(Rijndael8b::to_byte));
+            prop_assert_eq!(lde.rows.product_sum(&a, &b), want.map(Rijndael8b::to_byte));
         }
     }
 }

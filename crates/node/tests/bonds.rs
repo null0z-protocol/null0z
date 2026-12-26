@@ -1,10 +1,11 @@
 //! Relays' bonds through their whole life, a node's chain and two wallets side by side block by block (spec: "How a
-//! relay is paid"): posted, changed, paid, wronged, renewed and returned, with blocks undone where a return is minted.
-//! Only on the test network, whose term is 520 blocks: 52,416 elsewhere.
+//! relay is paid"): posted, changed, paid, wronged, cut, renewed and returned, with blocks undone where a return is
+//! minted. Only on the test network, whose term is 520 blocks: 52,416 elsewhere.
 #![cfg(feature = "test-network")]
 
 use coinbase::checks::Report;
-use coinbase::wrong::{PLACE, ROUTE, Said, Wrong};
+use coinbase::wrong::{PLACE, Proof, ROUTE, Said, Votes, Wrong, voted};
+use finality::{Message, Said::First};
 use forks::Forks;
 use hash::{Tag, hash};
 use keys::{Address, Identity, TAddr, node_name};
@@ -55,7 +56,7 @@ impl Holder {
 
     /// A payment of `coins` to no one but `t_to` and `bond`, for `fee`.
     fn spend(&self, coins: &[Spent<'_>], t_to: Vec<TOutput>, bond: Option<Posting>, fee: u64, lot: u8) -> Tx {
-        let pay = Payment { coins, public: &[], to: &[], t_to, fee, swap: None, save: None, bond };
+        let pay = Payment { coins, public: &[], to: &[], t_to, fee, swap: None, save: None, bond, passing: None };
         let anchor = self.ledger.anchor_of(coins[0].0.pool);
         let (mut tx, _) = wallet::spend(&self.seed, pay, anchor, self.ledger.end.height, [lot; 32]).unwrap();
         tx.proof = vec![1];
@@ -101,13 +102,20 @@ impl Holder {
     /// Pays the rewards and returns due to itself in common values: in one block of six, since a payment's keys take a
     /// second to make, or at once with a return among them.
     fn renote(&self, lot: u8) -> Option<Tx> {
-        if !lot.is_multiple_of(6) && !self.ledger.renotable().iter().any(|(coin, _)| coin.returned) {
+        if !lot.is_multiple_of(6) && !self.ledger.free().any(|(coin, _)| coin.returned) {
             return None;
         }
-        let coins: Vec<Spent<'_>> = self.ledger.renotable().into_iter().map(|(coin, path)| (coin, *path)).collect();
+        let most = tx::SHAPES[tx::SHAPES.len() - 1].0;
+        let coins: Vec<Spent<'_>> = self
+            .ledger
+            .free()
+            .filter(|(coin, _)| coin.pool == self.ledger.newest())
+            .take(most)
+            .map(|(coin, path)| (coin, *path))
+            .collect();
         let sum = coins.iter().map(|(coin, _)| coin.note.value).sum();
         let fee =
-            wallet::spread(coins.len(), sum, self.ledger.scale()).filter(|fee| !coins.is_empty() && *fee < sum)?;
+            wallet::spread(coins.len(), sum, 0, self.ledger.scale()).filter(|fee| !coins.is_empty() && *fee < sum)?;
         Some(self.spend(&coins, vec![], None, fee, lot))
     }
 
@@ -131,18 +139,19 @@ fn block(state: &State, to: &Address, txs: Vec<Tx>, said: (Vec<Report>, Vec<Wron
     let (height, fees) = (state.height(), txs.iter().map(|tx| tx.fee).sum::<u64>());
     let time = chain::GENESIS_TIME + height * chain::TARGET;
     let header = chain::Header {
-        aux: vec![],
         version: state::VERSION,
         height,
         prev: state.tip(),
         time,
         difficulty: state.difficulty(time),
         tree: state.tree_after(&txs).unwrap(),
+        state: state.root(),
+        last: [0; 64],
         txs: [0; 64],
         nonce,
     };
     let coinbase = coinbase::pay(height, &[(to.clone(), money::reward(height) + fees)], [1; 32]);
-    let mut block = Block { header, coinbase, reports: said.0, wrongs: said.1, txs, merge: vec![] };
+    let mut block = Block { header, coinbase, reports: said.0, wrongs: said.1, txs, merge: vec![], results: vec![] };
     block.header.txs = block.txs_root();
     block
 }
@@ -155,27 +164,38 @@ fn reports(state: &State, relays: &[Identity]) -> Vec<Report> {
         return vec![];
     }
     let report = |(i, relay): (u8, &Identity)| {
-        let passed = lot(height, i, 12) > 0;
-        let checked: Vec<_> =
-            state.checks().checks(&node_name(relay.key())).into_iter().map(|name| (name, passed)).collect();
+        let (passed, me, stretch) = (lot(height, i, 12) > 0, node_name(relay.key()), height / STRETCH - 1);
+        let chain = state.checks().chain(&me)?;
+        let step = *relay.step(chain.until, chain.index(stretch)?);
+        let (id, field) = state.checks().stretch();
+        let name = coinbase::checks::lot(&step, id, field, &me)?;
         let (key, signature) = (Box::new(*relay.key()), Box::new([0; keys::T_SIGNATURE]));
-        let mut report = Report { key, stretch: height / STRETCH - 1, checked, signature };
+        let mut report = Report { key, stretch, step, name, passed, signature };
         report.signature = Box::new(relay.report(&report.signed(), [1; 32]));
-        (!report.checked.is_empty() && lot(height, 32 + i, 15) > 0).then_some(report)
+        (lot(height, 32 + i, 15) > 0).then_some(report)
     };
     (0..).zip(relays).filter_map(report).collect()
 }
 
-/// The proof that `relay` signed two notices for the next block's time, taking what it is owed, if it is owed any.
-fn wrong(state: &State, relay: &Identity) -> Option<Wrong> {
-    let taken = state.bonds().owed(&node_name(relay.key()), state.height());
+/// The proof that `relay` signed two notices for the next block's time.
+fn noticed(state: &State, relay: &Identity) -> Wrong {
     let time = chain::GENESIS_TIME + state.height() * chain::TARGET;
     let said = |route: u8| {
         let (bond, place, route) = ([1; 64], [2; PLACE], Box::new([route; ROUTE]));
         let signature = relay.notice(&coinbase::wrong::signed(&bond, &place, &route, time), [5; 32]);
         Said { bond, place, route, time, signature: Box::new(signature) }
     };
-    (taken > 0).then(|| Wrong { key: Box::new(*relay.key()), said: [said(1), said(2)], taken })
+    Wrong { key: Box::new(*relay.key()), proof: Proof::Notices([said(1), said(2)]) }
+}
+
+/// The proof that `relay` voted for two blocks in one round when the block at height `after` was the last final one.
+fn twice(relay: &Identity, after: u64) -> Wrong {
+    let after = (after, [7; 64]);
+    let said = [1, 2].map(|block| {
+        let message = Message { round: 0, said: First(Some([block; 64]), None) };
+        (message, Box::new(relay.vote(&voted(&after, message), [5; 32])))
+    });
+    Wrong { key: Box::new(*relay.key()), proof: Proof::Votes(Votes { after, said }) }
 }
 
 /// What a holder does in the next block on `state`, or nothing.
@@ -199,8 +219,15 @@ fn act(state: &State, holder: &Holder, relays: &[Identity], which: u8) -> Option
             leave.unwrap_or_else(|| holder.renote(mark))
         }
         0..8 if !taken => holder.post(free, state.bond() + lot(height, 192 + which, 3 * COIN), mark),
-        8..12 if !taken => change(&|at, owner| {
-            Bond::Rename(at, Claim::new(free, owner, chain::GENESIS_TIME + Claim::LASTS / 2, [mark; 32]))
+        // To a relay with no bond, or with a later word to its own relay, which gives it a new chain of checks.
+        8..12 => change(&|at, owner| {
+            let own =
+                state.bonds().get(&at).and_then(|held| relays.iter().find(|relay| node_name(relay.key()) == held.name));
+            let (relay, until) = match own {
+                Some(relay) if taken => (relay, chain::GENESIS_TIME + height * chain::TARGET + Claim::LASTS / 2),
+                _ => (free, chain::GENESIS_TIME + Claim::LASTS / 2),
+            };
+            Bond::Rename(at, Claim::new(relay, owner, until, [mark; 32]))
         }),
         // The second wallet's bonds stand to be renewed.
         12 if which == 0 && height.is_multiple_of(3) => change(&|at, _| Bond::Leave(at)),
@@ -241,7 +268,14 @@ impl Run {
 
     /// Gives the node `block`. Says whether it is its last block now.
     fn add(&mut self, block: &Block) -> bool {
-        self.forks.add(block, |_, _| WORK, u64::MAX, |_| true).ok().unwrap()
+        let added = self.forks.add(block, |_, _| WORK, u64::MAX, |_| true);
+        added.unwrap_or_else(|e| {
+            panic!(
+                "block {}: {e:?} {:?}",
+                block.header.height,
+                block.txs.iter().map(|tx| tx.bond.as_ref().map(|b| (b.name(), b.encode().len()))).collect::<Vec<_>>()
+            )
+        })
     }
 
     fn read(&mut self, block: &Block) {
@@ -287,11 +321,22 @@ impl Run {
             holder.posted.extend(own);
         }
         let pick = usize::try_from(lot(height, 224, self.relays.len() as u64)).unwrap();
-        let wrongs = wrong(state, &self.relays[pick]).filter(|_| lot(height, 225, 20) == 0);
-        if wrongs.is_some() {
-            self.met("wronged");
+        // Now and then a wrong or two, of votes on a decision a while ago, by whichever bond had the name then.
+        let after = height.saturating_sub(1 + lot(height, 227, money::HOLD));
+        let mut wrongs = vec![];
+        for (which, one) in [(225, 20), (228, 60), (229, 90)] {
+            if lot(height, which, one) > 0 {
+                continue;
+            }
+            let relay = &self.relays[(pick + usize::from(which)) % self.relays.len()];
+            wrongs.push(if which == 225 { noticed(state, relay) } else { twice(relay, after) });
+            if state.takes(&wrongs, chain::GENESIS_TIME + height * chain::TARGET) {
+                self.met(if which == 225 { "wronged" } else { "cut" });
+            } else {
+                wrongs.pop();
+            }
         }
-        let said = (reports(state, &self.relays), wrongs.into_iter().collect());
+        let said = (reports(state, &self.relays), wrongs);
         block(state, &self.miner(height), txs, said, 0)
     }
 
@@ -329,7 +374,7 @@ impl Run {
             }
             for nonce in [1, 2] {
                 let rival = block(&other, &self.miner(height), vec![], (reports(&other, &self.relays), vec![]), nonce);
-                other.apply(&rival, &WORK, u64::MAX, |_| true).unwrap();
+                other.apply(&rival, &WORK, u64::MAX, |_| true, &state::Machine::here()).unwrap();
                 assert_eq!(self.add(&rival), nonce == 2, "the heavier chain is taken once it is the heavier");
                 self.read(&rival);
                 // Its own returns: other reports, or another wrong, may have made them worth other pay.
@@ -339,7 +384,7 @@ impl Run {
             }
             assert!(*self.forks.state() == other, "as if the first had never been");
         }
-        self.forks = Forks::open(&self.dir, false, |_| true).unwrap();
+        self.forks = Forks::open(&self.dir, false, state::Machine::here().into(), |_| true).unwrap();
         if !undone {
             let state = self.forks.state();
             let next = block(state, &self.miner(height), vec![], (reports(state, &self.relays), vec![]), 0);
@@ -365,7 +410,7 @@ impl Run {
 fn bonds_posted_changed_paid_wronged_renewed_and_returned_keep_node_and_wallets_as_one() {
     let dir = std::env::temp_dir().join(format!("null0z-bonds-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
-    let forks = Forks::open(&dir, false, |_| true).unwrap();
+    let forks = Forks::open(&dir, false, state::Machine::here().into(), |_| true).unwrap();
     let relays = (10..15).map(|seed| Identity::new([seed; 32])).collect();
     let mut run = Run { dir, forks, holders: [Holder::new(1), Holder::new(2)], relays, met: BTreeMap::new() };
     run.read(&run.forks.block(&run.forks.state().tip()).unwrap());
@@ -389,7 +434,7 @@ fn bonds_posted_changed_paid_wronged_renewed_and_returned_keep_node_and_wallets_
     }
 
     assert_eq!(run.forks.state().bonds().iter().count(), 0, "every bond came back");
-    let all = ["posted", "left", "renamed", "revoked", "wronged", "paid", "renewed", "undone", "returned"];
+    let all = ["posted", "left", "renamed", "revoked", "wronged", "cut", "paid", "renewed", "undone", "returned"];
     let all = [&all[..], &["noted again", "returned and spent", "copied"]].concat();
     assert!(all.iter().all(|what| run.met.contains_key(what)), "one never came to pass: {:?}", run.met);
     for holder in &run.holders {

@@ -1,6 +1,7 @@
 use super::*;
 
 mod examples;
+mod kit;
 
 /// Code as a test writes it: each piece is an instruction with what it carries.
 fn code(pieces: &[Vec<u8>]) -> Vec<u8> {
@@ -197,6 +198,32 @@ fn code_reads_the_call_and_the_coins_of_its_transaction() {
         &code(&[&reads[..], &[number(3), vec![op::BLOCK], bytes(&[6; 64]), vec![op::SAME, op::MUST]]].concat()),
         &call
     ));
+}
+
+/// Relays sign a payment only where the yes is every tip's.
+#[test]
+fn an_answer_that_read_the_height_or_a_block_is_this_tips_alone() {
+    let says = |pieces: &[&[u8]]| {
+        let call = Call {
+            contract: &[8; 48],
+            args: &[],
+            tx: &[9; 64],
+            first: 7,
+            height: 9,
+            spent: &[],
+            made: &[],
+            block: &|_| Some([6; 64]),
+        };
+        answer(&code(&pieces.iter().map(|piece| piece.to_vec()).collect::<Vec<_>>()), &call)
+    };
+    let (no, block) = ([number(0), vec![op::MUST]].concat(), [number(3), vec![op::BLOCK, op::DROP]].concat());
+    for tip in [&[op::HEIGHT, op::DROP][..], &block] {
+        assert_eq!([says(&[tip]), says(&[tip, &no])], [Answer::Here, Answer::NotHere]);
+        let over = skip(op::SKIP, u16::try_from(tip.len()).unwrap());
+        assert_eq!(says(&[&over, tip]), Answer::Yes, "passed over, so not read");
+    }
+    let fixed = [op::FIRST, op::DROP, op::TX, op::DROP, op::CONTRACT, op::DROP, op::ARGS, op::DROP];
+    assert_eq!([says(&[&fixed]), says(&[&fixed, &no])], [Answer::Yes, Answer::No]);
 }
 
 /// A signed payout: the code names a key, and pays only on that key's word over the transaction.

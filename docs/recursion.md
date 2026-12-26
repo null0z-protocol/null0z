@@ -5,6 +5,9 @@ a block of payments that each keep their own proof holds about 70. The merge is 
 own proofs check. A block then carries the transactions, a 64-byte hash where each merged proof stood, and one merge. A
 node reads the transactions and the merge and never reads the merged payments' proofs.
 
+A block that carries a merge is refused while `state::MERGES` is off, and each payment carries its own proof. The
+block rule and the programs' part below are for when it is on.
+
 The merge is made by the same binary-field prover that makes a payment's proof, the protocol's fork of Plonky3 in
 `vendor/plonky3/flock`, over GF(2^320) with Keccak trees of 512-bit digests. The statement it proves is "the verifier of
 each of these proofs accepts". That verifier is written as a circuit over GF(2) (`vendor/plonky3/flock/src/gadgets`),

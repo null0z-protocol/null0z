@@ -13,7 +13,7 @@ use mempool::Refused::{Invalid, Stamp};
 use peer::{Message, Peer, Stopped};
 use state::Reject;
 use std::io::{self, ErrorKind};
-use std::net::{SocketAddr, TcpStream};
+use std::net::{IpAddr, Ipv6Addr, SocketAddr, TcpStream};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::AcqRel, Ordering::Acquire, Ordering::Relaxed};
 use std::sync::mpsc::SyncSender;
@@ -61,6 +61,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
         if protocol >= peer::LOCKS {
             lock(&self.reads).push((at, true, 0));
+        }
+        if protocol >= peer::VOTES {
+            self.votes_with(at);
         }
         Ok(protocol >= peer::PADS)
     }
@@ -190,7 +193,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             Message::Tip(_) => 1,
             _ => return Ok(None),
         };
-        let asked = peer.work_asked(message, &self.chain(), now());
+        let asked = peer.work_asked(message, &self.chain(), self.now());
         let told = count >= TOLD;
         if told {
             eprintln!("checking the work of {count} headers from {at}");
@@ -251,6 +254,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 lock(&self.who).retain(|(peer, _)| *peer != at);
                 // And its protocol, said in `Am`: a peer counted as reading relays' words would be asked for them.
                 lock(&self.reads).retain(|(peer, ..)| *peer != at);
+                lock(&self.voting).retain(|(peer, _)| *peer != at);
                 return e;
             }
         };
@@ -344,6 +348,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         lock(&self.routes).retain(|(peer, ..)| *peer != at);
         lock(&self.brought).retain(|(peer, _)| *peer != at);
         lock(&self.reads).retain(|(peer, ..)| *peer != at);
+        lock(&self.voting).retain(|(peer, _)| *peer != at);
         lock(&self.nodes).retain(|peer| *peer != at);
         self.left(at);
         self.ways();
@@ -420,14 +425,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Counts `points` against the address of the peer at `at`, and gives the error its link ends with.
     pub(crate) fn blame(&self, at: SocketAddr, points: u64) -> io::Error {
-        let (now, mut blamed) = (now(), lock(&self.blamed));
-        if !blamed.iter().any(|(ip, ..)| *ip == at.ip()) {
+        let (now, host, mut blamed) = (now(), host(at.ip()), lock(&self.blamed));
+        if !blamed.iter().any(|(ip, ..)| *ip == host) {
             if blamed.len() >= KNOWN {
                 blamed.remove(0);
             }
-            blamed.push((at.ip(), 0, now));
+            blamed.push((host, 0, now));
         }
-        if let Some((_, had, since)) = blamed.iter_mut().find(|(ip, ..)| *ip == at.ip()) {
+        if let Some((_, had, since)) = blamed.iter_mut().find(|(ip, ..)| *ip == host) {
             // A ban that ran out is forgotten whole: kept, one more point banned the peer for a full term again, with
             // no line in the log.
             let left = if *had < BAN {
@@ -448,7 +453,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Whether links with the address of `at` are refused for now.
     pub(crate) fn banned(&self, at: SocketAddr) -> bool {
         let now = now();
-        lock(&self.blamed).iter().any(|(ip, points, since)| *ip == at.ip() && *points >= BAN && since + BANNED > now)
+        lock(&self.blamed)
+            .iter()
+            .any(|(ip, points, since)| *ip == host(at.ip()) && *points >= BAN && since + BANNED > now)
     }
 
     /// Opens the link, lists the peer and asks it for its chain.
@@ -681,6 +688,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 return Ok(());
             }
             Message::Lock(lock) => return self.signed_by(*lock, Some(at)),
+            Message::Vote(_) | Message::Final(_) | Message::GetFinal(_) | Message::GetProof(_) => {
+                return self.final_said(at, peer, message);
+            }
             Message::GetLocks => {
                 self.reads_words(at);
                 return Ok(());
@@ -715,16 +725,18 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             _ => {}
         }
         let checking = self.measuring(at, peer, &message)?;
+        self.votes_shown(peer, &message);
         let held = |tx: &Tx| lock(&self.pool).proof(tx);
         let mut forks = self.chain_after(peer.coming(&message, held));
         let before = forks.state().tip();
         let work = |key: &[u8; 32], bytes: &[u8]| self.remembered(key, bytes);
-        let reply = peer.receive(message, &mut forks, now(), work, |asked| self.proven(asked), held);
+        let reply = peer.receive(message, &mut forks, self.now(), work, |asked| self.proven(asked), held);
         let tip = if forks.state().tip() == before { None } else { peer::tip(&forks) };
-        if tip.is_some() {
+        if let Some(Message::Tip(tip)) = &tip {
             self.settled(&forks);
+            lock(&self.votes).moved(tip.height, tip.prev == before, self.now());
         }
-        let late = late(&forks);
+        let late = late(&forks, self.now());
         drop(forks);
         if let Some((count, began)) = checking {
             let how = if reply.is_ok() { "checked" } else { "refused" };
@@ -830,6 +842,14 @@ pub(crate) fn shown(bytes: &[u8], seal: &Seal) -> Option<[u8; 32]> {
     keys::node_verify(&key, seal.name(), &signature).then(|| keys::node_name(&key))
 }
 
+/// What an address is blamed as: an IPv6 one as its first 64 bits, for one machine has all that share them.
+pub(crate) fn host(ip: IpAddr) -> IpAddr {
+    match ip.to_canonical() {
+        IpAddr::V6(v6) => Ipv6Addr::from_bits(v6.to_bits() >> 64 << 64).into(),
+        v4 @ IpAddr::V4(_) => v4,
+    }
+}
+
 /// Whether `message` carries a transaction that claims a locked output with its secret, which holds only below
 /// the lock's height: a node a block behind takes one in good faith and sends it on as the lock runs out, so the
 /// peer that sent one refused for its signature is not blamed, or honest nodes would ban each other.
@@ -870,9 +890,9 @@ pub(crate) fn kept(at: SocketAddr, from: SocketAddr) -> bool {
 
 /// Whether `ip` is an address of the internet: not private, shared, local to a link or a machine, reserved,
 /// for documentation, for many at once or none.
-pub(crate) fn public(ip: std::net::IpAddr) -> bool {
+pub(crate) fn public(ip: IpAddr) -> bool {
     match ip.to_canonical() {
-        std::net::IpAddr::V4(v4) => {
+        IpAddr::V4(v4) => {
             let [a, b, ..] = v4.octets();
             !(v4.is_private()
                 || v4.is_loopback()
@@ -885,7 +905,7 @@ pub(crate) fn public(ip: std::net::IpAddr) -> bool {
                 || a >= 240
                 || (a == 100 && (64..128).contains(&b)))
         }
-        std::net::IpAddr::V6(v6) => {
+        IpAddr::V6(v6) => {
             let first = v6.segments()[0];
             !(v6.is_loopback()
                 || v6.is_unspecified()

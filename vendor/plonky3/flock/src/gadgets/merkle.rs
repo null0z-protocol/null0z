@@ -13,8 +13,8 @@
 use alloc::vec;
 use alloc::vec::Vec;
 
-use super::Gadget;
 use super::keccak_rounds::{KeccakRounds, ROUNDS};
+use super::{Gadget, choose};
 use crate::Witness;
 use crate::circuit::{Builder, Circuit, Part, Port};
 use crate::wiring::{BlockWord, Link};
@@ -263,18 +263,12 @@ impl MerkleNode {
     /// The left child, then the right, added to the start.
     #[must_use]
     pub fn children(&self) -> [u64; 2 * DIGEST] {
-        let (left, right) = if self.right {
-            (self.sibling, self.below)
-        } else {
-            (self.below, self.sibling)
-        };
+        // The side is a bit of the note's place in the tree, which nobody is to learn.
+        let right = u64::from(self.right).wrapping_neg();
         core::array::from_fn(|i| {
-            self.start[i]
-                ^ if i < DIGEST {
-                    left[i]
-                } else {
-                    right[i - DIGEST]
-                }
+            let (below, sibling) = (self.below[i % DIGEST], self.sibling[i % DIGEST]);
+            let first = if i < DIGEST { right } else { !right };
+            self.start[i] ^ choose(first, sibling, below)
         })
     }
 }

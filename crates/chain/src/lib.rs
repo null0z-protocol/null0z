@@ -3,10 +3,7 @@
 //! Difficulty is retargeted every block by ASERT from the chain's first block (aserti3-2d's absolute form, protocol
 //! 14), with a fall within a long wait: a function of four numbers, so no rounding compounds from block to block.
 
-pub mod monero;
-
 use hash::{Digest, Tag, hash};
-use monero::Block as Monero;
 
 /// Seconds between blocks: 5 on the test network, 60 on the public one.
 pub const TARGET: u64 = if cfg!(feature = "test-network") {
@@ -16,10 +13,6 @@ pub const TARGET: u64 = if cfg!(feature = "test-network") {
 } else {
     300
 };
-/// The height from which a merged block's RandomX key must not have served past its life
-/// ([`monero::Seen::next`]): set ahead on the public test network, whose blocks before it were taken without a key
-/// rule (protocol 2, 2026-12-11), and from the first block elsewhere.
-pub const KEYS_FROM: u64 = if cfg!(feature = "public-test-network") { 400 } else { 0 };
 /// ASERT's half-life: a chain a half-life behind its schedule has its difficulty halved. Thirty-six targets, three
 /// hours at 300 s (protocol 14; twelve before): a miner that comes in while the difficulty is low and leaves when it
 /// is high gains at most 9.5% a hash over those always there, against 20% at one hour and 7.3% at six, while
@@ -56,18 +49,18 @@ pub const LAG: u64 = 64;
 pub const GENESIS_TIME: u64 = if cfg!(feature = "test-network") {
     2_000_000
 } else if cfg!(feature = "public-test-network") {
-    1_797_600_600 // 2026-12-18 13:30 UTC, the reset of protocol 18
+    1_798_286_400 // 2026-12-26 12:00 UTC, the reset of protocol 20
 } else {
     1_000_000
 };
 /// Block 0's parent: the ID of a Monero block at the launch (or the reset), then zeros, so no chain can be begun
-/// before it. The ID is what commits, and `aux` is not in it. Zeros on the main network until the launch.
+/// before it. Zeros on the main network until the launch.
 #[rustfmt::skip]
 pub const GENESIS_PREV: Digest = if cfg!(feature = "public-test-network") {
-    // Monero block 3,830,638, 2026-12-18 12:47:38 UTC.
+    // Monero block 3,836,265, 2026-12-26 07:31:09 UTC.
     let monero: [u8; 32] = [
-        0x66, 0xf8, 0x06, 0xac, 0xdf, 0xae, 0xc4, 0x30, 0x56, 0x23, 0x08, 0xa7, 0x4b, 0x73, 0x1d, 0xfb,
-        0x3d, 0x55, 0xf6, 0x86, 0xf7, 0x2f, 0x06, 0x72, 0x76, 0x41, 0x54, 0xa5, 0xdb, 0xc1, 0xd9, 0x6a,
+        0x31, 0xcc, 0x00, 0xbf, 0xd2, 0x2e, 0x32, 0x69, 0x44, 0x0b, 0x7a, 0x89, 0x73, 0x13, 0xd1, 0xe2,
+        0xae, 0x50, 0x2b, 0xf4, 0x5d, 0x0c, 0xa9, 0xa5, 0x86, 0x92, 0x75, 0x38, 0x65, 0x45, 0xb7, 0x92,
     ];
     let mut prev = [0; 64];
     let mut at = 0;
@@ -81,77 +74,53 @@ pub const GENESIS_PREV: Digest = if cfg!(feature = "public-test-network") {
 };
 /// Block 0's ID, the only block 0 a chain may have, so every node starts with it: no node mines alone at a launch,
 /// and no chain can be mined from block 0 in private and brought out heavier.
-#[rustfmt::skip]
 pub const GENESIS_ID: Digest = if cfg!(feature = "test-network") {
-    [
-        0xcd, 0xea, 0x81, 0x34, 0xd4, 0x03, 0xf3, 0x49, 0x1f, 0x21, 0x55, 0x84, 0xba, 0xac, 0xb3, 0x0f,
-        0x81, 0x5c, 0xe9, 0xc3, 0xa8, 0x16, 0x13, 0x68, 0xa4, 0x1f, 0xfc, 0x16, 0x3d, 0x55, 0x88, 0x30,
-        0x19, 0x32, 0x20, 0x11, 0x69, 0xfe, 0xcb, 0x9b, 0xb8, 0x05, 0x08, 0xba, 0x56, 0xdc, 0xd6, 0x29,
-        0x66, 0xc8, 0x03, 0x74, 0xb9, 0x08, 0xe9, 0x68, 0x2d, 0x9f, 0x28, 0x93, 0x07, 0x3b, 0x6b, 0x07,
-    ]
+    TEST_ID
 } else if cfg!(feature = "public-test-network") {
-    [
-        0xaa, 0xb5, 0x3e, 0xce, 0xc0, 0x17, 0x3c, 0x1b, 0x23, 0x8a, 0x69, 0xe9, 0xe9, 0xc1, 0xff, 0x79,
-        0x8a, 0x91, 0x5e, 0xad, 0xc9, 0xe0, 0x70, 0xa9, 0x3c, 0x40, 0x18, 0x49, 0x5b, 0xb9, 0x3d, 0x03,
-        0xff, 0xd0, 0x4a, 0x8f, 0x57, 0xac, 0x56, 0xc3, 0xab, 0x73, 0x42, 0x16, 0xb0, 0xad, 0x28, 0x66,
-        0x44, 0x54, 0xd7, 0x7e, 0xb0, 0xcc, 0xb4, 0x74, 0xd3, 0x27, 0x2f, 0x19, 0x26, 0x10, 0x9b, 0xef,
-    ]
+    PUBLIC_TEST_ID
 } else {
-    [
-        0x1b, 0xd0, 0xda, 0xa5, 0x18, 0xd3, 0xfb, 0x3b, 0xbc, 0xf9, 0xb3, 0xd9, 0xda, 0x29, 0x69, 0x39,
-        0xb7, 0x66, 0x5f, 0xe6, 0xcd, 0x40, 0x1a, 0x29, 0x29, 0x62, 0x83, 0x1c, 0x66, 0x9d, 0x3b, 0xee,
-        0xd2, 0x96, 0x9e, 0x01, 0x2b, 0x1c, 0x56, 0x01, 0xdd, 0x78, 0xda, 0x2b, 0xfd, 0x3d, 0x43, 0x66,
-        0x11, 0xb2, 0x1d, 0x3d, 0xbe, 0xe6, 0x1b, 0x51, 0x99, 0xa1, 0x35, 0x5f, 0x50, 0x2f, 0x99, 0x75,
-    ]
+    MAIN_ID
 };
+/// Block 0's ID on the test network.
+#[rustfmt::skip]
+const TEST_ID: Digest = [
+    0x4c, 0x4f, 0x78, 0x01, 0x96, 0xed, 0x3c, 0x84, 0xb2, 0x55, 0x21, 0x4e, 0x31, 0x87, 0xb0, 0xe1,
+    0xf5, 0x82, 0xb8, 0x8e, 0x09, 0xd0, 0xf5, 0x19, 0x8e, 0xa6, 0x0c, 0x39, 0x3d, 0xfa, 0xf7, 0x9d,
+    0xb7, 0x94, 0xe7, 0xfa, 0x56, 0x93, 0xf0, 0xd0, 0xf4, 0x71, 0x18, 0xdc, 0xb3, 0x9a, 0x8f, 0xfa,
+    0xc3, 0x67, 0x8f, 0xe6, 0x68, 0xfc, 0x43, 0x9b, 0x6c, 0xb7, 0x78, 0x19, 0xcd, 0x4b, 0x77, 0xf9,
+];
+/// Block 0's ID on the public test network.
+#[rustfmt::skip]
+const PUBLIC_TEST_ID: Digest = [
+    0xe4, 0xbb, 0x3a, 0x63, 0x66, 0x7a, 0x28, 0x9a, 0xef, 0xa2, 0x13, 0xe6, 0x04, 0x09, 0x0f, 0x68,
+    0x77, 0x54, 0x8d, 0x1e, 0x5f, 0xa7, 0xfe, 0xf0, 0x9e, 0x3b, 0xf4, 0xb0, 0x48, 0xdd, 0x11, 0x70,
+    0xdf, 0x33, 0xb1, 0xb5, 0xc7, 0xfb, 0x2f, 0x65, 0x99, 0xb1, 0xb7, 0x26, 0x89, 0x55, 0xbd, 0x08,
+    0x09, 0x8d, 0x37, 0x6a, 0xad, 0x7f, 0x9b, 0x8d, 0x49, 0x12, 0x06, 0xc2, 0x49, 0x70, 0xad, 0x2b,
+];
+/// Block 0's ID on the main network.
+#[rustfmt::skip]
+const MAIN_ID: Digest = [
+    0xaa, 0x83, 0x45, 0x49, 0x2e, 0x0c, 0xcf, 0x5a, 0xca, 0x77, 0x96, 0x80, 0x98, 0x18, 0xae, 0xbb,
+    0xcd, 0xd4, 0xa1, 0xf9, 0x96, 0x79, 0x1d, 0xe8, 0x19, 0xbb, 0x99, 0x1f, 0x60, 0x7b, 0x95, 0x9b,
+    0x8c, 0x79, 0x18, 0x52, 0xca, 0x58, 0x28, 0x74, 0xdd, 0x95, 0x75, 0x5b, 0x0f, 0x84, 0x6d, 0x28,
+    0x57, 0x70, 0x79, 0xf2, 0xba, 0x80, 0x9a, 0x3f, 0x54, 0xd4, 0xc2, 0xc0, 0x7d, 0x35, 0x77, 0x5f,
+];
 
-/// The checkpoint built into each release: a block's height, its ID, what the chain's merged blocks had shown of
-/// Monero by it (`monero::Seen::encode`), and the hash (`Tag::State`) of the state a wallet with no notes has after
-/// it, which the release carries beside. A wallet takes the headers up to it bare, without `aux` or work, and checks
-/// only that they chain to this ID, which every field but `aux` is in; a wallet made after it starts from the state.
+/// The checkpoint built into each release: a block's height, its ID and the hash (`Tag::Checkpoint`) of the state a wallet
+/// with no notes has after it, which the release carries beside. A wallet takes the headers up to it without
+/// their work, and checks only that they chain to this ID; a wallet made after it starts from the state.
 /// The program it runs is trusted already. At least 288 blocks under the tip when the release is made, as deep as a
 /// node reorganizes by itself (a day on the main network; `wallet checkpoint` makes it); none for a chain no release
 /// has seen that far. Provisional.
-pub const CHECKPOINT: Option<(u64, Digest, [u8; monero::Seen::LEN], Digest)> = if cfg!(feature = "public-test-network")
-{
-    // Release 22, on the public test network's chain begun 2026-12-18 13:30 UTC (protocol 18); servers 1 and 2 gave the same
-    // state, and servers 1 to 3 and node 5 the same block.
-    Some((
-        3682,
-        [
-            141, 145, 104, 212, 233, 133, 36, 96, 211, 182, 37, 207, 67, 174, 71, 67, 221, 62, 245, 137, 137, 91, 53,
-            31, 56, 220, 134, 223, 15, 197, 84, 234, 139, 2, 6, 170, 52, 6, 86, 234, 53, 103, 38, 141, 95, 135, 148,
-            97, 32, 20, 225, 209, 105, 204, 106, 205, 57, 85, 62, 104, 83, 112, 2, 86,
-        ],
-        [
-            208, 63, 37, 107, 0, 0, 0, 0, 126, 52, 26, 121, 206, 127, 86, 46, 43, 30, 71, 49, 19, 126, 105, 57, 229,
-            28, 55, 170, 159, 225, 234, 26, 179, 159, 172, 167, 59, 119, 244, 156, 224, 113, 39, 107, 0, 0, 0, 0, 254,
-            157, 160, 173, 78, 120, 102, 207, 160, 55, 252, 144, 125, 19, 244, 133, 235, 86, 56, 5, 168, 162, 43, 145,
-            14, 116, 79, 177, 94, 150, 125, 155,
-        ],
-        [
-            9, 235, 113, 136, 168, 78, 88, 225, 160, 200, 175, 198, 75, 81, 194, 14, 74, 36, 67, 186, 229, 174, 210,
-            97, 249, 120, 175, 97, 11, 52, 32, 184, 2, 12, 216, 21, 171, 167, 53, 38, 27, 228, 189, 221, 30, 198, 149,
-            238, 65, 75, 139, 142, 152, 11, 247, 41, 84, 246, 47, 56, 66, 218, 48, 149,
-        ],
-    ))
-} else {
-    None
-};
+pub const CHECKPOINT: Option<(u64, Digest, Digest)> = None;
 
 /// The chain's total work at its last block when the release is made (`End::total`; `wallet checkpoint` prints it),
 /// below which a wallet believes no chain: not the work at `CHECKPOINT`, which a forged chain branching after it
 /// shares for nothing. 0 for a chain no release has seen, and again after a reset. Provisional.
-pub const WORK: u128 = if cfg!(feature = "public-test-network") { 902_148_468 } else { 0 };
+pub const WORK: u128 = 0;
 
-/// Bytes of a header on the wire with nothing in `aux`.
-pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 64 + 64 + 8 + 2;
-
-/// The most bytes of a header's merge-mining proof. A `P2Pool` coinbase pays every miner of its window, some 40
-/// bytes each. Provisional.
-pub const AUX: usize = 1 << 20;
-/// The length of `aux` on the wire that says four bytes of length follow: a longer one does not fit in two.
-const LONG: u16 = u16::MAX;
+/// Bytes of a header on the wire.
+pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 4 * 64 + 8;
 
 /// What a miner commits to. The block ID is its hash; the proof of work is RandomX over its bytes.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -168,13 +137,14 @@ pub struct Header {
     pub difficulty: u64,
     /// The commitment tree root after this block.
     pub tree: Digest,
+    /// The hash of the state the block is built on, the one the block before it left (`state::State::root`).
+    pub state: Digest,
+    /// The newest final block its miner knows: 64 zero bytes until relays vote.
+    pub last: Digest,
     /// Commits to the block's transactions.
     pub txs: Digest,
     /// Varied by the miner.
     pub nonce: u64,
-    /// Empty, or the Monero block that commits to this one and whose work is this block's ([`monero::Block`], merge
-    /// mining, spec: "Consensus"). Not in the ID, which is what the Monero block commits to.
-    pub aux: Vec<u8>,
 }
 
 impl Header {
@@ -184,49 +154,39 @@ impl Header {
         let n = |x: u64| x.to_le_bytes();
         let (height, time, difficulty, nonce) = (n(self.height), n(self.time), n(self.difficulty), n(self.nonce));
         let version = self.version.to_le_bytes();
-        hash(Tag::Block, &[&version, &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce])
+        let (tree, state, last) = (&self.tree, &self.state, &self.last);
+        hash(Tag::Block, &[&version, &height, &self.prev, &time, &difficulty, tree, state, last, &self.txs, &nonce])
     }
 
-    /// The wire bytes: the fields in order, numbers little-endian, `aux` after its length in two bytes, or, from
-    /// `LONG` bytes on, after `LONG` and its length in four.
+    /// The wire bytes: the fields in order, numbers little-endian.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let n = |x: u64| x.to_le_bytes();
         let (height, time, difficulty, nonce) = (n(self.height), n(self.time), n(self.difficulty), n(self.nonce));
         let version = self.version.to_le_bytes();
-        let aux = match u16::try_from(self.aux.len()) {
-            Ok(short) if short < LONG => short.to_le_bytes().to_vec(),
-            _ => [&LONG.to_le_bytes()[..], &u32::try_from(self.aux.len()).unwrap_or(u32::MAX).to_le_bytes()].concat(),
-        };
-        [&version[..], &height, &self.prev, &time, &difficulty, &self.tree, &self.txs, &nonce, &aux, &self.aux].concat()
+        let (tree, state, last) = (&self.tree, &self.state, &self.last);
+        [&version[..], &height, &self.prev, &time, &difficulty, tree, state, last, &self.txs, &nonce].concat()
     }
 
-    /// The header at the front of `bytes`, which are moved past it, or `None` if they are too few or its `aux`
-    /// is over [`AUX`]. Whether it is a valid one is for the block rules.
+    /// The header at the front of `bytes`, which are moved past it, or `None` if they are too few. Whether it
+    /// is a valid one is for the block rules.
     #[must_use]
     pub fn decode(bytes: &mut &[u8]) -> Option<Header> {
         let (b, rest) = bytes.split_first_chunk::<HEADER>()?;
         let n = |at: usize| u64::from_le_bytes(std::array::from_fn(|i| b[at + i]));
         let digest = |at: usize| std::array::from_fn(|i| b[at + i]);
-        let (len, rest) = match u16::from_le_bytes([b[226], b[227]]) {
-            LONG => {
-                let (len, rest) = rest.split_first_chunk::<4>()?;
-                (usize::try_from(u32::from_le_bytes(*len)).ok().filter(|len| *len >= usize::from(LONG))?, rest)
-            }
-            short => (usize::from(short), rest),
-        };
-        let (aux, rest) = rest.split_at_checked(len.min(AUX + 1))?;
         *bytes = rest;
-        (aux.len() <= AUX).then(|| Header {
+        Some(Header {
             version: u16::from_le_bytes([b[0], b[1]]),
             height: n(2),
             prev: digest(10),
             time: n(74),
             difficulty: n(82),
             tree: digest(90),
-            txs: digest(154),
-            nonce: n(218),
-            aux: aux.to_vec(),
+            state: digest(154),
+            last: digest(218),
+            txs: digest(282),
+            nonce: n(346),
         })
     }
 }
@@ -244,7 +204,6 @@ pub struct End {
     anchor: (u64, u64),
     past: Vec<(u64, u64)>,
     keys: [Digest; 2],
-    seen: monero::Seen,
 }
 
 impl End {
@@ -261,23 +220,10 @@ impl End {
         past: Vec<(u64, u64)>,
         keys: [Digest; 2],
     ) -> End {
-        End { id, height, total, genesis, anchor, past, keys, seen: monero::Seen::default() }
+        End { id, height, total, genesis, anchor, past, keys }
     }
 
-    /// The same end, its merged blocks having shown `seen`.
-    #[must_use]
-    pub fn seen(self, seen: monero::Seen) -> End {
-        End { seen, ..self }
-    }
-
-    /// What its merged blocks have shown of Monero.
-    #[must_use]
-    pub fn monero(&self) -> monero::Seen {
-        self.seen
-    }
-
-    /// The end as bytes, for a wallet to save: what [`End::new`] takes, then what its merged blocks have shown
-    /// and a byte 1, which an end saved before has not, so that its length tells the two apart.
+    /// The end as bytes, for a wallet to save: what [`End::new`] takes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         let n = |x: u64| x.to_le_bytes();
@@ -285,7 +231,7 @@ impl End {
         let head =
             [&self.id[..], &n(self.height), &self.total.to_le_bytes(), &genesis, &anchor[0], &anchor[1]].concat();
         let past = self.past.iter().flat_map(|&(time, difficulty)| [n(time), n(difficulty)].concat());
-        head.into_iter().chain(past).chain(self.seen.encode()).chain([1]).collect()
+        head.into_iter().chain(past).collect()
     }
 
     /// The end [`End::encode`] wrote, or `None` if the bytes are not one.
@@ -299,19 +245,12 @@ impl End {
         let (anchored, b) = b.split_first_chunk()?;
         let (first, b) = b.split_first_chunk()?;
         let (second, b) = b.split_first_chunk()?;
-        let (b, seen) = match b.split_last() {
-            Some((1, b)) if b.len() % 16 == monero::Seen::LEN % 16 => {
-                let (b, seen) = b.split_last_chunk()?;
-                (b, monero::Seen::decode(seen))
-            }
-            _ => (b, monero::Seen::default()),
-        };
         let (past, rest) = b.as_chunks::<16>();
         let n = |at: usize, pair: &[u8; 16]| u64::from_le_bytes(std::array::from_fn(|i| pair[at + i]));
         let past = past.iter().map(|pair| (n(0, pair), n(8, pair))).collect();
         let (height, total) = (u64::from_le_bytes(*height), u128::from_le_bytes(*total));
         let from = (u64::from_le_bytes(*genesis), (u64::from_le_bytes(*at), u64::from_le_bytes(*anchored)));
-        rest.is_empty().then(|| End::new(*id, height, total, from, past, [*first, *second]).seen(seen))
+        rest.is_empty().then(|| End::new(*id, height, total, from, past, [*first, *second]))
     }
 
     /// The RandomX key the next block is mined under: the first half of the ID of this chain's block at
@@ -323,27 +262,25 @@ impl End {
         std::array::from_fn(|i| id[i])
     }
 
+    /// The time a contract is told in the next block ([`median`]).
+    #[must_use]
+    pub fn told(&self) -> u64 {
+        median(&self.past.iter().map(|&(time, _)| time).collect::<Vec<_>>())
+    }
+
     /// The earliest time the next block may have.
     #[must_use]
     pub fn earliest(&self) -> u64 {
-        median(&self.past.iter().map(|&(time, _)| time).collect::<Vec<_>>()) + 1
+        self.told() + 1
     }
 
     /// Adds `h` if it has the parent (block 0: is the one, `GENESIS_ID`), height, difficulty and time this chain
-    /// requires next, and, merged, a
-    /// RandomX key that has not served past its life (from `KEYS_FROM`). Its proof of work is for the caller to check.
+    /// requires next, and names no final block below the height relays vote from; which block it may name from
+    /// there on takes the chain's blocks to judge. Its proof of work is for the caller to check ([`worked`]).
     pub fn push(&mut self, h: &Header, now: u64) -> bool {
         let times: Vec<u64> = self.past.iter().map(|&(time, _)| time).collect();
-        let seen = if h.aux.is_empty() {
-            Some(self.seen)
-        } else {
-            let next = Monero::decode(&h.aux).map(|monero| self.seen.next(&monero, h.time));
-            next.and_then(|next| {
-                if h.height.checked_sub(KEYS_FROM).is_some() { next } else { Some(next.unwrap_or(self.seen)) }
-            })
-        };
-        let fits = seen.is_some()
-            && (if h.height == 0 { h.id() == GENESIS_ID } else { h.prev == self.id })
+        let fits = (if h.height == 0 { h.id() == GENESIS_ID } else { h.prev == self.id })
+            && (h.last == [0; 64] || (money::VOTES_FROM..).contains(&h.height))
             && h.height == self.height
             && h.difficulty == difficulty(self.genesis, self.anchor, h.height, &times, h.time)
             && time_ok(h.time, &times, now);
@@ -361,42 +298,35 @@ impl End {
             }
             (self.id, self.height, self.total) =
                 (h.id(), h.height.wrapping_add(1), self.total + u128::from(h.difficulty));
-            self.seen = seen.unwrap_or_default();
         }
         fits
     }
 }
 
-/// Whether `h` carries the work it claims: RandomX under `key`, this chain's, over its work [`blob`], or, merge-mined,
-/// under the Monero block's key over that block's hashing blob, if its coinbase commits to `h`. `work` is RandomX
-/// as a function of key and bytes.
+/// Whether `h` carries the work it claims. `work` is RandomX as a function of key and bytes.
 pub fn worked(h: &Header, key: &[u8; 32], work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> bool {
-    work_of(h, key, work).is_some_and(|hash| meets(&hash, h.difficulty))
+    meets(&work_of(h, key, work), h.difficulty)
 }
 
-/// The work hash of `h` as [`worked`] judges it, or `None` if its `aux` holds no Monero block that commits to it.
-pub fn work_of(h: &Header, key: &[u8; 32], work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> Option<[u8; 32]> {
-    if h.aux.is_empty() {
-        return Some(work(key, &blob(h)));
-    }
-    let blob = Monero::decode(&h.aux)?.blob(&monero::commitment(h))?;
-    Some(work(&blob.0, &blob.1))
+/// The work hash of `h`: RandomX under `key`, this chain's ([`End::key`]), over its work [`blob`].
+pub fn work_of(h: &Header, key: &[u8; 32], work: impl FnOnce(&[u8; 32], &[u8]) -> [u8; 32]) -> [u8; 32] {
+    work(key, &blob(h))
 }
 
 /// Bytes in a header's work blob.
 pub const BLOB: usize = 80;
-/// Where a miner writes its four bytes of the nonce in the blob, as a Monero miner does in Monero's blob.
+/// Where a miner writes its four bytes of the nonce in the blob.
 pub const NONCE_AT: usize = 39;
 
-/// What a header's work is RandomX over (protocol 15), shaped so standard Monero miners can mine it: `head`, a
-/// hash of every field but the nonce and `aux`, with the nonce's 8 bytes placed at byte [`NONCE_AT`] in it, the
+/// What a header's work is RandomX over (protocol 15), the nonce where RandomX miners write it: `head`, a hash of
+/// every field but the nonce, with the nonce's 8 bytes placed at byte [`NONCE_AT`] in it, the
 /// low 4 the miner's and the high 4 the node's or a pool's, then the difficulty. A Stratum job is this blob;
-/// a miner changes bytes 39 to 42 alone. Merge-mined headers are judged by Monero's blob instead.
+/// a miner changes bytes 39 to 42 alone.
 #[must_use]
 pub fn blob(h: &Header) -> [u8; BLOB] {
     let n = |x: u64| x.to_le_bytes();
     let (version, height, time, difficulty) = (h.version.to_le_bytes(), n(h.height), n(h.time), n(h.difficulty));
-    let head = hash(Tag::Head, &[&version, &height, &h.prev, &time, &difficulty, &h.tree, &h.txs]);
+    let head = hash(Tag::Head, &[&version, &height, &h.prev, &time, &difficulty, &h.tree, &h.state, &h.last, &h.txs]);
     let (front, back) = head.split_at(NONCE_AT);
     let bytes = [front, &h.nonce.to_le_bytes(), back, &difficulty].concat();
     bytes.try_into().unwrap_or([0; BLOB])
@@ -474,8 +404,10 @@ pub fn time_ok(time: u64, recent: &[u64], now: u64) -> bool {
     time > median(recent) && time <= now.saturating_add(FUTURE_LIMIT)
 }
 
-/// The median of the last `MEDIAN_OF` of `recent`, the later of the two middle ones if they are even: 0 for none.
-fn median(recent: &[u64]) -> u64 {
+/// The median of the last `MEDIAN_OF` of `recent`, the later of the two middle ones if they are even: 0 for none. On a
+/// chain it never falls, for each block's time is later than it, while a block's own may lie before its parent's.
+#[must_use]
+pub fn median(recent: &[u64]) -> u64 {
     let mut last: Vec<u64> = recent.iter().rev().take(MEDIAN_OF).copied().collect();
     last.sort_unstable();
     last.get(last.len() / 2).copied().unwrap_or(0)
@@ -532,8 +464,8 @@ mod tests {
         let (mut chain, rate) = (vec![(1_000_000, START)], 1_000);
         mine(&mut chain, rate, 3_000);
         let (last, d) = chain[chain.len() - 1];
-        // No block for a day, then one at its end, under what the fall within the wait leaves.
-        let stall = 86_400;
+        // No block for 288 targets, a day at 300 s, then one at its end, under what the fall within the wait leaves.
+        let stall = 288 * TARGET;
         let first = next(&chain, last + stall);
         assert!(first < d / 64);
         chain.push((last + stall, first));
@@ -549,6 +481,33 @@ mod tests {
         let hours = (after[back].0 - last - stall) as f64 / 3_600.0;
         assert!(hours < 4.0 * HALF_LIFE as f64 / 3_600.0, "in {hours} h");
         assert!(after[back..].iter().all(|&(_, x)| x as f64 > d as f64 * 0.8), "and stays there");
+    }
+
+    /// A relay that lost its votes counts headers dated up to a half-life past the future limit (`Peer::shows` in
+    /// `peer`), and signs nothing below them: what each must cost whoever makes them to keep it silent.
+    #[test]
+    fn a_header_dated_a_half_life_ahead_costs_half_a_block_past_the_ramp_and_next_to_nothing_on_it() {
+        let (ahead, rate) = (FUTURE_LIMIT + HALF_LIFE, 1_000_000_000);
+        // A chain on schedule, its last block at `tip`: what the first header above needs, dated as late as may be,
+        // and then each on one so dated.
+        let above = |genesis: u64, anchor: (u64, u64), tip: u64, last: u64| {
+            let first = difficulty(genesis, anchor, tip + 1, &[last], last + ahead);
+            let next = (2..=36).map(move |up| difficulty(genesis, anchor, tip + up, &[last + ahead], last + ahead));
+            std::iter::once(first).chain(next)
+        };
+        for tip in [ANCHOR + 1, 2 * ANCHOR + 1, 10_000] {
+            let last = (tip - ANCHOR) * TARGET;
+            assert_eq!(difficulty(0, (0, rate), tip, &[last - TARGET], last), rate, "on schedule");
+            let price = above(0, (0, rate), tip, last).min().unwrap();
+            assert!(price >= rate * 49 / 100, "{price} of {rate} at {tip}");
+        }
+        // Invariant: on the ramp it is no price, so no relay votes where a branch from there may still be shown to it
+        // (`FROM` in the node's `finals.rs`). The chain runs ahead of its schedule there by what the miners' rate asks.
+        let (tip, early) = (ANCHOR / 2, 20 * RAMP);
+        let last = 1_000_000 + tip * TARGET - early;
+        let due = difficulty(1_000_000, (0, 0), tip, &[last - TARGET], last);
+        assert!(due >= 1 << 20, "{due}");
+        assert!(above(1_000_000, (0, 0), tip, last).next().unwrap() < due / 200);
     }
 
     #[test]
@@ -667,17 +626,18 @@ mod tests {
             let time = GENESIS_TIME + height * TARGET;
             let (prev, difficulty) = (end.id, difficulty(GENESIS_TIME, anchor, height, &[time - TARGET], time));
             let header = Header {
-                aux: vec![],
                 version: 0,
                 height,
                 prev,
                 time,
                 difficulty,
                 tree: [0; 64],
+                state: [0; 64],
+                last: [0; 64],
                 txs: [0; 64],
                 nonce: 0,
             };
-            assert!(end.push(&header, time));
+            assert!(end.push(&header, time) && end.past.last().unwrap().0 == time);
             ids.push(header.id());
             let id = |height: u64| ids[usize::try_from(height).unwrap()];
             assert_eq!(end.key(), id(key_height(height + 1))[..32], "for the block at {}", height + 1);
@@ -709,40 +669,24 @@ mod tests {
     }
 
     #[test]
-    fn the_merge_mining_field_travels_outside_the_id_and_holds_a_monero_block_or_nothing() {
-        let header = |aux: Vec<u8>| Header {
-            aux,
-            version: 0,
-            height: 1,
-            prev: [0; 64],
-            time: TARGET,
-            difficulty: 1,
-            tree: [0; 64],
-            txs: [0; 64],
-            nonce: 0,
+    fn a_header_reads_back_and_only_whole() {
+        let header = Header {
+            version: 1,
+            height: 2,
+            prev: [3; 64],
+            time: 4,
+            difficulty: 5,
+            tree: [6; 64],
+            state: [4; 64],
+            last: [3; 64],
+            txs: [7; 64],
+            nonce: 8,
         };
-        let (plain, held) = (header(vec![]), header(vec![7; AUX]));
-        // It travels with the header and is not in the ID, which a parent chain's block is to commit to; its
-        // length takes two bytes below `LONG` and six from it.
-        for (h, extra) in
-            [(&plain, 0), (&held, AUX + 4), (&header(vec![1; 65_534]), 65_534), (&header(vec![1; 65_535]), 65_539)]
-        {
-            assert_eq!(h.encode().len(), HEADER + extra);
-            let bytes = [h.encode(), vec![9]].concat();
-            let mut rest = &bytes[..];
-            assert!(Header::decode(&mut rest).as_ref() == Some(h) && rest == [9]);
-        }
-        assert_eq!(plain.id(), held.id());
-        assert_eq!(plain.encode().len(), HEADER);
-        // Invariant: bytes cut short are no header, and a field that holds no Monero block joins no chain.
-        assert!(Header::decode(&mut &held.encode()[..HEADER + AUX + 3]).is_none());
-        let long = header(vec![7; AUX + 1]).encode();
-        assert!(Header::decode(&mut &long[..]).is_none(), "over the limit");
-        let mut bent = header(vec![1; 3]).encode();
-        bent.splice(HEADER - 2..HEADER, [0xff, 0xff, 3, 0, 0, 0]);
-        assert!(Header::decode(&mut &bent[..]).is_none(), "a short length written long");
-        let end = End::new([0; 64], 1, 0, (0, (0, 0)), vec![], [[0; 64]; 2]);
-        assert!(end.clone().push(&plain, TARGET) && !end.clone().push(&held, TARGET));
+        let bytes = [header.encode(), vec![9]].concat();
+        assert_eq!(bytes.len(), HEADER + 1);
+        let mut rest = &bytes[..];
+        assert!(Header::decode(&mut rest).as_ref() == Some(&header) && rest == [9]);
+        assert!(Header::decode(&mut &bytes[..HEADER - 1]).is_none(), "cut short");
     }
 
     #[test]
@@ -750,47 +694,86 @@ mod tests {
         let end = End::new([0; 64], 2, 2, (100, (0, 0)), vec![(100, 1), (105, 1)], [[0; 64]; 2]);
         assert_eq!(end.earliest(), 106, "two blocks: the later of the two middle times, and one more");
         let times = [100, 105];
-        assert!(time_ok(end.earliest(), &times, 0) && !time_ok(end.earliest() - 1, &times, 0));
+        assert!(time_ok(end.earliest(), &times, 105) && !time_ok(end.earliest() - 1, &times, 105));
     }
 
     #[test]
-    fn an_end_saved_with_what_its_merged_blocks_showed_reads_back_and_one_saved_before_too() {
-        let seen = monero::Seen { keys: [(1, [2; 32]), (3, [4; 32])] };
-        let end = End::new([5; 64], 9, 10, (100, (7, 8)), vec![(100, 1), (105, 2)], [[6; 64], [7; 64]]).seen(seen);
-        let back = End::decode(&end.encode()).unwrap();
-        assert_eq!((back.encode(), back.monero()), (end.encode(), seen));
-        let before = &end.encode()[..end.encode().len() - monero::Seen::LEN - 1];
-        let old = End::decode(before).unwrap();
-        assert_eq!((old.height, old.past.len(), old.monero()), (9, 2, monero::Seen::default()));
+    fn the_median_never_falls_while_the_times_go_up_and_down() {
+        // Each block as early as it may be, or late, in every order of eleven and so from the first block on.
+        for order in 0..1_u32 << MEDIAN_OF {
+            let (mut times, mut before, mut fell) = (vec![], 0, false);
+            for at in 0..3 * MEDIAN_OF {
+                let late = order >> (at % MEDIAN_OF) & 1 == 1;
+                let time = if late { times.last().unwrap_or(&100) + 50 } else { median(&times) + 1 };
+                assert!(time_ok(time, &times, time));
+                fell |= times.last().is_some_and(|last| time < *last);
+                times.push(time);
+                assert!(median(&times) >= before, "{times:?}");
+                before = median(&times);
+            }
+            assert!(fell || order == 0 || order == (1 << MEDIAN_OF) - 1, "{times:?}");
+        }
+    }
+
+    #[test]
+    fn an_end_takes_the_next_header_and_none_with_last_set() {
+        let end = End::new([5; 64], 2, 2, (100, (0, 0)), vec![(100, 1), (105, 1)], [[0; 64]; 2]);
+        let time = end.earliest();
+        let next = Header {
+            version: 1,
+            height: 2,
+            prev: [5; 64],
+            time,
+            difficulty: difficulty(100, (0, 0), 2, &[100, 105], time),
+            tree: [6; 64],
+            state: [4; 64],
+            last: [0; 64],
+            txs: [7; 64],
+            nonce: 8,
+        };
+        assert!(end.clone().push(&next, time));
+        assert!(!end.clone().push(&Header { last: [3; 64], ..next }, time));
+    }
+
+    #[test]
+    fn an_end_saved_reads_back_and_only_whole() {
+        let end = End::new([5; 64], 9, 10, (100, (7, 8)), vec![(100, 1), (105, 2)], [[6; 64], [7; 64]]);
+        let bytes = end.encode();
+        assert_eq!(End::decode(&bytes).unwrap().encode(), bytes);
+        assert!(End::decode(&bytes[..bytes.len() - 1]).is_none());
     }
 
     #[test]
     fn the_id_covers_every_field() {
         let h = Header {
-            aux: vec![],
             version: 1,
             height: 2,
             prev: [3; 64],
             time: 4,
             difficulty: 5,
             tree: [6; 64],
+            state: [4; 64],
+            last: [3; 64],
             txs: [7; 64],
             nonce: 8,
         };
         assert_ne!(h.id(), Header { nonce: 9, ..h.clone() }.id());
         assert_ne!(h.id(), Header { tree: [0; 64], ..h.clone() }.id());
+        assert_ne!(h.id(), Header { state: [0; 64], ..h.clone() }.id());
+        assert_ne!(h.id(), Header { last: [0; 64], ..h.clone() }.id());
     }
 
     #[test]
     fn the_work_blob_covers_every_field_and_leaves_the_miner_four_bytes_at_39() {
         let h = Header {
-            aux: vec![],
             version: 1,
             height: 2,
             prev: [3; 64],
             time: 4,
             difficulty: 5,
             tree: [6; 64],
+            state: [4; 64],
+            last: [3; 64],
             txs: [7; 64],
             nonce: 0,
         };
@@ -802,6 +785,8 @@ mod tests {
             Header { time: 9, ..h.clone() },
             Header { difficulty: 9, ..h.clone() },
             Header { tree: [9; 64], ..h.clone() },
+            Header { state: [9; 64], ..h.clone() },
+            Header { last: [9; 64], ..h.clone() },
             Header { txs: [9; 64], ..h.clone() },
         ];
         for other in &changed {
@@ -819,7 +804,14 @@ mod tests {
         assert!(moved.iter().all(|i| (NONCE_AT..NONCE_AT + 4).contains(i)), "{moved:?}");
         assert_eq!(base[..NONCE_AT], pooled[..NONCE_AT], "the nonce is not in `head`");
         // The work is RandomX over the blob, so any field changes it.
-        let seen = |h: &Header| work_of(h, &[1; 32], |_, bytes| bytes[..32].try_into().unwrap()).unwrap();
+        let seen = |h: &Header| work_of(h, &[1; 32], |_, bytes| bytes[..32].try_into().unwrap());
         assert!(changed.iter().all(|other| seen(other) != seen(&h)));
+    }
+
+    /// An ID says which network only because it covers block 0, so no two networks share one. That each is its own
+    /// block 0's is the test in `state`, run in every build.
+    #[test]
+    fn each_network_has_a_block_0_of_its_own() {
+        assert!(TEST_ID != PUBLIC_TEST_ID && TEST_ID != MAIN_ID && PUBLIC_TEST_ID != MAIN_ID);
     }
 }

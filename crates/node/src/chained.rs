@@ -35,12 +35,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
-    /// The chain's lock, taken once the proofs of `block`, if a message brings one, are checked with it let go:
+    /// The chain's lock, taken once the proofs of `block`, if a message brings one, are checked and its calls to full
+    /// contracts done with it let go (the machine then has the answer at hand):
     /// those of the transactions the mempool does not hold, each at the `t_in` the tip gives it. One in a block
     /// that does not follow the tip, or that spends what its own block makes, is checked under the lock as before.
     #[track_caller]
     pub(crate) fn chain_after(&self, block: Option<Block>) -> Chain<'_> {
-        let Some(block) = block else { return self.chain() };
+        // A body that is not its header's costs nothing to send: nothing in it is checked aside.
+        let Some(block) = block.filter(Block::rooted) else { return self.chain() };
         let forks = self.chain();
         if block.header.prev != forks.state().tip() {
             return forks;
@@ -50,8 +52,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let shielded = block.txs.iter().filter(|tx| tx.shielded() && !tx.pruned());
         let asked: Vec<(&Tx, u64)> =
             shielded.filter_map(|tx| Some((tx, forks.state().still_admits(tx).ok()?))).filter(unheld).collect();
+        let calls = forks.state().asks(&block.txs);
         drop((pool, forks));
         self.check_aside(&asked);
+        // Whether it could do them is asked again as the block is applied.
+        let _ = calls.map(|calls| calls.came(&block.txs, &self.machine));
         self.chain()
     }
 

@@ -375,7 +375,12 @@ fn form_by_kind_is_the_flat_form() {
 
     let composite = Circuit::composite(vec![(KeccakRounds::circuit(), 1), (Mul64::circuit(), 3)]);
     assert_eq!(composite.k_log(), 15);
-    for (seed, circuit) in [(1, &composite), (2, &Mul64::circuit())] {
+    let apart = Circuit::spaced(vec![(Mul64::circuit(), 1), (KeccakRounds::circuit(), 1)]);
+    assert!(
+        apart.parts()[1].first_word() > apart.parts()[0].word(2, 0),
+        "zeros between them"
+    );
+    for (seed, circuit) in [(1, &composite), (2, &Mul64::circuit()), (3, &apart)] {
         let words = circuit.k_log() - K_SKIP;
         let zerocheck = sampled_point(seed, circuit.k_log());
         let other = sampled_point(seed + 100, circuit.k_log() + SKIP_SIZE);
@@ -411,10 +416,12 @@ fn form_by_kind_is_the_flat_form() {
     }
 }
 
-/// One large composite instance proved without its tables is proved the same.
+/// One large composite instance proved without its tables is proved the same: kinds longer than what the early
+/// rounds leave of the instance and kinds shorter than a chunk, bits past them and between them, and links on words
+/// of every kind and of none.
 #[test]
 fn the_early_rounds_without_tables_are_the_rounds_with_them() {
-    use rand::RngExt;
+    use core::cmp::Reverse;
 
     use super::prover::{prove_bits, prove_folded};
     use crate::Gadget;
@@ -422,41 +429,112 @@ fn the_early_rounds_without_tables_are_the_rounds_with_them() {
     use crate::gadgets::mul64::Mul64;
     use crate::wiring::Link;
 
-    // Kinds of two sizes, bits past them, and links on words of both kinds and of neither.
-    let circuit = Circuit::composite(vec![(KeccakRounds::circuit(), 1), (Mul64::circuit(), 2)]);
-    assert_eq!(circuit.k_log(), 15);
-    let batch = Batch::new(&circuit, 0).unwrap();
     let mut rng = SmallRng::seed_from_u64(0xEA);
-    let z: Vec<u64> = (0..1 << (circuit.k_log() - K_SKIP))
-        .map(|_| rng.random())
-        .collect();
-    let point = sampled_point(7, circuit.k_log());
-    let claims = ZerocheckClaims {
-        a: rng.random(),
-        b: rng.random(),
-        c: rng.random(),
-        point,
-    };
-    let links = [
-        0,
-        1,
-        77,
-        300,
-        301,
-        500,
-        511,
-        circuit.const_pos() / SKIP_SIZE,
-    ]
-    .map(|word| Link::fixed((0, word), z[word]))
-    .to_vec();
-    for wiring in [Wiring::default(), Wiring::new(0, links)] {
-        let public = PublicPorts::default();
-        let (early, early_claim) =
-            prove_bits(&batch, &z, &claims, &public, &wiring, &mut challenger());
-        let (whole, claim, _) =
-            prove_folded(&batch, &z, &claims, &public, &wiring, &mut challenger());
-        assert_eq!((early, early_claim), (whole, claim));
+    let small = random_circuit(&mut rng, 100);
+    assert!(small.k_log() < 12, "shorter than a chunk");
+    let few = vec![(KeccakRounds::circuit(), 1), (Mul64::circuit(), 2)];
+    let many = vec![
+        (KeccakRounds::circuit(), 5),
+        (Mul64::circuit(), 5),
+        (small.clone(), 8),
+        (small.clone(), 1),
+    ];
+    let apart = vec![
+        (small.clone(), 1),
+        (KeccakRounds::circuit(), 2),
+        (small, 0),
+        (Mul64::circuit(), 4),
+    ];
+    let sorted = [few, many].map(|mut kinds| {
+        kinds.sort_by_key(|(kind, log_copies)| Reverse(kind.k_log() + log_copies));
+        Circuit::composite(kinds)
+    });
+    for circuit in sorted.into_iter().chain([Circuit::spaced(apart)]) {
+        let k_log = circuit.k_log();
+        let batch = Batch::new(&circuit, 0).unwrap();
+        let words = 1 << (k_log - K_SKIP);
+        let z: Vec<u64> = (0..words).map(|_| rng.random()).collect();
+        let claims = ZerocheckClaims {
+            a: rng.random(),
+            b: rng.random(),
+            c: rng.random(),
+            point: sampled_point(7, k_log),
+        };
+        // Words that share a place in several prefixes, and one with the constant's.
+        let links = [
+            0,
+            1,
+            77,
+            words / 128 + 77,
+            words / 2 + 77,
+            words - 11,
+            words - 1,
+            circuit.const_pos() / SKIP_SIZE,
+        ]
+        .map(|word| Link::fixed((0, word), z[word]))
+        .to_vec();
+        for wiring in [Wiring::default(), Wiring::new(0, links)] {
+            let public = PublicPorts::default();
+            let (early, early_claim) =
+                prove_bits(&batch, &z, &claims, &public, &wiring, &mut challenger());
+            let (whole, claim, _) =
+                prove_folded(&batch, &z, &claims, &public, &wiring, &mut challenger());
+            assert_eq!((early, early_claim), (whole, claim));
+        }
     }
+}
+
+/// The sum that hides which bits are set is the sum over those that are.
+#[test]
+fn the_masked_sum_is_the_sum_over_the_set_bits() {
+    let mut rng = SmallRng::seed_from_u64(0x5E7);
+    let weights: [E; SKIP_SIZE] = core::array::from_fn(|_| rng.random());
+    let mut words: Vec<u64> = (0..100).map(|_| rng.random()).collect();
+    words.extend([0, u64::MAX, 1, 1 << 63]);
+    let before: Vec<E> = words.iter().map(|_| rng.random()).collect();
+    let mut sums = before.clone();
+    early::add_set(&mut sums, words.iter(), &weights);
+    for ((&word, before), sum) in words.iter().zip(before).zip(sums) {
+        let set = (0..SKIP_SIZE).filter(|bit| word >> bit & 1 == 1);
+        let plain = set.map(|bit| weights[bit]).sum::<E>();
+        assert_eq!(sum, before + plain, "{word:x}");
+        assert_eq!(early::set(word, &weights), plain, "{word:x} alone");
+    }
+}
+
+/// The sums a block's rounds start from are those over its bits that are set: every block, slot and word, with more
+/// words to a block than are summed at once.
+#[test]
+fn a_blocks_sums_are_the_sums_over_its_set_bits() {
+    let mut rng = SmallRng::seed_from_u64(0xB10C);
+    let (words, slots, blocks) = (512, 4, 4);
+    let mut weights = |many: usize| -> Vec<E> { (0..many).map(|_| rng.random()).collect() };
+    let (own, linked) = (weights(words * SKIP_SIZE), weights(words * slots));
+    let (skip, blocks_at, slot_at) = (weights(SKIP_SIZE), weights(2), weights(2));
+    let z: Vec<u64> = (0..words * slots * blocks).map(|_| rng.random()).collect();
+    let of_block = Poly::new_from_point(&blocks_at, E::ONE);
+    let of_slot = Poly::new_from_point(&slot_at, E::ONE);
+    let sum = |weight: &dyn Fn(usize, usize) -> E| -> E {
+        let bits = (0..64 * z.len()).filter(|&bit| z[bit / 64] >> (bit % 64) & 1 == 1);
+        bits.map(|bit| {
+            let (block, word) = (bit / 64 / (words * slots), bit / 64 % (words * slots));
+            of_block.as_slice()[block] * weight(word, bit % 64)
+        })
+        .sum()
+    };
+    let circuit =
+        sum(&|word, bit| of_slot.as_slice()[word / words] * own[word % words * SKIP_SIZE + bit]);
+    let links = sum(&|word, bit| linked[word] * skip[bit]);
+    let points = [&blocks_at[..], &slot_at];
+    let alone = linked::Linked::new(&z, own.clone(), points, None);
+    assert_eq!(alone.claim(), circuit);
+    let both = linked::Linked::new(
+        &z,
+        own.clone(),
+        points,
+        Some((linked.clone(), skip.clone())),
+    );
+    assert_eq!(both.claim(), circuit + links);
 }
 
 #[test]

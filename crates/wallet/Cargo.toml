@@ -12,12 +12,12 @@ workspace = true
 # A test network: blocks every 5 seconds and rewards spendable after 2, so a payment can be tried in a minute.
 # Its blocks are not the real network's, whose nodes refuse them.
 test-network = ["chain/test-network", "money/test-network"]
-# The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
-# own, so its transactions are no other network's.
 # One line on standard error for each question by relays and each asking of it again, its first word ASKTIMES:
 # the relays and the times, for measuring where a wait goes. It names a wallet's relays, so no release turns it on,
 # and the release refuses a program with that word in it.
 ask-times = []
+# The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
+# own, so its transactions are no other network's.
 public-test-network = [
     "chain/public-test-network",
     "money/public-test-network",
@@ -29,8 +29,10 @@ getrandom = "=0.4.3" # the operating system's randomness, for a new seed
 chain = { version = "0.1.0", path = "../chain" }
 argon2 = { version = "=0.6.0", default-features = false, features = ["alloc", "zeroize"] } # Argon2id (RFC 9106): the key a passphrase gives for the seed at rest
 aes-gcm = { version = "=0.11.1", default-features = false, features = ["aes", "alloc", "zeroize"] } # AES-256-GCM for the wallet's own file; NCC-audited line (2020)
+calls = { version = "0.1.0", path = "../calls" }
 bip39 = { version = "=3.0.0", default-features = false, features = ["zeroize"] } # the standard 2,048-word list and checksum for the 24-word backup
 coinbase = { version = "0.1.0", path = "../coinbase" }
+contract = { version = "0.1.0", path = "../contract" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 libcrux-ml-kem = { version = "=0.0.12", default-features = false, features = ["mlkem1024"] } # view key type
@@ -38,10 +40,12 @@ link = { version = "0.1.0", path = "../link" }
 login = { version = "0.1.0", path = "../login" }
 mempool = { version = "0.1.0", path = "../mempool" }
 money = { version = "0.1.0", path = "../money" }
+nft = { version = "0.1.0", path = "../nft" }
 note = { version = "0.1.0", path = "../note" }
 peer = { version = "0.1.0", path = "../peer" }
 proof = { version = "0.1.0", path = "../proof" }
 randomx = { version = "0.1.0", path = "../randomx" }
+rule = { version = "0.1.0", path = "../rule" }
 spend = { version = "0.1.0", path = "../spend" }
 state = { version = "0.1.0", path = "../state" }
 tree = { version = "0.1.0", path = "../tree" }

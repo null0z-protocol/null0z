@@ -1,0 +1,13 @@
+# Where a node has contracts run (docs/running.md, "A node on a Linux server"). SocketUser is the user the node runs as.
+[Unit]
+Description=Where the Null0z node has contracts run
+
+[Socket]
+ListenStream=/run/null0z-machine
+SocketUser=null0z
+SocketMode=0600
+Accept=yes
+MaxConnections=4
+
+[Install]
+WantedBy=sockets.target

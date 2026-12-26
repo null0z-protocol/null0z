@@ -17,6 +17,7 @@ public-test-network = ["tx/public-test-network"]
 local = []
 
 [dependencies]
+contract = { version = "0.1.0", path = "../contract" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 tx = { version = "0.1.0", path = "../tx" }

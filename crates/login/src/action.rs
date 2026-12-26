@@ -1,15 +1,18 @@
-//! An action a site asks an account to approve: sixteen lines after a request's first, the same for every site. What
+//! An action a site asks an account to approve: seventeen lines after a request's first, the same for every site. What
 //! the wallet must understand to say what leaves the account, for whom and for how much has a line and words of its
-//! own; what only the site knows, its things and what it keeps for the account, is named in the site's own words.
+//! own; what only the site knows, its things and what it keeps for the account, is named in the site's own words. For
+//! one of those the wallet has a sentence ([`Action::ends_account`]).
 
+use crate::{hex, unhex};
+use hash::Digest;
 use keys::TAddr;
 use tx::address::{t_parse, t_text};
-use tx::{FREEZABLE, PUBLIC_ONLY, Token};
+use tx::{FREEZABLE, PLACES, PUBLIC_ONLY, Token};
 
 /// Most characters in a site's word, and in a token's name.
 const WORD: usize = 16;
 /// Most costs of one kind in an action.
-const COSTS: usize = 4;
+pub(crate) const COSTS: usize = 4;
 /// What stands for a thing's kind where the action is on a token.
 const TOKEN: &str = "token";
 /// The coin, which no word of a site's may pass for.
@@ -38,8 +41,8 @@ pub enum Kind {
     Destroy,
 }
 
-/// Each kind's name, the lines it cannot do without and the lines it may have beside them. `action`, `what`, `nlz` and
-/// `fee` may stand in all; `object` or `token` stands as `what` says.
+/// Each kind's name, the lines it cannot do without and the lines it may have beside them. `action`, `what`, `nlz`,
+/// `fee` and `transaction` may stand in all; `object` or `token` stands as `what` says.
 #[rustfmt::skip]
 const KINDS: [(Kind, &str, &[&str], &[&str]); 9] = [
     (Kind::Use,     "use",     &["word", "count"],                  &["with", "part", "deposit", "pays", "uses"]),
@@ -47,7 +50,7 @@ const KINDS: [(Kind, &str, &[&str], &[&str]); 9] = [
     (Kind::Buy,     "buy",     &["count", "price", "offer", "to"],  &["deposit"]),
     (Kind::Cancel,  "cancel",  &["offer"],                          &[]),
     (Kind::Give,    "give",    &["count", "to"],                    &[]),
-    (Kind::Claim,   "claim",   &["count", "uses"],                  &[]),
+    (Kind::Claim,   "claim",   &["count", "uses"],                  &["deposit"]),
     (Kind::Mint,    "mint",    &["count"],                          &["deposit"]),
     (Kind::Return,  "return",  &["count"],                          &[]),
     (Kind::Destroy, "destroy", &["count"],                          &[]),
@@ -88,12 +91,14 @@ pub struct Action {
     pub pays: Vec<(u64, Token)>,
     /// What it costs in what the site keeps for the account, by the site's words.
     pub uses: Vec<(u64, String)>,
+    /// The ID of the transaction it goes with. It covers what that spends and makes, so the wallet compares a draft of it
+    /// with this request, and no other draft passes for it.
+    pub transaction: Option<Digest>,
 }
 
 impl Action {
-    /// Reads the sixteen lines by `field`, which gives the value of the next line if it has that name.
+    /// Reads the seventeen lines by `field`, which gives the value of the next line if it has that name.
     pub(crate) fn read(mut field: impl FnMut(&str) -> Option<String>) -> Option<Self> {
-        let some = |text: String| Some(text).filter(|text| text != "0");
         let kind = field("action")?;
         let action = Self {
             action: KINDS.iter().find(|(_, name, ..)| *name == kind)?.0,
@@ -112,12 +117,13 @@ impl Action {
             deposit: number(&field("deposit")?)?,
             pays: costs(&field("pays")?, token)?,
             uses: costs(&field("uses")?, |word| Some(word.to_owned()))?,
+            transaction: some(field("transaction")?).map_or(Some(None), |id| unhex(&id).map(Some))?,
         };
         action.sound().then_some(action)
     }
 
-    /// The sixteen lines, each its name and its value.
-    pub(crate) fn lines(&self) -> [(&'static str, String); 16] {
+    /// The seventeen lines, each its name and its value.
+    pub(crate) fn lines(&self) -> [(&'static str, String); 17] {
         let or = |text: Option<String>, none: &str| text.unwrap_or_else(|| none.to_owned());
         let costs = |costs: Vec<String>| or(Some(costs.join(", ")).filter(|costs| !costs.is_empty()), "0");
         let kind = KINDS.iter().find(|(kind, ..)| *kind == self.action).map_or("", |(_, name, ..)| name);
@@ -138,7 +144,15 @@ impl Action {
             ("deposit", self.deposit.to_string()),
             ("pays", costs(self.pays.iter().map(|(n, token)| format!("{n} {}", token_text(token))).collect())),
             ("uses", costs(self.uses.iter().map(|(n, word)| format!("{n} {word}")).collect())),
+            ("transaction", or(self.transaction.as_ref().map(|id| hex(id)), "0")),
         ]
+    }
+
+    /// Whether it ends the account at the site: a `use` with the word `delete`, of an `account`. The wallet says it in a
+    /// sentence of its own, so it has no line beside those and the account's number.
+    #[must_use]
+    pub fn ends_account(&self) -> bool {
+        (self.word.as_deref(), self.what.as_deref()) == (Some("delete"), Some("account"))
     }
 
     /// The price of all of them, `price` times `count`, if it is an amount.
@@ -147,10 +161,10 @@ impl Action {
         self.price.checked_mul(self.count)
     }
 
-    /// Whether it goes with a transaction: coins or tokens leave the account or come to it, or the chain takes a thing
-    /// or gives one back. The signature over this request moves none of them.
-    #[must_use]
-    pub fn moves(&self) -> bool {
+    /// Whether it needs a transaction: coins or tokens leave the account or come to it, or the chain takes a thing or
+    /// gives one back. The signature over this request moves none of them. Another action has one where its thing lies on
+    /// the chain and the site pays the fee.
+    fn moves(&self) -> bool {
         self.nlz > 0
             || !self.pays.is_empty()
             || self.token.is_some()
@@ -163,7 +177,7 @@ impl Action {
         let on = if self.what.is_some() { "object" } else { "token" };
         let lines = self.lines();
         let fits = lines.iter().all(|(name, value)| match *name {
-            "action" | "what" | "nlz" | "fee" => true,
+            "action" | "what" | "nlz" | "fee" | "transaction" => true,
             "object" | "token" => (value != "0") == (*name == on),
             name => value == "0" && !needs.contains(&name) || value != "0" && [*needs, *may].concat().contains(&name),
         });
@@ -176,11 +190,18 @@ impl Action {
         let token = self.token.is_none() || trades;
         let token = token && (self.action != Kind::Claim || self.token.is_some());
         let one = matches!(self.action, Kind::Use | Kind::Mint | Kind::Return | Kind::Destroy);
+        // A coin carries one thing: five offered at 10 each would go for 10.
+        let one = one || self.what.is_some() && self.transaction.is_some() && self.action != Kind::Cancel;
         let apart = (self.with == 0 || self.with != self.object) && (!one || self.count == 1);
         let costs = distinct(&self.pays) && distinct(&self.uses);
         let bought = if self.action == Kind::Buy { self.total() } else { self.total().map(|_| 0) };
         let leaves = bought.and_then(|bought| bought.checked_add(self.fee)?.checked_add(self.deposit));
-        fits && words && token && apart && costs && leaves == Some(self.nlz)
+        let named = self.transaction.is_some() || !self.moves();
+        // No transaction, so no coins either.
+        let beside = self.with > 0 || self.part.is_some() || self.deposit > 0 || self.transaction.is_some();
+        let bare = !beside && self.pays.is_empty() && self.uses.is_empty();
+        let named = named && (!self.ends_account() || bare);
+        fits && words && token && apart && costs && named && leaves == Some(self.nlz)
     }
 }
 
@@ -193,25 +214,32 @@ fn word(text: &str) -> bool {
     text.len() <= WORD && plain && begins && parts(text) && ![COIN, TOKEN].contains(&text)
 }
 
+/// What a line says, if it is used.
+pub(crate) fn some(text: String) -> Option<String> {
+    Some(text).filter(|text| text != "0")
+}
+
 /// The number `text` writes with no sign and no zero in front.
-fn number(text: &str) -> Option<u64> {
+pub(crate) fn number(text: &str) -> Option<u64> {
     text.parse().ok().filter(|number: &u64| number.to_string() == text)
 }
 
-/// The token `text` names: its name, its marks and its issuer's address, a space between them.
-fn token(text: &str) -> Option<Token> {
+/// The token `text` names: its name, its marks, its places and its issuer's address, a space between them.
+pub(crate) fn token(text: &str) -> Option<Token> {
     let mut words = text.split(' ');
-    let (name, marks, issuer) = (words.next()?, number(words.next()?)?, t_parse(words.next()?)?);
+    let (name, marks, places) = (words.next()?, number(words.next()?)?, number(words.next()?)?);
+    let issuer = t_parse(words.next()?)?;
     let plain = name.bytes().all(|c| c.is_ascii_alphanumeric() || b"-_.".contains(&c));
     let marks = u8::try_from(marks).ok().filter(|marks| [0, PUBLIC_ONLY, PUBLIC_ONLY | FREEZABLE].contains(marks))?;
+    let places = u8::try_from(places).ok().filter(|places| *places <= PLACES)?;
     let mut padded = [0; WORD];
     padded.get_mut(..name.len()).filter(|name| !name.is_empty() && plain)?.copy_from_slice(name.as_bytes());
-    words.next().is_none().then_some(Token { issuer, name: padded, marks })
+    words.next().is_none().then_some(Token { issuer, name: padded, marks, places })
 }
 
 /// What [`token`] reads.
-fn token_text(token: &Token) -> String {
-    format!("{} {} {}", token_name(token), token.marks, t_text(&token.issuer))
+pub(crate) fn token_text(token: &Token) -> String {
+    format!("{} {} {} {}", token_name(token), token.marks, token.places, t_text(&token.issuer))
 }
 
 /// A token's name without the zeros after it.
@@ -221,7 +249,7 @@ pub fn token_name(token: &Token) -> String {
 }
 
 /// The costs in `text`, each an amount above 0 and what `read` reads, `, ` between them: none for 0.
-fn costs<T>(text: &str, read: impl Fn(&str) -> Option<T>) -> Option<Vec<(u64, T)>> {
+pub(crate) fn costs<T>(text: &str, read: impl Fn(&str) -> Option<T>) -> Option<Vec<(u64, T)>> {
     let one = |cost: &str| {
         let (amount, of) = cost.split_once(' ')?;
         Some((number(amount).filter(|amount| *amount > 0)?, read(of)?))
@@ -230,7 +258,7 @@ fn costs<T>(text: &str, read: impl Fn(&str) -> Option<T>) -> Option<Vec<(u64, T)
 }
 
 /// Whether there are few enough costs and no two of one thing.
-fn distinct<T: PartialEq>(costs: &[(u64, T)]) -> bool {
+pub(crate) fn distinct<T: PartialEq>(costs: &[(u64, T)]) -> bool {
     costs.len() <= COSTS
         && costs.iter().enumerate().all(|(at, (_, of))| costs[..at].iter().all(|(_, other)| other != of))
 }

@@ -8,26 +8,39 @@ use hash::{Digest, Tag, hash};
 use keys::TAddr;
 use link::{Open, Seal};
 use peer::{Message, Notice};
+use state::Block;
+use std::collections::VecDeque;
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::Path;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::{Mutex, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tx::Tx;
 use zeroize::Zeroizing;
 
 /// The most questions sent to a node before the first is answered: few enough that they fit the buffers of a link
 /// whose other end is still sending its answers, about 8 kB. A larger number is first measured against the smallest
 /// socket buffer a wallet or a node runs with. An error part way leaves questions unanswered on the link, which
-/// every caller then drops. By a path they are the blocks one packet asks for: 16 of the longest run of the public test
-/// network's, each with its header's Monero block, are half a megabyte, so the answers of a question asked twice stay
-/// under the one past which a relay drops what its link is slow to take.
-pub(crate) const ASKED: usize = 16;
+/// every caller then drops. By a path they are the blocks one packet asks for: 16 of the public test network's come in
+/// one part, and a relay reads them again for each part.
+pub const ASKED: usize = 16;
+
+/// How many questions for blocks a reading by relays has on their way at once: while the wallet takes the blocks of one
+/// answer the next come. Provisional.
+const AHEAD: usize = 8;
+
+/// The most chunks a part of the answers to one of them comes in. Provisional.
+const EACH: u32 = 2;
+// However long the blocks are, no more is on its way at once than a relay has room for on one link: two of the longest
+// answers (`node`'s `AHEAD`).
+const _: () = assert!(AHEAD * EACH as usize <= 2 * route::CHUNKS as usize);
 
 /// The wallet's link to the one node it asks for the chain: the encrypted link of `crates/link`, speaking the
 /// messages of `crates/peer` as a peer that has no chain to give. The node sees that every block is fetched and
 /// when a transaction is sent, not which notes are the wallet's. With a `path`, the node is the path's first relay
 /// and the questions go wrapped through it: the relay sees the wallet and not what it reads, and the path's last
 /// sees what is read and not by whom (spec: "The wallet program and a node").
+#[expect(clippy::struct_excessive_bools, reason = "four things that are so or not, each apart from the others")]
 pub struct Node<S> {
     stream: S,
     seal: Seal,
@@ -46,6 +59,13 @@ pub struct Node<S> {
     /// Whether an answer is coming on the stream within a time, read with none of it taken ([`arrives`]): `None`
     /// asks each question once.
     pub arrives: Option<fn(&S, Duration) -> io::Result<bool>>,
+    /// Whether whoever reads goes on by another first relay: then a question left unanswered for `SPENT` once it was
+    /// asked again fails, and does not wait its whole `ANSWER`.
+    pub next: bool,
+    /// Whether a question left unanswered for `SLOW`, or answers that come slower than `LEAST`, fail the reading, and
+    /// nothing is asked again: for a relay's check, since a wallet goes round such a relay and a check that waited for
+    /// it would pass it.
+    pub once: bool,
     /// When the link to the first relay stood and when the path was last drawn, as Unix times, for the times each
     /// question tells.
     #[cfg(feature = "ask-times")]
@@ -86,29 +106,80 @@ pub struct Node<S> {
     /// Told the height a ledger has once it took the last header the node gave, or 0 while the node's answer was
     /// full and more are to come: with `reached`, how far a reading is.
     pub end: Option<&'static std::sync::atomic::AtomicU64>,
-    /// The checkpoint the chain is read to bare, `chain::CHECKPOINT` but in tests.
+    /// The checkpoint the chain is read to without its work, `chain::CHECKPOINT` but in tests.
     pub checkpoint: Option<Checkpoint>,
     /// The last height `follow` takes, if not the node's last: for `wallet checkpoint`.
     pub until: Option<u64>,
     /// Handed the view to save every `PART` blocks of a reading, while the answer it is read from goes `SETTLED`
     /// blocks past it: a reading that does not end leaves what it took.
     pub part: Option<Keep>,
+    /// How many threads hash the headers' work, [`checkers`] but in tests.
+    pub checkers: usize,
     /// The work a view must pass to be handed to `part`: that of the view the store holds, or of a chain another
     /// node gave, so a node on a chain with less work leaves the store as it is.
     pub floor: u128,
 }
 
+/// How many threads a wallet hashes headers' work on, for `randomx::work_on`: half the processors, four at most, and one on
+/// a phone, whose heat is not measured. Provisional.
+#[must_use]
+pub fn checkers() -> usize {
+    let half = std::thread::available_parallelism().map_or(1, usize::from) / 2;
+    if cfg!(target_os = "android") { 1 } else { half.clamp(1, 4) }
+}
+
+/// What takes the blocks of a reading in turn: a wallet's [`Ledger`], or a relay's check of another, which asks what a
+/// wallet asks by the same code and keeps nothing.
+pub trait Reads {
+    /// The last block's ID and the number of blocks.
+    fn end(&self) -> (Digest, u64);
+    /// The chain's work to there.
+    fn total(&self) -> u128;
+    /// Takes the next block, its work checked by `work` if given, and says whether it is the chain's.
+    fn take(&mut self, block: Block, now: u64, work: Option<&impl Fn(&[u8; 32], &[u8]) -> [u8; 32]>) -> bool;
+    /// The chain's end, by which the next headers' keys go: `None` if its work asks for none.
+    fn chain(&self) -> Option<chain::End>;
+    /// What of it is saved.
+    fn view(&self) -> Zeroizing<Vec<u8>>;
+}
+
+impl Reads for Ledger {
+    fn end(&self) -> (Digest, u64) {
+        (self.end.id, self.end.height)
+    }
+
+    fn total(&self) -> u128 {
+        self.end.total
+    }
+
+    fn take(&mut self, block: Block, now: u64, work: Option<&impl Fn(&[u8; 32], &[u8]) -> [u8; 32]>) -> bool {
+        match work {
+            Some(work) => self.add(block, now, work),
+            None => self.trusted(block, now),
+        }
+    }
+
+    fn chain(&self) -> Option<chain::End> {
+        Some(self.end.clone())
+    }
+
+    fn view(&self) -> Zeroizing<Vec<u8>> {
+        self.encode()
+    }
+}
+
 /// What a reading hands a view to, to be saved: [`Node::part`].
 pub type Keep = Box<dyn Fn(&[u8]) + Send>;
 
-/// A block's height, its ID, what the chain had shown of Monero by it and the hash of the state after it:
-/// `chain::CHECKPOINT`.
-pub type Checkpoint = (u64, Digest, [u8; chain::monero::Seen::LEN], Digest);
+/// The headers after a block, and the relays' notices if they came in the same answer.
+pub type Level = (Vec<chain::Header>, Option<Vec<Notice>>);
 
-/// The state a wallet with no notes has after the checkpoint block, as `wallet checkpoint` writes it: on the public
-/// test network the file the release carries, empty elsewhere until a release sets one.
-pub(crate) const STATE: &[u8] =
-    if cfg!(feature = "public-test-network") { include_bytes!("../../../release/public-test.state") } else { &[] };
+/// A block's height, its ID and the hash of the state after it: `chain::CHECKPOINT`.
+pub type Checkpoint = (u64, Digest, Digest);
+
+/// The state a wallet with no notes has after the checkpoint block, as `wallet checkpoint` writes it: a file the
+/// release carries, empty until a release sets a checkpoint.
+pub(crate) const STATE: &[u8] = &[];
 
 /// The file beside a wallet's `store` that holds its birthday: the height below which it was paid nothing, which
 /// only a new wallet's maker writes (spec: "Wallets"). A restore has none unless the person gives one.
@@ -137,7 +208,7 @@ pub const UNDER: u64 = 288;
 /// [`UNDER`] below the last as `viewer` sees it, the chain's total work at the last, and the state there, which every
 /// view of the chain shares. The
 /// chain is read from the first block with every header's work, whatever checkpoint the program carries: a state
-/// made over blocks taken bare would rest on the work of the last. Then it is read again to the checkpoint, and
+/// made over blocks taken without it would rest on the work of the last. Then it is read again to the checkpoint, and
 /// from the state there alone on to the same last block, which must come to the same chain-wide state.
 ///
 /// # Errors
@@ -147,7 +218,7 @@ pub fn checkpoint<S: Read + Write>(
     link: impl Fn() -> io::Result<Node<S>>,
     viewer: &Viewer,
     now: impl Fn() -> u64 + Copy,
-    work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
+    work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
 ) -> io::Result<(Ledger, u128, Zeroizing<Vec<u8>>)> {
     let read = |ledger: &mut Ledger, until| {
         let mut node = link()?;
@@ -232,6 +303,8 @@ impl<S: Read + Write> Node<S> {
             lasts: vec![],
             lacking: vec![],
             arrives: None,
+            next: false,
+            once: false,
             #[cfg(feature = "ask-times")]
             stood: (0.0, 0.0),
             lot,
@@ -252,6 +325,7 @@ impl<S: Read + Write> Node<S> {
             checkpoint: chain::CHECKPOINT,
             until: None,
             part: None,
+            checkers: checkers(),
             floor: 0,
         })
     }
@@ -298,39 +372,38 @@ impl<S: Read + Write> Node<S> {
     /// follow it from the first block.
     pub fn follow(
         &mut self,
-        ledger: &mut Ledger,
+        ledger: &mut impl Reads,
         now: impl Fn() -> u64,
-        work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32],
+        work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
     ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        if let Some(checkpoint) = self.checkpoint.filter(|(height, ..)| ledger.end.height <= *height) {
-            self.bare(ledger, now(), checkpoint)?;
+        if let Some(checkpoint) = self.checkpoint.filter(|(height, ..)| ledger.end().1 <= *height) {
+            self.unworked(ledger, now(), checkpoint)?;
         }
-        if ledger.end.height > 0 && self.behind_it(ledger)? {
+        if ledger.end().1 > 0 && self.behind_it(ledger)? {
             return Err(io::Error::new(ErrorKind::WouldBlock, "the node is behind this wallet's view of the chain"));
         }
         let mut settled = None;
         loop {
-            // Bare: a merged block's Monero block comes with the block. With it a day's headers are tens of megabytes
-            // in one answer, of which a relay passes on the first.
-            let Some(Message::Headers(headers)) = self.fetch(&[Message::GetBare(vec![ledger.end.id])])?.pop() else {
+            let Some(Message::Headers(headers)) = self.fetch(vec![Message::GetHeaders(vec![ledger.end().0])])?.pop()
+            else {
                 return Err(ErrorKind::InvalidData.into());
             };
-            settled = self.bodies(ledger, &headers, now(), Some(&work))?.or(settled);
-            if !peer::full(&headers) || self.until.is_some_and(|until| ledger.end.height > until) {
+            settled = self.worked(ledger, &headers, now(), &work)?.or(settled);
+            if !peer::full(&headers) || self.until.is_some_and(|until| ledger.end().1 > until) {
                 return Ok(settled);
             }
         }
     }
 
     /// The ID of the node's block at `height`, `None` if its chain is shorter: what a wallet that reads again from
-    /// the first block says of the node that set it off. Bare headers from the first block, so only for that.
+    /// the first block says of the node that set it off. Headers from the first block, so only for that.
     ///
     /// # Errors
     /// If the stream fails or the node talks nonsense.
     pub fn at_height(&mut self, height: u64) -> io::Result<Option<Digest>> {
         let mut ask = vec![];
         loop {
-            let Some(Message::Headers(headers)) = self.fetch(&[Message::GetBare(ask)])?.pop() else {
+            let Some(Message::Headers(headers)) = self.fetch(vec![Message::GetHeaders(ask)])?.pop() else {
                 return Err(ErrorKind::InvalidData.into());
             };
             if let Some(found) = headers.iter().find(|header| header.height == height) {
@@ -344,19 +417,19 @@ impl<S: Read + Write> Node<S> {
     }
 
     /// Whether the node's chain lacks `ledger`'s last block and ends below it: a node still catching up, not a
-    /// chain that left the ledger's. Asked bare, so a node that agrees costs only its new headers' bytes.
-    fn behind_it(&mut self, ledger: &Ledger) -> io::Result<bool> {
-        let mut ask = ledger.end.id;
+    /// chain that left the ledger's.
+    fn behind_it(&mut self, ledger: &impl Reads) -> io::Result<bool> {
+        let mut ask = ledger.end().0;
         loop {
-            let Some(Message::Headers(headers)) = self.fetch(&[Message::GetBare(vec![ask])])?.pop() else {
+            let Some(Message::Headers(headers)) = self.fetch(vec![Message::GetHeaders(vec![ask])])?.pop() else {
                 return Err(ErrorKind::InvalidData.into());
             };
             // On the ledger's chain: it holds the last block, or the walk found it ends below.
-            let Some(last) = headers.last() else { return Ok(ask != ledger.end.id) };
-            if ask == ledger.end.id && headers[0].prev == ledger.end.id {
+            let Some(last) = headers.last() else { return Ok(ask != ledger.end().0) };
+            if ask == ledger.end().0 && headers[0].prev == ledger.end().0 {
                 return Ok(false);
             }
-            if last.height + 1 >= ledger.end.height {
+            if last.height + 1 >= ledger.end().1 {
                 return Ok(false);
             }
             if !peer::full(&headers) {
@@ -366,21 +439,23 @@ impl<S: Read + Write> Node<S> {
         }
     }
 
-    /// Takes the blocks up to the built-in checkpoint without their work: first every header to it, bare, which
+    /// Takes the blocks up to the built-in checkpoint without their work: first every header to it, which
     /// must chain to its ID before any body is asked for, then the bodies. A node whose chain does not reach it is
     /// one to leave; there is no reading without it.
-    fn bare(&mut self, ledger: &mut Ledger, now: u64, (height, id, seen, _): Checkpoint) -> io::Result<()> {
-        let want = usize::try_from(height + 1 - ledger.end.height).map_err(|_| ErrorKind::InvalidData)?;
-        let (mut headers, mut prev) = (Vec::<chain::Header>::new(), ledger.end.id);
+    fn unworked(&mut self, ledger: &mut impl Reads, now: u64, (height, id, _): Checkpoint) -> io::Result<()> {
+        let want = usize::try_from(height + 1 - ledger.end().1).map_err(|_| ErrorKind::InvalidData)?;
+        let (mut headers, mut prev) = (Vec::<chain::Header>::new(), ledger.end().0);
         while headers.len() < want {
-            let Some(Message::Headers(more)) = self.fetch(&[Message::GetBare(vec![prev])])?.pop() else {
+            let Some(Message::Headers(more)) = self.fetch(vec![Message::GetHeaders(vec![prev])])?.pop() else {
                 return Err(ErrorKind::InvalidData.into());
             };
             if more.is_empty() {
                 return Err(ErrorKind::InvalidData.into());
             }
             for header in more.into_iter().take(want - headers.len()) {
-                if header.height != 0 && header.prev != prev {
+                // Each in its place, or one that names no block before it could stand in all of them.
+                let at = ledger.end().1 + headers.len() as u64;
+                if header.height != at || at != 0 && header.prev != prev {
                     return Err(ErrorKind::InvalidData.into());
                 }
                 prev = header.id();
@@ -390,17 +465,66 @@ impl<S: Read + Write> Node<S> {
         if prev != id {
             return Err(io::Error::new(ErrorKind::InvalidData, "the node's chain is not the one this program knows"));
         }
-        self.bodies(ledger, &headers, now, None::<&fn(&[u8; 32], &[u8]) -> [u8; 32]>)?;
-        ledger.end = ledger.end.clone().seen(chain::monero::Seen::decode(&seen));
-        Ok(())
+        self.bodies(ledger, &headers, now, None::<&fn(&[u8; 32], &[u8]) -> [u8; 32]>).map(drop)
     }
 
-    /// Takes the blocks of the bare `headers`, each matched to its header by ID: with `work`, each with its header's
-    /// `aux`, and its work is checked; without, as bare, under the checkpoint. What to save, if the block [`saved_at`]
-    /// the last of `headers` is among them.
+    /// Takes the blocks of `headers` as [`Node::bodies`] does, their work hashed meanwhile on threads apart
+    /// ([`Node::checkers`]): the hashes are most of what a reading costs a wallet, and need nothing of the blocks still to
+    /// come. The ledger still judges each header by its hash, in its turn.
+    fn worked(
+        &mut self,
+        ledger: &mut impl Reads,
+        headers: &[chain::Header],
+        now: u64,
+        work: &(impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync),
+    ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        let (queue, queued) = mpsc::channel();
+        // The headers still to hash, the chain they go on, and where each one's hash is told of, in their order; nothing
+        // once no more are to be hashed.
+        let next = Mutex::new(Some((headers.iter(), ledger.chain(), queue)));
+        let lock = || next.lock().unwrap_or_else(PoisonError::into_inner);
+        let take = || {
+            let mut next = lock();
+            let taken = next.as_mut().and_then(|(headers, chain, queue)| {
+                let (header, (made, hash)) = (headers.next()?, mpsc::channel());
+                let (key, blob) = (chain.as_ref().map_or([0; 32], chain::End::key), chain::blob(header));
+                // None after one the chain does not take, nor once the reading has ended.
+                let fits = chain.as_mut().is_none_or(|chain| chain.push(header, now));
+                (fits && queue.send((key, blob, hash)).is_ok()).then_some((key, blob, header.difficulty, made))
+            });
+            if taken.is_none() {
+                *next = None;
+            }
+            taken
+        };
+        let hashing = || {
+            while let Some((key, blob, difficulty, made)) = take() {
+                let hash = work(&key, &blob);
+                if !chain::meets(&hash, difficulty) {
+                    *lock() = None;
+                }
+                _ = made.send(hash);
+            }
+        };
+        std::thread::scope(|scope| {
+            for _ in 0..self.checkers.max(1) {
+                scope.spawn(hashing);
+            }
+            // Given for the very key and bytes they are of, and hashed here for any other. Dropped before the threads are
+            // waited for, which ends them.
+            let work = move |key: &[u8; 32], bytes: &[u8]| {
+                let told = queued.recv().ok().filter(|(of, blob, _)| of == key && blob == bytes);
+                told.and_then(|(.., hash)| hash.recv().ok()).unwrap_or_else(|| work(key, bytes))
+            };
+            self.bodies(ledger, headers, now, Some(&work))
+        })
+    }
+
+    /// Takes the blocks of `headers`, each matched to its header by ID: with `work`, its work is checked; without, it
+    /// is under the checkpoint. What to save, if the block [`saved_at`] the last of `headers` is among them.
     fn bodies(
         &mut self,
-        ledger: &mut Ledger,
+        ledger: &mut impl Reads,
         headers: &[chain::Header],
         now: u64,
         work: Option<&impl Fn(&[u8; 32], &[u8]) -> [u8; 32]>,
@@ -412,33 +536,44 @@ impl<S: Read + Write> Node<S> {
             let known = if headers.len() < peer::BATCH { last.height + 1 } else { 0 };
             end.store(known, std::sync::atomic::Ordering::Relaxed);
         }
-        let ask: fn(Digest) -> Message = if work.is_some() { Message::GetLight } else { Message::GetBody };
+        let (mut ahead, mut next) = (Ahead::default(), 0);
         while at < headers.len() {
-            // A call's questions are those one batch sends, so the blocks held at once are as few as reading costs
-            // nothing more for.
-            let asks: Vec<_> = headers[at..].iter().take(ASKED).map(|h| ask(h.id())).collect();
-            let mut spoke = std::time::Instant::now();
-            for answer in self.fetch(&asks)? {
+            // Asked of the node itself each batch waits for the one before, and what is held at once is one batch.
+            while (if self.path.is_empty() { ahead.questions.is_empty() } else { ahead.room() }) && next < headers.len()
+            {
+                let asks: Vec<_> = headers[next..].iter().take(ASKED).map(|of| Message::GetBody(of.id())).collect();
+                next += asks.len();
+                let behind = ahead.questions.len();
+                self.put(&mut ahead, behind, asks, None)?;
+            }
+            let (mut asks, answers, cut) = self.first(&mut ahead)?;
+            // The rest of a short answer, where there was no room to ask for it at once.
+            let rest = asks.split_off(answers.len().min(asks.len()));
+            if !rest.is_empty() {
+                self.put(&mut ahead, 0, rest, Some(cut))?;
+            }
+            let mut spoke = Instant::now();
+            for answer in answers {
                 // A node drops a link that says nothing, and a wallet of many notes may take minutes over a batch.
                 if spoke.elapsed() >= QUIET {
                     self.seal.send(&mut self.stream, &Message::Quiet.encode())?;
-                    spoke = std::time::Instant::now();
+                    spoke = Instant::now();
                 }
                 self.going()?;
-                if self.until.is_some_and(|until| ledger.end.height > until) {
+                if self.until.is_some_and(|until| ledger.end().1 > until) {
                     return Ok(settled);
                 }
                 if kept.is_some_and(|kept| headers[at].height == kept + 1) {
-                    settled = Some(ledger.encode());
+                    settled = Some(ledger.view());
                 } else if let Some(part) = self.part.as_ref().filter(|_| {
                     let under = headers[at].height.saturating_sub(1);
-                    let above = ledger.end.total > self.floor;
+                    let above = ledger.total() > self.floor;
                     above && under > 0 && under.is_multiple_of(PART) && kept.is_some_and(|kept| under < kept)
                 }) {
-                    part(&ledger.encode());
+                    part(&ledger.view());
                 }
                 let block = match answer {
-                    Message::Light(block) => block,
+                    Message::Body(block) => block,
                     // Nothing of the chain is in doubt, so the ledger stands and goes on by whoever keeps the block.
                     Message::Missing(_) => return Err(Error::new(ErrorKind::NotFound, LACKS)),
                     _ => return Err(ErrorKind::InvalidData.into()),
@@ -446,15 +581,11 @@ impl<S: Read + Write> Node<S> {
                 if block.header.id() != headers[at].id() {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                let taken = match work {
-                    Some(work) => ledger.add(*block, now, work),
-                    None => ledger.trusted(*block, now),
-                };
-                if !taken {
+                if !ledger.take(*block, now, work) {
                     return Err(ErrorKind::InvalidData.into());
                 }
                 if let Some(reached) = self.reached {
-                    reached.store(ledger.end.height, std::sync::atomic::Ordering::Relaxed);
+                    reached.store(ledger.end().1, std::sync::atomic::Ordering::Relaxed);
                 }
                 at += 1;
             }
@@ -463,20 +594,32 @@ impl<S: Read + Write> Node<S> {
     }
 
     /// How many blocks the node's chain has after `ledger`'s last, `None` if more than one answer holds or the
-    /// node does not have that block. The relays' notices come in the same answer and are kept: through a path each
-    /// question is a round trip by three relays, and asking them apart doubled a level wallet's wait to pay.
+    /// node does not have that block. The relays' notices are kept.
     ///
     /// # Errors
     /// If the stream fails.
     pub fn behind(&mut self, ledger: &Ledger) -> io::Result<Option<usize>> {
-        // Bare: only how many there are is wanted, not each Monero block.
-        let mut answers = self.fetch(&[Message::GetBare(vec![ledger.end.id]), Message::GetRelays])?.into_iter();
-        let Some(Message::Headers(headers)) = answers.next() else { return Ok(None) };
-        if let Some(Message::Relays(notices)) = answers.next() {
+        let Some((headers, notices)) = self.level(ledger.end.id)? else { return Ok(None) };
+        if let Some(notices) = notices {
             self.notices = notices;
         }
         let follows = headers.first().is_none_or(|first| first.prev == ledger.end.id);
         Ok((follows && !peer::full(&headers)).then_some(headers.len()))
+    }
+
+    /// What a wallet about to pay asks ([`Level`]), `None` if no headers come. Through a path each question is
+    /// a round trip by three relays, and asking them apart doubled a level wallet's wait to pay.
+    ///
+    /// # Errors
+    /// If the stream fails.
+    pub fn level(&mut self, from: Digest) -> io::Result<Option<Level>> {
+        let mut answers = self.fetch(vec![Message::GetHeaders(vec![from]), Message::GetRelays])?.into_iter();
+        let Some(Message::Headers(headers)) = answers.next() else { return Ok(None) };
+        let notices = match answers.next() {
+            Some(Message::Relays(notices)) => Some(notices),
+            _ => None,
+        };
+        Ok(Some((headers, notices)))
     }
 
     /// The place the node sees this computer at, with `port`, and whether a connection the node made to it there was
@@ -491,12 +634,33 @@ impl<S: Read + Write> Node<S> {
         })
     }
 
+    /// What the token or the object with the hash `id` is, asked as the chain is read; `None` if no pool
+    /// holds any at the one asked.
+    ///
+    /// # Errors
+    /// If the stream fails or the answer is not one.
+    pub fn asset(&mut self, id: &Digest) -> io::Result<Option<tx::Asset>> {
+        match self.fetch(vec![Message::GetAsset(*id)])?.pop() {
+            Some(Message::Asset(asset)) if asset.id() == *id => Ok(Some(*asset)),
+            Some(Message::Missing(_)) => Ok(None),
+            _ => Err(ErrorKind::InvalidData.into()),
+        }
+    }
+
+    /// The answer to one question about the chain ([`Message::read`]), asked as the chain is read.
+    ///
+    /// # Errors
+    /// If the stream fails or there is no answer.
+    pub fn answer(&mut self, question: Message) -> io::Result<Message> {
+        self.fetch(vec![question])?.pop().ok_or_else(|| ErrorKind::InvalidData.into())
+    }
+
     /// The notices of the relays registered now, as the node, or the path's last, has them.
     ///
     /// # Errors
     /// If the stream fails or the answer is not one.
     pub fn notices(&mut self) -> io::Result<Vec<Notice>> {
-        match self.fetch(&[Message::GetRelays])?.pop() {
+        match self.fetch(vec![Message::GetRelays])?.pop() {
             Some(Message::Relays(notices)) => Ok(notices),
             _ => Err(ErrorKind::InvalidData.into()),
         }
@@ -504,14 +668,71 @@ impl<S: Read + Write> Node<S> {
 
     /// The answers to `asks`, questions about the chain, in order: from the node one by one, or through the path
     /// in one packet, whose last answers as many as fit and at least one.
-    fn fetch(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
-        // Every loop of a following asks through here, so a lock stops it within one network wait.
-        self.going()?;
+    fn fetch(&mut self, asks: Vec<Message>) -> io::Result<Vec<Message>> {
+        let (mut one, mut question) = (Ahead::default(), Question::new(asks, route::CHUNKS));
         if !self.path.is_empty() {
-            return self.through(asks);
+            self.part(&mut question)?;
         }
+        one.questions.push_back(question);
+        self.first(&mut one).map(|(_, answers, _)| answers)
+    }
+
+    /// Puts the question `asks` at the place `at` of those `ahead`, `cut` where the answers ended if it is the rest of
+    /// one: by a path it is sent now.
+    fn put(&mut self, ahead: &mut Ahead, at: usize, asks: Vec<Message>, cut: Option<Cut>) -> io::Result<()> {
+        let mut question = Question::new(asks, EACH);
+        question.cut = cut;
+        if !self.path.is_empty() {
+            self.part(&mut question)?;
+        }
+        ahead.questions.insert(at, question);
+        Ok(())
+    }
+
+    /// The answers to the first question of `ahead`, with what it asked and where they end, and takes it off. What comes
+    /// for the others meanwhile is kept with them.
+    fn first(&mut self, ahead: &mut Ahead) -> io::Result<(Vec<Message>, Vec<Message>, Cut)> {
+        ahead.waited = Instant::now();
+        loop {
+            // Every loop of a following asks through here, so a lock stops it within one network wait.
+            self.going()?;
+            let first = ahead.questions.front_mut().ok_or(ErrorKind::InvalidInput)?;
+            if self.path.is_empty() {
+                let answers = self.straight(&first.asks)?;
+                // The node itself answers all it is asked.
+                return Ok((
+                    ahead.questions.pop_front().ok_or(ErrorKind::InvalidInput)?.asks,
+                    answers,
+                    ([0; 32], (0, 0)),
+                ));
+            }
+            if let Some((whole, cut)) = first.whole.take() {
+                return Ok((ahead.questions.pop_front().ok_or(ErrorKind::InvalidInput)?.asks, whole, cut));
+            }
+            // Asked by a way found slow since: by the one that stands now, one question at a time, so that what comes
+            // twice stays within a link's room.
+            if ahead.left && !first.again && !self.stands(first) {
+                self.anew(first)?;
+            }
+            let stepped = self.step(ahead);
+            #[cfg(feature = "ask-times")]
+            if stepped.is_err() {
+                ahead.questions.iter().for_each(|of| of.tell(self.stood.0));
+            }
+            stepped?;
+        }
+    }
+
+    /// The answers of the node itself to `asks`.
+    fn straight(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
         let answer = |answer| match answer {
-            Message::Headers(_) | Message::Light(_) | Message::Missing(_) | Message::Relays(_) => Some(answer),
+            Message::Headers(_)
+            | Message::Body(_)
+            | Message::Missing(_)
+            | Message::Relays(_)
+            | Message::Asset(_)
+            | Message::Contract(_)
+            | Message::Program(_) => Some(answer),
             _ => None,
         };
         // A few at a time are sent before the first is answered: a node answers in the order it is asked, and one
@@ -522,9 +743,9 @@ impl<S: Read + Write> Node<S> {
                 self.seal.send(&mut self.stream, &ask.encode())?;
             }
             for _ in asks {
-                let asked = std::time::Instant::now();
+                let asked = Instant::now();
                 answers.push(loop {
-                    if let Some(answer) = self.heard()?.and_then(&answer) {
+                    if let Some(answer) = self.heard(None)?.and_then(&answer) {
                         break answer;
                     }
                     timely(asked)?;
@@ -539,77 +760,164 @@ impl<S: Read + Write> Node<S> {
         if self.halt.is_some_and(|halt| halt()) { Err(ErrorKind::Interrupted.into()) } else { Ok(()) }
     }
 
-    /// `asks` wrapped for the path, and the answers its last sends back, which only this end can open. When nothing of
-    /// them comes for `SLOW`, they go once more by the same first relay and two others drawn anew, which stand as the
-    /// path from then on, and the first answer to come whole is taken: a stalled relay stalls one way, not the following.
-    /// They go by another last for as long as the path's lacks a block of them ([`Node::further`]).
-    fn through(&mut self, asks: &[Message]) -> io::Result<Vec<Message>> {
-        loop {
-            self.going()?;
-            let mut tries = vec![self.by_path(asks)?];
-            let answered = self.answered(asks, &mut tries);
-            #[cfg(feature = "ask-times")]
-            for asked in &tries {
-                asked.tell(self.stood.0);
-            }
-            let (last, answers) = answered?;
-            match self.further(last, &answers) {
-                Some(path) => self.path = path,
-                None => return Ok(answers),
+    /// Takes the next that comes for the questions `ahead`, each wrapped for a path and answered by its last, which only
+    /// this end can open, asked for part by part. One is slow once nothing comes for any of them for `SLOW`: it goes once
+    /// more by the same first relay and two others drawn anew, which stand as the path from then on, and the first part to
+    /// come whole is taken: a stalled relay stalls one way, not the following. So does one that spoils an answer, whose
+    /// question is asked anew once. One whose last lacks a block is asked anew by another last, for as long as there is
+    /// one ([`Node::further`]). Given up once nothing comes for `SPENT` more with a relay to go on by. A way whose answers
+    /// come slower than `LEAST` is left like one that is silent, and a last that cut an answer short of a block that had
+    /// room in it is asked no more.
+    fn step(&mut self, ahead: &mut Ahead) -> io::Result<()> {
+        // The first waits no more: the wallet can take nothing before it.
+        if let Some(first) = ahead.questions.front_mut().filter(|of| of.whole.is_none() && of.tries.is_empty()) {
+            self.part(first)?;
+        }
+        // What came while the wallet took blocks is on the stream, and what one answer waits behind another is not slow.
+        let (came, next, once) = (ahead.came, self.next, self.once);
+        let ways = once || !self.others.is_empty();
+        // One question alone waits for its way there and back whatever the line: only of several is the rate its relays'.
+        let (began, several) = (Instant::now(), ahead.questions.iter().filter(|of| !of.tries.is_empty()).count() > 1);
+        let left = |of: &Question| {
+            let since = came.map_or(of.asked, |came| came.max(of.asked));
+            (if of.again { SPENT } else { SLOW }).saturating_sub(since.elapsed())
+        };
+        let open = ahead.questions.iter_mut().filter(|of| !of.tries.is_empty() && (!of.again || next));
+        // Waited for with none of it taken, so a stall that ends the wait leaves no message half read.
+        if let Some(arrives) = self.arrives.filter(|_| ways)
+            && let Some(slow) = open.min_by_key(|of| left(of))
+            && !arrives(&self.stream, left(slow))?
+        {
+            return if slow.again || once { Err(ErrorKind::TimedOut.into()) } else { self.anew(slow) };
+        }
+        // Begun, a chunk is whole soon: the first relay could give it a byte at a time, never silent.
+        let said = self.heard(self.arrives.map(|_| Instant::now() + SPENT))?;
+        if several && ahead.pace.slow(began.elapsed()) && ways {
+            ahead.left = true;
+            match ahead.questions.iter_mut().find(|of| !of.tries.is_empty()) {
+                Some(first) if !(once || first.again && next) => self.anew(first)?,
+                _ => return Err(ErrorKind::TimedOut.into()),
             }
         }
-    }
-
-    /// The answers to the questions `tries` sent, with who gave them, asking again once the first is `SLOW`.
-    fn answered(&mut self, asks: &[Message], tries: &mut Vec<Asked>) -> io::Result<(route::Name, Vec<Message>)> {
-        let (asked, mut again) = (std::time::Instant::now(), self.arrives.filter(|_| !self.others.is_empty()));
-        let mut last = asked;
-        loop {
-            // Waited for with none of it taken, so a stall that ends the wait leaves no message half read.
-            if let Some(arrives) = again
-                && !arrives(&self.stream, SLOW.saturating_sub(last.elapsed()))?
-            {
-                again = None;
-                if let Some(path) = self.redrawn() {
-                    self.path = path;
-                    tries.push(self.by_path(asks)?);
-                }
-                continue;
+        let by = |back| {
+            let by = |of: &Question| of.tries.iter().position(|way| way.asking.id() == back);
+            ahead.questions.iter().enumerate().find_map(|(at, of)| Some((at, by(of)?)))
+        };
+        let (at, way, said) = match said {
+            // The first relay has no room for a question now, whoever comes after it: the next kept one may.
+            Some(Message::Refused(id, _)) if id == [0; 64] => return Err(ErrorKind::ResourceBusy.into()),
+            Some(Message::Back(back, n, chunk)) if let Some((at, way)) = by(back) => {
+                (at, way, Message::Back(back, n, chunk))
             }
-            let (at, said) = match self.heard()? {
-                Some(said @ Message::Back(back, ..))
-                    if let Some(at) = tries.iter().position(|of| of.asking.id() == back) =>
+            #[cfg(feature = "ask-times")]
+            Some(Message::Back(back, ..)) => {
+                eprintln!("ASKTIMES late {back} {:.2}", unix());
+                return timely(ahead.waited);
+            }
+            _ => return timely(ahead.waited),
+        };
+        ahead.came = Some(Instant::now());
+        let question = &mut ahead.questions[at];
+        // A chunk no honest path sends puts that way out; the question fails once no way is left, nor a second.
+        let part = match question.tries[way].take(said) {
+            Ok(Some(part)) => part,
+            Ok(None) => return Ok(()),
+            Err(e) => {
+                question.tries[way].faulty = true;
+                if question.tries.len() == 1 {
+                    self.anew(question)?;
+                }
+                return if question.tries.iter().all(|of| of.faulty) {
+                    Err(Error::new(e.kind(), SPOILT))
+                } else {
+                    Ok(())
+                };
+            }
+        };
+        #[cfg(feature = "ask-times")]
+        question.tell(self.stood.0);
+        ahead.waited = Instant::now();
+        let last = *question.tries[way].by.last().ok_or(ErrorKind::InvalidData)?;
+        // Of the blocks alone: what fills a chunk behind them is not counted.
+        ahead.pace.bytes += part.len();
+        match question.answers.take(&part, question.asks.len()) {
+            Ok(Some(whole)) => {
+                // A last relay answers each question, a block it lacks by saying so, until the next answer has no room.
+                // Without this one that gave a block at a time would cost a way there and back for each.
+                if let Some((by, end)) = question.cut.take()
+                    && matches!(whole[0], Message::Body(_))
+                    && peer::follows(end, &peer::joined(&whole[..1]))
                 {
-                    last = std::time::Instant::now();
-                    (at, said)
-                }
-                #[cfg(feature = "ask-times")]
-                Some(Message::Back(back, ..)) => {
-                    eprintln!("ASKTIMES late {back} {:.2}", unix());
-                    timely(asked)?;
-                    continue;
-                }
-                _ => {
-                    timely(asked)?;
-                    continue;
-                }
-            };
-            // A chunk no honest path sends puts that way out; the question fails once no way is left.
-            match tries[at].take(said) {
-                Ok(Some(answers)) => return Ok((tries[at].last, answers)),
-                Ok(None) => {}
-                Err(e) => {
-                    tries[at].faulty = true;
-                    if tries.iter().all(|of| of.faulty) {
-                        return Err(e);
+                    if once {
+                        return Err(ErrorKind::InvalidData.into());
+                    }
+                    if self.path.last().is_some_and(|(name, _)| *name == by)
+                        && let Some(path) = self.ended(by)
+                    {
+                        self.path = path;
                     }
                 }
+                let end = question.answers.wanted();
+                if let Some(path) = self.further(last, &question.asks, &whole) {
+                    (self.path, question.answers) = (path, peer::Answers::by(end.1));
+                } else {
+                    return self.kept(ahead, at, whole, (last, end));
+                }
+            }
+            Ok(None) => {}
+            Err(e) => {
+                self.path = self.redrawn().filter(|_| !question.spoilt).ok_or(e)?;
+                (question.answers, question.spoilt) = (peer::Answers::by(question.answers.wanted().1), true);
             }
         }
+        // With as much held as may be, the parts of all but the first wait until it is their turn.
+        if at > 0 && ahead.held() >= HELD {
+            ahead.questions[at].tries.clear();
+            return Ok(());
+        }
+        self.part(&mut ahead.questions[at])
     }
 
-    /// Sends `asks` wrapped for the path as it stands.
-    fn by_path(&mut self, asks: &[Message]) -> io::Result<Asked> {
+    /// Keeps the answers `whole` to the question at `at`, which end at `cut`. They hold as many blocks as fit: the rest are
+    /// asked for now and not once the wallet comes to them, or all it asked for after them would wait a way there and back.
+    fn kept(&mut self, ahead: &mut Ahead, at: usize, whole: Vec<Message>, cut: Cut) -> io::Result<()> {
+        let (question, many) = (&mut ahead.questions[at], whole.len());
+        let short = matches!(question.asks[..], [Message::GetBody(_), ..]) && many < question.asks.len();
+        question.tries.clear();
+        (question.answers, question.whole) = (peer::Answers::by(cut.1.1), Some((whole, cut)));
+        if short && ahead.room() {
+            let rest = ahead.questions[at].asks.split_off(many);
+            self.put(ahead, at + 1, rest, Some(cut))?;
+        }
+        Ok(())
+    }
+
+    /// Asks for the next part of `question`'s answers by the path as it stands.
+    fn part(&mut self, question: &mut Question) -> io::Result<()> {
+        question.tries = vec![self.by_path(&question.asks, question.answers.wanted())?];
+        (question.asked, question.again) = (Instant::now(), false);
+        Ok(())
+    }
+
+    /// Asks for the same part by the path drawn anew ([`Node::redrawn`]), if there is one. Where another question had it
+    /// drawn anew since this one went, by that.
+    fn anew(&mut self, question: &mut Question) -> io::Result<()> {
+        (question.asked, question.again) = (Instant::now(), true);
+        if self.stands(question) {
+            let Some(path) = self.redrawn() else { return Ok(()) };
+            self.path = path;
+        }
+        question.tries.push(self.by_path(&question.asks, question.answers.wanted())?);
+        Ok(())
+    }
+
+    /// Whether `question` was last asked by the path as it stands, or waits to be.
+    fn stands(&self, question: &Question) -> bool {
+        question.tries.last().is_none_or(|way| way.by.iter().eq(self.path.iter().map(|(name, _)| name)))
+    }
+
+    /// Sends `asks` wrapped for the path as it stands, for the part of their answers that is `wanted`.
+    fn by_path(&mut self, asks: &[Message], wanted: peer::Wanted) -> io::Result<Asked> {
         self.asked += 1;
         for (were, (name, _)) in [&mut self.middles, &mut self.lasts].into_iter().zip(self.path.iter().skip(1)) {
             if !were.contains(name) {
@@ -617,29 +925,36 @@ impl<S: Read + Write> Node<S> {
             }
         }
         let lot = hash(Tag::Route, &[&self.lot[..], &self.asked.to_le_bytes()]);
-        let (asking, packet) = peer::Asking::new(&self.path, asks, &lot).ok_or(ErrorKind::InvalidData)?;
+        let (asking, packet) = peer::Asking::new(&self.path, asks, wanted, &lot).ok_or(ErrorKind::InvalidData)?;
         self.seal.send(&mut self.stream, &packet.encode())?;
         Ok(Asked {
             asking,
-            last: self.path.last().ok_or(ErrorKind::InvalidData)?.0,
+            by: self.path.iter().map(|(name, _)| *name).collect(),
             faulty: false,
             #[cfg(feature = "ask-times")]
-            times: Times {
-                path: self.path.iter().map(|(name, _)| *name).collect(),
-                drawn: self.stood.1,
-                left: unix(),
-                came: None,
-            },
+            times: Times { drawn: self.stood.1, left: unix(), came: None },
         })
     }
 
-    /// The path with another last, if `lacked`, which gave `answers`, lacks a block of them: a node keeps the newest
-    /// blocks alone unless it is an archive node. `None` if none is left that may be it ([`last`]).
-    fn further(&mut self, lacked: route::Name, answers: &[Message]) -> Option<Vec<route::Hop>> {
-        if !answers.iter().any(|answer| matches!(answer, Message::Missing(_))) {
-            return None;
+    /// The path with another last, if `lacked`, which gave `answers` to `asks`, lacks a block of them: a node keeps the
+    /// newest blocks alone unless it is an archive node. `None` if none is left that may be it ([`last`]). What a token
+    /// or a program is every node of the chain knows or none does, so no other is shown that a wallet asks for it.
+    fn further(&mut self, lacked: route::Name, asks: &[Message], answers: &[Message]) -> Option<Vec<route::Hop>> {
+        let lacks = |(ask, answer): (&Message, &Message)| {
+            matches!(answer, Message::Missing(_)) && !matches!(ask, Message::GetAsset(_) | Message::GetProgram(_))
+        };
+        asks.iter().zip(answers).any(lacks).then(|| self.ended(lacked)).flatten()
+    }
+
+    /// The path with another last than `left`, which is asked no more by this link: as it stands if that is another
+    /// already. `None` if there is none.
+    fn ended(&mut self, left: route::Name) -> Option<Vec<route::Hop>> {
+        self.lacking.push(left);
+        // Another question had it drawn anew since this one went: one relay that lacks blocks costs one other, not one for
+        // each question it was asked.
+        if self.path.last().is_some_and(|(name, _)| !self.lacking.contains(name)) {
+            return Some(self.path.clone());
         }
-        self.lacking.push(lacked);
         let [first, middle, _] = <[route::Hop; 3]>::try_from(self.path.clone()).ok()?;
         let lot = hash(Tag::Route, &[&self.lot[..], &self.asked.to_le_bytes(), b"further"]);
         let lot = std::array::from_fn(|i| lot[i]);
@@ -754,9 +1069,9 @@ impl<S: Read + Write> Node<S> {
     /// over.
     fn ask<T>(&mut self, message: &Message, wanted: impl Fn(Message) -> Option<T>) -> io::Result<T> {
         self.seal.send(&mut self.stream, &message.encode())?;
-        let asked = std::time::Instant::now();
+        let asked = Instant::now();
         loop {
-            if let Some(wanted) = self.heard()?.and_then(&wanted) {
+            if let Some(wanted) = self.heard(None)?.and_then(&wanted) {
                 return Ok(wanted);
             }
             timely(asked)?;
@@ -764,9 +1079,10 @@ impl<S: Read + Write> Node<S> {
     }
 
     /// The node's next message, or `None` for one this end answers itself: its question about this side's chain,
-    /// answered with no headers, and the protocol it runs.
-    fn heard(&mut self) -> io::Result<Option<Message>> {
-        match Message::decode(&self.open.receive(&mut self.stream)?).ok_or(ErrorKind::InvalidData)? {
+    /// answered with no headers, and the protocol it runs. It fails if the message is not whole at the time `by`.
+    fn heard(&mut self, by: Option<Instant>) -> io::Result<Option<Message>> {
+        let said = self.open.receive(&mut Within { stream: &mut self.stream, by })?;
+        match Message::decode(&said).ok_or(ErrorKind::InvalidData)? {
             // Asked of every link as it opens; a client is asked nothing after, and a relay ends the link of one that
             // speaks of its chain.
             Message::GetHeaders(_) if self.client => {}
@@ -794,8 +1110,56 @@ const ANSWER: Duration = Duration::from_secs(60);
 /// What a reading says that needs a block older than those a node keeps.
 const LACKS: &str = "a block this wallet needs is no longer kept there";
 
+/// What a reading says when a relay on the path changed an answer: whoever gave it is not at fault.
+pub const SPOILT: &str = "an answer was changed on its way";
+
 /// How long a question by relays waits for the next of its answer before it is asked again by another way.
 const SLOW: Duration = Duration::from_secs(3);
+
+/// How long a question by relays waits once it was asked again, before the wallet goes on by the next first relay it
+/// keeps: both ways go by the same one, which may be past its limit or stalled. Provisional.
+const SPENT: Duration = Duration::from_secs(10);
+
+/// The least bytes a second the answers to several questions by relays come at, what fills their chunks not counted,
+/// before the wallet goes another way: a quarter of what a line of 1 Mbit/s carries. A relay that gives one chunk just
+/// before each `SLOW` is under it. Provisional, until it is measured on the network.
+const LEAST: u128 = 31_250;
+
+/// What the answers to several questions came at while they were waited for, over `SPENT` of waiting at a time. The time
+/// this side takes over the blocks is not in it.
+#[derive(Default)]
+struct Pace {
+    waited: Duration,
+    bytes: usize,
+}
+
+impl Pace {
+    /// Counts a wait of `waited`, and says whether the answers come slower than `LEAST`.
+    fn slow(&mut self, waited: Duration) -> bool {
+        self.waited += waited;
+        if self.waited < SPENT {
+            return false;
+        }
+        let Pace { waited, bytes } = std::mem::take(self);
+        (bytes as u128) * 1_000 < LEAST * waited.as_millis()
+    }
+}
+
+/// A stream read until the time `by`, if there is one: a wait of its own for each read never ends one that is given a
+/// byte at a time.
+struct Within<'a, S> {
+    stream: &'a mut S,
+    by: Option<Instant>,
+}
+
+impl<S: Read> Read for Within<'_, S> {
+    fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+        if self.by.is_some_and(|by| Instant::now() >= by) {
+            return Err(ErrorKind::TimedOut.into());
+        }
+        self.stream.read(into)
+    }
+}
 
 /// Whether bytes from the other end arrive on `stream` within `within`, none of them taken: a wait that a stalled
 /// answer ends without leaving half a message read.
@@ -815,11 +1179,84 @@ pub fn arrives(stream: &TcpStream, within: Duration) -> io::Result<bool> {
     }
 }
 
+/// Where the answers to a question end: the relay that gave them, the path's last, and how many bytes they are, in parts
+/// of how many chunks.
+type Cut = (route::Name, peer::Wanted);
+
+/// The bytes of answers held, whole or in part, past which only the first question's are asked for: the wallet then holds
+/// these, one answer of the longest and a part for each other question at most. Blocks of 20 MB come alone, and of small
+/// ones hundreds wait. Provisional.
+const HELD: usize = if cfg!(test) { 1 << 20 } else { 8 << 20 };
+
+/// Questions on their way at once, answered in this order whichever answer comes first.
+struct Ahead {
+    questions: VecDeque<Question>,
+    /// When the last chunk of any of them came.
+    came: Option<Instant>,
+    /// Since when one is waited for, or the last part came whole.
+    waited: Instant,
+    pace: Pace,
+    /// Whether a way was left because its answers came too slowly.
+    left: bool,
+}
+
+impl Ahead {
+    /// Whether one more question may go: under [`AHEAD`] are not whole, and under [`HELD`] bytes are held.
+    fn room(&self) -> bool {
+        self.questions.iter().filter(|of| of.whole.is_none()).count() < AHEAD && self.held() < HELD
+    }
+
+    /// The bytes of the answers that wait to be taken, and of the parts of those not whole.
+    fn held(&self) -> usize {
+        self.questions
+            .iter()
+            .map(|of| of.whole.as_ref().map_or(of.answers.wanted().0, |(_, (_, (bytes, _)))| *bytes))
+            .sum()
+    }
+}
+
+impl Default for Ahead {
+    fn default() -> Self {
+        let (pace, waited) = (Pace::default(), Instant::now());
+        Self { questions: VecDeque::new(), came: None, waited, pace, left: false }
+    }
+}
+
+/// What is asked at once, and what came of its answers.
+struct Question {
+    asks: Vec<Message>,
+    answers: peer::Answers,
+    /// The ways its next part was asked by, two at most: none once it is whole, or while it waits to be the first.
+    tries: Vec<Asked>,
+    /// When it last was.
+    asked: Instant,
+    /// Whether that part was asked for by a second way.
+    again: bool,
+    /// Whether its answers were spoilt once.
+    spoilt: bool,
+    /// Where the answers ended whose rest this asks for.
+    cut: Option<Cut>,
+    whole: Option<(Vec<Message>, Cut)>,
+}
+
+impl Question {
+    /// `asks`, each part of their answers in `most` chunks at most.
+    fn new(asks: Vec<Message>, most: u32) -> Self {
+        let (answers, asked) = (peer::Answers::by(most), Instant::now());
+        Self { asks, answers, tries: vec![], asked, again: false, spoilt: false, cut: None, whole: None }
+    }
+
+    #[cfg(feature = "ask-times")]
+    fn tell(&self, stood: f64) {
+        self.tries.iter().for_each(|way| way.tell(stood));
+    }
+}
+
 /// One asking of a question by one path: what opens its answer, and what of it came.
 pub(crate) struct Asked {
     asking: peer::Asking,
-    /// The path's last, which reads the question.
-    last: route::Name,
+    /// The path's relays, whose last reads the question.
+    by: Vec<route::Name>,
     faulty: bool,
     #[cfg(feature = "ask-times")]
     times: Times,
@@ -828,7 +1265,7 @@ pub(crate) struct Asked {
 impl Asked {
     /// Takes what the first relay said of this question's answer ([`peer::Asking::take`]): nothing more once the way
     /// was found faulty.
-    fn take(&mut self, said: Message) -> io::Result<Option<Vec<Message>>> {
+    fn take(&mut self, said: Message) -> io::Result<Option<Vec<u8>>> {
         if self.faulty {
             return Ok(None);
         }
@@ -851,7 +1288,7 @@ impl Asked {
                 text
             })
         };
-        let names: Vec<String> = self.times.path.iter().map(hex).collect();
+        let names: Vec<String> = self.by.iter().map(hex).collect();
         let (first, last) = self
             .times
             .came
@@ -868,7 +1305,6 @@ impl Asked {
 /// What [`Asked::tell`] tells.
 #[cfg(feature = "ask-times")]
 struct Times {
-    path: Vec<route::Name>,
     drawn: f64,
     left: f64,
     came: Option<(f64, f64)>,
@@ -885,7 +1321,7 @@ pub fn unix() -> f64 {
 ///
 /// # Errors
 /// `TimedOut` once a question asked at `asked` has waited `ANSWER`.
-fn timely(asked: std::time::Instant) -> io::Result<()> {
+fn timely(asked: Instant) -> io::Result<()> {
     if asked.elapsed() < ANSWER { Ok(()) } else { Err(ErrorKind::TimedOut.into()) }
 }
 
@@ -902,13 +1338,13 @@ impl Node<TcpStream> {
         }
         self.stream.set_read_timeout(Some(SILENT))?;
         self.seal.send(&mut self.stream, &Message::GetLocks.encode())?;
-        let mut said = std::time::Instant::now();
+        let mut said = Instant::now();
         loop {
-            let heard = self.heard()?;
+            let heard = self.heard(None)?;
             // A node drops a link that says nothing. Looked at whenever it speaks: at each block, or its own quiet.
             if said.elapsed() >= QUIET {
                 self.seal.send(&mut self.stream, &Message::Quiet.encode())?;
-                said = std::time::Instant::now();
+                said = Instant::now();
             }
             let Some(message) = heard else { continue };
             let Some(asks) = then(message) else { return Ok(()) };
@@ -924,3 +1360,270 @@ const SILENT: Duration = Duration::from_mins(20);
 
 /// How long this end says nothing to a node it listens to or reads from.
 const QUIET: Duration = Duration::from_secs(60);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A question as the relays have it: its number, what it asks, and its answer in chunks.
+    type Asked = (u64, Vec<Message>, Vec<(u32, Vec<u8>)>);
+    /// A wallet's end of a link, and the four relays.
+    type Linked = (Node<TcpStream>, [route::Hop; 4]);
+
+    /// The next question that comes to the relays `nodes`, all of a path at once: its number, what it asks and its answer
+    /// in chunks for the wallet: that they have no such thing, as many headers as the first byte asked from, by tens, or
+    /// blocks, of which one asked for by an ID that begins with 1 comes alone.
+    fn asked(nodes: &[route::Keys], open: &mut Open, stream: &mut TcpStream) -> Asked {
+        let (id, mut packet) = loop {
+            if let Some(Message::Ask(id, packet)) = Message::decode(&open.receive(stream).unwrap()) {
+                break (id, packet);
+            }
+        };
+        let mut backs = vec![];
+        loop {
+            let opened = nodes.iter().find_map(|node| node.peel(&packet, route::Kind::Ask));
+            match opened.expect("a layer of one of them") {
+                (route::Peeled::Next(_, on), back, _) => (packet, ()) = (on, backs.push(back)),
+                (route::Peeled::Last(bytes), back, _) => {
+                    let (from, asks) = peer::asked(&bytes).unwrap();
+                    let lacks = |ask: &Message| match ask {
+                        Message::GetAsset(id) => Message::Missing(*id),
+                        Message::GetHeaders(from) => {
+                            Message::Headers(vec![state::genesis().header; 10 * usize::from(from[0][0])])
+                        }
+                        Message::GetBody(_) => Message::Body(Box::new(state::genesis())),
+                        _ => panic!("not asked here"),
+                    };
+                    let alone = matches!(asks[0], Message::GetBody(id) if id[0] == 1);
+                    let given = asks.iter().take(if alone { 1 } else { asks.len() });
+                    let answers = peer::joined(&given.map(lacks).collect::<Vec<_>>());
+                    let chunks = (0..).zip(route::answer(&back, &peer::part(&answers, from)).unwrap());
+                    let covered = chunks.map(|(n, mut chunk)| {
+                        backs.iter().rev().for_each(|back| back.cover(n, &mut chunk));
+                        (n, chunk)
+                    });
+                    return (id, asks, covered.collect());
+                }
+            }
+        }
+    }
+
+    /// Four relays at one listener, and a wallet's link to be made to the first with a path by three of them.
+    fn four() -> (std::net::TcpListener, Vec<route::Keys>, impl FnOnce() -> Linked) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let place = listener.local_addr().unwrap();
+        let notices = [1, 2, 3, 4].map(|i| Notice {
+            key: Box::new(*keys::Identity::new([i; 32]).key()),
+            bond: [i; 64],
+            place,
+            route: route::Keys::new([i; 64], [i; 32]).public(),
+            time: 0,
+            signature: Box::new([0; peer::AM_SIGNATURE]),
+        });
+        let hops = notices.each_ref().map(|notice| (keys::node_name(&notice.key), notice.route));
+        let nodes: Vec<_> = (1..).zip(&hops).map(|(i, (name, _))| route::Keys::new([i; 64], *name)).collect();
+        let link = move || {
+            let stream = TcpStream::connect(place).unwrap();
+            // So that a wallet that does not ask again fails here and does not hang.
+            stream.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+            let mut node = Node::connect(stream, [5; 64]).unwrap();
+            node.since = (1..).zip(&hops).map(|(i, (name, _))| (*name, [i; keys::T_ADDR], 0)).collect();
+            (node.path, node.others) = (hops[..3].to_vec(), notices[1..].to_vec());
+            node.arrives = Some(arrives);
+            (node, hops)
+        };
+        (listener, nodes, link)
+    }
+
+    #[test]
+    fn answers_that_trickle_are_slow_and_those_over_a_poor_or_a_long_line_are_not() {
+        // Whether the first judgement over parts of `bytes`, one after each wait of `wait`, finds them slow.
+        let judged = |bytes: usize, wait: u64| {
+            let (mut pace, wait) = (Pace::default(), Duration::from_millis(wait));
+            while pace.waited + wait < SPENT {
+                assert!(!pace.slow(wait), "not judged before `SPENT`");
+                pace.bytes += bytes;
+            }
+            pace.slow(wait)
+        };
+        assert!(judged(peer::fits(1), 2_900), "a chunk just before each `SLOW`");
+        assert!(judged(8 * 2_500, 2_900), "a near-empty block for each question, whatever fills their chunks");
+        assert!(!judged(16 * 2_500, 525), "sixteen of them a chunk, at 1 Mbit/s");
+        assert!(!judged(2 * peer::fits(1), 2_900), "two questions' answers after the longest way");
+        let mut pace = Pace { waited: Duration::ZERO, bytes: 1 };
+        assert!(pace.slow(SPENT) && !pace.slow(Duration::ZERO), "each stretch is judged alone");
+    }
+
+    #[test]
+    fn a_message_begun_is_not_waited_for_past_its_time_however_its_bytes_come() {
+        struct Drops;
+        impl Read for Drops {
+            fn read(&mut self, into: &mut [u8]) -> io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(10));
+                into[0] = 0;
+                Ok(1)
+            }
+        }
+        let (began, mut whole) = (Instant::now(), [0; 1_000]);
+        let by = Some(began + Duration::from_millis(100));
+        let failed = Within { stream: &mut Drops, by }.read_exact(&mut whole).unwrap_err();
+        assert!(failed.kind() == ErrorKind::TimedOut && began.elapsed() < Duration::from_secs(5));
+        Within { stream: &mut Drops, by: None }.read_exact(&mut whole[..3]).unwrap();
+    }
+
+    /// Two questions are on their way before either is answered. The second's answer comes first and the first's never:
+    /// that one alone is asked again, by another middle, and the two are read in the order asked.
+    #[test]
+    fn answers_are_read_in_the_order_asked_whichever_comes_first() {
+        let (listener, nodes, link) = four();
+        let relays = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let (mut seal, mut open) = link::accept(&mut stream, [1; 32]).unwrap();
+            let [first, second] = [(); 2].map(|()| asked(&nodes, &mut open, &mut stream));
+            let mut answer = |(id, asks, chunks): Asked, stream: &mut TcpStream| {
+                for (n, chunk) in chunks {
+                    seal.send(stream, &Message::Back(id, n, chunk).encode()).unwrap();
+                }
+                asks[0].encode()
+            };
+            let second = answer(second, &mut stream);
+            let again = asked(&nodes, &mut open, &mut stream);
+            [first.1[0].encode(), second, answer(again, &mut stream)]
+        });
+        let (mut node, hops) = link();
+        let (mut ahead, asks) = (Ahead::default(), [7, 8].map(|n| Message::GetAsset([n; 64]).encode()));
+        for (at, n) in [7, 8].into_iter().enumerate() {
+            node.put(&mut ahead, at, vec![Message::GetAsset([n; 64])], None).unwrap();
+        }
+        for n in [7, 8] {
+            let (_, answers, _) = node.first(&mut ahead).unwrap();
+            assert!(matches!(answers[..], [Message::Missing(id)] if id == [n; 64]), "answer {n}");
+        }
+        assert!(ahead.questions.is_empty());
+        assert_eq!(relays.join().unwrap(), [asks[0].clone(), asks[1].clone(), asks[0].clone()]);
+        assert!(node.path[0] == hops[0] && node.path[1] != hops[1], "the same first, another middle");
+    }
+
+    /// A last relay that answers with fewer blocks than had room is asked no more, and fails a check; one whose next block
+    /// had none, or that lacks it, is no less honest.
+    #[test]
+    fn a_last_relay_that_cuts_an_answer_short_of_what_fits_is_left_and_fails_a_check() {
+        let block = peer::joined(&[Message::Body(Box::new(state::genesis()))]).len();
+        let fits = peer::fits(EACH) - block;
+        let run = |once: bool, before: usize, next: Message| {
+            let (listener, nodes, link) = four();
+            let relays = std::thread::spawn(move || {
+                let mut stream = listener.accept().unwrap().0;
+                let (mut seal, mut open) = link::accept(&mut stream, [1; 32]).unwrap();
+                for _ in 0..2 {
+                    let (id, _, chunks) = asked(&nodes, &mut open, &mut stream);
+                    for (n, chunk) in chunks {
+                        seal.send(&mut stream, &Message::Back(id, n, chunk).encode()).unwrap();
+                    }
+                }
+                stream
+            });
+            let (mut node, hops) = link();
+            node.once = once;
+            let mut ahead = Ahead::default();
+            node.put(&mut ahead, 0, vec![Message::GetBody([1; 64]), next], None).unwrap();
+            let (asks, answers, (by, end)) = node.first(&mut ahead).unwrap();
+            assert_eq!((answers.len(), by, end), (1, hops[2].0, (block, EACH)));
+            assert_eq!((asks.len(), ahead.questions.len()), (1, 1), "the rest is on its way before this is taken");
+            ahead.questions[0].cut = Some((by, (before, EACH)));
+            let rest = node.first(&mut ahead).map(|(_, rest, _)| rest.len()).map_err(|e| e.kind());
+            assert_eq!(node.path[..2], hops[..2]);
+            relays.join().unwrap();
+            (rest, node.path[2] == hops[2])
+        };
+        let body = || Message::GetBody([2; 64]);
+        assert_eq!(run(false, block, body()), (Ok(1), false), "read, and another last from then on");
+        assert_eq!(run(true, block, body()).0, Err(ErrorKind::InvalidData), "a check fails by it");
+        assert_eq!(run(true, fits, body()).0, Err(ErrorKind::InvalidData), "the next had fitted to the byte");
+        assert_eq!(run(true, fits + 1, body()), (Ok(1), true), "a byte more than there was room for");
+        assert_eq!(run(true, block, Message::GetAsset([2; 64])), (Ok(1), true), "the next is not there");
+    }
+
+    /// As many questions go at once as may, while the answers grow from a part of one chunk to four full ones: never is
+    /// more on its way than a relay has room for, nothing is asked twice, and all are read in the order asked.
+    #[test]
+    fn however_the_answers_grow_no_more_is_on_its_way_than_a_relay_has_room_for() {
+        let (listener, nodes, link) = four();
+        let relays = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let (mut seal, mut open) = link::accept(&mut stream, [1; 32]).unwrap();
+            let (mut waiting, mut most) = (VecDeque::new(), 0_usize);
+            loop {
+                // Every question on its way is taken before one is answered.
+                loop {
+                    match arrives(&stream, Duration::from_millis(50)) {
+                        Ok(true) => waiting.push_back(asked(&nodes, &mut open, &mut stream)),
+                        Ok(false) => break,
+                        Err(_) => return most,
+                    }
+                }
+                most = most.max(waiting.iter().map(|(.., chunks)| chunks.len()).sum::<usize>());
+                let Some((id, _, chunks)) = waiting.pop_front() else { continue };
+                for (n, chunk) in chunks {
+                    seal.send(&mut stream, &Message::Back(id, n, chunk).encode()).unwrap();
+                }
+            }
+        });
+        let (mut node, hops) = link();
+        // Tens of headers, some 3 kB each ten.
+        let grow = (1..=24).map(|n| 5 * n).chain([125; AHEAD]).collect::<Vec<u8>>();
+        let (mut ahead, mut next) = (Ahead::default(), 0);
+        for n in &grow {
+            while ahead.questions.len() < AHEAD && next < grow.len() {
+                let behind = ahead.questions.len();
+                node.put(&mut ahead, behind, vec![Message::GetHeaders(vec![[grow[next]; 64]])], None).unwrap();
+                next += 1;
+            }
+            let (_, answers, _) = node.first(&mut ahead).unwrap();
+            assert!(
+                matches!(&answers[..], [Message::Headers(headers)] if headers.len() == 10 * usize::from(*n)),
+                "{n}"
+            );
+        }
+        assert!(node.path == hops[..3], "no other way was tried");
+        drop(node);
+        assert_eq!(relays.join().unwrap(), AHEAD * EACH as usize, "as much as may be, and no more");
+    }
+
+    /// A last relay that gives every question a long answer, all of them side by side, makes the wallet hold no more than
+    /// its bound, and all are read in the order asked.
+    #[test]
+    fn however_long_the_answers_are_no_more_is_held_than_the_bound_and_one_answer() {
+        let (listener, nodes, link) = four();
+        let relays = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let (mut seal, mut open) = link::accept(&mut stream, [1; 32]).unwrap();
+            while arrives(&stream, SPENT).is_ok_and(|came| came) {
+                let (id, _, chunks) = asked(&nodes, &mut open, &mut stream);
+                for (n, chunk) in chunks {
+                    seal.send(&mut stream, &Message::Back(id, n, chunk).encode()).unwrap();
+                }
+            }
+        });
+        let (mut node, hops) = link();
+        let (mut ahead, mut most) = (Ahead::default(), 0);
+        let grow = std::array::from_fn::<u8, AHEAD, _>(|n| 200 - u8::try_from(n).unwrap());
+        for (at, n) in grow.into_iter().enumerate() {
+            node.put(&mut ahead, at, vec![Message::GetHeaders(vec![[n; 64]])], None).unwrap();
+        }
+        let long = peer::joined(&[Message::Headers(vec![state::genesis().header; 2_000])]).len();
+        assert!(AHEAD * long > 2 * (HELD + long), "{long} bytes an answer");
+        for n in grow {
+            while ahead.questions[0].whole.is_none() {
+                node.step(&mut ahead).unwrap();
+                most = most.max(ahead.held());
+            }
+            let (_, answers, _) = node.first(&mut ahead).unwrap();
+            assert!(matches!(&answers[..], [Message::Headers(headers)] if headers.len() == 10 * usize::from(n)), "{n}");
+        }
+        assert!((HELD..HELD + long + AHEAD * peer::fits(EACH)).contains(&most), "{most} bytes held");
+        assert!(node.path == hops[..3], "no other way was tried");
+        drop(node);
+        relays.join().unwrap();
+    }
+}

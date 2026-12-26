@@ -1,5 +1,5 @@
 //! JSON-RPC over HTTP as Bitcoin Core answers it, for the calls an exchange makes of the node and of the wallet
-//! (docs/exchanges.md), and the JSON both they and `P2Pool` speak. Taken from this computer alone and only
+//! (docs/exchanges.md), and the JSON they speak. Taken from this computer alone and only
 //! with the cookie: `__cookie__` and 32 random bytes in hex, written fresh at each start to a file its owner alone
 //! reads and given as HTTP Basic authentication, as Bitcoin Core's cookie is. Amounts are in NLZ, as Bitcoin's are
 //! in BTC.
@@ -181,12 +181,12 @@ pub fn request(
     Err(ErrorKind::InvalidData.into())
 }
 
-/// The most bytes of a request: a Monero block with its coinbase and the hashes of its transactions, in hex.
+/// The most bytes of a request.
 const BODY: usize = 8 << 20;
 /// How long a whole request may take to arrive: the server answers one at a time, so a caller sending a byte at a
 /// time must not hold it.
 const SLOW: Duration = Duration::from_secs(10);
-/// How deep JSON values may nest in a request: `P2Pool`'s go two deep.
+/// How deep JSON values may nest in a request.
 const DEPTH: usize = 8;
 
 /// The cookie of `secret` written to `file`, which its owner alone reads (on Windows, as its folder allows), and
@@ -392,10 +392,10 @@ mod tests {
 
     #[test]
     fn calls_are_read_and_nonsense_is_not() {
-        let call = r#" {"jsonrpc":"2.0","id":7,"method":"merge_mining_submit_solution","params":{"merkle_proof":["ab", "c\u0064"],"path":0,"x":[true,false,null,{}],"s":"a\"\\b\n"}} "#;
+        let call = r#" {"jsonrpc":"2.0","id":7,"method":"sendrawtransaction","params":{"merkle_proof":["ab", "c\u0064"],"path":0,"x":[true,false,null,{}],"s":"a\"\\b\n"}} "#;
         let json = parse(call).unwrap();
         assert_eq!(json.get("id"), &Json::Number("7".into()));
-        assert_eq!(json.get("method").text(), Some("merge_mining_submit_solution"));
+        assert_eq!(json.get("method").text(), Some("sendrawtransaction"));
         let params = json.get("params");
         assert_eq!(params.get("merkle_proof"), &Json::List(vec![Json::Text("ab".into()), Json::Text("cd".into())]));
         assert_eq!(params.get("s").text(), Some("a\"\\b\n"));

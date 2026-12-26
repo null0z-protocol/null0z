@@ -1,16 +1,19 @@
 [workspace]
 resolver = "3"
 members = ["crates/*"]
-exclude = ["vendor", "tools", "fuzz"] # the binary prover's fork of Plonky3 and the fuzz targets, workspaces of their own
+# Workspaces of their own: the binary prover's fork of Plonky3, the fuzz targets, and what contracts are written with.
+exclude = ["vendor", "tools", "fuzz", "kit"]
 
 [workspace.package]
 edition = "2024"
 license = "MIT"
 publish = false
 
-# Optimized even in debug builds (overflow checks stay on): unoptimized SLH-DSA key generation takes seconds.
+# Optimized even in debug builds (overflow checks stay on): unoptimized SLH-DSA key generation takes seconds. Of the
+# debug information only files and lines, for a panic's trace: all of it takes three times as long to build.
 [profile.dev]
 opt-level = 3
+debug = "line-tables-only"
 
 # Overflow checks in every build: consensus arithmetic must panic, never wrap differently on different nodes.
 [profile.release]

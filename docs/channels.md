@@ -258,7 +258,7 @@ is public. Three things stand against that (2026-12-11, numbers provisional):
   so a secret shown at the last moment still leaves it 48 blocks.
 - Fee. A close that carries a hold, and the claim, each pay the floor and an 80th of what is held
   (`public::DEAR`; a 128th before protocol 14, whose claims carry the SLH-DSA signature and are five times
-  larger). A block has 4 MB for transparent data and takes the best paying first; filling that
+  larger). A block has 12 MB for transparent data and takes the best paying first; filling that
   room with transactions that pay more for their size costs more than the hold for each block (tested), so
   delaying a claim by 48 blocks costs 48 times what it could win. The fee is paid only when a hold goes to
   the chain: a payment that goes as it should pays nothing more.

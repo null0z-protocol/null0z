@@ -9,6 +9,7 @@ pub mod blake2b;
 pub mod blake2s;
 pub mod blake3;
 pub mod blind;
+pub mod called;
 pub mod claims;
 pub mod closing;
 pub mod combine;
@@ -33,6 +34,7 @@ pub mod mul320;
 pub mod mul64;
 pub mod opened;
 pub mod opening;
+pub mod orders;
 pub mod outside;
 pub mod paths;
 pub mod payment;
@@ -40,6 +42,7 @@ pub mod query;
 pub mod read;
 pub mod rounds;
 mod rows;
+pub mod rule;
 pub mod sent;
 pub mod sha256;
 pub mod shadow;
@@ -59,6 +62,7 @@ mod tests;
 
 use alloc::vec;
 use alloc::vec::Vec;
+use core::hint::black_box;
 
 use crate::Witness;
 use crate::circuit::Circuit;
@@ -104,6 +108,18 @@ pub trait Gadget {
     {
         Witness::generate(circuit, log_instances, rows, padding, Self::write_input)
     }
+}
+
+/// All ones if `word` has a bit set, or zero. With [`choose`], how a witness's rows are chosen: what is chosen by is a
+/// spender's secret, so no branch is taken on it and nothing is read at a place it says. The mask goes through a
+/// `black_box`: a compiler that knows it for a bit makes a branch of it.
+const fn some(word: u64) -> u64 {
+    black_box((word | word.wrapping_neg()) >> 63).wrapping_neg()
+}
+
+/// `yes` where `mask` has a bit set, `no` where it has none.
+const fn choose(mask: u64, yes: u64, no: u64) -> u64 {
+    no ^ (yes ^ no) & black_box(mask)
 }
 
 /// Pack 32-bit words two per 64-bit word, low half first.

@@ -11,6 +11,8 @@ workspace = true
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }
 hash = { version = "0.1.0", path = "../hash" }
+# The height relays vote from, and with it the release's block that every chain must have (`VOTES_FROM`).
+money = { version = "0.1.0", path = "../money" }
 state = { version = "0.1.0", path = "../state" }
 store = { version = "0.1.0", path = "../store" }
 tx = { version = "0.1.0", path = "../tx" }
@@ -19,4 +21,3 @@ tx = { version = "0.1.0", path = "../tx" }
 coinbase = { path = "../coinbase" }
 keys = { path = "../keys" }
 note = { path = "../note" }
-money = { path = "../money" }

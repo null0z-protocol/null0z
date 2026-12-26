@@ -1,20 +1,26 @@
-//! RandomX, Monero's proof of work unchanged (spec: "Consensus"): its reference library, as the `randomx-rs` crate
-//! carries and builds it. In light mode, the 256 MB a node checks work with; and in fast mode, [`Fast`] over one [`Dataset`] for every thread, the 2 GB
-//! dataset a miner may hash with, several times faster for the same answer.
+//! RandomX, version 2 with settings no other chain uses (spec: "Consensus"; `docs/randomx.md`): its reference library
+//! 2.0.1, built by the `randomx-rs` crate in `vendor`. In light mode, the 256 MB table a node checks work with, one for all
+//! its threads; and in fast mode,
+//! [`Fast`] over one [`Dataset`] for every thread, the 2 GB dataset a miner may hash with, several times faster for the
+//! same answer.
 
 use randomx_rs::{RandomXCache, RandomXDataset, RandomXFlag, RandomXVM};
 use std::cell::RefCell;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, PoisonError};
 use std::thread;
-use std::time::Instant;
 
 /// The flags the reference library picks for this machine, by name: `JIT` (programs compiled to machine code, about
 /// ten times the interpreter's speed), `HARD_AES` and the Argon2 instructions where the processor has them. Said in
 /// a node's log, so a slow miner shows why.
 #[must_use]
 pub fn flags() -> String {
-    format!("{:?}", RandomXFlag::get_recommended_flags())
+    format!("{:?}", picked())
+}
+
+/// Those flags, with version 2's, which the library leaves to who asks.
+fn picked() -> RandomXFlag {
+    RandomXFlag::get_recommended_flags() | RandomXFlag::FLAG_V2
 }
 
 /// The work function under one key.
@@ -25,9 +31,12 @@ impl RandomX {
     /// second: a key lasts many blocks.
     #[must_use]
     pub fn new(key: &[u8]) -> Option<Self> {
-        let flags = RandomXFlag::get_recommended_flags();
-        let cache = RandomXCache::new(flags, key).ok()?;
-        RandomXVM::new(flags, Some(cache), None).ok().map(Self)
+        Self::over(RandomXCache::new(picked(), key).ok()?)
+    }
+
+    /// The same over a table there is: 2 MB of its own, and at once.
+    fn over(table: RandomXCache) -> Option<Self> {
+        RandomXVM::new(picked(), Some(table), None).ok().map(Self)
     }
 
     /// The work hash of `input`, which `chain::meets` compares with a difficulty. `None` for no input.
@@ -37,23 +46,32 @@ impl RandomX {
     }
 }
 
+/// What threads share under the key last asked, a dataset or a table.
+type Shared<T> = Mutex<Option<([u8; 32], T)>>;
+
+/// What is shared under `key`, made by `make` if the one held is another key's, while the other threads wait; `None` if it
+/// could not be. The old one is let go first, and freed when the last machine over it has gone.
+fn shared<T: Clone>(held: &Shared<T>, key: &[u8; 32], make: impl FnOnce() -> Option<T>) -> Option<T> {
+    let mut held = held.lock().unwrap_or_else(PoisonError::into_inner);
+    if held.as_ref().is_none_or(|(of, _)| of != key) {
+        drop(held.take());
+        *held = Some((*key, make()?));
+    }
+    held.as_ref().map(|(_, one)| one.clone())
+}
+
 /// The 2 GB dataset of fast mode for the key last asked, one for every mining thread (`vendor/randomx-rs` lets a
 /// dataset be shared, read-only once built). The first thread to ask for a new key builds it, about half a minute on
 /// one core, while the others wait; the old one is let go then, and freed when the last machine over it has moved to
 /// the new key.
 #[derive(Default)]
-pub struct Dataset(Mutex<Option<([u8; 32], RandomXDataset)>>);
+pub struct Dataset(Shared<RandomXDataset>);
 
 impl Dataset {
     /// The dataset of `key`, built if the one held is another key's; `None` if the memory cannot be had.
     fn of(&self, key: &[u8; 32]) -> Option<RandomXDataset> {
-        let mut held = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        if held.as_ref().is_none_or(|(of, _)| of != key) {
-            drop(held.take());
-            let flags = RandomXFlag::get_recommended_flags();
-            *held = Some((*key, RandomXDataset::new(flags, RandomXCache::new(flags, key).ok()?, 0).ok()?));
-        }
-        held.as_ref().map(|(_, dataset)| dataset.clone())
+        let flags = picked();
+        shared(&self.0, key, || RandomXDataset::new(flags, RandomXCache::new(flags, key).ok()?, 0).ok())
     }
 }
 
@@ -76,25 +94,19 @@ impl<'a> Fast<'a> {
         let mut machine = self.machine.borrow_mut();
         if machine.as_ref().is_none_or(|(of, _)| of != key) {
             drop(machine.take());
-            let (flags, dataset) = (RandomXFlag::get_recommended_flags(), self.dataset.of(key)?);
+            let (flags, dataset) = (picked(), self.dataset.of(key)?);
             *machine = Some((*key, RandomXVM::new(flags | RandomXFlag::FLAG_FULL_MEM, None, Some(dataset)).ok()?));
         }
         machine.as_ref()?.1.calculate_hash(bytes).ok()?.try_into().ok()
     }
 }
 
-/// How long a machine of [`work_on`] is kept unasked; the first thread keeps the one it used last for good.
+/// How long a machine of [`work_on`] is kept unasked; the first thread keeps its own for good.
 const IDLE: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// Machines the first thread of [`work_on`] keeps at once.
-const KEPT: usize = 2;
-
-/// RandomX as a function of key and header bytes. A machine cannot move between threads, so one thread owns
-/// them and is asked: it keeps the machines of the two keys last used, 256 MB each, and lets one go that was not
-/// asked for `IDLE`, but the one used last. Two, because a chain that is merge mined in part is read under two keys
-/// in turn, its own and Monero's: on the public test network the key changed at 917 of 2,000 blocks, and making a
-/// machine takes half a second where a hash takes 30 ms. So a program holds 512 MB while it reads and 256 MB once
-/// blocks come a minute apart.
+/// RandomX as a function of key and header bytes. A machine cannot move between threads, so one thread owns it and is
+/// asked: it keeps the machine of the key last used, 256 MB. A key lasts 2,048 blocks, so the half a second its
+/// machine takes to make, where a hash takes 30 ms, is spent once for each.
 ///
 /// # Panics
 /// If the memory cannot be had.
@@ -102,42 +114,38 @@ pub fn work() -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
     work_on(1)
 }
 
-/// [`work`] on `threads` threads, at least one, which callers on as many threads are answered by at once. The
-/// first is [`work`]'s; each other keeps one machine and lets it go after `IDLE` unasked, so the memory a batch of
-/// headers took, 256 MB a thread and 256 MB more, is given back once it is checked.
+/// [`work`] on `threads` threads, at least one, which callers on as many threads are answered by at once, over one
+/// table of 256 MB with 2 MB more a thread. The first is [`work`]'s; each other lets its machine go after `IDLE`
+/// unasked, so a table of the key before is not kept by a thread with nothing to do.
 ///
 /// # Panics
 /// If the memory cannot be had.
 pub fn work_on(threads: usize) -> impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync {
     let (ask, asked) = mpsc::channel::<([u8; 32], Vec<u8>, Sender<[u8; 32]>)>();
-    let asked = std::sync::Arc::new(Mutex::new(asked));
+    let (asked, table) = (std::sync::Arc::new(Mutex::new(asked)), std::sync::Arc::new(Shared::default()));
     for first in (0..threads.max(1)).map(|at| at == 0) {
-        let asked = std::sync::Arc::clone(&asked);
+        let (asked, table) = (std::sync::Arc::clone(&asked), std::sync::Arc::clone(&table));
         thread::spawn(move || {
-            // The machines kept, the one used last first, each with when it was last asked.
-            let mut machines: Vec<([u8; 32], RandomX, Instant)> = Vec::new();
+            let mut machine: Option<([u8; 32], RandomX)> = None;
             loop {
                 let next = asked.lock().unwrap_or_else(PoisonError::into_inner).recv_timeout(IDLE);
-                let mut place = 0;
-                machines.retain(|(.., last)| {
-                    place += 1;
-                    (first && place == 1) || last.elapsed() < IDLE
-                });
                 let (key, bytes, answer) = match next {
                     Ok(next) => next,
-                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        machine = machine.filter(|_| first);
+                        continue;
+                    }
                     Err(mpsc::RecvTimeoutError::Disconnected) => return,
                 };
-                if let Some(at) = machines.iter().position(|(of, ..)| *of == key) {
-                    machines.swap(0, at);
-                } else {
-                    // The oldest is let go first: a thread never holds one more than it keeps.
-                    machines.truncate(if first { KEPT - 1 } else { 0 });
-                    let machine = RandomX::new(&key).expect("RandomX needs 256 MB of memory");
-                    machines.insert(0, (key, machine, Instant::now()));
+                if machine.as_ref().is_none_or(|(of, _)| *of != key) {
+                    drop(machine.take()); // before the new one is made: a thread never holds two
+                    let table = shared(&table, &key, || RandomXCache::new(picked(), &key).ok());
+                    let made =
+                        table.and_then(RandomX::over).expect("RandomX needs 256 MB of memory, and 2 MB a thread");
+                    machine = Some((key, made));
                 }
-                machines[0].2 = Instant::now();
-                let _ = answer.send(machines[0].1.hash(&bytes).expect("header bytes are never empty"));
+                let hash = machine.as_ref().and_then(|(_, machine)| machine.hash(&bytes));
+                let _ = answer.send(hash.expect("header bytes are never empty"));
             }
         });
     }
@@ -158,8 +166,8 @@ mod tests {
     }
 
     #[test]
-    fn the_reference_librarys_own_vectors() {
-        // RandomX `src/tests/tests.cpp`, hash tests a to e. The last input is a Monero block's hashing blob.
+    fn the_hashes_the_reference_librarys_interpreter_gives() {
+        // The keys and inputs of RandomX's `src/tests/tests.cpp`, hash tests a to e, under this chain's settings.
         let lorem = b"sed do eiusmod tempor incididunt ut labore et dolore magna aliqua";
         let blob = bytes(concat!(
             "0b0b98bea7e805e0010a2126d287a2a0cc833d312cb786385a7c2f9de69d25537f584a9bc9977b00000000",
@@ -168,15 +176,60 @@ mod tests {
         let (first, second) = (RandomX::new(b"test key 000").unwrap(), RandomX::new(b"test key 001").unwrap());
         #[rustfmt::skip]
         let vectors: [(&RandomX, &[u8], &str); 5] = [
-            (&first,  b"This is a test",             "639183aae1bf4c9a35884cb46b09cad9175f04efd7684e7262a0ac1c2f0b4e3f"),
-            (&first,  b"Lorem ipsum dolor sit amet", "300a0adb47603dedb42228ccb2b211104f4da45af709cd7547cd049e9489c969"),
-            (&first,  lorem,                         "c36d4ed4191e617309867ed66a443be4075014e2b061bcdaf9ce7b721d2b77a8"),
-            (&second, lorem,                         "e9ff4503201c0c2cca26d285c93ae883f9b1d30c9eb240b820756f2d5a7905fc"),
-            (&second, &blob,                         "c56414121acda1713c2f2a819d8ae38aed7c80c35c2a769298d34f03833cd5f1"),
+            (&first,  b"This is a test",             "33ae166c14a00ee6b53e4ebcd3c1f03b893e76470cf04814a086fa0f4f0ba816"),
+            (&first,  b"Lorem ipsum dolor sit amet", "3212da35bef1f11c963dfe8e9f7323a7d212d27d08128ce46a1a931ca62452ce"),
+            (&first,  lorem,                         "5c98cd899a41f0e80bcef990d7032e159b949c7618d21cd0bf68ee0bfeb787ea"),
+            (&second, lorem,                         "64d1d52d4e9cc1a85fb3adbf16376c9a748a3d65892a22d24a784797268161ea"),
+            (&second, &blob,                         "1a284928a5bf6f40cf2f202f5ed1f98370128bceb2b9d4767ddcb81e44ce01d0"),
         ];
         for (work, input, hash) in vectors {
             assert_eq!(work.hash(input).unwrap()[..], bytes(hash));
         }
+    }
+
+    /// Every way of computing a hash gives the interpreter's in portable code: compiled and not, with the processor's
+    /// AES and without, and in memory never both writable and executable.
+    #[test]
+    fn every_way_of_hashing_gives_the_interpreters_hashes() {
+        let machine = |flags: RandomXFlag| {
+            let cache = RandomXCache::new(flags, &[9; 32]).unwrap();
+            RandomX(RandomXVM::new(flags, Some(cache), None).unwrap())
+        };
+        let hashes = |flags| {
+            let machine = machine(flags);
+            [0u8, 1, 2, 3, 4, 5, 6, 7].map(|n| machine.hash(&[n; 80]).unwrap())
+        };
+        let (portable, hard) = (RandomXFlag::FLAG_V2, picked() & RandomXFlag::FLAG_HARD_AES);
+        let (compiled, secure) = (portable | RandomXFlag::FLAG_JIT, RandomXFlag::FLAG_SECURE);
+        let want = hashes(portable);
+        for flags in [portable | hard, compiled, compiled | hard, compiled | hard | secure, picked()] {
+            assert_eq!(hashes(flags), want, "{flags:?}");
+        }
+    }
+
+    /// Microsoft's assembler reads a copy of the settings. One that differed would mask addresses for a scratchpad of
+    /// another size, outside the memory there is.
+    #[test]
+    fn the_assemblers_copy_of_the_settings_is_the_settings() {
+        let settings = include_str!("../../../vendor/randomx-rs/RandomX/src/configuration.h");
+        let copy = include_str!("../../../vendor/randomx-rs/RandomX/src/asm/configuration.asm");
+        let mut settings: Vec<_> = settings
+            .lines()
+            .filter_map(|line| line.strip_prefix("#define RANDOMX_"))
+            .map(|line| line.split_whitespace().take(2).map(str::to_owned).collect::<Vec<_>>())
+            .collect();
+        let mut copy: Vec<_> = copy
+            .lines()
+            .filter_map(|line| line.strip_prefix("RANDOMX_")?.split_once(' '))
+            .map(|(name, value)| {
+                let value = value.trim_start_matches("EQU ").trim_start_matches("TEXTEQU ");
+                vec![name.to_owned(), value.trim_matches(['<', '>']).trim_end_matches('t').to_owned()]
+            })
+            .collect();
+        settings.sort();
+        copy.sort();
+        assert!(settings.len() > 40);
+        assert_eq!(settings, copy);
     }
 
     #[test]
@@ -252,21 +305,58 @@ mod tests {
         }
     }
 
+    /// Threads over one table hash as a machine with its own does, through changes of the key.
     #[test]
-    #[ignore = "prints times: cargo test -p randomx -- --ignored --nocapture a_key_in_turn"]
-    fn a_key_in_turn_costs_this() {
-        let start = std::time::Instant::now();
-        let machine = RandomX::new(&[4; 32]).unwrap();
-        let made = start.elapsed();
-        let start = std::time::Instant::now();
-        (0..100u8).for_each(|n| assert!(machine.hash(&[n; 80]).is_some()));
-        let hash = start.elapsed() / 100;
-        let work = work();
-        let mut last = [work(&[5; 32], b"warm"), work(&[6; 32], b"warm")];
-        let start = std::time::Instant::now();
-        (0..100u8).for_each(|n| last[usize::from(n % 2)] = work(&[5 + n % 2; 32], &[n; 80]));
-        eprintln!("LIGHT a machine {made:?}, a hash {hash:?}, a hash with the key in turn {:?}", start.elapsed() / 100);
-        assert_ne!(last[0], last[1]);
+    fn threads_over_one_table_give_the_hashes_of_one() {
+        let (work, keys) = (work_on(4), [[1u8; 32], [2; 32]]);
+        let own = keys.map(|key| RandomX::new(&key).unwrap());
+        thread::scope(|scope| {
+            for t in 0u8..4 {
+                let (work, keys) = (&work, &keys);
+                let want: Vec<_> = (0u8..12).map(|n| own[usize::from(n / 4 % 2)].hash(&[t, n]).unwrap()).collect();
+                scope.spawn(move || {
+                    for (n, want) in (0u8..).zip(want) {
+                        assert_eq!(work(&keys[usize::from(n / 4 % 2)], &[t, n]), want, "thread {t}, input {n}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// A machine whose memory cannot be had is an error, not a crash at its first hash. Large pages, which a program
+    /// needs a right for, stand in for memory that is out: where it has the right, the machine must hash.
+    #[test]
+    fn a_machine_without_its_memory_is_an_error() {
+        let flags = picked();
+        let table = RandomXCache::new(flags, &[1; 32]).unwrap();
+        match RandomXVM::new(flags | RandomXFlag::FLAG_LARGE_PAGES, Some(table), None) {
+            Ok(machine) => assert!(RandomX(machine).hash(b"header").is_some()),
+            Err(why) => assert!(matches!(why, randomx_rs::RandomXError::CreationError(_)), "{why}"),
+        }
+    }
+
+    #[test]
+    #[ignore = "THREADS=4 cargo test --release -p randomx -- --ignored hashes_a_second_in_light_mode"]
+    fn hashes_a_second_in_light_mode() {
+        let threads: u32 = std::env::var("THREADS").map_or(1, |n| n.parse().unwrap());
+        let (work, each) = (work_on(threads.try_into().unwrap()), 1_920 / threads);
+        let run = |each: u32| {
+            let start = std::time::Instant::now();
+            thread::scope(|scope| {
+                for t in 0..threads {
+                    let work = &work;
+                    scope.spawn(move || {
+                        for n in 0..each {
+                            work(&[7; 32], &[t.to_le_bytes(), n.to_le_bytes()].concat());
+                        }
+                    });
+                }
+            });
+            start.elapsed()
+        };
+        run(2); // every thread's machine is made before the clock starts
+        let took = run(each);
+        eprintln!("LIGHT {threads} threads: 1,920 hashes in {took:.1?}, {:.1?} each", took / 1_920);
     }
 
     #[test]

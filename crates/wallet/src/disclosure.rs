@@ -4,6 +4,7 @@ use crate::Owned;
 use crate::text::{coded, decoded};
 use hash::Digest;
 use keys::Seed;
+use note::Thing;
 use std::ops::Range;
 use zeroize::Zeroizing;
 
@@ -14,8 +15,10 @@ use zeroize::Zeroizing;
 pub struct Disclosure {
     /// The commitment's place in the tree: where the one shown it looks on the chain.
     pub position: u64,
-    /// The amount paid.
+    /// The coins paid.
     pub value: u64,
+    /// What was paid beside them.
+    pub thing: Thing,
     /// The owner tag of the address paid.
     pub owner: Digest,
     /// The note's `rho`: [`note::rho`] of the paying transaction's first nullifier and the output's place in it.
@@ -29,31 +32,37 @@ impl Disclosure {
     #[must_use]
     pub fn of(seed: &Seed, note: &Owned) -> Option<Disclosure> {
         let (owner, rho) = (keys::address(seed, note.address).owner, note.note.rho);
-        let disclosure = Disclosure { position: note.position, value: note.note.value, owner, rho, r: note.r.clone() };
+        let (value, thing) = (note.note.value, note.note.thing.clone());
+        let disclosure = Disclosure { position: note.position, value, thing, owner, rho, r: note.r.clone() };
         note.note.lock.is_none().then_some(disclosure)
     }
 
     /// The commitment this opens. The payment is shown when the chain holds it at `position`.
     #[must_use]
     pub fn cm(&self) -> Digest {
-        note::commitment(self.value, &self.rho, &note::inner(&self.owner, &self.r, None))
+        note::commitment(self.value, &self.thing, &self.rho, &note::inner(&self.owner, &self.r, None))
     }
 
-    /// As text: `d`, then position, value, owner tag, `rho`, `r` and a four-byte checksum in hex. Provisional.
+    /// As text: `d`, then position, value, amount, asset, owner tag, `rho`, `r` and a four-byte checksum in hex.
+    /// Provisional.
     #[must_use]
     pub fn text(&self) -> Zeroizing<String> {
-        let numbers = [self.position.to_le_bytes(), self.value.to_le_bytes()].concat();
-        Zeroizing::new(coded('d', &Zeroizing::new([&numbers[..], &self.owner, &self.rho, &self.r[..]].concat())))
+        let numbers = [self.position, self.value, self.thing.amount].map(u64::to_le_bytes).concat();
+        Zeroizing::new(coded(
+            'd',
+            &Zeroizing::new([&numbers[..], &self.thing.asset, &self.owner, &self.rho, &self.r[..]].concat()),
+        ))
     }
 
     /// The disclosure in `text`, or `None` if it is not one or its checksum fails.
     #[must_use]
     pub fn parse(text: &str) -> Option<Disclosure> {
-        let bytes = Zeroizing::new(decoded('d', 16 + 3 * 64, text)?);
+        let bytes = Zeroizing::new(decoded('d', 24 + 4 * 64, text)?);
         let b = &mut bytes.as_slice();
         Some(Disclosure {
             position: u64::from_le_bytes(*tx::take(b)?),
             value: u64::from_le_bytes(*tx::take(b)?),
+            thing: Thing { amount: u64::from_le_bytes(*tx::take(b)?), asset: *tx::take(b)? },
             owner: *tx::take(b)?,
             rho: *tx::take(b)?,
             r: Zeroizing::new(*tx::take(b)?),

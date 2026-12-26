@@ -98,8 +98,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 self.send(|to| *to == at, &Message::Paths([vec![vec![self.hop()]], ways].concat()).encode());
             }
             Message::Packet(packet) if self.counted(at, PACKET) => _ = self.packet(at, &packet, false),
+            Message::Ask(..) if !self.counted(at, 1) => self.full(at),
             // A packet that asks for an answer: handed on with the way back kept, or answered as the path's last.
-            Message::Ask(id, packet) if self.counted(at, 1) => match self.peel(&packet, route::Kind::Ask) {
+            Message::Ask(id, packet) => match self.peel(&packet, route::Kind::Ask) {
                 Some((route::Peeled::Next(name, packet), back, _)) => {
                     let (Some(next), Ok(on)) = (self.next(&name), random::<8>()) else { return };
                     let on = u64::from_le_bytes(*on);
@@ -112,16 +113,18 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                         backs.remove(oldest);
                     }
                     if backs.len() >= WAYS_BACK {
-                        return;
+                        drop(backs);
+                        return self.full(at);
                     }
                     backs.push((at, id, next, on, back, now, 0));
                     drop(backs);
                     self.send(|to| *to == next, &Message::Ask(on, packet).encode());
                 }
                 Some((route::Peeled::Last(bytes), back, _)) => {
-                    let answers = peer::asked(&bytes).map(|asks| self.served(&asks));
+                    let part =
+                        peer::asked(&bytes).map(|(wanted, asks)| peer::part(&self.served(&asks, wanted.1), wanted));
                     for (n, chunk) in
-                        (0u32..).zip(answers.and_then(|bytes| route::answer(&back, &bytes)).unwrap_or_default())
+                        (0u32..).zip(part.and_then(|part| route::answer(&back, &part)).unwrap_or_default())
                     {
                         written(self.link(at), &Message::Back(id, n, chunk).encode());
                     }
@@ -149,6 +152,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
+    /// Tells the peer or wallet at `at` that its packet or question went nowhere: past its address's count, or no room.
+    fn full(&self, at: SocketAddr) {
+        written(self.link(at), &Message::Refused([0; 64], "full".into()).encode());
+    }
+
     /// The peer whose link proved the name `name`. Of two links, as two nodes that joined each other at once have
     /// for a moment, the one that stays (`at`): the peer's if its number is the smaller, else this node's own. With no
     /// number said on either, the first: a peer that never said its place here is dialed again and again, and refuses
@@ -163,8 +171,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// The answers to the questions about the chain a wallet asked in a packet, joined as `peer::joined` has them:
-    /// all of them, or as many as fit in `peer::ANSWERS` bytes and at least one.
-    pub(crate) fn served(&self, asks: &[Message]) -> Vec<u8> {
+    /// all of them, or as many as a part of `most` chunks holds and at least one.
+    pub(crate) fn served(&self, asks: &[Message], most: u32) -> Vec<u8> {
         let mut answers = vec![];
         for ask in asks {
             let answer = match ask {
@@ -172,7 +180,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 ask => peer::served(ask, &self.chain()),
             };
             let Some(answer) = answer.map(|answer| peer::joined(&[answer])) else { break };
-            if answers.len() + answer.len() > peer::ANSWERS && !answers.is_empty() {
+            if !answers.is_empty() && !peer::follows((answers.len(), most), &answer) {
                 break;
             }
             answers.extend(answer);
@@ -202,12 +210,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Gives back the place [`Node::budgeted`] took for the transaction `id` from `from`, if it was `refused` for what
-    /// costs little to see. A proof and a signature cost, so one refused for those keeps its place; so does one refused
-    /// for want of room, which is not remembered (`admit`).
+    /// costs little to see. A proof, a signature and a contract's code cost, so one refused for those keeps its place;
+    /// so does one refused for want of room, which is not remembered (`admit`).
     pub(crate) fn given_back(&self, id: &[u8; 64], from: Option<SocketAddr>, refused: &Refused) {
         let cheap = match refused {
             Clash | Fee => true,
-            Invalid(reject) => !matches!(reject, Reject::Proof | Reject::Signature),
+            Invalid(reject) => !matches!(reject, Reject::Proof | Reject::Signature | Reject::Code),
             Stamp | Full | Window => false,
         };
         if !cheap || self.waits(id) {
@@ -281,8 +289,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Opens this node's layer of a packet, once: one caught on the wire and sent again would be handed on again and
     /// show its path, and a question be answered again under the same key and nonce.
     pub(crate) fn peel(&self, packet: &[u8], kind: route::Kind) -> Option<(route::Peeled, route::Back, u16)> {
-        let fresh = random().ok()?;
-        lock(&self.onion).peel(packet, kind, &fresh)
+        lock(&self.onion).peel(packet, kind)
     }
 
     /// Draws a new onion key once the one others wrap with is a day old, and tells the peers; the next notice names it.
@@ -352,7 +359,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 if !self.counted(at, PACKET) || !self.packet(at, &packet, true) {
                     // Past its address's budget, or no room: the wallet goes by another relay, rather than wait on a
                     // payment that is not on its way.
-                    written(self.link(at), &Message::Refused([0; 64], "full".into()).encode());
+                    self.full(at);
                 }
             }
             // A question about the chain goes on or is answered as a peer's is: wrapped, it shows no one who asks.

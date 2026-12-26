@@ -67,12 +67,30 @@ impl Circuit {
     /// - There is no kind, a kind is itself a composite, or the kinds are not in order of size, largest first.
     #[must_use]
     pub fn composite(kinds: Vec<(Self, usize)>) -> Self {
+        let circuit = Self::spaced(kinds);
+        let bits = |part: &Part| 1usize << (part.kind.k_log + part.log_copies);
+        let bits: usize = circuit.parts.iter().map(bits).sum();
+        assert_eq!(
+            circuit.useful_bits, bits,
+            "kinds in order of size, largest first"
+        );
+        circuit
+    }
+
+    /// [`Self::composite`] of kinds in another order, as that of their sizes in a hidden proof: each stands at the
+    /// first multiple of its own size, and what is left before it is zeros.
+    ///
+    /// # Panics
+    ///
+    /// There is no kind, or a kind is itself a composite.
+    #[must_use]
+    pub fn spaced(kinds: Vec<(Self, usize)>) -> Self {
         let mut parts = Vec::with_capacity(kinds.len());
         let mut offset = 0usize;
         for (kind, log_copies) in kinds {
             assert!(kind.parts.is_empty(), "a kind is a plain circuit");
             let bits = 1usize << (kind.k_log + log_copies);
-            assert_eq!(offset % bits, 0, "kinds in order of size, largest first");
+            offset = offset.next_multiple_of(bits);
             parts.push(Part {
                 kind,
                 log_copies,

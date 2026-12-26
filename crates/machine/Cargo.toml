@@ -1,0 +1,15 @@
+[package]
+name = "machine"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hash = { version = "0.1.0", path = "../hash" }
+# Reads WebAssembly step by step and counts the steps, makes no machine code, and was audited twice. Its version is a
+# rule of the chain, since another may count otherwise. No text form of programs, no 64-bit memories, no vectors.
+wasmi = { version = "=2.0.6", default-features = false, features = ["std", "stable", "validate", "auto-dispatch", "deterministic"] }

@@ -953,6 +953,9 @@ fn pass(
     (part, (swap, passing), memo): items::Moved<'_>,
 ) -> io::Result<Vec<Digest>> {
     let owner = part.to.first().map_or_else(|| keys::address(from.0, 0).owner, |(address, ..)| address.owner);
+    if let wallet::Passing::Entering(asset) = &passing {
+        know(&from.1.key, from.2, vec![asset.clone()])?;
+    }
     Ok(vec![paying(from, followed, part, (swap, None, None, Some(passing)), (owner, memo))?])
 }
 
@@ -998,6 +1001,9 @@ fn proven(
         return Err(Error::other("the proof did not come out right: nothing was sent, and it can be paid again"));
     }
     say("proven; stamping and sending");
+    if SERVING.get().is_some() {
+        eprintln!("proven; stamping and sending");
+    }
     serve::step("sending");
     Ok(tx)
 }
@@ -1389,12 +1395,11 @@ fn sent(node: &Node<TcpStream>) {
     say(&format!("sent{by}; the balance shows it once it is mined"));
 }
 
-/// A line for the one running the command: on standard output, or under `wallet serve`, whose standard output
-/// is its answers, on standard error.
+/// A line for the one running the command, on standard output. Nothing under `wallet serve`: its standard output is its
+/// answers, and what it writes on standard error an app keeps in a plain file, where no item, amount or address of the
+/// wallet's may stand.
 fn say(line: &str) {
-    if SERVING.get().is_some() {
-        eprintln!("{line}");
-    } else {
+    if SERVING.get().is_none() {
         println!("{line}");
     }
 }
@@ -1831,11 +1836,13 @@ fn follow(
     }
     // Every link this reading goes by stops when the wallet locks, the one made when the relays do not answer too.
     let heeding = |mut node: Node<TcpStream>| {
-        (node.checkpoint, node.halt) = (RELEASE.0, halt);
+        (node.checkpoint, node.halt, node.floor) = (RELEASE.0, halt, floor);
         node.reached = SERVING.get().map(|()| &REACHED);
         node.end = SERVING.get().map(|()| &END);
+        // A phone's slower machine alone: 97 s of it for 1,900 blocks, reckoned.
+        let phone = store.filter(|_| cfg!(target_os = "android"));
+        node.sparing = phone.map(|(_, store)| store.with_extension("unworked"));
         // A long reading is saved as it goes: one stopped by a lock, or with the program, goes on from there.
-        node.floor = floor;
         node.part = store.map(|(key, store)| {
             let (key, store) = (Zeroizing::new(*key), store.to_path_buf());
             Box::new(move |view: &[u8]| drop(save(&key, &store, view, Saving::View))) as wallet::Keep
@@ -1950,9 +1957,7 @@ const LEARNT: usize = 4;
 /// and a node asked what it is would see the address of the computer the wallet is on. One not answered is asked for
 /// again at the next reading, and so are those after it: each may take a quarter of a minute to fail.
 fn learn(key: &Digest, store: &Path, ledger: &mut Ledger, node: Option<&mut Node<TcpStream>>) -> io::Result<()> {
-    let file = store.with_extension("forms");
-    let kept = std::fs::read(&file).ok().and_then(|sealed| wallet::stored(key, wallet::Kept::Forms, &sealed));
-    ledger.forms = kept.and_then(|kept| wallet::forms(&kept)).unwrap_or_default();
+    ledger.forms = forms(key, store);
     let Some(node) = node else { return Ok(()) };
     let contracts = ledger.contracts.iter().flat_map(|known| known.held.iter().map(|(_, coin)| coin));
     let held = ledger.notes.iter().chain(&ledger.backs).chain(contracts).map(|(coin, _)| &coin.note.thing);
@@ -1960,12 +1965,32 @@ fn learn(key: &Digest, store: &Path, ledger: &mut Ledger, node: Option<&mut Node
     let unknown = held.filter(|thing| thing.amount > 0).map(|thing| thing.asset).filter(|asset| !known(asset));
     let unknown: BTreeSet<Digest> = unknown.collect();
     let learnt: Vec<_> = unknown.iter().take(LEARNT).map_while(|id| node.asset(id).ok()).flatten().collect();
-    if learnt.is_empty() {
+    know(key, store, learnt)?;
+    ledger.forms = forms(key, store);
+    Ok(())
+}
+
+/// The tokens and objects the wallet knows, from the file beside `store`.
+fn forms(key: &Digest, store: &Path) -> Vec<tx::Asset> {
+    let sealed = std::fs::read(store.with_extension("forms")).ok();
+    let kept = sealed.and_then(|sealed| wallet::stored(key, wallet::Kept::Forms, &sealed));
+    kept.and_then(|kept| wallet::forms(&kept)).unwrap_or_default()
+}
+
+/// Keeps `new` with the tokens and objects the wallet knows: one it takes into a note itself is asked of nobody.
+fn know(key: &Digest, store: &Path, new: Vec<tx::Asset>) -> io::Result<()> {
+    let mut known = forms(key, store);
+    let before = known.len();
+    for asset in new {
+        if known.iter().all(|form| form.id() != asset.id()) {
+            known.push(asset);
+        }
+    }
+    if known.len() == before {
         return Ok(());
     }
-    ledger.forms.extend(learnt);
-    let forms: Vec<u8> = ledger.forms.iter().flat_map(tx::Asset::encode).collect();
-    std::fs::write(file, wallet::store(key, wallet::Kept::Forms, &forms, *random()?))
+    let known: Vec<u8> = known.iter().flat_map(tx::Asset::encode).collect();
+    std::fs::write(store.with_extension("forms"), wallet::store(key, wallet::Kept::Forms, &known, *random()?))
 }
 
 /// How long a reading that takes no block goes round the first relays the wallet keeps before it goes on by a spare
@@ -3071,6 +3096,65 @@ mod tests {
         let kept = Ledger::decode(reader.viewer.clone(), &stored).unwrap();
         assert!(kept.sent.iter().any(|sent| sent.id == Some(new) && sent.at == 900), "its notes pay for no other");
         assert_eq!(kept.paid.len(), 1, "and it is told as sent");
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// What a note holds is asked for once and kept, and not asked at all where the wallet put it there.
+    #[test]
+    fn what_a_note_holds_is_asked_for_once_and_not_if_the_wallet_knows_it() {
+        let folder = folder("coin-wallet-learn");
+        let store = folder.join("store");
+        let boat = tx::Asset::Object { issuer: [8; 48], marks: 0, data: vec![1, 2] };
+        let (id, answer) = (boat.id(), peer::Message::Asset(Box::new(boat.clone())));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        let other = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let (mut seal, mut open) = link::accept(&mut stream, [1; 32]).unwrap();
+            let mut asked = 0;
+            while let Ok(said) = open.receive(&mut stream) {
+                if matches!(peer::Message::decode(&said), Some(peer::Message::GetAsset(asked)) if asked == id) {
+                    asked += 1;
+                    seal.send(&mut stream, &answer.encode()).unwrap();
+                }
+            }
+            asked
+        });
+        let mut node = Node::connect(TcpStream::connect(at).unwrap(), [5; 64]).unwrap();
+        let mut ledger = Ledger::new(Viewer::new(&[3; 32], 1));
+        let coin = wallet::Owned {
+            pool: 0,
+            position: 1,
+            height: 1,
+            address: 0,
+            owner: [0; 64],
+            note: note::Note {
+                value: 0,
+                thing: note::Thing { amount: 1, asset: id },
+                rho: [1; 64],
+                memo: [0; note::MEMO],
+                lock: None,
+            },
+            r: [0; 64].into(),
+            cm2: [0; 64],
+            nullifier: [1; 64],
+            returned: false,
+        };
+        ledger.notes.push((coin, [[0; 64]; tree::DEPTH]));
+        learn(&[1; 64], &store, &mut ledger, None).unwrap();
+        assert!(ledger.forms.is_empty(), "not known, and nobody asked");
+        for _ in 0..2 {
+            learn(&[1; 64], &store, &mut ledger, Some(&mut node)).unwrap();
+            assert_eq!(ledger.forms, std::slice::from_ref(&boat));
+        }
+        let own = folder.join("own");
+        for _ in 0..2 {
+            know(&[1; 64], &own, vec![boat.clone()]).unwrap();
+            learn(&[1; 64], &own, &mut ledger, Some(&mut node)).unwrap();
+            assert_eq!(ledger.forms, std::slice::from_ref(&boat), "one the wallet took into the note itself");
+        }
+        drop(node);
+        assert_eq!(other.join().unwrap(), 1, "asked once in all");
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

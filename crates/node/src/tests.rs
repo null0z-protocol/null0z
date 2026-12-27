@@ -1369,6 +1369,72 @@ fn a_header_without_its_work_is_refused_in_its_turn_with_the_blocks_before_it_ta
     }
 }
 
+/// A phone's reading hashes the newest headers and a part of the rest, takes no block of a chain that lacks work among
+/// those, and hashes every header once it was shown one such.
+#[test]
+fn a_reading_that_spares_work_is_let_do_so_until_it_is_shown_a_header_without_it() {
+    const TOP: usize = 120;
+    let mark = std::env::temp_dir().join(format!("coin-node-{}-spares.unworked", std::process::id()));
+    let _ = std::fs::remove_file(&mark);
+    let _ = std::fs::remove_file(mark.with_extension("bare"));
+    let saved = Arc::new(Mutex::new(vec![]));
+    // Which heights' work was asked for, the headers `bare` says being without theirs, and how the reading ended.
+    let read = |at, blocks: &[Block], bare: &(dyn Fn(usize) -> bool + Sync)| {
+        let (mut wallet, asked) = (reader(at), Mutex::new(vec![]));
+        (wallet.sparing, wallet.checkers) = (Some(mark.clone()), 1);
+        let keeps = Arc::clone(&saved);
+        wallet.part = Some(Box::new(move |view: &[u8]| lock(&keeps).push(view.len())));
+        let mut ledger = wallet::Ledger::new(wallet::Viewer::new(&[9; 32], 1));
+        let work = |_: &[u8; 32], bytes: &[u8]| {
+            let height = blocks.iter().position(|block| chain::blob(&block.header) == bytes).unwrap();
+            lock(&asked).push(height);
+            if bare(height) { [0xff; 32] } else { [0; 32] }
+        };
+        let ended = wallet.follow(&mut ledger, now, work).map(drop).map_err(|e| e.kind());
+        let mut asked = asked.into_inner().unwrap();
+        asked.sort_unstable();
+        (ended, ledger.end.height, asked)
+    };
+    let blocks = timed(520, 1, |height| chain::GENESIS_TIME + height);
+    assert!(blocks[1..].iter().all(|block| block.header.difficulty > 0) && blocks[20].header.difficulty > 1);
+    let (_a, at) = node("spares", &blocks);
+    let (ended, height, asked) = read(at, &blocks, &|_| false);
+    assert_eq!((ended, height), (Ok(()), 520));
+    assert!(asked.ends_with(&(520 - TOP..520).collect::<Vec<_>>()), "the newest, all");
+    assert!((TOP + 40..TOP + 180).contains(&asked.len()), "one in four of the 400 under them: {}", asked.len());
+    assert!(!mark.exists());
+    // One among the newest: nothing is taken, and none of the rest is hashed for it.
+    let (ended, height, asked) = read(at, &blocks, &|height| height == 519);
+    assert_eq!((ended, height), (Err(ErrorKind::InvalidData), 0));
+    assert!(mark.exists() && asked.len() <= TOP);
+    // From then on every header, by whatever node. This chain's end is long ago, so the mark stays.
+    let (ended, _, asked) = read(at, &blocks, &|_| false);
+    assert!(ended.is_ok() && asked == (0..520).collect::<Vec<_>>() && mark.exists());
+    assert_eq!(std::mem::take(&mut *lock(&saved)).len(), 1, "a reading that hashes all is saved as it goes");
+    // Many under the newest, past the first part of a reading, one of which is drawn but for a chance of 1 in 10^11: what
+    // was read before it is not saved.
+    std::fs::remove_file(&mark).unwrap();
+    let (ended, height, _) = read(at, &blocks, &|height| (310..400).contains(&height));
+    assert!(ended == Err(ErrorKind::InvalidData) && height < 400 && mark.exists());
+    assert!(lock(&saved).is_empty());
+    // Where no mark could be written every header is hashed.
+    std::fs::remove_file(&mark).unwrap();
+    std::fs::create_dir(mark.with_extension("trial")).unwrap();
+    assert_eq!(read(at, &blocks, &|_| false).2.len(), 520);
+    std::fs::remove_dir(mark.with_extension("trial")).unwrap();
+    lock(&saved).clear();
+    // The header found so is hashed at once wherever it comes again, though it is not among the newest nor drawn.
+    std::fs::write(mark.with_extension("bare"), blocks[7].header.id()).unwrap();
+    let (ended, height, asked) = read(at, &blocks, &|height| height == 7);
+    assert!((ended, height) == (Err(ErrorKind::InvalidData), 0) && asked == [7]);
+    assert_eq!(std::fs::read(&mark).unwrap(), [blocks[7].header.id(); 2].concat());
+    // Level with a chain that ends now, the next reading spares again.
+    let recent = timed(200, 1, |height| now() - 200 + height);
+    let (_b, at) = node("spares-now", &recent);
+    let (ended, _, asked) = read(at, &recent, &|_| false);
+    assert!(ended.is_ok() && asked.len() == 200 && !mark.exists());
+}
+
 #[test]
 fn a_reading_that_is_stopped_goes_on_from_the_part_it_saved() {
     use wallet::{Ledger, PART, Viewer};

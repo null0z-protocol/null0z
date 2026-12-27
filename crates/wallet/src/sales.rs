@@ -83,6 +83,7 @@ pub fn buy(
     say(&format!("buys {} for {} NLZ", described(&offer.asset), coins(offer.price)));
     let (price, place) = (offer.price, offer.place);
     let part = Part { coins: notes, public: vec![], to: vec![], t_to: vec![], fee, amount: price };
+    super::know(&reader.key, store, vec![offer.asset.clone()])?;
     let bought = (Some(Swap::Buy { price, place }), None, None, None);
     let to = (place[0], [0; note::MEMO]);
     Ok(vec![paying((seed, reader, store), (ledger, node, saved), part, bought, to)?])

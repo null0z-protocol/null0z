@@ -218,7 +218,7 @@ use crate::multi::{marked, placed};
 use crate::rpc::lock as held;
 use crate::{
     ADDRESSES, END, Followed, HALT, NEXT, PAUSE, REACHED, Reader, SERVING, TOR, WAIT, again, chain, connect, kept,
-    moved, random, send, short, site, tag, waiting, written,
+    learn, local, moved, random, send, short, site, tag, waiting, written,
 };
 use coinbase::Bonds;
 use hash::Digest;
@@ -246,6 +246,10 @@ const RULES: [&str; 6] = ["rule-read", "rule-new", "rule-join", "rule-file", "ru
 
 /// How long the wallet stays unlocked with no request.
 const IDLE: Duration = Duration::from_secs(600);
+/// Of how many new blocks one, drawn by lot, is where the wallet asks what a note holds that it was paid by another.
+/// Asked as the block came, the question would tell the relay that answers in which block somebody was paid.
+/// Provisional.
+const ASKS: u64 = 20;
 /// How often it follows the node.
 const EVERY: Duration = Duration::from_secs(10);
 /// How long the view and link a following leaves pay in the open as they are: a block's time on the public test
@@ -345,7 +349,7 @@ pub fn serve(store: &Path, node: &str) -> io::Result<()> {
             std::thread::sleep(Duration::from_millis(50));
         }
         if let Err(e) = &answered {
-            eprintln!("{e}");
+            log("the requests ended", e);
         }
         std::process::exit(i32::from(answered.is_err()))
     })
@@ -717,7 +721,7 @@ impl Service<'_> {
     }
 
     /// Every file this program keeps for the wallet, the words last: what `aside` and `back` move.
-    fn files(&self) -> [PathBuf; 15] {
+    fn files(&self) -> [PathBuf; 18] {
         let store = self.store;
         [
             store.to_path_buf(),
@@ -730,6 +734,9 @@ impl Service<'_> {
             store.with_extension("kinds"),
             store.with_extension("forms"),
             store.with_extension("contracts"),
+            store.with_extension("unworked"),
+            store.with_extension("trial"),
+            store.with_extension("bare"),
             crate::beside(store),
             crate::rpc::beside(store, "firsts"),
             crate::rpc::beside(store, "firsts.new"),
@@ -1020,9 +1027,19 @@ impl Service<'_> {
             if !view.follows(&contracts) {
                 return None;
             }
+            let end = view.end.id;
             match kept(reader, self.store, at, Some(view)) {
                 Ok(Some(followed)) if !all => return Some(followed),
-                Ok(Some(followed)) if most.as_ref().is_none_or(|most| followed.0.end.total > most.0.end.total) => {
+                Ok(Some(mut followed)) if most.as_ref().is_none_or(|most| followed.0.end.total > most.0.end.total) => {
+                    if followed.0.end.id != end {
+                        let _write = held(&self.writing);
+                        let drawn = random::<8>().is_ok_and(|lot| u64::from_le_bytes(*lot).is_multiple_of(ASKS));
+                        let unseen = drawn && (!followed.1.path.is_empty() || local(at));
+                        let node = unseen.then_some(&mut followed.1);
+                        if let Err(e) = learn(&reader.key, self.store, &mut followed.0, node) {
+                            log("what a note holds is not known yet", &e);
+                        }
+                    }
                     most = Some(followed);
                 }
                 Ok(None) if all => return None,
@@ -1297,7 +1314,7 @@ impl Service<'_> {
                 random::<12>().map(|nonce| wallet::store(&reader.key, wallet::Kept::Shown, &view.encode(), *nonce));
             let at = self.store.with_extension("last");
             if let Err(e) = last.and_then(|last| crate::alone(self.store, || crate::replace(self.store, &at, &last))) {
-                eprintln!("{e}");
+                log("the last view is not written", &e);
             }
         }
         // The first following's link is listened on; each after it is left for a payment in the open.
@@ -1331,7 +1348,7 @@ impl Service<'_> {
         // here is no sign of the node.
         let nodes = held(&self.node).clone();
         if let Err(e) = again(&reader.key, self.store, view, (node, &nodes)) {
-            eprintln!("{e}");
+            log("a payment is not sent again", &e);
         }
     }
 
@@ -2446,6 +2463,12 @@ pub fn failed(e: &io::Error) -> Wrong {
 /// An error's code and why.
 pub fn wrong(code: &'static str, why: &str) -> Wrong {
     (code, why.into())
+}
+
+/// Says on standard error that `what` failed and the kind of `e`. Never its text: that may hold an amount or an address,
+/// and an app keeps these lines unsealed.
+fn log(what: &str, e: &io::Error) {
+    eprintln!("{what}: {}", e.kind());
 }
 
 /// Wipes every string of a request, where a passphrase or the words were.

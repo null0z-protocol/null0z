@@ -2042,6 +2042,14 @@ point). Provisional. What can be traced depends on where the fault was:
   the node itself and says so.
   After sending a transaction the wallet waits for the node's answer to one more question, so that the link is
   not closed under it.
+- A phone hashes a part of the headers (2026-12-26, provisional; `wallet::Node::sparing`): its processor takes some 50 ms
+  a hash, and hashes are most of what a reading costs it. It first has all the headers of an answer, up to 2,000, and
+  checks every other rule on each. Then it hashes the newest 120, before it takes any block, and one in four of the
+  rest, drawn by the operating system's randomness once the answer is there, so whoever gave it cannot know which. A
+  chain with `j` headers without work under the newest 120 passes with chance `(3/4)^j`: 1 in 315 for 20. One header
+  found without its work ends the reading, and a mark beside the store has every header hashed from then on, by
+  whatever node, until the chain is read to an hour ago or less; that header is hashed first wherever it comes again.
+  Nothing is saved on the way of a reading that spares work, only at its end. Every other wallet hashes every header.
 - A silent peer (built 2026-12-08, provisional): a node drops a peer it hears nothing from for 20 minutes, and
   every node sends each peer an empty message every 5 minutes.
 - The test network (built 2026-12-08): a build feature of the two programs, `test-network`, with blocks every 5

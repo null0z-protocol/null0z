@@ -9,10 +9,12 @@ use keys::TAddr;
 use link::{Open, Seal};
 use peer::{Message, Notice};
 use state::Block;
+use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::net::TcpStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tx::Tx;
@@ -115,6 +117,14 @@ pub struct Node<S> {
     pub part: Option<Keep>,
     /// How many threads hash the headers' work, [`checkers`] but in tests.
     pub checkers: usize,
+    /// Where a phone's wallet marks that it was shown a header without its work. With a place given and no mark there, a
+    /// reading hashes the last `TOP` headers of an answer and one in `PART_OF` of the rest, drawn once all are here;
+    /// with the mark, and with no place, every one. No part of a reading that spares is handed to `part`: a header drawn may
+    /// show later that the blocks before it are made up. The mark holds the IDs of the headers found so, and they are
+    /// hashed first wherever they come again, also once it is gone: were they refused unhashed, a hash this machine got
+    /// wrong once would keep it from the true chain for good. The mark goes once the chain is read to an hour ago or less: until
+    /// then whoever showed that chain could show it again for a new draw.
+    pub sparing: Option<PathBuf>,
     /// The work a view must pass to be handed to `part`: that of the view the store holds, or of a chain another
     /// node gave, so a node on a chain with less work leaves the store as it is.
     pub floor: u128,
@@ -126,6 +136,19 @@ pub struct Node<S> {
 pub fn checkers() -> usize {
     let half = std::thread::available_parallelism().map_or(1, usize::from) / 2;
     if cfg!(target_os = "android") { 1 } else { half.clamp(1, 4) }
+}
+
+/// The newest headers of an answer that are hashed whatever the draw: a chain made up from fewer blocks back costs its
+/// whole work. Provisional.
+const TOP: usize = 120;
+/// One header in so many of those under them is hashed. Provisional.
+const PART_OF: u8 = 4;
+
+/// Which of `count` headers a reading that spares work hashes.
+fn drawn(count: usize) -> io::Result<Vec<bool>> {
+    let mut lots = vec![0; count];
+    getrandom::fill(&mut lots).map_err(|_| ErrorKind::Other)?;
+    Ok((0..count).map(|at| at + TOP >= count || lots[at].is_multiple_of(PART_OF)).collect())
 }
 
 /// What takes the blocks of a reading in turn: a wallet's [`Ledger`], or a relay's check of another, which asks what a
@@ -326,6 +349,7 @@ impl<S: Read + Write> Node<S> {
             until: None,
             part: None,
             checkers: checkers(),
+            sparing: None,
             floor: 0,
         })
     }
@@ -388,7 +412,12 @@ impl<S: Read + Write> Node<S> {
             else {
                 return Err(ErrorKind::InvalidData.into());
             };
-            settled = self.worked(ledger, &headers, now(), &work)?.or(settled);
+            let now = now();
+            settled = self.worked(ledger, &headers, now, &work)?.or(settled);
+            let level = headers.last().is_some_and(|last| now.saturating_sub(last.time) <= 3_600);
+            if let Some(mark) = self.sparing.as_ref().filter(|mark| level && !peer::full(&headers) && mark.exists()) {
+                std::fs::rename(mark, mark.with_extension("bare"))?;
+            }
             if !peer::full(&headers) || self.until.is_some_and(|until| ledger.end().1 > until) {
                 return Ok(settled);
             }
@@ -470,7 +499,8 @@ impl<S: Read + Write> Node<S> {
 
     /// Takes the blocks of `headers` as [`Node::bodies`] does, their work hashed meanwhile on threads apart
     /// ([`Node::checkers`]): the hashes are most of what a reading costs a wallet, and need nothing of the blocks still to
-    /// come. The ledger still judges each header by its hash, in its turn.
+    /// come. The ledger still judges each header by its hash, in its turn; one spared ([`Node::sparing`]) counts as worked,
+    /// and no block is taken before the newest headers' work is seen.
     fn worked(
         &mut self,
         ledger: &mut impl Reads,
@@ -478,46 +508,98 @@ impl<S: Read + Write> Node<S> {
         now: u64,
         work: &(impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync),
     ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        let (queue, queued) = mpsc::channel();
-        // The headers still to hash, the chain they go on, and where each one's hash is told of, in their order; nothing
-        // once no more are to be hashed.
-        let next = Mutex::new(Some((headers.iter(), ledger.chain(), queue)));
-        let lock = || next.lock().unwrap_or_else(PoisonError::into_inner);
-        let take = || {
-            let mut next = lock();
-            let taken = next.as_mut().and_then(|(headers, chain, queue)| {
-                let (header, (made, hash)) = (headers.next()?, mpsc::channel());
-                let (key, blob) = (chain.as_ref().map_or([0; 32], chain::End::key), chain::blob(header));
-                // None after one the chain does not take, nor once the reading has ended.
-                let fits = chain.as_mut().is_none_or(|chain| chain.push(header, now));
-                (fits && queue.send((key, blob, hash)).is_ok()).then_some((key, blob, header.difficulty, made))
-            });
-            if taken.is_none() {
-                *next = None;
-            }
-            taken
+        // A mark that cannot be looked for counts as there. What becomes it is written before the draw, so that a full disk
+        // spares nothing.
+        let mark = self.sparing.clone().filter(|mark| mark.try_exists().is_ok_and(|there| !there));
+        let bare = mark.as_ref().map_or_default(|mark| std::fs::read(mark.with_extension("bare")).unwrap_or_default());
+        let written = |mark: &Path, id: &Digest| {
+            let trial = mark.with_extension("trial");
+            let mut file = std::fs::File::create(&trial)?;
+            file.write_all(&bare)?;
+            file.write_all(id)?;
+            file.sync_all().map(|()| trial)
         };
-        let hashing = || {
-            while let Some((key, blob, difficulty, made)) = take() {
-                let hash = work(&key, &blob);
-                if !chain::meets(&hash, difficulty) {
-                    *lock() = None;
+        let mark = mark.filter(|mark| written(mark, &[0; 64]).is_ok());
+        let sparing = mark.is_some();
+        let hashed = if sparing { drawn(headers.len())? } else { vec![true; headers.len()] };
+        let known = |of: &chain::Header| !bare.is_empty() && bare.as_chunks::<64>().0.contains(&of.id());
+        let known: Vec<bool> = headers.iter().map(known).collect();
+        let (mut chain, mut told, mut under, mut top) = (ledger.chain(), VecDeque::new(), vec![], vec![]);
+        for (at, header) in headers.iter().enumerate() {
+            let (key, blob) = (chain.as_ref().map_or([0; 32], chain::End::key), chain::blob(header));
+            // None after one the chain does not take. Where work is spared the newest are part of the proof of the rest,
+            // so then none at all.
+            if chain.as_mut().is_some_and(|chain| !chain.push(header, now)) {
+                if sparing {
+                    return Err(ErrorKind::InvalidData.into());
                 }
-                _ = made.send(hash);
+                break;
+            }
+            let (made, hash) = mpsc::channel();
+            let hashed = hashed[at] || known[at];
+            told.push_back((key, blob, hashed.then_some(hash)));
+            if hashed {
+                let first = sparing && (known[at] || at + TOP >= headers.len());
+                if first { &mut top } else { &mut under }.push((key, blob, header, made));
+            }
+        }
+        let threads = self.checkers.max(1);
+        let (bad, halt, mark) = (&AtomicBool::new(false), self.halt, Mutex::new(mark));
+        let worker = |of: &Mutex<std::vec::IntoIter<Job<'_>>>| {
+            let lock = || of.lock().unwrap_or_else(PoisonError::into_inner);
+            let next = || lock().next();
+            while let Some((key, blob, header, made)) = next() {
+                if bad.load(Relaxed) || halt.is_some_and(|halted| halted()) {
+                    // Those left are dropped, or the ledger would wait for their hashes for ever.
+                    lock().by_ref().for_each(drop);
+                    break;
+                }
+                let hash = work(&key, &blob);
+                if !chain::meets(&hash, header.difficulty) {
+                    // Before anything else is done, or a program ended here would draw again.
+                    let first = mark.lock().unwrap_or_else(PoisonError::into_inner).take();
+                    let kept = first.map(|mark| std::fs::rename(written(&mark, &header.id())?, mark));
+                    if let Some(Err(e)) = kept {
+                        eprintln!("a header without its work, and no mark of it can be kept: {e}");
+                    }
+                    bad.store(true, Relaxed);
+                }
+                // Not told once the reading has ended.
+                if made.send(hash).is_err() {
+                    break;
+                }
             }
         };
-        std::thread::scope(|scope| {
-            for _ in 0..self.checkers.max(1) {
-                scope.spawn(hashing);
+        if sparing {
+            let top = Mutex::new(top.into_iter());
+            std::thread::scope(|scope| (0..threads).for_each(|_| drop(scope.spawn(|| worker(&top)))));
+            self.going()?;
+            if bad.load(Relaxed) {
+                return Err(ErrorKind::InvalidData.into());
             }
+        }
+        let under = Mutex::new(under.into_iter());
+        let part = if sparing { self.part.take() } else { None };
+        let read = std::thread::scope(|scope| {
+            (0..threads).for_each(|_| drop(scope.spawn(|| worker(&under))));
             // Given for the very key and bytes they are of, and hashed here for any other. Dropped before the threads are
             // waited for, which ends them.
+            let told = RefCell::new(told);
             let work = move |key: &[u8; 32], bytes: &[u8]| {
-                let told = queued.recv().ok().filter(|(of, blob, _)| of == key && blob == bytes);
-                told.and_then(|(.., hash)| hash.recv().ok()).unwrap_or_else(|| work(key, bytes))
+                if sparing && bad.load(Relaxed) {
+                    return [0xff; 32];
+                }
+                let next = told.borrow_mut().pop_front().filter(|(of, blob, _)| of == key && blob == bytes);
+                match next {
+                    Some((.., None)) => [0; 32],
+                    Some((.., Some(hash))) => hash.recv().unwrap_or_else(|_| work(key, bytes)),
+                    None => work(key, bytes),
+                }
             };
             self.bodies(ledger, headers, now, Some(&work))
-        })
+        });
+        self.part = part.or(self.part.take());
+        read
     }
 
     /// Takes the blocks of `headers`, each matched to its header by ID: with `work`, its work is checked; without, it
@@ -1178,6 +1260,9 @@ pub fn arrives(stream: &TcpStream, within: Duration) -> io::Result<bool> {
         Err(e) => Err(e),
     }
 }
+
+/// A header to hash: RandomX's key, the bytes hashed, the header, and where the hash is told.
+type Job<'a> = ([u8; 32], [u8; chain::BLOB], &'a chain::Header, mpsc::Sender<[u8; 32]>);
 
 /// Where the answers to a question end: the relay that gave them, the path's last, and how many bytes they are, in parts
 /// of how many chunks.

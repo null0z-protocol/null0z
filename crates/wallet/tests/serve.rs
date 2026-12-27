@@ -24,9 +24,11 @@ fn serve_ends_within_three_seconds_of_its_input_closing_while_a_node_never_answe
     let mut input = serve.stdin.take().unwrap();
     input.write_all(b"{\"id\":1,\"call\":\"new\",\"passphrase\":\"one\"}\n").unwrap();
     // Its answer, then a second for the following to reach the node, which never answers it.
-    let mut answer = String::new();
-    BufReader::new(serve.stdout.take().unwrap()).read_line(&mut answer).unwrap();
+    // The following may tell its state first.
+    let mut lines = BufReader::new(serve.stdout.take().unwrap()).lines().map(Result::unwrap);
+    let answer = lines.find(|line| line.starts_with(r#"{"id":1,"#)).unwrap();
     assert!(answer.starts_with(r#"{"id":1,"ok""#), "{answer}");
+    drop(lines);
     std::thread::sleep(Duration::from_secs(1));
     let closed = Instant::now();
     drop(input);

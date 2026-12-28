@@ -2,38 +2,60 @@
 
 Null0z: a private, post-quantum payment and routing protocol.
 
-Payments are routed in layers through three paid relays. They are private by default, with a public balance
-beside them, mined by proof of work, and pay the relays. No elliptic curves. This repository holds the node, the
-miner, the command-line wallet and the protocol specification, written in Rust.
+Payments are routed in layers through three relays, which the chain pays from each block's reward. They are private by
+default, with a public balance beside them. No elliptic curves are used. This repository holds the node, the miner, the
+command-line wallet, the contracts' kit and the protocol specification, written in Rust. The desktop and Android apps
+are in [null0z-apps](https://github.com/null0z-protocol/null0z-apps).
 
-Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https://explorer.null0z.org). X: [@Null0z](https://x.com/Null0z). Discord: [discord.gg/T7kuRMAeT7](https://discord.gg/T7kuRMAeT7). Telegram: [t.me/null0z_protocol](https://t.me/null0z_protocol)
+Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https://explorer.null0z.org). X:
+[@Null0z](https://x.com/Null0z). Discord: [discord.gg/T7kuRMAeT7](https://discord.gg/T7kuRMAeT7). Telegram:
+[t.me/null0z_protocol](https://t.me/null0z_protocol)
 
 ## Design
 
-- **Signatures:** ML-DSA-87 (FIPS 204). Every address also commits to an SLH-DSA (FIPS 205) key, the fallback
-  if ML-DSA is broken.
+- **Signatures:** ML-DSA-87 (FIPS 204). Every address also commits to an SLH-DSA (FIPS 205) key, the fallback if ML-DSA
+  is broken.
 - **Encryption to a receiver:** ML-KEM-1024 (FIPS 203), then AES-256-GCM.
-- **Hashing:** SHAKE256 as TupleHash256 with a tag for each use. Every output carries a second commitment
-  under BLAKE2b-512, the fallback if SHAKE256 is broken.
-- **Shielded payments:** a payment publishes nullifiers, commitments, ciphertexts and one proof. The proof
-  shows that the notes spent exist and belong to the spender, that the amounts balance, and that the spender's
-  ML-DSA-87 signature over the transaction verifies. It is hash-based: forging one takes about 2^256 hash queries
-  classically and about 2^129 quantum queries. For two notes in and two out it is about 645 kB, takes 8 to 9 s to make on
-  a 16-thread desktop processor and 0.3 s to verify.
-- **Transparent pool:** optional public addresses and coins, with shielding and unshielding between the pools.
-- **Proof of work:** RandomX with settings of its own, 300-second blocks, ASERT difficulty from the first block.
-- **Supply:** Bitcoin's issuance schedule at 300-second blocks, 20,835,912.5 NLZ, followed by a tail of
-  0.3 NLZ a block. No coins exist before the first mined block. For blocks 1 to 419,999, 6.9% of the subsidy
-  is paid to a treasury address and 6.9% to the relays' pool, then 10% to the pool.
-- **Block size:** 20 MB without proofs and 40 MB of proofs, which hold 62 shielded payments. Public payments have
-  4 MB of the 20, room for 537.
-- **Wallet:** a 24-word backup, memos, savings that a second wallet can recover after a lock, and disclosure
-  of single payments to a third party.
-- **Network:** links between nodes are encrypted with ML-KEM-1024 and AES-256-GCM. A wallet sends each payment
-  through three relays, registered on the chain by a bond, in a wrapped packet, and, when its node is on
-  another machine, reads the chain through them, so the node that serves it does not learn which wallet it is. A private payment waits a random time
-  at each relay; a public one then spreads by Dandelion++.
-  Nodes and wallets can connect through a SOCKS5 proxy such as Tor's.
+- **Hashing:** SHAKE256 as TupleHash256 with a tag for each use. Every output carries a second commitment under
+  BLAKE2b-512, the fallback if SHAKE256 is broken.
+- **Shielded payments:** a payment publishes nullifiers, commitments, ciphertexts and one proof. The proof shows that
+  the notes spent exist and belong to the spender, that the amounts balance, and that the spender's ML-DSA-87 signature
+  over the transaction verifies. It is hash-based: forging one takes about 2^256 hash queries classically and about
+  2^129 quantum queries. For two notes in and two out it is about 645 kB, takes 5.3 to 5.5 s and 0.75 GB of memory to
+  make on a 16-thread desktop processor, and 0.3 s to verify.
+- **Transparent pool:** optional public addresses and coins, with shielding and unshielding between the pools, and
+  addresses that any k of n keys sign for.
+- **Tokens and NFTs:** issued on the chain, held in the open or, unless marked public only, in a private note, and
+  given, offered and sold from the wallet.
+- **Contracts:** in the open, short programs that allow or refuse a transaction, and WebAssembly programs with a store
+  of their own. In private, a rule of up to 4,096 steps that owns notes: only those who hold the contract see its rule
+  and its state, or that it was called. What a note of it holds is seen by them and by the person that note goes back
+  to.
+- **Swaps:** a note locked to a secret, for atomic swaps with Bitcoin, Litecoin and EVM chains, and for escrow.
+- **Consensus:** miners make the blocks, and relays bonded on the chain vote them final. A final block is never left,
+  whatever work another chain has. Votes begin at a height a release sets: block 60 in the 5-second build, none set on
+  the other two.
+- **Mining:** a fair start. There is no premine: block 0 pays nothing, and every coin is issued by a block. Miners earn
+  their share by work on ordinary processors, under RandomX with settings of its own. A miner has 86.2% of a block's new
+  coins up to block 419,999, 90% after it and half of the tail. Blocks are 300 seconds apart, with ASERT difficulty from
+  the first.
+- **Treasury:** 6.9% of the new coins of blocks 1 to 419,999, about four years: 724,498 NLZ in all, 3.5% of the coins
+  issued before the tail. Half of each block's share is held for a year. From block 420,000 it takes nothing.
+- **Supply:** Bitcoin's issuance schedule at 300-second blocks, 20,835,912.5 NLZ, followed by a tail of 0.3 NLZ a block.
+  The relays' pool takes 6.9% of each block's new coins up to block 419,999, then 10%, and half of the tail.
+- **Block size:** 20 MB without proofs and 40 MB of proofs, about 62 private payments of two notes. Public payments have
+  up to 12 MB of the 20, about 1,611 of one coin each. Nodes relay from a fee of 0.00001 NLZ, more for larger
+  transactions.
+- **Wallet:** a 24-word backup, memos, savings that a second wallet can recover after a lock, disclosure of single
+  payments to a third party, and signing in to a site with an address of its own for each.
+- **Network:** every link is encrypted with ML-KEM-1024 and AES-256-GCM. A wallet sends a payment in a wrapped packet
+  through three relays registered on the chain by a bond, unless told to hand it straight to a node (`--direct`). With a
+  node on another machine it also reads the chain through them, after its first run and while they answer, so the node
+  does not see the wallet's network address. A payment with a private part waits a random time at each relay. A public
+  one does not. The last relay tells either kind to all its peers. A payment handed straight to a node spreads by
+  Dandelion++.
+- **Relays** check each other, drawn by lot, and are paid by the checks they pass and the reports they make.
+- **Proxies:** nodes and wallets can connect through a SOCKS5 proxy such as Tor's.
 
 The full design is in [docs/spec.md](docs/spec.md).
 
@@ -41,31 +63,28 @@ The full design is in [docs/spec.md](docs/spec.md).
 
 A public test network runs; its coins have no value.
 
-What runs: the node, the miner, the wallet, shielded and transparent payments, the relays and their pay,
-the desktop app for Windows, and two test builds (5-second blocks for local testing; 60-second blocks for the public test
-network). Planned work is on the [roadmap](https://null0z.org/technology#roadmap).
+It runs protocol 20, with 60-second blocks. Signed releases have the desktop app for Windows, the command-line programs
+for Windows and Linux, and the wallet for Android. Planned work is on the
+[roadmap](https://null0z.org/technology#roadmap).
 
 The public test network's first nodes, each also a relay on the same port, are
 `5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`,
 `77.216.251.212:18445=1f054ba6578664a6ce990f6e838b4fa08568ead6eefc97f11ed18c2242070029` and
-`68.164.5.219:18445=9488cda017da1892e635a222aae5f7530e86e25dd82743f212171dcac37b4c79`
-(address, then the node's name).
+`68.164.5.219:18445=9488cda017da1892e635a222aae5f7530e86e25dd82743f212171dcac37b4c79` (address, then the node's name).
 [docs/running.md](docs/running.md) says how to join it. A server joins as node and relay with one script,
-[null0z.org/setup-server.sh](https://null0z.org/setup-server.sh) (steps: [Run a server](https://null0z.org/docs#server)). Signed programs are on
-[Downloads](https://null0z.org/downloads).
+[null0z.org/setup-server.sh](https://null0z.org/setup-server.sh) (steps: [Run a
+server](https://null0z.org/docs#server)). Signed programs are on [Downloads](https://null0z.org/downloads).
 
 ## Building
 
 Requirements:
 
 - Rust, at the version pinned in `rust-toolchain.toml`
-- a C++ compiler and CMake, which build RandomX
-- an x86-64 processor with AVX2, PCLMULQDQ and AES (2013 or later)
+- a C++ compiler (MinGW-w64 on Windows) and CMake, which build RandomX
+- an x86-64 processor with AVX2, PCLMULQDQ and AES
 
-The programs are built and run on Windows (`x86_64-pc-windows-gnu`) and on Linux (Ubuntu 24.04, x86-64). Each
-push is built on Linux, where a node then mines and a wallet reads its chain
-(`.github/workflows/linux.yml`); the server setup script is run on a fresh Ubuntu machine on request
-(`.github/workflows/server.yml`).
+The programs build on Windows (`x86_64-pc-windows-gnu`) and on Linux (Ubuntu 24.04). Each push to `main` is built on
+both, and on Linux it is tested, a node mines and a wallet reads its chain (`.github/workflows`).
 
 ```
 git clone https://github.com/null0z-protocol/null0z
@@ -73,12 +92,12 @@ cd null0z
 cargo build --release --features test-network -p node -p wallet --target-dir target/test-network
 ```
 
-This gives `node` and `wallet` in `target/test-network/release`. Replace `test-network` with
-`public-test-network` for the 60-second build, or leave the feature out for the standard parameters. The three
-builds use different consensus parameters and cannot share a chain.
+This gives `node` and `wallet` in `target/test-network/release`. Replace `test-network` with `public-test-network` for
+the 60-second build, or leave the feature out for the standard parameters. The three builds use different consensus
+parameters and cannot share a chain.
 
-On Windows, `tools\start.cmd` builds the test programs each time it runs (cargo redoes only what changed), makes a wallet and starts a node that mines to
-it.
+On Windows, once that build has fetched the crates, `tools\start.cmd` builds the test programs and opens a wallet, from
+which a node can be started, mining or not.
 
 ## Running
 
@@ -89,8 +108,8 @@ node chain 127.0.0.1:18444 --mine my.addr
 wallet balance my.store 127.0.0.1:18444 < my.words
 ```
 
-`my.words` holds the 24 words that control the wallet. [docs/running.md](docs/running.md) describes every
-option of the node and every wallet command.
+`my.words` holds the 24 words that control the wallet. [docs/running.md](docs/running.md) describes every option of the
+node and every wallet command.
 
 ## Tests
 
@@ -102,7 +121,16 @@ cargo deny check
 cargo vet
 ```
 
-Each primitive is tested against official vectors. The proof tests take several seconds each.
+The contracts' kit is a workspace of its own, built for the chain's machine:
+
+```
+cd kit
+rustup target add wasm32-unknown-unknown
+cargo test -p tests
+```
+
+The hashes and key generation are tested against NIST and RFC vectors, RandomX against its reference interpreter.
+[CONTRIBUTING.md](CONTRIBUTING.md) says what a pull request needs.
 
 ## Repository layout
 
@@ -110,25 +138,34 @@ Each primitive is tested against official vectors. The proof tests take several 
 |---|---|
 | `crates/hash`, `keys`, `note`, `tree` | Hashing, keys and addresses, notes and commitments, the commitment tree |
 | `crates/tx`, `spend`, `proof` | Transactions, the statement a payment proves, and its proof |
-| `crates/money`, `coinbase`, `chain`, `state`, `forks`, `store` | Issuance, mining rewards, headers and difficulty, block rules, chain selection, storage |
-| `crates/mempool`, `link`, `peer`, `route`, `randomx` | Waiting transactions, the encrypted link, messages between nodes, wrapped packets, proof of work |
+| `crates/contract`, `machine`, `calls`, `rule`, `nft` | Contracts that allow or refuse, the machine full contracts run on and what their calls do, private contracts, the form of an NFT |
+| `crates/money`, `coinbase`, `chain`, `state`, `forks`, `store` | Issuance, mining rewards and relays' pay, headers and difficulty, block rules, chain selection, storage |
+| `crates/finality` | Blocks made final by relays' votes: on from block 60 in the 5-second build, off in the other two |
+| `crates/mempool`, `link`, `peer`, `route`, `randomx` | Waiting transactions, the encrypted link, messages between nodes, wrapped packets, RandomX |
+| `crates/rpc`, `login` | JSON-RPC in Bitcoin Core's form, and signing in to a site |
 | `crates/node`, `wallet`, `start`, `explorer` | The programs |
-| `vendor/plonky3` | The fork of Plonky3 that the proof is built on |
+| `kit` | What full contracts are written with, and four of them: a token, a pool, a market and a draw |
+| `vendor` | The fork of Plonky3 that the proof is built on, and RandomX with the chain's settings |
 | `docs` | The specification, measurements and how to run the programs |
-| `release` | The public test network's release for Windows: `Console.cmd` (wallet, node and miner), `Node.cmd`, `Miner.cmd`, `Wallet.cmd`, the first peers, the release key, a note, and `make.cmd`, which builds and packs it |
-| `tools` | For developers: `start.cmd` and `start-public.cmd` (one click: build and run on the 5-second or the public test network), `fuzz` (fuzzing targets, `cargo fuzz`), `supply-chain` (dependency audits, `cargo vet`) |
-| `.cargo`, `.github`, `.rustfmt.toml`, `.clippy.toml`, `.deny.toml` | Build settings, the Linux build and tests, code layout, lints, the dependency policy (`cargo deny`) |
+| `release` | The public test network's release for Windows: `Console.cmd` (wallet, node and miner), `Node.cmd`, `Miner.cmd`, `Wallet.cmd`, the first peers, the current chain, the release key, the apps' commit, a note, and `make.cmd`, which builds and packs it |
+| `tools` | For developers: `start.cmd` and `start-public.cmd` (one click: build and run on the 5-second or the public test network), `fuzz` (fuzzing targets, `cargo fuzz`), `supply-chain` (dependency audits, `cargo vet`), `linux-release.sh` (the Linux release), and the scripts that keep a machine on the released version |
+| `.cargo`, `.github`, `.rustfmt.toml`, `.clippy.toml`, `.deny.toml` | Build settings, the builds and tests, code layout, lints, the dependency policy (`cargo deny`) |
 | `Cargo.toml`, `Cargo.lock`, `rust-toolchain.toml` | The workspace, its exact dependencies, the compiler version |
 
 ## Documentation
 
 - [docs/spec.md](docs/spec.md): the protocol specification
 - [docs/running.md](docs/running.md): running a node, mining and the wallet
-- [docs/benchmarks.md](docs/benchmarks.md): measured sizes and times
+- [docs/benchmarks.md](docs/benchmarks.md): measurements of earlier proof systems
 - [docs/block.md](docs/block.md): what a block holds, its limits and the order it is checked in
 - [docs/difficulty.md](docs/difficulty.md): difficulty when a large miner comes and goes
+- [docs/network.md](docs/network.md): relays, packets, checks and pay
+- [docs/contracts.md](docs/contracts.md): contracts that allow or refuse a transaction, and those ready to use
+- [docs/full-contracts.md](docs/full-contracts.md): contracts with a store of their own
 - [docs/nfts.md](docs/nfts.md): making NFTs that every wallet shows
-- [docs/limits.md](docs/limits.md): what a user has to trust, what is still classical, what is not finished
+- [docs/exchanges.md](docs/exchanges.md): deposits and withdrawals for an exchange
+- [docs/randomx.md](docs/randomx.md): RandomX's settings
+- [docs/limits.md](docs/limits.md): what a user has to trust, and what is still classical
 - [docs/zero-knowledge-binary.md](docs/zero-knowledge-binary.md): how the proof hides the spender's secrets
 - [null0z.org/technology](https://null0z.org/technology): an overview of the protocol
 

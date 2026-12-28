@@ -4,11 +4,15 @@
 //! whether it is the right one.
 
 mod card;
+mod draw;
 mod picture;
+mod table;
 
-pub use card::{CARD, Card, LAYERS, PICTURES, line};
+pub use card::{CARD, Card, Drawing, LAYERS, PICTURES, TABLES, TOLD, line};
+pub use draw::{Canvas, DRAWN, Pixels, draw};
 use hash::{Digest, Tag, hash};
 pub use picture::{Picture, SIDE, picture};
+pub use table::{Place, TABLE, Table};
 
 /// Most bytes of a file.
 pub const FILE: usize = 1 << 20;

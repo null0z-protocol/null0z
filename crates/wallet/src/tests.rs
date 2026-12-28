@@ -19,6 +19,8 @@ use std::io::Error;
 use std::net::TcpStream;
 use std::sync::Arc;
 
+mod deed;
+
 #[test]
 fn a_second_asking_shares_no_link_with_the_first_and_gives_no_relay_both_ends() {
     let notice = |i: u8| Notice {
@@ -466,6 +468,47 @@ fn a_node_named_must_show_it_is_that_node() {
 }
 
 #[test]
+fn a_newer_protocol_counts_from_two_bonded_relays_or_one_named_at_the_start() {
+    let relays = [91, 92].map(|seed| keys::Identity::new([seed; 32]));
+    let [one, two] = [0, 1].map(|at: usize| keys::node_name(relays[at].key()));
+    let (both, first, other) = ([(one, 10), (two, 10)], [(one, 10)], [([93; 32], 10)]);
+    // `relay` says on a link that it runs `more` protocols past this wallet's; the wallet asked for `asked`.
+    let says = |relay: usize, asked: [u8; 32], more: u32| {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let at = listener.local_addr().unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut stream = listener.accept().unwrap().0;
+                let (mut seal, _open) = link::accept(&mut stream, std::array::from_fn(|_| 3)).unwrap();
+                let signature = relays[relay].sign(seal.name(), [4; 32]);
+                let am = Message::Am(Box::new(*relays[relay].key()), Box::new(signature), peer::PROTOCOL + more);
+                seal.send(&mut stream, &am.encode()).unwrap();
+            });
+            let wallet = Node::connect(TcpStream::connect(at).unwrap(), [5; 64]).unwrap();
+            assert_eq!(wallet.pinned(&asked).is_ok(), asked == [one, two][relay]);
+        });
+    };
+    assert!(!outdated(&both, &[one]), "no relay was asked yet");
+    says(0, two, 1);
+    assert!(!outdated(&both, &[one, two]), "posing as another proves nothing");
+    says(0, one, 1);
+    says(0, one, u32::MAX - peer::PROTOCOL);
+    assert!(
+        !outdated(&both, &[]) && !outdated(&both, &[two]),
+        "one relay's word, however often and high, is not enough"
+    );
+    assert!(outdated(&both, &[one]) && outdated(&first, &[one]), "but a node named at the start is");
+    assert!(!outdated(&other, &[one]), "with a bond alone");
+    says(1, two, 1);
+    assert!(outdated(&both, &[]), "two relays are enough");
+    assert!(!outdated(&first, &[]), "both with a bond");
+    says(1, two, 0);
+    assert!(!outdated(&both, &[]) && outdated(&both, &[one]), "one says the wallet's own again");
+    says(0, one, 0);
+    assert!(!outdated(&both, &[one, two]), "and the other");
+}
+
+#[test]
 fn a_node_that_gives_block_0_for_every_height_is_left_at_the_second() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let at = listener.local_addr().unwrap();
@@ -509,6 +552,7 @@ fn change_is_known_by_its_rho_and_left_out_of_a_report() {
         public: false,
         open: false,
         ended: false,
+        deed: None,
     };
     ledger.paid.push(paid);
     assert_eq!(found.iter().map(|coin| ledger.change(coin)).collect::<Vec<_>>(), [true, false]);
@@ -1111,6 +1155,7 @@ fn a_ledger_follows_rewards_as_they_mature_and_a_payment_from_one_wallet_to_anot
         public: false,
         open: false,
         ended: false,
+        deed: None,
     };
     let open = Paid { nullifier: [6; 64], open: true, ..paid.clone() };
     ours.paid = vec![paid.clone(), Paid { nullifier: [5; 64], public: true, ..paid.clone() }, open.clone()];

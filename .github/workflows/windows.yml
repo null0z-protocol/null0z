@@ -62,6 +62,7 @@ jobs:
         run: |
           cargo fetch --locked || exit /b 1
           cargo fetch --locked --manifest-path ..\null0z-apps\Cargo.toml || exit /b 1
+          cargo fetch --locked --manifest-path ..\null0z-apps\picture\Cargo.toml || exit /b 1
           call release\make.cmd C:\coin\target\release-win || exit /b 1
       - name: The hashes
         shell: pwsh

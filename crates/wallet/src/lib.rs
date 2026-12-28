@@ -9,6 +9,7 @@
 pub mod arriving;
 mod backup;
 pub mod calling;
+pub mod deed;
 mod disclosure;
 pub mod escrow;
 mod fees;
@@ -36,7 +37,7 @@ pub use ledger::{AHEAD, BONDS, CHANGE, Kept, Ledger, Move, SITES, Sites, forms, 
 pub use node::unix;
 pub use node::{
     ASKED, Checkpoint, Keep, Level, Node, Reads, SPOILT, UNDER, arrives, birthday, birthday_file, born_now, checkers,
-    checkpoint, clock, hand,
+    checkpoint, clock, hand, outdated,
 };
 pub use public::{Came, Public, carry, give, held, pay, transparent};
 pub use relays::{
@@ -408,6 +409,8 @@ pub struct Paid {
     /// Whether a block gave a coin of one paid in the open to another transaction, as its cancel: it can be mined no
     /// longer. One not mined only because its block is on another chain is not ended.
     pub ended: bool,
+    /// What it did beside paying, if anything.
+    pub deed: Option<deed::Deed>,
 }
 
 /// A transaction the wallet sent that can still be mined, and what it spends: none of that pays for another before
@@ -486,16 +489,17 @@ impl Paid {
     /// A payment sent at `at` with `amount` and `fee`, not mined yet: neither a shielding nor paid in the open.
     #[must_use]
     pub fn sent(nullifier: Digest, owner: Digest, (amount, fee, at): (u64, u64, u64), memo: [u8; MEMO]) -> Paid {
-        Paid { nullifier, owner, amount, fee, at, mined: None, memo, public: false, open: false, ended: false }
+        let (public, open, ended) = (false, false, false);
+        Paid { nullifier, owner, amount, fee, at, mined: None, memo, public, open, ended, deed: None }
     }
 
-    /// A payment as [`Ledger::encode`] wrote it, before its kind (`public`, `open`) is read from its own chunk.
+    /// A payment as [`Ledger::encode`] wrote it, before its kind (`public`, `open`) and its deed are read from their own chunk.
     fn decode(b: &[u8; PAID]) -> Option<Paid> {
         let b = &mut &b[..];
         let (nullifier, owner) = (*take(b)?, *take(b)?);
         let [amount, fee, at, mined] = take::<32>(b)?.as_chunks().0.first_chunk()?.map(u64::from_le_bytes);
-        let (mined, memo) = ((mined != u64::MAX).then_some(mined), *take(b)?);
-        Some(Paid { nullifier, owner, amount, fee, at, mined, memo, public: false, open: false, ended: false })
+        let mined = (mined != u64::MAX).then_some(mined);
+        Some(Paid { mined, ..Paid::sent(nullifier, owner, (amount, fee, at), *take(b)?) })
     }
 }
 

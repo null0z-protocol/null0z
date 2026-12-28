@@ -10,7 +10,7 @@ use crate::told::{self, Told};
 use crate::trade::{self, Lock};
 use crate::{
     AGAIN, COIN, Checkpoint, Coin, MOVE, Owned, PAID, PUBLIC, Paid, Public, RECEIVED, RETURN, Received, SETTLED, Saved,
-    Sent, Viewer, fee_at, mined, transparent,
+    Sent, Viewer, deed, fee_at, mined, transparent,
 };
 use aes_gcm::Aes256Gcm;
 use aes_gcm::aead::{Aead, KeyInit, Nonce, Payload};
@@ -166,11 +166,10 @@ pub(crate) fn moves(b: &[u8]) -> Option<(Vec<Move>, bool)> {
 }
 
 /// The notes received and spent as [`Ledger::encode`] wrote them, after marking each of `paid` public as `kinds`
-/// says: `None` if either is torn.
+/// says, and with its deed, which a store from before deeds were kept has none of: `None` if either is torn.
 pub(crate) fn received(paid: &mut [Paid], kinds: &[u8], b: &[u8]) -> Option<Vec<Received>> {
-    if kinds.len() != paid.len() {
-        return None;
-    }
+    let (kinds, deeds) = kinds.split_at_checked(paid.len())?;
+    deed::read(paid, deeds)?;
     for (paid, kind) in paid.iter_mut().zip(kinds) {
         (paid.public, paid.open, paid.ended) = (*kind == 1, kind & 2 > 0, *kind == 6);
     }
@@ -644,7 +643,8 @@ impl Ledger {
         put(&moves.collect::<Vec<_>>());
         // 1 a shielding, 2 paid in the open, 6 that and ended.
         let kind = |paid: &Paid| u8::from(paid.public) | (u8::from(paid.open) << 1) | (u8::from(paid.ended) << 2);
-        put(&self.paid.iter().map(kind).collect::<Vec<_>>());
+        let kinds = self.paid.iter().map(kind).chain(deed::kept(&self.paid));
+        put(&Zeroizing::new(kinds.collect::<Vec<_>>()));
         let received = self.received.iter().flat_map(|r| {
             let numbers = [r.position, r.height, r.value].map(u64::to_le_bytes);
             [numbers.as_flattened(), &[u8::from(r.mined)], &r.memo].concat()

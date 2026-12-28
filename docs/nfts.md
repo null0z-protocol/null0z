@@ -65,7 +65,7 @@ def name(file):
 
 ## The card
 
-A JSON file of at most 524,288 bytes, with the fields NFTs have on other chains:
+A JSON file of at most 65,536 bytes, with the fields NFTs have on other chains:
 
 | Field | What |
 |---|---|
@@ -73,7 +73,7 @@ A JSON file of at most 524,288 bytes, with the fields NFTs have on other chains:
 | `image` | The name of its picture's file, in hex |
 | `description`, `collection` | Text. May be left out |
 | `attributes` | A list of `{"trait_type": "Sail", "value": "red"}`; a value is text, a number, `true` or `false`. May be left out |
-| `layers` | Pictures drawn over one another. May be left out |
+| `drawing` | Pictures laid over one another, chosen by the NFT's data. May be left out |
 
 Fields not named here are passed over. A card in which one of them is there twice is none, since two programs might read
 it differently. Lists and objects lie in one another at most eight deep below the card itself.
@@ -81,39 +81,106 @@ it differently. Lists and objects lie in one another at most eight deep below th
 A wallet shows a name or a collection in one line of 64 characters at most, and takes out of any text the characters that
 are not seen or turn the words around them.
 
-A picture is a PNG, a JPEG or a WebP, told by its first bytes, at most 2,048 pixels wide and 2,048 high. All pictures of a card
-have one width and height. An SVG or a page is not shown, because it can run code. Of a picture that moves, the first
-frame is shown.
+A picture is a PNG, a JPEG or a WebP, told by its first bytes, at most 2,048 pixels wide and 2,048 high. An SVG or a page is
+not shown, because it can run code. Of a picture that moves, the first frame is shown.
 
-**Layers.** Each layer lists places in the NFT's data and, for the values the bytes there may have, a picture:
+## The drawing
+
+With a `drawing`, one card serves many NFTs, and an NFT whose data a contract changes shows what it is now. What many cards
+use stands in **tables**, files of their own, so each part of a collection is described once and a collection grows without
+changing a file that is there.
 
 ```json
 {
   "name": "Boat",
   "image": "<name of a picture of any boat>",
-  "layers": [
-    { "bytes": [74], "images": { "00": "<name of a red hull>", "01": "<name of a blue hull>" } },
-    { "bytes": [75], "images": { "00": "<name of a white sail>", "01": "<name of a striped sail>" } }
-  ]
+  "drawing": {
+    "size": [440, 380],
+    "tables": ["<name of a table>"],
+    "layers": [
+      { "of": "hull", "bytes": [74] },
+      { "of": "sail", "bytes": [75, 76], "moves": [74] }
+    ],
+    "pictures": { "hull": { "00": "<name of a red hull>", "01": "<name of a blue hull>" } },
+    "places": { "hull": { "00": [100000, 0, 0, 100000, 0, 9000], "01": [100000, 0, 0, 100000, 0, 9000] } }
+  }
 }
 ```
 
-A card has at most 16 layers, and the pictures drawn for one NFT take at most 8,388,608 bytes together. A wallet draws the
-layers in the list's order, the first at the bottom. The key is the bytes at those
-places in hex, two digits a byte. A layer that has no picture for the values is left out, and `image` is shown where no
-layer has one. So one card serves a whole collection, and an NFT whose data a contract changes shows what it is now.
+| Field | What |
+|---|---|
+| `size` | The drawing's width and height in pixels, 1 to 1,024 each |
+| `tables` | The names of at most 8 tables, which have at most 1,048,576 bytes together, and one named twice counts twice. May be left out |
+| `layers` | 1 to 16 layers, the lowest first |
+| `pictures`, `places`, `moves` | As in a table, for what this card alone needs. May be left out |
+
+**A table** is a JSON file of at most 262,144 bytes with one or more of three fields. Each has, by the name of a layer and then
+by the values of the bytes, in hex with two lower-case digits a byte:
+
+| Field | What |
+|---|---|
+| `pictures` | The name of a picture |
+| `places` | Where it lies: `[a, b, c, d, x, y]` |
+| `moves` | By how much it is moved from there: `[x, y]` |
+
+```json
+{
+  "pictures": { "sail": { "0c01": "<name of a striped sail>" } },
+  "places": { "sail": { "0c01": [50000, 0, 0, 50000, 12000, 2500] } },
+  "moves": { "sail": { "01": [-300, 0] } }
+}
+```
+
+**A layer** has a name, `of`, the places in the NFT's data of the `bytes` it is chosen by, and of those it is moved by, `moves`,
+which may be left out: at most 8 together. Its picture and its place are what the card has under its name for the values of
+those bytes, or else the first table that has it, each looked up by itself. A layer without a picture or without a place is
+left out. A move that is not there is none.
+
+`image` is shown where no layer is left, and where a table or one of the pictures cannot be had or a picture is moved out of
+bounds: never a part of a drawing. The pictures drawn for one NFT take at most 8,388,608 bytes together, and one that two
+layers have counts once. `image` counts among them where it is shown in place of a drawing, and is left out if it no longer
+fits. So a wallet asks for at most 26 files for one NFT: a card, 8 tables, 16 pictures and `image`.
+
+**Numbers** are whole and written in the one way JSON has for them, with no fraction, exponent or zero in front. `a` to `d` count
+100,000ths and lie within 1,600,000 of 0; `x` and `y` count hundredths of a pixel and lie within 1,638,400 of 0, also after
+a move. `a d - b c` is at least 39,062,500 away from 0. A name or a value that is there twice makes the file none.
+
+### How it is drawn
+
+The point (u, v) of a picture lies at ((a u + c v) / 100,000 + x / 100, (b u + d v) / 100,000 + y / 100) of the drawing, both
+counted from the upper left corner. All is reckoned in whole numbers, so that every wallet draws the same: below, `/` rounds
+down, and `near(n, m)` is `(n + m / 2) / m`.
+
+A drawing begins with four zeros for each pixel. For each picture, the lowest first, and each pixel (X, Y) of the drawing:
+
+1. Take its middle: `p = 100 X + 50 - x` and `q = 100 Y + 50 - y`.
+2. With `s` the sign of `a d - b c` and `D` its size, it is at `U = (d p - c q) s 256000 / D - 128` and
+   `V = (a q - b p) s 256000 / D - 128` in the picture, in 256ths of a pixel.
+3. It lies between four pixels of the picture: column `U / 256` and the next, row `V / 256` and the next. With `f` the rest of
+   `U` by 256, the first column weighs `256 - f` and the next `f`; the rows likewise by `V`. A pixel beside the picture counts
+   as clear. For a pixel of red, green, blue and solidity `r`, `g`, `h`, `o`, add `w o r`, `w o g`, `w o h` and `w o 255` to
+   four sums, `w` being the product of its column's and its row's weight.
+4. Each sum `n` becomes `near(65535 n, 4261478400)`, and the pixel of the drawing, `t`, becomes
+   `n + near((65535 - n4) t, 65535)` in each of its four, `n4` being the last of the four.
+
+A picture drawn at its own size on whole pixels stays as it is. One drawn at less than half its size loses thin lines, so it
+is best made about as large as it is drawn.
+
+At the end a pixel's solidity is `near(255 t4, 65535)` and each colour `near(255 t, t4)`, or 0 where `t4` is 0.
 
 ## Making one
 
 ```text
 wallet nft-file boats boat.png
+wallet nft-file boats table.json
 wallet nft-file boats card.json
 wallet nft-make <store> <node> boats <card's name> 412 https://files.example/boats/
 ```
 
-`nft-file` puts files into a folder under their names and prints the names. The pictures go in first, since the card is
-written with their names; a card whose pictures are not all there is refused. It stops at the first file it refuses, and those
-before that one are in the folder. The folder is then served at the address as it is.
+`nft-file` puts files into a folder under their names and prints the names. The pictures go in first, then the tables
+and then the card, since each is written with the names of those before; one whose files are not all there is refused.
+It stops at the first file it refuses, and those before that one are in the folder. The folder is then served at the
+address as it is.
 
 A photograph's file often says where, when and with what it was taken, and an editor's who made it. `nft-file` refuses a
 picture that holds more than the picture and names what it found, since anyone can read a file and a name stays in an NFT for good.

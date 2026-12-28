@@ -366,6 +366,11 @@ impl<S: Read + Write> Node<S> {
                 if keys::node_verify(&key, self.seal.name(), &signature) && keys::node_name(&key) == *name =>
             {
                 self.speaks(protocol);
+                let mut newer = NEWER.lock().unwrap_or_else(PoisonError::into_inner);
+                newer.retain(|known| known != name);
+                if protocol > peer::PROTOCOL {
+                    newer.push(*name);
+                }
                 Ok(self)
             }
             _ => Err(io::Error::new(ErrorKind::PermissionDenied, "the node is not the one named")),
@@ -1183,6 +1188,21 @@ impl<S: Read + Write> Node<S> {
             self.seal.steps();
         }
     }
+}
+
+/// The nodes that proved their names on a link of this program ([`Node::pinned`]) and by their last word run a newer
+/// protocol than it.
+static NEWER: Mutex<Vec<[u8; 32]>> = Mutex::new(vec![]);
+
+/// Whether this wallet is out of date: of `bonded`, the relays registered and the coins each counts
+/// ([`Ledger::bonded_now`]), one of the nodes `named` when the wallet was started, or any two, proved their names on
+/// links of this program and run a newer protocol. One other relay's word is not taken: a relay may claim any
+/// protocol, and a bond is open to anybody.
+#[must_use]
+pub fn outdated(bonded: &[([u8; 32], u64)], named: &[[u8; 32]]) -> bool {
+    let newer = NEWER.lock().unwrap_or_else(PoisonError::into_inner);
+    let says: Vec<_> = bonded.iter().map(|(name, _)| name).filter(|name| newer.contains(name)).collect();
+    says.len() > 1 || says.iter().any(|name| named.contains(name))
 }
 
 /// How long a question waits for its answer while the node says other things, each of which starts the stream's own

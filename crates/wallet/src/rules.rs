@@ -17,6 +17,7 @@ use std::cmp::Reverse;
 use std::io::{self, Error, ErrorKind, Write};
 use std::path::Path;
 use tx::Asset;
+use wallet::deed::Deed;
 use wallet::ruled::{self, Calling, Contracted, Goes, call, listed, secret};
 use wallet::{Coin, Kept, Ledger, Passing, Spent, coins};
 use zeroize::Zeroizing;
@@ -130,7 +131,8 @@ pub fn made(
         _ => (own.owner, 0, [0; MEMO]),
     };
     say(&format!("paying {} and a fee of {}; proving", coins(value), coins(calling.fee)));
-    let paid = Paid::sent(tx.nullifiers[0], owner, (value, calling.fee, height), memo);
+    let deed = Some(Deed::called(&ledger, &calling));
+    let paid = Paid { deed, ..Paid::sent(tx.nullifiers[0], owner, (value, calling.fee, height), memo) };
     let lot = random()?;
     let tx = proven(&mut node, &lot, tx, 0, &witness)?;
     let nonce = stamp(&tx);

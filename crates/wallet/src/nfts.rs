@@ -6,8 +6,8 @@ use super::{random, short};
 use hash::Digest;
 use keys::Seed;
 use login::hex;
-use nft::{Card, FILE, Form, PICTURES, Picture};
-use std::collections::{BTreeMap, BTreeSet};
+use nft::{Card, FILE, Form, PICTURES, Picture, TOLD, Table};
+use std::collections::BTreeMap;
 use std::io::{self, Error, Read};
 use std::path::Path;
 use tx::{Asset, TOutput, Tx};
@@ -18,8 +18,8 @@ use wallet::{Ledger, Paid, Public, coins, t_text};
 /// tells them from another's with the same card.
 const MAKER: u32 = 0;
 
-/// `nft-file <folder> <file>...` puts each file, a picture or a card, into the folder under its name and says it. A card
-/// goes in after the pictures it names, so a folder never has one without them. A picture that holds more than is seen is
+/// `nft-file <folder> <file>...` puts each file, a picture, a table or a card, into the folder under its name and says it. A
+/// table goes in after its pictures and a card after its tables, so a folder never has one without what it names. A picture that holds more than is seen is
 /// refused: a camera's notes say where and when it was taken, and a file is there for good.
 pub fn put(folder: &str, files: &[&str]) -> io::Result<()> {
     let folder = Path::new(folder);
@@ -30,10 +30,15 @@ pub fn put(folder: &str, files: &[&str]) -> io::Result<()> {
         let is = if let Some(picture) = nft::picture(&bytes) {
             bare(file, picture)?.kind
         } else {
-            let none = "neither a picture (PNG, JPEG, WebP; 2,048 pixels wide and high at most) nor a card with a name and an image";
-            let card = Card::read(&bytes).ok_or_else(|| Error::other(format!("{file}: {none}")))?;
-            pictured(folder, &card)?;
-            "card"
+            let none = "neither a picture (PNG, JPEG, WebP; 2,048 pixels wide and high at most), nor a table, nor a card with a name and an image";
+            if let Some(card) = Card::read(&bytes) {
+                drawn(folder, &card)?;
+                "card"
+            } else {
+                let table = Table::read(&bytes).ok_or_else(|| Error::other(format!("{file}: {none}")))?;
+                table.pictures().try_for_each(|name| pictured(folder, name).map(drop))?;
+                "table"
+            }
         };
         std::fs::write(folder.join(hex(&name)), &bytes)?;
         println!("{} {is} {file}", hex(&name));
@@ -56,10 +61,11 @@ pub fn made(rest: &[&str], seed: &Seed, ledger: &Ledger) -> io::Result<(Tx, u64,
     let name = login::bytes(card).and_then(|name| name.try_into().ok());
     let name: Digest = name.ok_or_else(|| Error::other("a card's name is 128 hex digits, as nft-file says it"))?;
     let card = Card::read(&kept(Path::new(folder), &name)?).ok_or_else(|| Error::other("that file is no card"))?;
-    pictured(Path::new(folder), &card)?;
+    let tables = drawn(Path::new(folder), &card)?;
     let form = Form { kind: 0, number: super::number(number)?, card: name, from: from.into() };
     let data =
         form.data(&[]).ok_or_else(|| Error::other("the address is https://, a site and a path that ends with /"))?;
+    fits(Path::new(folder), &card, &data, &tables)?;
     let home = *ledger.t_addrs.first().ok_or(io::ErrorKind::InvalidData)?;
     let thing = Asset::Object { issuer: home, marks: 0, data };
     let deposit = thing.deposit();
@@ -95,27 +101,37 @@ pub fn anew(tx: &Tx, ledger: &Ledger, sent: &[Vec<u8>]) -> io::Result<()> {
     Ok(())
 }
 
-/// Whether every picture `card` may show is in `folder`, all of one width and height, and none of its NFTs draws more than a
-/// wallet fetches.
-fn pictured(folder: &Path, card: &Card) -> io::Result<()> {
-    let (mut long, mut sizes) = (BTreeMap::new(), BTreeSet::new());
-    for name in card.pictures() {
-        let file = kept(folder, &name)?;
-        let picture = nft::picture(&file).ok_or_else(|| Error::other(format!("{} is no picture", hex(&name))))?;
-        let picture = bare(&hex(&name), picture)?;
-        sizes.insert((picture.width, picture.height));
-        long.insert(name, file.len());
+/// The tables of `card`, if they and every picture it may show are in `folder`.
+fn drawn(folder: &Path, card: &Card) -> io::Result<Vec<Table>> {
+    pictured(folder, &card.image)?;
+    let Some(drawing) = &card.drawing else { return Ok(vec![]) };
+    drawing.pictures().try_for_each(|name| pictured(folder, name).map(drop))?;
+    let (mut long, mut tables) = (0, vec![]);
+    for name in &drawing.tables {
+        let file = kept(folder, name)?;
+        let table = Table::read(&file).ok_or_else(|| Error::other(format!("{} is no table", hex(name))))?;
+        table.pictures().try_for_each(|name| pictured(folder, name).map(drop))?;
+        long += file.len();
+        tables.push(table);
     }
-    if sizes.len() > 1 {
-        return Err(Error::other(format!(
-            "the pictures of a card have one width and height, and these have {sizes:?}"
-        )));
-    }
-    let draws = card.draws(|name| long[name]);
-    let much = || {
-        Error::other(format!("one NFT of the card draws {draws} bytes of pictures, and at most {PICTURES} are shown"))
-    };
+    let much = || Error::other(format!("the card's tables have {long} bytes, and at most {TOLD} are read"));
+    (long <= TOLD).then_some(tables).ok_or_else(much)
+}
+
+/// Whether the pictures drawn for an NFT that says `data` are no more than a wallet fetches.
+fn fits(folder: &Path, card: &Card, data: &[u8], tables: &[Table]) -> io::Result<()> {
+    let shows = card.drawing.as_ref().and_then(|drawing| drawing.shows(data, tables)).unwrap_or_default();
+    let long: BTreeMap<_, _> =
+        shows.iter().map(|(name, _)| Ok((name, kept(folder, name)?.len()))).collect::<io::Result<_>>()?;
+    let draws: usize = long.values().sum();
+    let much = || Error::other(format!("the NFT draws {draws} bytes of pictures, and at most {PICTURES} are shown"));
     (draws <= PICTURES).then_some(()).ok_or_else(much)
+}
+
+/// The picture named `name` in `folder`.
+fn pictured(folder: &Path, name: &Digest) -> io::Result<Picture> {
+    let picture = nft::picture(&kept(folder, name)?);
+    bare(&hex(name), picture.ok_or_else(|| Error::other(format!("{} is no picture", hex(name))))?)
 }
 
 /// `picture`, the file `named`, if nothing lies in it that no one sees.
@@ -255,19 +271,46 @@ mod tests {
         };
         let why = said(puts("home.png", &png(9, *b"eXIf", 7)));
         assert!(why.contains("home.png") && why.contains("eXIf"), "{why}");
-        let [one, other] = [9, 8].map(|side| puts("boat.png", &png(side, *b"IDAT", 7)).unwrap());
-        let large = puts("large.png", &png(9, *b"IDAT", FILE - 100)).unwrap();
-        let card = |image: &str, layers: usize| {
-            let layer = format!(r#"{{"bytes":[0],"images":{{"80":"{large}"}}}}"#);
-            format!(r#"{{"name":"Boat","image":"{image}","layers":[{}]}}"#, vec![layer; layers].join(","))
+        let boat = puts("boat.png", &png(9, *b"IDAT", 7)).unwrap();
+        let sails: Vec<_> =
+            (0..9).map(|n| puts("sail.png", &png(8 - n / 8, *b"IDAT", FILE - 100 - usize::from(n))).unwrap()).collect();
+        // A table of one sail for each layer, and a card that draws so many of them.
+        let list = |what: &str| {
+            (0..9).map(|n| format!(r#""{n}":{{"80":{what}}}"#).replace('?', &sails[n])).collect::<Vec<_>>().join(",")
         };
-        assert!(said(puts("card.json", card(&other, 1).as_bytes())).contains("one width and height"));
-        assert!(said(puts("card.json", card(&one, 9).as_bytes())).contains("draws"));
-        puts("card.json", card(&one, 8).as_bytes()).unwrap();
+        let table =
+            format!(r#"{{"pictures":{{{}}},"places":{{{}}}}}"#, list(r#""?""#), list("[100000,0,0,100000,0,0]"));
+        let card = |image: &str, table: &str, layers: usize| {
+            let layers: Vec<_> = (0..layers).map(|n| format!(r#"{{"of":"{n}","bytes":[0]}}"#)).collect();
+            let layers = layers.join(",");
+            format!(
+                r#"{{"name":"Boat","image":"{image}","drawing":{{"size":[9,9],"tables":["{table}"],"layers":[{layers}]}}}}"#
+            )
+        };
+        let named = hex(&nft::name(table.as_bytes()).unwrap());
+        assert!(
+            said(puts("card.json", card(&boat, &named, 1).as_bytes())).contains(&named),
+            "the card before its table"
+        );
+        std::fs::rename(dir.join(&sails[8]), dir.join("away")).unwrap();
+        assert!(said(puts("table.json", table.as_bytes())).contains(&sails[8]), "the table before a picture");
+        std::fs::rename(dir.join("away"), dir.join(&sails[8])).unwrap();
+        puts("table.json", table.as_bytes()).unwrap();
+        for (layers, why) in [(8, ""), (9, "draws")] {
+            let card = card(&boat, &named, layers);
+            puts("card.json", card.as_bytes()).unwrap();
+            let card = Card::read(card.as_bytes()).unwrap();
+            let said = said(fits(&dir, &card, &[128], &drawn(&dir, &card).unwrap()));
+            assert!(said.contains(why) && said.is_empty() == why.is_empty(), "{layers} sails: {said}");
+        }
+        assert!(said(puts("card.json", card(&boat, &boat, 1).as_bytes())).contains("is no table"));
         let hidden = png(9, *b"tEXt", 7);
         let name = hex(&nft::name(&hidden).unwrap());
         std::fs::write(dir.join(&name), &hidden).unwrap();
-        assert!(said(puts("card.json", card(&name, 0).as_bytes())).contains("tEXt"), "put there by another program");
+        assert!(
+            said(puts("card.json", card(&name, &named, 1).as_bytes())).contains("tEXt"),
+            "put there by another program"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

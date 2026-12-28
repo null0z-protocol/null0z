@@ -85,6 +85,11 @@
 //!   A call to a full contract, `with`, is of kind `call`, the first line of its transaction, and what came of it is in the
 //!   lines after it: `did` is `called`, and `refused` once a block has it and the contract said no. That one took its `fee`
 //!   alone: what else left the balance lies on the first thing it gave, which is back in this wallet.
+//!   What a payment from the notes did beside paying has one line in its place, with `"private":true` and the same fields,
+//!   `amount` and `got` then of the private balance: of kind `item` what was `bought`, `given`, `offered` or taken `back` from
+//!   its sale, and of kind `rule` a private contract `paid_in` or `called` by this wallet, or what was paid in `taken_back`.
+//!   `to` is there where it paid another, as for `sent`, and what it is as in `items` where the wallet knows it: a contract
+//!   may hold coins alone. A payment sent before the wallet kept this has the line it had.
 //! - `cancel {"passphrase","payment"[,"direct"]}` → `{"txid"}`: cancels the payment in the open whose `id` in
 //!   `activity` is `payment`, as `wallet cancel` does. It is `waiting` until the cancel is mined, and `mined` after all if it was first.
 //! - `addresses` → `{"private":[{"whole","short"}],"public":[{"whole","short"}],"given"}`: `given` the index of the
@@ -196,7 +201,10 @@
 //!   (`end`: catching up, the node's last block once it gave its last headers, else `null`), once each
 //!   time it changes (a node tells a wallet nothing of its peers), and `{"event":"locked"}`. `behind`: the node's
 //!   chain ends below where this wallet last read, as a node still catching up does; the store's view is kept and
-//!   the node asked again. `{"event":"arriving","arriving":[...]}`, the list `balance` gives, each time it changes.
+//!   the node asked again. `{"event":"update","needed"}`, once each time it changes: whether relays with a bond run a
+//!   newer protocol than this wallet, which then needs an update: one that serve was started with by its name, or any
+//!   two.
+//!   `{"event":"arriving","arriving":[...]}`, the list `balance` gives, each time it changes.
 //! - `balance`'s `arriving`: public payments no block holds yet that a relay signed, each `{"txid","amount","sent",
 //!   "signed","relays","confirmed"}`: to the wallet, or `sent` by it, and then its line in `activity` has the last three
 //!   too; one to the wallet itself is `sent` alone. `signed` of the `relays` registered signed it, and it is `confirmed` once they hold more
@@ -235,6 +243,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
 use wallet::arriving::{Arriving, Words};
 use wallet::calling::{Calling, Ready, within};
+use wallet::deed::{Act, Deed};
 use wallet::offer::Lot;
 use wallet::ruled::Contracted;
 use wallet::told::Told;
@@ -1204,9 +1213,13 @@ impl Service<'_> {
     fn watch(&self) {
         // What was followed last is kept as a weak pointer, and a following under way stops at its next block
         // when the wallet locks (`shut`), so a lock wipes the keys at once.
-        let (mut last, mut seen) = (None::<Instant>, Weak::<Reader>::new());
+        let (mut last, mut seen, mut old) = (None::<Instant>, Weak::<Reader>::new(), false);
         while !self.done.load(Ordering::Relaxed) {
             std::thread::sleep(TICK);
+            if self.outdated() != old {
+                old = !old;
+                tell(&format!(r#"{{"event":"update","needed":{old}}}"#));
+            }
             let odds = u64::try_from(COVER.as_millis() / TICK.as_millis()).unwrap_or(u64::MAX);
             if random::<8>().is_ok_and(|lot| u64::from_le_bytes(*lot).is_multiple_of(odds)) {
                 self.cover();
@@ -1235,6 +1248,18 @@ impl Service<'_> {
             let proxy = TOR.get().map(String::as_str);
             wallet::cover(notices, &relays, &kept, &since, height, &*random().ok()?, proxy).ok()
         });
+    }
+
+    /// Whether bonded relays run a newer protocol (`wallet::outdated`), by the chain as last followed, or as the
+    /// store has it: a wallet whose chain went on under newer rules follows it no more.
+    fn outdated(&self) -> bool {
+        let named = node_names(self.started);
+        if let Some((relays, ..)) = &*held(&self.relays) {
+            return wallet::outdated(&relays.counts(), &named);
+        }
+        let open = held(&self.open);
+        let view = open.as_ref().and_then(|open| open.view.as_ref().or(open.early.as_ref()));
+        view.is_some_and(|view| wallet::outdated(&view.bonded_now(), &named))
     }
 
     /// Follows the node, sends again what is sent and not mined, and keeps the chain if the wallet is still the
@@ -1472,11 +1497,16 @@ fn listed(arriving: &[Arriving]) -> String {
 }
 
 /// What the wallet sent from its notes and is not yet mined, with the fees: what public coins paid, a shielding or a
-/// note to another, spends none of them.
+/// note to another, spends none of them. What comes to it with the same payment pays the fee first.
 fn pending_out(view: &Ledger, reader: &Reader) -> u64 {
     let home = home(reader);
-    let out = view.paid.iter().filter(|paid| view.waits(paid));
-    out.filter(|paid| Some(paid.owner) != home && !paid.open && !paid.public).map(|paid| paid.amount + paid.fee).sum()
+    let out = view.paid.iter().filter(|paid| view.waits(paid) && !paid.open && !paid.public);
+    let out = out.map(|paid| match paid.deed {
+        Some(deed) => (deed.amount + paid.fee).saturating_sub(deed.got),
+        None if Some(paid.owner) == home => 0,
+        None => paid.amount + paid.fee,
+    });
+    out.sum()
 }
 
 /// The owner tag of address 0, which a shielding pays.
@@ -1485,7 +1515,8 @@ fn home(reader: &Reader) -> Option<Digest> {
 }
 
 /// The wallet's history, newest first, from `from` and `count` long. A payment from the notes to `home`, address 0,
-/// is a move between the wallet's own pools (or a saving): one `moved` line, the note it made left out.
+/// is a move between the wallet's own pools (or a saving): one `moved` line, the note it made left out. One that did
+/// something else ([`Deed`]) has the line of that.
 fn activity(
     view: &Ledger,
     home: Option<Digest>,
@@ -1505,7 +1536,7 @@ fn activity(
         let (position, height, value, memo) = (coin.position, coin.height, coin.note.value, coin.note.memo);
         Received { position, height, value, mined: wallet::mined(coin), memo }
     });
-    let moved = |paid: &&wallet::Paid| !paid.public && Some(paid.owner) == home;
+    let moved = |paid: &&wallet::Paid| !paid.public && Some(paid.owner) == home && paid.deed.is_none();
     let made: Vec<_> = view.paid.iter().filter(moved).filter_map(|paid| Some((paid.mined?, paid.amount))).collect();
     for got in kept.chain(view.received.iter().copied()).filter(|got| !made.contains(&(got.height, got.value))) {
         let (kind, id) = if got.mined {
@@ -1560,6 +1591,11 @@ fn activity(
             items.extend(happened(&things, &rest).map(|item| (at, item)));
             continue;
         }
+        if let Some(deed) = &paid.deed {
+            let to = if Some(paid.owner) == home || deed.act == Act::Bought { String::new() } else { to };
+            items.push((at, done(view, paid, deed, &format!(r#""height":{mined},"state":"{state}"{to}"#))));
+            continue;
+        }
         let (id, amount, fee, memo) = (rpc::hex(&paid.nullifier), paid.amount, paid.fee, quote(&written(&paid.memo)));
         let item = format!(
             r#""kind":"{kind}","id":"{id}","amount":{amount},"fee":{fee},"height":{mined},"memo":{memo},"state":"{state}"{to}{by}{cancel}"#
@@ -1577,6 +1613,19 @@ fn activity(
         items.into_iter().skip(usize::try_from(from).unwrap_or(usize::MAX)).take(usize::try_from(count).unwrap_or(0));
     let page: Vec<String> = page.map(|(_, item)| format!("{{{item}}}")).collect();
     Zeroizing::new(format!(r#"{{"items":[{}]}}"#, page.join(",")))
+}
+
+/// The line of `activity` for `paid`, whose `deed` it tells, `rest` being what every line has.
+fn done(view: &Ledger, paid: &Paid, deed: &Deed, rest: &str) -> String {
+    let Deed { act, price, amount, got, .. } = deed;
+    let kind = if act.ruled() { "rule" } else { "item" };
+    let (id, fee, memo) = (rpc::hex(&paid.nullifier), paid.fee, quote(&written(&paid.memo)));
+    let of = note::Thing { asset: deed.asset, amount: deed.much };
+    let what = crate::rules::beside(view, &of).map_or_else(String::new, |asset| format!(",{}", thing(&asset)));
+    format!(
+        r#""kind":"{kind}","did":"{}","private":true,"id":"{id}","amount":{amount},"got":{got},"fee":{fee},"price":{price},"memo":{memo},{rest},"with":null{what}"#,
+        act.word()
+    )
 }
 
 /// The lines of `activity` for the coins that came to a public address, each with its height: not what the wallet's own
@@ -1640,6 +1689,11 @@ fn first(started: &str, at: &str) -> Option<String> {
     };
     let rest = started.split(',').filter(|node| !named(node)).map(str::trim);
     Some(std::iter::once(at.as_str()).chain(rest).collect::<Vec<_>>().join(","))
+}
+
+/// The names in `nodes`, each `<address>` or `<address>=<name>`.
+fn node_names(nodes: &str) -> Vec<[u8; 32]> {
+    nodes.split(',').filter_map(|node| crate::release::name(node.split_once('=')?.1.trim())).collect()
 }
 
 /// Where nodes on the internet see this computer, with `port`, and whether a connection each made to it there was taken:
@@ -4184,6 +4238,56 @@ mod tests {
         assert_eq!(*fee(&view, &reader(), &both).unwrap(), format!(r#"{{"fee":{priced},"payments":1}}"#));
     }
 
+    /// What a payment from the notes did beside paying has one line, with what it took from the private balance or
+    /// brought it, and is out until it is mined.
+    #[test]
+    fn what_a_private_payment_did_is_listed_in_its_place() {
+        let seed = [5; 32];
+        let reader = Reader::new(&seed, &std::env::temp_dir().join(format!("coin-serve-deed-{}", std::process::id())));
+        let mut view = Ledger::new(Viewer::new(&seed, ADDRESSES));
+        view.end.height = 100;
+        let oars =
+            tx::Token { issuer: [7; keys::T_ADDR], name: *b"oar\0\0\0\0\0\0\0\0\0\0\0\0\0", marks: 0, places: 1 };
+        view.forms = vec![tx::Asset::Token(oars, 1)];
+        let (home, oar) = (keys::address(&seed, 0).owner, view.forms[0].id());
+        let done = |n: u8, owner, (act, much, price, amount, got)| {
+            let deed = Deed { act, asset: if much > 0 { oar } else { [0; 64] }, much, price, amount, got };
+            Paid { deed: Some(deed), ..Paid::sent([n; 64], owner, (9, 7, n.into()), [0; note::MEMO]) }
+        };
+        view.paid = vec![
+            done(90, [3; 64], (Act::Bought, 25, 500, 480, 0)),
+            done(91, [3; 64], (Act::Given, 25, 0, 10, 0)),
+            done(92, home, (Act::PaidIn, 0, 0, 1_000, 0)),
+            done(93, home, (Act::TakenBack, 0, 0, 0, 600)),
+        ];
+        let sent = |paid: &Paid| {
+            let (key, at, spends) = (paid.nullifier, paid.at, vec![paid.nullifier]);
+            Sent { key, at, pool: Some(0), ends: None, aged: None, id: None, spends }
+        };
+        view.sent = view.paid.iter().map(sent).collect();
+        let balance = rpc::parse(&balance(&view, &reader, false, false, &[])).unwrap();
+        assert_eq!(balance.get("pending_out").number(), Some(487 + 17 + 1_007), "what comes back pays its own fee");
+        let listed = rpc::parse(&activity(&view, Some(home), (0, 10), &[], &[])).unwrap();
+        let Json::List(items) = listed.get("items") else { panic!("a list") };
+        let told = |item: &Json| {
+            let text = |key: &str| item.get(key).text().unwrap_or("-").to_owned();
+            assert_eq!((item.get("private"), text("state").as_str()), (&Json::Bool(true), "waiting"));
+            let units = ["amount", "got", "fee", "price"].map(|key| item.get(key).number().unwrap());
+            let what = item.get("token").get("amount").text().unwrap_or("-").to_owned();
+            (text("kind") + " " + &text("did"), units, what, item.get("to").text().is_some())
+        };
+        let is = |words: &str, units, what: &str, to| (words.to_owned(), units, what.to_owned(), to);
+        assert_eq!(
+            items.iter().map(told).collect::<Vec<_>>(),
+            [
+                is("rule taken_back", [0, 600, 7, 0], "-", false),
+                is("rule paid_in", [1_000, 0, 7, 0], "-", false),
+                is("item given", [10, 0, 7, 0], "2.5", true),
+                is("item bought", [480, 0, 7, 500], "2.5", false),
+            ]
+        );
+    }
+
     #[test]
     fn the_balance_and_the_history_as_the_app_shows_them() {
         let seed = [5; 32];
@@ -4192,17 +4296,10 @@ mod tests {
         view.t_addrs = reader.t_addrs[..ADDRESSES as usize].to_vec();
         view.end.height = 100;
         let own = keys::address(&seed, 0).owner;
-        let paid = |owner, amount, at, mined| Paid {
-            nullifier: [u8::try_from(at).unwrap(); 64],
-            owner,
-            amount,
-            fee: 7,
-            at,
-            mined,
-            memo: [0; note::MEMO],
-            public: owner == own,
-            open: false,
-            ended: false,
+        let paid = |owner, amount, at: u64, mined| {
+            let nullifier = [u8::try_from(at).unwrap(); 64];
+            let public = owner == own;
+            Paid { mined, public, ..Paid::sent(nullifier, owner, (amount, 7, at), [0; note::MEMO]) }
         };
         let elsewhere = crate::listed(&[9; keys::T_ADDR]);
         view.paid = vec![

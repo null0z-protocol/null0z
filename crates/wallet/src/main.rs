@@ -104,6 +104,7 @@ use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tx::TOutput;
+use wallet::deed::Deed;
 use wallet::{AGAIN, Disclosure, Ledger, Node, Paid, Payment, Sites, Viewer, coins};
 use zeroize::Zeroizing;
 
@@ -972,11 +973,12 @@ fn paying(
     let (height, t_in) = (ledger.end.height, wallet::total(&public).ok_or(ErrorKind::InvalidData)?);
     let pay = Payment { coins: &coins, public: &public, to: &to, t_to, fee, swap, save, bond, passing };
     let anchor = ledger.anchor_of(coins.first().map_or(ledger.newest(), |(coin, _)| coin.pool));
+    let deed = Deed::of(ledger, &pay);
     let (tx, witness) = wallet::spend(seed, pay, anchor, height, *random()?)
         .ok_or_else(|| Error::other("the coins do not make this payment"))?;
     say(&format!("paying {} and a fee of {}; proving", wallet::coins(amount), wallet::coins(fee)));
-    let paid = Paid { public: !public.is_empty(), ..Paid::sent(tx.nullifiers[0], owner, (amount, fee, height), memo) };
-    let paid = listing(paid, &to);
+    let paid = Paid::sent(tx.nullifiers[0], owner, (amount, fee, height), memo);
+    let paid = listing(Paid { public: !public.is_empty(), deed, ..paid }, &to);
     let lot = random()?;
     let tx = proven(node, &lot, tx, t_in, &witness)?;
     let nonce = stamp(&tx);

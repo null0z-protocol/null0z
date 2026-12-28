@@ -12,8 +12,8 @@ in this download cannot vouch for its own download: check with a wallet you alre
 source or from an earlier release you checked. Releases up to 26 are checked with a wallet of release 25 or
 before, release 27 and later with one of release 26 or later:
 
-    <trusted wallet> release-check null0z.exe node.exe wallet.exe start.exe Console.cmd Wallet.cmd Miner.cmd Node.cmd
-        README.txt peers BUILDINFO.txt
+    <trusted wallet> release-check null0z.exe null0z-picture.exe node.exe wallet.exe start.exe Console.cmd Wallet.cmd
+        Miner.cmd Node.cmd README.txt peers BUILDINFO.txt
 
 It names each file the key signed, with the release's number, and stops at the first it did not: do not run
 that one, nor anything in the folder.
@@ -21,6 +21,8 @@ that one, nor anything in the folder.
 BUILDINFO.txt says what built the programs: the commit, the compilers and the SHA-256 of each. The same commit
 built with release\make.cmd, the same Rust and the same MinGW gives the same bytes, so a program can be checked
 against its source as well as against the key.
+
+The app starts null0z-picture.exe by itself to open the pictures of NFTs.
 
 To run, double-click one of:
 

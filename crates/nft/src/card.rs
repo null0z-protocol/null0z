@@ -1,16 +1,24 @@
 //! The card of an NFT: a JSON file with the fields NFTs have on other chains, whose `image` is the name of a picture's file.
-//! `layers` is this form's own: pictures chosen by the bytes of the data, drawn over one another. So one card shows every
-//! thing of a collection, and one that a contract changes shows what it is now with nobody at hand to write another.
+//! `drawing` is this form's own: pictures chosen by the bytes of the data and laid over one another, each in a place of its
+//! own. What it chooses from may stand in tables that many cards name (`Table`), so a part used by a whole collection is one
+//! file, and what a collection grows by leaves every file before it as it is.
 
+use crate::draw::DRAWN;
+use crate::table::{Place, Table, number, whole};
 use hash::Digest;
 use rpc::Json;
-use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 
 /// Most bytes of a card.
-pub const CARD: usize = 1 << 19;
-/// Most layers of a card.
+pub const CARD: usize = 1 << 16;
+/// Most layers of a card, each of one picture.
 pub const LAYERS: usize = 16;
+/// Most tables a card names.
+pub const TABLES: usize = 8;
+/// Most bytes of the tables of a card, together.
+pub const TOLD: usize = 1 << 20;
+/// Most bytes of the data a layer is chosen and moved by.
+const BYTES: usize = 8;
 /// Most bytes of the pictures drawn for one NFT, together.
 pub const PICTURES: usize = 1 << 23;
 /// Most characters of a name.
@@ -35,18 +43,34 @@ pub struct Card {
     pub description: String,
     /// What it has, each with what it is: `trait_type` and `value` elsewhere.
     pub attributes: Vec<(String, String)>,
-    /// The name of its picture where no layer has one.
+    /// The name of its picture where nothing is drawn.
     pub image: Digest,
-    layers: Vec<Layer>,
+    /// How a picture of it is drawn, if it is.
+    pub drawing: Option<Drawing>,
 }
 
-/// One of the pictures drawn over one another.
+/// Pictures laid over one another.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Drawing {
+    /// Its width and height in pixels.
+    pub size: (u32, u32),
+    /// The names of its tables, in the order they are looked into.
+    pub tables: Vec<Digest>,
+    /// The layers, the lowest first.
+    layers: Vec<Layer>,
+    /// What the card says itself, looked into before the tables.
+    own: Table,
+}
+
+/// One of them.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Layer {
-    /// Places in the data.
+    /// What the tables call it.
+    of: String,
+    /// Where in the data the bytes are that its picture and its place are chosen by.
     bytes: Vec<usize>,
-    /// The name of the picture for what the bytes there are.
-    images: BTreeMap<Vec<u8>, Digest>,
+    /// And those it is moved by, if it is.
+    moves: Vec<usize>,
 }
 
 impl Card {
@@ -70,61 +94,77 @@ impl Card {
             description: shown(words("description")?),
             attributes: attributes.iter().filter_map(attribute).collect(),
             image: named(once(&card, "image")?)?,
-            layers: list(once(&card, "layers")?)
-                .filter(|layers| layers.len() <= LAYERS)?
+            drawing: match once(&card, "drawing")? {
+                Json::Null => None,
+                drawing => Some(Drawing::read(drawing)?),
+            },
+        })
+    }
+}
+
+impl Drawing {
+    fn read(json: &Json) -> Option<Self> {
+        let side = |side| u32::try_from(side).ok().filter(|side| (1..=DRAWN).contains(side));
+        let [width, height] = whole(once(json, "size")?)?;
+        Some(Self {
+            size: (side(width)?, side(height)?),
+            tables: list(once(json, "tables")?)
+                .filter(|tables| tables.len() <= TABLES)?
+                .iter()
+                .map(named)
+                .collect::<Option<_>>()?,
+            layers: list(once(json, "layers")?)
+                .filter(|layers| (1..=LAYERS).contains(&layers.len()))?
                 .iter()
                 .map(Layer::read)
                 .collect::<Option<_>>()?,
+            own: Table::of(json)?,
         })
     }
 
-    /// The names of the pictures of an NFT that says `data`, to be drawn over one another, the lowest first.
+    /// The pictures of an NFT that says `data` and where they lie, the lowest first, by the card's `tables` in their order.
+    /// With none the card's `image` is shown, and so it is where a table or one of these pictures cannot be had: half a
+    /// drawing would be another thing.
     #[must_use]
-    pub fn shows(&self, data: &[u8]) -> Vec<Digest> {
-        let layers: Vec<_> = self.layers.iter().filter_map(|layer| layer.shows(data)).collect();
-        if layers.is_empty() { vec![self.image] } else { layers }
+    pub fn shows(&self, data: &[u8], tables: &[Table]) -> Option<Vec<(Digest, Place)>> {
+        let from: Vec<_> = [&self.own].into_iter().chain(tables).collect();
+        let layers = self.layers.iter().map(|layer| layer.shows(data, &from)).collect::<Option<Vec<_>>>()?;
+        let shown = layers.concat();
+        (tables.len() == self.tables.len() && !shown.is_empty()).then_some(shown)
     }
 
-    /// The name of every picture it may show.
-    #[must_use]
-    pub fn pictures(&self) -> BTreeSet<Digest> {
-        self.layers.iter().flat_map(|layer| layer.images.values()).chain([&self.image]).copied().collect()
-    }
-
-    /// The most bytes the pictures drawn for one NFT take together, whatever its data, by the `long` of each: more than
-    /// [`PICTURES`] no wallet fetches.
-    #[must_use]
-    pub fn draws(&self, long: impl Fn(&Digest) -> usize) -> usize {
-        self.layers
-            .iter()
-            .filter_map(|layer| layer.images.values().map(&long).max())
-            .sum::<usize>()
-            .max(long(&self.image))
+    /// The names of the pictures the card names itself.
+    pub fn pictures(&self) -> impl Iterator<Item = &Digest> {
+        self.own.pictures()
     }
 }
 
 impl Layer {
-    /// `{"bytes": [73, 74], "images": {"0c01": "<name>", ...}}`: the picture where byte 73 is 12 and byte 74 is 1.
+    /// `{"of": "sail", "bytes": [73, 74], "moves": [75]}`: the picture and the place the tables have under `sail` for the
+    /// values of bytes 73 and 74, moved by what they have for that of byte 75.
     fn read(layer: &Json) -> Option<Self> {
-        let place = |at: &Json| usize::try_from(at.number()?).ok().filter(|at| *at < tx::DATA);
-        let bytes = list(once(layer, "bytes")?)?.iter().map(place).collect::<Option<Vec<_>>>()?;
-        let Json::Object(fields) = once(layer, "images")? else { return None };
-        let mut images = BTreeMap::new();
-        for (is, name) in fields {
-            let is = login::bytes(is).filter(|is| is.len() == bytes.len())?;
-            images.insert(is, named(name)?).is_none().then_some(())?;
-        }
-        Some(Self { bytes, images })
+        let bytes = |field| {
+            let place = |at: i64| usize::try_from(at).ok().filter(|at| *at < tx::DATA);
+            list(once(layer, field)?)?.iter().map(|at| place(number(at)?)).collect::<Option<Vec<_>>>()
+        };
+        let (of, bytes, moves) = (once(layer, "of")?.text()?.into(), bytes("bytes")?, bytes("moves")?);
+        (bytes.len() + moves.len() <= BYTES).then_some(Self { of, bytes, moves })
     }
 
-    fn shows(&self, data: &[u8]) -> Option<Digest> {
-        let is = self.bytes.iter().map(|at| data.get(*at).copied()).collect::<Option<Vec<_>>>()?;
-        self.images.get(&is).copied()
+    /// Its picture and place, or none where no table has both; or `None` if it is moved to where no picture may lie.
+    fn shows(&self, data: &[u8], tables: &[&Table]) -> Option<Vec<(Digest, Place)>> {
+        let is = |bytes: &[usize]| bytes.iter().map(|at| data.get(*at).copied()).collect::<Option<Vec<_>>>();
+        let Some(chosen) = is(&self.bytes) else { return Some(vec![]) };
+        let picture = tables.iter().find_map(|table| table.pictures.get(&self.of)?.get(&chosen));
+        let place = tables.iter().find_map(|table| table.places.get(&self.of)?.get(&chosen));
+        let (Some(picture), Some(place)) = (picture, place) else { return Some(vec![]) };
+        let by = is(&self.moves).and_then(|by| tables.iter().find_map(|table| table.moves.get(&self.of)?.get(&by)));
+        Some(vec![(*picture, place.moved(*by.unwrap_or(&[0, 0]))?)])
     }
 }
 
 /// The field `name` of `json`, `Null` if it has none: of two by one name another program might read the other.
-fn once<'a>(json: &'a Json, name: &str) -> Option<&'a Json> {
+pub(crate) fn once<'a>(json: &'a Json, name: &str) -> Option<&'a Json> {
     let Json::Object(fields) = json else { return None };
     (fields.iter().filter(|(field, _)| field == name).count() < 2).then(|| json.get(name))
 }
@@ -138,7 +178,7 @@ fn list(json: &Json) -> Option<&[Json]> {
 }
 
 /// The name of a file, in hex.
-fn named(json: &Json) -> Option<Digest> {
+pub(crate) fn named(json: &Json) -> Option<Digest> {
     login::bytes(json.text()?)?.try_into().ok()
 }
 
@@ -193,15 +233,30 @@ mod tests {
         Card::read(card.as_bytes())
     }
 
-    /// A boat with a hull by its byte 73 and a sail by its bytes 74 and 75.
-    fn layered(sails: &str) -> String {
+    /// A boat with a hull by its byte 73, in the card itself, and a sail by its bytes 74 and 75, in a table, that its hull moves.
+    fn drawn(more: &str) -> String {
         format!(
-            r#"{{"name":"Boat","image":"{}","layers":[{{"bytes":[73],"images":{{"00":"{}","01":"{}"}}}},
-            {{"bytes":[74,75],"images":{{{sails}}}}}]}}"#,
+            r#"{{"name":"Boat","image":"{}","drawing":{{"size":[40,30],"tables":["{}"],"layers":[{{"of":"hull","bytes":[73]}},
+            {{"of":"sail","bytes":[74,75],"moves":[73]}}],"pictures":{{"hull":{{"00":"{}","01":"{}"}}}},
+            "places":{{"hull":{{"00":[100000,0,0,100000,0,0],"01":[100000,0,0,100000,0,0]}}}}{more}}}}}"#,
             name(1),
+            name(9),
             name(2),
             name(3)
         )
+    }
+
+    fn sails() -> Table {
+        let table = format!(
+            r#"{{"pictures":{{"sail":{{"0c01":"{}","0c02":"{}"}},"hull":{{"01":"{}","02":"{}"}}}},
+            "places":{{"sail":{{"0c01":[50000,0,0,50000,700,-100]}},"hull":{{"02":[100000,0,0,100000,0,0]}}}},
+            "moves":{{"sail":{{"01":[-200,0],"02":[1638000,0]}}}}}}"#,
+            name(4),
+            name(5),
+            name(6),
+            name(7)
+        );
+        Table::read(table.as_bytes()).unwrap()
     }
 
     #[test]
@@ -216,18 +271,33 @@ mod tests {
         assert_eq!((&*said.name, &*said.collection, &*said.description), ("Boat 412", "", "Two sails.\nNo oars."));
         let has = [("Sail", "red"), ("Length", "12.5"), ("Afloat", "true")];
         assert_eq!(said.attributes, has.map(|(what, is)| (what.to_string(), is.to_string())));
-        assert_eq!((said.shows(&[]), said.pictures()), (vec![[1; 64]], [[1; 64]].into()));
+        assert_eq!((said.image, said.drawing), ([1; 64], None));
     }
 
     #[test]
     fn a_picture_is_drawn_from_the_bytes_of_the_data() {
-        let card = read(&layered(&format!(r#""0c01":"{}""#, name(4)))).unwrap();
+        let drawing = read(&drawn("")).unwrap().drawing.unwrap();
+        assert_eq!((drawing.size, &drawing.tables), ((40, 30), &vec![[9; 64]]));
+        assert_eq!(drawing.pictures().collect::<Vec<_>>(), [&[2; 64], &[3; 64]]);
         let data = |hull, sail, stage| [&[0; 73][..], &[hull, sail, stage]].concat();
-        assert_eq!(card.shows(&data(1, 12, 1)), [[3; 64], [4; 64]], "the sail over the hull");
-        assert_eq!(card.shows(&data(0, 12, 2)), [[2; 64]], "no such sail");
-        assert_eq!(card.shows(&data(2, 0, 0)), [[1; 64]], "nor such a hull");
-        assert_eq!(card.shows(&data(1, 12, 1)[..75]), [[3; 64]], "data that ends before");
-        assert_eq!(card.pictures(), (1..5).map(|of| [of; 64]).collect());
+        let shows = |data: &[u8]| drawing.shows(data, &[sails()]);
+        let (hull, sail) = ([100_000, 0, 0, 100_000], [50_000, 0, 0, 50_000]);
+        let at = |turn, x, y| Place { turn, at: [x, y] };
+        assert_eq!(shows(&data(0, 12, 1)).unwrap(), [([2; 64], at(hull, 0, 0)), ([4; 64], at(sail, 700, -100))]);
+        let moved = [([3; 64], at(hull, 0, 0)), ([4; 64], at(sail, 500, -100))];
+        assert_eq!(shows(&data(1, 12, 1)).unwrap(), moved, "the card's own hull, and the sail where that moves it");
+        assert_eq!(shows(&data(0, 12, 2)).unwrap().len(), 1, "a sail without a place");
+        assert_eq!(shows(&data(2, 0, 0)).unwrap(), [([7; 64], at(hull, 0, 0))], "a hull of the table's");
+        assert_eq!(shows(&data(2, 12, 1)), None, "moved to where none may lie");
+        assert_eq!(shows(&data(3, 0, 0)), None, "nothing to draw");
+        assert_eq!(shows(&data(1, 12, 1)[..75]).unwrap().len(), 1, "data that ends before");
+        assert_eq!(drawing.shows(&data(0, 12, 1), &[]), None, "a table is missing");
+        // Of two tables the first that has it counts.
+        let two = drawn("").replace(&format!(r#"["{}"]"#, name(9)), &format!(r#"["{}","{}"]"#, name(8), name(9)));
+        let other = format!(r#"{{"pictures":{{"sail":{{"0c01":"{}"}}}}}}"#, name(8));
+        let tables = [Table::read(other.as_bytes()).unwrap(), sails()];
+        let of_two = read(&two).unwrap().drawing.unwrap().shows(&data(0, 12, 1), &tables).unwrap();
+        assert_eq!(of_two[1], ([8; 64], at(sail, 700, -100)));
     }
 
     #[test]
@@ -254,18 +324,47 @@ mod tests {
             &format!(
                 r#"{{"name":"Boat",{image},"attributes":[{{"trait_type":"Sail","trait_type":"Hull","value":7}}]}}"#
             ),
-            &format!(r#"{{"name":"Boat",{image},"layers":[7]}}"#),
-            &format!(r#"{{"name":"Boat",{image},"layers":[{{"bytes":[1024],"images":{{}}}}]}}"#),
-            &format!(r#"{{"name":"Boat",{image},"layers":[{{"bytes":[73]}}]}}"#),
-            &layered(&format!(r#""0c":"{}""#, name(4))),
-            &layered(r#""0c01":"red""#),
-            &layered(&format!(r#""0c01":"{}","0c01":"{}""#, name(4), name(5))),
         ] {
             assert_eq!(read(bad), None, "{bad}");
         }
         let long = |more: usize| format!("{good}{}", " ".repeat(CARD - good.len() + more));
         assert!(read(&long(0)).is_some() && read(&long(1)).is_none());
         assert_eq!(Card::read(&[good.as_bytes(), &[0xff]].concat()), None, "no text");
+    }
+
+    #[test]
+    fn a_drawing_keeps_its_bounds() {
+        let good = drawn("");
+        assert!(read(&good).is_some());
+        let sail = r#"{"of":"sail","bytes":[74,75],"moves":[73]}"#;
+        let layers = |number: usize| good.replacen(sail, &vec![sail; number].join(","), 1);
+        let tables = |number: usize| {
+            good.replacen(&format!(r#""{}""#, name(9)), &vec![format!(r#""{}""#, name(9)); number].join(","), 1)
+        };
+        assert!(read(&layers(LAYERS - 1)).is_some() && read(&layers(LAYERS)).is_none());
+        assert!(read(&tables(TABLES)).is_some() && read(&tables(TABLES + 1)).is_none());
+        let bytes = |bytes: &str| good.replacen("[74,75]", bytes, 1);
+        assert!(read(&bytes("[74,75,76,77,78,79,80]")).is_some() && read(&bytes("[1023]")).is_some());
+        for bad in [
+            bytes("[74,75,76,77,78,79,80,81]"),
+            bytes("[1024]"),
+            bytes("[-1]"),
+            bytes("[074]"),
+            bytes("74"),
+            good.replacen("[40,30]", "[1025,30]", 1),
+            good.replacen("[40,30]", "[40,0]", 1),
+            good.replacen("[40,30]", "[40]", 1),
+            good.replacen(r#""size":[40,30],"#, "", 1),
+            good.replacen(r#""of":"sail","#, "", 1),
+            good.replacen(&name(9), "red", 1),
+            drawn(r#","places":{}"#),
+            drawn(r#","tables":[]"#),
+            drawn(r#","moves":{"sail":[1,2]}"#),
+            format!(r#"{{"name":"Boat","image":"{}","drawing":7}}"#, name(1)),
+            format!(r#"{{"name":"Boat","image":"{}","drawing":{{"size":[1,1],"layers":[]}}}}"#, name(1)),
+        ] {
+            assert_eq!(read(&bad), None, "{bad}");
+        }
     }
 
     #[test]
@@ -280,13 +379,9 @@ mod tests {
                 let card = start + &more + "]}";
                 let card = " ".repeat(CARD - card.len()) + &card;
                 let has = read(&card).unwrap_or_else(|| panic!("{field}: {fill}")).attributes.len();
-                assert_eq!(has > 10_000, (field, fill) == ("attributes", sail), "{field}: {fill}");
+                assert_eq!(has > 1_000, (field, fill) == ("attributes", sail), "{field}: {fill}");
             }
         }
-        // As many pictures as it holds, each chosen by two bytes.
-        let sails: Vec<_> = (0..3_790).map(|is| format!(r#""{is:04x}":"{}""#, name(4))).collect();
-        let card = layered(&sails.join(","));
-        assert!(card.len() > CARD - 5_000 && read(&card).is_some(), "{}", card.len());
         let nested = |levels| read(&format!(r#"{{"name":"Boat","image":"{}","more":{}}}"#, name(1), deep(levels)));
         assert!(nested(8).is_some() && nested(9).is_none());
     }
@@ -309,23 +404,5 @@ mod tests {
         );
         assert_eq!(named(r"Boat\nNot by us"), "Boat Not by us", "one line");
         assert_eq!((named(&"é".repeat(64)), named(&"é".repeat(65))), ("é".repeat(64), "é".repeat(64)));
-    }
-
-    #[test]
-    fn a_card_draws_no_more_than_a_wallet_fetches() {
-        let layers = |number: usize| {
-            let layer = format!(r#"{{"bytes":[73],"images":{{"00":"{}","01":"{}"}}}}"#, name(2), name(3));
-            read(&format!(r#"{{"name":"Boat","image":"{}","layers":[{}]}}"#, name(1), vec![layer; number].join(",")))
-        };
-        assert!(layers(LAYERS).is_some() && layers(LAYERS + 1).is_none());
-        let long = |of: &Digest| usize::from(of[0]) * 10;
-        assert_eq!((0..3).map(|number| layers(number).unwrap().draws(long)).collect::<Vec<_>>(), [10, 30, 60]);
-        assert_eq!(layers(1).unwrap().draws(|of| if of[0] == 1 { 90 } else { 1 }), 90, "the image alone");
-        let sails = [(0, 9), (1, 4), (2, 7)].map(|(is, of)| format!(r#""0c0{is}":"{}""#, name(of))).join(",");
-        assert_eq!(
-            read(&layered(&sails)).unwrap().draws(long),
-            30 + 90,
-            "of each layer the largest, however many it has"
-        );
     }
 }

@@ -56,3 +56,4 @@ tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes the seed and secrets when dropped
 
 [dev-dependencies]
+forks = { version = "0.1.0", path = "../forks" } # a chain for the program to follow in tests/update.rs

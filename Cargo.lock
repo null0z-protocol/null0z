@@ -1985,6 +1985,7 @@ dependencies = [
  "chain",
  "coinbase",
  "contract",
+ "forks",
  "getrandom",
  "hash",
  "keys",

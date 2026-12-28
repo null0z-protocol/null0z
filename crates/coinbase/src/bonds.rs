@@ -8,6 +8,10 @@
 //! A relay that voted twice loses part of its bond: a hundredth, or three times the part of all the bonds that did so
 //! within `money::HOLD` blocks if that is more, so that a third of them together lose everything. An entry answers for
 //! the votes of each name it had, and for as long, whatever it is called now.
+//!
+//! Once relays make the blocks a height is a step of time: it may have many blocks, what falls due in it comes before
+//! them, and the relays that vote are those of a list some places old ([`Bonds::steps`]). A name a bond gives up is
+//! still its own then until no such list has it.
 
 use crate::checks::{Checks, Name};
 use crate::wrong::{Proof, Wrong};
@@ -22,8 +26,12 @@ type Sealed = [Digest; 3];
 /// The most names an entry keeps that it had: a rename beyond it waits until one is `money::HOLD` blocks old.
 const NAMES: usize = 8;
 
-/// The block from which relays vote. The tests begin far on, so that both rules of an end are met in them.
-const VOTES_FROM: u64 = if cfg!(test) { 1 << 40 } else { money::VOTES_FROM };
+/// The end of a name's time while a list of voters still has it.
+const LISTED: u64 = u64::MAX;
+
+/// The block that names the first decision: whoever is registered after it may vote. The tests begin far on, so that
+/// both rules of an end are met in them.
+const FIRST: u64 = if cfg!(test) { 1 << 40 } else { money::VOTES_FROM.saturating_sub(money::BACK) };
 
 /// What a bond lost for a wrong vote.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -62,10 +70,12 @@ pub struct Held {
     /// Its pay a wrong may still take: the height it came at, the name that earned it and the amount.
     pub pays: Vec<(u64, Name, u64)>,
     /// The names it had: each with the block that gave it and the one that took it. A vote is by the name the bond had
-    /// after the last final block.
+    /// after the last final block. A name some list of voters still has goes on to `LISTED`.
     pub names: Vec<(Name, u64, u64)>,
     /// What its last wrong vote cost it.
     pub cut: Option<Cut>,
+    /// The end of the chain of links for the draw that the relay's word carried, if it did.
+    pub links: Option<Digest>,
     returns: [Sealed; 2],
 }
 
@@ -89,6 +99,12 @@ impl Held {
         pays.map(|(.., amount)| amount).sum()
     }
 
+    /// Whether it was registered by `name` after block `height`, or a list of voters still had it by that name.
+    fn was(&self, name: &Name, height: u64) -> bool {
+        let had = self.names.iter().any(|(of, from, to)| of == name && (*from..*to).contains(&height));
+        had || self.live() && self.since <= height && self.name == *name
+    }
+
     /// The name it was registered by after block `height`.
     fn name_at(&self, height: u64) -> Option<&Name> {
         let had = self.names.iter().find(|(_, from, to)| (*from..*to).contains(&height)).map(|(name, ..)| name);
@@ -97,22 +113,33 @@ impl Held {
 
     /// The names it had that a wrong vote proved in block `height` may still be of.
     fn had(&self, height: u64) -> impl Iterator<Item = &(Name, u64, u64)> {
-        self.names.iter().filter(move |(.., to)| to.saturating_add(money::HOLD) > height)
+        self.names.iter().filter(move |(.., to)| may(to.saturating_sub(1), height))
     }
 
-    /// Block `height` takes its name, if it has one.
-    fn unnamed(&mut self, height: u64) {
+    /// Block `height` takes its name, if it has one: at once, or, where heights are `steps`, once no list of voters has
+    /// it ([`Bonds::unlisted`]).
+    fn unnamed(&mut self, height: u64, steps: bool) {
         self.names = self.had(height).copied().collect();
-        if self.live() && self.since < height {
-            self.names.push((self.name, self.since, height));
+        if self.live() && (steps || self.since < height) {
+            self.names.push((self.name, self.since, if steps { LISTED } else { height }));
         }
     }
 
-    /// Whether a wrong vote shown after block `height` may still take of it: one by a name it had, or another's, by
-    /// which its own cut grows.
-    fn answers(&self, height: u64) -> bool {
-        let cut = self.cut.is_some_and(|cut| cut.at.saturating_add(money::HOLD) > height);
-        cut || (VOTES_FROM..).contains(&height) && self.had(height).next().is_some()
+    /// Whether a wrong vote shown later than what falls due at `height` may still take of it: one by a name it had, or
+    /// another's, by which its own cut grows. Where heights are `steps` the blocks of this one are still to come.
+    fn answers(&self, height: u64, steps: bool) -> bool {
+        let next = if steps { height } else { height.saturating_add(1) };
+        // One whose name ended by the first decision's block voted in none.
+        let voted = |(.., to): &(Name, u64, u64)| steps || *to > FIRST;
+        self.cut.is_some_and(|cut| may(cut.at, next)) || self.had(height).any(voted)
+    }
+
+    /// The step from which no wrong vote may take of it any more, or the one after `height` while a list of voters has
+    /// a name of it.
+    fn free(&self, height: u64) -> u64 {
+        let named = self.names.iter().map(|(.., to)| to.saturating_sub(1)).max();
+        let last = named.max(self.cut.map(|cut| cut.at)).unwrap_or(height);
+        if last == LISTED - 1 { height + 1 } else { last.saturating_add(money::HOLD + 1) }
     }
 
     /// Takes `amount` or all it holds in block `height`, of its pay still held first. Returns what it took.
@@ -130,12 +157,20 @@ impl Held {
     }
 }
 
+/// Whether a wrong vote given when the last final block was at height `at` may still be shown in a block at `height`:
+/// the one rule of how long a bond answers for one, for what takes it and for what gives the bond back.
+fn may(at: u64, height: u64) -> bool {
+    at.saturating_add(money::HOLD) >= height
+}
+
 /// Every bond the chain holds.
 #[derive(Clone, Default, PartialEq, Eq, Debug)]
 pub struct Bonds {
     held: BTreeMap<Entry, Held>,
     /// The entries by their next end.
     ends: BTreeSet<(u64, Entry)>,
+    /// Whether a height is a step of time ([`Bonds::steps`]).
+    steps: bool,
 }
 
 /// What a block did to the bonds.
@@ -210,6 +245,25 @@ impl Bonds {
         self.registered().into_iter().map(|(_, held)| (held.name, held.counts())).collect()
     }
 
+    /// From now on a height is a step of time, once relays make the blocks: it may have many blocks, which come after
+    /// what falls due in it, and votes are by lists of relays some places old. `false` takes that back.
+    pub fn steps(&mut self, steps: bool) {
+        self.steps = steps;
+    }
+
+    /// In the step `height`, ends the time of each name given up that no list of voters has any more (`lists`): it was
+    /// a voter's in this step at the latest.
+    pub fn unlisted(&mut self, height: u64, lists: impl Fn(&Name) -> bool, step: &mut Step) {
+        let over = |(name, _, to): &(Name, u64, u64)| *to == LISTED && !lists(name);
+        let gone: Vec<Entry> =
+            self.held.iter().filter(|(_, held)| held.names.iter().any(over)).map(|(at, _)| *at).collect();
+        for at in gone {
+            self.change(at, step, |held, _| {
+                held.names.iter_mut().filter(|name| over(name)).for_each(|(.., to)| *to = height + 1);
+            });
+        }
+    }
+
     /// Of those, the ones registered since the block at `height` or before.
     #[must_use]
     pub fn counted(&self, height: u64) -> Vec<(Name, u64)> {
@@ -245,7 +299,12 @@ impl Bonds {
     ) -> bool {
         let free = |claim: &tx::Claim| {
             let name = claim.name();
-            claim.fresh(time) && !self.held.values().any(|held| held.live() && held.name == name)
+            // One a list of voters still has, or had in this step, is the bond's that gave it up, which answers for its
+            // votes: two bonds that had one name in one step could not be told apart.
+            let has = |held: &Held| {
+                held.live() && held.name == name || held.names.iter().any(|(of, _, to)| *to > height && *of == name)
+            };
+            claim.fresh(time) && !self.held.values().any(has)
         };
         let owned = |at: &Entry| self.held.get(at).is_some_and(|held| !held.returning && spends(&held.owner));
         match change {
@@ -258,8 +317,11 @@ impl Bonds {
                     let enough = held.cut.is_none() || held.value >= bond / 2;
                     claim.holds(&held.owner) && enough && held.had(height).count() < NAMES
                 };
-                // A word's time only rises: an older word would bring back a chain whose steps are already open.
-                let anew = |held: &Held| held.live() && held.name == claim.name() && claim.until > held.top.1;
+                // A word's time only rises: an older word would bring back a chain whose steps are already open. And who has
+                // a chain of links takes no word without one.
+                let linked = |held: &Held| claim.end.is_some() || held.links.is_none();
+                let later = |held: &Held| claim.until > held.top.1 && linked(held);
+                let anew = |held: &Held| held.live() && held.name == claim.name() && later(held);
                 let free = free(claim) || claim.fresh(time) && self.held.get(at).is_some_and(anew);
                 owned(at) && free && self.held.get(at).is_some_and(held)
             }
@@ -285,13 +347,19 @@ impl Bonds {
     /// holds something.
     #[must_use]
     pub fn answers(&self, name: &Name, after: u64, height: u64) -> Option<Entry> {
-        let recent = after < height && height - after <= money::HOLD;
-        let of = |held: &Held| recent && held.value > 0 && held.name_at(after) == Some(name);
+        let recent = (after < height || self.steps && after == height) && may(after, height);
+        let of = |held: &Held| recent && held.value > 0 && held.was(name, after);
         self.held.iter().find(|(_, held)| of(held)).map(|(at, _)| *at)
     }
 
     /// Takes block `height` with its `txs`, each admitted, and its `wrongs`, each proved. [`Bonds::settle`] ends it.
     pub fn take(&mut self, height: u64, txs: &[Tx], wrongs: &[Wrong]) -> Step {
+        self.within(height, txs, wrongs, |after| after)
+    }
+
+    /// [`Bonds::take`] where a height is a step of time: a vote names the final block it was given after by its number,
+    /// and `of` gives that one's step.
+    pub(crate) fn within(&mut self, height: u64, txs: &[Tx], wrongs: &[Wrong], of: impl Fn(u64) -> u64) -> Step {
         let mut step = Step::default();
         for tx in txs {
             self.posted(height, tx, &mut step);
@@ -300,8 +368,9 @@ impl Bonds {
             match &wrong.proof {
                 Proof::Notices(_) => self.unpaid(&wrong.name(), height, &mut step),
                 Proof::Votes(votes) => {
-                    if let Some(at) = self.answers(&wrong.name(), votes.after.0, height) {
-                        self.cut(at, votes.after.0, height, &mut step);
+                    let after = of(votes.after.0);
+                    if let Some(at) = self.answers(&wrong.name(), after, height) {
+                        self.cut(at, after, height, &mut step);
                     }
                 }
             }
@@ -323,17 +392,21 @@ impl Bonds {
         }
     }
 
-    /// Cuts the entry `at` in block `height` for a wrong vote given `after` a final block, and takes its name. With it
+    /// Cuts the entry `at` in block `height` for a wrong vote given `after` a final block, and takes its name. It
+    /// answers for its names no more, but none that a list of voters has or had in this step is another's yet. With it
     /// every entry cut for a vote of the last `money::HOLD` blocks is cut again by as much as the part of them all
     /// grew, so that the order their proofs come in changes nothing. That part is of the bonds registered at the first
     /// of those votes: one posted since would only make it smaller.
     fn cut(&mut self, at: Entry, after: u64, height: u64, step: &mut Step) {
+        let steps = self.steps;
         self.change(at, step, |held, _| {
             held.cut = Some(Cut { at: after, held: held.value, taken: 0 });
-            held.names.clear();
+            held.unnamed(height, steps);
+            held.names.retain(|(.., to)| *to > height);
+            held.names.iter_mut().for_each(|(_, from, to)| *from = *to);
             held.revoked = true;
         });
-        let recent = |held: &Held| held.cut.filter(|cut| cut.at.saturating_add(money::HOLD) >= height);
+        let recent = |held: &Held| held.cut.filter(|cut| may(cut.at, height));
         let cuts: Vec<(Entry, Cut)> = self.held.iter().filter_map(|(at, held)| Some((*at, recent(held)?))).collect();
         let first = cuts.iter().map(|(_, cut)| cut.at).min().unwrap_or(after);
         let wrong: u128 = cuts.iter().map(|(_, cut)| u128::from(cut.held)).sum();
@@ -376,6 +449,7 @@ impl Bonds {
 
     /// Takes `tx`'s posting or change in block `height`.
     fn posted(&mut self, height: u64, tx: &Tx, step: &mut Step) {
+        let steps = self.steps;
         match &tx.bond {
             None => {}
             Some(post @ Bond::Post { claim, returns, .. }) => {
@@ -395,6 +469,7 @@ impl Bonds {
                     pays: vec![],
                     names: vec![],
                     cut: None,
+                    links: claim.end.as_deref().copied(),
                     returns: [
                         [first, returns[0].inner, returns[0].inner2],
                         [second, returns[1].inner, returns[1].inner2],
@@ -405,16 +480,17 @@ impl Bonds {
             }
             Some(Bond::Leave(at)) => self.change(*at, step, |held, _| held.leaving = true),
             Some(Bond::Revoke(at)) => self.change(*at, step, |held, _| {
-                held.unnamed(height);
+                held.unnamed(height, steps);
                 held.revoked = true;
             }),
             Some(Bond::Rename(at, claim)) => self.change(*at, step, |held, _| {
                 // The same relay with a new chain of checks keeps its time registered.
                 if held.name != claim.name() || held.revoked {
-                    held.unnamed(height);
+                    held.unnamed(height, steps);
                     held.since = height;
                 }
                 (held.name, held.revoked, held.top) = (claim.name(), false, (claim.top, claim.until));
+                held.links = claim.end.as_deref().copied();
             }),
         }
     }
@@ -422,7 +498,7 @@ impl Bonds {
     /// The end of the entry `at`, which falls at `height`: renewed, or its next return minted. A relay judged in its
     /// last period with no check passed is not renewed; one no report judged is.
     fn ended(&mut self, at: Entry, height: u64, bond: u64, checks: &Checks, step: &mut Step) {
-        let mut minted = None;
+        let (mut minted, steps) = (None, self.steps);
         self.change(at, step, |held, _| {
             let count = checks.tally(&held.name);
             let dead = count.judged > 0 && count.passed == 0;
@@ -430,11 +506,16 @@ impl Bonds {
                 (held.posted, held.end) = (held.value, held.end.saturating_add(money::TERM));
                 return;
             }
+            // Its relay may have voted for a while after its first return, by an older list: the second waits as long.
+            if steps && held.returning && held.answers(height, steps) {
+                held.end = held.free(height);
+                return;
+            }
             let index = usize::from(held.returning);
             held.pays.retain(|(came, ..)| came.saturating_add(money::HOLD) > height);
-            held.unnamed(height);
+            held.unnamed(height, steps);
             let pay = held.pays.iter().map(|(.., amount)| amount).sum();
-            let kept = if held.answers(height) { held.value } else { pay };
+            let kept = if held.answers(height, steps) { held.value } else { pay };
             let value = if held.returning { held.value } else { held.value.saturating_sub(kept) };
             let [rho, inner, inner2] = held.returns[index];
             // Of coins alone: what a bond held was coins.
@@ -498,7 +579,8 @@ impl Bonds {
 /// An entry as bytes, for a saved state or undo.
 #[must_use]
 pub fn written(at: &Entry, held: &Held) -> Vec<u8> {
-    let flags = u8::from(held.leaving) | u8::from(held.revoked) << 1 | u8::from(held.returning) << 2;
+    let linked = u8::from(held.links.is_some()) << 3;
+    let flags = u8::from(held.leaving) | u8::from(held.revoked) << 1 | u8::from(held.returning) << 2 | linked;
     let mut b = [&at[..], &held.name, &held.owner, &[flags], &held.top.0].concat();
     for n in [held.top.1, held.end, held.posted, held.value, held.since, held.pays.len() as u64] {
         b.extend(n.to_le_bytes());
@@ -514,7 +596,7 @@ pub fn written(at: &Entry, held: &Held) -> Vec<u8> {
     for n in held.cut.iter().flat_map(|cut| [cut.at, cut.held, cut.taken]) {
         b.extend(n.to_le_bytes());
     }
-    held.returns.iter().flatten().for_each(|part| b.extend(part));
+    held.returns.iter().flatten().chain(&held.links).for_each(|part| b.extend(part));
     b
 }
 
@@ -533,10 +615,27 @@ pub fn read(b: &mut &[u8]) -> Option<(Entry, Held)> {
     };
     let mut sealed = || Some([*take(b)?, *take(b)?, *take(b)?]);
     let returns = [sealed()?, sealed()?];
-    let [leaving, revoked, returning] = [1, 2, 4].map(|flag| flags & flag != 0);
+    let [leaving, revoked, returning, linked] = [1, 2, 4, 8].map(|flag| flags & flag != 0);
+    let links = if linked { Some(*take(b)?) } else { None };
     Some((
         at,
-        Held { name, owner, end, posted, value, since, top, leaving, revoked, returning, pays, names, cut, returns },
+        Held {
+            name,
+            owner,
+            end,
+            posted,
+            value,
+            since,
+            top,
+            leaving,
+            revoked,
+            returning,
+            pays,
+            names,
+            cut,
+            links,
+            returns,
+        },
     ))
 }
 
@@ -608,7 +707,8 @@ mod tests {
     }
 
     fn admits(bonds: &Bonds, tx: &Tx, bond: u64, spends: impl Fn(&TAddr) -> bool) -> bool {
-        bonds.admits(tx.bond.as_ref().unwrap(), (bond, 0, 0), spends)
+        // Later than any name was given up in, but for those a list of voters has.
+        bonds.admits(tx.bond.as_ref().unwrap(), (bond, LISTED - 1, 0), spends)
     }
 
     /// A block's wrongs take no signature here: those are for whoever judges the block.
@@ -826,6 +926,7 @@ mod tests {
         let held = Held {
             name: keys::node_name(&key(relay)),
             owner: *OWN,
+            links: None,
             end: u64::MAX,
             posted: value,
             value,
@@ -942,6 +1043,86 @@ mod tests {
         assert!(bonds.answers(&name(7), before, end + 1).is_none());
     }
 
+    /// Takes a step and one block in it, as once relays make the blocks, a vote naming a tenth block of each step.
+    fn turned(bonds: &mut Bonds, height: u64, txs: &[Tx], wrongs: &[Wrong]) -> Step {
+        let before = bonds.clone();
+        let mut step = bonds.take(height, &[], &[]);
+        bonds.settle(height, &[], (BOND, &Checks::default()), &mut step);
+        let block = bonds.within(height, txs, wrongs, |number| number / 10);
+        let mut undone = bonds.clone();
+        undone.undo(block.before);
+        undone.undo(step.before);
+        assert!(undone == before, "step {height} undone");
+        Step { before: vec![], minted: step.minted, taken: block.taken }
+    }
+
+    #[test]
+    fn a_name_given_up_is_answered_for_until_no_list_of_voters_has_it() {
+        let (mut bonds, posting, revoke) = (Bonds::default(), post(1, 7, BOND), |at| change(2, Bond::Revoke(at)));
+        let (at, again, any) = (posting.id(), post(9, 7, BOND), |_: &TAddr| true);
+        bonds.steps(true);
+        turned(&mut bonds, 5, &[posting], &[]);
+        assert_eq!(bonds.answers(&name(7), 5, 5), Some(at), "a vote of a block in this step before");
+        turned(&mut bonds, 9, &[revoke(at)], &[]);
+        let mut step = Step::default();
+        bonds.unlisted(20, |_| true, &mut step);
+        assert!(step.before.is_empty() && bonds.registered().is_empty());
+        assert_eq!(bonds.answers(&name(7), 30, 30), Some(at), "it votes on by the lists");
+        assert!(!admits(&bonds, &again, BOND, any), "so its name is no other's");
+        let before = bonds.clone();
+        bonds.unlisted(20, |_| false, &mut step);
+        let mut undone = bonds.clone();
+        undone.undo(step.before);
+        assert!(undone == before && admits(&bonds, &again, BOND, any));
+        let free = |height| bonds.admits(again.bond.as_ref().unwrap(), (BOND, height, 0), any);
+        assert!(!free(20) && free(21), "in the step it is given up two bonds would have it");
+        let last = 20 + HOLD;
+        assert_eq!(bonds.answers(&name(7), 20, last), Some(at));
+        assert!(bonds.answers(&name(7), 20, last + 1).is_none() && bonds.answers(&name(7), 21, last).is_none());
+        let identity = *keys::Identity::new([7; 32]).key();
+        assert_eq!(turned(&mut bonds.clone(), last, &[], &[voted(&identity, 209)]).taken, BOND);
+        assert_eq!(turned(&mut bonds, last, &[], &[voted(&identity, 210)]).taken, 0, "a block of the step after");
+    }
+
+    #[test]
+    fn no_name_of_a_bond_that_was_cut_is_another_s_while_a_list_of_voters_has_it() {
+        let (mut bonds, posting) = (Bonds::default(), post(1, 7, BOND));
+        let (at, identity) = (posting.id(), *keys::Identity::new([8; 32]).key());
+        bonds.steps(true);
+        turned(&mut bonds, 5, &[posting], &[]);
+        turned(&mut bonds, 6, &[change(2, Bond::Rename(at, claim(8)))], &[]);
+        assert_eq!(turned(&mut bonds, 9, &[], &[voted(&identity, 80)]).taken, BOND);
+        let free = |bonds: &Bonds, height| {
+            let posts = [7, 8].map(|seed| post(9, seed, BOND).bond.unwrap());
+            posts.map(|post| bonds.admits(&post, (BOND, height, 0), |_| true))
+        };
+        assert_eq!((free(&bonds, 9), free(&bonds, 15)), ([false; 2], [false; 2]), "the one it gave up before too");
+        assert!([7, 8].iter().all(|seed| bonds.answers(&name(*seed), 5, 9).is_none()), "it answered for both");
+        assert_eq!(turned(&mut bonds, 9, &[], &[voted(&identity, 80)]).taken, 0);
+        bonds.unlisted(20, |listed| *listed == name(8), &mut Step::default());
+        assert_eq!((free(&bonds, 20), free(&bonds, 21)), ([false; 2], [true, false]));
+    }
+
+    #[test]
+    fn a_bond_s_second_return_waits_for_the_lists_and_then_for_the_window() {
+        let (mut bonds, posting) = (Bonds::default(), post(1, 7, BOND));
+        let at = posting.id();
+        bonds.steps(true);
+        turned(&mut bonds, 5, &[posting], &[]);
+        turned(&mut bonds, 6, &[change(2, Bond::Leave(at))], &[]);
+        let end = bonds.get(&at).unwrap().end;
+        assert!(turned(&mut bonds, end, &[], &[]).minted.is_empty(), "all of it still answers");
+        let late = end + HOLD;
+        for height in [late, late + 1] {
+            assert!(turned(&mut bonds, height, &[], &[]).minted.is_empty(), "a list has it still");
+        }
+        bonds.unlisted(late + 1, |_| false, &mut Step::default());
+        turned(&mut bonds, late + 2, &[], &[]);
+        assert_eq!(bonds.answers(&name(7), late + 1, late + 1 + HOLD), Some(at));
+        let last = turned(&mut bonds, late + 2 + HOLD, &[], &[]).minted;
+        assert_eq!((last.len(), last[0].value, last[0].index, bonds.total()), (1, BOND, 1, 0));
+    }
+
     #[test]
     fn a_cut_takes_the_pay_first_and_a_new_name_needs_half_the_bond_in_force() {
         let (mut bonds, posting) = (Bonds::default(), post(1, 7, BOND));
@@ -964,9 +1145,27 @@ mod tests {
         assert_eq!((taken, bonds.get(&at).unwrap().value), (18 + 29, BOND - 29));
     }
 
+    /// The first decision is named by a block below the height votes begin at: a bond that ends after that block may have
+    /// voted in it, and one that ended in it has not.
+    #[test]
+    fn a_bond_that_ends_after_the_block_that_names_the_first_decision_is_kept() {
+        for (end, kept) in [(FIRST, false), (FIRST + 1, true)] {
+            let mut bonds = Bonds::default();
+            let at = stands(&mut bonds, 0, BOND, 1);
+            let mut held = bonds.get(&at).unwrap().clone();
+            (held.end, held.leaving) = (end, true);
+            bonds.put(at, Some(held));
+            let first = step(&mut bonds, end, &[], &[], &[]).minted;
+            let last = step(&mut bonds, end + HOLD, &[], &[], &[]).minted;
+            let values = |minted: &[Return]| minted.iter().map(|ret| ret.value).collect::<Vec<_>>();
+            let whole = (vec![BOND], vec![]);
+            assert_eq!((values(&first), values(&last)), if kept { (whole.1, whole.0) } else { whole }, "{end}");
+        }
+    }
+
     #[test]
     fn a_bond_that_voted_stays_whole_until_no_wrong_vote_of_it_can_be_shown() {
-        let begin = VOTES_FROM.next_multiple_of(WEEK);
+        let begin = FIRST.next_multiple_of(WEEK);
         let (posting, other, gone) = (post(1, 7, BOND), post(2, 8, BOND), post(3, 9, BOND));
         let (at, second, third) = (posting.id(), other.id(), gone.id());
         let mut bonds = Bonds::default();

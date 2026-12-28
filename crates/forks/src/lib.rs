@@ -25,6 +25,9 @@
 //! and from then on only chains through it count, whatever work another has. What proves it final is the node's to
 //! judge; here it is bytes kept with the block's ID in the file `final`.
 //!
+//! Once relays make the blocks (`money::RELAYS_FROM`) the active chain is that of the blocks that run code, told apart
+//! by number and no more by height, and the mined chain goes on beside it (`beside`).
+//!
 //! Not here yet: that fetching; a database for the state, which is held in memory and written whole. A block
 //! whose parent is not known is refused, and `crates/peer` asks for blocks parent first, and only for a chain
 //! whose headers have shown more work, so cheap blocks on an old part of the chain are never asked for.
@@ -37,8 +40,14 @@ use std::fs::{self, File};
 use std::io::{self, ErrorKind, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use store::{At, Store};
 use tx::{Proved, Tx, take};
+
+mod beside;
+
+pub use beside::RIPE;
+use beside::{Run, relayed};
 
 /// How many blocks a pruned node keeps, and so how far back it can leave its chain by itself: about a week.
 pub const KEEP: usize = if cfg!(test) { 12 } else { 2_016 };
@@ -60,6 +69,9 @@ pub enum Refused {
     Header,
     /// Its proof of work does not meet its difficulty.
     Work,
+    /// It names a final block, or as a relay's block a mined one, that is not known here as that: it is to be taken
+    /// again once that is.
+    Last,
     /// It branches off below the blocks this pruned node still has, or more than `DEEPEST` below its tip. Not a
     /// verdict on the block: if peers show that chain to have the most work, the node must fetch it from the first
     /// block and check it, or its operator choose it.
@@ -70,6 +82,12 @@ pub enum Refused {
     /// The block files or the snapshot could not be written or read, or this computer could not do a block's calls to
     /// full contracts (`ErrorKind::OutOfMemory`).
     Disk(ErrorKind),
+}
+
+impl From<io::Error> for Refused {
+    fn from(e: io::Error) -> Refused {
+        Refused::Disk(e.kind())
+    }
 }
 
 /// What became of a block handed to [`Forks::finish`].
@@ -119,10 +137,16 @@ pub struct Forks {
     late: HashMap<Digest, At>,
     /// The active chain's blocks below this height need their record of proofs no more.
     shed: usize,
+    /// The bytes of blocks read from the disk since the start.
+    drawn: AtomicU64,
     /// The lowest height the active chain was reorganized at since [`Forks::reorganized`] was last asked.
     low: usize,
     blocks: HashMap<Digest, Known>,
     active: Vec<Digest>,
+    /// This node's mined chain from `money::RELAYS_FROM` on, beside the active one.
+    tickets: Vec<Digest>,
+    /// Blocks from there on that broke a rule as they were to run.
+    bad: HashSet<Digest>,
     /// What undoes the last blocks of the active chain, at most `KEEP` of them.
     undos: VecDeque<Undo>,
     /// The state's height at the last snapshot.
@@ -170,9 +194,21 @@ pub struct Snapshot {
     /// The file's parts in order: its start, the state, then the undos and headers.
     parts: [Vec<u8>; 3],
     dir: PathBuf,
-    /// The floor it was made at, and the first file of proofs written after it.
-    floor: u64,
+    /// The floors it was made at, and the first file of proofs written after it.
+    floors: Floors,
     proofs: u32,
+}
+
+/// The lowest heights a node still holds blocks and undo data for, on the mined chain and as steps of the relays'
+/// blocks.
+#[derive(Clone, Copy)]
+struct Floors(u64, u64);
+
+impl Floors {
+    /// Whether a block of header `h` is at or above its own.
+    fn hold(self, h: &Header) -> bool {
+        h.height >= if h.difficulty == 0 { self.1 } else { self.0 }
+    }
 }
 
 impl Snapshot {
@@ -197,6 +233,8 @@ struct Known {
     total: u128,
     /// Where the block is in the block files, if its file has not been deleted.
     at: At,
+    /// Its place among those that run code, if it is of a time in which relays make the blocks and does.
+    run: Option<Box<Run>>,
 }
 
 impl Forks {
@@ -220,13 +258,13 @@ impl Forks {
             Err(e) => return Err(e),
         };
         let (mut active, mut at) = (vec![], state.tip());
-        while (active.len() as u64) < state.height()
+        while (active.len() as u64) < state.blocks()
             && let Some(known) = blocks.get(&at)
         {
             active.push(at);
-            at = known.header.prev;
+            at = known.run.as_ref().map_or(known.header.prev, |run| run.prev);
         }
-        if active.len() as u64 != state.height() {
+        if active.len() as u64 != state.blocks() {
             return Err(ErrorKind::InvalidData.into());
         }
         active.reverse();
@@ -251,9 +289,12 @@ impl Forks {
             merges,
             late,
             shed,
+            drawn: AtomicU64::new(0),
             low,
             blocks,
             active,
+            tickets: vec![],
+            bad: HashSet::new(),
             undos,
             saved,
             aside: false,
@@ -286,6 +327,10 @@ impl Forks {
             }
             forks.last = Some(saved);
         }
+        // The mined chain beside it is not in the snapshot.
+        if let Err(Refused::Disk(kind)) = forks.beside(true, u64::MAX, &proof_ok) {
+            return Err(kind.into());
+        }
         Ok(forks)
     }
 
@@ -317,13 +362,17 @@ impl Forks {
     }
 
     /// Who votes on the block after the active chain's block `id`: the relays registered once it was the last, by
-    /// bonds that stood `age` blocks before it. None for a block that is not on the active chain, or further back than
+    /// bonds that stood `age` blocks before it. Once relays make the blocks, those of `turns::STOOD` places before it,
+    /// in the order drawn for them to propose. None for a block that is not on the active chain, or further back than
     /// this node can take its chain.
     #[must_use]
     pub fn voters(&self, id: &Digest, age: u64) -> Option<Voters> {
-        let height = self.blocks.get(id)?.header.height;
+        let height = self.run(id)?.number;
         let at = usize::try_from(height).ok().filter(|_| self.on(id))?;
         let from = self.undos.len().checked_sub(self.active.len() - 1 - at)?;
+        if let Some(course) = self.state.course_before(self.undos.range(from..)) {
+            return Some(course.proposers(height));
+        }
         let since = height.checked_sub(age);
         Some(since.map_or_default(|since| self.state.bonded_before(self.undos.range(from..), since)))
     }
@@ -345,9 +394,10 @@ impl Forks {
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
     ) -> Result<Finished, Refused> {
         self.wanted = Some(*id);
-        let turned = self.turns(id, now, proof_ok)?;
+        let turned = self.turns(id, now, &proof_ok)?;
         let (Finished::Final(_), Some(voters)) = (&turned, self.voters(id, age)) else { return Ok(turned) };
-        let last = Last { at: (self.blocks[id].header.height, *id), voters, proof: proof.to_vec() };
+        let at = (self.run(id).map_or(0, |run| run.number), *id);
+        let last = Last { at, voters, proof: proof.to_vec() };
         // Beside the old one and renamed over it, so a crash leaves one of the two whole.
         let new = self.dir.join("final.new");
         let written =
@@ -355,6 +405,7 @@ impl Forks {
         let disk = |e: io::Error| Refused::Disk(e.kind());
         written.and_then(|()| fs::rename(&new, self.dir.join("final"))).map_err(disk)?;
         self.last = Some(last);
+        self.beside(false, now, &proof_ok)?;
         Ok(turned)
     }
 
@@ -365,21 +416,19 @@ impl Forks {
         now: u64,
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
     ) -> Result<Finished, Refused> {
-        let Some(height) = self.blocks.get(id).map(|known| known.header.height).filter(|_| self.above(id)) else {
-            return Ok(Finished::Not);
-        };
+        let Some(run) = self.run(id).filter(|_| self.above(id)) else { return Ok(Finished::Not) };
         let on = self.on(id);
         if !on {
-            let through =
-                |tip: &Digest, known: &Known| known.header.height >= height && self.ancestor(tip, height) == *id;
-            let chains = self.blocks.iter().filter(|(tip, known)| through(tip, known));
-            let Some(tip) = chains.max_by_key(|(tip, known)| (known.total, **tip)).map(|(tip, _)| *tip) else {
+            let mined = self.blocks[id].header.difficulty > 0;
+            let Some(tip) = (if mined { self.heaviest(Some(id)) } else { Some(*id) }) else {
                 return Ok(Finished::Not);
             };
-            if self.leaves(&tip) {
+            let deep = if mined { self.leaves(&tip) } else { self.gives_up(&run) };
+            if deep {
                 return Ok(Finished::Deep);
             }
-            match self.switch(tip, now, &proof_ok) {
+            let switched = if mined { self.follow(tip, now, &proof_ok) } else { self.switch(tip, now, &proof_ok) };
+            match switched {
                 Err(Refused::Deep) => return Ok(Finished::Deep),
                 switched => switched?,
             }
@@ -390,25 +439,44 @@ impl Forks {
 
     /// Whether the block `id` is on the active chain.
     fn on(&self, id: &Digest) -> bool {
-        let height = self.blocks.get(id).and_then(|known| usize::try_from(known.header.height).ok());
-        height.is_some_and(|height| self.active.get(height) == Some(id))
+        let number = self.run(id).and_then(|run| usize::try_from(run.number).ok());
+        number.is_some_and(|number| self.active.get(number) == Some(id))
     }
 
     /// Whether the chain ending in the block `id` goes through the last final block, and has the block the release
-    /// names where that stands: no other counts. Before any is final the chain with no block does too.
+    /// names where that stands: no other counts. Before any is final the chain with no block does too. A mined chain
+    /// goes through a relay's block if it has the last mined one that came in with it.
     #[must_use]
     pub fn holds(&self, id: &Digest) -> bool {
         let Some(height) = self.blocks.get(id).map(|known| known.header.height) else {
             return self.last.is_none() && self.end(id).is_some();
         };
-        let through = |(at, block): (u64, Digest)| height >= at && self.ancestor(id, at) == block;
+        let through = |fixed: (u64, Digest)| {
+            let (at, block) = self.run(&fixed.1).map_or(fixed, |run| run.mined);
+            height >= at && self.ancestor(id, at) == block
+        };
         self.last.as_ref().is_none_or(|last| through(last.at))
             && self.named.is_none_or(|named| height < named.0 || through(named))
     }
 
-    /// Whether the block `id` stands above the last final block on a chain through it.
+    /// How many of the active chain's last blocks are not on the chain that ends in the block `id`: what a change over
+    /// to that one gives up. None if it leads to no block of the active chain.
+    #[must_use]
+    pub fn against(&self, id: &Digest) -> Option<u64> {
+        let mut at = *id;
+        while !self.on(&at) {
+            at = self.run(&at)?.prev;
+        }
+        Some(self.active.len() as u64 - 1 - self.run(&at)?.number)
+    }
+
+    /// Whether the block `id` stands above the last final block on a chain through it, and took in no other mined block
+    /// than the one the release names at that one's height.
     fn above(&self, id: &Digest) -> bool {
-        self.holds(id) && self.last.as_ref().is_none_or(|last| self.blocks[id].header.height > last.at.0)
+        let Some(Run { number, mined, .. }) = self.run(id) else { return false };
+        let through = |(height, block): (u64, Digest)| mined.0 < height || self.ancestor(&mined.1, height) == block;
+        self.last.as_ref().is_none_or(|last| number > last.at.0 && self.passes(id, last.at))
+            && self.named.is_none_or(through)
     }
 
     /// The state at the active tip.
@@ -417,7 +485,7 @@ impl Forks {
         &self.state
     }
 
-    /// The ID of the active chain's block at `height`, if it is that long.
+    /// The ID of the active chain's block at `height`, if it is that long: its `height`th once relays make the blocks.
     #[must_use]
     pub fn at(&self, height: usize) -> Option<Digest> {
         self.active.get(height).copied()
@@ -427,6 +495,13 @@ impl Forks {
     #[must_use]
     pub fn header(&self, id: &Digest) -> Option<&Header> {
         self.blocks.get(id).map(|known| &known.header)
+    }
+
+    /// The bytes of blocks read from the disk since the start: before and after a question, what it cost, for the
+    /// answer may be a small part of what was read for it.
+    #[must_use]
+    pub fn drawn(&self) -> u64 {
+        self.drawn.load(Relaxed)
     }
 
     /// A known block, if this node still holds it and its proofs.
@@ -513,7 +588,8 @@ impl Forks {
     #[must_use]
     pub fn forged(&self, proof_ok: impl Fn(&Tx, u64) -> bool) -> Option<(Traced, Traced)> {
         let (mut forged, mut merged) = (vec![], vec![]);
-        for (height, id) in (0..).zip(&self.active) {
+        for id in &self.active {
+            let height = self.header(id)?.height;
             for tx in self.block(id)?.txs.iter().filter(|tx| tx.shielded()) {
                 if tx.pruned() {
                     merged.push((height, tx.id()));
@@ -534,6 +610,9 @@ impl Forks {
             let none = *id == [0; 64] || *id == chain::GENESIS_PREV;
             return none.then(|| End::new(*id, 0, 0, (0, (0, 0)), vec![], [[0; 64]; 2]));
         };
+        if last.header.difficulty == 0 {
+            return None; // no mined block stands on a relay's
+        }
         let mut past = vec![];
         let mut at = id;
         while past.len() < chain::MEDIAN_OF
@@ -557,49 +636,49 @@ impl Forks {
         Some(End::new(*id, last.header.height.wrapping_add(1), last.total, from, past, keys))
     }
 
-    /// The block at `height` on the chain that ends with block `id`: zeros if this node does not know it.
+    /// The block at `height` on the mined chain that ends with block `id`: zeros if this node does not know it.
     fn ancestor(&self, id: &Digest, height: u64) -> Digest {
-        let active = |height: u64| usize::try_from(height).ok().and_then(|height| self.active.get(height));
         let mut at = id;
         while let Some(Known { header, .. }) = self.blocks.get(at) {
             if header.height == height {
                 return *at;
             }
-            if active(header.height) == Some(at) {
-                return active(height).copied().unwrap_or([0; 64]);
+            if self.mined_at(header.height) == Some(*at) {
+                return self.mined_at(height).unwrap_or([0; 64]);
             }
             at = &header.prev;
         }
         [0; 64]
     }
 
-    /// Blocks of the active chain that tell a peer where this node is: the last, then back by 1, 2, 4 and so on,
+    /// Blocks of the mined chain that tell a peer where this node is: the last, then back by 1, 2, 4 and so on,
     /// with the block `DEEPEST` back among them, then the first. A peer's headers start at the first it holds, and
     /// the chain they make is judged deep from there (`far`): without that block a fork 256 to 287 back was met at
     /// 511 and left, though `take` takes it.
     #[must_use]
     pub fn locator(&self) -> Vec<Digest> {
-        let (mut ids, mut back, deepest) = (vec![], 0, usize::try_from(DEEPEST).unwrap_or(usize::MAX));
-        while back < self.active.len() {
-            ids.push(self.active[self.active.len() - 1 - back]);
-            back = if back < deepest && back * 2 + 1 > deepest { deepest } else { back * 2 + 1 };
+        let (mut ids, mut back) = (vec![], 0);
+        while let Some(id) = self.mined().checked_sub(1 + back).and_then(|height| self.mined_at(height)) {
+            ids.push(id);
+            back = if back < DEEPEST && back * 2 + 1 > DEEPEST { DEEPEST } else { back * 2 + 1 };
         }
         ids.extend(self.active.first().filter(|first| ids.last() != Some(first)));
         ids
     }
 
-    /// Up to `most` headers of the active chain: those after the first block of `locator` that is on it, or from the
+    /// Up to `most` headers of the mined chain: those after the first block of `locator` that is on it, or from the
     /// chain's first block if none is. All are in memory, so the question reads nothing from the disk.
     #[must_use]
     pub fn after(&self, locator: &[Digest], most: usize) -> Vec<Header> {
-        self.active[self.past(locator)..].iter().take(most).filter_map(|id| self.header(id).cloned()).collect()
+        let ids = (self.past(locator)..).map_while(|height| self.mined_at(height));
+        ids.take(most).filter_map(|id| self.header(&id).cloned()).collect()
     }
 
-    /// The height after the first block of `locator` that is on the active chain, 0 if none is.
-    fn past(&self, locator: &[Digest]) -> usize {
+    /// The height after the first block of `locator` that is on the mined chain, 0 if none is.
+    fn past(&self, locator: &[Digest]) -> u64 {
         let on_chain = |id: &Digest| {
-            let height = usize::try_from(self.blocks.get(id)?.header.height).ok()?;
-            (self.active.get(height) == Some(id)).then_some(height + 1)
+            let height = self.header(id).filter(|h| h.difficulty > 0)?.height;
+            (self.mined_at(height) == Some(*id)).then_some(height + 1)
         };
         locator.iter().find_map(on_chain).unwrap_or(0)
     }
@@ -652,46 +731,45 @@ impl Forks {
             return Ok(false);
         }
         state::unmerged(block).map_err(Refused::Invalid)?;
+        let back = relayed(&header) && at.is_some();
+        if header.difficulty == 0 {
+            // No work, so only a voter's word for it brings one in, and that is not heard here.
+            return at.map_or(Err(Refused::Header), |at| self.put_back(header, at));
+        }
         let (total, key) = self.fits(&header, now)?;
+        let run = if relayed(&header) { self.stands(block, at.is_none())?.map(Box::new) } else { None };
         let work = chain::work_of(&header, &key, work);
         if !chain::meets(&work, header.difficulty) {
             return Err(Refused::Work);
         }
-        let at = if let Some(at) = at {
-            at
-        } else {
-            // Its header's own, before it is kept under the header's ID: another body kept there would stand
-            // in the way of the true one.
-            if block.encode().len() > tx::BLOCK + tx::PROOFS
-                || unproven(block)
-                || !block.rooted()
-                || !late_holds(block, proof_ok)
-            {
-                return Err(Refused::Header);
-            }
-            let disk = |e: io::Error| Refused::Disk(e.kind());
-            // The merge after the proofs: both are dropped together.
-            let proofs = block.txs.iter().map(|tx| &tx.proof).chain([&block.merge]);
-            let proofs: Vec<u8> = proofs.flat_map(|proof| [&len(proof)[..], proof].concat()).collect();
-            let (file, start) = self.proofs.append(&proofs).map_err(disk)?;
-            let record = [&work[..], &file.to_le_bytes(), &start.to_le_bytes(), &block.light()].concat();
-            self.store.append(&record).map_err(disk)?
-        };
-        self.blocks.insert(id, Known { header, total, at });
+        let at = at.map_or_else(|| self.keeps(block, &work, proof_ok), Ok)?;
+        self.blocks.insert(id, Known { header, total, at, run });
         // Of a chain that leaves the last final block a block is kept and no more, with no blame for who sent it:
         // they may not know of the votes. One through it replaces an active chain that is not, whatever its work:
-        // a node that opens on a snapshot from before it changed chains.
-        let active = self.active.last().copied();
-        let heavier = total > active.map_or(0, |id| self.blocks[&id].total);
-        if !self.holds(&id) || !(heavier || active.is_some_and(|tip| !self.holds(&tip))) {
+        // a node that opens on a snapshot from before it changed chains. Those beside the active chain are gone
+        // through together once all are read back.
+        if back || !self.leads(&id, total) {
             return Ok(false);
         }
         if self.leaves(&id) && !self.outweighs(total) {
             return Err(Refused::Deep);
         }
-        self.switch(id, now, proof_ok)?;
+        self.follow(id, now, proof_ok)?;
         self.undos.drain(..self.undos.len().saturating_sub(KEEP));
         Ok(true)
+    }
+
+    /// Writes `block` with its `work` to the block files, and its proofs beside it, if it is whole and its header's
+    /// own: another body kept under the header's ID would stand in the way of the true one.
+    fn keeps(&mut self, block: &Block, work: &[u8; 32], proof_ok: &impl Fn(Proved<'_>) -> bool) -> Result<At, Refused> {
+        let fits = block.encode().len() <= tx::BLOCK + tx::PROOFS;
+        check(fits && !unproven(block) && block.rooted() && late_holds(block, proof_ok), Refused::Header)?;
+        // The merge after the proofs: both are dropped together.
+        let proofs = block.txs.iter().map(|tx| &tx.proof).chain([&block.merge]);
+        let proofs: Vec<u8> = proofs.flat_map(|proof| [&len(proof)[..], proof].concat()).collect();
+        let (file, start) = self.proofs.append(&proofs)?;
+        let record = [&work[..], &file.to_le_bytes(), &start.to_le_bytes(), &block.light()].concat();
+        Ok(self.store.append(&record)?)
     }
 
     /// Whether a chain that goes on from `end` branches off below the blocks this node keeps: it takes it only
@@ -704,7 +782,7 @@ impl Forks {
     /// Whether a chain that goes on from `end` leaves the active one more than `DEEPEST` blocks below its end.
     #[must_use]
     pub fn far(&self, end: &End) -> bool {
-        end.height.saturating_add(DEEPEST) < self.state.height()
+        end.height.saturating_add(DEEPEST) < self.mined()
     }
 
     /// Whether a chain of `total` work is taken though it leaves the active one more than `DEEPEST` back: it has
@@ -713,18 +791,18 @@ impl Forks {
     /// the real one.
     #[must_use]
     pub fn outweighs(&self, total: u128) -> bool {
-        total / 2 >= self.active.last().map_or(0, |id| self.blocks[id].total)
+        total / 2 >= self.total()
     }
 
     /// Whether the chain ending in `tip` leaves the active one more than `DEEPEST` blocks below its end.
     fn leaves(&self, tip: &Digest) -> bool {
-        let Some(below) = self.state.height().checked_sub(DEEPEST) else { return false };
-        usize::try_from(below).ok().and_then(|at| self.active.get(at)) != Some(&self.ancestor(tip, below))
+        let Some(below) = self.mined().checked_sub(DEEPEST) else { return false };
+        self.mined_at(below) != Some(self.ancestor(tip, below))
     }
 
-    /// The lowest height a node still holds blocks and undo data for.
+    /// The lowest height a node still holds mined blocks and undo data for.
     fn floor(&self) -> u64 {
-        self.state.height().saturating_sub(KEEP as u64)
+        self.mined().saturating_sub(KEEP as u64)
     }
 
     /// The work of the chain up to a block with this header and the RandomX key it is mined under, if the header is
@@ -766,19 +844,19 @@ impl Forks {
         let mut branch = vec![];
         let mut at = tip;
         let fork = loop {
-            let Some(known) = self.blocks.get(&at) else {
+            let Some(run) = self.run(&at) else {
                 self.forget(&branch); // built on a block that was forgotten for breaking a rule
                 return Err(Refused::Invalid(Reject::Prev));
             };
-            let height = usize::try_from(known.header.height).unwrap_or(usize::MAX);
-            if self.active.get(height) == Some(&at) {
-                break height + 1;
+            let number = usize::try_from(run.number).unwrap_or(usize::MAX);
+            if self.active.get(number) == Some(&at) {
+                break number + 1;
             }
             branch.push(at);
-            if known.header.height == 0 {
+            if number == 0 {
                 break 0;
             }
-            at = known.header.prev;
+            at = run.prev;
         };
         // Blocks that come in below where `shed` and a merging node have reached are looked at again.
         if fork < self.active.len() {
@@ -831,9 +909,15 @@ impl Forks {
         }
     }
 
+    /// Forgets blocks that break a rule or stand on one that does. From `money::RELAYS_FROM` on they are marked
+    /// instead: a mined one is still on the mined chain, where its reward may come in though its payments never do.
     fn forget(&mut self, ids: &[Digest]) {
         for id in ids {
-            self.blocks.remove(id);
+            if self.header(id).is_some_and(relayed) {
+                self.bad.insert(*id);
+            } else {
+                self.blocks.remove(id);
+            }
         }
     }
 
@@ -852,7 +936,18 @@ impl Forks {
             if proven && unproven(&block) {
                 return Err((*id, Refused::Deep));
             }
-            let undo = self.state.apply(&block, &work, now, proof_ok, &self.machine).map_err(|why| {
+            let taken = match self.run(id).filter(|_| relayed(&block.header)) {
+                Some(run) => Some(self.taken_in(&run).map_err(|why| (*id, why))?),
+                None => None,
+            };
+            let applied = match taken {
+                Some(mined) => {
+                    let mined: Vec<&Block> = mined.iter().collect();
+                    self.state.relayed(&block, &mined, now, proof_ok, &self.machine)
+                }
+                None => self.state.apply(&block, &work, now, proof_ok, &self.machine),
+            };
+            let undo = applied.map_err(|why| {
                 let short = why == Reject::Machine;
                 (*id, if short { Refused::Disk(ErrorKind::OutOfMemory) } else { Refused::Invalid(why) })
             })?;
@@ -865,6 +960,7 @@ impl Forks {
     /// The block recorded at `at` and its work, with its proofs if `proofs` asks for them and they are still held.
     fn read(&self, at: At, proofs: bool) -> io::Result<(Block, [u8; 32])> {
         let record = self.store.read(at)?;
+        self.drawn.fetch_add(record.len() as u64, Relaxed);
         let mut b = &record[..];
         let (work, file, start) = (take(&mut b).copied(), take(&mut b).copied(), take(&mut b).copied());
         let block = Block::decode(b).zip(work).zip(file.zip(start));
@@ -880,6 +976,7 @@ impl Forks {
         };
         match held {
             Ok(held) => {
+                self.drawn.fetch_add(held.len() as u64, Relaxed);
                 let mut held = &held[..];
                 for kept in block.txs.iter_mut().map(|tx| &mut tx.proof).chain([&mut block.merge]) {
                     let len = take(&mut held).map(|len| u32::from_le_bytes(*len) as usize);
@@ -913,13 +1010,18 @@ impl Forks {
     /// # Errors
     /// If a new block file cannot be made.
     pub fn snapshot(&mut self) -> io::Result<Snapshot> {
-        let (from, proofs, floor, active) = (self.store.turn()?, self.proofs.turn()?, self.floor(), &self.active);
-        let on_chain =
-            |id: &Digest, h: &Header| usize::try_from(h.height).is_ok_and(|height| active.get(height) == Some(id));
-        let archive = self.archive;
-        self.blocks.retain(|id, known| archive || known.header.height >= floor || on_chain(id, &known.header));
+        let (from, proofs) = (self.store.turn()?, self.proofs.turn()?);
+        let floors = Floors(self.floor(), self.state.height().saturating_sub(KEEP as u64));
+        let old = |(id, known): (&Digest, &Known)| {
+            (!self.archive && !floors.hold(&known.header) && !self.on_chain(id)).then_some(*id)
+        };
+        let old: Vec<Digest> = self.blocks.iter().filter_map(old).collect();
+        for id in &old {
+            self.blocks.remove(id);
+        }
         let blocks = &self.blocks;
         self.checked.retain(|id| blocks.contains_key(id));
+        self.bad.retain(|id| blocks.contains_key(id));
 
         // In parts, so the state, which is most of it, is in memory once more and not twice.
         let state = self.state.encode();
@@ -929,11 +1031,21 @@ impl Forks {
             b.extend((undo.len() as u64).to_le_bytes());
             b.extend(undo);
         }
-        for Known { header, total, at } in self.blocks.values() {
+        for Known { header, total, at, run } in self.blocks.values() {
             b.extend([&header.encode()[..], &total.to_le_bytes(), &at.0.to_le_bytes(), &at.1.to_le_bytes()].concat());
+            if relayed(header) {
+                b.push(u8::from(run.is_some()));
+                b.extend(run.iter().flat_map(|run| run.encode()));
+            }
         }
         self.saved = self.state.height();
-        Ok(Snapshot { parts: [start, state, b], dir: self.dir.clone(), floor, proofs })
+        Ok(Snapshot { parts: [start, state, b], dir: self.dir.clone(), floors, proofs })
+    }
+
+    /// Whether the block `id` is on the active chain or on this node's mined one.
+    fn on_chain(&self, id: &Digest) -> bool {
+        let mined = |h: &Header| h.difficulty > 0 && self.mined_at(h.height) == Some(*id);
+        self.on(id) || self.header(id).is_some_and(mined)
     }
 
     /// Drops, once `snapshot` is written, what a node no longer needs: block files with nothing at or above its
@@ -945,15 +1057,12 @@ impl Forks {
         if self.archive {
             return Ok(());
         }
-        let (floor, proofs, active) = (snapshot.floor, snapshot.proofs, &self.active);
-        let on_chain =
-            |id: &Digest, h: &Header| usize::try_from(h.height).is_ok_and(|height| active.get(height) == Some(id));
-        let needed = self.blocks.values().filter(|known| known.header.height >= floor);
+        let (floors, proofs) = (snapshot.floors, snapshot.proofs);
+        let needed = self.blocks.values().filter(|known| floors.hold(&known.header));
         self.store.keep(&needed.map(|known| known.at.0).collect())?;
         // The proofs of side branches above the floor stay too, so a switch onto one within `KEEP` blocks
         // needs no archive node.
-        let side =
-            self.blocks.iter().filter(|(id, known)| known.header.height >= floor && !on_chain(id, &known.header));
+        let side = self.blocks.iter().filter(|(id, known)| floors.hold(&known.header) && !self.on_chain(id));
         let files = side.filter_map(|(_, known)| self.store.read(known.at).ok()?.get(32..36)?.try_into().ok());
         let kept = files.map(u32::from_le_bytes).chain([proofs - 1]).collect();
         self.proofs.keep(&kept)
@@ -1005,7 +1114,12 @@ fn snapshot(mut b: &[u8]) -> Option<Opened> {
         let header = Header::decode(b)?;
         let total = u128::from_le_bytes(*take(b)?);
         let at = (u32::from_le_bytes(*take(b)?), u64::from_le_bytes(*take(b)?));
-        blocks.insert(header.id(), Known { header, total, at });
+        let run = match relayed(&header).then(|| take::<1>(b)) {
+            None | Some(Some([0])) => None,
+            Some(Some([1])) => Some(Box::new(Run::decode(b)?)),
+            Some(_) => return None,
+        };
+        blocks.insert(header.id(), Known { header, total, at, run });
     }
     Some((from, state, undos, blocks))
 }
@@ -1027,6 +1141,10 @@ impl Last {
     }
 }
 
+fn check(holds: bool, refused: Refused) -> Result<(), Refused> {
+    if holds { Ok(()) } else { Err(refused) }
+}
+
 /// A proof's length as it is written before it.
 fn len(proof: &[u8]) -> [u8; 4] {
     u32::try_from(proof.len()).unwrap_or(u32::MAX).to_le_bytes()
@@ -1046,6 +1164,9 @@ fn part<'a>(b: &mut &'a [u8]) -> Option<&'a [u8]> {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "relay-blocks")]
+    mod relayed;
+
     use super::*;
     use std::sync::LazyLock;
 
@@ -1077,7 +1198,16 @@ mod tests {
             txs: [0; 64],
             nonce,
         };
-        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![] };
+        let mut b = Block {
+            header,
+            coinbase,
+            reports: vec![],
+            wrongs: vec![],
+            txs,
+            merge: vec![],
+            results: vec![],
+            link: None,
+        };
         b.header.txs = b.txs_root();
         b
     }

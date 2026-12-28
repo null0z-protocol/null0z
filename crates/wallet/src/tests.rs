@@ -204,6 +204,44 @@ fn a_first_relay_with_no_key_for_packets_is_passed_over_stays_kept_and_is_gone_b
     let names: Vec<[u8; 32]> = after.iter().map(|(name, _)| *name).collect();
     let again = first(stand(&notices), &names, &registered, height, &[4; 32]);
     assert_eq!(name(&again[0]), names[0], "with a key again it is the first again");
+    // Of two notices of one relay the later stands, whichever comes first.
+    let mut later = Notice { time: 1, ..notices[0].clone() };
+    *later.signature = keys::Identity::new([1; 32]).notice(&later.signed(), [1; 32]);
+    let two = [notices[0].clone(), later.clone()];
+    assert_eq!((stand(&two), stand(&[later.clone(), two[0].clone()])), (vec![later.clone()], vec![later]));
+}
+
+#[test]
+fn a_relay_that_leaves_a_third_out_at_each_reading_is_found_at_the_second() {
+    let at = 2_000_000_000;
+    let notice = |i: u8, time| Notice {
+        key: Box::new([i; peer::AM_KEY]),
+        bond: [i; 64],
+        place: std::net::SocketAddr::from(([10, i, 0, 1], 1)),
+        route: [i; route::KEY],
+        time,
+        signature: Box::new([0; peer::AM_SIGNATURE]),
+    };
+    let notices: Vec<Notice> = (1..=9).map(|i| notice(i, at)).collect();
+    let name = |notice: &Notice| keys::node_name(&notice.key);
+    let since: Vec<_> = notices.iter().map(|notice| (name(notice), [notice.key[0]; keys::T_ADDR], 1)).collect();
+    let names = |known: &[([u8; 32], u64)]| known.iter().map(|(name, _)| *name).collect::<Vec<_>>();
+    let all = known(vec![], &notices, &since, at);
+    // A third is let pass; the next third is held against all nine, and not against the six it named.
+    assert_eq!(left_out(&notices[..6], &names(&all)), None);
+    let six = known(all, &notices[..6], &since, at + 1);
+    assert_eq!((six.len(), left_out(&notices[..4], &names(&six))), (9, Some(5)));
+    // One whose bond ended goes at once, and one with no new notice after two weeks, though its old one is said.
+    assert_eq!(known(six.clone(), &notices[..6], &since[..8], at + 2).len(), 8);
+    assert_eq!(known(six.clone(), &notices[..6], &since, at + KNOWN - 1).len(), 9);
+    assert_eq!(known(six.clone(), &notices[..6], &since, at + KNOWN).len(), 0);
+    let new: Vec<Notice> = (1..=6).map(|i| notice(i, at + KNOWN)).collect();
+    assert_eq!(names(&known(six.clone(), &new, &since, at + KNOWN)), names(&six)[..6]);
+    // Older ones named again have none forgotten, and one dated ahead is known no longer for it.
+    let old: Vec<Notice> = (1..=9).map(|i| notice(i, 0)).collect();
+    assert_eq!(known(six, &old, &since, at + KNOWN - 1).len(), 9);
+    let ahead = known(vec![], &[notice(1, u64::MAX)], &since, at);
+    assert_eq!(known(ahead, &[], &since, at + KNOWN).len(), 0);
 }
 
 #[test]
@@ -1015,7 +1053,8 @@ fn block(state: &mut state::State, miner: &Address, txs: Vec<Tx>) -> Block {
         nonce: 0,
     };
     let coinbase = coinbase::pay(height, &[(miner.clone(), money::reward(height) + fees)], [1; 32]);
-    let mut block = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![] };
+    let mut block =
+        Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![], link: None };
     block.header.txs = block.txs_root();
     state.apply(&block, &[0; 32], block.header.time, |_| true, &state::Machine::here()).unwrap();
     Block::decode(&block.encode()).unwrap()
@@ -2943,15 +2982,13 @@ fn a_secret_and_its_lock_are_text_and_one_is_not_taken_for_the_other() {
 fn a_coin_any_block_spends_is_known_as_gone_while_a_relays_word_holds() {
     let (keys, coin) = (keys::transparent(&SEED, 0), ([5; 64], 0));
     let mut ledger = Ledger::new(Viewer::new(&SEED, 1));
-    let mut spends = state::genesis();
     let signed = Public { tx: coin.0, index: coin.1, address: 0, value: 2_000 };
     let back = vec![TOutput { value: 1_000, t_addr: keys::t_address(&keys) }];
-    spends.txs = vec![pay(&SEED, &[signed], back, None, 1_000, 0, [1; 32]).unwrap()];
-    ledger.spending(&spends);
+    let spends = [pay(&SEED, &[signed], back, None, 1_000, 0, [1; 32]).unwrap()];
+    ledger.spending(&spends, 0);
     assert_eq!(ledger.gone, [(0, coin)], "the wallet's or not");
     for (height, held) in [(peer::ENDS - 1, 1), (peer::ENDS, 0)] {
-        (spends.header.height, spends.txs) = (height, vec![]);
-        ledger.spending(&spends);
+        ledger.spending(&[], height);
         assert_eq!(ledger.gone.len(), held);
     }
 }

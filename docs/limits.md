@@ -1,7 +1,7 @@
 # Limits, trust and claims
 
-What a user of Null0z has to trust, what is still classical, and what each claim rests on, as of release 27b (protocol
-20). Planned work is on the [roadmap](https://null0z.org/technology#roadmap).
+What a user of Null0z has to trust, what is still classical, and what each claim rests on, as of release 29 (protocol
+22). Planned work is on the [roadmap](https://null0z.org/technology#roadmap).
 
 ## Who holds which keys
 
@@ -10,8 +10,8 @@ What a user of Null0z has to trust, what is still classical, and what each claim
 | Release key of the public test network (`release/testnet-1.key`, ML-DSA-87 and SLH-DSA, both needed) | The project; its words lie on the computer that makes the releases | Sign programs that `wallet release-check` accepts, from release 26b on; the key before it signed those up to 26. It cannot touch coins or the chain. |
 | Release key of the main network | Not made | A build for that network refuses every release check. |
 | Treasury address (6.9% of the subsidy for four years, `money::treasury`) | A placeholder whose seed is public (`coinbase::TREASURY`) | Anyone can spend what it is paid, once it matures. The test networks' coins have no value. |
-| Node identity keys (ML-DSA-87, file `identity`) | Each node's operator | Prove that a node is the one a peer named (`release/peers` names three), and sign as the relay it is. Whoever has one can pose as that node and, for a relay, cost it the pay still held. |
-| Relay bonds (`wallet relay-bond`) | Each relay's owner, in a wallet | Register a relay on the chain. The chain holds the bond for a term of 26 periods and renews it, unless its owner ends it, it holds less than the bond then asked, or the relay passed none of the checks reported in its last period. |
+| Node identity keys (ML-DSA-87, file `identity`) | Each node's operator | Prove that a node is the one a peer named (`release/peers` names three), and sign as the relay it is, its votes on blocks included. Whoever has one can pose as that node and, for a relay, cost it the pay still held and, by two votes against each other, part of its bond or all of it. |
+| Relay bonds (`wallet relay-bond`) | Each relay's owner, in a wallet | Register a relay on the chain. The chain holds the bond for a term of 26 periods and renews it, unless its owner ends it, it holds less than the bond then asked, or the relay passed none of the checks reported in its last period. Two votes against each other cost it at least a hundredth of the bond, and all of it if relays with a third of the bonded coins did the same. |
 | Spend keys, view keys, `nk` | Each wallet, from its 24 words | Everything over that wallet's coins. There is no master view key, no freeze of NLZ and no key escrow. |
 
 A token's marks are fixed when it is made: Public only, which keeps it out of the private balance, or Freezable, which
@@ -32,6 +32,17 @@ it is no part of the protocol). A node or wallet needs none of these: any node c
 checked by work and rules, not by who served it. A path takes three relays. A party with a share f of the relays holds
 both ends of about f² of all paths. A wallet keeps three first relays for 60 days, so for one whose first relay in use
 is that party's it is about f. On the public test network one operator runs every relay.
+
+## Who makes a block final
+
+More than two thirds of the bonded coins that count make a block final. So relays with a third of them or more can keep
+blocks from becoming final, by staying silent: blocks go on by work, as before the votes. Two blocks can be final after
+the same one only if relays with more than a third signed votes against each other. Whoever holds two such votes of a
+relay can have its bond cut.
+
+On the public test network votes are on trial. A relay there votes only where every relay of the decision is one its
+operator has named (the file `ours`). With any other relay among them it gives no vote, no block becomes final, and
+blocks go on by work. One operator runs every relay: its votes decide what is final.
 
 ## What is still classical, and what is not
 
@@ -90,11 +101,11 @@ soundness error is at most 2^-256, in the Johnson-bound regime (`proof::BITS`).
 | Relays registered by bond, checked by each other and paid by those checks | Runs; numbers provisional |
 | Tokens, NFTs and contracts, public and private | Runs |
 | Atomic swaps with Bitcoin, Litecoin and EVM chains, and escrow | In the `wallet` program |
-| Consensus: miners make the blocks, and the valid chain with the most work holds; a node goes back more than 288 blocks only for twice the work | Runs |
-| Final blocks by the votes of bonded relays (`money::VOTES_FROM`) | On from block 60 in the 5-second build, off in the other two |
+| Consensus: miners make the blocks, and the valid chain with the most work holds, but none that leaves a final block; a node goes back more than 288 blocks only for twice the work | Runs |
+| Final blocks by the votes of bonded relays (`money::VOTES_FROM`) | On from block 4,300 of the public test network, on trial, and from block 60 in the 5-second build; off in the standard one |
 | Savings a backup wallet can recover after a lock: a year, a day on the public test network | In the command-line wallet; numbers provisional |
 | Desktop app for Windows, an app for Android, and the wallet and node for Windows and Linux | Released, signed |
-| Release builds that anyone can make again (`release/make.cmd`, `tools/linux-release.sh`, `BUILDINFO.txt`) | GitHub's builds of release 27b's programs are the same to the byte |
+| Release builds that anyone can make again (`release/make.cmd`, `tools/linux-release.sh`, `BUILDINFO.txt`) | GitHub's builds of release 28's programs are the same to the byte |
 
 ## What a node and a wallet hold
 
@@ -103,7 +114,11 @@ soundness error is at most 2^-256, in the Johnson-bound regime (`proof::BITS`).
   of the rest) and does not check payments' proofs. It cannot know of a chain it is not shown. On its first reading it
   depends on the nodes it names, of which one honest one is enough. After that it reads through three relays while they
   answer, and the last of them answers its questions. If none does, it reads from the node itself, except for a payment,
-  which waits. A node on the same computer is asked directly.
+  which waits. A node on the same computer is asked directly. Where relays vote, a wallet that comes back takes the word
+  of relays with more than two thirds of the bonded coins, by its own list of them, in place of the work of the blocks
+  up to the newest final one. It still reads those blocks and checks every other rule, and it does so only if its own
+  last block is at most twelve of the relays' pay periods old; on the public test network, while votes are on trial,
+  twelve weeks, though a relay's bond there can be free after three and a half days.
 - **Keys** are held by the wallet's program. It speaks to no hardware wallet.
 - **The 24 words** are the wallet. Whoever has them has the coins, and nothing else recovers them but savings made for a
   backup wallet.

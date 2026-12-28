@@ -15,6 +15,8 @@ test-network = ["chain/test-network", "money/test-network"]
 # The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
 # own, so its transactions are no other network's.
 public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network"]
+# Relays make the blocks from an early height, for the tests alone: no network has a height for that.
+relay-blocks = ["test-network", "money/relay-blocks"]
 # The privacy tests' trace of packet times (`trace`), for a test network of one's own; no release or server has it.
 privacy-tests = []
 
@@ -37,6 +39,7 @@ proof = { version = "0.1.0", path = "../proof" }
 rpc = { version = "0.1.0", path = "../rpc" }
 randomx = { version = "0.1.0", path = "../randomx" }
 route = { version = "0.1.0", path = "../route" }
+turns = { version = "0.1.0", path = "../turns" }
 tx = { version = "0.1.0", path = "../tx" }
 zeroize = "=1.9.2" # wipes secrets when dropped
 

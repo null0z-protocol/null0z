@@ -8,7 +8,7 @@
 use coinbase::wrong::{Proof, Votes, Wrong};
 use finality::{Act, Decision, Id, Judge, Message, Said, Step};
 use forks::Voters;
-use hash::Digest;
+use hash::{Digest, Tag};
 use keys::{T_KEY, T_SIGNATURE};
 use peer::{Final, Signed, Vote};
 use std::cmp::Reverse;
@@ -25,7 +25,7 @@ const VOTE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2_000 
 const MORE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2_000 });
 const LONGEST: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 60 });
 /// Votes kept of one other relay beside those the decision rests on: in the decision that runs, as many of rounds beyond
-/// the next, and of decisions after it.
+/// the next, and of its proposals that wait for their block; and of decisions after it.
 const EACH: usize = 64;
 const AHEAD: usize = 16;
 /// Seconds after a clock's time that a block known by then may be dated at most: as far as a block's time may run ahead
@@ -86,6 +86,8 @@ pub enum Proved {
 pub enum Out {
     /// This relay's own vote, for every peer.
     Say(Vote),
+    /// A vote this node's part rests on, for every peer again: one that had no room for it as it came may have now.
+    Again(Vote),
     /// A block is final by this proof. The node marks it, fetching it first if it is not here, and then names the
     /// next decision ([`Voting::decide`]).
     Final(Final),
@@ -102,13 +104,15 @@ pub struct Voting {
     after: (u64, Id),
     /// The relays of the decision.
     list: Voters,
-    /// The decision, once it has begun: with a block that may be proposed, or with a vote.
+    /// The decision, once it has begun ([`Voting::may_begin`]).
     decision: Option<Decision>,
+    /// The last round in which this node handed on what its part rests on.
+    handed: u32,
     /// Whether this relay signs in it.
     voter: bool,
     /// The votes taken in it.
     taken: Vec<Vote>,
-    /// Proposals whose block is not here yet, each with its voter's place on the list.
+    /// Proposals whose block is not here yet, each with its voter's place on the list: at most `EACH` of one.
     waiting: Vec<(usize, Message)>,
     /// Whether votes were taken since all were last handed to the decision together.
     fresh: bool,
@@ -141,6 +145,11 @@ pub struct Voting {
     shown: u64,
     /// Whether the chain has caught up since the start: until then the bar is not whole.
     synced: bool,
+    /// Whether the decisions named since the start may be ones it signed in before it: its file may be an old copy.
+    old: bool,
+    /// Whether it still listens in this decision before it votes, and until when once that has begun.
+    listens: bool,
+    until: Option<Instant>,
     /// The last block this relay gave a first or a second vote.
     voted: Option<Id>,
     file: PathBuf,
@@ -156,6 +165,9 @@ impl Voting {
     #[must_use]
     pub fn open(dir: &Path, zero: Id, latest: u64) -> Voting {
         let file = dir.join("votes");
+        if let Err(e) = renews(dir, &zero) {
+            eprintln!("the files of this relay's votes cannot be written: {e}");
+        }
         let two = |two: &[Vec<u8>]| Some([Final::decode(two.first()?)?, Final::decode(two.get(1)?)?]);
         let splits: Vec<_> = parts(&dir.join(SPLITS), &zero).chunks(2).filter_map(two).collect();
         let wrongs =
@@ -173,6 +185,7 @@ impl Voting {
             after: (0, [0; 64]),
             list: Vec::new(),
             decision: None,
+            handed: 0,
             voter: false,
             taken: Vec::new(),
             waiting: Vec::new(),
@@ -183,11 +196,14 @@ impl Voting {
             done: None,
             ahead: Vec::new(),
             proofs,
-            signed: std::fs::read(&file).ok().and_then(|bytes| read(&bytes, &zero)),
+            signed: last(&file).and_then(|(_, bytes)| read(&bytes, &zero)),
             lost: Instant::now(),
             since: latest.saturating_add(LATER),
             shown: 0,
             synced: false,
+            old: true,
+            listens: false,
+            until: None,
             voted: None,
             file,
             zero,
@@ -224,15 +240,17 @@ impl Voting {
         self.older(now.saturating_sub(self.lost.elapsed().as_secs()));
         if self.synced && time > self.since {
             self.signed.get_or_insert(NEVER);
+            self.old = false;
         }
         (self.after, self.list, self.decision) = (after, list, None);
         (self.taken, self.waiting, self.waits, self.wrong) = Default::default();
-        (self.fresh, self.proposing) = (false, false);
+        (self.fresh, self.proposing, self.handed) = (false, false, 0);
         // A relay signs in a decision later than the last it signed in, and goes on in that one with what its file
         // has, its own votes sent again as they were.
         let listed = self.me.is_some_and(|me| self.place(&me).is_some());
         let signed = self.signed.as_ref().filter(|(last, _)| listed && (after.0 > last.0 || after == *last));
         self.voter = signed.is_some();
+        (self.listens, self.until) = (self.old && signed.is_some(), None);
         if let Some((_, votes)) = signed.filter(|(last, _)| *last == after) {
             (self.taken, self.fresh) = (votes.clone(), true);
             let own = votes.iter().filter(|vote| Some(vote.relay) == self.me);
@@ -242,6 +260,12 @@ impl Voting {
         self.ahead = later;
         self.ahead.retain(|vote| vote.after.0 > after.0);
         now
+    }
+
+    /// Has this relay sign nothing in the decision just named, as if it were not on the list. Called right after
+    /// [`Voting::decide`], before any vote is heard.
+    pub fn abstains(&mut self) {
+        self.voter = false;
     }
 
     /// Keeps the proof of a final block, in a file of its own too, and drops the oldest beyond what is kept: a node that
@@ -303,9 +327,20 @@ impl Voting {
         self.since = self.since.max(now.saturating_add(LATER));
     }
 
+    /// The decision that runs, once it has begun: what it says of rounds and turns is asked there.
+    #[must_use]
+    pub fn decision(&self) -> Option<&Decision> {
+        self.decision.as_ref()
+    }
+
     /// The relays of the decision that runs: their keys are needed until it is over, bonded or not.
     pub fn relays_of(&self) -> impl Iterator<Item = [u8; 32]> {
         self.list.iter().map(|(name, _)| *name)
+    }
+
+    /// The proposals kept of the decision that runs, in the order they came.
+    pub fn proposals(&self) -> impl Iterator<Item = &Vote> {
+        self.taken.iter().filter(|vote| matches!(vote.message.said, Said::Proposal(..)))
     }
 
     /// The last final block, which names the decision that runs.
@@ -350,6 +385,14 @@ impl Voting {
         self.taken.iter().filter(handed).cloned().collect()
     }
 
+    /// Of the votes of the relay `name` kept here, the one of the latest decision and round, whichever came last: an old
+    /// copy of its file lacks that one before any other.
+    #[must_use]
+    pub fn of(&self, name: &[u8; 32]) -> Option<Vote> {
+        let theirs = self.taken.iter().chain(&self.ahead).filter(|vote| vote.relay == *name);
+        theirs.max_by_key(|vote| (vote.after.0, vote.message)).cloned()
+    }
+
     /// What the votes came to since this was last asked.
     pub fn out(&mut self) -> Vec<Out> {
         std::mem::take(&mut self.out)
@@ -369,12 +412,18 @@ impl Voting {
             vote.after != self.after
                 || self.done.is_some()
                 || self.taken.iter().any(|other| other.relay == vote.relay && other.message == vote.message)
-                || alike.filter(|other| like(&other.message)).count() >= 2
+                || alike.filter(|other| like(&other.message)).count() >= 2 && !self.completes(vote)
         };
         let Some(key) = chain.key(&vote.relay).filter(|_| !full) else { return Heard::Dropped };
         // The signature last: it is the work.
         if !keys::vote_verify(&key, &vote.signed(), &vote.signature) {
             return Heard::Forged;
+        }
+        // It signed this, and its file does not have it. Where the chain is behind the file, it may well have it.
+        let same = |other: &Vote| other.relay == vote.relay && other.message == vote.message;
+        let lacks = |(last, votes): &Signings| vote.after.0 > last.0 || vote.after == *last && !votes.iter().any(same);
+        if Some(vote.relay) == self.me && self.signed.as_ref().is_some_and(lacks) {
+            self.disowns();
         }
         if ahead {
             self.ahead.push(vote.clone());
@@ -383,16 +432,62 @@ impl Voting {
         self.blames(vote, chain);
         self.keeps(vote.clone());
         if self.decision.is_none() {
+            if !self.may_begin(chain) || self.listening(now) {
+                return Heard::New;
+            }
             self.begins(chain, now);
         }
         match vote.message.said {
-            Said::Proposal(block, None) if !chain.known(&block) => self.waiting.push((from, vote.message)),
-            _ => {
-                let acts = self.decision.as_mut().map(|decision| decision.heard(from, vote.message, chain));
-                self.acts(acts.unwrap_or_default(), chain, now);
-            }
+            Said::Proposal(block, None) if !chain.known(&block) => self.waits_for(from, vote.message),
+            _ => self.does(|decision| decision.heard(from, vote.message, chain), chain, now),
         }
         Heard::New
+    }
+
+    /// Whether this vote makes two thirds for its block with those taken: then it counts even as its relay's third of a
+    /// kind in the round, for others may be bound by those.
+    fn completes(&self, vote: &Vote) -> bool {
+        let Message { round, said } = vote.message;
+        let like = std::mem::discriminant(&said);
+        let same = |of: Message| {
+            of.round == round && std::mem::discriminant(&of.said) == like && of.said.block() == said.block()
+        };
+        let names: BTreeSet<_> = self.taken.iter().filter(|held| same(held.message)).map(|held| held.relay).collect();
+        let names = names.into_iter().chain([vote.relay]).collect();
+        !matches!(said, Said::Proposal(..)) && said.block().is_some() && self.over(2, &names)
+    }
+
+    /// Whether these relays have more than so many thirds of the decision's coins.
+    fn over(&self, thirds: u128, names: &BTreeSet<[u8; 32]>) -> bool {
+        let coins = |all: bool| {
+            let of = self.list.iter().filter(|(name, _)| all || names.contains(name));
+            of.map(|(_, coins)| u128::from(*coins)).sum::<u128>()
+        };
+        3 * coins(false) > thirds * coins(true)
+    }
+
+    /// The relay whose turn it is to propose in a round of the decision.
+    #[must_use]
+    pub fn turn(&self, round: u32) -> Option<[u8; 32]> {
+        (!self.list.is_empty()).then(|| self.list[finality::turn(round, self.list.len())].0)
+    }
+
+    /// Whether there is a reason to decide: a block to propose, or one proposed in the first two rounds by the relay with
+    /// the turn that this one would vote for; or votes of relays with more than a third of the coins, one of which is
+    /// honest and had a reason. Else a single relay's vote would have the rounds run while there is nothing to decide.
+    /// Until then the votes that come are kept. A relay whose file has votes of this decision goes on.
+    fn may_begin(&self, chain: &impl Chain) -> bool {
+        let good = |vote: &Vote| match vote.message {
+            Message { round: round @ 0..=1, said: Said::Proposal(block, None) } => {
+                self.turn(round) == Some(vote.relay) && chain.known(&block) && chain.fresh(&block)
+            }
+            _ => false,
+        };
+        let goes_on = self.voter && self.signed.as_ref().is_some_and(|(last, _)| *last == self.after);
+        goes_on
+            || chain.proposal().is_some()
+            || self.taken.iter().any(good)
+            || self.over(1, &self.taken.iter().map(|vote| vote.relay).collect())
     }
 
     /// A final block's proof that came.
@@ -461,8 +556,7 @@ impl Voting {
     fn takes(&mut self, proof: &Final) {
         let own = proof.votes.iter().any(|(relay, _)| Some(*relay) == self.me);
         if own && self.signed.as_ref().is_some_and(|(last, _)| last.0 < proof.after.0) {
-            let _ = std::fs::rename(&self.file, self.file.with_extension("old"));
-            (self.signed, self.lost, self.voter) = (None, Instant::now(), false);
+            self.disowns();
         }
         self.done = Some(proof.clone());
         self.out.push(Out::Final(proof.clone()));
@@ -481,35 +575,49 @@ impl Voting {
             return;
         }
         if self.decision.is_none() {
-            if self.taken.is_empty() && chain.proposal().is_none() {
+            if !self.may_begin(chain) || self.listening(now) {
                 return;
             }
             self.begins(chain, now);
         }
-        let Some(decision) = self.decision.as_mut() else { return };
+        // Each act is done before the next word is heard: a vote is written with what it rests on, and nothing later.
         let here = |(_, message): &(usize, Message)| match message.said {
             Said::Proposal(block, _) => chain.known(&block),
             _ => true,
         };
         let (here, waiting): (Vec<_>, Vec<_>) = std::mem::take(&mut self.waiting).into_iter().partition(here);
         self.waiting = waiting;
-        let mut acts: Vec<Act> =
-            here.into_iter().flat_map(|(from, message)| decision.heard(from, message, chain)).collect();
+        for (from, message) in here {
+            self.does(|decision| decision.heard(from, message, chain), chain, now);
+        }
         if std::mem::take(&mut self.fresh) {
             // Together, votes that make two thirds for a block all count, which one by one they may not have: a
             // round this node was not yet in, or a relay's third of a kind.
             let place = |relay: &[u8; 32]| self.list.iter().position(|(name, _)| name == relay);
             let all: Vec<(usize, Message)> =
                 self.taken.iter().filter_map(|vote| Some((place(&vote.relay)?, vote.message))).collect();
-            acts.extend(decision.handed(&all, chain));
+            self.does(|decision| decision.handed(&all, chain), chain, now);
         }
         let (over, waits): (Vec<_>, Vec<_>) =
             std::mem::take(&mut self.waits).into_iter().partition(|(at, ..)| *at <= now);
         self.waits = waits;
-        acts.extend(over.into_iter().flat_map(|(_, round, step)| decision.waited(round, step, chain)));
-        self.acts(acts, chain, now);
+        for (_, round, step) in over {
+            self.does(|decision| decision.waited(round, step, chain), chain, now);
+        }
         let again = self.proposes(chain);
         self.acts(again, chain, now);
+        // Each round that ends with nothing final: a peer may have passed over a vote that counts there only now.
+        let round = self.decision.as_ref().map_or(0, Decision::round);
+        if round > self.handed && self.done.is_none() {
+            self.handed = round;
+            self.out.extend(self.rests().into_iter().map(Out::Again));
+        }
+    }
+
+    /// Has the decision do this, and does what it answers.
+    fn does(&mut self, what: impl FnOnce(&mut Decision) -> Vec<Act>, chain: &impl Chain, now: Instant) {
+        let acts = self.decision.as_mut().map(what);
+        self.acts(acts.unwrap_or_default(), chain, now);
     }
 
     fn place(&self, relay: &[u8; 32]) -> Option<usize> {
@@ -521,6 +629,24 @@ impl Voting {
         Some((self.place(&vote.relay)?, vote.message))
     }
 
+    /// Whether this relay only listens yet: one round long (provisional) in a decision named by a block it could have
+    /// seen before its start, that its file has too. Were the file an old copy, what it signed here may still come from a
+    /// peer.
+    fn listening(&mut self, now: Instant) -> bool {
+        self.listens = self.listens && now < *self.until.get_or_insert(now + PROPOSAL + 2 * VOTE);
+        self.listens
+    }
+
+    /// The file is an old copy: it is put aside, and the relay is as one that has none.
+    fn disowns(&mut self) {
+        for file in both_files(&self.file) {
+            let _ = std::fs::rename(&file, file.with_extension("old"));
+        }
+        (self.signed, self.lost, self.voter) = (None, Instant::now(), false);
+        (self.listens, self.old, self.decision) = (false, true, None);
+        (self.waits, self.proposing) = Default::default();
+    }
+
     /// Begins the decision: as a voter, after what its file has, or as one who only counts, in a place past the
     /// list's end.
     fn begins(&mut self, chain: &impl Chain, now: Instant) {
@@ -530,6 +656,12 @@ impl Voting {
         let (decision, acts) = Decision::new(coins, me.unwrap_or(self.list.len()), &before);
         self.decision = Some(decision);
         self.acts(acts, chain, now);
+        // It passes over the proposals among them: they are heard at the next turn, as those whose block has come.
+        for vote in self.taken.clone() {
+            if let (Said::Proposal(..), Some(from)) = (vote.message.said, self.place(&vote.relay)) {
+                self.waits_for(from, vote.message);
+            }
+        }
     }
 
     /// Does what the decision answers.
@@ -570,7 +702,11 @@ impl Voting {
         let Some(signature) = chain.sign(&coinbase::wrong::voted(&self.after, message)) else { return };
         let vote = Vote { relay: me, after: self.after, message, signature: Box::new(signature) };
         let signed = (self.after, [self.rests(), vec![vote.clone()]].concat());
-        if write(&self.file, &self.zero, &signed).is_err() {
+        if let Err(e) = write(&self.file, &self.zero, &signed) {
+            eprintln!(
+                "this relay's vote cannot be written down: {e}; it votes no more until the next block is final or it is \
+                 started again"
+            );
             self.voter = false;
             return;
         }
@@ -601,6 +737,24 @@ impl Voting {
         }
         self.taken.push(vote);
         self.fresh = true;
+    }
+
+    /// Keeps the proposal of the voter at place `from` until its block is here. Of more than `EACH` of one voter that of
+    /// the earliest round gone by goes, or if none is gone by that of the round furthest on: a relay may sign them for
+    /// any number of rounds, and pushes out none but its own.
+    fn waits_for(&mut self, from: usize, message: Message) {
+        if self.waiting.contains(&(from, message)) {
+            return;
+        }
+        self.waiting.push((from, message));
+        let now = self.decision.as_ref().map_or(0, Decision::round);
+        let goes = |round: u32| if round < now { (true, u32::MAX - round) } else { (false, round) };
+        let theirs = self.waiting.iter().enumerate().filter(|(_, (of, _))| *of == from);
+        if theirs.clone().count() > EACH
+            && let Some((at, _)) = theirs.max_by_key(|(_, (_, message))| goes(message.round))
+        {
+            self.waiting.remove(at);
+        }
     }
 
     /// Shows a relay whose new vote is against one of its kept: once a decision.
@@ -668,6 +822,18 @@ impl Voting {
 /// If it cannot be written.
 pub fn never(dir: &Path, zero: &Id) -> io::Result<()> {
     write(&dir.join("votes"), zero, &NEVER)
+}
+
+/// Writes in `dir` the two files of a relay whose key was made when there was one, without a hash, if that one says that it
+/// never signed, on this chain or on one before it: no program that wrote it had relays vote. Not where anything is
+/// there that only a later program makes, or the old file may be a copy put back. Whether it did.
+///
+/// # Errors
+/// If they cannot be written.
+pub fn renews(dir: &Path, zero: &Id) -> io::Result<bool> {
+    let old = std::fs::read(dir.join("votes")).is_ok_and(|bytes| bytes.len() == 136 && bytes[64..] == [0; 72]);
+    let renews = old && !["votes2", "votes.old", "votes2.old", FINALS].iter().any(|file| dir.join(file).exists());
+    if renews { never(dir, zero).map(|()| true) } else { Ok(false) }
 }
 
 /// What a relay last signed: the decision, and the votes it rested on there as it signed, its own among them.
@@ -760,10 +926,54 @@ fn both([one, other]: &[Final; 2]) -> Vec<([u8; 32], Votes)> {
     one.votes.iter().filter(|_| first.against(second)).filter_map(shows).collect()
 }
 
-/// Writes the votes' file: a vote leaves only after.
+/// The two files of what a relay signed last. They are written in turn and never renamed: a new name is on the disk for
+/// sure only on some systems, and with the old one back after a power cut a relay could sign against itself. The folder is
+/// not synced as the two are first made, so a power cut may lose one: then none is read, and the relay votes only in a
+/// decision named by a block made since.
+fn both_files(file: &Path) -> [PathBuf; 2] {
+    [file.to_path_buf(), file.with_file_name("votes2")]
+}
+
+/// The count of a votes' file and what it says, if it was written whole.
+fn counted(bytes: &[u8]) -> Option<(u64, &[u8])> {
+    let (sum, rest) = bytes.split_first_chunk::<64>()?;
+    let (count, said) = rest.split_first_chunk::<8>()?;
+    (hash::hash(Tag::Kept, &[rest]) == *sum).then(|| (u64::from_le_bytes(*count), said))
+}
+
+/// The later of the two files that is whole. None unless both are there: the one that is gone may be the later. One
+/// that is not whole was being written, and that vote never left.
+fn last(file: &Path) -> Option<(u64, Vec<u8>)> {
+    let [one, other] = both_files(file).map(|file| std::fs::read(file).ok());
+    let whole = [one?, other?].into_iter().filter_map(|bytes| counted(&bytes).map(|(at, said)| (at, said.to_vec())));
+    whole.max_by_key(|(at, _)| *at)
+}
+
+/// Writes the votes' file, over the earlier of the two: a vote leaves only after. Where one is not there both are
+/// written. One that is there and cannot be read may be the later: then neither is touched.
 fn write(file: &Path, zero: &Id, (after, votes): &Signings) -> io::Result<()> {
-    let named = [&zero[..], &after.0.to_le_bytes(), &after.1].concat();
-    whole(file, &named, votes.iter().map(Vote::encode))
+    let mut said = [&zero[..], &after.0.to_le_bytes(), &after.1].concat();
+    for vote in votes.iter().map(Vote::encode) {
+        said.extend(u32::try_from(vote.len()).map_err(io::Error::other)?.to_le_bytes());
+        said.extend(vote);
+    }
+    let held = |file: PathBuf| match std::fs::read(&file) {
+        Ok(bytes) => Ok((true, counted(&bytes).map(|(count, _)| count), file)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok((false, None, file)),
+        Err(e) => Err(e),
+    };
+    let [one, other] = both_files(file).map(held);
+    let mut files = [one?, other?];
+    files.sort_by_key(|(there, count, _)| (*there, *count));
+    let (all, last) = (files[0].0, files.iter().filter_map(|(_, count, _)| *count).max().unwrap_or(0));
+    for ((.., file), at) in files.iter().zip(last + 1..).take(if all { 1 } else { 2 }) {
+        let rest = [&at.to_le_bytes()[..], &said].concat();
+        let mut made = File::options().write(true).create(true).truncate(false).open(file)?;
+        made.write_all(&[&hash::hash(Tag::Kept, &[&rest])[..], &rest].concat())?;
+        made.set_len(64 + rest.len() as u64)?;
+        made.sync_all()?;
+    }
+    Ok(())
 }
 
 /// Writes a file whole beside the old one, on the disk before it takes its name: `head`, then each part after its
@@ -883,6 +1093,8 @@ mod tests {
         let names = listed(relays).into_iter().map(|(name, _)| Some(name)).chain([None]);
         let node = |(at, me)| {
             let mut node = opened(&dir(&format!("{name}-{at}")), me, true, 0);
+            // As if it had run for some time: its file is no old copy.
+            node.old = false;
             assert_eq!(node.decide(AFTER, 1, 1, listed(relays)), []);
             let here = Here { relays, me: me.map(|_| at), blocks: vec![BLOCK], proposal: Some(BLOCK) };
             (node, here)
@@ -900,8 +1112,8 @@ mod tests {
                 node.tick(&heres[at], now);
                 for out in node.out() {
                     match out {
-                        Out::Say(vote) if !silent.contains(&at) => said.push((at, vote)),
-                        Out::Say(_) => {}
+                        Out::Say(vote) | Out::Again(vote) if !silent.contains(&at) => said.push((at, vote)),
+                        Out::Say(_) | Out::Again(_) => {}
                         other => came[at].push(other),
                     }
                 }
@@ -1168,6 +1380,41 @@ mod tests {
         assert!(wrong.proved() && wrong.name() == list[1].0);
     }
 
+    /// The block two relays propose, the second in the round after, comes only in that round: it is heard, however many
+    /// proposals of rounds to come wait for blocks that never come.
+    #[test]
+    fn proposals_of_rounds_far_on_fill_no_memory_and_push_out_none_of_a_round_near() {
+        let relays = relays();
+        let (list, (mut nodes, mut heres)) = (listed(&relays), nodes("waits", &relays));
+        let (node, here, now) = (&mut nodes[2], &mut heres[2], Instant::now());
+        let vote = |relay: usize, round: u32, said: Said| {
+            let message = Message { round, said };
+            let signature = Box::new(relays[relay].vote(&coinbase::wrong::voted(&AFTER, message), [7; 32]));
+            Vote { relay: list[relay].0, after: AFTER, message, signature }
+        };
+        let (late, never) = (Said::Proposal([6; 64], None), Said::Proposal([7; 64], None));
+        let many = 3 * u32::try_from(EACH).unwrap();
+        for relay in [0, 1] {
+            let far = (0..many).map(|round| u32::MAX - round);
+            far.for_each(|round| _ = node.hears(&vote(relay, round, never), &*here, now));
+            node.hears(&vote(relay, u32::try_from(relay).unwrap(), late), &*here, now);
+            let near = (0..many).map(|round| 100 + round);
+            near.for_each(|round| _ = node.hears(&vote(relay, round, never), &*here, now));
+            let theirs = node.waiting.iter().filter(|(from, _)| *from == relay).count();
+            assert!(theirs <= EACH, "{theirs} wait of one relay");
+        }
+        for relay in [0, 3] {
+            assert_eq!(node.hears(&vote(relay, 1, Said::First(None, None)), &*here, now), Heard::New);
+        }
+        node.out();
+        here.blocks.push([6; 64]);
+        node.tick(&*here, now);
+        // A round begins here too, so what the node rests on goes out again beside its new vote.
+        let new: Vec<Out> = node.out().into_iter().filter(|out| !matches!(out, Out::Again(_))).collect();
+        let [Out::Say(vote)] = &new[..] else { panic!("{new:?}") };
+        assert_eq!(vote.message, Message { round: 1, said: Said::First(Some([6; 64]), None) });
+    }
+
     #[test]
     fn a_proof_carries_the_fewest_votes_that_are_enough_and_of_more_than_it_holds_none_is_made() {
         // Each relay with its coins has given its second vote; the names tell nothing of who has more.
@@ -1281,21 +1528,447 @@ mod tests {
         assert_eq!(shown(&mut node), [[0; 32]; 0]);
     }
 
+    /// A relay that signs nothing in the decision that runs is handed a proof of a later one, which that begins here
+    /// without a word of who votes in it. The clock and the others' votes bring nothing it would sign before the next is
+    /// named; in that one it signs again.
+    #[test]
+    fn a_relay_that_signs_nothing_signs_nothing_where_a_proof_leaves_decisions_out() {
+        let (relays, start) = (relays(), Instant::now());
+        let (list, (mut nodes, heres)) = (listed(&relays), nodes("abstains", &relays));
+        let (me, here) = (&mut nodes[0], &heres[0]);
+        me.abstains();
+        let vote = |by: usize, after: (u64, Id), said: Said| {
+            let message = Message { round: 0, said };
+            let signature = Box::new(relays[by].vote(&coinbase::wrong::voted(&after, message), [7; 32]));
+            Vote { relay: list[by].0, after, message, signature }
+        };
+        let waits = |me: &mut Voting| {
+            (0..4).for_each(|wait| me.tick(here, start + LONGEST * wait));
+            me.out()
+        };
+        for by in 1..4 {
+            assert_eq!(me.hears(&vote(by, AFTER, Said::First(Some(BLOCK), None)), here, start), Heard::New);
+        }
+        assert_eq!(waits(me), [], "it counts, and says nothing");
+        let later = (AFTER.0 + 3, [3; 64]);
+        let votes = (1..4).map(|by| vote(by, later, Said::Second(Some([4; 64]))));
+        let votes = votes.map(|vote| (vote.relay, vote.signature)).collect();
+        let proof = Final { after: later, block: [4; 64], round: 0, votes };
+        assert_eq!(me.skips(&proof, 1, 1, list.clone(), here), Proved::Final);
+        me.hears(&vote(1, later, Said::First(Some(BLOCK), None)), here, start);
+        assert_eq!(waits(me), [Out::Final(proof)]);
+        assert!(me.of(&list[0].0).is_none() && me.voted().is_none());
+        assert_eq!(me.signed, Some(NEVER), "nor did it write anything down");
+        me.decide((later.0 + 1, [4; 64]), 1, 1, list.clone());
+        assert!(matches!(waits(me)[..], [Out::Say(_), ..]));
+        // A vote of its own that its file does not have: the file is put aside. By the next decision it could vote
+        // again, and still signs nothing in one named so.
+        me.caught_up(0);
+        assert_eq!(me.hears(&vote(0, (later.0 + 9, [9; 64]), Said::First(None, None)), here, start), Heard::Kept);
+        assert!(me.unsure(), "it is as one with no file");
+        for (number, silent) in [(later.0 + 2, true), (later.0 + 3, false)] {
+            me.decide((number, [5; 64]), LATER + 3 + me.lost.elapsed().as_secs(), 1, list.clone());
+            if silent {
+                me.abstains();
+            }
+            assert_eq!(waits(me).is_empty(), silent, "after {number}");
+        }
+    }
+
+    /// Its folder was put back from an old copy: what it signed since is in no file of its own. With a peer that has some
+    /// of it, it learns so while it listens, and is as one with no file. With none it votes again: the limit that
+    /// `docs/running.md` names.
+    #[test]
+    fn a_relay_with_an_old_copy_of_its_file_listens_for_a_round_before_it_votes() {
+        let relays = relays();
+        let (list, now) = (listed(&relays), Instant::now());
+        let (mut nodes, heres) = nodes("old", &relays);
+        nodes[0].tick(&heres[0], now);
+        let vote = |out| if let Out::Say(vote) = out { vote } else { panic!("{out:?}") };
+        let passed: Vec<Vote> = nodes[0].out().into_iter().map(vote).collect();
+        assert_eq!(passed.len(), 2, "its proposal and its first vote");
+        for vote in &passed {
+            assert_eq!(nodes[1].hears(vote, &heres[1], now), Heard::New);
+        }
+        assert_eq!(nodes[1].of(&list[0].0).as_ref(), passed.last());
+        // The latest goes back, in whatever order they came; one of a decision after the peer's, too.
+        let signed = |after: (u64, Id), round: u32, said: Said| {
+            let message = Message { round, said };
+            let signature = Box::new(relays[0].vote(&coinbase::wrong::voted(&after, message), [7; 32]));
+            Vote { relay: list[0].0, after, message, signature }
+        };
+        let later = signed((AFTER.0 + 1, [4; 64]), 0, Said::First(None, None));
+        let steps = [
+            (signed(AFTER, 1, Said::Second(None)), Heard::New, true),
+            (signed(AFTER, 1, Said::First(None, None)), Heard::New, false),
+            (signed(AFTER, 0, Said::Second(None)), Heard::New, false),
+            (later.clone(), Heard::Kept, true),
+        ];
+        for (vote, heard, latest) in steps {
+            assert_eq!(nodes[1].hears(&vote, &heres[1], now), heard);
+            assert_eq!(nodes[1].of(&list[0].0).as_ref() == Some(&vote), latest);
+        }
+        let (dir, here, round) = (place("old-0"), &heres[0], PROPOSAL + 2 * VOTE);
+        for passed in [&passed[..], &passed[1..], &[later], &[]] {
+            never(&dir, &ZERO).unwrap();
+            let mut node = opened(&dir, Some(list[0].0), false, 0);
+            node.caught_up(0);
+            node.decide(AFTER, 1, 1, list.clone());
+            node.tick(here, now);
+            assert_eq!(node.out(), [], "it listens");
+            let within = now + round / 2;
+            for vote in passed {
+                assert_eq!(node.hears(vote, here, within), if vote.after == AFTER { Heard::New } else { Heard::Kept });
+            }
+            node.tick(here, within);
+            assert_eq!(node.out(), []);
+            node.tick(here, now + round);
+            node.tick(here, now + 10 * LONGEST);
+            let said = node.out().iter().filter(|out| matches!(out, Out::Say(_))).count();
+            assert_eq!((said, node.unsure()), if passed.is_empty() { (2, false) } else { (0, true) });
+            if !passed.is_empty() {
+                assert!(!dir.join("votes").exists() && dir.join("votes.old").exists());
+                // It votes again in a decision named by a block made since, and does not wait.
+                node.decide((8, BLOCK), LATER + 3 + node.lost.elapsed().as_secs(), 1, list.clone());
+                node.tick(here, now);
+                assert_eq!(node.out().len(), 2);
+            }
+        }
+    }
+
+    /// A relay that starts before its chain has caught up with its file is sent what the file has: it keeps the file, and
+    /// votes on as its chain gets there. A vote of that decision that the file has not shows it to be old all the same.
+    #[test]
+    fn a_relay_whose_chain_is_behind_its_file_keeps_it_when_a_peer_sends_its_own_vote() {
+        let relays = relays();
+        let (list, dir, now) = (listed(&relays), dir("behind"), Instant::now());
+        let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK) };
+        let mut node = opened(&dir, Some(list[0].0), true, 0);
+        node.old = false;
+        node.decide(AFTER, 1, 1, list.clone());
+        node.tick(&here, now);
+        let own = |out| if let Out::Say(vote) = out { vote } else { panic!("{out:?}") };
+        let first: Vec<Vote> = node.out().into_iter().map(own).collect();
+        assert_eq!(first.len(), 2, "its proposal and its first vote");
+        for passed in &first {
+            let mut node = opened(&dir, Some(list[0].0), false, 0);
+            node.decide((AFTER.0 - 1, [1; 64]), 1, 1, list.clone());
+            assert_eq!(node.hears(passed, &here, now), Heard::Kept);
+            assert!(!node.unsure() && dir.join("votes").exists(), "its file has this vote");
+            for vote in node.decide(AFTER, 1, 1, list.clone()) {
+                assert_eq!(node.hears(&vote, &here, now), Heard::Dropped);
+            }
+            node.tick(&here, now);
+            assert_eq!(node.out().into_iter().map(own).collect::<Vec<_>>(), first, "it goes on in it");
+        }
+        let message = Message { round: 0, said: Said::Second(None) };
+        let signature = Box::new(relays[0].vote(&coinbase::wrong::voted(&AFTER, message), [7; 32]));
+        let mut node = opened(&dir, Some(list[0].0), false, 0);
+        node.decide((AFTER.0 - 1, [1; 64]), 1, 1, list.clone());
+        let vote = Vote { relay: list[0].0, after: AFTER, message, signature };
+        assert_eq!(node.hears(&vote, &here, now), Heard::Kept);
+        assert!(node.unsure() && !dir.join("votes").exists());
+    }
+
+    /// A vote of the relay at place `relay` in the decision of these tests.
+    fn vote(relays: &[keys::Identity], relay: usize, round: u32, said: Said) -> Vote {
+        let message = Message { round, said };
+        let signature = Box::new(relays[relay].vote(&coinbase::wrong::voted(&AFTER, message), [7; 32]));
+        Vote { relay: keys::node_name(relays[relay].key()), after: AFTER, message, signature }
+    }
+
+    /// What the relay said since it was last asked.
+    fn words(node: &mut Voting) -> Vec<Message> {
+        let said = |out| if let Out::Say(vote) = out { Some(vote.message) } else { None };
+        node.out().into_iter().filter_map(said).collect()
+    }
+
+    /// A relay signs two first votes for this one and a third for the others, who may be bound by it: without it here,
+    /// nobody could agree again once that relay is silent.
+    #[test]
+    fn a_third_vote_of_a_relay_is_taken_where_it_makes_two_thirds() {
+        let (relays, now) = (relays(), Instant::now());
+        let (mut nodes, mut heres) = nodes("third", &relays);
+        let (node, here) = (&mut nodes[2], &mut heres[2]);
+        here.blocks.clear();
+        let first = |relay, block| vote(&relays, relay, 0, Said::First(Some(block), None));
+        assert_eq!(node.hears(&first(3, [10; 64]), here, now), Heard::New);
+        assert_eq!(node.hears(&first(3, [11; 64]), here, now), Heard::New);
+        assert_eq!(node.hears(&first(3, BLOCK), here, now), Heard::Dropped, "it counts for nothing yet");
+        node.hears(&vote(&relays, 0, 0, Said::Proposal(BLOCK, None)), here, now);
+        node.hears(&first(0, BLOCK), here, now);
+        node.hears(&first(1, BLOCK), here, now);
+        node.tick(here, now + PROPOSAL);
+        assert_eq!(words(node), [Message { round: 0, said: Said::First(None, None) }]);
+        assert_eq!(node.hears(&first(3, [12; 64]), here, now), Heard::Dropped);
+        assert_eq!(node.hears(&first(3, BLOCK), here, now), Heard::New);
+        assert_eq!(node.hears(&first(3, BLOCK), here, now), Heard::Dropped, "once");
+        here.blocks.push(BLOCK);
+        node.tick(here, now + PROPOSAL);
+        assert_eq!(words(node), [Message { round: 0, said: Said::Second(Some(BLOCK)) }]);
+    }
+
+    /// A vote passed over as it came is sent once more by whoever rests on it, as each round after the first begins.
+    #[test]
+    fn a_node_hands_on_what_it_rests_on_as_a_round_begins() {
+        let (relays, now) = (relays(), Instant::now());
+        let (mut nodes, heres) = nodes("handed", &relays);
+        let seconds = [0, 1, 3].map(|relay| vote(&relays, relay, 0, Said::Second(None)));
+        for at in [2, 4] {
+            let (node, here) = (&mut nodes[at], &heres[at]);
+            for vote in &seconds {
+                assert_eq!(node.hears(vote, here, now), Heard::New);
+            }
+            node.tick(here, now);
+            let again = |node: &mut Voting| node.out().into_iter().filter(|out| matches!(out, Out::Again(_))).count();
+            assert_eq!(again(node), 0, "the first round");
+            for relay in [0, 1] {
+                node.hears(&vote(&relays, relay, 1, Said::Second(None)), here, now);
+            }
+            node.tick(here, now);
+            let own = usize::from(at == 2) * node.taken.iter().filter(|vote| Some(vote.relay) == node.me).count();
+            assert_eq!(again(node), 3 + own);
+            node.tick(here, now);
+            assert_eq!(again(node), 0, "once a round");
+        }
+    }
+
+    /// Several things may come between two turns of the clock: a vote is written with what it rested on, not with what
+    /// was heard or ended after it.
+    #[test]
+    fn a_vote_is_written_with_what_it_rests_on_and_nothing_later() {
+        let (relays, now) = (relays(), Instant::now());
+        let (mut nodes, mut heres) = nodes("later", &relays);
+        let (node, here) = (&mut nodes[2], &mut heres[2]);
+        here.blocks.clear();
+        node.hears(&vote(&relays, 0, 0, Said::Proposal(BLOCK, None)), here, now);
+        for relay in [0, 1, 3] {
+            node.hears(&vote(&relays, relay, 0, Said::Second(None)), here, now);
+        }
+        here.blocks.push(BLOCK);
+        // The proposal's block is here, and the wait that ends the round is over.
+        node.tick(here, now + VOTE);
+        let first = Message { round: 0, said: Said::First(Some(BLOCK), None) };
+        assert_eq!(words(node), [first]);
+        assert_eq!(node.decision.as_ref().map(Decision::round), Some(1));
+        let written: Vec<Message> = node.signed.iter().flat_map(|(_, votes)| votes).map(|vote| vote.message).collect();
+        assert_eq!(written, [first]);
+    }
+
+    /// The relay whose turn it is may have no block to propose while others have: it votes for none in time, as they do.
+    #[test]
+    fn a_proposer_with_no_block_votes_for_none_once_its_wait_is_over() {
+        let (relays, now) = (relays(), Instant::now());
+        let (mut nodes, mut heres) = nodes("blockless", &relays);
+        let (node, here) = (&mut nodes[0], &mut heres[0]);
+        here.proposal = None;
+        // Reason enough to begin, and with its own no two thirds of one kind, which would have its second vote follow.
+        for (relay, said) in [(1, Said::First(None, None)), (2, Said::Second(None))] {
+            node.hears(&vote(&relays, relay, 0, said), here, now);
+        }
+        node.tick(here, now);
+        assert_eq!(words(node), []);
+        node.tick(here, now + PROPOSAL);
+        assert_eq!(words(node), [Message { round: 0, said: Said::First(None, None) }]);
+        // A block that comes after that is for a later round.
+        here.proposal = Some(BLOCK);
+        node.tick(here, now + PROPOSAL);
+        assert_eq!(words(node), []);
+    }
+
+    /// One relay can sign at any time. Its vote alone does not have the rounds run while no block is due, which would count
+    /// as time the relays lost.
+    #[test]
+    fn a_decision_begins_only_with_a_reason() {
+        let (relays, now) = (relays(), Instant::now());
+        let (mut nodes, mut heres) = nodes("reason", &relays);
+        let late = now + 100 * LONGEST;
+        let mut begun = |at: usize, votes: &[Vote], blocks: &[Id], proposal: Option<Id>| {
+            let (node, here) = (&mut nodes[at], &mut heres[at]);
+            (here.blocks, here.proposal) = (blocks.to_vec(), proposal);
+            node.decide(AFTER, 1, 1, listed(&relays));
+            for vote in votes {
+                assert_eq!(node.hears(vote, here, now), Heard::New);
+            }
+            node.tick(here, now);
+            node.tick(here, late);
+            assert_eq!(votes.iter().filter(|vote| !node.taken.contains(vote)).count(), 0, "all are kept");
+            node.decision.is_some()
+        };
+        let other = [10; 64];
+        let of = |relay, round, said| vote(&relays, relay, round, said);
+        // A relay that signs nothing, so that no file of its own has it go on.
+        for at in [4, 2] {
+            assert!(!begun(at, &[], &[BLOCK], None));
+            let alone = [(0, None), (0, Some(other)), (1, None)];
+            let mut alone: Vec<Vote> = alone.map(|(round, block)| of(3, round, Said::First(block, None))).into();
+            alone.extend([0, 1, 2, 7].map(|round| of(3, round, Said::Proposal(BLOCK, None))));
+            assert!(!begun(at, &alone, &[BLOCK], None), "one relay, with no turn in the first two rounds");
+            assert!(!begun(at, &[of(0, 0, Said::Proposal(other, None))], &[BLOCK], None), "its block is not here");
+            assert!(!begun(at, &[of(0, 4, Said::Proposal(BLOCK, None))], &[BLOCK], None), "a round far on");
+        }
+        for (at, votes, proposal) in [
+            (4, vec![], Some(BLOCK)),
+            (4, vec![of(0, 0, Said::Proposal(BLOCK, None))], None),
+            (4, vec![of(1, 1, Said::Proposal(BLOCK, None))], None),
+            (4, vec![of(3, 0, Said::First(None, None)), of(1, 1, Said::Second(None))], None),
+            (2, vec![of(0, 0, Said::Proposal(BLOCK, None))], None),
+        ] {
+            assert!(begun(at, &votes, &[BLOCK], proposal), "{at}: {votes:?}");
+        }
+        // The last of them signed: started again it goes on, with nothing new to hear.
+        assert!(begun(2, &[], &[BLOCK], None));
+    }
+
+    /// A stop as one of the two files is written leaves the other, which says what left before. With one of them gone a
+    /// relay cannot know which was the later.
+    #[test]
+    fn of_a_relays_two_files_the_later_whole_one_counts() {
+        let (relays, now) = (relays(), Instant::now());
+        let (dir, me) = (dir("two"), listed(&relays)[0].0);
+        let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK) };
+        let mut node = opened(&dir, Some(me), true, 0);
+        node.old = false;
+        node.decide(AFTER, 1, 1, listed(&relays));
+        node.tick(&here, now);
+        assert_eq!(words(&mut node).len(), 2, "its proposal and its first vote");
+        let files = both_files(&dir.join("votes"));
+        let signed = || Voting::open(&dir, ZERO, 0).signed.map(|(after, votes)| (after, votes.len()));
+        let count = |file: &PathBuf| counted(&std::fs::read(file).unwrap()).map(|(count, _)| count);
+        assert_eq!((files.each_ref().map(count), signed()), ([Some(3), Some(4)], Some((AFTER, 2))));
+        let whole = std::fs::read(&files[1]).unwrap();
+        for torn in [&whole[..whole.len() / 2], &[&whole[..200], &[0; 9_000]].concat(), &[]] {
+            std::fs::write(&files[1], torn).unwrap();
+            assert_eq!(signed(), Some((AFTER, 1)));
+        }
+        write(&files[0], &ZERO, &(AFTER, vec![])).unwrap();
+        assert_eq!(
+            (files.each_ref().map(count), signed()),
+            ([Some(3), Some(4)], Some((AFTER, 0))),
+            "over the torn one"
+        );
+        for gone in &files {
+            let bytes = std::fs::read(gone).unwrap();
+            std::fs::remove_file(gone).unwrap();
+            assert_eq!(signed(), None);
+            std::fs::write(gone, bytes).unwrap();
+        }
+        files.iter().try_for_each(|file| std::fs::write(file, [])).unwrap();
+        assert_eq!(signed(), None);
+    }
+
+    /// Files that are there and cannot be read for a moment, both or the later alone, are not taken for none: the count
+    /// would begin again, or the later be written over, and with one of the two written the earlier could count. Not as
+    /// root on Unix, who reads whatever the mode says.
+    #[test]
+    fn a_vote_is_not_written_over_files_that_cannot_be_read() {
+        let dir = dir("unread");
+        let file = dir.join("votes");
+        never(&dir, &ZERO).unwrap();
+        write(&file, &ZERO, &(AFTER, vec![])).unwrap();
+        let files = both_files(&file);
+        let read = || files.each_ref().map(|file| std::fs::read(file).unwrap());
+        let before = read();
+        assert_eq!(before.each_ref().map(|bytes| counted(bytes).unwrap().0), [3, 2]);
+        for unread in [&files[..], &files[..1]] {
+            #[cfg(windows)]
+            let held = unread.iter().map(|file| {
+                use std::os::windows::fs::OpenOptionsExt;
+                File::options().write(true).share_mode(2).open(file).unwrap() // others may write, not read
+            });
+            #[cfg(windows)]
+            let held: Vec<File> = held.collect();
+            #[cfg(unix)]
+            let mode = |mode| {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::Permissions::from_mode(mode);
+                unread.iter().for_each(|file| std::fs::set_permissions(file, mode.clone()).unwrap());
+            };
+            #[cfg(unix)]
+            mode(0o200);
+            assert!(write(&file, &ZERO, &((8, [8; 64]), vec![])).is_err());
+            #[cfg(windows)]
+            drop(held);
+            #[cfg(unix)]
+            mode(0o600);
+            assert_eq!(read(), before);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The one file that came with a key before there were two is taken for what it says, that the relay never signed, be
+    /// it of an earlier chain, and for nothing if it says more or has beside it what a later program makes.
+    #[test]
+    fn a_file_from_before_there_were_two_is_renewed_only_if_it_says_never() {
+        let dir = dir("one");
+        let files = both_files(&dir.join("votes"));
+        let old = [&ZERO[..], &[0; 72]].concat();
+        let signed = |zero| Voting::open(&dir, zero, 0).signed.map(|(after, votes)| (after, votes.len()));
+        let other = [&[1; 64][..], &[0; 72]].concat();
+        let voted = [&ZERO[..], &7_u64.to_le_bytes(), &[9; 64]].concat();
+        for bytes in [&old[..135], &[&old[..], &[0]].concat(), &voted] {
+            std::fs::write(&files[0], bytes).unwrap();
+            assert!(signed(ZERO).is_none() && !files[1].exists() && std::fs::read(&files[0]).unwrap() == bytes);
+        }
+        std::fs::write(&files[0], &old).unwrap();
+        for beside in ["votes2", "votes.old", "votes2.old", FINALS] {
+            std::fs::write(dir.join(beside), []).unwrap();
+            assert_eq!(signed(ZERO), None, "{beside} is there");
+            std::fs::remove_file(dir.join(beside)).unwrap();
+        }
+        for bytes in [old, other] {
+            for file in &files {
+                let _ = std::fs::remove_file(file);
+            }
+            std::fs::write(&files[0], bytes).unwrap();
+            assert_eq!(signed(ZERO), Some((NEVER.0, 0)));
+            assert!(files.iter().all(|file| counted(&std::fs::read(file).unwrap()).is_some()), "both are the new ones");
+            assert!(!renews(&dir, &ZERO).unwrap());
+        }
+    }
+
+    /// The proposal and the votes that come while a relay listens count once it votes.
+    #[test]
+    fn a_relay_that_listened_goes_on_with_what_it_heard() {
+        let relays = relays();
+        let (list, now) = (listed(&relays), Instant::now());
+        let (mut nodes, heres) = nodes("listened", &relays);
+        let me = &mut nodes[1];
+        me.old = true;
+        me.decide(AFTER, 1, 1, list.clone());
+        for said in [Said::Proposal(BLOCK, None), Said::First(Some(BLOCK), None)] {
+            for relay in if matches!(said, Said::Proposal(..)) { vec![0] } else { vec![0, 2] } {
+                let message = Message { round: 0, said };
+                let signature = Box::new(relays[relay].vote(&coinbase::wrong::voted(&AFTER, message), [7; 32]));
+                me.hears(&Vote { relay: list[relay].0, after: AFTER, message, signature }, &heres[1], now);
+            }
+        }
+        me.tick(&heres[1], now);
+        assert_eq!(me.out(), []);
+        me.tick(&heres[1], now + PROPOSAL + 2 * VOTE);
+        let said: Vec<Said> = (me.out().iter())
+            .filter_map(|out| if let Out::Say(vote) = out { Some(vote.message.said) } else { None })
+            .collect();
+        assert_eq!(said, [Said::First(Some(BLOCK), None), Said::Second(Some(BLOCK))]);
+    }
+
     #[test]
     fn a_relay_signs_in_no_decision_it_may_have_signed_in_before() {
         let relays = relays();
         let (list, dir, now) = (listed(&relays), dir("file"), Instant::now());
         let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK) };
-        // What it says in a decision's first moment: with the first turn, its proposal and its first vote.
+        // What it says in a decision's first moment, or once it has listened for a round: with the first turn, its
+        // proposal and its first vote.
         let says = |node: &mut Voting, after: (u64, Id), time: u64, clock: u64| {
             node.decide(after, time, clock, list.clone());
             node.tick(&here, now);
+            node.tick(&here, now + PROPOSAL + 2 * VOTE);
             let said = |out| if let Out::Say(vote) = out { Some(vote) } else { None };
             node.out().into_iter().filter_map(said).collect::<Vec<_>>()
         };
         let open = |new: bool| opened(&dir, Some(list[0].0), new, 1_000);
         let first = says(&mut open(true), AFTER, 1, 1_000);
-        assert_eq!(first.len(), 2, "a relay that never voted votes at once");
+        assert_eq!(first.len(), 2, "a relay that never voted votes in the first it hears of");
         // Started again, it sends in the decision it signed in what it signed there; in any before it, nothing.
         let mut node = open(false);
         assert_eq!(says(&mut node, AFTER, 1, 1_000), first);
@@ -1312,9 +1985,10 @@ mod tests {
         // start. A block's time runs ahead of no clock by more than the limit.
         let made = 1_000 + LATER;
         for lost in [None, Some(vec![0; 137])] {
+            let files = both_files(&dir.join("votes"));
             match &lost {
-                None => std::fs::remove_file(dir.join("votes")).unwrap(),
-                Some(bytes) => std::fs::write(dir.join("votes"), bytes).unwrap(),
+                None => std::fs::remove_file(&files[0]).unwrap(),
+                Some(bytes) => files.iter().try_for_each(|file| std::fs::write(file, bytes)).unwrap(),
             }
             let mut node = Voting::open(&dir, ZERO, 1_000);
             assert!(!node.relays(list[0].0) && node.unsure());

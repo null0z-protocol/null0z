@@ -20,6 +20,8 @@ keys = { version = "0.1.0", path = "../keys" }
 machine = { version = "0.1.0", path = "../machine" }
 money = { version = "0.1.0", path = "../money" }
 tree = { version = "0.1.0", path = "../tree" }
+# Steps, turns and the draw, once relays make the blocks.
+turns = { version = "0.1.0", path = "../turns" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]

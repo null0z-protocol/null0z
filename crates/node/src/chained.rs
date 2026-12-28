@@ -40,9 +40,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// those of the transactions the mempool does not hold, each at the `t_in` the tip gives it. One in a block
     /// that does not follow the tip, or that spends what its own block makes, is checked under the lock as before.
     #[track_caller]
-    pub(crate) fn chain_after(&self, block: Option<Block>) -> Chain<'_> {
+    pub(crate) fn chain_after(&self, block: Option<&Block>) -> Chain<'_> {
         // A body that is not its header's costs nothing to send: nothing in it is checked aside.
-        let Some(block) = block.filter(Block::rooted) else { return self.chain() };
+        let Some(block) = block.filter(|block| block.rooted()) else { return self.chain() };
         let forks = self.chain();
         if block.header.prev != forks.state().tip() {
             return forks;
@@ -131,8 +131,8 @@ impl Drop for Chain<'_> {
 /// Tells `locks` of the `DEEP - 1` newest blocks of `forks` and their transactions: a coin they made is signed for
 /// only if it comes from a payment that was locked.
 pub(crate) fn newest(locks: &mut crate::locks::Locks, forks: &Forks) {
-    let height = forks.state().height();
-    let last: Vec<Digest> = (height.saturating_sub(crate::locks::DEEP - 1)..height)
+    let blocks = forks.state().blocks();
+    let last: Vec<Digest> = (blocks.saturating_sub(crate::locks::DEEP - 1)..blocks)
         .filter_map(|h| forks.at(usize::try_from(h).ok()?))
         .collect();
     locks.ages(&last, |id| forks.light(id).map_or_else(Vec::new, |block| block.txs.iter().map(Tx::id).collect()));

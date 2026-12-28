@@ -560,6 +560,13 @@ impl Identity {
         c
     }
 
+    /// What the chain of links of this relay's word to hold a bond until `until` is made from (`turns::link`): each
+    /// word starts a chain of its own, as with [`Identity::step`].
+    #[must_use]
+    pub fn links(&self, until: u64) -> Zeroizing<Digest> {
+        Zeroizing::new(hash(Tag::LinkSeed, &[self.0.signing_key.as_ref(), &until.to_le_bytes()]))
+    }
+
     /// Signs the hash of a relay's vote for a block. `randomness` must be fresh.
     #[must_use]
     pub fn vote(&self, vote: &Digest, randomness: [u8; 32]) -> [u8; T_SIGNATURE] {

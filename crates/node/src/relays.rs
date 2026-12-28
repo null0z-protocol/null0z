@@ -181,14 +181,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             if lot(2) == 0 {
                 hops[1..].reverse();
             }
-            let end = forks.state().height();
+            let end = forks.mined();
             let (start, paying) = check::start(end.saturating_sub(1));
-            let start = usize::try_from(start).unwrap_or(0);
-            let Some(from) = forks.at(start) else { return lock(&begun).ended = Some(check::Outcome::NotRun) };
-            let tip = forks.state().tip();
+            let from = forks.mined_at(start).zip(forks.mined_tip());
+            let Some((from, tip)) = from else { return lock(&begun).ended = Some(check::Outcome::NotRun) };
             let tip = forks.header(&tip).cloned().zip(forks.end(&tip));
-            let end = usize::try_from(end).unwrap_or(0).saturating_sub(check::DEEP);
-            let deep: Vec<[u8; 64]> = (start + 1..end).filter_map(|height| forks.at(height)).collect();
+            let end = end.saturating_sub(check::DEEP as u64);
+            let deep: Vec<[u8; 64]> = (start + 1..end).filter_map(|height| forks.mined_at(height)).collect();
             drop(forks);
             // A wallet takes no block before its header's work is hashed: a hash of this computer's gives that time, and
             // the check makes no more of them. On one thread as a phone does, or on more, by lot for each reading: read at
@@ -200,7 +199,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             lock(&begun).by = Some(asked + check::READ);
             let by = asked + check::READ.saturating_sub(check::ENDS);
             thread::spawn(move || {
-                let from = (from, start as u64);
+                let from = (from, start);
                 let reading = check::Reading { from, deep: &deep, paying, by };
                 let ended = check::question(&guard, &hops, reading, last, pace);
                 lock(&begun).ends(ended, Instant::now());
@@ -360,7 +359,13 @@ pub(crate) type Guard = ([u8; 32], u64);
 
 /// Whether the chain's last block is a late one at the time `now`, so that the chain has caught up with the network's.
 pub(crate) fn late(forks: &Forks, now: u64) -> bool {
-    forks.header(&forks.state().tip()).map_or(0, |last| last.time) + chain::WAIT >= now
+    last(forks) + chain::WAIT >= now
+}
+
+/// The time of the last block of `forks`: the last mined one, or the last that runs code if that is later.
+pub(crate) fn last(forks: &Forks) -> u64 {
+    let time = |id: &[u8; 64]| forks.header(id).map_or(0, |header| header.time);
+    forks.mined_tip().map_or(0, |tip| time(&tip)).max(time(&forks.state().tip()))
 }
 
 /// The guards the file of `dir` keeps: none if it is not there, and a line that is not a guard is passed over.

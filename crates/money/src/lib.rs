@@ -87,13 +87,63 @@ pub const TERM: u64 = 26 * WEEK;
 
 /// How long a relay's pay stays locked after the period's end that earns it: 13 periods, a quarter. It leaves the
 /// pool when it is earned and waits at an address of the relay's, so a wrong proved within the quarter takes it
-/// back; evidence of a wrong is admissible as long. How old a final block a node still takes votes after (`node`'s `HELD`)
-/// stays under this by the time evidence needs to reach a block.
+/// back; evidence of a wrong is admissible as long.
 pub const HOLD: u64 = 13 * WEEK;
 
-/// The block from which relays vote on blocks: not set but on the test network. From it a bond that ends is returned
-/// whole only `HOLD` blocks later, for a wrong vote of its last days may be shown until then.
-pub const VOTES_FROM: u64 = if cfg!(feature = "test-network") { 60 } else { u64::MAX };
+/// Whether final blocks are being tried: on the public test network alone, where each relay then votes only beside
+/// those that a file of its own names, and `HELD` is longer than a bond is locked. It goes off only with a new protocol
+/// number or a reset, never with a release alone: a wallet keeps the `HELD` it was built with, and must take no block
+/// that way once any relay may vote.
+pub const TRIAL: bool = cfg!(feature = "public-test-network");
+
+/// Blocks after a final block for which its relays' word is taken, and as many targets: 12 periods. A wrong vote on
+/// what comes after that block is punished for `HOLD`, and its proof needs time to reach a block, so this and that time
+/// together stay under `HOLD`. After that a relay that left has nothing to lose by signing another chain. In the trial
+/// 12 weeks, though a bond is locked for 3.5 days there.
+pub const HELD: u64 = if TRIAL { 12 * 7 * 24 * 60 } else { HOLD - WEEK };
+const _: () = assert!(TRIAL || HELD + WEEK <= HOLD, "a relay's word is good for no longer than its bond is locked");
+
+/// How many blocks a relay's bond has stood when it first counts in a decision on a final block, and how far under
+/// `VOTES_FROM` the block lies that names the first: as far as a node goes back by itself (`forks::DEEPEST`). So every
+/// node has the same first decision, and who posts a bond on a chain made for one node has no vote there.
+pub const BACK: u64 = if cfg!(feature = "test-network") { 10 } else { 288 };
+
+/// The block from which relays vote on blocks: set on the two test networks, and not on the main one. A bond that ends
+/// after the block that names the first decision is returned whole only `HOLD` blocks later, for a wrong vote of its
+/// last days may be shown until then.
+pub const VOTES_FROM: u64 = if cfg!(feature = "test-network") {
+    60
+} else if cfg!(feature = "public-test-network") {
+    4_300
+} else {
+    u64::MAX
+};
+
+/// The height from which relays make the blocks: the one below it is the last mined block that carries payments as
+/// those before it do. Not set on any network, so no block is judged by those rules; a release names one, once relays
+/// vote. The tests that need them to begin have their own.
+pub const RELAYS_FROM: u64 = if cfg!(feature = "relay-blocks") { 80 } else { u64::MAX };
+const _: () =
+    assert!(RELAYS_FROM == u64::MAX || RELAYS_FROM.saturating_sub(VOTES_FROM) > 0, "relays make blocks once they vote");
+
+/// Whether relays make the blocks at `height`.
+#[must_use]
+pub fn relays_make(height: u64) -> bool {
+    (RELAYS_FROM..).contains(&height)
+}
+
+/// The height from which a relay's word to hold a bond may carry the end of its chain of links for the draw: a term
+/// before relays make the blocks, so that each has one by then, and not before relays vote, from when on every node is
+/// one that can read it.
+pub const LINKS_FROM: u64 = if RELAYS_FROM == u64::MAX {
+    u64::MAX
+} else if RELAYS_FROM.saturating_sub(TERM).saturating_sub(VOTES_FROM) > 0 {
+    RELAYS_FROM - TERM
+} else {
+    VOTES_FROM
+};
+const _: () =
+    assert!(RELAYS_FROM == u64::MAX || matches!(RELAYS_FROM - LINKS_FROM, WEEK..), "a period to give the links in");
 
 /// Blocks in a relay's pay period: a week, 2,016; 388 on the public test network, six and a half hours, so that a
 /// term, 26 of them, is a week there; 20 blocks on the test network, so a payout is seen soon.

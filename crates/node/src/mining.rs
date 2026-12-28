@@ -7,13 +7,10 @@ use coinbase::Miner;
 use coinbase::wrong::Proof;
 use forks::Refused;
 use mempool::Room;
-use state::{Block, Crossing, Report, Wrong};
+use state::{Block, Crossing, Report, State, Wrong};
 use std::io;
 use std::sync::atomic::Ordering::Relaxed;
 use tx::{Paid, Proved, Tx};
-
-/// The bytes of what a block says of its calls beside how each ended: its length, how many, and a hash.
-const RESULTS: usize = 4 + 8 + 64;
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
     /// Merges the waiting payments that pay most, at most [`MERGED`] of them and each shape twice or more, for
@@ -108,38 +105,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     pub(crate) fn template(&self, to: &Miner) -> io::Result<Option<(Block, [u8; 32])>> {
         let hidden = self.stemming();
         let told = |tx: &&Tx| !hidden.contains(&tx.id());
-        let forks = self.chain();
+        let mut forks = self.chain();
+        if money::relays_make(forks.mined()) {
+            return self.beside(&mut forks, to);
+        }
         let (state, height) = (forks.state(), forks.state().height());
         let Some(end) = forks.end(&state.tip()) else { return Ok(None) };
         // A block mined within the second of the one before may need a later time than the clock's.
         let time = self.now().max(end.earliest());
         let subsidy = money::reward(height);
         let pay = |fees| Ok::<_, io::Error>(coinbase::mined(height, to, fees, *random()?));
-        // The reports that count in it, and those of stretches past dropped.
-        let (mut checks, mut held) = (state.checks().clone(), lock(&self.reports));
-        checks.turn(height, &[0; 64], &[]);
-        held.retain(|report| report.stretch + 1 >= height / money::STRETCH);
-        let reports: Vec<Report> = held.iter().filter(|report| checks.count(height, report)).cloned().collect();
-        drop(held);
-        // The wrongs that may go in it; those too old dropped. One proved already, with nothing to take or dated ahead
-        // waits: a block with it is refused, and so would every next one be.
-        let mut held = lock(&self.wrongs);
-        held.retain(|wrong| match &wrong.proof {
-            Proof::Notices([said, _]) => time.saturating_sub(said.time) <= money::HOLD * chain::TARGET,
-            Proof::Votes(votes) => height.saturating_sub(votes.after.0) <= money::HOLD,
-        });
-        let mut wrongs: Vec<Wrong> = vec![];
-        for wrong in held.iter() {
-            wrongs.push(wrong.clone());
-            if !state.takes(&wrongs, time) {
-                wrongs.pop();
-            }
-        }
-        drop(held);
+        let (reports, wrongs) = self.carries(state, height, time);
         let reported = (reports.iter().map(Report::encode).chain(wrongs.iter().map(Wrong::encode)))
             .map(|bytes| 4 + bytes.len())
             .sum::<usize>();
-        let beside = chain::HEADER + 16 + RESULTS + reported + pay(0)?.encode().len();
+        let beside = chain::HEADER + 16 + mempool::RESULTS + reported + pay(0)?.encode().len();
         // A reward in the open makes no room for coins to leave.
         let minted = if matches!(to, Miner::Shielded(_)) { subsidy } else { 0 };
         let room = Room { block: tx::BLOCK - beside, ..Room::of(state, minted) };
@@ -173,9 +153,34 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let header =
             Header { version, height, prev, time, difficulty, tree, state: before, last, txs: [0; 64], nonce: 0 };
         let coinbase = pay(subsidy + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
-        let mut block = Block { header, coinbase, reports, wrongs, txs, merge, results };
+        let mut block = Block { header, coinbase, reports, wrongs, txs, merge, results, link: None };
         block.header.txs = block.txs_root();
         Ok(Some((block, end.key())))
+    }
+
+    /// The reports and the relays' wrongs that may go in a block at `height`, of `time`, on `state`. Those too old are
+    /// dropped.
+    pub(crate) fn carries(&self, state: &State, height: u64, time: u64) -> (Vec<Report>, Vec<Wrong>) {
+        let (mut checks, mut held) = (state.checks().clone(), lock(&self.reports));
+        checks.turn(height, &[0; 64], &[]);
+        held.retain(|report| report.stretch + 1 >= height / money::STRETCH);
+        let reports: Vec<Report> = held.iter().filter(|report| checks.count(height, report)).cloned().collect();
+        drop(held);
+        // One proved already, with nothing to take or dated ahead waits: a block with it is refused, and so would every
+        // next one be.
+        let mut held = lock(&self.wrongs);
+        held.retain(|wrong| match &wrong.proof {
+            Proof::Notices([said, _]) => time.saturating_sub(said.time) <= money::HOLD * chain::TARGET,
+            Proof::Votes(votes) => height.saturating_sub(state.voted(votes.after.0).unwrap_or(height)) <= money::HOLD,
+        });
+        let mut wrongs: Vec<Wrong> = vec![];
+        for wrong in held.iter() {
+            wrongs.push(wrong.clone());
+            if !state.takes(&wrongs, time) {
+                wrongs.pop();
+            }
+        }
+        (reports, wrongs)
     }
 
     /// Does the calls of a block's transactions `txs` to full contracts and gives what the block says of them. If this

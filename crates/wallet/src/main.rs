@@ -58,6 +58,8 @@
 //!   mined, wherever its key is; the bond stays locked to its term's end. `wallet relay-rekey <store> <node>
 //!   <relay name> <new relay's word>` moves the bond to another relay instead, a rebuilt host's, which named the
 //!   address the bond is held at (`wallet relays` shows it); also from a revoked one (`docs/network.md`, section 7).
+//!   With a later word of the same relay the bond stays that one's and takes what the word brings: a new chain of
+//!   checks, and the end of the relay's links once they count.
 //! - `wallet relays <store> <node>` lists the relays registered and this wallet's bonds.
 //!
 //! - `wallet multi-address <k> <multi file> <member address file>...` makes the address any `k` of the members
@@ -1444,24 +1446,24 @@ fn sent_bonds(key: &Digest, store: &Path) -> Vec<tx::Bond> {
     unmined(key, store).iter().filter_map(|tx| tx::Tx::decode(tx)?.bond).collect()
 }
 
-/// The word of a relay (`node --word`) in the file `word`, or `word` itself, which an app hands over as it got it.
-fn claimed(word: &str) -> io::Result<tx::Claim> {
-    let found = claim(word).or_else(|| claim(std::fs::read_to_string(word).ok()?.trim()));
-    found.ok_or_else(|| Error::other(format!("{word} holds no relay's word: node --word prints it")))
+/// The word of a relay (`node --word`) in the file `word`, or `word` itself, which an app hands over as it got it, for
+/// the block at `height`.
+fn claimed(word: &str, height: u64) -> io::Result<tx::Claim> {
+    let found = wallet::claim_parse(word).or_else(|| wallet::claim_parse(std::fs::read_to_string(word).ok()?.trim()));
+    let claim = found.ok_or_else(|| Error::other(format!("{word} holds no relay's word: node --word prints it")))?;
+    if claim.end.is_some() && !(LINKS_FROM..).contains(&height) {
+        return Err(Error::other("that word carries the relay's links, which no block takes yet"));
+    }
+    Ok(claim)
 }
 
-/// The relay's word `text` is, in hex.
-fn claim(text: &str) -> Option<tx::Claim> {
-    let (pairs, odd) = text.as_bytes().as_chunks::<2>();
-    let byte = |pair: &[u8; 2]| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok();
-    let bytes: Vec<u8> = pairs.iter().map(byte).collect::<Option<_>>()?;
-    (odd.is_empty() && bytes.len() == tx::Claim::LEN).then(|| tx::Claim::decode(&mut &bytes[..]))?
-}
+/// The height from which a word may carry the end of a relay's links: any in the tests.
+const LINKS_FROM: u64 = if cfg!(test) { 1 } else { money::LINKS_FROM };
 
 /// The bond `relay-bond` posts for the relay whose word is `word`: `amount`, whose changes the address signs that the
 /// relay named, one of [`owners`], given beside it.
 fn bonded(ledger: &Ledger, waiting: &[tx::Bond], word: &str, amount: &str) -> io::Result<(wallet::Posting, TAddr)> {
-    let (claim, value) = (claimed(word)?, units(amount)?);
+    let (claim, value) = (claimed(word, ledger.end.height)?, units(amount)?);
     let (bonds, least) = (&ledger.relays.bonds, ledger.relays.bond);
     // The chain sets the least each period; a period's end may raise it before the bond is mined.
     if value < least {
@@ -1546,9 +1548,13 @@ fn change(ledger: &Ledger, command: &str, rest: &[&str]) -> io::Result<(tx::Bond
         _ if command == "relay-revoke" && bond.revoked => return Err(Error::other("that relay is revoked already")),
         _ if command == "relay-end" => tx::Bond::Leave(*at),
         [_, new] => {
-            let claim = claimed(new)?;
-            if ledger.relays.bonds.registered().iter().any(|(_, bond)| bond.name == claim.name()) {
+            let claim = claimed(new, ledger.end.height)?;
+            let its_own = bond.live() && claim.name() == bond.name;
+            if !its_own && ledger.relays.bonds.registered().iter().any(|(_, bond)| bond.name == claim.name()) {
                 return Err(Error::other("the new relay has a bond already"));
+            }
+            if its_own && (claim.until <= bond.top.1 || claim.end.is_none() && bond.links.is_some()) {
+                return Err(Error::other("this bond has that word or a later one: node --word prints another"));
             }
             if !claim.holds(&bond.owner) {
                 let owner = wallet::t_text(&bond.owner);
@@ -1920,30 +1926,14 @@ fn follow(
     }
     // A payment goes by relays the chain registers, as this wallet followed it, and the next run reads by them.
     node.relays = ledger.relays.bonds.clone();
-    (node.since, node.height) = (ledger.since(), ledger.end.height);
-    node.proxy = TOR.get().cloned();
-    node.notices = node.notices().unwrap_or_default();
-    if let Some((key, store)) = store.filter(|_| !node.notices.is_empty()) {
-        let notices = peer::Message::Relays(node.notices.clone()).encode();
-        std::fs::write(beside(store), wallet::store(key, wallet::Kept::Relays, &notices, *random()?))?;
+    (node.since, node.height, node.proxy) = (ledger.since(), ledger.end.height, TOR.get().cloned());
+    match node.notices() {
+        Ok(said) => node.hold(said),
+        // Its first alone would else say which relays a payment goes by: it can keep the last's answer back.
+        Err(_) => node.notices.clear(),
     }
     if let Some((key, store)) = store {
-        let (backed, read) = (wallet::backed(node.notices.clone(), &node.relays), firsts(key, store));
-        let now = wallet::clock();
-        let kept = wallet::kept_firsts(read.clone(), &backed, &node.since, node.height, now, &*random::<32>()?);
-        // Written only when they change, about once in 60 days, and whole or not at all: a file left empty would
-        // draw three new ones, which only the chain may cause.
-        if kept != read {
-            let bytes: Vec<u8> =
-                kept.iter().flat_map(|(name, drawn)| [&name[..], &drawn.to_le_bytes()].concat()).collect();
-            let (file, new) = (rpc::beside(store, "firsts"), rpc::beside(store, "firsts.new"));
-            let mut written = std::fs::File::create(&new)?;
-            io::Write::write_all(&mut written, &wallet::store(key, wallet::Kept::Firsts, &bytes, *random()?))?;
-            written.sync_all()?;
-            drop(written);
-            std::fs::rename(new, file)?;
-        }
-        node.firsts = kept.iter().map(|(name, _)| *name).collect();
+        node.firsts = remembered(key, store, &node)?;
         let unseen = !node.path.is_empty() || local(at);
         learn(key, store, &mut ledger, unseen.then_some(&mut node))?;
     }
@@ -2105,11 +2095,49 @@ fn enough(ledger: &Ledger, least: u128) -> io::Result<()> {
     Ok(())
 }
 
+/// Writes beside `store` what the next reading knows the relays by: the notices `node` holds, if any, the relays the
+/// wallet knows (`wallet::known`) and the first ones it keeps, whose names it gives.
+fn remembered(key: &Digest, store: &Path, node: &Node<TcpStream>) -> io::Result<Vec<[u8; 32]>> {
+    let (now, read) = (wallet::clock(), firsts(key, store));
+    let bytes = |relays: &[([u8; 32], u64)]| {
+        relays.iter().flat_map(|(name, at)| [&name[..], &at.to_le_bytes()].concat()).collect::<Vec<u8>>()
+    };
+    if !node.notices.is_empty() {
+        let notices = peer::Message::Relays(node.notices.clone()).encode();
+        std::fs::write(beside(store), wallet::store(key, wallet::Kept::Relays, &notices, *random()?))?;
+        let known = wallet::known(timed(key, store, "known", wallet::Kept::Known), &node.notices, &node.since, now);
+        let sealed = wallet::store(key, wallet::Kept::Known, &bytes(&known), *random()?);
+        replaced(store, "known", &sealed)?;
+    }
+    let kept = wallet::kept_firsts(read.clone(), &node.notices, &node.since, node.height, now, &*random::<32>()?);
+    // Written only when they change, about once in 60 days.
+    if kept != read {
+        replaced(store, "firsts", &wallet::store(key, wallet::Kept::Firsts, &bytes(&kept), *random()?))?;
+    }
+    Ok(kept.into_iter().map(|(name, _)| name).collect())
+}
+
+/// Writes `bytes` as the file `<store>.<name>`, whole or not at all: one of the first relays left empty would draw
+/// three new ones, which only the chain may cause, and one of those known would forget them.
+fn replaced(store: &Path, name: &str, bytes: &[u8]) -> io::Result<()> {
+    let (file, new) = (rpc::beside(store, name), rpc::beside(store, &format!("{name}.new")));
+    let mut written = std::fs::File::create(&new)?;
+    io::Write::write_all(&mut written, bytes)?;
+    written.sync_all()?;
+    drop(written);
+    std::fs::rename(new, file)
+}
+
 /// The first relays the wallet keeps (`wallet::kept_firsts`), sealed beside `store`: none if there are none yet, as for a
 /// wallet read back from its words.
 fn firsts(key: &Digest, store: &Path) -> Vec<([u8; 32], u64)> {
-    let file = std::fs::read(rpc::beside(store, "firsts")).ok();
-    let bytes = file.and_then(|sealed| wallet::stored(key, wallet::Kept::Firsts, &sealed)).unwrap_or_default();
+    timed(key, store, "firsts", wallet::Kept::Firsts)
+}
+
+/// The names in the file `<store>.<file>`, sealed as `kind`, each with its time.
+fn timed(key: &Digest, store: &Path, file: &str, kind: wallet::Kept) -> Vec<([u8; 32], u64)> {
+    let file = std::fs::read(rpc::beside(store, file)).ok();
+    let bytes = file.and_then(|sealed| wallet::stored(key, kind, &sealed)).unwrap_or_default();
     let one = |kept: &[u8; 40]| {
         (std::array::from_fn(|at| kept[at]), u64::from_le_bytes(std::array::from_fn(|at| kept[32 + at])))
     };
@@ -2165,9 +2193,6 @@ fn kept(reader: &Reader, store: &Path, at: &str, open: Option<Ledger>) -> io::Re
     node.relays = ledger.relays.bonds.clone();
     (node.since, node.height) = (ledger.since(), ledger.end.height);
     node.proxy = TOR.get().cloned();
-    if node.notices.is_empty() {
-        node.notices = node.notices().unwrap_or_default();
-    }
     Ok(Some((ledger, node, saved)))
 }
 
@@ -2190,8 +2215,9 @@ impl Registered {
 }
 
 /// A link to one of the relays the last run knew of, the questions to go by it and two more drawn from what it
-/// says now: a relay's key for packets is new each time it starts. `None` if there are not three relays to go by
-/// ([`named`]). The first is none of `failed`.
+/// says now: a relay's key for packets is new each time it starts. One that has not two thirds of the relays the wallet
+/// knows ([`wallet::left_out`]) is passed over for the next; if none has, the one that has the most is gone by.
+/// `None` if there are not three relays to go by ([`named`]). The first is none of `failed`.
 fn by_relays(
     key: &Digest,
     store: &Path,
@@ -2199,7 +2225,12 @@ fn by_relays(
     at: &str,
     failed: &[[u8; 32]],
 ) -> Option<Node<TcpStream>> {
-    let mut open = named(key, store, relays, at);
+    let (mut open, mut fewest) = (named(key, store, relays, at), None);
+    let mut held: Vec<_> = timed(key, store, "known", wallet::Kept::Known).into_iter().map(|(name, _)| name).collect();
+    held.retain(|name| registered.iter().any(|(of, ..)| of == name));
+    if held.is_empty() {
+        held = open.iter().map(|notice| keys::node_name(&notice.key)).collect();
+    }
     let lot = random::<32>().ok()?;
     // The first relay sees this computer's address: one aged on the chain (`wallet::first`).
     let kept: Vec<_> = firsts(key, store).iter().map(|(name, _)| *name).collect();
@@ -2208,14 +2239,19 @@ fn by_relays(
     // A spare that failed is none of those kept, and takes none of their turns.
     let tried = failed.iter().filter(|name| kept.is_empty() || kept.contains(name)).count();
     for _ in tried..wallet::FIRSTS {
-        let first = wallet::first(open.clone(), &kept, registered, *height, &lot).into_iter().next()?;
-        let node = entered(&first, relays, registered, &lot);
-        if node.is_some() {
-            return node;
+        let Some(first) = wallet::first(open.clone(), &kept, registered, *height, &lot).into_iter().next() else {
+            break;
+        };
+        match entered(&first, relays, registered, &lot, &held) {
+            Some((node, None)) => return Some(node),
+            Some((node, Some(out))) if fewest.as_ref().is_none_or(|(_, least)| out < *least) => {
+                fewest = Some((node, out));
+            }
+            _ => {}
         }
         open.retain(|notice| notice.key != first.key);
     }
-    None
+    fewest.map(|(node, _)| node)
 }
 
 /// The most first relays a reading draws past those the wallet keeps, once none of them answers. Provisional.
@@ -2241,7 +2277,7 @@ fn spare(
         let first = wallet::another(&[&kept[..], spares].concat(), &open, registered, *height, lot)?;
         spares.push(keys::node_name(&first.key));
         eprintln!("none of the relays this wallet keeps answers: reading by another");
-        if let Some(mut node) = random::<32>().ok().and_then(|lot| entered(&first, bonds, registered, &lot)) {
+        if let Some((mut node, _)) = random::<32>().ok().and_then(|lot| entered(&first, bonds, registered, &lot, &[])) {
             node.next = true;
             return Some(node);
         }
@@ -2265,13 +2301,14 @@ fn named(key: &Digest, store: &Path, relays: &coinbase::Bonds, at: &str) -> Vec<
 
 /// A link to the relay `first`, as a client's where it has no place for one more peer, the questions to go by it and
 /// two more `relays` stand behind, drawn by `lot` from those it says now, apart by who owns them (`registered`). `None`
-/// if it is not reached, ends both links, or says no such two.
+/// if it is not reached, ends both links, or says no such two. With it, what it leaves out of `held`.
 fn entered(
     first: &peer::Notice,
     relays: &coinbase::Bonds,
     registered: &[([u8; 32], TAddr, u64)],
     lot: &[u8; 32],
-) -> Option<Node<TcpStream>> {
+    held: &[[u8; 32]],
+) -> Option<(Node<TcpStream>, Option<usize>)> {
     let name = keys::node_name(&first.key);
     let link = || connect(&first.place.to_string()).and_then(|node| node.pinned(&name)).ok();
     let mut node = link()?;
@@ -2287,8 +2324,10 @@ fn entered(
     });
     #[cfg(feature = "ask-times")]
     let stood = wallet::unix();
-    let (own, on): (Vec<_>, Vec<_>) =
-        wallet::backed(said.ok()?, relays).into_iter().partition(|notice| keys::node_name(&notice.key) == name);
+    let said = wallet::backed(said.ok()?, relays);
+    let out = wallet::left_out(&said, held);
+    node.notices.clone_from(&said);
+    let (own, on): (Vec<_>, Vec<_>) = said.into_iter().partition(|notice| keys::node_name(&notice.key) == name);
     let others: Vec<_> = on.into_iter().filter(|notice| wallet::apart(notice, first, registered)).collect();
     let on = wallet::draw(others.clone(), 2, registered, lot);
     if own.len() != 1 || on.len() != 2 {
@@ -2302,7 +2341,7 @@ fn entered(
     {
         node.stood = (stood, wallet::unix());
     }
-    Some(node)
+    Some((node, out))
 }
 
 /// The link to the node at `at` itself, which it says on standard error unless that is this computer's. A reading a
@@ -2580,6 +2619,34 @@ mod tests {
         assert!(change(&ledger, "relay-end", &[&name]).is_err(), "one change at a time");
     }
 
+    #[test]
+    fn a_bond_takes_a_later_word_of_its_own_relay_and_then_none_without_links() {
+        let (seed, relay) = ([3; 32], keys::Identity::new([7; 32]));
+        let (mut new, mut ledger) = (unbonded(&seed), bond(&seed, &relay, money::BOND));
+        let (name, held) = (release::hex(&keys::node_name(relay.key())), ledger.bond_addrs[0]);
+        let word = |later: u64, end: Option<Digest>| {
+            let until = chain::GENESIS_TIME + tx::Claim::LASTS / 2 + later;
+            release::hex(&tx::Claim::linked(&relay, &held, until, end, [1; 32]).encode())
+        };
+        assert!(bonded(&new, &[], &word(0, Some([5; 64])), "1").is_err(), "the next block takes no such word yet");
+        (new.end.height, ledger.end.height) = (LINKS_FROM, LINKS_FROM);
+        let (posting, _) = bonded(&new, &[], &word(0, Some([5; 64])), "1").unwrap();
+        assert_eq!(posting.claim.end.as_deref(), Some(&[5; 64]), "a new bond has them at once");
+
+        let rekey = |ledger: &Ledger, word: &str| change(ledger, "relay-rekey", &[&name, word]);
+        assert!(rekey(&ledger, &word(0, Some([5; 64]))).is_err(), "it is no later than the one it was posted with");
+        assert!(rekey(&ledger, &word(1, None)).is_ok(), "for a new chain of checks");
+        let (renamed, owner, coin, fee) = rekey(&ledger, &word(1, Some([5; 64]))).unwrap();
+        let back = vec![TOutput { value: coin.value - fee, t_addr: owner }];
+        let tx = wallet::pay(&seed, &[coin], back, Some(renamed), fee, 2, [2; 32]).unwrap();
+        ledger.relays.next((2, &[0; 64]), &[tx], &[], &[]).unwrap();
+        let (_, now) = ledger.bonds().next().unwrap();
+        assert!(now.live() && now.name == keys::node_name(relay.key()) && now.links == Some([5; 64]));
+        assert!(rekey(&ledger, &word(2, None)).is_err(), "the chain takes none without links any more");
+        assert!(rekey(&ledger, &word(1, Some([6; 64]))).is_err());
+        assert!(rekey(&ledger, &word(2, Some([6; 64]))).is_ok());
+    }
+
     /// The notices of a relay at each of `places`, and the bonds that stand behind them.
     fn registered(places: &[std::net::SocketAddr]) -> (Vec<peer::Notice>, coinbase::Bonds) {
         let (mut notices, mut bonds) = (vec![], (places.len() as u64).to_le_bytes().to_vec());
@@ -2665,6 +2732,89 @@ mod tests {
             by_relays(&key, &store, &Registered::of(&ledger), "192.0.2.1:18555", &failed).expect("a path by the third");
         relays.join().unwrap();
         assert_eq!((node.path.len(), node.path[0].0, node.others.len()), (3, named[2], 3));
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+
+    /// The first kept relay names itself and two more of the six there are, all apart: the wallet reads by the next, which
+    /// names all. Where each of the three names no more than those, it reads by one of them.
+    #[test]
+    fn a_relay_that_leaves_most_others_out_is_passed_over() {
+        for all_do in [false, true] {
+            let folder = folder("coin-wallet-left-out");
+            let (store, key) = (folder.join("store"), wallet::store_key(&[3; 32]));
+            let listeners = [0; 3].map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap());
+            let mut places: Vec<_> = listeners.iter().map(|listener| listener.local_addr().unwrap()).collect();
+            places.extend([4, 5, 6].map(|i| std::net::SocketAddr::from(([127, 0, 0, i], 1))));
+            let (notices, bonds) = registered(&places);
+            let asked = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+            for (i, listener) in (1..).zip(listeners) {
+                let (few, all, asked) = (notices[..3].to_vec(), notices.clone(), asked.clone());
+                std::thread::spawn(move || {
+                    let mut stream = listener.accept().unwrap().0;
+                    let (mut seal, mut open) = link::accept(&mut stream, [i; 32]).unwrap();
+                    let identity = keys::Identity::new([i; 32]);
+                    let signature = Box::new(identity.sign(seal.name(), [i; 32]));
+                    let am = peer::Message::Am(Box::new(*identity.key()), signature, peer::PROTOCOL);
+                    seal.send(&mut stream, &am.encode()).unwrap();
+                    seal.send(&mut stream, &peer::Message::GetHeaders(vec![]).encode()).unwrap();
+                    while !matches!(
+                        peer::Message::decode(&open.receive(&mut stream).unwrap()),
+                        Some(peer::Message::GetRelays)
+                    ) {}
+                    let first = asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed) == 0;
+                    let said = if first || all_do { few } else { all };
+                    seal.send(&mut stream, &peer::Message::Relays(said).encode()).unwrap();
+                    let _ = open.receive(&mut stream);
+                });
+            }
+            keeps(&store, &key, notices);
+            let mut ledger = Ledger::new(Viewer::new(&[3; 32], 1));
+            ledger.relays.bonds = bonds;
+            let node = by_relays(&key, &store, &Registered::of(&ledger), "192.0.2.1:18555", &[]).expect("a path");
+            let asked = asked.load(std::sync::atomic::Ordering::Relaxed);
+            assert_eq!((node.others.len(), asked), if all_do { (2, 3) } else { (5, 2) });
+            assert_eq!(node.notices.len(), node.others.len() + 1, "the first's own notice is held too");
+            drop(node);
+            std::fs::remove_dir_all(&folder).unwrap();
+        }
+    }
+
+    /// The one kept relay that has a notice names itself and two more of the six the wallet knows: with no other to
+    /// go to, the wallet reads by it.
+    #[test]
+    fn a_relay_that_leaves_others_out_is_gone_by_where_no_other_kept_one_has_a_notice() {
+        let folder = folder("coin-wallet-left-one");
+        let (store, key) = (folder.join("store"), wallet::store_key(&[3; 32]));
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let away = [2, 3, 4, 5, 6].map(|i| std::net::SocketAddr::from(([127, 0, 0, i], 1)));
+        let (notices, bonds) = registered(&[&[listener.local_addr().unwrap()][..], &away].concat());
+        let few = [0, 3, 4].map(|at| notices[at].clone()).to_vec();
+        keeps(&store, &key, notices.clone());
+        let known: Vec<u8> = notices.iter().flat_map(|n| [&keys::node_name(&n.key)[..], &[9; 8]].concat()).collect();
+        let sealed = |kind, bytes: &[u8]| wallet::store(&key, kind, bytes, *random().unwrap());
+        std::fs::write(rpc::beside(&store, "known"), sealed(wallet::Kept::Known, &known)).unwrap();
+        let last = peer::Message::Relays(few.clone()).encode();
+        std::fs::write(beside(&store), sealed(wallet::Kept::Relays, &last)).unwrap();
+        let relay = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let (mut seal, mut open) = link::accept(&mut stream, [1; 32]).unwrap();
+            let identity = keys::Identity::new([1; 32]);
+            let signature = Box::new(identity.sign(seal.name(), [1; 32]));
+            let am = peer::Message::Am(Box::new(*identity.key()), signature, peer::PROTOCOL);
+            seal.send(&mut stream, &am.encode()).unwrap();
+            seal.send(&mut stream, &peer::Message::GetHeaders(vec![]).encode()).unwrap();
+            while !matches!(peer::Message::decode(&open.receive(&mut stream).unwrap()), Some(peer::Message::GetRelays))
+            {
+            }
+            seal.send(&mut stream, &peer::Message::Relays(few).encode()).unwrap();
+            let _ = open.receive(&mut stream);
+        });
+        let mut ledger = Ledger::new(Viewer::new(&[3; 32], 1));
+        ledger.relays.bonds = bonds;
+        let node = by_relays(&key, &store, &Registered::of(&ledger), "192.0.2.1:18555", &[]).expect("a path by it");
+        assert_eq!((node.path[0].0, node.others.len()), (keys::node_name(&notices[0].key), 2));
+        drop(node);
+        relay.join().unwrap();
         std::fs::remove_dir_all(&folder).unwrap();
     }
 

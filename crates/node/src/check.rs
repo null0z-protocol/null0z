@@ -443,6 +443,10 @@ impl wallet::Reads for Against<'_> {
         None
     }
 
+    fn voters(&self, _: u64) -> Vec<([u8; 32], u64)> {
+        vec![]
+    }
+
     fn view(&self) -> Zeroizing<Vec<u8>> {
         Zeroizing::default()
     }

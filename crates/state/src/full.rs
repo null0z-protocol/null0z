@@ -26,10 +26,6 @@ type Before = (TAddr, (Option<(u64, u64)>, Vec<(Vec<u8>, Option<Vec<u8>>)>));
 /// What takes a block's calls back: the contracts as they were, and the programs that were not there.
 pub(crate) type Back = (Vec<Before>, Vec<Digest>);
 
-/// The steps that the calls of some of a block's transactions may take ([`Work::fits`]).
-#[derive(Default)]
-pub struct Work(u64);
-
 /// What a block's calls are done with: taken out of the state, so that they can be done with the chain let go.
 pub struct Asked {
     /// The block's height and the time its contracts are told, the median of the last blocks' (`State::time`).
@@ -49,18 +45,6 @@ pub struct Came {
     pub results: Vec<u8>,
     before: Contracts,
     after: Contracts,
-}
-
-impl Work {
-    /// Whether a block can hold `tx` beside those counted in, and counts it in if so.
-    pub fn fits(&mut self, tx: &Tx) -> bool {
-        let steps = self.0 + tx.full.as_ref().map_or(0, |full| full.most);
-        let fits = steps <= full::BLOCK;
-        if fits {
-            self.0 = steps;
-        }
-        fits
-    }
 }
 
 impl Asked {
@@ -139,11 +123,12 @@ impl State {
     /// has, or one spends no coin there is.
     #[must_use]
     pub fn asks(&self, txs: &[Tx]) -> Option<Asked> {
-        let (mut work, mut of, mut contracts) = (Work::default(), vec![], Contracts::new());
+        let steps = txs.iter().filter_map(|tx| tx.full.as_ref()).map(|full| full.most).fold(0, u64::saturating_add);
+        (steps <= full::BLOCK).then_some(())?;
+        let (mut of, mut contracts) = (vec![], Contracts::new());
         for tx in txs {
             let Some(full) = &tx.full else { continue };
             let to = tx.contract()?;
-            work.fits(tx).then_some(())?;
             let (_, by) = tx.t_inputs.first().and_then(|input| self.unspent(&input.tx, input.index))?;
             of.push((to, by));
             for (at, keys) in full.names.iter().chain([(&to, &BTreeSet::new())]) {

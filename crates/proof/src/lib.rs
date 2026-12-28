@@ -748,6 +748,11 @@ mod tests {
         tx.proof[middle] ^= 1;
         assert!(!checks(&tx, 0));
         tx.proof[middle] ^= 1;
+        // Nor does its own hash stand for it where a node takes a new transaction.
+        let hash = tx.proof_hash().to_vec();
+        let proof = std::mem::replace(&mut tx.proof, hash);
+        assert!(tx.pruned() && !checks(&tx, 0));
+        tx.proof = proof;
 
         // The verifier takes bytes from strangers: a proof spoiled in any way is refused, and the check comes
         // back. Bytes changed anywhere, the first bytes (where lengths are) set high, the proof cut short or

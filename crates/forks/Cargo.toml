@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Relays make the blocks from an early height, for the tests alone: no network has a height for that.
+relay-blocks = ["chain/test-network", "money/relay-blocks"]
+
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }
 hash = { version = "0.1.0", path = "../hash" }
@@ -15,6 +19,8 @@ hash = { version = "0.1.0", path = "../hash" }
 money = { version = "0.1.0", path = "../money" }
 state = { version = "0.1.0", path = "../state" }
 store = { version = "0.1.0", path = "../store" }
+# What kind a block is once relays make the blocks, and how many mined ones come in with one.
+turns = { version = "0.1.0", path = "../turns" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]

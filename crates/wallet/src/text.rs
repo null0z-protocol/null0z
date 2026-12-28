@@ -2,7 +2,7 @@
 //! jumbled with a checksum.
 
 use crate::u_parse;
-use hash::{Tag, hash};
+use hash::{Digest, Tag, hash};
 use keys::Address;
 use libcrux_ml_kem::mlkem1024::{self, MlKem1024PublicKey};
 
@@ -41,6 +41,15 @@ pub fn lock_text(kind: char, bytes: &[u8; 32]) -> String {
 #[must_use]
 pub fn lock_parse(kind: char, text: &str) -> Option<[u8; 32]> {
     decoded(kind, 32, text)?.try_into().ok()
+}
+
+/// The relay's word in `text`, in hex as `node --word` prints it, with the end of its chain of links if it carries one:
+/// `None` if it is no word.
+#[must_use]
+pub fn claim_parse(text: &str) -> Option<tx::Claim> {
+    let linked = text.len() != 2 * tx::Claim::LEN;
+    let bytes = unhex(text, tx::Claim::LEN + if linked { size_of::<Digest>() } else { 0 })?;
+    tx::Claim::decode(&mut &bytes[..], linked)
 }
 
 /// The start of an address's text on this network: `nlz`, then `t` and its number on a test network.

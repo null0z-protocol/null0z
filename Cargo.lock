@@ -487,6 +487,7 @@ dependencies = [
  "note",
  "state",
  "store",
+ "turns",
  "tx",
 ]
 
@@ -918,6 +919,7 @@ dependencies = [
  "money",
  "note",
  "state",
+ "turns",
  "tx",
 ]
 
@@ -963,6 +965,7 @@ dependencies = [
  "route",
  "rpc",
  "state",
+ "turns",
  "tx",
  "wallet",
  "zeroize",
@@ -1366,6 +1369,7 @@ dependencies = [
  "note",
  "route",
  "state",
+ "turns",
  "tx",
 ]
 
@@ -1807,6 +1811,7 @@ dependencies = [
  "money",
  "note",
  "tree",
+ "turns",
  "tx",
 ]
 
@@ -1931,6 +1936,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "turns"
+version = "0.1.0"
+dependencies = [
+ "chain",
+ "hash",
+ "money",
+ "zeroize",
+]
+
+[[package]]
 name = "tx"
 version = "0.1.0"
 dependencies = [
@@ -2006,6 +2021,7 @@ dependencies = [
  "spend",
  "state",
  "tree",
+ "turns",
  "tx",
  "zeroize",
 ]

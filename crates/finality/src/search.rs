@@ -314,6 +314,34 @@ impl Voter {
         });
     }
 
+    /// The same voter where all the honest have voted alike for a block, of `words`, which are theirs: it rests on their
+    /// votes then, not on the dishonest one's in place of any. It may hear theirs at any time and that one's again, and
+    /// no rule asks for more votes than these. Nothing is put in that was not said.
+    fn settled(&self, words: &[(usize, Message)]) -> Self {
+        let (backs, mut settled) = (self.backs(), self.clone());
+        for (&round, heard) in &mut settled.part.rounds {
+            for said in heard.votes.clone().into_iter().map(|(_, said)| said) {
+                let alike = |other: Said| other.like(said) && other.block() == said.block();
+                let honest = words.iter().filter(|(_, word)| word.round == round && alike(word.said));
+                let honest: BTreeSet<_> = honest.map(|&(from, word)| (from, word.said)).collect();
+                let first = matches!(said, Said::First(..));
+                let rests = said.block().is_some_and(|block| {
+                    if first { backs.contains(&(round, block)) } else { self.last == Some(block) }
+                });
+                if rests && honest.iter().map(|(from, _)| from).collect::<BTreeSet<_>>().len() == VOTERS - 1 {
+                    let own = self.part.me;
+                    heard.votes.retain(|&(from, other)| from == own || !alike(other));
+                    // The second votes of the others are forgotten in any case.
+                    heard.votes.extend(honest.into_iter().filter(|_| first));
+                }
+            }
+        }
+        // Its lock, the block it may name, its final block and what it waits for are its own, and stay.
+        let own = |voter: &Self| (voter.part.bound, voter.part.backed, voter.last, voter.part.step, voter.backs());
+        assert!(own(&settled) == own(self), "settled, it is another voter: {}", show(from_ref(self)));
+        settled
+    }
+
     /// Whether two of its words prove a wrong.
     fn wrong(&self) -> bool {
         shown(&self.said.iter().copied().collect())
@@ -421,18 +449,28 @@ impl World {
     }
 
     /// All that can happen: every state reached, as the honest voters' parts by number, and those parts. What a part
-    /// may do next is worked out once for what the others have said.
-    fn states(self) -> (HashSet<State>, Vec<Packed>) {
+    /// may do next is worked out once for what the others have said. Those that differ only in whose votes a voter rests
+    /// on are one ([`Voter::settled`]), or with `every` each, up to about so many. States in which a voter has a final
+    /// block come first: what goes wrong then is found soon, and all are reached whatever the order.
+    fn states(self, every: Option<usize>) -> (HashSet<State>, Vec<Packed>) {
         let (mut parts, mut saids) = (Numbered::new(), Numbered::new());
         let mut moves = HashMap::<_, Box<[u32]>>::new();
+        // What each part said, by number, and whether it has a final block; and each part settled beside what all said.
+        let (mut spoke, mut settled) = (Vec::<(u32, bool)>::new(), HashMap::<(u32, State), u32>::new());
         let lies = self.lies();
         let mut honest = self.honest();
         let first = [(); VOTERS - 1].map(|()| parts.number(Voter::new(honest.next().expect("one each")).pack()));
-        let (mut seen, mut open) = (HashSet::from([first]), vec![first]);
-        while let Some(state) = open.pop() {
+        let (mut seen, mut open, mut last) = (HashSet::from([first]), vec![first], Vec::new());
+        while let Some(state) = last.pop().or_else(|| open.pop()) {
+            if every.is_some_and(|most| seen.len() >= most) {
+                break;
+            }
             // Only what is worked out already, some hundreds of megabytes: worked out again where it is asked for again.
             if moves.len() > 4_000_000 {
                 moves.clear();
+            }
+            if settled.len() > 4_000_000 {
+                settled.clear();
             }
             let voters = state.map(|part| Voter::unpack(&parts.all[part as usize]));
             agree(&voters);
@@ -447,17 +485,53 @@ impl World {
                 for &part in next {
                     let mut next = state;
                     next[at] = part;
+                    for part in &parts.all[spoke.len()..] {
+                        let voter = Voter::unpack(part);
+                        spoke.push((saids.number(voter.words()), voter.last.is_some()));
+                    }
+                    let ended = next.iter().any(|part| spoke[*part as usize].1);
+                    if every.is_none() {
+                        let said = next.map(|part| spoke[part as usize].0);
+                        next = next.map(|part| {
+                            *settled.entry((part, said)).or_insert_with(|| {
+                                let words: Vec<_> =
+                                    said.iter().flat_map(|&said| &saids.all[said as usize]).copied().collect();
+                                parts.number(Voter::unpack(&parts.all[part as usize]).settled(&words).pack())
+                            })
+                        });
+                    }
                     let stopped: u32 = next.iter().map(|part| Voter::stops(&parts.all[*part as usize])).sum();
                     if self.stops.is_none_or(|stops| stopped <= stops) && seen.insert(next) {
-                        open.push(next);
+                        if ended { &mut last } else { &mut open }.push(next);
                         if seen.len() % 1_000_000 == 0 {
-                            println!("  {} states, {} open, {} parts", seen.len(), open.len(), parts.all.len());
+                            let open = open.len() + last.len();
+                            println!("  {} states, {open} open, {} parts", seen.len(), parts.all.len());
                         }
                     }
                 }
             }
         }
         (seen, parts.all)
+    }
+
+    /// Holds the whole search against `states` of the parts `of`, those it has with the ones that differ in whose votes
+    /// a voter rests on as one: each state reached, up to about `most`, is there once settled.
+    fn covered(self, states: &HashSet<State>, of: &[Packed], most: usize) {
+        let numbers: HashMap<_, _> = of.iter().zip(0..).collect();
+        let (every, parts) = self.states(Some(most));
+        let voters: Vec<_> = parts.iter().map(|part| Voter::unpack(part)).collect();
+        let mut found = HashSet::new();
+        for state in &every {
+            let voters = state.map(|part| &voters[part as usize]);
+            let words = voters.map(Voter::words).concat();
+            // A part that is not there has no number, and no state holds this one.
+            let number = |voter: &Voter| numbers.get(&voter.settled(&words).pack()).copied().unwrap_or(u32::MAX);
+            let there: State = voters.map(number);
+            assert!(states.contains(&there), "left out: {}", show(&voters.map(Clone::clone)));
+            found.insert(there);
+        }
+        println!("  {} states of the whole search are {} of them", every.len(), found.len());
+        assert!(found.len() < every.len());
     }
 
     fn honest(self) -> impl Iterator<Item = usize> {
@@ -774,12 +848,16 @@ fn search(rounds: u32, stops: Option<u32>, liars: &[&'static [usize]]) {
     let last: Vec<Vec<Said>> = [vec![], made_up].into_iter().chain(unnamed).collect();
     for &liars in liars {
         let world = World { liars, unshown: None, rounds, stops };
-        let (states, parts) = world.states();
+        let (states, parts) = world.states(None);
         println!(
             "{liars:?} dishonest, {rounds} rounds, {stops:?} stops: {} states of {} parts",
             states.len(),
             parts.len()
         );
+        // More of two rounds than this does not fit beside them.
+        if rounds > 1 {
+            world.covered(&states, &parts, 3_000_000);
+        }
         // Those whose voters said the same share the most of what is worked out, which is forgotten in time.
         let mut saids = Numbered::new();
         let said: Vec<u32> = parts.iter().map(|part| saids.number(Voter::unpack(part).words())).collect();
@@ -963,6 +1041,16 @@ const EACH: &[&[usize]] = &[&[0], &[1], &[2], &[3]];
 #[test]
 fn one_round_in_any_order_leaves_no_two_final_and_no_stop() {
     search(1, None, EACH);
+}
+
+/// Each state of the whole search, settled, is one of those searched.
+#[test]
+fn states_that_differ_in_whose_votes_they_rest_on_are_one() {
+    for &liars in EACH {
+        let world = World { liars, unshown: None, rounds: 1, stops: None };
+        let (states, parts) = world.states(None);
+        world.covered(&states, &parts, usize::MAX);
+    }
 }
 
 /// Every order of these.

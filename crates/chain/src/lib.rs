@@ -117,7 +117,7 @@ pub const CHECKPOINT: Option<(u64, Digest, Digest)> = None;
 /// The chain's total work at its last block when the release is made (`End::total`; `wallet checkpoint` prints it),
 /// below which a wallet believes no chain: not the work at `CHECKPOINT`, which a forged chain branching after it
 /// shares for nothing. 0 for a chain no release has seen, and again after a reset. Provisional.
-pub const WORK: u128 = 0;
+pub const WORK: u128 = if cfg!(feature = "public-test-network") { 273_448_896 } else { 0 };
 
 /// Bytes of a header on the wire.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 4 * 64 + 8;
@@ -223,6 +223,12 @@ impl End {
         End { id, height, total, genesis, anchor, past, keys }
     }
 
+    /// The last block's time, 0 for the chain with no blocks.
+    #[must_use]
+    pub fn time(&self) -> u64 {
+        self.past.last().map_or(0, |(time, _)| *time)
+    }
+
     /// The end as bytes, for a wallet to save: what [`End::new`] takes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
@@ -274,6 +280,13 @@ impl End {
         self.told() + 1
     }
 
+    /// The difficulty the next block must carry if its time is `time`.
+    #[must_use]
+    pub fn difficulty(&self, time: u64) -> u64 {
+        let times: Vec<u64> = self.past.iter().map(|&(time, _)| time).collect();
+        difficulty(self.genesis, self.anchor, self.height, &times, time)
+    }
+
     /// Adds `h` if it has the parent (block 0: is the one, `GENESIS_ID`), height, difficulty and time this chain
     /// requires next, and names no final block below the height relays vote from; which block it may name from
     /// there on takes the chain's blocks to judge. Its proof of work is for the caller to check ([`worked`]).
@@ -282,7 +295,7 @@ impl End {
         let fits = (if h.height == 0 { h.id() == GENESIS_ID } else { h.prev == self.id })
             && (h.last == [0; 64] || (money::VOTES_FROM..).contains(&h.height))
             && h.height == self.height
-            && h.difficulty == difficulty(self.genesis, self.anchor, h.height, &times, h.time)
+            && h.difficulty == self.difficulty(h.time)
             && time_ok(h.time, &times, now);
         if fits {
             self.past.drain(..self.past.len().saturating_sub(MEDIAN_OF - 1));
@@ -300,6 +313,14 @@ impl End {
                 (h.id(), h.height.wrapping_add(1), self.total + u128::from(h.difficulty));
         }
         fits
+    }
+
+    /// Goes on by the block `id`, of this time and difficulty, that runs code once relays make the blocks. Which block
+    /// may follow, and what its height is, is then for the caller to know.
+    pub fn runs(&mut self, id: Digest, at: (u64, u64)) {
+        self.past.drain(..self.past.len().saturating_sub(MEDIAN_OF - 1));
+        self.past.push(at);
+        self.id = id;
     }
 }
 
@@ -395,6 +416,13 @@ fn pow2(d: u64, seconds: i128, half_life: u64) -> u64 {
         _ => scaled.checked_shr(by).unwrap_or(0),
     };
     u64::try_from(shifted >> 16).unwrap_or(u64::MAX)
+}
+
+/// Whether a block at `height`, of the time `time`, is too old at `now` on a chain of `blocks` to go on from by relays'
+/// votes (`money::HELD`): by the clock, or by the blocks since, which may come faster than their target.
+#[must_use]
+pub fn outlived((height, time): (u64, u64), blocks: u64, now: u64) -> bool {
+    now > time.saturating_add(money::HELD * TARGET) || blocks > height.saturating_add(money::HELD + 1)
 }
 
 /// Whether `time` may follow blocks with these times (latest last): later than the median of the last eleven, and no

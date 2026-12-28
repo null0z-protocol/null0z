@@ -21,7 +21,7 @@ use link::{Open, Seal};
 use peer::Message;
 use state::Block;
 use tx::address::t_text;
-use tx::{Asset, Bond, Entry, To, Tx};
+use tx::{Asset, Bond, Entry, To, Token, Tx};
 
 /// How long the node may take to answer.
 const WAIT: Duration = Duration::from_secs(60);
@@ -166,8 +166,9 @@ struct Relays {
 /// chain shows. A transparent input spent by k of n members' signatures carries `k` and `n`. Each transparent output
 /// is its value and address, those that come out of a call to a full contract after the transaction's own; `call` says
 /// which contract, whether it was put there, `by` whom where the inputs show it, its words, the coins it was given, the
-/// address for what comes `back` and the `least` of it, the last block and the most steps it allowed, how it ended, how
-/// many of the outputs `came` out of it, and which tokens and objects contracts `made` or destroyed in it. A
+/// address for what comes `back`, the `least` coins of it and what it `asks` back beside them, the last block and the
+/// most steps it allowed, how it ended, how many of the outputs `came` out of it, and which tokens and objects contracts
+/// `made` or destroyed in it, a token's amount in its smallest parts with the decimal `places` it is shown with. A
 /// transaction's `bond` is the posting of a relay's bond, with the relay's name, the bond's value and its owner's address, or a change of one, `of` the bond by the transaction that posted it.
 /// `relay_share` is what the block set aside for the relays, `relay_pool` what the pool holds after it, `relay_paid`
 /// the pay it put into bonds, `relays` the bonds registered as it came, each with its relay's name, what it holds and
@@ -273,18 +274,11 @@ fn call(tx: &Tx, done: &Done) -> Option<String> {
     // The chain goes by the address of the first coin. A locked one's is not the address of the key that signs for it.
     let by = tx.t_inputs.first().filter(|input| input.locked.is_none() && !input.bare());
     let by = by.map_or(String::new(), |input| format!("\"by\":\"{}\",", t_text(&input.signer())));
-    let made = joined(&done.made, |(made, asset)| {
-        let of = |issuer, what: &str| format!("{{\"destroyed\":{},\"issuer\":\"{}\",{what}}}", !made, t_text(issuer));
-        match asset {
-            Asset::Token(token, amount) => {
-                of(&token.issuer, &format!("\"name\":\"{}\",\"amount\":{amount}", hex(&token.name)))
-            }
-            Asset::Object { issuer, .. } => of(issuer, "\"object\":true"),
-        }
-    });
+    let made = joined(&done.made, |(made, one)| format!("{{\"destroyed\":{},{}}}", !made, asset(one)));
+    let asks = joined(&full.least.1, |one| format!("{{{}}}", asset(one)));
     Some(format!(
-        "{{\"contract\":\"{}\",\"new\":{},{by}\"words\":\"{}\",\"coins\":{},\"back\":\"{}\",\"least\":{},\"until\":{},\
-         \"most\":{},\"yes\":{},\"steps\":{},\"came\":{},\"made\":[{made}]}}",
+        "{{\"contract\":\"{}\",\"new\":{},{by}\"words\":\"{}\",\"coins\":{},\"back\":\"{}\",\"least\":{},\"asks\":[{asks}],\
+         \"until\":{},\"most\":{},\"yes\":{},\"steps\":{},\"came\":{},\"made\":[{made}]}}",
         t_text(&tx.contract()?),
         matches!(full.to, To::New(_)),
         hex(&full.words),
@@ -297,6 +291,18 @@ fn call(tx: &Tx, done: &Done) -> Option<String> {
         done.steps,
         done.outs.len()
     ))
+}
+
+/// The fields of a token and its amount, or of an object.
+fn asset(asset: &Asset) -> String {
+    match asset {
+        Asset::Token(Token { issuer, name, places, .. }, amount) => format!(
+            "\"issuer\":\"{}\",\"name\":\"{}\",\"amount\":{amount},\"places\":{places}",
+            t_text(issuer),
+            hex(name)
+        ),
+        Asset::Object { issuer, .. } => format!("\"issuer\":\"{}\",\"object\":true", t_text(issuer)),
+    }
 }
 
 /// A bond's posting or change as JSON.
@@ -358,7 +364,7 @@ mod tests {
     use calls::apart::results;
     use calls::{Contracts, Out};
     use std::collections::BTreeMap;
-    use tx::{Full, TOutput, Token};
+    use tx::{Full, TOutput};
 
     fn header(height: u64, prev: Digest) -> Header {
         Header {
@@ -412,18 +418,19 @@ mod tests {
         };
         let coinbase = coinbase::pay(1, &[], [0; 32]);
         let (reports, wrongs, merge) = (vec![], vec![], vec![]);
-        let block = Block { header: header(1, [0; 64]), coinbase, reports, wrongs, txs: vec![tx], merge, results };
+        let block =
+            Block { header: header(1, [0; 64]), coinbase, reports, wrongs, txs: vec![tx], merge, results, link: None };
         json(&block, &[0; 64], 1, &Relays { share: 0, pool: 0, paid: vec![], stakes: vec![], returned: vec![] })
     }
 
     #[test]
     fn what_comes_out_of_a_call_stands_after_the_transactions_own() {
         let (to, gives, names) = (To::At([3; 48]), vec![], BTreeMap::new());
-        let least = (0, vec![]);
+        let token = Token { issuer: [3; 48], name: [5; 16], marks: 0, places: 2 };
+        let least = (4, vec![Asset::Token(token, 7)]);
         let full =
             Full { to, words: vec![0, 171], coins: 9, lays: 0, gives, back: [2; 48], least, until: 9, most: 1, names };
         let outs = vec![Out { to: [4; 48], coins: 6, carries: None }];
-        let token = Token { issuer: [3; 48], name: [5; 16], marks: 0, places: 0 };
         let object = Asset::Object { issuer: [3; 48], marks: 0, data: vec![6] };
         let made = vec![(true, Asset::Token(token, 8)), (false, object)];
         let ended = results(&[Done { yes: true, steps: 7, outs, made }], &Contracts::new());
@@ -431,12 +438,13 @@ mod tests {
         let [own, contract, came] = [[2; 48], [3; 48], [4; 48]].map(|at| t_text(&at));
         let outs = format!(r#""t_out":[{{"value":5,"to":"{own}"}},{{"value":6,"to":"{came}"}}]"#);
         let made = format!(
-            r#"{{"destroyed":false,"issuer":"{contract}","name":"{}","amount":8}},{{"destroyed":true,"issuer":"{contract}","object":true}}"#,
+            r#"{{"destroyed":false,"issuer":"{contract}","name":"{}","amount":8,"places":2}},{{"destroyed":true,"issuer":"{contract}","object":true}}"#,
             "05".repeat(16)
         );
+        let asks = format!(r#"{{"issuer":"{contract}","name":"{}","amount":7,"places":2}}"#, "05".repeat(16));
         // Who calls is not said: the transaction spends nothing here.
         let call = format!(
-            r#""call":{{"contract":"{contract}","new":false,"words":"00ab","coins":9,"back":"{own}","least":0,"until":9,"most":1,"yes":true,"steps":7,"came":1,"made":[{made}]}}"#
+            r#""call":{{"contract":"{contract}","new":false,"words":"00ab","coins":9,"back":"{own}","least":4,"asks":[{asks}],"until":9,"most":1,"yes":true,"steps":7,"came":1,"made":[{made}]}}"#
         );
         assert!(text.contains(&outs) && text.contains(&call), "{text}");
         assert!(paying(None, vec![]).contains(r#""call":null"#));

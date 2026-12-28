@@ -179,12 +179,21 @@ impl Open {
     /// # Errors
     /// If the stream fails or ends, the length is over the limit, or the message does not open.
     pub fn receive(&mut self, from: &mut impl Read) -> io::Result<Vec<u8>> {
+        self.receive_within(from, MOST)
+    }
+
+    /// The same from an end that has no message longer than `most` bytes to send: a longer one ends the link at its
+    /// length, before any of it is read.
+    ///
+    /// # Errors
+    /// As [`Open::receive`], with `most` for the limit.
+    pub fn receive_within(&mut self, from: &mut impl Read, most: usize) -> io::Result<Vec<u8>> {
         let mut aad = [0; 4];
         from.read_exact(&mut aad)?;
         let len = u32::from_le_bytes(aad);
         let (padded, stepped, len) = (len & PADDED != 0, len & STEPPED != 0, len & !(PADDED | STEPPED));
         let len = u64::from(len);
-        if len > (if padded { size(MOST + 4) } else { MOST } + SEAL) as u64 {
+        if len > (if padded { size(most + 4) } else { most } + SEAL) as u64 {
             return Err(ErrorKind::InvalidData.into());
         }
         // Read as it comes, so a length alone makes this node set aside no memory.
@@ -199,7 +208,9 @@ impl Open {
         // times (a padded one of `MOST` measured 70 MB at its peak, 179 MB before).
         let nonce = self.0.nonce();
         AeadInOut::decrypt_in_place(&self.0.cipher, &nonce, &aad, &mut sealed).map_err(|_| ErrorKind::InvalidData)?;
+        // What is given out holds no more than its length: who counts what waits counts that.
         if !padded {
+            sealed.shrink_to_fit();
             return Ok(sealed);
         }
         let inner = sealed.first_chunk::<4>().map(|inner| u32::from_le_bytes(*inner)).ok_or(ErrorKind::InvalidData)?;
@@ -207,6 +218,7 @@ impl Open {
             usize::try_from(inner).ok().filter(|inner| inner + 4 <= sealed.len()).ok_or(ErrorKind::InvalidData)?;
         sealed.drain(..4);
         sealed.truncate(inner);
+        sealed.shrink_to_fit();
         Ok(sealed)
     }
 }
@@ -443,6 +455,43 @@ mod tests {
         assert_eq!(their_open.receive(from).unwrap(), vec![8; 70_000]);
         assert_eq!(their_open.receive(from).unwrap(), vec![9; (1 << 20) + 1]);
         assert_eq!(size(MOST + 4) % (1 << 20), 0);
+    }
+
+    #[test]
+    fn a_message_longer_than_its_reader_takes_is_refused_at_its_length() {
+        let most = LARGE - 4;
+        for pads in [false, true] {
+            let ((mut seal, _), (_, mut their_open)) = link();
+            seal.2 = pads;
+            let (longest, longer) = (sealed(&mut seal, &vec![7; most]), sealed(&mut seal, &vec![7; most + 1]));
+            assert_eq!(their_open.receive_within(&mut &longest[..], most).unwrap().len(), most);
+            let mut left = &longer[..];
+            let refused = their_open.receive_within(&mut left, most).unwrap_err();
+            assert_eq!((refused.kind(), left.len()), (ErrorKind::InvalidData, longer.len() - 4), "none of it was read");
+        }
+    }
+
+    /// A sender may pad as far as it likes: what is read of it is held without.
+    #[test]
+    fn a_message_read_holds_no_more_room_than_its_length() {
+        let ((mut seal, _), (_, mut their_open)) = link();
+        let mut held = vec![];
+        for _ in 0..64 {
+            let msg = [&1u32.to_le_bytes()[..], &vec![7; LARGE - 4]].concat();
+            let aad = (u32::try_from(LARGE + SEAL).unwrap() | PADDED).to_le_bytes();
+            let nonce = seal.0.nonce();
+            let padded = seal.0.cipher.encrypt(&nonce, Payload { msg: &msg, aad: &aad }).unwrap();
+            held.push(opened(&mut their_open, &[&aad[..], &padded].concat()).unwrap());
+        }
+        assert!(held.iter().all(|message| *message == [7]));
+        let room: usize = held.iter().map(Vec::capacity).sum();
+        assert!(room <= 64 * 64, "{room} bytes for 64");
+        for pads in [false, true] {
+            seal.2 = pads;
+            let wire = sealed(&mut seal, &vec![7; LARGE - 4]);
+            let message = opened(&mut their_open, &wire).unwrap();
+            assert!(message.len() == LARGE - 4 && message.capacity() <= LARGE);
+        }
     }
 
     #[test]

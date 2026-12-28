@@ -143,7 +143,7 @@ impl Calling {
         let theirs = payer.filter(|payer| payer.calls);
         let by = theirs.map_or(home, |payer| payer.address);
         let full = Full { to: contract, words, coins, lays: 0, gives, back: home, least, until, most: 0, names };
-        let (mut full, done) = tried((to, by, (height, ledger.end.told())), full, ask)?;
+        let (mut full, done) = tried((to, by, (height, ledger.told_time())), full, ask)?;
         if theirs.is_some() {
             let whole = returned(&full, &done).then_some(());
             whole.ok_or_else(|| Error::other("the site's call keeps what it is given"))?;

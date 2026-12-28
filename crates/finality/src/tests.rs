@@ -292,8 +292,25 @@ fn a_voter_that_starts_again_is_bound_as_before() {
     assert_eq!((acts, again.handed(&[], &Any)), (vec![], vec![]));
     assert_eq!(again.heard(0, message(0, Said::Proposal(old, None)), &Any), []);
     assert_eq!([0, 1].map(|from| again.heard(from, first, &Any)), [vec![], vec![Act::Say(second)]]);
+    // It stops between the two, both of which its proposal brought: the two thirds are written with the first.
+    let mut voter = fourth();
+    assert_eq!([0, 1].map(|from| voter.heard(from, first, &Any)), [vec![], vec![]]);
+    assert_eq!(voter.heard(0, message(0, Said::Proposal(old, None)), &Any), [Act::Say(first), Act::Say(second)]);
+    let (mut again, acts) = Decision::new(vec![1; 4], 3, &[voter.rests(), vec![(3, first)]].concat());
+    assert_eq!((acts, again.backed, again.bound), (vec![], Some((0, old)), None));
+    assert_eq!(again.heard(0, message(0, Said::Proposal(old, None)), &Any), [Act::Say(second)]);
+    assert_eq!((again.bound, again.waited(0, Step::Second, &Any)), (Some((0, old)), vec![]), "and once");
+    // With the second written too, it gives none again.
+    let (mut again, _) = Decision::new(vec![1; 4], 3, &[voter.rests(), vec![(3, first), (3, second)]].concat());
+    assert_eq!((again.heard(0, message(0, Said::Proposal(old, None)), &Any), again.bound), (vec![], Some((0, old))));
     let (mut again, acts) = Decision::new(vec![1; 4], 0, &[(0, message(0, Said::Proposal(old, None)))]);
-    assert_eq!((acts, again.propose(new, &Any)), (vec![], vec![Act::Say(first)]));
+    // The proposer waits as the others do: started again, or with no block to propose, it votes for none in the end.
+    let wait = Act::Wait(0, Step::First);
+    assert_eq!((acts, again.propose(new, &Any)), (vec![wait], vec![Act::Say(first)]));
+    let (mut none, acts) = Decision::new(vec![1; 4], 0, &[]);
+    assert_eq!(acts, [Act::Propose, wait]);
+    assert_eq!(none.waited(0, Step::First, &Any), [Act::Say(message(0, Said::First(None, None)))]);
+    assert_eq!(none.propose(new, &Any), [], "too late for this round");
     // One that signed nothing begins at the beginning, whatever it had heard.
     let (none, acts) = Decision::new(vec![1; 4], 3, &before);
     assert_eq!((none.round, none.bound, acts), (0, None, vec![Act::Wait(0, Step::First)]));

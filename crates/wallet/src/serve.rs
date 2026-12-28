@@ -730,7 +730,7 @@ impl Service<'_> {
     }
 
     /// Every file this program keeps for the wallet, the words last: what `aside` and `back` move.
-    fn files(&self) -> [PathBuf; 18] {
+    fn files(&self) -> [PathBuf; 20] {
         let store = self.store;
         [
             store.to_path_buf(),
@@ -747,6 +747,8 @@ impl Service<'_> {
             store.with_extension("trial"),
             store.with_extension("bare"),
             crate::beside(store),
+            crate::rpc::beside(store, "known"),
+            crate::rpc::beside(store, "known.new"),
             crate::rpc::beside(store, "firsts"),
             crate::rpc::beside(store, "firsts.new"),
             self.words.with_extension("new"),
@@ -2313,7 +2315,7 @@ fn order(view: &Ledger, call: &str, request: &Json) -> Result<(&'static str, Vec
     let coins = wallet::coins(amount.ok_or_else(|| wrong("amount", "a whole number of units above 0"))?);
     match (call, request.get("direction").text()) {
         ("relay-bond", _) => {
-            let word = request.get("word").text().map(str::trim).filter(|word| crate::claim(word).is_some());
+            let word = request.get("word").text().map(str::trim).filter(|word| wallet::claim_parse(word).is_some());
             let word = word.ok_or_else(|| wrong("word", "not what node --word prints"))?;
             Ok(("relay-bond", vec![word.into(), coins]))
         }

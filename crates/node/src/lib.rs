@@ -19,14 +19,19 @@
 //! here yet: a pruned node fetching a deep fork from an archive
 //! node.
 
+mod behind;
 mod chained;
 mod check;
+mod clock;
 mod finals;
 mod line;
+mod links;
 mod locks;
+mod made;
 mod mining;
 mod mix;
 mod onion;
+mod ours;
 mod packets;
 mod peers;
 mod relays;
@@ -69,7 +74,9 @@ pub const PEERS: usize = 32;
 const WANT: usize = 8;
 /// The most clients a relay takes at once: links that say `Message::Client` first, wallets' and relay checks', held
 /// apart from the peers' so they take none of their places. Provisional.
-pub const CLIENTS: usize = 1024;
+pub const CLIENTS: usize = 192;
+/// The longest message of a client: the longest packet that asks, with its tag and number (`Message::Ask`).
+const ASKS: usize = route::SIZES[3] + 9;
 /// The most nodes that came to a node from one part of the network (`group`): who holds one part cannot fill a
 /// node's places from it, and a home with a few miners behind one address still reaches it (2 was too few for
 /// three). Links that never show themselves nodes, wallets', count apart, up to `GROUP` more, so a home's wallets
@@ -164,6 +171,10 @@ const PROOFS: u32 = 180;
 /// can ask for. A wallet reading a long part of the chain asks about once a second, and between two relays go the
 /// questions of every wallet whose path holds both.
 const PACKETS: u32 = 600;
+/// The most megabytes of blocks a node reads from its disk in a minute for the questions of one peer's address, past
+/// which it says it has none: ten full blocks, more than are made in that time. What it reads for one question counts
+/// in whole megabytes, so small blocks count for nothing, however many a node that begins asks for. Provisional.
+const READS: u32 = 600;
 /// How long a node keeps the way back of a packet that asks for an answer, and the most it keeps for one peer, whose
 /// oldest goes for a new one, and in all: an answer comes within seconds, and a peer cannot fill the node with ways.
 /// Between two relays go the questions of every wallet whose path holds both, eight at once for one that reads on: of 32
@@ -270,6 +281,14 @@ pub struct Node<W, P> {
     routes: Mutex<Vec<Way>>,
     /// Each peer's packets in the minute that began at the time beside the count. Locked alone.
     packets: Mutex<Vec<(std::net::IpAddr, u64, u32)>>,
+    /// The same of the relays' blocks each was given of, in megabytes and questions: apart, so that packets others send
+    /// by way of a relay cost it no block. Locked alone.
+    given: Mutex<Vec<(std::net::IpAddr, u64, u32)>>,
+    /// The same of the megabytes of blocks read for its questions (`READS`). Locked alone.
+    reads_of: Mutex<Vec<(std::net::IpAddr, u64, u32)>>,
+    /// Held while a wrapped question is answered, or a peer's for a block: a whole block may be read for it, and one is
+    /// held at a time. Locked before the chain, and never while a link is written to.
+    answering: Mutex<()>,
     /// When this node last told its peers its ways (`Message::Routes`), and whether it has more to tell since:
     /// at most once in `WAYS_EVERY`, however often a peer's key changes.
     ways_at: AtomicU64,
@@ -309,6 +328,15 @@ pub struct Node<W, P> {
     /// The peers that speak of votes (`peer::VOTES`), each with whether it was sent what a peer that arrives is.
     /// Locked alone.
     voting: Mutex<Vec<(SocketAddr, bool)>>,
+    /// The relays' blocks of the decision that runs, once relays make them (`made`). Locked after `votes`, or after
+    /// `forks` or alone.
+    making: Mutex<made::Making>,
+    /// What the other relays' proposals show of this computer's clock (`clock`). Locked after `votes`, or alone.
+    clocks: Mutex<clock::Clock>,
+    /// This relay's own links for the draw. Locked alone, or after `forks`.
+    links: links::Chains,
+    /// Whom it votes with as a relay, if not with every other (`ours`). Locked after `forks` and `votes`, or alone.
+    ours: Mutex<Option<ours::Ours>>,
     /// Of peers whose final blocks are on another chain than this node's: how far back they were followed. By
     /// machine (`peers::host`), and for an hour whether it is still linked. Locked alone.
     parted: Mutex<Vec<(std::net::IpAddr, finals::Walk)>>,
@@ -387,6 +415,19 @@ fn passes(next: &mut u32, n: u32) -> bool {
     due
 }
 
+/// Counts `cost` against the address of the peer at `at` in `list`, and says whether it is within `most` for this
+/// minute.
+fn counts(list: &Mutex<Vec<(std::net::IpAddr, u64, u32)>>, at: SocketAddr, cost: u32, most: u32) -> bool {
+    let (now, mut list) = (now(), lock(list));
+    list.retain(|(_, since, _)| since + 60 > now);
+    if let Some((.., count)) = list.iter_mut().find(|(ip, ..)| *ip == at.ip()) {
+        *count = count.saturating_add(cost);
+        return *count <= most;
+    }
+    list.push((at.ip(), now, cost));
+    cost <= most
+}
+
 /// The mean seconds between the packets a relay sends of its own as cover (`Node::decoy`).
 const SENT: u64 = 60;
 
@@ -441,8 +482,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         // The snapshots are written with the chain let go, and each node's first after a random number of blocks,
         // so relays that started together do not all write at one height.
         forks.save_aside(u64::from_le_bytes(*random()?));
-        let locks = Locks::open(dir);
-        let votes = Voting::open(dir, zero(), finals::latest(&forks));
+        let (locks, votes) = (Locks::open(dir), Voting::open(dir, zero(), finals::latest(&forks)));
         if locks.unread() {
             eprintln!("the file locks cannot be read: as a relay, this node signs no payment for a day of blocks");
         }
@@ -455,24 +495,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
         let (pool, peers, asked, merged, old, stem, routes, packets, proofs) = Default::default();
         let (named, notices, who, gone) = Default::default();
-        let later = Mutex::default();
         let (lot, seed) = (u64::from_le_bytes(*random()?), random::<64>()?);
-        let tor = None;
-        let pins = Mutex::default();
         let key = route::Keys::new(*seed, keys::node_name(identity.key()));
         let onion = Mutex::new(onion::Onion::new(key, Instant::now()));
         // One onion key for packets, the one its notice names; its name is its identity's.
         Ok(Node {
             _held: held,
             identity,
-            pins,
+            pins: Mutex::default(),
             forks,
             machine,
             pool,
             peers,
             book,
             asked,
-            later,
+            later: Mutex::default(),
             port,
             id,
             work,
@@ -482,7 +519,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             proof_ok,
             merged,
             old,
-            tor,
+            tor: None,
             unlisted: AtomicBool::new(false),
             stem,
             refused: Mutex::default(),
@@ -492,6 +529,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             onion,
             routes,
             packets,
+            given: Mutex::default(),
+            reads_of: Mutex::default(),
+            answering: Mutex::default(),
             backs: Mutex::default(),
             blamed: Mutex::default(),
             brought: Mutex::default(),
@@ -505,6 +545,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             locks: Mutex::new(locks),
             votes: Mutex::new(votes),
             voting: Mutex::default(),
+            making: Mutex::default(),
+            clocks: Mutex::default(),
+            links: links::Chains::default(),
+            ours: Mutex::new(ours::Ours::of(dir)),
             parted: Mutex::default(),
             unmarked: Mutex::default(),
             known: Mutex::default(),
@@ -551,6 +595,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             eprintln!(
                 "there is no file of this relay's votes: it votes again once a block made after this start is final"
             );
+        }
+        if let Some(ours) = lock(&self.ours).as_ref().filter(|_| place.is_some()) {
+            eprintln!("{}", ours.begins());
         }
         self
     }
@@ -645,9 +692,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         Ok(forks.state().height())
     }
 
-    /// The number of blocks in the active chain.
+    /// The number of blocks in the mined chain: the active one, until relays make the blocks.
     pub fn height(&self) -> u64 {
-        self.chain().state().height()
+        self.chain().mined()
     }
 
     /// Seconds since it last had a peer: 0 while it has one.
@@ -685,8 +732,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if self.heard.load(Relaxed) {
             let (height, time) = {
                 let forks = self.chain();
-                let state = forks.state();
-                (state.height(), forks.header(&state.tip()).map_or(0, |header| header.time))
+                (forks.mined(), relays::last(&forks))
             };
             let fresh = self.now().saturating_sub(time) <= chain::WAIT;
             return self.best() < height && (fresh || self.claimed.load(Relaxed) < height);
@@ -694,11 +740,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         !lock(&self.peers).is_empty() && now().saturating_sub(self.started) >= UNTOLD
     }
 
-    /// The blocks this node mined that are still in the active chain.
+    /// The blocks this node mined that are still in the mined chain.
     #[must_use]
     pub fn kept(&self) -> usize {
         let forks = self.chain();
-        lock(&self.mined).iter().filter(|(height, id)| forks.at(*height) == Some(*id)).count()
+        lock(&self.mined).iter().filter(|(height, id)| forks.mined_at(*height as u64) == Some(*id)).count()
     }
 
     /// The peers found since the last ask to run another protocol, each node once while this one runs.
@@ -728,7 +774,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// What a person watching the node is shown: the next block's difficulty, the transactions waiting and the
     /// peers.
     pub fn status(&self) -> (u64, usize, usize) {
-        let difficulty = self.chain().state().difficulty(self.now());
+        let forks = self.chain();
+        let end = forks.mined_tip().and_then(|tip| forks.end(&tip));
+        let difficulty = end.map_or(chain::START, |end| end.difficulty(self.now()));
+        drop(forks);
         (difficulty, lock(&self.pool).waiting(), lock(&self.peers).len())
     }
 
@@ -797,6 +846,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 peers.spawn(|| {
                     loop {
                         thread::sleep(VOTES);
+                        self.makes();
                         self.decided();
                     }
                 });
@@ -822,7 +872,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     }
                 });
             }
-            for stream in listener.incoming().flatten() {
+            for stream in listener.incoming() {
+                // Asked again at once, a listener that fails is a processor's whole work.
+                let Ok(stream) = stream else {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                };
                 peers.spawn(move || match stream.peer_addr() {
                     Ok(at) => self.talk(stream, at, false),
                     Err(e) => e,
@@ -876,15 +931,22 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 /// "Network", final blocks). Whoever makes a relay's key has it written; this is for a key from before there were votes.
 ///
 /// # Errors
-/// If there is such a file, a node runs in `dir`, the last final block kept there has this relay's vote, or the disk
-/// fails.
+/// If there is such a file, there is no key in `dir`, a node runs there, the last final block kept there has this relay's
+/// vote, or the disk fails.
 pub fn votes_new(dir: &Path) -> io::Result<()> {
+    if !dir.join("identity").exists() {
+        return Err(io::Error::other(format!("there is no relay's key in {}", dir.display())));
+    }
     let (_held, me) = (held(dir)?, keys::node_name(identity(dir)?.key()));
     let proof = forks::last(dir)?.and_then(|last| peer::Final::decode(&last.proof));
     if proof.is_some_and(|proof| proof.votes.iter().any(|(relay, _)| *relay == me)) {
         return Err(io::Error::other("this relay has voted: it votes again by itself once a new block is final"));
     }
-    if dir.join("votes").exists() {
+    if votes::renews(dir, &zero())? {
+        return Ok(());
+    }
+    // One of the two is enough, or one put aside as an old copy: it may have signed since.
+    if ["votes", "votes2", "votes.old", "votes2.old"].iter().any(|file| dir.join(file).exists()) {
         return Err(io::Error::other("there is a file of this relay's votes already"));
     }
     votes::never(dir, &zero())
@@ -921,14 +983,41 @@ pub fn name(dir: &Path) -> io::Result<String> {
 
 /// The word of the relay whose directory is `dir` that the address `owner` may hold its bond (`tx::Claim`), in hex: the
 /// owner's wallet posts the bond with it. It lasts six days, a day short of the most, so a chain whose last block is up
-/// to a day old takes it. `None` if `owner` is no public address of this network.
+/// to a day old takes it. It carries the end of this relay's links for the draw once the last final block in `dir`,
+/// which a running node keeps there, is of `money::LINKS_FROM` or above: no block below takes them, and any block a
+/// word without. `None` if `owner` is no public address of this network.
 ///
 /// # Errors
-/// If the identity file cannot be read or made, or there is no randomness.
+/// If the identity file cannot be read or made, that of the last final block cannot be read, or there is no randomness.
 pub fn word(dir: &Path, owner: &str) -> io::Result<Option<String>> {
     let Some(owner) = tx::address::t_parse(owner) else { return Ok(None) };
     let until = now() + tx::Claim::LASTS - 24 * 60 * 60;
-    Ok(Some(hex(&tx::Claim::new(&identity(dir)?, &owner, until, *random()?).encode())))
+    let relay = identity(dir)?;
+    let end = if money::RELAYS_FROM == u64::MAX {
+        None
+    } else if let Some(why) = unlinked(dir)? {
+        eprintln!("{why}");
+        None
+    } else {
+        eprintln!("hashing this relay's {} links for the draw: that takes a while", turns::LINKS);
+        Some(*turns::link(&keys::node_name(relay.key()), &relay.links(until), 0))
+    };
+    Ok(Some(hex(&tx::Claim::linked(&relay, &owner, until, end, *random()?).encode())))
+}
+
+/// Why a word made in `dir` can carry no links yet and what to do, if it cannot ([`word`]).
+fn unlinked(dir: &Path) -> io::Result<Option<String>> {
+    let last = forks::last(dir)?.map(|last| last.at.0);
+    if last.is_some_and(|last| (money::LINKS_FROM..).contains(&last)) {
+        return Ok(None);
+    }
+    Ok(Some(format!(
+        "this word carries no links for the draw: start the node, let it catch up with the chain and make the word \
+         again, from block {} on (the last final block in {} is {})",
+        money::LINKS_FROM,
+        dir.display(),
+        last.map_or_else(|| "none yet".to_owned(), |last| last.to_string())
+    )))
 }
 
 /// The identity whose seed is the file `identity` of `dir`, made the first time: a node's, or that of a machine

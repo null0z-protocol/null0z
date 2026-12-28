@@ -8,7 +8,7 @@ use crate::mix;
 use crate::trace;
 use crate::{
     ASK, ASKED, BACK, BACKS, CLIENTS, COVER, EPOCH, Link, Node, PACKET, PACKETS, PROOFS, SHARE, SPOILED, TICK,
-    WAYS_BACK, WAYS_EVERY, group, lock, now, passes, random,
+    WAYS_BACK, WAYS_EVERY, counts, group, lock, now, passes, random,
 };
 use mempool::Refused::{self, Clash, Fee, Full, Invalid, Stamp, Window};
 use peer::Message;
@@ -121,11 +121,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     self.send(|to| *to == next, &Message::Ask(on, packet).encode());
                 }
                 Some((route::Peeled::Last(bytes), back, _)) => {
-                    let part =
-                        peer::asked(&bytes).map(|(wanted, asks)| peer::part(&self.served(&asks, wanted.1), wanted));
-                    for (n, chunk) in
-                        (0u32..).zip(part.and_then(|part| route::answer(&back, &part)).unwrap_or_default())
-                    {
+                    let chunks = peer::asked(&bytes).and_then(|(wanted, asks)| {
+                        let _one = lock(&self.answering);
+                        route::answer(&back, &peer::part(&self.served(&asks, wanted.1), wanted))
+                    });
+                    for (n, chunk) in (0u32..).zip(chunks.unwrap_or_default()) {
                         written(self.link(at), &Message::Back(id, n, chunk).encode());
                     }
                 }
@@ -306,14 +306,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Counts `cost` questions against the address of the peer at `at`, and says whether it is within `PACKETS` for
     /// this minute: by address, and kept when a link ends, so a peer that links again starts no new count.
     pub(crate) fn counted(&self, at: SocketAddr, cost: u32) -> bool {
-        let (now, mut packets) = (now(), lock(&self.packets));
-        packets.retain(|(_, since, _)| since + 60 > now);
-        if let Some((.., count)) = packets.iter_mut().find(|(ip, ..)| *ip == at.ip()) {
-            *count = count.saturating_add(cost);
-            return *count <= PACKETS;
-        }
-        packets.push((at.ip(), now, cost));
-        cost <= PACKETS
+        counts(&self.packets, at, cost, PACKETS)
     }
 
     /// This epoch's number from the node's secret: its part in the first leg, and the peer it hands on to.

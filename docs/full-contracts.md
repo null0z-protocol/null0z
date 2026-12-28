@@ -38,7 +38,7 @@ no bond and calls no contract of the other kind. All of the call is in the trans
 | The names | every key the call reads or writes, 64 at most, of the stores of at most 8 contracts |
 
 What it is given is what the transaction's inputs hold and its outputs and fee do not, so a call cannot give by mistake: the
-sums have to agree. A token its issuer can freeze is not given to a contract.
+sums have to agree. A token marked Freezable is not given to a contract.
 
 **The least** is the chain's to check, not the contract's, so whoever signs a call knows what they may lose by it whatever
 the program does: what the call gives and lays, against no less than this. Coins that lie on what comes back count in it,
@@ -65,12 +65,15 @@ written as a height keeps its meaning.
 every block has to be later than it. It runs a little behind the clock: today by five or six blocks, about half an hour on the
 main network and some five minutes on the test network. No program should count on how far. What is due at a time comes due that
 much later, and two calls of one block, or of blocks that follow each other, may be told the same time. It serves a date or a
-wait of hours, and none of minutes. What has to be exact is counted in heights.
+wait of hours, and none of minutes. What has to be exact is counted in heights. Once relays make the blocks the time told is the
+later of that median and the time told before, so it never goes back then either.
 
 **Chance.** Under the key of a 0 and a height, 8 bytes with the lowest first, a program finds the chance of that height, 64
 bytes to draw from, if it lies at least 6 under the call's own: today of the block there (`contract::chance`). It is one for
 all blocks of a height, and a height with no block has one too. The call names the key like any other. A contract's first call
-finds none, and a program that finds none says no: the same call finds it later.
+finds none, and a program that finds none says no: the same call finds it later. Once relays make the blocks the chance is drawn
+from what they show each minute, and is there half an hour after its height began: later by a minute for each of theirs that is
+missing just then, and not while no relay is there.
 
 It answers no, or yes with what it keeps from now on and at most 16 requests, which the chain does in order:
 

@@ -10,7 +10,7 @@ use link::{Open, Seal};
 use peer::{Message, Notice};
 use state::Block;
 use std::cell::RefCell;
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 use std::io::{self, Error, ErrorKind, Read, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
@@ -110,6 +110,10 @@ pub struct Node<S> {
     pub end: Option<&'static std::sync::atomic::AtomicU64>,
     /// The checkpoint the chain is read to without its work, `chain::CHECKPOINT` but in tests.
     pub checkpoint: Option<Checkpoint>,
+    /// How long a relay's bond has stood when its votes count, and the height of the block that names the first decision:
+    /// `money::BACK` and as far below `money::VOTES_FROM`, but in tests. None where relays do not vote, and then no final
+    /// block is asked for.
+    pub finals: Option<(u64, u64)>,
     /// The last height `follow` takes, if not the node's last: for `wallet checkpoint`.
     pub until: Option<u64>,
     /// Handed the view to save every `PART` blocks of a reading, while the answer it is read from goes `SETTLED`
@@ -162,6 +166,19 @@ pub trait Reads {
     fn take(&mut self, block: Block, now: u64, work: Option<&impl Fn(&[u8; 32], &[u8]) -> [u8; 32]>) -> bool;
     /// The chain's end, by which the next headers' keys go: `None` if its work asks for none.
     fn chain(&self) -> Option<chain::End>;
+    /// The relays that vote on the block after its last, each with the coins it counts, as a node has them: by bonds
+    /// that stood `age` blocks before that (`State::bonded_before`), or the list its view keeps once relays make the
+    /// blocks.
+    fn voters(&self, age: u64) -> Vec<([u8; 32], u64)>;
+    /// The view, if it is a wallet's and relays make the blocks after its last.
+    fn relayed(&mut self) -> Option<&mut Ledger> {
+        None
+    }
+    /// Whether it takes the relays' blocks once they make them. The mined ones beside those come in with them then, and
+    /// it asks for none by itself; any other reader goes on along the mined chain.
+    fn takes_relayed(&self) -> bool {
+        false
+    }
     /// What of it is saved.
     fn view(&self) -> Zeroizing<Vec<u8>>;
 }
@@ -184,6 +201,21 @@ impl Reads for Ledger {
 
     fn chain(&self) -> Option<chain::End> {
         Some(self.end.clone())
+    }
+
+    fn voters(&self, age: u64) -> Vec<([u8; 32], u64)> {
+        if let Some(ran) = &self.ran {
+            return ran.course.voters().to_vec();
+        }
+        self.end.height.checked_sub(age + 1).map_or_default(|since| self.relays.bonds.counted(since))
+    }
+
+    fn relayed(&mut self) -> Option<&mut Ledger> {
+        self.ran.is_some().then_some(self)
+    }
+
+    fn takes_relayed(&self) -> bool {
+        true
     }
 
     fn view(&self) -> Zeroizing<Vec<u8>> {
@@ -346,6 +378,7 @@ impl<S: Read + Write> Node<S> {
             reached: None,
             end: None,
             checkpoint: chain::CHECKPOINT,
+            finals: (money::VOTES_FROM != u64::MAX).then_some((money::BACK, money::VOTES_FROM - money::BACK)),
             until: None,
             part: None,
             checkers: checkers(),
@@ -405,20 +438,32 @@ impl<S: Read + Write> Node<S> {
         now: impl Fn() -> u64,
         work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
     ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        if let Some(view) = ledger.relayed() {
+            return self.goes_on(view, now());
+        }
         if let Some(checkpoint) = self.checkpoint.filter(|(height, ..)| ledger.end().1 <= *height) {
             self.unworked(ledger, now(), checkpoint)?;
         }
         if ledger.end().1 > 0 && self.behind_it(ledger)? {
-            return Err(io::Error::new(ErrorKind::WouldBlock, "the node is behind this wallet's view of the chain"));
+            return Err(io::Error::new(ErrorKind::WouldBlock, BEHIND));
         }
-        let mut settled = None;
+        let mut settled = self.finally(ledger, now(), &work)?;
+        // Past the last mined block before the relays' own no headers follow: what became final while it read, once.
+        if let Some(view) = ledger.relayed() {
+            return Ok(self.goes_on(view, now())?.or(settled));
+        }
         loop {
-            let Some(Message::Headers(headers)) = self.fetch(vec![Message::GetHeaders(vec![ledger.end().0])])?.pop()
+            let Some(Message::Headers(mut headers)) =
+                self.fetch(vec![Message::GetHeaders(vec![ledger.end().0])])?.pop()
             else {
                 return Err(ErrorKind::InvalidData.into());
             };
+            headers.retain(|header| header.height < money::RELAYS_FROM || !ledger.takes_relayed());
             let now = now();
             settled = self.worked(ledger, &headers, now, &work)?.or(settled);
+            if let Some(view) = ledger.relayed() {
+                return Ok(self.goes_on(view, now)?.or(settled));
+            }
             let level = headers.last().is_some_and(|last| now.saturating_sub(last.time) <= 3_600);
             if let Some(mark) = self.sparing.as_ref().filter(|mark| level && !peer::full(&headers) && mark.exists()) {
                 std::fs::rename(mark, mark.with_extension("bare"))?;
@@ -500,6 +545,112 @@ impl<S: Read + Write> Node<S> {
             return Err(io::Error::new(ErrorKind::InvalidData, "the node's chain is not the one this program knows"));
         }
         self.bodies(ledger, &headers, now, None::<&fn(&[u8; 32], &[u8]) -> [u8; 32]>).map(drop)
+    }
+
+    /// Takes the blocks up to the newest final one without their headers' work, if four things hold, and none if not
+    /// (spec: "Wallets"). This wallet's last block is no lower than the one that names the first decision: a bond whose
+    /// relay left before that one has gone back whole. Relays this wallet knew at its last block signed it, with more
+    /// than two thirds of the coins that voted then. That block is not too old for their word (`chain::outlived`). And
+    /// the same signatures are enough by the list of the decision the block was final in, which is known once the
+    /// reading gets to the block that names it: until then nothing is handed on to be saved, and if they are not, the
+    /// work is done after all. Where relays made the final block, the mined ones go up to the last before that
+    /// ([`Node::crosses`]).
+    fn finally(
+        &mut self,
+        ledger: &mut impl Reads,
+        now: u64,
+        work: &(impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync),
+    ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        let (id, height) = ledger.end();
+        let asks = self.until.is_none() && self.protocol >= peer::NEWEST;
+        let Some((age, _)) = self.finals.filter(|(_, first)| asks && height > *first) else { return Ok(None) };
+        let Some(proof) = self.newest()? else { return Ok(None) };
+        let Some(start) = ledger.chain() else { return Ok(None) };
+        if !proof.enough(&ledger.voters(age)) {
+            return Ok(None);
+        }
+        let (mut headers, mut prev) = (Vec::<chain::Header>::new(), id);
+        while prev != proof.block {
+            let Some(Message::Headers(more)) = self.fetch(vec![Message::GetHeaders(vec![prev])])?.pop() else {
+                return Err(ErrorKind::InvalidData.into());
+            };
+            let ends = !peer::full(&more);
+            for header in more {
+                if header.prev != prev || header.height != height + headers.len() as u64 {
+                    return Ok(None);
+                }
+                prev = header.id();
+                headers.push(header);
+                if prev == proof.block || height + headers.len() as u64 == money::RELAYS_FROM {
+                    break;
+                }
+            }
+            let blocks = height + headers.len() as u64;
+            if chain::outlived((height - 1, start.time()), blocks, now) {
+                return Ok(None);
+            }
+            if prev != proof.block && blocks == money::RELAYS_FROM {
+                return self.crosses(ledger, &proof, &headers, now, work);
+            }
+            if prev != proof.block && ends {
+                return Ok(None);
+            }
+        }
+        // The blocks up to the one that names the decision, itself among them: this wallet's last, or one under the
+        // final.
+        let (named, id) = proof.after;
+        let to = named.checked_sub(height - 1).and_then(|to| usize::try_from(to).ok());
+        let Some(to) = to.filter(|to| headers.get(*to).is_some_and(|next| next.prev == id)) else { return Ok(None) };
+        if let Some(end) = self.end {
+            end.store(height + headers.len() as u64, Relaxed);
+        }
+        let part = self.part.take();
+        let read = self.bodies(ledger, &headers[..to], now, None::<&fn(&[u8; 32], &[u8]) -> [u8; 32]>);
+        self.part = part;
+        // An end of the link leaves the blocks read to whoever reads on, so they are not left on the signers' word.
+        if read.as_ref().is_err_and(|e| e.kind() != ErrorKind::Interrupted) || !proof.enough(&ledger.voters(age)) {
+            self.hashed(start, &headers, now, work)?;
+        }
+        let settled = read?;
+        let later = self.bodies(ledger, &headers[to..], now, None::<&fn(&[u8; 32], &[u8]) -> [u8; 32]>)?;
+        Ok(later.or(settled))
+    }
+
+    /// The proof of the newest final block the node knows, with those of its votes that are the relays' whose names
+    /// they bear.
+    pub(crate) fn newest(&mut self) -> io::Result<Option<peer::Final>> {
+        let Some(Message::Final(mut proof)) = self.fetch(vec![Message::GetNewest])?.pop() else { return Ok(None) };
+        let Some(Message::Relays(relays)) = self.fetch(vec![Message::GetRelays])?.pop() else { return Ok(None) };
+        let keys: BTreeMap<_, _> = relays.iter().map(|relay| (keys::node_name(&relay.key), &relay.key)).collect();
+        let signed = proof.signed();
+        proof.votes.retain(|(name, by)| keys.get(name).is_some_and(|key| keys::vote_verify(key, &signed, by)));
+        Ok(Some(*proof))
+    }
+
+    /// Checks the work of all of `headers`, which follow `chain`.
+    pub(crate) fn hashed(
+        &self,
+        mut chain: chain::End,
+        headers: &[chain::Header],
+        now: u64,
+        work: &(impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync),
+    ) -> io::Result<()> {
+        let (bad, halt) = (AtomicBool::new(false), self.halt);
+        let next = Mutex::new(headers.iter().map(|header| (chain.key(), chain.push(header, now), header)));
+        let next = || next.lock().unwrap_or_else(PoisonError::into_inner).next();
+        let hashing = || {
+            while let Some((key, fits, header)) = next() {
+                if bad.load(Relaxed) || halt.is_some_and(|halted| halted()) {
+                    break;
+                }
+                if !fits || !chain::worked(header, &key, work) {
+                    bad.store(true, Relaxed);
+                }
+            }
+        };
+        std::thread::scope(|scope| (0..self.checkers.max(1)).for_each(|_| drop(scope.spawn(hashing))));
+        self.going()?;
+        if bad.into_inner() { Err(ErrorKind::InvalidData.into()) } else { Ok(()) }
     }
 
     /// Takes the blocks of `headers` as [`Node::bodies`] does, their work hashed meanwhile on threads apart
@@ -609,7 +760,7 @@ impl<S: Read + Write> Node<S> {
 
     /// Takes the blocks of `headers`, each matched to its header by ID: with `work`, its work is checked; without, it
     /// is under the checkpoint. What to save, if the block [`saved_at`] the last of `headers` is among them.
-    fn bodies(
+    pub(crate) fn bodies(
         &mut self,
         ledger: &mut impl Reads,
         headers: &[chain::Header],
@@ -659,16 +810,11 @@ impl<S: Read + Write> Node<S> {
                 }) {
                     part(&ledger.view());
                 }
-                let block = match answer {
-                    Message::Body(block) => block,
-                    // Nothing of the chain is in doubt, so the ledger stands and goes on by whoever keeps the block.
-                    Message::Missing(_) => return Err(Error::new(ErrorKind::NotFound, LACKS)),
-                    _ => return Err(ErrorKind::InvalidData.into()),
-                };
+                let block = body(answer)?;
                 if block.header.id() != headers[at].id() {
                     return Err(ErrorKind::InvalidData.into());
                 }
-                if !ledger.take(*block, now, work) {
+                if !ledger.take(block, now, work) {
                     return Err(ErrorKind::InvalidData.into());
                 }
                 if let Some(reached) = self.reached {
@@ -681,15 +827,17 @@ impl<S: Read + Write> Node<S> {
     }
 
     /// How many blocks the node's chain has after `ledger`'s last, `None` if more than one answer holds or the
-    /// node does not have that block. The relays' notices are kept.
+    /// node does not have that block or says nothing of relays. The notices of those `ledger` registers are held.
     ///
     /// # Errors
     /// If the stream fails.
     pub fn behind(&mut self, ledger: &Ledger) -> io::Result<Option<usize>> {
-        let Some((headers, notices)) = self.level(ledger.end.id)? else { return Ok(None) };
-        if let Some(notices) = notices {
-            self.notices = notices;
+        self.relays = ledger.relays.bonds.clone();
+        if let Some(ran) = &ledger.ran {
+            return self.lacks(ledger.end.id, ran.number);
         }
+        let Some((headers, Some(notices))) = self.level(ledger.end.id)? else { return Ok(None) };
+        self.hold(notices);
         let follows = headers.first().is_none_or(|first| first.prev == ledger.end.id);
         Ok((follows && !peer::full(&headers)).then_some(headers.len()))
     }
@@ -702,11 +850,17 @@ impl<S: Read + Write> Node<S> {
     pub fn level(&mut self, from: Digest) -> io::Result<Option<Level>> {
         let mut answers = self.fetch(vec![Message::GetHeaders(vec![from]), Message::GetRelays])?.into_iter();
         let Some(Message::Headers(headers)) = answers.next() else { return Ok(None) };
-        let notices = match answers.next() {
+        Ok(Some((headers, self.said(answers.next()))))
+    }
+
+    /// The relays' notices, asked for behind another question and answered by `answer`, `None` if by something else.
+    pub(crate) fn said(&mut self, answer: Option<Message>) -> Option<Vec<Notice>> {
+        match answer {
             Some(Message::Relays(notices)) => Some(notices),
-            _ => None,
-        };
-        Ok(Some((headers, notices)))
+            Some(_) => None,
+            // From about 50 relays on they may have no room behind the other answer, and alone they come in parts.
+            None => self.notices().ok(),
+        }
     }
 
     /// The place the node sees this computer at, with `port`, and whether a connection the node made to it there was
@@ -742,6 +896,13 @@ impl<S: Read + Write> Node<S> {
         self.fetch(vec![question])?.pop().ok_or_else(|| ErrorKind::InvalidData.into())
     }
 
+    /// Keeps `notices`, which the path's last gave, beside those its first gave as the link was made, for a payment's
+    /// path to be drawn from.
+    pub fn hold(&mut self, notices: Vec<Notice>) {
+        self.notices = backed([notices, std::mem::take(&mut self.notices)].concat(), &self.relays);
+        self.notices.truncate(peer::RELAYS);
+    }
+
     /// The notices of the relays registered now, as the node, or the path's last, has them.
     ///
     /// # Errors
@@ -755,7 +916,7 @@ impl<S: Read + Write> Node<S> {
 
     /// The answers to `asks`, questions about the chain, in order: from the node one by one, or through the path
     /// in one packet, whose last answers as many as fit and at least one.
-    fn fetch(&mut self, asks: Vec<Message>) -> io::Result<Vec<Message>> {
+    pub(crate) fn fetch(&mut self, asks: Vec<Message>) -> io::Result<Vec<Message>> {
         let (mut one, mut question) = (Ahead::default(), Question::new(asks, route::CHUNKS));
         if !self.path.is_empty() {
             self.part(&mut question)?;
@@ -817,6 +978,8 @@ impl<S: Read + Write> Node<S> {
             | Message::Body(_)
             | Message::Missing(_)
             | Message::Relays(_)
+            | Message::Final(_)
+            | Message::Ran(_)
             | Message::Asset(_)
             | Message::Contract(_)
             | Message::Program(_) => Some(answer),
@@ -1211,6 +1374,8 @@ const ANSWER: Duration = Duration::from_secs(60);
 
 /// What a reading says that needs a block older than those a node keeps.
 const LACKS: &str = "a block this wallet needs is no longer kept there";
+/// What [`Node::follow`] says of a node whose chain ends before the ledger's.
+pub(crate) const BEHIND: &str = "the node is behind this wallet's view of the chain";
 
 /// What a reading says when a relay on the path changed an answer: whoever gave it is not at fault.
 pub const SPOILT: &str = "an answer was changed on its way";
@@ -1278,6 +1443,16 @@ pub fn arrives(stream: &TcpStream, within: Duration) -> io::Result<bool> {
         Ok(_) => Ok(true),
         Err(e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => Ok(false),
         Err(e) => Err(e),
+    }
+}
+
+/// The block of an answer to `GetBody`.
+pub(crate) fn body(answer: Message) -> io::Result<state::Block> {
+    match answer {
+        Message::Body(block) => Ok(*block),
+        // Nothing of the chain is in doubt, so the ledger stands and goes on by whoever keeps the block.
+        Message::Missing(_) => Err(Error::new(ErrorKind::NotFound, LACKS)),
+        _ => Err(ErrorKind::InvalidData.into()),
     }
 }
 
@@ -1477,7 +1652,8 @@ mod tests {
 
     /// The next question that comes to the relays `nodes`, all of a path at once: its number, what it asks and its answer
     /// in chunks for the wallet: that they have no such thing, as many headers as the first byte asked from, by tens, or
-    /// blocks, of which one asked for by an ID that begins with 1 comes alone.
+    /// blocks, of which one asked for by an ID that begins with 1 comes alone, or as many relays as one answer names,
+    /// which have no room behind another.
     fn asked(nodes: &[route::Keys], open: &mut Open, stream: &mut TcpStream) -> Asked {
         let (id, mut packet) = loop {
             if let Some(Message::Ask(id, packet)) = Message::decode(&open.receive(stream).unwrap()) {
@@ -1497,9 +1673,22 @@ mod tests {
                             Message::Headers(vec![state::genesis().header; 10 * usize::from(from[0][0])])
                         }
                         Message::GetBody(_) => Message::Body(Box::new(state::genesis())),
+                        Message::GetNewest => Message::Final(Box::new(peer::Final {
+                            after: (10, [1; 64]),
+                            block: [2; 64],
+                            round: 0,
+                            votes: vec![([1; 32], Box::new([0; peer::AM_SIGNATURE]))],
+                        })),
+                        Message::GetRelays => {
+                            let place = std::net::SocketAddr::from(([10, 0, 0, 1], 1));
+                            let (key, signature) = (Box::new([1; peer::AM_KEY]), Box::new([0; peer::AM_SIGNATURE]));
+                            let one = Notice { key, bond: [1; 64], place, route: [1; route::KEY], time: 0, signature };
+                            Message::Relays(vec![one; peer::RELAYS])
+                        }
                         _ => panic!("not asked here"),
                     };
-                    let alone = matches!(asks[0], Message::GetBody(id) if id[0] == 1);
+                    let alone = matches!(asks[0], Message::GetBody(id) if id[0] == 1)
+                        || matches!(asks[..], [_, Message::GetRelays]);
                     let given = asks.iter().take(if alone { 1 } else { asks.len() });
                     let answers = peer::joined(&given.map(lacks).collect::<Vec<_>>());
                     let chunks = (0..).zip(route::answer(&back, &peer::part(&answers, from)).unwrap());
@@ -1647,6 +1836,36 @@ mod tests {
         assert_eq!(run(true, fits, body()).0, Err(ErrorKind::InvalidData), "the next had fitted to the byte");
         assert_eq!(run(true, fits + 1, body()), (Ok(1), true), "a byte more than there was room for");
         assert_eq!(run(true, block, Message::GetAsset([2; 64])), (Ok(1), true), "the next is not there");
+    }
+
+    /// The last answers with the headers alone, or with the newest final block's proof, as the relays' notices have no
+    /// room behind them: they are asked for on their own, and come in two parts. Once relays make the blocks, too, only
+    /// those of relays the wallet knows are held.
+    #[test]
+    fn relays_that_have_no_room_behind_another_answer_are_asked_for_alone() {
+        for final_block in [false, true] {
+            let (listener, nodes, link) = four();
+            let relays = std::thread::spawn(move || {
+                let mut stream = listener.accept().unwrap().0;
+                let (mut seal, mut open) = link::accept(&mut stream, [1; 32]).unwrap();
+                [(); 3].map(|()| {
+                    let (id, asks, chunks) = asked(&nodes, &mut open, &mut stream);
+                    for (n, chunk) in chunks {
+                        seal.send(&mut stream, &Message::Back(id, n, chunk).encode()).unwrap();
+                    }
+                    asks.len()
+                })
+            });
+            let mut node = link().0;
+            if final_block {
+                assert_eq!(node.lacks([1; 64], 5).unwrap(), Some(7), "the fifth to the eleventh");
+                assert!(node.notices.is_empty(), "none of them is registered");
+            } else {
+                let (headers, notices) = node.level([1; 64]).unwrap().unwrap();
+                assert_eq!((headers.len(), notices.map(|notices| notices.len())), (10, Some(peer::RELAYS)));
+            }
+            assert_eq!(relays.join().unwrap(), [2, 1, 1]);
+        }
     }
 
     /// As many questions go at once as may, while the answers grow from a part of one chunk to four full ones: never is

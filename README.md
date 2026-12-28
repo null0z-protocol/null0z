@@ -32,9 +32,11 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
   and its state, or that it was called. What a note of it holds is seen by them and by the person that note goes back
   to.
 - **Swaps:** a note locked to a secret, for atomic swaps with Bitcoin, Litecoin and EVM chains, and for escrow.
-- **Consensus:** miners make the blocks, and relays bonded on the chain vote them final. A final block is never left,
-  whatever work another chain has. Votes begin at a height a release sets: block 60 in the 5-second build, none set on
-  the other two.
+- **Consensus:** miners make the blocks, and relays bonded on the chain vote them final. A block is final once relays
+  with more than two thirds of the bonded coins that count have voted for it, and it is never left, whatever work
+  another chain has. A relay that signs two votes against each other loses part of its bond or all of it. Votes begin at
+  a height a release sets: block 4,300 on the public test network, block 60 in the 5-second build, none set in the
+  standard one.
 - **Mining:** a fair start. There is no premine: block 0 pays nothing, and every coin is issued by a block. Miners earn
   their share by work on ordinary processors, under RandomX with settings of its own. A miner has 86.2% of a block's new
   coins up to block 419,999, 90% after it and half of the tail. Blocks are 300 seconds apart, with ASERT difficulty from
@@ -63,9 +65,9 @@ The full design is in [docs/spec.md](docs/spec.md).
 
 A public test network runs; its coins have no value.
 
-It runs protocol 20, with 60-second blocks. Signed releases have the desktop app for Windows, the command-line programs
-for Windows and Linux, and the wallet for Android. Planned work is on the
-[roadmap](https://null0z.org/technology#roadmap).
+It runs protocol 22, with 60-second blocks, and its relays vote blocks final from block 4,300. Signed releases have the
+desktop app for Windows, the command-line programs for Windows and Linux, and the wallet for Android. Planned work is on
+the [roadmap](https://null0z.org/technology#roadmap).
 
 The public test network's first nodes, each also a relay on the same port, are
 `5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`,
@@ -140,7 +142,7 @@ The hashes and key generation are tested against NIST and RFC vectors, RandomX a
 | `crates/tx`, `spend`, `proof` | Transactions, the statement a payment proves, and its proof |
 | `crates/contract`, `machine`, `calls`, `rule`, `nft` | Contracts that allow or refuse, the machine full contracts run on and what their calls do, private contracts, the form of an NFT |
 | `crates/money`, `coinbase`, `chain`, `state`, `forks`, `store` | Issuance, mining rewards and relays' pay, headers and difficulty, block rules, chain selection, storage |
-| `crates/finality` | Blocks made final by relays' votes: on from block 60 in the 5-second build, off in the other two |
+| `crates/finality` | Blocks made final by relays' votes: on from block 4,300 of the public test network and block 60 in the 5-second build, off in the standard one |
 | `crates/mempool`, `link`, `peer`, `route`, `randomx` | Waiting transactions, the encrypted link, messages between nodes, wrapped packets, RandomX |
 | `crates/rpc`, `login` | JSON-RPC in Bitcoin Core's form, and signing in to a site |
 | `crates/node`, `wallet`, `start`, `explorer` | The programs |

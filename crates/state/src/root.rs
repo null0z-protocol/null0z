@@ -5,7 +5,7 @@
 //! replaced, and what stands there from the state, after `apply` and after `undo` alike.
 
 use super::saved::{digest, list, matured, number_put, roots, tree, window};
-use super::{Place, State, Undo, Wronged};
+use super::{Passed, Place, State, Undo, Wronged};
 use coinbase::bonds::{Return, written};
 use hash::{Digest, Tag, hash};
 use keys::TAddr;
@@ -63,6 +63,14 @@ impl State {
         b.extend([self.relays.pool, self.relays.bond].map(u64::to_le_bytes).as_flattened());
         b.extend(self.relays.checks.encode());
         list(&mut b, &self.relays.returned, |b, ret: &Return| b.extend(ret.encode()));
+        if let Some(relayed) = &self.relayed {
+            b.extend([relayed.course.committed(), self.relays.votes.encode()].concat());
+            b.extend(relayed.told.to_le_bytes());
+        }
+        // A state that keeps no word is the bytes it was before any was kept.
+        if !self.relays.words.is_empty() {
+            b.extend(self.relays.words.encode());
+        }
         b
     }
 
@@ -138,6 +146,14 @@ impl Undo {
         let wrongs = self.wronged.iter().map(|wrong| Named::Wrong(*wrong));
         let named = coins.chain(supplies).chain(inside).chain(contracts).chain(wrongs);
         (named.collect(), self.bonds.iter().map(|(at, _)| *at).collect())
+    }
+}
+
+impl Passed {
+    /// What the step changed among the entries, and the bonds it changed.
+    pub(super) fn changed(&self) -> (Vec<Named>, Vec<Entry>) {
+        let coins = self.made.iter().map(|at| Named::Coin(*at));
+        (coins.collect(), self.bonds.iter().map(|(at, _)| *at).collect())
     }
 }
 

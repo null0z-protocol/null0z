@@ -151,7 +151,8 @@ fn block(state: &State, to: &Address, txs: Vec<Tx>, said: (Vec<Report>, Vec<Wron
         nonce,
     };
     let coinbase = coinbase::pay(height, &[(to.clone(), money::reward(height) + fees)], [1; 32]);
-    let mut block = Block { header, coinbase, reports: said.0, wrongs: said.1, txs, merge: vec![], results: vec![] };
+    let mut block =
+        Block { header, coinbase, reports: said.0, wrongs: said.1, txs, merge: vec![], results: vec![], link: None };
     block.header.txs = block.txs_root();
     block
 }

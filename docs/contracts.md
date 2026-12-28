@@ -160,8 +160,7 @@ it. Code that needs a transaction to come no earlier than a height asks that `FI
     block may make it a yes. Every check that needs neither comes first, so a call wrong in itself is refused as its
     sender's.
 11. **Whoever is paid is paid a bare coin.** Code that has a stranger's transaction pay somebody checks that the coin
-    carries nothing (`CARRIES`), or only what is due. Only its issuer can take a thing off a coin, and a token its issuer
-    can freeze puts the whole coin in that issuer's hands.
+    carries nothing (`CARRIES`), or only what is due. Only its issuer can take a thing off a coin.
 
 ## Contracts ready to use
 

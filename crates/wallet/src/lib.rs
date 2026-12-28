@@ -17,6 +17,7 @@ mod ledger;
 mod node;
 pub mod offer;
 mod public;
+mod ran;
 mod relays;
 pub mod ruled;
 pub mod sale;
@@ -40,12 +41,14 @@ pub use node::{
     checkpoint, clock, hand, outdated,
 };
 pub use public::{Came, Public, carry, give, held, pay, transparent};
+pub use ran::Ran;
 pub use relays::{
-    FIRSTS, KEPT, REFUSED, TERM, TOO_LARGE, UNTAKEN, UNWRAPPED, another, apart, backed, cover, draw, first, kept_firsts,
+    FIRSTS, KEPT, KNOWN, REFUSED, TERM, TOO_LARGE, UNTAKEN, UNWRAPPED, another, apart, backed, cover, draw, first,
+    kept_firsts, known, left_out,
 };
 pub use savings::{Saved, save, secret, stale};
 pub use spending::{prove, spend, total};
-pub use text::{lock_parse, lock_text, parse, text};
+pub use text::{claim_parse, lock_parse, lock_text, parse, text};
 
 use hash::Digest;
 use keys::{Address, Seed};

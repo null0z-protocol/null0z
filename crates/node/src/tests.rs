@@ -3,15 +3,20 @@
 use super::*;
 use crate::line::Line;
 use crate::locks::{Coin, Payment};
+use crate::ours::Ours;
 use crate::peers::{kept, pick, room, say, shown};
 use crate::relays::{Guard, claimed, guarded, guards};
 use chain::Header;
 use mempool::Refused::{Clash, Invalid, Stamp};
 use peer::{Lock, Peer};
 use state::{Block, Reject, State};
+use std::io::Write;
 use std::sync::{Arc, LazyLock};
 use std::time::Instant;
 use tx::Paid;
+
+#[cfg(feature = "relay-blocks")]
+mod relayed;
 
 type Work = fn(&[u8; 32], &[u8]) -> [u8; 32];
 type ProofOk = fn(Proved<'_>) -> bool;
@@ -42,6 +47,14 @@ fn made_on(
     proof_ok: ProofOk,
     make: impl FnOnce(Test) -> Test,
 ) -> (Arc<Test>, SocketAddr) {
+    let node = opened(name, blocks, proof_ok, make);
+    let (at, listening) = (listener.local_addr().unwrap(), node.clone());
+    thread::spawn(move || listening.listen(&listener));
+    (node, at)
+}
+
+/// The same, which does nothing by itself.
+fn opened(name: &str, blocks: &[Block], proof_ok: ProofOk, make: impl FnOnce(Test) -> Test) -> Arc<Test> {
     let dir = std::env::temp_dir().join(format!("coin-node-{}-{name}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let work: Work = |_, _| [0; 32];
@@ -49,9 +62,31 @@ fn made_on(
     for b in blocks {
         lock(&node.forks).add(b, |_, _| [0; 32], now(), |_| true).unwrap();
     }
-    let (at, listening) = (listener.local_addr().unwrap(), node.clone());
-    thread::spawn(move || listening.listen(&listener));
-    (node, at)
+    node
+}
+
+/// The number a program gets for the last block names that block, which has one confirmation, as Bitcoin's does.
+#[test]
+fn the_calls_count_to_the_last_block_and_not_past_it() {
+    for blocks in [vec![], mine(3)] {
+        let (a, _) = node(&format!("rpc-count-{}", blocks.len()), &blocks);
+        let call = |method: &str, params: &str| {
+            ::rpc::parse(&rpc::called(&a, Some(method), &::rpc::parse(params).unwrap()).unwrap()).unwrap()
+        };
+        let (count, best) = (call("getblockcount", "[]").number().unwrap(), call("getbestblockhash", "[]"));
+        let best = best.text().unwrap();
+        assert_eq!(count, blocks.last().map_or(0, |last| last.header.height), "the last one's height");
+        assert_eq!(call("getblockhash", &format!("[{count}]")).text(), Some(best));
+        let next = ::rpc::parse(&format!("[{}]", count + 1)).unwrap();
+        assert!(rpc::called(&a, Some("getblockhash"), &next).is_err(), "there is none after it");
+        let last = call("getblock", &format!(r#"["{best}"]"#));
+        assert_eq!((last.get("height").number(), last.get("confirmations").number()), (Some(count), Some(1)));
+        let first = call("getblock", &format!(r#"["{}"]"#, call("getblockhash", "[0]").text().unwrap()));
+        assert_eq!(first.get("confirmations").number(), Some(count + 1));
+        let chain = call("getblockchaininfo", "[]");
+        assert_eq!([chain.get("blocks").number(), chain.get("headers").number()], [Some(count); 2]);
+        assert_eq!(call("getmininginfo", "[]").get("blocks").number(), Some(count));
+    }
 }
 
 #[test]
@@ -238,8 +273,16 @@ fn timed(blocks: u64, parts: u64, dated: impl Fn(u64) -> u64) -> Vec<Block> {
         let reward = money::reward(height);
         let part = |at| (MINER.clone(), reward / parts + if at == 0 { reward % parts } else { 0 });
         let coinbase = coinbase::pay(height, &(0..parts).map(part).collect::<Vec<_>>(), [1; 32]);
-        let mut b =
-            Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![], merge: vec![], results: vec![] };
+        let mut b = Block {
+            header,
+            coinbase,
+            reports: vec![],
+            wrongs: vec![],
+            txs: vec![],
+            merge: vec![],
+            results: vec![],
+            link: None,
+        };
         b.header.txs = b.txs_root();
         state.apply(&b, &[0; 32], now(), |_| true, &state::Machine::here()).unwrap();
         b
@@ -412,10 +455,15 @@ fn a_miner_may_take_its_reward_in_the_open() {
 
 /// A payment that fits `node`'s chain, its proof a byte: the tests' nodes check none.
 fn payment(node: &Test) -> Tx {
+    paying_from(lock(&node.forks).state().tree().root())
+}
+
+/// The same from the pool with the root `anchor`.
+fn paying_from(anchor: hash::Digest) -> Tx {
     let outputs = coinbase::pay(0, &[(MINER.clone(), 1), (MINER.clone(), 2)], [1; 32]).rewards;
     Tx {
         version: tx::VERSION,
-        anchor: lock(&node.forks).state().tree().root(),
+        anchor,
         not_before: 0,
         reveal: [0; 32],
         pool: 0,
@@ -452,14 +500,21 @@ fn a_payment_early_at_one_tip_is_taken_at_the_next_and_one_with_a_false_proof_st
 }
 
 /// `tx` posting the bond of `relay`, which `owner` is to own and signs.
-fn posting(mut tx: Tx, relay: &keys::Identity, owner: &keys::Spend) -> Tx {
+fn posting(tx: Tx, relay: &keys::Identity, owner: &keys::Spend) -> Tx {
+    posted(tx, tx::Claim::new(relay, &keys::t_address(owner), UNTIL, [1; 32]), owner)
+}
+
+/// Until when a relay's word for its bond holds.
+const UNTIL: u64 = chain::GENESIS_TIME + tx::Claim::LASTS / 2;
+
+/// The same with the relay's word `claim`.
+fn posted(mut tx: Tx, claim: tx::Claim, owner: &keys::Spend) -> Tx {
     let returns = [0, 1].map(|index| {
         let (value, rho) = (money::BOND, tx::Bond::rho(&tx, index).unwrap());
         let note = note::Note { value, thing: note::Thing::NONE, rho, memo: [0; note::MEMO], lock: None };
         let (output, inner, inner2) = note::seal(&note, &MINER, [index; 32]);
         tx::Minted { value, inner, inner2, output }
     });
-    let claim = tx::Claim::new(relay, &keys::t_address(owner), chain::GENESIS_TIME + tx::Claim::LASTS / 2, [1; 32]);
     tx.bond = Some(tx::Bond::post(claim, owner, returns));
     // A posting's public bytes are paid for by the step.
     tx.fee = tx.fee.max(tx.floor());
@@ -487,9 +542,26 @@ fn next(state: &State, txs: Vec<Tx>, time: u64) -> Block {
         nonce: 0,
     };
     let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height) + fees)], [1; 32]);
-    let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![] };
+    let mut b =
+        Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![], link: None };
     b.header.txs = b.txs_root();
     b
+}
+
+#[test]
+fn a_wallet_reads_the_word_a_node_prints_with_its_links_once_a_height_is_set_for_them() {
+    let dir = std::env::temp_dir().join(format!("coin-node-{}-word-read", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // The last final block there takes links: its height, its ID, and that no relay votes after it.
+    std::fs::write(dir.join("final"), [&money::LINKS_FROM.to_le_bytes()[..], &[0; 72]].concat()).unwrap();
+    let owner = keys::t_address(&keys::transparent(&[4; 32], 0));
+    let text = crate::word(&dir, &wallet::t_text(&owner)).unwrap().unwrap();
+    let (claim, relay) = (wallet::claim_parse(&text).unwrap(), identity(&dir).unwrap());
+    assert!(claim.holds(&owner) && claim.name() == keys::node_name(relay.key()));
+    let end = turns::link(&claim.name(), &relay.links(claim.until), 0);
+    assert_eq!(claim.end.as_deref(), (money::RELAYS_FROM != u64::MAX).then_some(&*end));
+    assert!(wallet::claim_parse(&text[2..]).is_none() && wallet::claim_parse(&format!("{text}00")).is_none());
 }
 
 /// A relay whose chain registers it and three more by equal bonds, those three's identities, and two payments
@@ -850,10 +922,18 @@ fn proofs_are_checked_with_the_chain_let_go() {
         nonce: 0,
     };
     let coinbase = coinbase::pay(height, &[(MINER.clone(), money::reward(height) + tx.fee)], [1; 32]);
-    let mut b =
-        Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![tx], merge: vec![], results: vec![] };
+    let mut b = Block {
+        header,
+        coinbase,
+        reports: vec![],
+        wrongs: vec![],
+        txs: vec![tx],
+        merge: vec![],
+        results: vec![],
+        link: None,
+    };
     b.header.txs = b.txs_root();
-    let mut forks = a.chain_after(Block::decode(&b.encode()));
+    let mut forks = a.chain_after(Some(&b));
     assert_eq!(forks.add(&b, |_, _| [0; 32], now(), |asked| a.proven(asked)), Ok(true));
     // Checked under the lock, the same block's proof fails: at another node, with this one's chain held.
     let (c, _) = checking("aside-under", &mine(FUNDED), proof_ok);
@@ -2013,6 +2093,10 @@ impl wallet::Reads for Meanwhile<'_> {
     fn view(&self) -> zeroize::Zeroizing<Vec<u8>> {
         self.ledger.view()
     }
+
+    fn voters(&self, age: u64) -> Vec<([u8; 32], u64)> {
+        self.ledger.voters(age)
+    }
 }
 
 #[test]
@@ -2273,7 +2357,7 @@ fn a_pinned_peer_refused_a_place_after_it_showed_its_name_leaves_none() {
 fn stated(by: &Test, of: &keys::Identity, place: SocketAddr) -> Notice {
     let name = keys::node_name(of.key());
     let bond = lock(&by.forks).state().bonds().iter().find(|(_, bond)| bond.name == name).map(|(at, _)| *at).unwrap();
-    let route = route::Keys::new([name[0]; 64], name).public();
+    let route = route::Keys::new([name; 2].concat().try_into().unwrap(), name).public();
     Notice { key: Box::new(*of.key()), bond, place, route, time: now(), signature: Box::new([0; peer::AM_SIGNATURE]) }
 }
 
@@ -2789,7 +2873,18 @@ fn a_full_block_passes_between_nodes() {
     wait("the block, unseen", &|| c.height() == height + 1);
     eprintln!("FULL block at a node that had seen none of its payments in {:?}", time.elapsed());
     let forks = lock(&c.forks);
-    assert_eq!(forks.block(&forks.state().tip()).unwrap().txs.len(), usize::from(count));
+    let tip = forks.state().tip();
+    assert_eq!(forks.block(&tip).unwrap().txs.len(), usize::from(count));
+    // How long a question about it holds the chain: as wallets ask, and with its proofs, which a block merged later is
+    // read with for them too.
+    for (what, ask) in [("without", Message::GetLight(tip)), ("with", Message::GetBlock(tip))] {
+        for _ in 0..3 {
+            let time = Instant::now();
+            let answer = peer::served(&ask, &forks).unwrap();
+            let held = time.elapsed();
+            eprintln!("FULL asked for {what} its proofs: the chain held {held:?}, {} bytes", answer.encode().len());
+        }
+    }
 }
 
 #[test]
@@ -3128,6 +3223,238 @@ fn a_client_has_a_place_when_the_peers_places_are_full_and_a_node_that_came_has_
     assert_eq!((lock(&relay.peers).len(), lock(&relay.clients).len()), (PEERS - WANT, 1));
 }
 
+/// The start of a sealed message of `len` bytes as it goes over a link, padded: its length alone.
+fn announced(len: u32) -> [u8; 4] {
+    ((len + 16) | 1 << 31).to_le_bytes()
+}
+
+/// How long the node keeps a link on which nothing more is said.
+fn kept_for(mut stream: TcpStream, mut open: Open) -> Duration {
+    let start = Instant::now();
+    while open.receive(&mut stream).is_ok() {}
+    start.elapsed()
+}
+
+/// With the peers' places full, a link is let in only to say it is a client: until it has, it is one of the few
+/// handshakes at once, and has no longer than one, though it send a byte now and then.
+#[test]
+fn a_link_that_does_not_say_it_is_a_client_holds_a_handshake_s_place_and_no_longer_than_one() {
+    let (relay, at) = serving("clients-silent", true);
+    let start = Instant::now();
+    let mut held: Vec<_> = (0..MEETING_EACH).map(|_| linked(at)).collect();
+    // Each has all of its handshake that needs both ends: the node waits for its first word alone.
+    thread::sleep(Duration::from_secs(1));
+    assert_eq!(lock(&relay.meeting).len(), MEETING_EACH);
+    let mut stream = TcpStream::connect(at).unwrap();
+    assert!(link::connect(&mut stream, [7; 64]).is_err(), "one more is refused before its handshake");
+    let mut slow = held.pop().unwrap().0;
+    thread::spawn(move || {
+        let word = [&announced(512)[..], &[0; 528]].concat();
+        word.iter().all(|byte| {
+            thread::sleep(Duration::from_secs(1));
+            slow.write_all(&[*byte]).is_ok()
+        })
+    });
+    while !lock(&relay.meeting).is_empty() {
+        assert!(start.elapsed() < WAIT + Duration::from_secs(20), "one was kept past its time");
+        thread::sleep(Duration::from_millis(50));
+    }
+    assert!(start.elapsed() >= WAIT / 2, "they were kept for a while");
+    assert!(lock(&relay.clients).is_empty());
+    let (mut stream, mut seal, _open) = linked(at);
+    seal.send(&mut stream, &Message::Client.encode()).unwrap();
+    until(|| lock(&relay.clients).len() == 1);
+}
+
+/// A client has nothing to say that is longer than the longest packet: one that begins such a message is let go at its
+/// length, before the relay holds any of it, be it its first word, its next or one sent with its first.
+#[test]
+fn a_client_that_begins_a_message_longer_than_any_packet_is_let_go_at_its_length() {
+    let long = announced(2 << 20);
+    let word = |seal: &mut Seal| {
+        let mut word = vec![];
+        seal.send(&mut word, &Message::Client.encode()).unwrap();
+        word
+    };
+    let (relay, at) = serving("clients-long", false);
+    let (mut stream, mut seal, open) = linked(at);
+    stream.write_all(&[&word(&mut seal)[..], &long].concat()).unwrap();
+    assert!(kept_for(stream, open) < SILENT / 2, "both at once");
+    let (mut stream, mut seal, open) = linked(at);
+    stream.write_all(&word(&mut seal)).unwrap();
+    until(|| lock(&relay.clients).len() == 1);
+    stream.write_all(&long).unwrap();
+    assert!(kept_for(stream, open) < SILENT / 2, "one after the other");
+
+    let (relay, at) = serving("clients-longer", true);
+    let (mut stream, _seal, open) = linked(at);
+    stream.write_all(&long).unwrap();
+    assert!(kept_for(stream, open) < WAIT / 2, "as its first word");
+    // Let in as a client, its reader knows it for one from the start.
+    let (mut stream, mut seal, open) = linked(at);
+    stream.write_all(&word(&mut seal)).unwrap();
+    until(|| lock(&relay.clients).len() == 1);
+    stream.write_all(&long).unwrap();
+    assert!(kept_for(stream, open) < SILENT / 2, "let in as a client");
+}
+
+/// The memory this program holds, in bytes.
+fn memory() -> usize {
+    if cfg!(windows) {
+        let ask = format!("(Get-Process -Id {}).PrivateMemorySize64", std::process::id());
+        let said = std::process::Command::new("powershell").args(["-NoProfile", "-Command", &ask]).output().unwrap();
+        return String::from_utf8(said.stdout).unwrap().trim().parse().unwrap();
+    }
+    let status = std::fs::read_to_string("/proc/self/status").unwrap();
+    let line = status.lines().find_map(|line| line.strip_prefix("VmRSS:")).unwrap();
+    line.trim().trim_end_matches(" kB").parse::<usize>().unwrap() << 10
+}
+
+/// The most a client can have a relay hold for its link: the longest message being handled, as many read ahead as may
+/// be, the last of them but for its last byte, and answers it does not take. What the system holds for its stream comes
+/// beside it.
+#[test]
+#[ignore = "a measurement: run alone, with --nocapture"]
+fn what_a_client_can_have_a_relay_hold() {
+    let (relay, at) = serving("clients-memory", false);
+    let clients = CLIENTS / 8;
+    let before = memory();
+    let mut links = vec![];
+    for n in 1..=clients {
+        let (mut stream, mut seal, open) = linked(at);
+        seal.send(&mut stream, &Message::Client.encode()).unwrap();
+        until(|| lock(&relay.clients).len() == n);
+        links.push((stream, seal, open));
+    }
+    let idle = memory();
+    // The first packet of each is handled no further than this.
+    let handled = lock(&relay.packets);
+    let packet = Message::Packet(vec![1; route::SIZES[3]]).encode();
+    for (stream, seal, _) in &mut links {
+        seal.send(stream, &packet).unwrap();
+        seal.send(stream, &packet).unwrap();
+        let mut last = vec![];
+        seal.send(&mut last, &packet).unwrap();
+        stream.write_all(&last[..last.len() - 1]).unwrap();
+    }
+    thread::sleep(Duration::from_secs(2));
+    let read = memory();
+    let waiting: Vec<_> = lock(&relay.clients).iter().map(|(_, line)| line.clone()).collect();
+    let full = || waiting.iter().all(|line| lock(&line.waiting).bytes >= AHEAD);
+    let chunk = Message::Back(0, 0, vec![0; route::CHUNK]).encode();
+    let start = Instant::now();
+    while !full() {
+        assert!(start.elapsed() < WRITE, "its streams took all of it");
+        for line in &waiting {
+            line.put(&chunk);
+        }
+    }
+    let all = memory();
+    assert!(full() && lock(&relay.clients).len() == clients, "none was let go before it was measured");
+    drop(handled);
+    let each = |held: usize| f64::from(u32::try_from(held.saturating_sub(before) / clients / 1_024).unwrap()) / 1_024.0;
+    eprintln!(
+        "{clients} clients, MiB for each: {:.2} idle, {:.2} with its packets, {:.2} with its answers too",
+        each(idle),
+        each(read),
+        each(all)
+    );
+}
+
+/// The first block and one on it of `count` payments, with proofs of `size` bytes.
+fn filled(count: u8, size: usize) -> Vec<Block> {
+    let mut state = State::default();
+    let first = next(&state, vec![], dated(0));
+    state.apply(&first, &[0; 32], now(), |_| true, &state::Machine::here()).unwrap();
+    let paid = |n: u8| Tx {
+        nullifiers: vec![[2 * n + 1; 64], [2 * n + 2; 64]],
+        proof: vec![n; size],
+        // The pool holds nothing yet that could pay one.
+        fee: 0,
+        ..paying_from(state.tree().root())
+    };
+    let block = next(&state, (0..count).map(paid).collect(), dated(1));
+    vec![first, block]
+}
+
+/// What is read from the disk for a peer is counted by its address, whatever part of it is sent: past its megabytes the
+/// node has no such block for it, until the minute is over, and its link stays. A small block counts for nothing.
+#[test]
+fn a_peer_that_has_long_blocks_read_for_it_is_told_after_a_while_that_there_are_none() {
+    let proofs: fn(hash::Digest) -> Message = |id| Message::GetProofs(id, vec![0]);
+    let light: fn(hash::Digest) -> Message = Message::GetLight;
+    let count = 32;
+    let size = tx::MAX_PROOF;
+    let long = usize::from(count) * size / 1_000_000;
+    assert!(long > 0);
+    for (name, size, ask, counted) in
+        [("small", 1, proofs, false), ("light", size, light, false), ("long", size, proofs, true)]
+    {
+        let blocks = filled(count, size);
+        let (node, at) = node(&format!("reads-{name}"), &blocks);
+        let id = blocks[1].header.id();
+        let (mut stream, mut seal, mut open) = linked(at);
+        let mut answered = || {
+            seal.send(&mut stream, &ask(id).encode()).unwrap();
+            loop {
+                match Message::decode(&open.receive(&mut stream).unwrap()) {
+                    Some(Message::Missing(_)) => return false,
+                    Some(Message::Proofs(..) | Message::Light(_)) => return true,
+                    _ => {}
+                }
+            }
+        };
+        let most = 2 * READS as usize / long;
+        let had = (0..most).take_while(|_| answered()).count();
+        assert_eq!(had < most, counted, "{name}: {had} of {most}");
+        assert!(!counted || had * (long + 2) >= READS as usize, "{name}: its megabytes first, not {had}");
+        assert_eq!(lock(&node.peers).len(), 1, "the link holds its place");
+    }
+}
+
+/// Two links of one address that ask at once are answered one after the other, each by what the other had: together no
+/// more than one question past its megabytes.
+#[test]
+fn two_links_of_one_address_have_no_more_read_for_them_than_one() {
+    let blocks = filled(32, tx::MAX_PROOF);
+    let (_node, at) = node("reads-two", &blocks);
+    let ask = Message::GetProofs(blocks[1].header.id(), vec![0]).encode();
+    let long = blocks[1].encode().len() / 1_000_000;
+    let had = || {
+        let (mut stream, mut seal, mut open) = linked(at);
+        let mut had = 0;
+        loop {
+            seal.send(&mut stream, &ask).unwrap();
+            loop {
+                match Message::decode(&open.receive(&mut stream).unwrap()) {
+                    Some(Message::Missing(_)) => return had,
+                    Some(Message::Proofs(..)) => break,
+                    _ => {}
+                }
+            }
+            had += 1;
+            assert!(had <= 2 * READS as usize / long, "nothing holds it back");
+        }
+    };
+    let had: usize =
+        thread::scope(|scope| [(); 2].map(|()| scope.spawn(had)).map(|link| link.join().unwrap())).iter().sum();
+    assert_eq!(had, READS as usize / long + 1);
+}
+
+#[test]
+fn a_client_s_longest_packets_are_taken() {
+    let (relay, at) = serving("clients-longest", false);
+    let (mut stream, mut seal, mut open) = linked(at);
+    seal.send(&mut stream, &Message::Client.encode()).unwrap();
+    until(|| lock(&relay.clients).len() == 1);
+    let packet = || vec![1; route::SIZES[3]];
+    assert_eq!(Message::Ask(1, packet()).encode().len(), ASKS);
+    for message in [Message::Ask(1, packet()), Message::Packet(packet()), Message::GetRelays] {
+        seal.send(&mut stream, &message.encode()).unwrap();
+    }
+    while !matches!(Message::decode(&open.receive(&mut stream).unwrap()), Some(Message::Relays(_))) {}
+}
+
 #[test]
 fn a_peer_is_told_whether_its_own_address_takes_connections_at_a_port() {
     let (_node, at) = serving("reach", false);
@@ -3260,6 +3587,28 @@ fn a_payment_too_few_relays_are_left_for_is_said_to_be_untaken_only_where_one_to
     assert_eq!(said(), wallet::UNWRAPPED, "only two answered");
 }
 
+/// The relays' notices come with the chain's end, and are held by the bonds of the wallet's own view: a second
+/// question for them would be one more round trip by three relays before a payment.
+#[test]
+fn a_wallet_about_to_pay_holds_the_notices_that_came_with_the_chain_s_end() {
+    let (a, at, relays, _) = locking("behind");
+    for (relay, n) in relays.iter().zip(1..) {
+        let name = keys::node_name(relay.key());
+        let bond = lock(&a.forks).state().bonds().registered().iter().find(|(_, held)| held.name == name).unwrap().0;
+        let (key, signature) = (Box::new(*relay.key()), Box::new([0; peer::AM_SIGNATURE]));
+        let (place, route) = ("127.0.0.1:1".parse().unwrap(), route::Keys::new([n; 64], name).public());
+        let mut notice = Notice { key, bond, place, route, time: now() + 600, signature };
+        *notice.signature = relay.notice(&notice.signed(), [1; 32]);
+        lock(&a.notices).push(notice);
+    }
+    let mut ledger = wallet::Ledger::new(wallet::Viewer::new(&[9; 32], 1));
+    reader(at).follow(&mut ledger, now, |_, _| [0; 32]).unwrap();
+    let mut wallet = reader(at);
+    assert_eq!(wallet.behind(&ledger).unwrap(), Some(0));
+    let held = |name| wallet.notices.iter().any(|notice| keys::node_name(&notice.key) == name);
+    assert!(relays.iter().all(|relay| held(keys::node_name(relay.key()))));
+}
+
 #[test]
 fn a_registered_relay_s_notice_with_no_key_for_packets_is_not_taken() {
     let (a, _, relays, _) = locking("no-key");
@@ -3312,18 +3661,36 @@ fn a_peer_that_talks_nonsense_is_dropped() {
     assert_eq!(node.height(), 1, "block 0 alone");
 }
 
+/// What a wallet goes by as relays vote ([`wallet::Node::finals`]), by the numbers of these tests.
+const NAMED: (u64, u64) = (finals::BACK, finals::FROM - finals::BACK);
+
 /// Four relays that have never voted and a node that is none, not linked yet, on a chain of `finals::FROM` blocks that
 /// registers the relays by equal bonds; and what the chain left. Each node has the relays' keys, and a clock at the
 /// chain's end, for no votes count on one long past.
 fn voting(name: &str) -> (Nodes, State) {
+    voting_with(name, |_, names| money::TRIAL.then(|| Ours::naming(names.iter().copied())))
+}
+
+/// As [`voting`], each voting with whom `ours` says of its place and the relays' names. It has that, the keys and the
+/// clock before the block that begins the first decision, or its votes' turn may come to that without them.
+fn voting_with(name: &str, ours: impl Fn(usize, &[[u8; 32]]) -> Option<Ours>) -> (Nodes, State) {
     let make = |at: u8| {
         let place = Some("127.0.0.1:1".parse().unwrap());
         let relay = |node: Test| if at < 4 { node.relaying(place) } else { node };
         made(&format!("{name}-{at}"), &[], |_| true, relay)
     };
     let nodes: Vec<_> = (0..5).map(make).collect();
+    let keys: Vec<_> = nodes[..4].iter().map(|(relay, _)| *relay.identity.key()).collect();
+    let names: Vec<_> = keys.iter().map(keys::node_name).collect();
     let (mut state, owner) = (State::default(), keys::transparent(&[4; 32], 0));
     while state.height() < finals::FROM {
+        if state.height() == finals::FROM - 1 {
+            for (at, (node, _)) in nodes.iter().enumerate() {
+                lock(&node.known).extend(names.iter().copied().zip(keys.iter().copied().map(Box::new)));
+                *lock(&node.ours) = ours(at, &names);
+                node.set.store(dated(finals::FROM + 30), Relaxed);
+            }
+        }
         let post = |(n, (node, _)): (u8, &(Arc<Test>, SocketAddr))| {
             let tx = Tx { anchor: state.tree().root(), nullifiers: vec![[n; 64], [n + 1; 64]], ..payment(node) };
             posting(tx, &node.identity, &owner)
@@ -3333,11 +3700,6 @@ fn voting(name: &str) -> (Nodes, State) {
         grows(&mut state, posts, &nodes);
     }
     assert_eq!(state.bonded().len(), 4);
-    for (node, _) in &nodes {
-        let keys = nodes[..4].iter().map(|(relay, _)| *relay.identity.key());
-        lock(&node.known).extend(keys.map(|key| (keys::node_name(&key), Box::new(key))));
-        node.set.store(dated(finals::FROM + 30), Relaxed);
-    }
     (nodes, state)
 }
 
@@ -3400,7 +3762,7 @@ fn relays_make_each_block_with_one_on_it_final_and_every_node_learns_it() {
     until(|| nodes.iter().all(|(node, _)| node.height() == top + 1 && last(node) == Some(top - 1)));
     let mined = lock(&nodes[0].0.forks);
     let header = mined.header(&mined.state().tip()).unwrap();
-    assert_eq!(header.last, if money::VOTES_FROM == u64::MAX { [0; 64] } else { id });
+    assert_eq!(header.last, if header.height < money::VOTES_FROM { [0; 64] } else { id });
 }
 
 #[test]
@@ -3425,7 +3787,7 @@ fn a_relay_that_votes_twice_is_shown_by_whoever_hears_it_and_its_bond_is_cut_in_
     assert!(node.mine(&Miner::Shielded(Box::new(MINER.clone())), 1, node.work).unwrap());
     let forks = lock(&node.forks);
     let block = forks.block(&forks.state().tip()).unwrap();
-    if money::VOTES_FROM == u64::MAX {
+    if block.header.height < money::VOTES_FROM {
         // Here the node votes for its tests alone: to the chain relays do not vote yet, so the two are in no block.
         assert!(block.wrongs.is_empty() && held(forks.state()) == before);
         return;
@@ -3489,6 +3851,31 @@ fn a_node_on_a_heavier_chain_changes_over_by_a_final_blocks_proof_and_a_forged_o
     forged.votes[2].1[9] ^= 1;
     seal.send(&mut stream, &Message::Final(Box::new(forged)).encode()).unwrap();
     until(|| lock(&node.peers).is_empty());
+}
+
+/// Not on the 5-second network, whose votes count no longer after that many blocks.
+#[cfg(not(feature = "test-network"))]
+#[test]
+fn a_node_whose_chain_the_relays_left_too_far_back_stays_on_it_and_says_so() {
+    let (nodes, mut ours, _, blocks, proof) = split("finals-deep");
+    let node = &nodes[4].0;
+    for b in &blocks {
+        assert_eq!(lock(&node.forks).add(b, |_, _| [0; 32], now(), |_| true), Ok(false));
+    }
+    while ours.height() <= finals::FROM + forks::DEEPEST {
+        grows(&mut ours, vec![], &nodes[4..]);
+    }
+    node.proves(&proof, nodes[0].1).unwrap();
+    assert!(last(node).is_none() && lock(&node.forks).state().tip() == ours.tip());
+    assert_eq!(*lock(&node.unmarked), Some(proof.block), "and it is said");
+    let gone = lock(&node.forks).against(&proof.block);
+    assert_eq!(gone, Some(forks::DEEPEST + 1));
+    let said = finals::stays(&proof.block, gone, &Ok(forks::Finished::Deep));
+    assert!(said.contains("the last 289 blocks") && said.contains(&hex(&proof.block)), "{said}");
+    // The page it names says what to do.
+    let page = said.split('"').nth(1).unwrap();
+    assert!(include_str!("../../../docs/running.md").contains(&format!("## {page}")));
+    assert!(node.holds_back(&lock(&node.forks)), "and no peer is asked for the way to a later one");
 }
 
 #[test]
@@ -3649,7 +4036,105 @@ fn a_block_brought_alone_is_not_new_to_a_relay_that_was_shown_one_on_it() {
     assert!(bar() > blocks[10].header.time, "no decision it names is one to vote in");
 }
 
-/// A period before a wrong vote goes unpunished a node goes on from its last final block by no vote and no proof.
+/// Two of four relays, so that nothing is final and no vote rests on another: the first starts again with an old copy of
+/// its file, and the other sends it what it signed.
+#[test]
+fn a_relay_that_starts_with_an_old_copy_of_its_votes_is_sent_its_own_by_a_peer() {
+    let (nodes, mut state) = voting("finals-copy");
+    let ((relay, _), (peer, at)) = (&nodes[0], &nodes[1]);
+    let (from, at) = (relay.clone(), at.to_string());
+    thread::spawn(move || from.connect(&at));
+    let name = keys::node_name(relay.identity.key());
+    // A block to vote on, and one on it.
+    grows(&mut state, vec![], &nodes);
+    grows(&mut state, vec![], &nodes);
+    until(|| lock(&peer.votes).of(&name).is_some());
+    let dir = std::env::temp_dir().join(format!("coin-node-{}-finals-copy-0", std::process::id()));
+    let zero = lock(&relay.forks).at(0).unwrap();
+    {
+        let mut votes = lock(&relay.votes);
+        votes::never(&dir, &zero).unwrap();
+        *votes = votes::Voting::open(&dir, zero, 0);
+        assert!(votes.relays(name));
+        votes.caught_up(0);
+    }
+    lock(&peer.voting).iter_mut().for_each(|(_, greeted)| *greeted = false);
+    until(|| lock(&relay.votes).unsure());
+    assert!(!dir.join("votes").exists() && dir.join("votes.old").exists());
+}
+
+/// Has the first three of `nodes`, relays with coins enough, come to the first decision, linked in a row.
+fn meets(nodes: &[(Arc<Test>, SocketAddr)], state: &mut State) {
+    for (from, to) in [(1, 0), (2, 1)] {
+        let (from, to) = (nodes[from].0.clone(), nodes[to].1.to_string());
+        thread::spawn(move || from.connect(&to));
+    }
+    until(|| lock(&nodes[1].0.voting).len() == 2);
+    grows(state, vec![], nodes);
+    grows(state, vec![], nodes);
+    until(|| nodes[..3].iter().all(|(node, _)| lock(&node.votes).after().0 == finals::FROM - finals::BACK));
+}
+
+/// Has a while pass in which each of the first three of `nodes` signs nothing.
+#[track_caller]
+fn silent(nodes: &[(Arc<Test>, SocketAddr)]) {
+    thread::sleep(Duration::from_secs(3));
+    let signed = |(node, _): &(Arc<Test>, SocketAddr)| {
+        let (votes, mut relays) = (lock(&node.votes), nodes[..4].iter());
+        relays.any(|(relay, _)| votes.of(&keys::node_name(relay.identity.key())).is_some()) || votes.voted().is_some()
+    };
+    assert!(!nodes[..3].iter().any(signed) && nodes.iter().all(|(node, _)| last(node).is_none()));
+}
+
+/// Three of four relays, with coins enough, whose files do not name the fourth; then they do, and each starts again.
+#[test]
+fn relays_sign_nothing_beside_one_that_their_files_do_not_name_and_end_that_decision_once_they_do() {
+    let (nodes, mut state) = voting_with("finals-ours", |_, names| Some(Ours::naming(names[..3].iter().copied())));
+    let names = || nodes[..4].iter().map(|(relay, _)| keys::node_name(relay.identity.key()));
+    meets(&nodes, &mut state);
+    silent(&nodes);
+    for (at, (node, _)) in nodes[..3].iter().enumerate() {
+        *lock(&node.ours) = Some(Ours::naming(names()));
+        let dir = std::env::temp_dir().join(format!("coin-node-{}-finals-ours-{at}", std::process::id()));
+        let zero = lock(&node.forks).at(0).unwrap();
+        let mut votes = lock(&node.votes);
+        *votes = votes::Voting::open(&dir, zero, 0);
+        assert!(votes.relays(keys::node_name(node.identity.key())));
+        votes.caught_up(0);
+    }
+    until(|| nodes[..3].iter().all(|(node, _)| last(node) >= Some(finals::FROM)));
+}
+
+/// While the relays' word is good for longer than their bonds are locked, one with no file of names signs nothing.
+#[test]
+fn in_the_trial_a_relay_without_its_file_signs_nothing_and_elsewhere_it_needs_none() {
+    let dir = |at: usize| std::env::temp_dir().join(format!("coin-node-{}-finals-bare-{at}", std::process::id()));
+    let (nodes, mut state) = voting_with("finals-bare", |at, _| Ours::of(&dir(at)));
+    assert!((0..3).all(|at| dir(at).exists() && !dir(at).join("ours").exists()));
+    meets(&nodes, &mut state);
+    if money::TRIAL {
+        silent(&nodes);
+    } else {
+        until(|| nodes[..3].iter().all(|(node, _)| last(node) >= Some(finals::FROM)));
+    }
+}
+
+/// On any network but the public test network a relay votes with every other, whatever file lies in its directory.
+#[test]
+fn a_relay_asks_whom_it_votes_with_on_the_public_test_network_alone() {
+    let dir = std::env::temp_dir().join(format!("coin-node-{}-asks", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("ours"), "nobody").unwrap();
+    let node = Node::open(&dir, false, Machine::here(), (|_, _| [0; 32]) as Work, (|_| true) as ProofOk).unwrap();
+    assert_eq!(lock(&node.ours).is_some(), money::TRIAL);
+    drop(node);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Once the relays' word is good no more (`money::HELD`), a node goes on from its last final block by no vote and no
+/// proof: a period before a wrong vote goes unpunished, and in the trial later than that, for there the word is good
+/// for longer than a bond is locked.
 #[test]
 fn a_node_takes_no_word_of_relays_whose_bonds_may_be_back() {
     let (nodes, mut state) = voting("finals-old");
@@ -3664,23 +4149,120 @@ fn a_node_takes_no_word_of_relays_whose_bonds_may_be_back() {
     let signed = proof.signed();
     proof.votes = relays.iter().map(|one| (keys::node_name(one.key()), Box::new(one.vote(&signed, [3; 32])))).collect();
     proof.votes.sort_by_key(|(name, _)| *name);
-    node.set.store(time + (money::HOLD - money::WEEK) * chain::TARGET + 1, Relaxed);
+    node.set.store(time + money::HELD * chain::TARGET + 1, Relaxed);
     node.proves(&proof, from).unwrap();
     assert_eq!(last(node), None, "a second too late");
     assert_eq!(*lock(&node.unmarked), Some(named), "and it is said");
-    node.set.store(time + (money::HOLD - money::WEEK) * chain::TARGET, Relaxed);
+    node.set.store(time + money::HELD * chain::TARGET, Relaxed);
     node.proves(&proof, from).unwrap();
     assert_eq!(last(node), Some(finals::FROM));
+}
+
+/// A wallet that was away hashes no header under a final block by the word of relays it knew, and all of them where
+/// that word is not enough: whichever way it read, it comes to the same view.
+#[test]
+fn a_wallet_hashes_no_header_under_a_final_block_that_relays_it_knew_signed() {
+    static REACHED: AtomicU64 = AtomicU64::new(0);
+    let (nodes, mut state) = voting("finals-wallet");
+    let ((node, at), from) = (&nodes[4], finals::FROM);
+    let place = "127.0.0.1:1".parse().unwrap();
+    for (relay, _) in &nodes[..4] {
+        let (key, name) = (Box::new(*relay.identity.key()), keys::node_name(relay.identity.key()));
+        let bond = state.bonds().registered().iter().find(|(_, held)| held.name == name).unwrap().0;
+        let (route, signature) = (
+            route::Keys::new([name; 2].concat().try_into().unwrap(), name).public(),
+            Box::new([0; peer::AM_SIGNATURE]),
+        );
+        let mut notice = Notice { key, bond, place, route, time: node.now(), signature };
+        *notice.signature = relay.identity.notice(&notice.signed(), [1; 32]);
+        assert!(node.noticed(notice, None));
+    }
+    // The view as `ledger` has it once it read to the node's end at the clock `clock`, and how many headers it hashed.
+    let read = |ledger: &mut wallet::Ledger, finals: Option<(u64, u64)>, clock: u64| {
+        let (mut wallet, worked) = (reader(*at), AtomicU64::new(0));
+        wallet.finals = finals;
+        let work = |_: &[u8; 32], _: &[u8]| {
+            worked.fetch_add(1, Relaxed);
+            [0; 32]
+        };
+        wallet.follow(ledger, || clock, work).unwrap();
+        (ledger.encode(), worked.into_inner())
+    };
+    let viewer = || wallet::Viewer::new(&[9; 32], 1);
+    let (closed, _) = read(&mut wallet::Ledger::new(viewer()), None, now());
+    // Four more relays from the next block on: too young to count until ten blocks later.
+    let owner = keys::transparent(&[4; 32], 0);
+    let post = |n: u8| {
+        let nullifiers = vec![[n; 64], [n + 1; 64]];
+        let tx = Tx { anchor: state.tree().root(), nullifiers, ..payment(node) };
+        posting(tx, &keys::Identity::new([n; 32]), &owner)
+    };
+    let mut posts: Vec<Tx> = (100..108).step_by(2).map(post).collect();
+    for _ in 0..150 {
+        grows(&mut state, std::mem::take(&mut posts), &nodes[4..]);
+    }
+    let clock = dated(state.height() + 1);
+    let again = |finals, clock| read(&mut wallet::Ledger::decode(viewer(), &closed).unwrap(), finals, clock);
+    let (whole, all) = again(None, clock);
+    assert_eq!(all, 150);
+    let relays: Vec<&keys::Identity> = nodes[..4].iter().map(|(relay, _)| &relay.identity).collect();
+    let finish = |proof: &peer::Final| {
+        let done = lock(&node.forks).finish(&proof.block, &proof.encode(), finals::BACK, now(), |_| true);
+        assert!(matches!(done, Ok(forks::Finished::Final(_))));
+    };
+    let age = Some(NAMED);
+    assert!(again(age, clock) == (whole.clone(), 150), "no block is final");
+    finish(&proven(node, from + 2, &relays[..2]));
+    assert!(again(age, clock) == (whole.clone(), 150), "half the coins");
+    let mut forged = proven(node, from + 4, &relays[..3]);
+    forged.votes[1].1[9] ^= 1;
+    finish(&forged);
+    assert!(again(age, clock) == (whole.clone(), 150), "a signature that is not its relay's counts for nothing");
+    finish(&proven(node, from + 6, &relays[..3]));
+    assert!(again(age, clock) == (whole.clone(), 143), "three of four: those above it alone");
+    // The same for one closed at the block that names the first decision, but not for one closed before it: relays it
+    // knew may have left with their bonds whole.
+    for (last, hashed) in [(NAMED.1, 143), (NAMED.1 - 1, 160)] {
+        let (mut early, mut wallet) = (wallet::Ledger::new(viewer()), reader(*at));
+        wallet.until = Some(last);
+        wallet.follow(&mut early, || clock, |_, _| [0; 32]).unwrap();
+        assert_eq!(early.end.height, last + 1);
+        let (view, count) = read(&mut early, age, clock);
+        assert_eq!(count, hashed, "closed at block {last}");
+        assert!(view == whole);
+    }
+    let closed_at = dated(from - 1);
+    let last = closed_at + money::HELD * chain::TARGET;
+    assert_eq!(again(age, last), (whole.clone(), 143));
+    assert!(again(age, last + 1) == (whole.clone(), 150), "away too long");
+    // Enough of those it knew, and three of the eight that voted by then.
+    finish(&proven(node, from + 20, &relays[..3]));
+    assert!(again(age, clock) == (whole.clone(), 150), "the block was not final by its own decision's list");
+    // A lock on the way to the block that names the decision, past where a reading hands over a part: nothing is to
+    // save. Where relays vote from an early block, this chain ends before the first part.
+    if !cfg!(any(feature = "test-network", feature = "public-test-network")) {
+        finish(&proven(node, from + 145, &relays[..3]));
+        let (mut wallet, saved) = (reader(*at), Arc::new(Mutex::new(0)));
+        (wallet.finals, wallet.reached) = (age, Some(&REACHED));
+        wallet.halt = Some(|| REACHED.load(Relaxed) == wallet::PART + 20);
+        let keeps = Arc::clone(&saved);
+        wallet.part = Some(Box::new(move |_: &[u8]| *lock(&keeps) += 1));
+        let mut ledger = wallet::Ledger::decode(viewer(), &closed).unwrap();
+        let ended = wallet.follow(&mut ledger, || clock, |_, _| [0; 32]).unwrap_err();
+        assert_eq!((ended.kind(), ledger.end.height), (ErrorKind::Interrupted, wallet::PART + 20));
+        assert!(from + 145 > wallet::PART + 80 && *lock(&saved) == 0);
+    }
 }
 
 /// One node a folder, and the word that a relay never voted only where nothing says otherwise.
 #[test]
 fn a_final_block_is_too_old_to_go_on_from_a_period_before_its_votes_go_unpunished() {
-    let (held, last) = (money::HOLD - money::WEEK, (100, 5_000));
+    let (held, last) = (money::HELD, (100, 5_000));
+    assert_eq!(held == money::HOLD - money::WEEK, !money::TRIAL);
     let clock = 5_000 + held * chain::TARGET;
-    assert!(!finals::outlived(last, 101 + held, clock));
-    assert!(finals::outlived(last, 101, clock + 1), "by the clock");
-    assert!(finals::outlived(last, 102 + held, 5_000), "by the blocks since");
+    assert!(!chain::outlived(last, 101 + held, clock));
+    assert!(chain::outlived(last, 101, clock + 1), "by the clock");
+    assert!(chain::outlived(last, 102 + held, 5_000), "by the blocks since");
 }
 
 #[test]
@@ -3689,16 +4271,27 @@ fn a_folder_has_one_node_and_a_relays_file_of_votes_is_made_with_its_key() {
     let _ = std::fs::remove_dir_all(&dir);
     let open = || Node::open(&dir, false, Machine::here(), (|_, _| [0; 32]) as Work, (|_| true) as ProofOk);
     let says = |end: io::Result<()>| end.map_err(|e| e.to_string());
+    assert!(says(votes_new(&dir)).is_err_and(|e| e.contains("no relay's key")) && !dir.exists(), "nothing is made");
     let node = open().unwrap();
     assert!(open().is_err_and(|e| e.to_string().contains("another node runs")));
     assert!(says(votes_new(&dir)).is_err_and(|e| e.contains("another node runs")));
     let relay = keys::Identity::new(std::fs::read(dir.join("identity")).unwrap().try_into().unwrap());
     drop(node);
     assert!(says(votes_new(&dir)).is_err_and(|e| e.contains("already")), "it was made with the key");
+    // One of the two files is lost, or was put aside: the relay may have voted.
     std::fs::remove_file(dir.join("votes")).unwrap();
+    for (left, next) in [("votes2", "votes.old"), ("votes.old", "votes2.old"), ("votes2.old", "gone")] {
+        assert!(says(votes_new(&dir)).is_err_and(|e| e.contains("already")), "{left} is there");
+        std::fs::rename(dir.join(left), dir.join(next)).unwrap();
+    }
     assert_eq!(says(votes_new(&dir)), Ok(()));
+    // The one file of a key made before there were two.
+    std::fs::remove_file(dir.join("votes2")).unwrap();
+    std::fs::write(dir.join("votes"), [&zero()[..], &[0; 72]].concat()).unwrap();
+    assert!(says(votes_new(&dir)) == Ok(()) && dir.join("votes2").exists());
     // The last final block kept there has this relay's vote.
     std::fs::remove_file(dir.join("votes")).unwrap();
+    std::fs::remove_file(dir.join("votes2")).unwrap();
     let node = open().unwrap();
     let first = lock(&node.forks).state().tip();
     let proof = peer::Final { after: (0, [0; 64]), block: first, round: 0, votes: vec![] };

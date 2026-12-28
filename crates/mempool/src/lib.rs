@@ -11,7 +11,7 @@
 //! them again).
 
 use hash::{Digest, Tag, hash};
-use state::{Crossing, Reject, State, Work};
+use state::{Block, Crossing, HELD, Reject, State};
 use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{self, AtomicU64};
@@ -44,8 +44,11 @@ pub struct Room<'a> {
     pub transparent: usize,
     /// Coins that may leave the shielded pools in it (`State::leaving`).
     pub leaving: u64,
-    /// Whether it keeps a part for transactions that move notes (`money::keeps_room`).
-    pub keeps: bool,
+    /// Of these, the bytes and the bytes of proofs that transactions which move no note may take, where it keeps the
+    /// rest for those that do (`money::keeps_room`).
+    pub unmoved: Option<(usize, usize)>,
+    /// The steps its calls to full contracts may take.
+    pub steps: u64,
     /// The state it comes after, which says what may leave the pools beside coins (`State::crossed`): anything with
     /// none.
     pub after: Option<&'a State>,
@@ -63,9 +66,31 @@ impl Room<'_> {
             proofs: tx::PROOFS,
             transparent: tx::TRANSPARENT,
             leaving: most.saturating_sub(left),
-            keeps: money::keeps_room(state.height()),
+            unmoved: money::keeps_room(state.height()).then_some((tx::UNMOVED, tx::UNMOVED_PROOFS)),
+            steps: tx::full::BLOCK,
             after: Some(state),
             first: &[],
+        }
+    }
+
+    /// What it has beside `bytes` that the block holds in any case.
+    #[must_use]
+    pub fn beside(self, bytes: usize) -> Self {
+        Room { block: self.block.saturating_sub(bytes), ..self }
+    }
+
+    /// The same of a relay's block of this `time`, the block before it being of the time `before`.
+    #[must_use]
+    pub fn turned(self, before: u64, time: u64) -> Self {
+        let part = |whole: u64| turns::room(whole, before, time);
+        let bytes = |whole: usize| usize::try_from(part(whole as u64)).unwrap_or(whole);
+        Room {
+            block: bytes(self.block),
+            proofs: bytes(self.proofs),
+            transparent: bytes(self.transparent),
+            unmoved: self.unmoved.map(|(block, proofs)| (bytes(block), bytes(proofs))),
+            steps: part(self.steps),
+            ..self
         }
     }
 }
@@ -118,15 +143,57 @@ struct Held {
     stands: bool,
 }
 
+/// What is left of a block's room as transactions go into it, and what they bring into and out of each pool.
+struct Left<'a>(Room<'a>, Crossing);
+
+impl Left<'_> {
+    /// Takes `tx`, of `size` bytes on the wire, if it fits.
+    fn takes(&mut self, tx: &Tx, size: usize) -> bool {
+        let (beside, t, still) = (tx.beside(), tx.transparent(), tx.moves.is_empty());
+        // What its call comes to stands in the block too.
+        let size = 4 + size - beside + tx.full.as_ref().map_or(0, state::longest);
+        let Room { block, proofs, transparent, unmoved, .. } = self.0;
+        let kept = !still || unmoved.is_none_or(|(block, proofs)| size <= block && beside <= proofs);
+        let fits = size <= block && beside <= proofs && t <= transparent && kept && self.crosses(tx);
+        if fits {
+            let room = &mut self.0;
+            (room.block, room.proofs, room.transparent) = (block - size, proofs - beside, transparent - t);
+            room.unmoved =
+                unmoved.map(|(block, proofs)| if still { (block - size, proofs - beside) } else { (block, proofs) });
+        }
+        fits
+    }
+
+    /// Takes what `tx` brings out of its pool and the steps of its call, if both are left.
+    fn crosses(&mut self, tx: &Tx) -> bool {
+        let Left(room, crossing) = self;
+        let steps = tx.full.as_ref().map_or(0, |full| full.most);
+        let fits = room.after.is_none_or(|after| after.crossed(tx, crossing)) && steps <= room.steps;
+        if fits {
+            room.steps -= steps;
+        }
+        fits
+    }
+}
+
+/// The bytes of what a block says of its calls beside how each ended: its length, how many, and a hash.
+pub const RESULTS: usize = 4 + 8 + 64;
+
 /// The steps of a call to a full contract that cost what one byte does.
 const BYTE_STEPS: u64 = tx::full::FEE_STEPS / tx::STEP_BYTES as u64;
 
+/// How what one transaction pays per byte compares with what another pays, each with its bytes on the wire, or per
+/// [`BYTE_STEPS`] where it takes more of those.
+fn rate(one: (&Tx, usize), other: (&Tx, usize)) -> Ordering {
+    let steps = |of: &Tx| of.full.as_ref().map_or(0, |full| full.most / BYTE_STEPS);
+    let paid = |a: &Tx, (b, size): (&Tx, usize)| u128::from(a.fee) * u128::from(steps(b).max(size as u64));
+    paid(one.0, other).cmp(&paid(other.0, one))
+}
+
 impl Held {
-    /// How what this pays per byte compares with what `other` pays, or per [`BYTE_STEPS`] where it takes more of those.
+    /// [`rate`] of two that wait.
     fn rate(&self, other: &Held) -> Ordering {
-        let steps = |of: &Held| of.tx.full.as_ref().map_or(0, |full| full.most / BYTE_STEPS);
-        let paid = |a: &Held, b: &Held| u128::from(a.tx.fee) * u128::from(steps(b).max(b.size as u64));
-        paid(self, other).cmp(&paid(other, self))
+        rate((&self.tx, self.size), (&other.tx, other.size))
     }
 
     /// How what this pays per coin that leaves the shielded pools compares with what `other` pays.
@@ -205,6 +272,8 @@ impl Mempool {
     ) -> Result<(), Refused> {
         let wire = tx.encode();
         check(stamped(&hash(Tag::Stamp, &[&wire]), nonce), Refused::Stamp)?;
+        // One that brings only hashes of its proof or its signatures has nothing that could be checked.
+        check(tx.whole(), Refused::Invalid(Reject::Proof))?;
         check(tx.fee >= tx.floor(), Refused::Fee)?;
         let clash = tx.nullifiers.iter().any(|nf| self.nullifiers.contains(nf))
             || tx.t_inputs.iter().any(|input| self.t_spent.contains(&(input.tx, input.index)))
@@ -395,37 +464,58 @@ impl Mempool {
     /// that move no note stay in `tx::UNMOVED` and their proofs in `tx::UNMOVED_PROOFS`.
     #[must_use]
     pub fn template(&self, room: Room<'_>) -> Vec<&Tx> {
-        let Room { block: mut room, mut proofs, mut transparent, leaving, keeps, after, first } = room;
-        let there: Vec<Digest> = first.iter().map(Tx::id).collect();
+        let there: Vec<Digest> = room.first.iter().map(Tx::id).collect();
         let others = self.txs.iter().filter(|(id, _)| !there.contains(id)).map(|(_, held)| held);
         let (mut leave, stay): (Vec<&Held>, Vec<&Held>) = others.partition(|held| held.leaves > 0);
         leave.sort_by(|a, b| b.leaving_rate(a));
-        let mut best = split(leave, leaving, |held| held.leaves).0;
+        let mut best = split(leave, room.leaving, |held| held.leaves).0;
         best.extend(stay);
         best.sort_by(|a, b| b.rate(a));
-        let (mut unmoved, mut unmoved_proofs) =
-            if keeps { (tx::UNMOVED, tx::UNMOVED_PROOFS) } else { (usize::MAX, usize::MAX) };
-        let (mut crossing, mut work) = (Crossing::new(), Work::default());
-        let mut crossed = |tx: &Tx| after.is_none_or(|after| after.crossed(tx, &mut crossing) && work.fits(tx));
-        for tx in first {
-            crossed(tx);
+        let mut left = Left(room, Crossing::new());
+        for tx in room.first {
+            left.crosses(tx);
         }
-        let fits = |held: &&Held| {
-            let (beside, t) = (held.tx.beside(), held.tx.transparent());
-            // What its call comes to stands in the block too.
-            let size = 4 + held.size - beside + held.tx.full.as_ref().map_or(0, state::longest);
-            let moving = !held.tx.moves.is_empty();
-            let kept = moving || size <= unmoved && beside <= unmoved_proofs;
-            let fits = size <= room && beside <= proofs && t <= transparent && kept && crossed(&held.tx);
-            if fits {
-                (room, proofs, transparent) = (room - size, proofs - beside, transparent - t);
-                if !moving {
-                    (unmoved, unmoved_proofs) = (unmoved - size, unmoved_proofs - beside);
-                }
+        best.into_iter().filter(|held| left.takes(&held.tx, held.size)).map(|held| &held.tx).collect()
+    }
+
+    /// The best paying per byte of the waiting transactions that a whole step's `room` takes and a turn's, `turned`,
+    /// does not, but for those `hidden`: what a relay's block holds alone in the first turn of a step by the clock
+    /// ([`turns::wide`]).
+    #[must_use]
+    pub fn lone(&self, room: Room<'_>, turned: Room<'_>, hidden: &[Digest]) -> Option<&Tx> {
+        let fits = |room, held: &Held| Left(room, Crossing::new()).takes(&held.tx, held.size);
+        let large = |held: &Held| held.leaves <= room.leaving && fits(room, held) && !fits(turned, held);
+        let told = self.txs.iter().filter(|(id, held)| !hidden.contains(id) && large(held));
+        told.map(|(_, held)| held).max_by(|a, b| a.rate(b)).map(|held| &held.tx)
+    }
+
+    /// What a relay's `block` leaves out and should carry (spec: "Relays make the blocks"): the waiting transactions
+    /// that every node may have known of at the time `by`, that a block could still take after it, `after` being the
+    /// state then, and that have room in it beside those of its own that pay as much per byte. The block before it is
+    /// of the time `before`. None for one that only a whole step's room takes, nor if the block is of one such alone.
+    #[must_use]
+    pub fn left_out(&self, block: &Block, before: u64, after: &State, by: Instant) -> Vec<Digest> {
+        let sized: Vec<(&Tx, usize)> = block.txs.iter().map(|tx| (tx, tx.encode().len())).collect();
+        let whole = Room { after: None, ..Room::of(after, 0) };
+        // As its maker counts, who cannot know beforehand whether it says anything of calls.
+        let rest = RESULTS + block.encode().len().saturating_sub(sized.iter().map(|(_, size)| 4 + size).sum());
+        let room = whole.turned(before, block.header.time).beside(rest);
+        let alone = |(tx, size): &(&Tx, usize)| sized.len() == 1 && !Left(room, Crossing::new()).takes(tx, *size);
+        if sized.len() >= HELD || sized.iter().any(alone) {
+            return vec![];
+        }
+        let fits = |held: &Held| {
+            let mut left = Left(room, Crossing::new());
+            for (tx, size) in sized.iter().filter(|other| rate(**other, (&held.tx, held.size)).is_ge()) {
+                left.takes(tx, *size);
             }
-            fits
+            left.takes(&held.tx, held.size)
         };
-        best.into_iter().filter(fits).map(|held| &held.tx).collect()
+        let owed = |(_, held): &(&Digest, &Held)| {
+            let told = held.open.is_some_and(|open| open <= by);
+            told && held.leaves <= room.leaving && after.still_admits(&held.tx).is_ok() && fits(held)
+        };
+        self.txs.iter().filter(owed).map(|(id, _)| *id).collect()
     }
 
     /// Drops the waiting transaction `id`: this computer could not do its call.
@@ -516,7 +606,8 @@ mod tests {
         proofs: usize::MAX,
         transparent: tx::TRANSPARENT,
         leaving: u64::MAX,
-        keeps: false,
+        unmoved: None,
+        steps: tx::full::BLOCK,
         after: None,
         first: &[],
     };
@@ -528,7 +619,7 @@ mod tests {
         let header = chain::Header {
             version: state::VERSION,
             height,
-            prev: state.tip(),
+            prev: if height == 0 { chain::GENESIS_PREV } else { state.tip() },
             time: chain::GENESIS_TIME + height * chain::TARGET,
             difficulty: state.difficulty(chain::GENESIS_TIME + height * chain::TARGET),
             tree: state.tree_after(&txs).unwrap(),
@@ -537,7 +628,16 @@ mod tests {
             txs: [0; 64],
             nonce: 0,
         };
-        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![] };
+        let mut b = Block {
+            header,
+            coinbase,
+            reports: vec![],
+            wrongs: vec![],
+            txs,
+            merge: vec![],
+            results: vec![],
+            link: None,
+        };
         b.header.txs = b.txs_root();
         state.apply(&b, &[0; 32], b.header.time, |_| true, &state::Machine::here()).unwrap();
     }
@@ -567,30 +667,38 @@ mod tests {
         }
     }
 
+    /// The same posting `owner`'s bond for a `relay`, whose word carries the `end` of a chain of links if there is one.
+    fn posting(state: &State, n: u8, relay: u8, owner: &keys::Spend, end: Option<Digest>) -> Tx {
+        let mut tx = spend(state, n, 2 * STEP);
+        let returns = [0, 1].map(|index| {
+            let rho = tx::Bond::rho(&tx, index).unwrap();
+            let note = Note { value: money::BOND, thing: note::Thing::NONE, rho, memo: [0; note::MEMO], lock: None };
+            let (output, inner, inner2) = note::seal(&note, &keys::address(&[2; 32], 0), [index; 32]);
+            tx::Minted { value: money::BOND, inner, inner2, output }
+        });
+        let (relay, until) = (keys::Identity::new([relay; 32]), chain::GENESIS_TIME + tx::Claim::LASTS / 2);
+        let claim = tx::Claim::linked(&relay, &keys::t_address(owner), until, end, [1; 32]);
+        tx.bond = Some(tx::Bond::post(claim, owner, returns));
+        tx.fee = tx.fee.max(tx.floor());
+        tx.own(owner, [2; 32]);
+        tx
+    }
+
+    #[test]
+    fn a_relay_s_word_carries_links_only_from_the_height_there_is_for_them() {
+        let (state, owner) = (chain(), keys::transparent(&[1; 32], 0));
+        let taken = |end| add(&mut Mempool::default(), &state, &posting(&state, 1, 7, &owner, end));
+        assert_eq!(taken(None), Ok(()));
+        // On a network with no such height never: a node from before could not read it.
+        let from = (money::LINKS_FROM..).contains(&state.height());
+        assert_eq!(taken(Some([6; 64])), if from { Ok(()) } else { Err(Refused::Invalid(Reject::Relay)) });
+    }
+
     #[test]
     fn two_bonds_of_one_relay_do_not_wait_together() {
         let (state, mut pool) = (chain(), Mempool::default());
         let owners = [0, 1].map(|index| keys::transparent(&[1; 32], index));
-        let posts = |n: u8, relay: u8, owner: usize| {
-            let (mut tx, owner) = (spend(&state, n, 2 * STEP), &owners[owner]);
-            let returns = [0, 1].map(|index| {
-                let rho = tx::Bond::rho(&tx, index).unwrap();
-                let note =
-                    Note { value: money::BOND, thing: note::Thing::NONE, rho, memo: [0; note::MEMO], lock: None };
-                let (output, inner, inner2) = note::seal(&note, &keys::address(&[2; 32], 0), [index; 32]);
-                tx::Minted { value: money::BOND, inner, inner2, output }
-            });
-            let claim = tx::Claim::new(
-                &keys::Identity::new([relay; 32]),
-                &keys::t_address(owner),
-                chain::GENESIS_TIME + tx::Claim::LASTS / 2,
-                [1; 32],
-            );
-            tx.bond = Some(tx::Bond::post(claim, owner, returns));
-            tx.fee = tx.fee.max(tx.floor());
-            tx.own(owner, [2; 32]);
-            tx
-        };
+        let posts = |n: u8, relay: u8, owner: usize| posting(&state, n, relay, &owners[owner], None);
         // A copy with another signature has the same ID, and does not keep the real one out.
         let mut spoiled = posts(1, 7, 0);
         if let Some(tx::Bond::Post { signature, .. }) = &mut spoiled.bond {
@@ -633,6 +741,8 @@ mod tests {
         assert_eq!(pool.add(copy(&tx), unstamped, &state, |_| true), Err(Refused::Stamp));
         assert_eq!(add(&mut pool, &state, &spend(&state, 1, STEP - 1)), Err(Refused::Fee));
         assert_eq!(pool.add(copy(&tx), stamp(&tx), &state, |_| false), Err(Refused::Invalid(Reject::Proof)));
+        let light = Tx::decode(&tx.light()).unwrap();
+        assert_eq!(add(&mut pool, &state, &light), Err(Refused::Invalid(Reject::Proof)), "its proof's hash alone");
         assert_eq!(add(&mut pool, &state, &tx), Ok(()));
         assert!(pool.holds(&tx, 0), "its proof was checked under no transparent input");
         assert!(!pool.holds(&tx, 1), "the same proof under another t_in is checked again");
@@ -667,6 +777,63 @@ mod tests {
         pool.settle(&state);
         assert_eq!(fees(pool.template(ALL)), [1]);
         assert_eq!(add(&mut pool, &state, &txs[1]), Err(Refused::Invalid(Reject::Spent)));
+    }
+
+    #[test]
+    fn a_relay_s_block_is_owed_what_all_know_of_and_it_has_room_for() {
+        let (state, mut pool, long) = (chain(), Mempool::default(), std::time::Duration::from_secs(20));
+        let known = Tx { proof: vec![1; 1_000], ..spend(&state, 1, 2 * STEP) };
+        for tx in [&known, &spend(&state, 2, 2 * STEP), &spend(&state, 3, 2 * STEP)] {
+            assert_eq!(add(&mut pool, &state, tx), Ok(()));
+        }
+        // The second is still on its first leg, the third came just now.
+        let now = Instant::now();
+        pool.opens(&known.id(), now);
+        pool.opens(&spend(&state, 3, 2 * STEP).id(), now + long);
+        let block = |txs: Vec<Tx>, turns: u64| {
+            let mut block = state::genesis();
+            (block.txs, block.header.time) = (txs, turns * turns::TURN);
+            block
+        };
+        let owed = |txs, turns| pool.left_out(&block(txs, turns), 0, &state, now);
+        assert_eq!(owed(vec![], 1), [known.id()]);
+        // Two that fill a turn's room for proofs, by what they pay per byte.
+        let Room { proofs, unmoved, .. } = Room::of(&state, 0).turned(0, turns::TURN);
+        let most = unmoved.map_or(proofs, |(_, unmoved)| unmoved);
+        let paid = |fee| {
+            let large = |n| Tx { proof: vec![0; most / 2 + 64], ..spend(&state, n, fee) };
+            vec![large(4), large(5)]
+        };
+        let even = 2 * STEP * (most as u64) / known.encode().len() as u64;
+        assert!(owed(paid(even), 1).is_empty(), "no room beside those that pay as much");
+        assert_eq!(owed(paid(even / 3), 1), [known.id()], "it pays more than they do");
+        assert_eq!(owed(paid(even), 2), [known.id()], "two turns have room for all three");
+        // One larger than a turn's room is owed only once there are turns enough, though the block is empty.
+        let large = Room::of(&state, 0).turned(0, turns::TURN).block + known.beside();
+        pool.txs.get_mut(&known.id()).unwrap().size = large;
+        let owed = |turns| pool.left_out(&block(vec![], turns), 0, &state, now);
+        assert_eq!((owed(1), owed(2)), (vec![], vec![known.id()]));
+        // Nor in the first turn of a step by the clock, where it could be alone: a block of others is as good.
+        let (time, whole) = (chain::TARGET, Room::of(&state, 0));
+        let turned = whole.turned(time - turns::TURN, time);
+        let first = |txs| {
+            let mut block = block(txs, 1);
+            block.header.time = time;
+            pool.left_out(&block, time - turns::TURN, &state, now)
+        };
+        assert!(turns::wide(time) && first(vec![]).is_empty() && first(paid(even / 3)).is_empty());
+        let taken = |hidden: &[Digest]| pool.lone(whole, turned, hidden).map(Tx::id);
+        assert_eq!((taken(&[]), taken(&[known.id()])), (Some(known.id()), None));
+        // And one that is alone there leaves nothing out, whatever pays more.
+        pool.txs.get_mut(&known.id()).unwrap().size = known.encode().len();
+        let first = |txs| {
+            let mut block = block(txs, 1);
+            block.header.time = time;
+            pool.left_out(&block, time - turns::TURN, &state, now)
+        };
+        let alone = Tx { proof: vec![0; proofs + 65], ..spend(&state, 6, STEP) };
+        assert_eq!((first(vec![]), first(vec![alone])), (vec![known.id()], vec![]));
+        assert_eq!(pool.lone(whole, turned, &[]).map(Tx::id), None, "what a turn takes waits for no such turn");
     }
 
     #[test]

@@ -6,7 +6,7 @@
 //! one that was there before its block, so a block's transactions can be checked in any order.
 //!
 //! `apply` returns what `undo` needs to take the block off again, which is how a node goes back to a fork point
-//! (`crates/forks`).
+//! (`crates/forks`). Once relays make the blocks, [`State::relayed`] takes them in its place (`relayed`).
 //!
 //! The RandomX hash and the check of a proof are the caller's, passed in as `work` and `proof_ok`. Not here yet:
 //! the height that switches transparent spends to SLH-DSA.
@@ -14,6 +14,7 @@
 use chain::Header;
 use coinbase::bonds::{Held, Return};
 pub use coinbase::checks::Report;
+use coinbase::registry::{Changed, Votes, Words};
 pub use coinbase::wrong::Wrong;
 use coinbase::wrong::{Proof, Said};
 use coinbase::{Bonds, Checks, Coinbase, Registry};
@@ -26,11 +27,14 @@ use tree::{Set, Tree};
 use tx::{Asset, Crosses, Entry, Paid, Proved, Token, Tx};
 
 mod full;
+mod relayed;
 mod root;
 mod saved;
 
 pub use calls::{Machine, longest};
-pub use full::{Asked, Came, Work};
+pub use full::{Asked, Came};
+use relayed::{Relayed, Turned};
+pub use relayed::{begins, brings, follows, rewarded, ticket};
 
 /// Block 0, the same on every node (spec: "Consensus"): at `chain::GENESIS_TIME` after `chain::GENESIS_PREV`,
 /// paying nothing, as the subsidy has it. Its ID is `chain::GENESIS_ID`.
@@ -49,19 +53,37 @@ pub fn genesis() -> Block {
         nonce: 0,
     };
     let coinbase = coinbase::pay(0, &[], [0; 32]);
-    let mut b =
-        Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![], merge: vec![], results: vec![] };
+    let mut b = Block {
+        header,
+        coinbase,
+        reports: vec![],
+        wrongs: vec![],
+        txs: vec![],
+        merge: vec![],
+        results: vec![],
+        link: None,
+    };
     b.header.txs = b.txs_root();
     b
 }
 
 /// Consensus rules version a header must carry.
 pub const VERSION: u16 = 1;
+/// The most transactions a relay's block holds. Each takes more bytes than would have so many fill a block
+/// (`tx::BLOCK`): an input in the open 7,336, and the notes of a payment more. So it keeps none out, and who reads what
+/// stands for them knows how many there can be.
+pub const HELD: usize = tx::BLOCK / 4_000;
 /// How many recent block-end roots a transaction may name as its anchor (about 16.7 hours).
 pub const ANCHORS: usize = 200;
 /// The height relays vote from: from it a header's `last` may name a block, and a block may show two votes of a relay.
 /// Where none is set the tests have one, a few blocks after the first bond can be posted.
 const VOTES_FROM: u64 = if cfg!(test) { money::MATURITY + 7 } else { money::VOTES_FROM };
+/// The block that names the first decision. No relay of this chain votes after one below it.
+const FIRST: u64 = VOTES_FROM.saturating_sub(if cfg!(test) { 4 } else { money::BACK });
+/// The height from which a relay's word may carry the end of its links, and must be later than the last one of its
+/// name. In the tests the second that can pay, wherever relays make the blocks from: `tests::still` has a word below
+/// it.
+const LINKS_FROM: u64 = if cfg!(test) { money::MATURITY + 4 } else { money::LINKS_FROM };
 
 /// A block: its header, its coinbase and its transactions.
 pub struct Block {
@@ -81,6 +103,8 @@ pub struct Block {
     /// What the transactions' calls to full contracts came to ([`calls::results`]), or empty where there are none. It
     /// stands in blocks from `tx::FULL_FROM` on.
     pub results: Vec<u8>,
+    /// The link that settles a place of the draw (`turns::Course::settling`), in a relay's block alone.
+    pub link: Option<turns::Link>,
 }
 
 impl Block {
@@ -88,9 +112,28 @@ impl Block {
     /// the merge and each proof as its hash and each transparent input's keys and signatures as theirs
     /// ([`Tx::unsigned`]). A block with one corrupted proof or signature has a different ID from the honest one, and
     /// a block whose proofs were dropped, or read without its signatures, has the same.
+    ///
+    /// A relay's block has each of these parts as its hash ([`leaf`]), so that one is known to be its header's before
+    /// its transactions are here ([`Block::rooted_by`]).
     #[must_use]
     pub fn txs_root(&self) -> Digest {
+        if self.header.difficulty == 0 {
+            return self.root_over(&self.txs.iter().map(leaf).collect::<Vec<_>>());
+        }
         hash(Tag::Txs, &self.parts(Tx::unsigned, true).iter().map(Vec::as_slice).collect::<Vec<_>>())
+    }
+
+    /// Whether a relay's block of which its transactions alone are not here is its header's, `txs` being what stands
+    /// for each of them ([`leaf`]).
+    #[must_use]
+    pub fn rooted_by(&self, txs: &[Digest]) -> bool {
+        self.header.difficulty == 0 && self.txs.is_empty() && self.header.txs == self.root_over(txs)
+    }
+
+    fn root_over(&self, txs: &[Digest]) -> Digest {
+        let others = self.beside(true).into_iter().map(|part| hash(Tag::Part, &[&part]));
+        let parts: Vec<Digest> = others.chain(txs.iter().copied()).collect();
+        hash(Tag::Txs, &parts.iter().map(<[u8; 64]>::as_slice).collect::<Vec<_>>())
     }
 
     /// Whether the block is its header's: `Header.txs` is [`Block::txs_root`], or what that was when the block
@@ -103,8 +146,8 @@ impl Block {
     }
 
     /// The wire bytes: the header's fields in order, then the merge, the coinbase, the reports, the wrongs, what the
-    /// calls came to from `tx::FULL_FROM` on, and each transaction, each after its length as a `u32`; within the reports
-    /// and the wrongs, each after its length.
+    /// calls came to from `tx::FULL_FROM` on, in a relay's block its link or nothing, and each transaction, each after
+    /// its length as a `u32`; within the reports and the wrongs, each after its length.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
         self.written(Tx::encode, false)
@@ -161,24 +204,42 @@ impl Block {
         }
         let begun = (tx::FULL_FROM..).contains(&header.height);
         let results = if begun { part(&mut b)?.to_vec() } else { vec![] };
+        let link = match if header.difficulty == 0 { part(&mut b)? } else { &[] } {
+            [] => None,
+            link => Some(link.try_into().ok()?),
+        };
         let mut txs = vec![];
         while !b.is_empty() {
             txs.push(tx(part(&mut b)?)?);
         }
-        Some(Block { header, coinbase, reports, wrongs, txs, merge, results })
+        Some(Block { header, coinbase, reports, wrongs, txs, merge, results, link })
     }
 
-    /// The merge, the coinbase's wire bytes, the reports', the wrongs', what the calls came to where a block says it,
-    /// then each transaction's as `tx` writes it; the merge as its hash if `light`.
+    /// The merge, the coinbase's wire bytes, the reports', the wrongs', what the calls came to where a block says it, a
+    /// relay's block's link, then each transaction's as `tx` writes it; the merge as its hash if `light`.
     fn parts(&self, tx: fn(&Tx) -> Vec<u8>, light: bool) -> Vec<Vec<u8>> {
+        self.beside(light).into_iter().chain(self.txs.iter().map(tx)).collect()
+    }
+
+    /// The parts but for the transactions.
+    fn beside(&self, light: bool) -> Vec<Vec<u8>> {
         let hashed = light && !self.merge.is_empty() && self.merge.len() != 64;
         let merge = if hashed { hash(Tag::Light, &[&self.merge]).to_vec() } else { self.merge.clone() };
         let reports = self.reports.iter().flat_map(|report| sized(&report.encode())).collect();
         let wrongs = self.wrongs.iter().flat_map(|wrong| sized(&wrong.encode())).collect();
         let results = (tx::FULL_FROM..).contains(&self.header.height).then(|| self.results.clone());
-        let before = [merge, self.coinbase.encode(), reports, wrongs].into_iter().chain(results);
-        before.chain(self.txs.iter().map(tx)).collect()
+        // No mined block has difficulty 0.
+        let link = (self.header.difficulty == 0).then(|| self.link.iter().flatten().copied().collect());
+        [merge, self.coinbase.encode(), reports, wrongs].into_iter().chain(results).chain(link).collect()
     }
+}
+
+/// What stands for `tx` in the root of a relay's block ([`Block::txs_root`]): a hash of all its bytes on the wire, its
+/// proof and each transparent input's keys and signatures by their own hashes. So it is the same for one that has those
+/// hashes in their place ([`Tx::whole`]), and for no other.
+#[must_use]
+pub fn leaf(tx: &Tx) -> Digest {
+    hash(Tag::Part, &[&tx.unsigned()])
 }
 
 /// Whether every one of these transactions' own proofs holds, checked on every core: a block of hundreds that
@@ -285,7 +346,8 @@ pub enum Reject {
     /// `Header.tree` is not the tree's root after this block.
     Tree,
     /// A bond posted below the bond in force, or under a name a live one has; or a change of a bond that is not the
-    /// chain's, or without a coin of its owner's spent (`coinbase::Bonds::admits`).
+    /// chain's, or without a coin of its owner's spent (`coinbase::Bonds::admits`). Or a relay's word that is not later
+    /// than the last of its name.
     Relay,
     /// A wrong that proves nothing, is too old, was proved before, or has nothing to take.
     Wrong,
@@ -307,6 +369,12 @@ pub enum Reject {
     Results,
     /// This computer could not do the block's calls, which says nothing of the block.
     Machine,
+    /// A relay's block with a link that is not the open place's, or with one while no place is open
+    /// (`turns::Course::settling`).
+    Link,
+    /// A block that names a mined one that does not stand on the last whose reward came in, or stands too far on it
+    /// (`turns::Course::after`).
+    Mined,
 }
 
 /// Whether a block may carry a merge. Not until a level of the merge's circuit verifies its own merges: until then a
@@ -334,7 +402,7 @@ pub struct Undo {
     checks: Checks,
     anchor: Option<Vec<(u32, Digest)>>,
     past: Option<(u64, u64)>,
-    matured: Option<Maturing>,
+    matured: Vec<Maturing>,
     spent: HashSet<Digest>,
     t_spent: Vec<((Digest, u32), (u64, TAddr))>,
     t_made: Vec<(Digest, u32)>,
@@ -346,9 +414,29 @@ pub struct Undo {
     full: Back,
     bonds: Vec<(Entry, Option<Held>)>,
     returned: Vec<Return>,
+    words: Words,
     wronged: Vec<Wronged>,
     /// The height the block before named in its `last`.
     last: Option<u64>,
+    /// What it changed beside, once relays make the blocks.
+    turned: Option<Turned>,
+}
+
+/// What [`State::unpass`] needs to take a passed step back.
+pub struct Passed {
+    trees: Vec<(u32, Option<Tree>)>,
+    anchor: Option<Vec<(u32, Digest)>>,
+    pools: Vec<u64>,
+    window: Window,
+    relay_pool: u64,
+    bond: u64,
+    checks: Checks,
+    returned: Vec<Return>,
+    /// What relays were to be paid for voting, before a step that ends a period.
+    votes: Option<Votes>,
+    bonds: Vec<(Entry, Option<Held>)>,
+    matured: Vec<Maturing>,
+    made: Vec<(Digest, u32)>,
 }
 
 /// A pool and what a thing in it is (`tx::Asset::id`).
@@ -379,10 +467,12 @@ struct Maturing {
 }
 
 impl Maturing {
-    fn of(coinbase: &Coinbase) -> Maturing {
+    /// What `coinbase` leaves, which came in at the height `from`: its own, or once relays make the blocks the step it
+    /// is taken in.
+    fn of(coinbase: &Coinbase, from: u64) -> Maturing {
         let coins = coinbase::public(coinbase).into_iter().map(|(at, out)| (at, (out.value, out.t_addr)));
         Maturing {
-            at: coinbase::matures_at(coinbase.height),
+            at: coinbase::matures_at(from),
             notes: coinbase.rewards.iter().map(|reward| tree::leaf(&reward.output.cm, &reward.output.cm2)).collect(),
             value: noted(coinbase),
             coins: coins.collect(),
@@ -467,6 +557,8 @@ pub struct State {
     /// hash of each at its place (`root`).
     entries: Set<64>,
     bonds: Set<64>,
+    /// What is kept once relays make the blocks: from the last mined block that carries payments as those before it do.
+    relayed: Option<Relayed>,
 }
 
 impl Default for State {
@@ -495,12 +587,13 @@ impl Default for State {
             wronged: HashSet::new(),
             entries: Set::of(Tag::SetEntries, []),
             bonds: Set::of(Tag::SetBonds, []),
+            relayed: None,
         }
     }
 }
 
 impl State {
-    /// The height the next block must have.
+    /// The height the next block must have; once relays make the blocks, the least it may: the step that runs.
     #[must_use]
     pub fn height(&self) -> u64 {
         self.height
@@ -510,6 +603,12 @@ impl State {
     #[must_use]
     pub fn tip(&self) -> Digest {
         self.tip
+    }
+
+    /// How many blocks came so far that run code: the number of the next, and its height while each height has one.
+    #[must_use]
+    pub fn blocks(&self) -> u64 {
+        self.blocks.size()
     }
 
     /// The tree of the pool the next block makes notes in, whose root a payment made now names.
@@ -540,9 +639,10 @@ impl State {
         (window.left, self.room(&window), (self.height / money::WINDOW + 1) * money::WINDOW)
     }
 
-    /// The window the next block is in, with `minted` new coins of its own.
+    /// The window the next block is in, with `minted` new coins of its own. Once relays make the blocks a window begins
+    /// with a step and with none of its blocks.
     fn window_at(&self, minted: u64) -> Window {
-        let begins = self.height.is_multiple_of(money::WINDOW);
+        let begins = self.relayed.is_none() && self.height.is_multiple_of(money::WINDOW);
         let before = if begins { Window { start: self.pool(), ..Window::default() } } else { self.window };
         Window { minted: before.minted.saturating_add(minted), ..before }
     }
@@ -666,8 +766,8 @@ impl State {
             let tree = grown.entry(pool).or_insert_with(|| self.trees.get(pool as usize).cloned().unwrap_or_default());
             tree.append(leaf).is_some()
         };
-        let mut fits = self.due().is_none_or(|due| due.notes.iter().all(|leaf| add(newest, *leaf)));
-        fits &= self.relays.returned.iter().all(|ret| add(ret.pool, tree::leaf(&ret.cm, &ret.cm2)));
+        let mut fits = self.due().flat_map(|due| &due.notes).all(|leaf| add(newest, *leaf));
+        fits &= self.returned().iter().all(|ret| add(ret.pool, tree::leaf(&ret.cm, &ret.cm2)));
         for tx in txs {
             // The outputs of a transaction out of a sealed pool are worth nothing: the proof's shape has them.
             fits &= money::sealed(tx.pool, self.height)
@@ -679,9 +779,87 @@ impl State {
         fits.then_some(grown)
     }
 
-    /// What matures in the next block.
-    fn due(&self) -> Option<&Maturing> {
-        self.maturing.front().filter(|due| due.at == self.height)
+    /// What matures in the next block: one reward, or as many as came in one step. None is left behind for having
+    /// been due lower, for it would keep back all that come after it.
+    fn due(&self) -> impl Iterator<Item = &Maturing> {
+        self.maturing.iter().take_while(|due| due.at <= self.height)
+    }
+
+    /// The bonds the height before returned, which the next block puts in their pool. Once relays make the blocks the
+    /// next step does, and none of its blocks.
+    fn returned(&self) -> &[Return] {
+        if self.relayed.is_some() { &[] } else { &self.relays.returned }
+    }
+
+    /// What enters the newest pool with the next height, beside what is paid into it: the rewards that mature and the
+    /// bonds the height before returned. Until then they are in no pool.
+    fn entering(&self) -> u64 {
+        let returned = self.returned().iter().map(|ret| ret.value);
+        returned.chain(self.due().map(|due| due.value)).fold(0, u64::saturating_add) // below the supply
+    }
+
+    /// The coins in the open that come with this height, which no transaction makes: the treasury's that vest
+    /// (`coinbase::vested`) and miners' rewards that mature (`coinbase::public`), spendable from the next block.
+    /// Returns where they stand, and what matured.
+    fn matures(&mut self) -> (Vec<(Digest, u32)>, Vec<Maturing>) {
+        let height = self.height;
+        let matured: Vec<_> = self.maturing.drain(..self.due().count()).collect();
+        let treasury = coinbase::vested(height).into_iter().map(|(at, coin)| (at, (coin.value, coin.t_addr)));
+        let coins: Vec<_> = treasury.chain(matured.iter().flat_map(|due| due.coins.iter().copied())).collect();
+        self.unspent.extend(coins.iter().copied());
+        (coins.into_iter().map(|(at, _)| at).collect(), matured)
+    }
+
+    /// Passes the next height with no block at it, once relays make the blocks and a height is a step of time
+    /// (`turns::Anchor::step`): what falls due there comes all the same, since much waits for one height exactly. A
+    /// reward matures, a period is paid, a bond ends, a window of what may leave begins. `lot` is what the relays'
+    /// checks are drawn by if a stretch begins, as a block's ID is. The step has no ID among the blocks', and what code
+    /// reads of it is the draw's to say. `None`, and nothing is changed, if a tree is full or the sums are no chain's.
+    pub fn pass(&mut self, lot: &Digest) -> Option<Passed> {
+        let newest = money::pool_at(self.height);
+        let (mut pools, window) = (self.pools_with(newest), self.window_at(0));
+        pools[newest as usize] = pools[newest as usize].saturating_add(self.entering());
+        let (grown, mut relays) = (self.grown(&[])?, self.relays.clone());
+        let bonds = relays.next((self.height, lot), &[], &[], &[])?.before;
+        let (made, matured) = self.matures();
+        let (trees, anchor) = self.planted(grown);
+        let relays = std::mem::replace(&mut self.relays, relays);
+        let passed = Passed {
+            trees,
+            anchor,
+            pools: std::mem::replace(&mut self.pools, pools),
+            window: std::mem::replace(&mut self.window, window),
+            relay_pool: relays.pool,
+            bond: relays.bond,
+            checks: relays.checks,
+            returned: relays.returned,
+            votes: self.height.is_multiple_of(money::WEEK).then_some(relays.votes),
+            bonds,
+            matured,
+            made,
+        };
+        self.height += 1;
+        self.renew(&passed.changed());
+        Some(passed)
+    }
+
+    /// Takes the last step back, given what passing it returned. Only the latest `Passed` fits.
+    pub fn unpass(&mut self, passed: Passed) {
+        let changed = passed.changed();
+        self.height -= 1;
+        (self.pools, self.window) = (passed.pools, passed.window);
+        (self.relays.pool, self.relays.bond) = (passed.relay_pool, passed.bond);
+        (self.relays.checks, self.relays.returned) = (passed.checks, passed.returned);
+        self.relays.votes = passed.votes.unwrap_or_else(|| std::mem::take(&mut self.relays.votes));
+        self.relays.bonds.undo(passed.bonds);
+        self.uproot(passed.trees, passed.anchor);
+        for due in passed.matured.into_iter().rev() {
+            self.maturing.push_front(due);
+        }
+        for at in &passed.made {
+            self.unspent.remove(at);
+        }
+        self.renew(&changed);
     }
 
     /// The root over every pool's tree, those in `grown` as they are there.
@@ -773,17 +951,20 @@ impl State {
     }
 
     /// The time the next block's contracts are told and its relays' words are judged by: the median of the last blocks',
-    /// which never falls ([`chain::median`]).
+    /// which never falls ([`chain::median`]). Once relays make the blocks that is kept ([`Relayed::told`]), for of the
+    /// first ones after a mined block it could.
     fn time(&self) -> u64 {
-        chain::median(&self.times())
+        self.relayed.as_ref().map_or_else(|| chain::median(&self.times()), |relayed| relayed.told)
     }
 
     /// The chance of the block at `height`, if code in the next block reads it: `contract::BURIED` under that block at
-    /// least, and among the ones kept.
+    /// least, and among the ones kept. Of a step in which relays make the blocks it is what the draw gave it, once it
+    /// did.
     fn shown(&self, height: u64) -> Option<Digest> {
-        let under = self.height.checked_sub(height).filter(|&under| under >= contract::BURIED)?;
-        let back = usize::try_from(under).ok()?;
-        self.seen.len().checked_sub(back).and_then(|at| self.seen.get(at)).map(contract::chance)
+        self.height.checked_sub(height).filter(|&under| under >= contract::BURIED)?;
+        let kept = self.seen.get(usize::try_from(height.checked_sub(tx::ASSETS_FROM)?).ok()?)?;
+        let drawn = self.relayed.as_ref().is_some_and(|relayed| height > relayed.course.anchor().height);
+        Some(if drawn { *kept } else { contract::chance(kept) })
     }
 
     /// Keeps the ID of the block at `height` for code to read.
@@ -846,7 +1027,11 @@ impl State {
         let bond = |bond| {
             self.relays.bonds.admits(bond, (self.relays.bond, self.height, self.time()), |owner| spends.contains(owner))
         };
-        check(tx.bond.as_ref().is_none_or(bond), Reject::Relay)?;
+        check(tx.bond.as_ref().is_none_or(|change| bond(change) && self.undealt(change)), Reject::Relay)?;
+        let good = |claim: &tx::Claim| {
+            self.relays.words.admits(claim) && (claim.end.is_none() || (LINKS_FROM..).contains(&self.height))
+        };
+        check(tx.bond.as_ref().and_then(tx::Bond::claim).is_none_or(good), Reject::Relay)?;
         // What costs comes last, the signatures, the code and the proof, so that a refusal for any other rule cost
         // little: a node lets one try such a payment again, and blames no one for it.
         let authorized = |&(i, input, ref t_addr): &(usize, &tx::TInput, TAddr)| {
@@ -868,7 +1053,8 @@ impl State {
     /// `wrong::MOST`, of different relays, each no older than `money::HOLD` blocks and with something to take, or any
     /// key's would fill blocks for nothing. Two of votes are of different bonds, for one that is cut answers no more, and
     /// none is taken in a block below the height relays vote from. That height is asked of the block, not of the vote:
-    /// the first decision is named by a block below it, and whoever votes twice in that one is cut like any other.
+    /// the first decision is named by a block below it, and whoever votes twice in that one is cut like any other. Two
+    /// given after a block below that one are of no decision, but of a program that was tried, and cost nothing.
     #[must_use]
     pub fn takes(&self, wrongs: &[Wrong], time: u64) -> bool {
         let (mut names, mut cut) = (HashSet::new(), HashSet::new());
@@ -885,8 +1071,9 @@ impl State {
                         recent && new && bonds.owed(&name, self.height) > 0
                     }
                     Proof::Votes(votes) => {
-                        (VOTES_FROM..).contains(&self.height)
-                            && bonds.answers(&name, votes.after.0, self.height).is_some_and(|bond| cut.insert(bond))
+                        let after = self.voted(votes.after.0).filter(|_| votes.after.0 >= FIRST);
+                        let at = after.and_then(|after| bonds.answers(&name, after, self.height));
+                        (VOTES_FROM..).contains(&self.height) && at.is_some_and(|bond| cut.insert(bond))
                     }
                 };
                 takes && names.insert(name)
@@ -915,8 +1102,7 @@ impl State {
             let changed = until != tree.root();
             [until, tree.root()].into_iter().skip(usize::from(!changed)).map(|root| (*pool, root))
         });
-        self.anchors.push_back(roots.collect());
-        let anchor = if self.anchors.len() > ANCHORS { self.anchors.pop_front() } else { None };
+        let anchor = self.keeps(roots.collect());
         let mut before = Vec::new();
         for (pool, tree) in grown {
             if let Some(old) = self.trees.get_mut(pool as usize) {
@@ -929,6 +1115,37 @@ impl State {
             }
         }
         (before, anchor)
+    }
+
+    /// Puts back what [`State::planted`] returned.
+    fn uproot(&mut self, trees: Vec<(u32, Option<Tree>)>, anchor: Option<Vec<(u32, Digest)>>) {
+        for (pool, tree) in trees.into_iter().rev() {
+            match tree {
+                Some(tree) => self.trees[pool as usize] = tree,
+                None => {
+                    self.trees.pop();
+                }
+            }
+        }
+        self.anchors.pop_back();
+        match anchor {
+            Some(roots) if self.relayed.is_some() => self.anchors.push_back(roots),
+            Some(roots) => self.anchors.push_front(roots),
+            None => {}
+        }
+    }
+
+    /// Keeps the `roots` a block left and lets go of those `ANCHORS` blocks old, which it returns. Once relays make the
+    /// blocks the last `ANCHORS` are steps, and a block's join those of its own: returned is what that one had.
+    fn keeps(&mut self, roots: Vec<(u32, Digest)>) -> Option<Vec<(u32, Digest)>> {
+        if self.relayed.is_some() {
+            let before = self.anchors.pop_back()?;
+            let new: Vec<_> = roots.into_iter().filter(|root| !before.contains(root)).collect();
+            self.anchors.push_back([&before[..], &new].concat());
+            return Some(before);
+        }
+        self.anchors.push_back(roots);
+        if self.anchors.len() > ANCHORS { self.anchors.pop_front() } else { None }
     }
 
     /// Counts into `supply`, how much of each token a block has changed there is so far, what `tx` makes and
@@ -989,30 +1206,25 @@ impl State {
     }
 
     /// Takes the tip block off again, given what applying it returned. Only the latest `Undo` fits.
-    pub fn undo(&mut self, undo: Undo) {
-        let changed = undo.changed();
-        self.height -= 1;
-        (self.tip, self.pools, self.window) = (undo.tip, undo.pools, undo.window);
-        // The block the difficulty is anchored to taken off: no anchor until another takes its place.
-        if self.height == chain::ANCHOR {
-            self.anchor = (0, 0);
-        }
-        for (pool, tree) in undo.trees.into_iter().rev() {
-            match tree {
-                Some(tree) => self.trees[pool as usize] = tree,
-                None => {
-                    self.trees.pop();
-                }
+    pub fn undo(&mut self, mut undo: Undo) {
+        let (changed, turned) = (undo.changed(), undo.turned.take());
+        if turned.is_none() {
+            self.unswitch();
+            self.height -= 1;
+            // The block the difficulty is anchored to taken off: no anchor until another takes its place.
+            if self.height == chain::ANCHOR {
+                self.anchor = (0, 0);
             }
         }
+        (self.tip, self.pools, self.window) = (undo.tip, undo.pools, undo.window);
+        self.uproot(undo.trees, undo.anchor);
         self.blocks = undo.blocks;
-        self.maturing.pop_back();
-        undo.matured.into_iter().for_each(|x| self.maturing.push_front(x));
-        self.anchors.pop_back();
-        undo.anchor.into_iter().for_each(|x| self.anchors.push_front(x));
+        let (taken, read) = turned.as_ref().map_or((1, 1), |turned| (turned.taken, turned.read));
+        self.maturing.truncate(self.maturing.len().saturating_sub(taken));
+        undo.matured.into_iter().rev().for_each(|x| self.maturing.push_front(x));
         self.history.pop_back();
         undo.past.into_iter().for_each(|x| self.history.push_front(x));
-        self.seen.pop();
+        self.seen.truncate(self.seen.len().saturating_sub(read));
         self.last = undo.last;
         self.spent.change(undo.spent.into_iter().map(|nf| (nf, None)));
         for outpoint in &undo.t_made {
@@ -1030,11 +1242,14 @@ impl State {
         self.full.undo(undo.full);
         self.relays.bonds.undo(undo.bonds);
         (self.relays.pool, self.relays.bond) = (undo.relay_pool, undo.bond);
-        (self.relays.checks, self.relays.returned) = (undo.checks, undo.returned);
+        (self.relays.checks, self.relays.returned, self.relays.words) = (undo.checks, undo.returned, undo.words);
         for wrong in &undo.wronged {
             self.wronged.remove(wrong);
         }
         self.renew(&changed);
+        if let Some(turned) = turned {
+            self.turn_back(turned);
+        }
     }
 
     /// The height of the block a header on this tip names in its `last`, if it names one. From the height relays vote
@@ -1056,7 +1271,7 @@ impl State {
     fn follows(&self, h: &Header, work: &[u8; 32], now: u64) -> Result<Option<u64>, Reject> {
         check(h.version == VERSION, Reject::Version)?;
         let last = self.named(h)?;
-        check(h.height == self.height, Reject::Height)?;
+        check(self.relayed.is_none() && h.height == self.height, Reject::Height)?;
         check(h.prev == if h.height == 0 { chain::GENESIS_PREV } else { self.tip }, Reject::Prev)?;
         check(chain::time_ok(h.time, &self.times(), now), Reject::Time)?;
         check(h.difficulty == self.difficulty(h.time), Reject::Difficulty)?;
@@ -1081,21 +1296,41 @@ impl State {
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
         machine: &Machine,
     ) -> Result<Undo, Reject> {
-        let h = &block.header;
-        let last = self.follows(h, work, now)?;
+        let last = self.follows(&block.header, work, now)?;
+        let undo = self.taken(block, &[block], last, proof_ok, machine)?;
+        if self.height == money::RELAYS_FROM {
+            self.switch();
+        }
+        Ok(undo)
+    }
+
+    /// The rules for all but a block's header, and what it changes, `mined` being the blocks whose rewards come in with
+    /// it and `last` the height its header names. A height is the block's own, or once relays make the blocks the step
+    /// that runs, whose dues have been taken.
+    fn taken(
+        &mut self,
+        block: &Block,
+        mined: &[&Block],
+        last: Option<u64>,
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
+        machine: &Machine,
+    ) -> Result<Undo, Reject> {
+        let (h, height, steps) = (&block.header, self.height, self.relayed.is_some());
+        let room = |whole| self.room_for(block, whole);
         unmerged(block)?;
-        check(fits(block), Reject::Size)?;
+        check(fits(block, height, room), Reject::Size)?;
         let merged = !block.merge.is_empty();
         check(block.rooted(), Reject::Txs)?;
         check(Bonds::apart(&block.txs), Reject::Relay)?;
 
         let transparent: usize = block.txs.iter().map(Tx::transparent).sum();
-        check(transparent <= tx::TRANSPARENT, Reject::Transparent)?;
-        let (newest, mut spent, mut t_spent) = (money::pool_at(h.height), HashSet::new(), BTreeSet::new());
+        check(transparent as u64 <= room(tx::TRANSPARENT as u64), Reject::Transparent)?;
+        let (newest, mut spent, mut t_spent) = (money::pool_at(height), HashSet::new(), BTreeSet::new());
         let (mut supply, mut crossing) = (BTreeMap::new(), Crossing::new());
         let mut pools = self.pools_with(newest);
         // New coins alone make room, not the fees a reward carries, which were in the pools.
-        let mut window = self.window_at(noted(&block.coinbase).min(money::reward(h.height)));
+        let new = |one: &&Block| noted(&one.coinbase).min(money::reward(one.header.height));
+        let mut window = self.window_at(mined.iter().map(new).fold(0, u64::saturating_add));
         // In a merged block a shielded transaction with its proof's hash where the proof was is the merge's; one
         // with a proof of its own is checked by it. Both once every cheaper rule has held.
         let (mut shielded, mut own) = (Vec::new(), Vec::new());
@@ -1115,29 +1350,29 @@ impl State {
             }
         }
         check(window.left <= self.room(&window), Reject::Window)?;
+        let most =
+            block.txs.iter().filter_map(|tx| tx.full.as_ref()).map(|full| full.most).fold(0, u64::saturating_add);
+        check(most <= room(tx::full::BLOCK), Reject::Steps)?;
         let asked = self.asks(&block.txs).ok_or(Reject::Steps)?;
         let fees = block.txs.iter().try_fold(0u64, |sum, tx| sum.checked_add(tx.fee)).ok_or(Reject::Coinbase)?;
-        check(block.coinbase.height == h.height && coinbase::valid(&block.coinbase, fees), Reject::Coinbase)?;
-        // What enters the newest pool's tree with this block enters its balance: the rewards that mature and the bonds
-        // the last block returned. Until then they are in no pool.
-        let entering = self.relays.returned.iter().map(|ret| ret.value).chain(self.due().map(|due| due.value));
-        pools[newest as usize] = entering.fold(pools[newest as usize], u64::saturating_add); // below the supply
+        // Once relays make the blocks the fees are theirs, and `mined` was judged with the header.
+        check(steps || block.coinbase.height == height && coinbase::valid(&block.coinbase, fees), Reject::Coinbase)?;
+        pools[newest as usize] = pools[newest as usize].saturating_add(self.entering());
 
         let grown = self.grown(&block.txs).ok_or(Reject::Full)?;
         check(h.tree == self.roots(&grown), Reject::Tree)?;
         // The merge first: one check, where a false one attached to an honest block would cost every proof's.
         check(!merged || proof_ok(Proved::Merge(&shielded, &block.merge)), Reject::Proof)?;
         check(all_hold(&own, &proof_ok), Reject::Proof)?;
-        let (id, mut relays) = (h.id(), self.relays.clone());
         // The signatures last.
         check(self.takes(&block.wrongs, h.time) && block.wrongs.iter().all(Wrong::proved), Reject::Wrong)?;
-        let changed = relays.next((h.height, &id), &block.txs, &block.reports, &block.wrongs).ok_or(Reject::Report)?;
+        let (relays, changed) = self.relays_with(block, fees).ok_or(Reject::Report)?;
         let mut came = asked.came(&block.txs, machine).map_err(|_| Reject::Machine)?;
         check(block.results == came.results, Reject::Results)?;
         self.issued(&came.done, &mut supply);
 
-        let matured = self.maturing.pop_front_if(|due| due.at == h.height);
-        self.maturing.push_back(Maturing::of(&block.coinbase));
+        let (mut t_made, matured) = if steps { Default::default() } else { self.matures() };
+        self.maturing.extend(mined.iter().map(|mined| Maturing::of(&mined.coinbase, height)));
         self.spent.change(spent.iter().map(|nf| (*nf, Some([]))));
         let t_spent: Vec<_> = t_spent.into_iter().filter_map(|at| Some((at, self.unspent.remove(&at)?))).collect();
         let carried = t_spent.iter().filter_map(|(at, _)| Some((*at, self.carried.remove(at)?))).collect();
@@ -1147,26 +1382,20 @@ impl State {
         let wronged: Vec<Wronged> =
             block.wrongs.iter().filter_map(|wrong| Some((wrong.name(), wrong.time()?))).collect();
         self.wronged.extend(&wronged);
-        // The treasury's coins that vest here, which no transaction makes (`coinbase::vested`).
-        let mut t_made: Vec<(Digest, u32)> = Vec::new();
-        // And miners' rewards in the open that mature here (`coinbase::public`), spendable from the next block.
-        let treasury = coinbase::vested(h.height).into_iter().map(|(at, coin)| (at, (coin.value, coin.t_addr)));
-        for (at, coin) in treasury.into_iter().chain(matured.iter().flat_map(|due| due.coins.iter().copied())) {
-            t_made.push(at);
-            self.unspent.insert(at, coin);
-        }
         t_made.extend(self.paid(&block.txs, std::mem::take(&mut came.done)));
         let full = self.full.put(&block.txs, came);
         let before = std::mem::replace(&mut self.relays, relays);
-        let (trees, anchor) = self.planted(grown);
+        let (id, (trees, anchor)) = (h.id(), self.planted(grown));
         self.history.push_back((h.time, h.difficulty));
         let past = if self.history.len() > chain::MEDIAN_OF { self.history.pop_front() } else { None };
-        self.sees(h.height, id);
         let blocks = self.blocks.clone();
         self.blocks.append(id);
-        // Undoing these blocks need not restore what they set: no block at or below them reads it.
-        self.genesis = if h.height == 0 { h.time } else { self.genesis };
-        self.anchor = if h.height == chain::ANCHOR { (h.time, h.difficulty) } else { self.anchor };
+        if !steps {
+            self.sees(height, id);
+            // Undoing these blocks need not restore what they set: no block at or below them reads it.
+            self.genesis = if height == 0 { h.time } else { self.genesis };
+            self.anchor = if height == chain::ANCHOR { (h.time, h.difficulty) } else { self.anchor };
+        }
         let undo = Undo {
             tip: std::mem::replace(&mut self.tip, id),
             trees,
@@ -1188,28 +1417,47 @@ impl State {
             full,
             bonds: changed.before,
             returned: before.returned,
+            words: before.words,
             wronged,
             last: std::mem::replace(&mut self.last, last),
+            turned: None,
         };
-        self.height += 1;
+        self.height += u64::from(!steps);
         self.renew(&undo.changed());
         Ok(undo)
+    }
+
+    /// The relays' registry with `block` in it, whose fees come to `fees`, and what that changed; `None` for a report
+    /// that is not one.
+    fn relays_with(&self, block: &Block, fees: u64) -> Option<(Registry, Changed)> {
+        let (mut relays, height) = (self.relays.clone(), self.height);
+        if (LINKS_FROM..).contains(&height) {
+            relays.words.take(&block.txs, self.time());
+        }
+        let changed = if self.relayed.is_some() {
+            let of = |number| self.voted(number).unwrap_or(height);
+            relays.within((height, fees), &block.txs, &block.reports, &block.wrongs, of)
+        } else {
+            relays.next((height, &block.header.id()), &block.txs, &block.reports, &block.wrongs)
+        };
+        Some((relays, changed?))
     }
 }
 
 /// Whether `block` keeps to its sizes: `tx::BLOCK` beside the proofs, `tx::PROOFS` of them, and `tx::UNMOVED` for
 /// the transactions that move nothing, and `tx::UNMOVED_PROOFS` of their proofs, while an older pool's notes are to
-/// move (`money::keeps_room`), so a flood of payments cannot hold them back.
-fn fits(block: &Block) -> bool {
+/// move at the block's `height` (`money::keeps_room`), so a flood of payments cannot hold them back; `room` is what the
+/// block may hold of each.
+fn fits(block: &Block, height: u64, room: impl Fn(u64) -> u64) -> bool {
     let parts = block.parts(Tx::encode, false);
     let whole = chain::HEADER + parts.iter().map(|part| 4 + part.len()).sum::<usize>();
     let proofs = block.txs.iter().map(Tx::beside).sum::<usize>() + block.merge.len().saturating_sub(64);
     let unmoved = block.txs.iter().zip(&parts[parts.len() - block.txs.len()..]).filter(|(tx, _)| tx.moves.is_empty());
     let (unmoved, unmoved_proofs) = unmoved
         .fold((0, 0), |(bytes, proofs), (tx, part)| (bytes + 4 + part.len() - tx.beside(), proofs + tx.beside()));
-    whole - proofs <= tx::BLOCK
-        && proofs <= tx::PROOFS
-        && (!money::keeps_room(block.header.height) || unmoved <= tx::UNMOVED && unmoved_proofs <= tx::UNMOVED_PROOFS)
+    let within = |bytes: usize, most: usize| bytes as u64 <= room(most as u64);
+    let kept = || within(unmoved, tx::UNMOVED) && within(unmoved_proofs, tx::UNMOVED_PROOFS);
+    within(whole - proofs, tx::BLOCK) && within(proofs, tx::PROOFS) && (!money::keeps_room(height) || kept())
 }
 
 /// Takes shielded `tx` into the pools' balances. The proof shows notes in + `t_in` = notes out + `t_out` + fee,
@@ -1235,6 +1483,8 @@ mod tests {
     use note::{Note, send};
 
     mod full;
+    mod relayed;
+    mod still;
 
     const MINER: keys::Seed = [9; 32];
     /// Deriving an address makes an SLH-DSA key, which is slow; tests that run a maturity's worth of blocks derive it
@@ -1370,6 +1620,75 @@ mod tests {
         assert_eq!(coinbase::Coinbase::decode(&b.coinbase.encode()).map(|c| c.public.len()), Some(1));
     }
 
+    #[test]
+    fn a_step_with_no_block_brings_all_that_falls_due_at_its_height() {
+        let mut state = State::default();
+        grow(&mut state, PAID);
+        // One chain goes on with empty blocks; the other passes the same heights, the lots drawn by the same IDs.
+        let mut mined = state.clone();
+        for _ in 1..money::MATURITY {
+            grow(&mut mined, 1);
+            state.pass(&mined.tip()).unwrap();
+            assert_eq!(state.height(), mined.height());
+            assert!(state.trees == mined.trees && state.anchors == mined.anchors, "the notes that matured");
+            assert_eq!(state.pools(), mined.pools(), "and what they hold");
+            assert!(state.unspent == mined.unspent, "the treasury's coins");
+            assert!(state.relays == mined.relays, "the relays' pool, their stretches and periods");
+            assert_eq!(state.window.start, mined.window.start);
+        }
+        // What the passed steps did not have: a block, and new coins of their own.
+        assert_ne!(state.tip(), mined.tip());
+        assert!(state.maturing.len() < mined.maturing.len());
+    }
+
+    #[test]
+    fn passed_steps_run_over_a_period_s_end_and_are_taken_back_one_by_one() {
+        let mut state = State::default();
+        grow(&mut state, PAID);
+        let (before, first) = (state.clone(), state.height());
+        let mut passed = vec![];
+        while state.height() <= money::WEEK.max(money::WINDOW) {
+            passed.push(state.pass(&[7; 64]).unwrap());
+        }
+        let shares: u64 = (first..state.height()).map(money::relay_share).sum();
+        assert_eq!(state.relay_pool(), before.relay_pool() + shares, "no relay is there to be paid");
+        assert_eq!(state.bond(), money::bond_paused(money::WEEK));
+        assert!(state.maturing.is_empty() && state.pool() == inside(&before), "every reward came");
+        assert_eq!(state.window.minted, 0, "a new window");
+        for step in passed.into_iter().rev() {
+            state.unpass(step);
+        }
+        assert!(state == before);
+    }
+
+    #[test]
+    fn rewards_that_came_in_one_step_mature_in_one_step_and_so_do_those_after() {
+        let mut state = State::default();
+        grow(&mut state, PAID);
+        // As if a second mined block had been taken in with the first of those that wait, and none after it.
+        let two = state.maturing[0].clone();
+        state.maturing.insert(1, Maturing { notes: vec![[7; 64]], coins: vec![(([7; 64], 0), (5, [7; 48]))], ..two });
+        let (before, waiting) = (state.clone(), state.maturing.len());
+        let (value, notes) = (state.pool(), state.tree().size());
+        let mut passed = vec![];
+        while state.maturing.len() == waiting {
+            passed.push(state.pass(&[7; 64]).unwrap());
+        }
+        assert_eq!(state.maturing.len(), waiting - 2, "both at once");
+        assert_eq!(state.pool() - value, 2 * before.maturing[0].value, "with what both hold");
+        assert_eq!(state.tree().size() - notes, before.maturing[0].notes.len() as u64 + 1);
+        assert_eq!(state.unspent(&[7; 64], 0).map(|(value, _)| value), Some(5));
+        while !state.maturing.is_empty() {
+            let left = state.maturing.len();
+            passed.push(state.pass(&[7; 64]).unwrap());
+            assert_eq!(state.maturing.len(), left - 1, "none after them is kept back");
+        }
+        for step in passed.into_iter().rev() {
+            state.unpass(step);
+        }
+        assert!(state == before, "and back in their order");
+    }
+
     /// The next block on `state`, paying the miner the subsidy plus the transactions' fees.
     fn block(state: &State, txs: Vec<Tx>) -> Block {
         let height = state.height();
@@ -1390,7 +1709,8 @@ mod tests {
         };
         let came = state.asks(&txs).and_then(|asked| asked.came(&txs, &Machine::here()).ok());
         let results = came.unwrap_or_default().results;
-        let mut b = Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results };
+        let mut b =
+            Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results, link: None };
         b.header.txs = b.txs_root();
         b
     }
@@ -1408,7 +1728,7 @@ mod tests {
         let fit = |height, last| {
             let mut b = block(&state, vec![paying(1, half), paying(2, last)]);
             b.header.height = height;
-            fits(&b)
+            fits(&b, height, |whole| whole)
         };
         assert!(fit(0, half + 1), "with one pool payments have the whole block");
         for &(opens, _) in money::OPENINGS {
@@ -2939,7 +3259,7 @@ mod tests {
         let notes = [0, 1].map(|n| tree::leaf(&tx.outputs[n].cm, &tx.outputs[n].cm2));
         let mut tree = before.tree().clone();
         let returned = before.relays.returned.iter().map(|ret| tree::leaf(&ret.cm, &ret.cm2));
-        for leaf in before.due().unwrap().notes.iter().copied().chain(returned).chain(notes) {
+        for leaf in before.due().flat_map(|due| due.notes.iter().copied()).chain(returned).chain(notes) {
             tree.append(leaf).unwrap();
         }
         taken(&mut state, vec![tx]);
@@ -3046,6 +3366,9 @@ mod tests {
         grow(&mut state, PAID);
         let from = state.height();
         let posting = posts(unshield(&state, 1, vec![], 1), [9; 32], money::BOND);
+        // The same relay, had its bond been there a block before.
+        let mut early = state.clone();
+        early.relays.bonds.take(from - 1, std::slice::from_ref(&posting), &[]);
         taken(&mut state, vec![posting]);
         let by = |relay: &keys::Identity, after: u64, blocks: [u8; 2]| {
             let after = (after, [7; 64]);
@@ -3073,6 +3396,10 @@ mod tests {
         ] {
             assert_eq!(refused(&state, wrongs), Reject::Wrong, "{why}");
         }
+        // The first decision is named by the block `FIRST`: one before it is of none, whoever had a name then.
+        early.height = now;
+        let shown = |after| early.takes(&[wrong(after, [1, 2])], time(now));
+        assert!(from == FIRST && shown(FIRST) && !shown(FIRST - 1));
         // One bond by two names: once cut for the first, it answers for the second no more.
         let (mut renamed, other) = (state.clone(), keys::Identity::new([8; 32]));
         let mut rename = spend(&state, [[1; 64], [2; 64]], 0);
@@ -3324,7 +3651,7 @@ mod tests {
         let mut grown = state.trees[1].clone();
         let made = two.outputs.iter().chain(three.moves.iter().map(|made| &made.output));
         let made = made.map(|output| tree::leaf(&output.cm, &output.cm2));
-        for leaf in state.due().unwrap().notes.iter().copied().chain(made) {
+        for leaf in state.due().flat_map(|due| due.notes.iter().copied()).chain(made) {
             grown.append(leaf).unwrap();
         }
         taken(&mut state, vec![one, two, three]);

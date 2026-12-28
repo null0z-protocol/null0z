@@ -121,7 +121,9 @@ pub enum Said {
 }
 
 impl Said {
-    fn block(self) -> Option<Id> {
+    /// The block it is for, if it is for one.
+    #[must_use]
+    pub fn block(self) -> Option<Id> {
         match self {
             Self::Proposal(block, _) => Some(block),
             Self::First(block, _) | Self::Second(block) => block,
@@ -183,6 +185,12 @@ pub struct Decision {
     acts: Vec<Act>,
 }
 
+/// Who proposes in a round, of so many voters: each in turn (provisional; by their coins once those differ).
+#[must_use]
+pub fn turn(round: u32, voters: usize) -> usize {
+    round as usize % voters
+}
+
 impl Decision {
     /// The decision among voters with these `coins`, as the voter at place `me`, and what to do first. A voter that
     /// stopped in it hands in the votes it [rested on](Self::rests) as it last signed, and all its own. It goes on where
@@ -228,6 +236,9 @@ impl Decision {
                 _ => None,
             };
             new.rounds.entry(round).or_default().proposal = own().find_map(proposed);
+            if new.step == Step::First {
+                new.acts.push(Act::Wait(round, Step::First));
+            }
         } else {
             new.begin(0);
         }
@@ -328,8 +339,11 @@ impl Decision {
     /// Applies the first rule that has something to do; whether one had.
     fn rule(&mut self, judge: &impl Judge) -> bool {
         let now = self.now();
+        // One that stopped after its first vote may name the block already, by what it wrote with it, and still owes it
+        // the second.
         let backed = now.proposal.map(|(block, _)| block).filter(|&block| {
-            self.step != Step::First && self.backed != Some((self.round, block)) && self.backed_in(self.round, block)
+            let new = self.step == Step::Second || self.backed != Some((self.round, block));
+            self.step != Step::First && new && self.backed_in(self.round, block)
         });
         let vote = now.proposal.filter(|_| self.step == Step::First);
         let vote = vote.and_then(|(block, rests)| Some((block, rests, self.takes(block, rests, judge)?)));
@@ -381,7 +395,8 @@ impl Decision {
         }
         match (self.proposer(round) == self.me, self.backed) {
             (true, Some((rests, block))) => self.say(Said::Proposal(block, Some(rests))),
-            (true, None) => self.acts.push(Act::Propose),
+            // It may have no block yet, or never: it waits for its own no longer than the others do.
+            (true, None) => self.acts.extend([Act::Propose, Act::Wait(round, Step::First)]),
             (false, _) => self.acts.push(Act::Wait(round, Step::First)),
         }
     }
@@ -451,9 +466,8 @@ impl Decision {
         }
     }
 
-    /// Who proposes in a round: each in turn (provisional; by their coins once those differ).
     fn proposer(&self, round: u32) -> usize {
-        round as usize % self.coins.len()
+        turn(round, self.coins.len())
     }
 
     fn now(&self) -> &Round {

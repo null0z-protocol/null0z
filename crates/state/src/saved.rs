@@ -2,17 +2,21 @@
 //!
 //! The bytes are the node's own, not a peer's: decoding checks that they parse and that none are left over, not
 //! that the state is one a chain could reach. Every list is its length as a `u64`, then its items. The relays' registry
-//! comes last, then the wrongs proved.
+//! comes last, then the wrongs proved, then what only some states have, each part after all those before it, so that a
+//! state without one is the bytes it was before there were any.
 
 use super::full::{Back, Fulls};
-use super::{Inside, Maturing, Place, State, Undo, Window};
+use super::relayed::{Relayed, Turned};
+use super::{Inside, Maturing, Passed, Place, State, Undo, Window};
 use calls::wire::Wire;
 use coinbase::bonds::{Held, Return, read, written};
+use coinbase::registry::{Votes, Words};
 use coinbase::{Checks, Registry};
 use hash::{Digest, Tag};
 use keys::TAddr;
 use std::collections::HashMap;
 use tree::{Set, Tree};
+use turns::{Before, Course};
 use tx::{Asset, Entry, Token, take};
 
 /// A transparent output and the value and `t_addr` it holds.
@@ -38,9 +42,10 @@ impl State {
         list(&mut b, &self.wronged, wronged);
         // A state that carries nothing is the bytes it was before outputs carried anything.
         let none = self.carried.is_empty() && self.supply.is_empty() && self.seen.is_empty() && self.inside.is_empty();
-        // What a header's `last` named stands last, after both parts before it, so a state that names none is the
-        // bytes it was.
-        let full = !self.full.is_empty() || self.last.is_some();
+        // What a header's `last` named stands after both parts before it, so a state that names none is the bytes it
+        // was. So do the relays' last words after that.
+        let words = self.relayed.is_some() || !self.relays.words.is_empty();
+        let full = !self.full.is_empty() || self.last.is_some() || words;
         if !none || full {
             list(&mut b, &self.carried, asset);
             list(&mut b, &self.supply, supply);
@@ -50,7 +55,14 @@ impl State {
         if full {
             self.full.put(&mut b);
         }
-        b.extend(self.last.into_iter().flat_map(u64::to_le_bytes));
+        last(&mut b, self.last, words);
+        if words {
+            b.extend(self.relays.words.encode());
+        }
+        if let Some(relayed) = &self.relayed {
+            b.extend([relayed.course.encode(), self.relays.votes.encode()].concat());
+            b.extend(relayed.told.to_le_bytes());
+        }
         b
     }
 
@@ -82,6 +94,7 @@ impl State {
             wronged: listed(b, read_wronged)?,
             entries: Set::of(Tag::SetEntries, []),
             bonds: Set::of(Tag::SetBonds, []),
+            relayed: None,
         };
         if !b.is_empty() {
             (state.carried, state.supply) = (listed(b, read_asset)?, listed(b, read_supply)?);
@@ -90,8 +103,15 @@ impl State {
         if !b.is_empty() {
             state.full = Fulls::get(b)?;
         }
+        state.last = read_last(b)?.pop();
         if !b.is_empty() {
-            state.last = Some(number(b)?);
+            state.relays.words = Words::decode(b)?;
+        }
+        if !b.is_empty() {
+            let course = Course::decode(b)?;
+            state.relays.votes = Votes::decode(b)?;
+            state.relayed = Some(Relayed { course, told: number(b)? });
+            state.relays.bonds.steps(true);
         }
         state.gather();
         b.is_empty().then_some(state)
@@ -119,7 +139,8 @@ impl Undo {
         b.extend(self.bond.to_le_bytes());
         b.extend(self.checks.encode());
         list(&mut b, &self.wronged, wronged);
-        let calls = !(self.full.0.is_empty() && self.full.1.is_empty()) || self.last.is_some();
+        let words = self.turned.is_some() || !self.words.is_empty();
+        let calls = !(self.full.0.is_empty() && self.full.1.is_empty()) || self.last.is_some() || words;
         if calls || !(self.carried.is_empty() && self.supply.is_empty() && self.inside.is_empty()) {
             list(&mut b, self.carried.iter().map(|(at, asset)| (at, asset)), asset);
             list(&mut b, self.supply.iter().map(|(token, amount)| (token, amount)), supply);
@@ -128,7 +149,11 @@ impl Undo {
         if calls {
             self.full.put(&mut b);
         }
-        b.extend(self.last.into_iter().flat_map(u64::to_le_bytes));
+        last(&mut b, self.last, words);
+        if words {
+            b.extend(self.words.encode());
+        }
+        self.turned.iter().for_each(|turned| turned.put(&mut b));
         b
     }
 
@@ -144,7 +169,7 @@ impl Undo {
             blocks: read_tree(b)?,
             anchor: maybe(b, read_roots)?.pop(),
             past: maybe(b, read_pair)?.pop(),
-            matured: maybe(b, read_matured)?.pop(),
+            matured: listed(b, read_matured)?,
             spent: listed(b, read_digest)?,
             t_spent: listed(b, read_coin)?,
             t_made: listed(b, read_point)?,
@@ -157,8 +182,10 @@ impl Undo {
             relay_pool: number(b)?,
             bond: number(b)?,
             checks: Checks::decode(b)?,
+            words: Words::default(),
             wronged: listed(b, read_wronged)?,
             last: None,
+            turned: None,
         };
         if !b.is_empty() {
             (undo.carried, undo.supply) = (listed(b, read_asset)?, listed(b, read_supply)?);
@@ -167,11 +194,78 @@ impl Undo {
         if !b.is_empty() {
             undo.full = Back::get(b)?;
         }
+        undo.last = read_last(b)?.pop();
         if !b.is_empty() {
-            undo.last = Some(number(b)?);
+            undo.words = Words::decode(b)?;
+        }
+        if !b.is_empty() {
+            undo.turned = Some(Turned::get(b)?);
         }
         b.is_empty().then_some(undo)
     }
+}
+
+impl Turned {
+    fn put(&self, b: &mut Vec<u8>) {
+        list(b, &self.passed, |b, passed| passed.put(b));
+        b.extend(self.course.encode());
+        b.extend([self.told, self.taken as u64, self.read as u64, self.pot].map(u64::to_le_bytes).as_flattened());
+        list(b, &self.place, |b, (name, had)| {
+            b.extend(name);
+            list(b, had, pair);
+        });
+    }
+
+    fn get(b: &mut &[u8]) -> Option<Turned> {
+        let (passed, course) = (listed(b, Passed::get)?, Before::decode(b)?);
+        let (told, taken, read, pot) = (number(b)?, number(b)?, number(b)?, number(b)?);
+        let (taken, read) = (usize::try_from(taken).ok()?, usize::try_from(read).ok()?);
+        let place = maybe(b, |b| Some((*take(b)?, maybe(b, read_pair)?.pop())))?.pop();
+        Some(Turned { passed, course, told, taken, read, pot, place })
+    }
+}
+
+impl Passed {
+    fn put(&self, b: &mut Vec<u8>) {
+        list(b, &self.trees, changed);
+        list(b, &self.anchor, roots);
+        list(b, self.pools.iter().copied(), number_put);
+        window(b, self.window);
+        b.extend([self.relay_pool, self.bond].map(u64::to_le_bytes).as_flattened());
+        b.extend(self.checks.encode());
+        list(b, &self.returned, |b, ret| b.extend(ret.encode()));
+        list(b, &self.votes, |b, votes| b.extend(votes.encode()));
+        list(b, &self.bonds, bond);
+        list(b, &self.matured, matured);
+        list(b, &self.made, point);
+    }
+
+    fn get(b: &mut &[u8]) -> Option<Passed> {
+        Some(Passed {
+            trees: listed(b, read_changed)?,
+            anchor: maybe(b, read_roots)?.pop(),
+            pools: listed(b, number)?,
+            window: read_window(b)?,
+            relay_pool: number(b)?,
+            bond: number(b)?,
+            checks: Checks::decode(b)?,
+            returned: listed(b, Return::decode)?,
+            votes: maybe(b, Votes::decode)?.pop(),
+            bonds: listed(b, read_bond)?,
+            matured: listed(b, read_matured)?,
+            made: listed(b, read_point)?,
+        })
+    }
+}
+
+/// The height a `last` named, if one did: the last part of all, or `u64::MAX` for none where there are `more`.
+fn last(b: &mut Vec<u8>, last: Option<u64>, more: bool) {
+    b.extend(last.or(more.then_some(u64::MAX)).into_iter().flat_map(u64::to_le_bytes));
+}
+
+fn read_last(b: &mut &[u8]) -> Option<Vec<u64>> {
+    let last = if b.is_empty() { u64::MAX } else { number(b)? };
+    Some(vec![last].into_iter().filter(|last| *last != u64::MAX).collect())
 }
 
 pub(super) fn list<T>(

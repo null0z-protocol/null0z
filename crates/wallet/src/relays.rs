@@ -6,7 +6,8 @@ use coinbase::Bonds;
 use hash::{Tag, hash};
 use keys::TAddr;
 use peer::Notice;
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BTreeSet, HashMap};
 use std::io::{self, Error, ErrorKind};
 
 /// Why a transaction was not sent: fewer than three registered relays answered, and it would have reached the node
@@ -93,9 +94,9 @@ pub fn cover(
     }
 }
 
-/// The notices among `notices` that the chain stands behind, one for each relay: its bond is live among `bonds` under
-/// the key's name, and the key signed the notice. One whose key for packets is none is left out, since no packet can be
-/// wrapped for it: the relay counts as one without a notice until it gives a key.
+/// The notices among `notices` that the chain stands behind, the latest of each relay: its bond is live among `bonds`
+/// under the key's name, and the key signed the notice. One whose key for packets is none is left out, since no
+/// packet can be wrapped for it: the relay counts as one without a notice until it gives a key.
 #[must_use]
 pub fn backed(notices: Vec<Notice>, bonds: &Bonds) -> Vec<Notice> {
     let backed = |notice: &Notice| {
@@ -105,9 +106,46 @@ pub fn backed(notices: Vec<Notice>, bonds: &Bonds) -> Vec<Notice> {
             && keys::notice_verify(&notice.key, &notice.signed(), &notice.signature)
     };
     let mut good: Vec<Notice> = notices.into_iter().filter(backed).collect();
-    good.sort_by_key(|notice| keys::node_name(&notice.key));
+    good.sort_by_key(|notice| (keys::node_name(&notice.key), Reverse(notice.time)));
     good.dedup_by_key(|notice| keys::node_name(&notice.key));
     good
+}
+
+/// How many of the relays named `held` are not in `said`, if they are more than a third (provisional), or none. An
+/// answer as long as one may be has no room for all.
+#[must_use]
+pub fn left_out(said: &[Notice], held: &[[u8; 32]]) -> Option<usize> {
+    let names: BTreeSet<_> = said.iter().map(|notice| keys::node_name(&notice.key)).collect();
+    let out = held.iter().filter(|name| !names.contains(*name)).count();
+    (said.len() < peer::RELAYS && 3 * out > held.len()).then_some(out)
+}
+
+/// Seconds a wallet knows a relay for after its last notice: two weeks. Provisional.
+pub const KNOWN: u64 = 14 * 86_400;
+
+/// The relays a wallet knows at `now`, each its name and the time of its latest notice, for [`left_out`]: those of
+/// `said` and of `known` that have one from the last [`KNOWN`] and that the chain still registers (`since`). A relay
+/// that left some out at each reading would else be held each time against what it had left. An old notice named again
+/// neither keeps its relay known nor has it forgotten.
+#[must_use]
+pub fn known(
+    mut known: Vec<([u8; 32], u64)>,
+    said: &[Notice],
+    since: &[([u8; 32], TAddr, u64)],
+    now: u64,
+) -> Vec<([u8; 32], u64)> {
+    for notice in said {
+        let (name, at) = (keys::node_name(&notice.key), notice.time.min(now));
+        match known.iter_mut().find(|(of, _)| *of == name) {
+            Some((_, last)) => *last = at.max(*last),
+            None => known.push((name, at)),
+        }
+    }
+    known.retain(|(name, at)| {
+        let registered = since.iter().any(|(of, ..)| of == name);
+        registered && now < at.saturating_add(KNOWN)
+    });
+    known
 }
 
 /// A path of three of `notices`, which bonds stand behind, drawn by `randomness`. The first sees this computer's

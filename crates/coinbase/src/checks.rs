@@ -159,9 +159,12 @@ impl Checks {
     /// ([`Checks::count`]) and is signed by its checker.
     pub fn take(&mut self, height: u64, id: &Digest, relays: &[(Name, [u8; 32], u64)], reports: &[Report]) -> bool {
         self.turn(height, id, relays);
-        reports.iter().all(|report| {
-            self.count(height, report) && keys::report_verify(&report.key, &report.signed(), &report.signature)
-        })
+        reports.iter().all(|report| self.reported(height, report))
+    }
+
+    /// Whether `report`, in a block at `height`, counts ([`Checks::count`]) and is signed by its checker.
+    pub fn reported(&mut self, height: u64, report: &Report) -> bool {
+        self.count(height, report) && keys::report_verify(&report.key, &report.signed(), &report.signature)
     }
 
     /// The first step of [`Checks::take`]: a new period starts its tally again, and a new stretch closes the
@@ -462,6 +465,23 @@ pub(crate) mod tests {
         // The older word again: its chain stays closed, and the newer one goes on.
         checks.turn((stretch + 3) * STRETCH, &[3; 64], &relays);
         assert_eq!(checks.chain(&na).map(|chain| (chain.until, chain.last.0)), Some((UNTIL + 1, STEPS - 1)));
+    }
+
+    #[test]
+    fn a_relay_that_comes_back_by_a_word_no_later_goes_on_with_the_chain_it_had() {
+        let ((a, na), (b, _)) = (relay(1), relay(2));
+        let both = chains(&[&a, &b]);
+        let mut checks = Checks::default();
+        checks.turn(STRETCH, &[9; 64], &both);
+        let made = report(&checks, &a, 1, true);
+        assert!(checks.take(2 * STRETCH, &[3; 64], &both[1..], &[made]), "its bond has another name by then");
+        let had = *checks.chain(&na).unwrap();
+        assert_eq!((had.from, had.last.0), (1, STEPS - 1));
+        for (until, anew) in [(UNTIL - 1, false), (UNTIL, false), (UNTIL + 1, true)] {
+            let mut back = checks.clone();
+            back.turn(3 * STRETCH, &[4; 64], &[(na, *a.step(until, STEPS), until), both[1]]);
+            assert_eq!(back.chain(&na) != Some(&had), anew);
+        }
     }
 
     #[test]

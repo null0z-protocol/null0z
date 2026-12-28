@@ -15,3 +15,5 @@ test-network = []
 # The public test network: blocks every 60 seconds and rewards spendable after 20, under a network name of its
 # own, so its transactions are no other network's.
 public-test-network = []
+# The test network with relays making its blocks from a height on (`RELAYS_FROM`): for the tests of those rules alone.
+relay-blocks = ["test-network"]

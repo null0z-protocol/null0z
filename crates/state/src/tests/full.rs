@@ -32,8 +32,26 @@ fn clock() -> Vec<u8> {
         b"\x41\x93\x09\x41\x02\x41\xe0\x08\x41\x10\x10\x01\x41\x01\x0b", // and the numbers from the words
     ]
     .concat();
+    reader(&run)
+}
+
+/// A program that keeps the chance of a block, or zeros if it finds none, and says yes if that is as long as it is
+/// told: so it can be put on the chain while there is none and then ask for one. Its words are the block's key, the key
+/// to keep it under, of 2 bytes, and how long it is to be, the most there is for none.
+pub(super) fn draws() -> Vec<u8> {
+    let run = [
+        &b"\0\x41\x88\x09\x41\x09\x41\x80\x20\x41\xc0\0\x10\0"[..], // the chance to another place
+        b"\x41\x91\x09\x41\x02\x41\x80\x20\x41\xc0\0\x10\x01",      // kept from there
+        b"\x41\x93\x09\x28\0\0\x46\x0b",                            // and how long it was against the words
+    ]
+    .concat();
+    reader(&run)
+}
+
+/// A program of these steps that may read what is kept and keep more.
+fn reader(run: &[u8]) -> Vec<u8> {
     let types = b"\x03\x60\x04\x7f\x7f\x7f\x7f\x01\x7f\x60\x04\x7f\x7f\x7f\x7f\0\x60\x01\x7f\x01\x7f";
-    program(types, b"\x02\x05chain\x03get\0\0\x05chain\x03set\0\x01", &run)
+    program(types, b"\x02\x05chain\x03get\0\0\x05chain\x03set\0\x01", run)
 }
 
 /// A program that has its words put at 1,024 and runs these steps, with two things of the chain's before its own.
@@ -85,6 +103,13 @@ fn clocks(to: To, at: TAddr, height: u64) -> Full {
     Full { to, words, names: [(at, [key, b"id".to_vec(), b"at".to_vec()].into())].into(), ..asking(at, &[], 0) }
 }
 
+/// A call of [`draws`] for the chance of `height`, which says yes if there is one, or if there is `none` yet.
+pub(super) fn drawing(to: To, at: TAddr, height: u64, none: bool) -> Full {
+    let (key, long) = ([&[0][..], &height.to_le_bytes()].concat(), if none { u32::MAX } else { 64 });
+    let words = [&key[..], b"id", &long.to_le_bytes()].concat();
+    Full { to, words, names: [(at, [key, b"id".to_vec()].into())].into(), ..asking(at, &[], 0) }
+}
+
 fn token(issuer: TAddr) -> Token {
     Token { issuer, name: [5; 16], marks: 0, places: 0 }
 }
@@ -93,7 +118,7 @@ fn ann() -> TAddr {
     keys::t_address(t_keys(0))
 }
 
-const COINS: u64 = 10_000_000;
+pub(super) const COINS: u64 = 10_000_000;
 
 /// A chain with so many coins for each of address 0's outputs, and the transaction that has them.
 fn rich(outputs: usize) -> (State, Digest) {
@@ -106,7 +131,7 @@ fn rich(outputs: usize) -> (State, Digest) {
 }
 
 /// Address 0's call with one of its outputs of [`COINS`], the rest of them back in output 0.
-fn call(state: &State, from: (Digest, u32), full: Full) -> Tx {
+pub(super) fn call(state: &State, from: (Digest, u32), full: Full) -> Tx {
     let rest = COINS - full.coins - full.lays - 5;
     calls_with(0, state, &[from], full, vec![pays(rest, 0)])
 }

@@ -4,10 +4,11 @@
 use crate::line::{Line, written};
 use crate::relays::{claimed, late};
 use crate::{
-    AHEAD, AHEAD_MESSAGES, BAN, BANNED, BROKEN, CLIENTS, FORGED, FORGIVEN, GROUP, HUSHED, KEPT, KNOWN, Link, MEETING,
-    MEETING_EACH, Node, PEERS, REACHED, REMEMBERED, SHARE, SILENT, TOLD, WAIT, WANT, WRITE, group, hex, lock, now,
-    random,
+    AHEAD, AHEAD_MESSAGES, ASKS, BAN, BANNED, BROKEN, CLIENTS, FORGED, FORGIVEN, GROUP, HUSHED, KEPT, KNOWN, Link,
+    MEETING, MEETING_EACH, Node, PEERS, REACHED, READS, REMEMBERED, SHARE, SILENT, TOLD, WAIT, WANT, WRITE, counts,
+    group, hex, lock, now, random,
 };
+use hash::Digest;
 use link::{Open, Seal};
 use mempool::Refused::{Invalid, Stamp};
 use peer::{Message, Peer, Stopped};
@@ -349,6 +350,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         lock(&self.brought).retain(|(peer, _)| *peer != at);
         lock(&self.reads).retain(|(peer, ..)| *peer != at);
         lock(&self.voting).retain(|(peer, _)| *peer != at);
+        self.gone(at);
         lock(&self.nodes).retain(|peer| *peer != at);
         self.left(at);
         self.ways();
@@ -480,20 +482,26 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             }
             meeting.push(from);
         }
-        let shaken = self.shake(stream, at, connected);
+        let by = std::time::Instant::now() + WAIT;
+        let shaken = self.shake(stream, at, connected, by).and_then(|(seal, mut open)| {
+            // The places of peers are full: it says it is a client first, or it goes. Until then its handshake is not
+            // over, and it holds one's place.
+            if full {
+                let said = open.receive_within(&mut Until(&*stream, by), ASKS)?;
+                if !matches!(Message::decode(&said), Some(Message::Client)) {
+                    return Err(ErrorKind::ConnectionRefused.into());
+                }
+            }
+            Ok((seal, open))
+        });
         if !connected {
             let (from, mut meeting) = (group(&at), lock(&self.meeting));
             if let Some(index) = meeting.iter().position(|group| *group == from) {
                 meeting.swap_remove(index);
             }
         }
-        let (seal, mut open) = shaken?;
+        let (seal, open) = shaken?;
         if full {
-            // It says it is a client first, or it goes: the places of peers are full.
-            stream.set_read_timeout(Some(WAIT))?;
-            if !matches!(Message::decode(&open.receive(stream)?), Some(Message::Client)) {
-                return Err(ErrorKind::ConnectionRefused.into());
-            }
             stream.set_read_timeout(Some(SILENT))?;
             stream.set_write_timeout(Some(WRITE))?;
             self.client(at, Line::new(seal, stream.try_clone()?, Arc::clone(&self.dropped)))?;
@@ -550,14 +558,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
-    /// The key exchange and who each end is, all within `WAIT` from its start, however slowly the peer sends.
-    fn shake(&self, stream: &mut TcpStream, at: SocketAddr, connected: bool) -> io::Result<(Seal, Open)> {
+    /// The key exchange and who each end is, all before `by`, however slowly the peer sends.
+    fn shake(
+        &self,
+        stream: &mut TcpStream,
+        at: SocketAddr,
+        connected: bool,
+        by: std::time::Instant,
+    ) -> io::Result<(Seal, Open)> {
         // Every message is padded to 512 bytes or more, so Nagle's algorithm saves few packets: it holds the second
         // of two messages for the first's acknowledgement, a round trip more for each handshake, block or reply
         // that takes several.
         stream.set_nodelay(true)?;
         stream.set_write_timeout(Some(WAIT))?;
-        let mut until = Until(&*stream, std::time::Instant::now() + WAIT);
+        let mut until = Until(&*stream, by);
         let randomness = random::<64>()?;
         let (mut seal, mut open) = if connected {
             link::connect(&mut until, *randomness)?
@@ -691,6 +705,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             Message::Vote(_) | Message::Final(_) | Message::GetFinal(_) | Message::GetProof(_) => {
                 return self.final_said(at, peer, message);
             }
+            message if Message::making(bytes) => return self.made_said(at, peer, message),
             Message::GetLocks => {
                 self.reads_words(at);
                 return Ok(());
@@ -722,19 +737,25 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 self.learn(&named, at);
                 return Ok(());
             }
+            Message::GetBlock(id) | Message::GetLight(id) | Message::GetBody(id) | Message::GetProofs(id, _) => {
+                let reply = self.read_for(at, peer, id, message);
+                return self.replies(at, reply);
+            }
             _ => {}
         }
         let checking = self.measuring(at, peer, &message)?;
         self.votes_shown(peer, &message);
         let held = |tx: &Tx| lock(&self.pool).proof(tx);
-        let mut forks = self.chain_after(peer.coming(&message, held));
-        let before = forks.state().tip();
+        let mut forks = self.chain_after(peer.coming(&message, held).as_ref());
+        let before = (forks.state().tip(), forks.mined_tip());
         let work = |key: &[u8; 32], bytes: &[u8]| self.remembered(key, bytes);
         let reply = peer.receive(message, &mut forks, self.now(), work, |asked| self.proven(asked), held);
-        let tip = if forks.state().tip() == before { None } else { peer::tip(&forks) };
-        if let Some(Message::Tip(tip)) = &tip {
+        let tip = if forks.mined_tip() == before.1 { None } else { peer::tip(&forks) };
+        if forks.state().tip() != before.0 {
             self.settled(&forks);
-            lock(&self.votes).moved(tip.height, tip.prev == before, self.now());
+        }
+        if let Some(Message::Tip(tip)) = &tip {
+            lock(&self.votes).moved(tip.height, before.1 == Some(tip.prev), self.now());
         }
         let late = late(&forks, self.now());
         drop(forks);
@@ -742,14 +763,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             let how = if reply.is_ok() { "checked" } else { "refused" };
             eprintln!("{how} the work of {count} headers from {at} in {} s", began.elapsed().as_secs());
         }
-        match reply {
-            Ok(Some(reply)) => self.send(|to| *to == at, &reply.encode()),
-            // A fork too deep for this node is not the peer's fault, and it may still ask this node for blocks.
-            Ok(None) | Err(Stopped::Deep) => {}
-            Err(Stopped::Bad) => return Err(self.blame(at, BROKEN)),
-            Err(Stopped::Apart) => return Err(ErrorKind::InvalidData.into()),
-            Err(Stopped::Disk(kind)) => return Err(kind.into()),
-        }
+        self.replies(at, reply)?;
         if let Some(tip) = tip {
             self.save_due();
             self.brought(at);
@@ -757,6 +771,45 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             if late && self.unknown.swap(false, Relaxed) {
                 self.tell(None, &Message::GetRelays.encode());
             }
+        }
+        Ok(())
+    }
+
+    /// What the peer at `at` gets for `question`, which asks for the block `id` or a part of it. It is answered under
+    /// the chain's lock from the disk, and may cost it a whole block for a few bytes: past what one address may have
+    /// read, the node has none, and who asks goes to another. One such is answered at a time, so whoever else waits for
+    /// the chain waits for one.
+    fn read_for(
+        &self,
+        at: SocketAddr,
+        peer: &mut Peer,
+        id: Digest,
+        question: Message,
+    ) -> Result<Option<Message>, Stopped> {
+        let from = SocketAddr::new(host(at.ip()), 0);
+        let _one = lock(&self.answering);
+        if !counts(&self.reads_of, from, 0, READS) {
+            return Ok(Some(Message::Missing(id)));
+        }
+        let mut forks = self.chain();
+        let drawn = forks.drawn();
+        let work = |key: &[u8; 32], bytes: &[u8]| self.remembered(key, bytes);
+        let reply = peer.receive(question, &mut forks, self.now(), work, |asked| self.proven(asked), |_| None);
+        let drawn = u32::try_from((forks.drawn() - drawn) / 1_000_000).unwrap_or(READS);
+        drop(forks);
+        counts(&self.reads_of, from, drawn, READS);
+        reply
+    }
+
+    /// Sends the peer at `at` what `reply` has for it, or says why its link ends.
+    fn replies(&self, at: SocketAddr, reply: Result<Option<Message>, Stopped>) -> io::Result<()> {
+        match reply {
+            Ok(Some(reply)) => self.send(|to| *to == at, &reply.encode()),
+            // A fork too deep for this node is not the peer's fault, and it may still ask this node for blocks.
+            Ok(None) | Err(Stopped::Deep) => {}
+            Err(Stopped::Bad) => return Err(self.blame(at, BROKEN)),
+            Err(Stopped::Apart) => return Err(ErrorKind::InvalidData.into()),
+            Err(Stopped::Disk(kind)) => return Err(kind.into()),
         }
         Ok(())
     }
@@ -792,6 +845,9 @@ fn read_ahead(
     (ahead, behind, ended, padded): (&AtomicUsize, &AtomicUsize, &AtomicBool, &AtomicBool),
 ) {
     let (mut hushed, mut named) = (false, Vec::new());
+    // A client from the first, or once it says so: known here as it is read, for the next message is begun before this
+    // one is handled.
+    let mut most = if peer() { link::MOST } else { ASKS };
     while !ended.load(Relaxed) {
         if ahead.load(Relaxed) > AHEAD {
             std::thread::sleep(Duration::from_millis(10));
@@ -801,13 +857,16 @@ fn read_ahead(
             // On the handle that reads: on Windows a limit set on another one does not reach it.
             hushed = reading.set_read_timeout(Some(HUSHED)).is_ok();
         }
-        let bytes = match open.receive(&mut reading) {
+        let bytes = match open.receive_within(&mut reading, most) {
             Ok(bytes) => bytes,
             Err(e) => {
                 let _ = said.send(Err(e));
                 return;
             }
         };
+        if bytes.len() == 1 && matches!(Message::decode(&bytes), Some(Message::Client)) {
+            most = ASKS;
+        }
         let len = bytes.len();
         ahead.fetch_add(len, Relaxed);
         let routing = Message::routing(&bytes) && peer();

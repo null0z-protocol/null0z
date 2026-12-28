@@ -22,6 +22,8 @@ keys = { version = "0.1.0", path = "../keys" }
 machine = { version = "0.1.0", path = "../machine" }
 state = { version = "0.1.0", path = "../state" }
 route = { version = "0.1.0", path = "../route" }
+# A link of a relay's chain (`Message::Place`); already under `forks`.
+turns = { version = "0.1.0", path = "../turns" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]

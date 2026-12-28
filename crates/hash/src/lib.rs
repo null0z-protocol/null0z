@@ -112,6 +112,8 @@ pub enum Tag {
     CheckSeed,
     /// One step of a relay's chain, from the one before: each stretch opens the next one down.
     CheckStep,
+    /// The seed of a relay's chain of links for its places in the draw, from its lasting identity's secret.
+    LinkSeed,
     /// A relay's report on the relays it checked, as its lasting key signs it.
     Report,
     /// The root a header carries over every pool's tree (spec: "The pool schedule").
@@ -151,10 +153,22 @@ pub enum Tag {
     Contract,
     /// What a contract's code draws from: a block's ID (`contract::chance`).
     Chance,
+    /// In what order relays propose the block after a final one (`turns::order`).
+    Order,
+    /// Which relay a place of the draw is (`turns::holder`).
+    Place,
+    /// One link of a relay's chain for its places, from the one before.
+    PlaceLink,
+    /// The draw's value, from the one before and a link.
+    PlaceValue,
+    /// A part of a relay's block, as the block's root takes it (`state::Block::txs_root`).
+    Part,
     /// A transparent input's keys and signatures, as a block's root takes them in their place (`tx::TInput`).
     Signed,
     /// The first half of what a note says a token or an object is (`tx::Asset::id`).
     Asset,
+    /// A file of what a relay signed last (`node`): whether it was written whole. No rule of the chain uses it.
+    Kept,
     /// A file an NFT names, its pieces and the hashes over them (`crates/nft`): under a tag no rule of the chain uses.
     File,
 }
@@ -433,6 +447,7 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Lot         => b"lot",
         Tag::CheckSeed   => b"check_seed",
         Tag::CheckStep   => b"check_step",
+        Tag::LinkSeed    => b"link_seed",
         Tag::Report      => b"report",
         Tag::Pools       => b"pools",
         Tag::Move        => b"move",
@@ -452,8 +467,14 @@ fn name(tag: Tag) -> &'static [u8] {
         Tag::Vote        => b"vote",
         Tag::Contract    => b"contract",
         Tag::Chance      => b"chance",
+        Tag::Order       => b"order",
+        Tag::Place       => b"place",
+        Tag::PlaceLink   => b"place_link",
+        Tag::PlaceValue  => b"place_value",
+        Tag::Part        => b"part",
         Tag::Signed      => b"signed",
         Tag::Asset       => b"asset",
+        Tag::Kept        => b"kept",
         Tag::File        => b"file",
     }
 }

@@ -253,8 +253,8 @@ bond at, one for each relay:
 wallet relay-owners my.store <node> < my.words
 ```
 
-The relay signs the one it is given, so that nobody else can register it, and prints its word (the node may be running).
-The word lasts six days:
+The relay signs the one it is given, so that nobody else can register it, and prints its word. The node is started first
+and has caught up with the chain; then the word is made on its folder, while it runs. It lasts six days:
 
 ```
 node --word /home/null0z/chain <owner address> > relay.word
@@ -269,9 +269,24 @@ wallet relay-bond my.store <node> relay.word 1 < my.words
 A word out of date is refused; `node --word` makes a new one at any time, so its owner may post a bond for that relay again
 once the old one is over. A relay that changes hands starts with a new `identity`.
 
+A word made earlier is good for the bond all the same, and a later one brings the relay's links for the draw:
+`wallet relay-rekey my.store <node> <relay name> relay.word`. The bond stays that relay's own and gets the word's new
+chain of checks with them.
+
 Once the bond's block is mined the relay says so to the network by itself, within ten seconds. `wallet relays my.store
 <node>` lists every relay registered: what its bond holds, the block its term ends at, whether it is this wallet's and
 where it takes connections.
+
+Where relays make the blocks, a relay's clock has to be right within three seconds: keep the computer's time service on. The
+node does not set the clock. Its log has one of two lines, once an hour at most, if something is wrong:
+
+- `this computer's clock is about 40 seconds behind the other relays' clocks` (or `ahead of` them): set the time by a
+  time server and turn the time service on. On Linux, `timedatectl set-ntp true`, and `timedatectl` shows whether the clock
+  is synchronized; on Windows, Settings, "Time & language", "Date & time", "Sync now". The node need not be started again;
+  it says once that the clock is right again.
+- `the other relays did not take this relay's last 3 blocks: this computer's clock may be off`: look at the clock first,
+  as above. If it is right, look at the connection: blocks that reach the others late are not taken either. A block that
+  leaves out payments the others have waited with is refused too, which passes by itself once this node has them.
 
 To take the coins back, `wallet relay-end my.store <node> <relay name>` has the chain not renew the bond at its term's end. It
 then comes back to the private balance by itself in two notes: the bond and the older pay at the end, and the pay of the last 13
@@ -291,6 +306,33 @@ and sent again by the wallet the next time it runs: two blocks or more later in 
 payment once its relays can hold it no longer, six blocks. A first relay that is full or out of reach is passed
 over at once for the next of the three the wallet keeps (the file `<store>.firsts`, sealed; `docs/network.md`,
 section 4).
+
+### When the relays are on another chain
+
+The relays vote each block final, and a node follows them by itself as long as that takes back no more than 288 of its
+blocks, a day of them. If it would take back more, as after a day in which the node and the relays did not reach each
+other, the node stays where it is and says so in its log, once:
+
+```
+the relays voted block 1c9f... final, but this node keeps its own chain and votes no more. To take it, this node would give up the last 301 blocks of its own chain, more than it gives up by itself. ...
+```
+
+A payment on one of the two chains need not be on the other. Compare with what others see (the explorer, another node)
+and choose:
+
+- **Stay:** nothing to do. The node goes on with its own chain.
+- **Follow the relays:** move the chain out of the node's folder. It fetches the relays' from the first block on. Everything
+  else in the folder stays where it is, above all `identity` and `votes`: a relay without its file of votes could vote
+  twice, which costs its bond.
+
+  ```
+  sudo systemctl stop null0z
+  cd /home/null0z/chain
+  sudo mkdir left && sudo mv snapshot final proofs merges *.blocks left/
+  sudo systemctl start null0z
+  ```
+
+  Once the node is at the network's last block, `left` can be deleted.
 
 ### Keeping a relay's machine (the least an operator does)
 
@@ -316,6 +358,10 @@ with protocol 15.
 - **The node's programs from a signed release** (`wallet release-check`, above) or built from the source. A
   library that hooks `sshd`, as in the case above, passes the package manager's own checks; a machine in doubt is
   rebuilt, not cleaned.
+- **The folder is never put back from a copy, nor copied to a second machine.** Its files `votes` and `votes2` say what the
+  relay signed last. With old ones, or with two nodes on one key, the relay can sign two votes against each other, and that
+  costs its bond. After a lost disk the `identity` alone is enough: without these files the relay is silent until a
+  decision made after its start.
 - **Watched from outside.** `wallet relays my.store <node>` run from another machine shows what the chain holds for
   the relay; a relay that is not where it should be, or a notice that changes when no one changed it, is a reason
   to stop.
@@ -327,7 +373,8 @@ with protocol 15.
 
   From the next block the name is no relay and no node lists it; the bond stays locked to its term. Then take the
   machine off the network, rebuild it from nothing and start the node with a new directory, so with a new `identity`.
-  The new relay signs the address the bond is held at, which `wallet relays` shows, and the bond moves to it:
+  Once the new relay has caught up with the chain it signs the address the bond is held at, which `wallet relays` shows,
+  and the bond moves to it:
 
   ```
   node --word <new directory> <owner address> > relay.word

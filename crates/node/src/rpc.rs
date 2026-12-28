@@ -37,7 +37,7 @@ where
 }
 
 /// The result of `method` with `params` as JSON, or Bitcoin's error code and why there is none.
-fn called<W, P>(node: &Node<W, P>, method: Option<&str>, params: &Json) -> Result<String, (i32, String)>
+pub(crate) fn called<W, P>(node: &Node<W, P>, method: Option<&str>, params: &Json) -> Result<String, (i32, String)>
 where
     W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
     P: Fn(Proved<'_>) -> bool + Sync,
@@ -46,14 +46,16 @@ where
     let (difficulty, waiting, peers) = node.status();
     let forks = lock(&node.forks);
     let state = forks.state();
-    let tip = quote(&hex(&state.tip()));
+    // Blocks are counted: the height of each, until relays make them. The state counts the next one too; block 0 is
+    // there from the node's first start.
+    let (tip, last) = (quote(&hex(&state.tip())), state.blocks().saturating_sub(1));
     match method {
-        Some("getblockcount") => Ok(state.height().to_string()),
+        Some("getblockcount") => Ok(last.to_string()),
         Some("getbestblockhash") => Ok(tip),
         Some("getblockchaininfo") => {
-            let (chain, height) = (quote(&String::from_utf8_lossy(tx::NETWORK)), state.height());
+            let chain = quote(&String::from_utf8_lossy(tx::NETWORK));
             Ok(format!(
-                r#"{{"chain":{chain},"blocks":{height},"headers":{height},"bestblockhash":{tip},"difficulty":{difficulty},"pruned":false}}"#
+                r#"{{"chain":{chain},"blocks":{last},"headers":{last},"bestblockhash":{tip},"difficulty":{difficulty},"pruned":false}}"#
             ))
         }
         Some("getblockhash") => {
@@ -69,14 +71,16 @@ where
                 return Ok(quote(&hex(&block.encode())));
             }
             let h = &block.header;
-            let on = usize::try_from(h.height).ok().and_then(|height| forks.at(height)) == Some(id);
-            let confirmations = if on { i128::from(state.height()) - i128::from(h.height) + 1 } else { -1 };
+            let number = forks.number(&id);
+            let at = number.and_then(|number| forks.at(usize::try_from(number).ok()?));
+            let on = number.filter(|_| at == Some(id));
+            let confirmations = on.map_or(-1, |number| i128::from(last) - i128::from(number) + 1);
             let txs: Vec<String> =
                 block.txs.iter().map(|tx| if verbosity >= 2 { shown(tx) } else { quote(&hex(&tx.id())) }).collect();
             Ok(format!(
                 r#"{{"hash":{},"confirmations":{confirmations},"height":{},"time":{},"difficulty":{},"previousblockhash":{},"nTx":{},"tx":[{}]}}"#,
                 quote(&hex(&id)),
-                h.height,
+                number.unwrap_or(h.height),
                 h.time,
                 h.difficulty,
                 quote(&hex(&h.prev)),
@@ -115,9 +119,9 @@ where
         // Hashes a block takes over the seconds it is meant to take.
         Some("getnetworkhashps") => Ok((difficulty / chain::TARGET).to_string()),
         Some("getmininginfo") => {
-            let (height, hashps) = (state.height(), difficulty / chain::TARGET);
+            let hashps = difficulty / chain::TARGET;
             Ok(format!(
-                r#"{{"blocks":{height},"difficulty":{difficulty},"networkhashps":{hashps},"pooledtx":{waiting}}}"#
+                r#"{{"blocks":{last},"difficulty":{difficulty},"networkhashps":{hashps},"pooledtx":{waiting}}}"#
             ))
         }
         Some("getnetworkinfo") => Ok(format!(

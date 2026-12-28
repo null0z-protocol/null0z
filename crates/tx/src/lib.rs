@@ -14,7 +14,8 @@
 //! key 2,592 | what its address holds beside it 48 | two returns, each value u64 | inner 64 | inner2 64 | cm 64 | cm2
 //! 64 | ML-KEM ciphertext 1,568 | sealed note 776 | the owner's signature 4,627); a leave or revoke (the posting's ID
 //! 64); a rename (the posting's ID 64 | the new relay's word). A relay's word is its ML-DSA-87 key 2,592 | its
-//! signature 4,627. Before the bond, only in a transaction whose outputs carry tokens or objects: 4 u8 | their number
+//! signature 4,627, with 64 more before the signature in the kinds 7, a posting, and 8, a rename: the end of its chain
+//! of links. Before the bond, only in a transaction whose outputs carry tokens or objects: 4 u8 | their number
 //! u16 | (the output's index u16 | what it carries, `asset::Asset::encode`) each; and one that calls a full contract: 6 u8 |
 //! `full::Full::encode`. The ID leaves out the proof, the
 //! inputs' signatures and a posting's owner's signature.
@@ -104,6 +105,10 @@ const CARRIED: u8 = 4;
 const CALLS: u8 = 5;
 /// The byte that opens a call to a full contract: none a bond's kind.
 const FULL: u8 = 6;
+/// The kind of a bond's posting whose relay's word carries the end of a chain of links, and of such a change to
+/// another relay.
+const POST_LINKED: u8 = 7;
+const RENAME_LINKED: u8 = 8;
 /// The most contracts one transaction calls.
 pub const CALLS_MOST: usize = 4;
 /// The most bytes of a contract's code.
@@ -616,30 +621,47 @@ pub struct Claim {
     /// The top of the relay's chain of checks (`keys::Identity::step`): each report it makes opens the step below
     /// the last, which its lot was drawn by.
     pub top: [u8; 32],
-    /// Its signature over the owner's address, `until` and `top` ([`Claim::of`]).
+    /// The end of the relay's chain of links for its places in the draw (`turns::link`), once relays are to make the
+    /// blocks.
+    pub end: Option<Box<Digest>>,
+    /// Its signature over the owner's address, `until`, `top` and `end` ([`Claim::of`]).
     pub signature: Box<[u8; T_SIGNATURE]>,
 }
 
 impl Claim {
-    /// Bytes on the wire.
+    /// Bytes on the wire, but for the end of a chain of links, 64 more.
     pub const LEN: usize = T_KEY + 8 + 32 + T_SIGNATURE;
 
     /// The longest a word lasts: a week.
     pub const LASTS: u64 = 7 * 24 * 60 * 60;
 
     /// What a relay signs for `owner` to hold its bond on this network until `until`, its chain of checks topped by
-    /// `top`.
+    /// `top` and its chain of links ending in `end`, if it has one.
     #[must_use]
-    pub fn of(owner: &TAddr, until: u64, top: &[u8; 32]) -> Digest {
-        hash(Tag::Relay, &[NETWORK, b"owner", owner, &until.to_le_bytes(), top])
+    pub fn of(owner: &TAddr, until: u64, top: &[u8; 32], end: Option<&Digest>) -> Digest {
+        let until = until.to_le_bytes();
+        let parts: [&[u8]; 5] = [NETWORK, b"owner", owner, &until, top];
+        hash(Tag::Relay, &parts.into_iter().chain(end.map(|end| &end[..])).collect::<Vec<_>>())
     }
 
     /// The word of the relay `relay` that `owner` may hold its bond until `until`. `randomness` must be fresh.
     #[must_use]
     pub fn new(relay: &keys::Identity, owner: &TAddr, until: u64, randomness: [u8; 32]) -> Claim {
+        Claim::linked(relay, owner, until, None, randomness)
+    }
+
+    /// The same with the `end` of the relay's chain of links.
+    #[must_use]
+    pub fn linked(
+        relay: &keys::Identity,
+        owner: &TAddr,
+        until: u64,
+        end: Option<Digest>,
+        randomness: [u8; 32],
+    ) -> Claim {
         let top = *relay.step(until, keys::STEPS);
-        let signature = Box::new(relay.bond(&Claim::of(owner, until, &top), randomness));
-        Claim { key: Box::new(*relay.key()), until, top, signature }
+        let signature = Box::new(relay.bond(&Claim::of(owner, until, &top, end.as_ref()), randomness));
+        Claim { key: Box::new(*relay.key()), until, top, end: end.map(Box::new), signature }
     }
 
     /// Whether the word holds at `time`, the median of the last blocks': not past its `until`, which is no more than
@@ -658,20 +680,22 @@ impl Claim {
     /// Whether the relay named `owner`.
     #[must_use]
     pub fn holds(&self, owner: &TAddr) -> bool {
-        keys::bond_verify(&self.key, &Claim::of(owner, self.until, &self.top), &self.signature)
+        keys::bond_verify(&self.key, &Claim::of(owner, self.until, &self.top, self.end.as_deref()), &self.signature)
     }
 
     /// The claim as bytes.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        [&self.key[..], &self.until.to_le_bytes(), &self.top, &self.signature[..]].concat()
+        let end = self.end.as_ref().map_or(&[][..], |end| &end[..]);
+        [&self.key[..], &self.until.to_le_bytes(), &self.top, end, &self.signature[..]].concat()
     }
 
-    /// The claim [`Claim::encode`] wrote, from the front of `b`.
+    /// The claim [`Claim::encode`] wrote, from the front of `b`: with the end of a chain of links if it is `linked`.
     #[must_use]
-    pub fn decode(b: &mut &[u8]) -> Option<Claim> {
-        let (key, until) = (Box::new(*take(b)?), u64::from_le_bytes(*take(b)?));
-        Some(Claim { key, until, top: *take(b)?, signature: Box::new(*take(b)?) })
+    pub fn decode(b: &mut &[u8], linked: bool) -> Option<Claim> {
+        let (key, until, top) = (Box::new(*take(b)?), u64::from_le_bytes(*take(b)?), *take(b)?);
+        let end = if linked { Some(Box::new(*take(b)?)) } else { None };
+        Some(Claim { key, until, top, end, signature: Box::new(*take(b)?) })
     }
 }
 
@@ -719,10 +743,7 @@ impl Bond {
     /// The relay it registers, by name: none for a change that names no new one.
     #[must_use]
     pub fn name(&self) -> Option<[u8; 32]> {
-        match self {
-            Bond::Post { claim, .. } | Bond::Rename(_, claim) => Some(claim.name()),
-            Bond::Leave(_) | Bond::Revoke(_) => None,
-        }
+        self.claim().map(Claim::name)
     }
 
     /// The value it posts, which both returns are sealed at: nothing for a change.
@@ -746,14 +767,23 @@ impl Bond {
         [&self.body()[..], signature].concat()
     }
 
+    /// The relay's word it carries, if it names a relay.
+    #[must_use]
+    pub fn claim(&self) -> Option<&Claim> {
+        if let Bond::Post { claim, .. } | Bond::Rename(_, claim) = self { Some(claim) } else { None }
+    }
+
     /// Its bytes but for the owner's signature.
     fn body(&self) -> Vec<u8> {
         match self {
             Bond::Post { claim, key, other, returns, .. } => {
-                [&[0][..], &claim.encode(), &key[..], other, &returns[0].encode(), &returns[1].encode()].concat()
+                let kind = [if claim.end.is_some() { POST_LINKED } else { 0 }];
+                [&kind[..], &claim.encode(), &key[..], other, &returns[0].encode(), &returns[1].encode()].concat()
             }
             Bond::Leave(at) => [&[1][..], at].concat(),
-            Bond::Rename(at, claim) => [&[2][..], at, &claim.encode()].concat(),
+            Bond::Rename(at, claim) => {
+                [&[if claim.end.is_some() { RENAME_LINKED } else { 2 }][..], at, &claim.encode()].concat()
+            }
             Bond::Revoke(at) => [&[3][..], at].concat(),
         }
     }
@@ -761,13 +791,13 @@ impl Bond {
     fn decode(mut b: &[u8]) -> Option<Bond> {
         let b = &mut b;
         let bond = match take::<1>(b)?[0] {
-            0 => {
-                let (claim, key, other) = (Claim::decode(b)?, Box::new(*take(b)?), *take(b)?);
+            kind @ (0 | POST_LINKED) => {
+                let (claim, key, other) = (Claim::decode(b, kind == POST_LINKED)?, Box::new(*take(b)?), *take(b)?);
                 let returns = Box::new([Minted::decode(b)?, Minted::decode(b)?]);
                 Bond::Post { claim, key, other, returns, signature: Box::new(*take(b)?) }
             }
             1 => Bond::Leave(*take(b)?),
-            2 => Bond::Rename(*take(b)?, Claim::decode(b)?),
+            kind @ (2 | RENAME_LINKED) => Bond::Rename(*take(b)?, Claim::decode(b, kind == RENAME_LINKED)?),
             3 => Bond::Revoke(*take(b)?),
             _ => return None,
         };
@@ -1007,6 +1037,13 @@ impl Tx {
     #[must_use]
     pub fn pruned(&self) -> bool {
         self.proof.len() == 64
+    }
+
+    /// Whether all of it is here, and not the hash of its proof or those of its inputs' keys and signatures. A block's
+    /// root is the same for both, so it cannot tell.
+    #[must_use]
+    pub fn whole(&self) -> bool {
+        !self.pruned() && self.t_inputs.iter().all(|input| input.unsigned.is_none())
     }
 
     /// A transaction from wire bytes, or `None` unless every byte is used and every shape rule holds.
@@ -1445,6 +1482,30 @@ mod tests {
         let fresh = |time| claim().fresh(time);
         assert_eq!((fresh(0), fresh(100), fresh(101)), (true, true, false), "a word ends at its time");
         assert!(!Claim { until: Claim::LASTS + 1, ..claim() }.fresh(0), "and lasts a week at most");
+    }
+
+    #[test]
+    fn a_relay_s_word_may_carry_the_end_of_its_links_and_signs_it() {
+        let relay = keys::Identity::new([4; 32]);
+        let linked = |end| Claim::linked(&relay, &[5; T_ADDR], 100, end, [1; 32]);
+        assert_eq!(linked(None).encode(), claim().encode(), "without one it is the word it was");
+        let (word, owner) = (linked(Some([8; 64])), [5; T_ADDR]);
+        assert_eq!((word.holds(&owner), word.encode().len()), (true, Claim::LEN + 64));
+        assert!(!Claim { end: None, ..linked(Some([8; 64])) }.holds(&owner));
+        assert!(!Claim { end: Some(Box::new([9; 64])), ..linked(Some([8; 64])) }.holds(&owner));
+        assert!(!Claim { end: Some(Box::new([8; 64])), ..claim() }.holds(&owner));
+        let mut post = posted(tx(), 70);
+        if let Some(Bond::Post { claim, .. }) = &mut post.bond {
+            *claim = linked(Some([8; 64]));
+        }
+        let keys = keys::transparent(&[5; 32], 0);
+        post.own(&keys, [2; 32]);
+        for tx in [post, Tx { bond: Some(Bond::Rename([1; 64], word)), ..payment() }] {
+            let back = Tx::decode(&tx.encode()).unwrap();
+            let end = back.bond.as_ref().and_then(Bond::claim).unwrap().end.as_deref();
+            assert_eq!((back.id(), end), (tx.id(), Some(&[8; 64])));
+            assert_eq!(back.bond.as_ref().map(Bond::encode), tx.bond.as_ref().map(Bond::encode));
+        }
     }
 
     #[test]

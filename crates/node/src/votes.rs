@@ -1882,7 +1882,9 @@ mod tests {
             let mode = |mode| {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = std::fs::Permissions::from_mode(mode);
-                unread.iter().for_each(|file| std::fs::set_permissions(file, mode.clone()).unwrap());
+                for file in unread {
+                    std::fs::set_permissions(file, mode.clone()).unwrap();
+                }
             };
             #[cfg(unix)]
             mode(0o200);

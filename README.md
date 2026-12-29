@@ -37,14 +37,6 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
   another chain has. A relay that signs two votes against each other loses part of its bond or all of it. Votes begin at
   a height a release sets: block 4,300 on the public test network, block 60 in the 5-second build, none set in the
   standard one.
-- **Mining:** a fair start. There is no premine: block 0 pays nothing, and every coin is issued by a block. Miners earn
-  their share by work on ordinary processors, under RandomX with settings of its own. A miner has 86.2% of a block's new
-  coins up to block 419,999, 90% after it and half of the tail. Blocks are 300 seconds apart, with ASERT difficulty from
-  the first.
-- **Treasury:** 6.9% of the new coins of blocks 1 to 419,999, about four years: 724,498 NLZ in all, 3.5% of the coins
-  issued before the tail. Half of each block's share is held for a year. From block 420,000 it takes nothing.
-- **Supply:** Bitcoin's issuance schedule at 300-second blocks, 20,835,912.5 NLZ, followed by a tail of 0.3 NLZ a block.
-  The relays' pool takes 6.9% of each block's new coins up to block 419,999, then 10%, and half of the tail.
 - **Block size:** 20 MB without proofs and 40 MB of proofs, about 62 private payments of two notes. Public payments have
   up to 12 MB of the 20, about 1,611 of one coin each. Nodes relay from a fee of 0.00001 NLZ, more for larger
   transactions.
@@ -56,18 +48,36 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
   does not see the wallet's network address. A payment with a private part waits a random time at each relay. A public
   one does not. The last relay tells either kind to all its peers. A payment handed straight to a node spreads by
   Dandelion++.
-- **Relays** check each other, drawn by lot, and are paid by the checks they pass and the reports they make.
 - **Proxies:** nodes and wallets can connect through a SOCKS5 proxy such as Tor's.
 
 The full design is in [docs/spec.md](docs/spec.md).
+
+## Main network
+
+The main network starts with the coin described here. The code and [docs/spec.md](docs/spec.md) hold the schedule before
+it, and the test network has rewards of its own.
+
+- **Relays:** every relay is a validator. Staking means running a relay with coins of one's own. It votes blocks final
+  and, where others can reach it, carries payments, and it is paid in new coins. A relay answers with its own coins
+  alone: it loses part of them or all if it signs two votes against each other, and being off costs it pay and no coins.
+- **Bond:** one coin at first, about 11 after a year, 16 after two and 23 after ten.
+- **Mining:** no premine; every coin is issued by a block. Once it has risen over the first weeks, 3,000 new coins a day
+  are for miners and relays: 30% go to the miner and 70% to the relay the miner names. What no relay is named for is
+  kept for relays later. Mining runs on ordinary processors, under RandomX with settings of its own. It is planned for
+  two years, and until relays make the blocks; then the miners' part ends.
+- **First relays:** the foundation runs most of them, with bonds from the treasury that are locked for four years.
+- **Blocks:** one every 10 seconds, with payments or without.
+- **Treasury:** 6.9% of all new coins, for four years.
+- **Supply:** 21 million, the treasury's coins among them, then a tail of 31,500 coins a year.
 
 ## Status
 
 A public test network runs; its coins have no value.
 
-It runs protocol 22, with 60-second blocks, and its relays vote blocks final from block 4,300. Signed releases have the
-desktop app for Windows, the command-line programs for Windows and Linux, and the wallet for Android. Planned work is on
-the [roadmap](https://null0z.org/technology#roadmap).
+It runs protocol 22, with 60-second blocks, and its relays vote blocks final from block 4,300. Miners make its blocks,
+with rewards of its own: see [docs/spec.md](docs/spec.md). Signed releases have the desktop app for Windows, the
+command-line programs for Windows and Linux, and the wallet for Android. Planned work is on the
+[roadmap](https://null0z.org/technology#roadmap).
 
 The public test network's first nodes, each also a relay on the same port, are
 `5.180.151.214:18445=9d8623d35a3aed44bb54378f34a5e84fc16ceae79493b3d0ecbbbc8ab75769e3`,

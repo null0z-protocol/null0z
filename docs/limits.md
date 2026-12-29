@@ -86,9 +86,9 @@ soundness error is at most 2^-256, in the Johnson-bound regime (`proof::BITS`).
 
 | Claim | Status |
 |---|---|
-| Supply: Bitcoin's curve at 300-second blocks, then a tail of 0.3 | Settled |
+| Supply in the code: Bitcoin's curve at 300-second blocks, then a tail of 0.3; the main network's is in the [README](../README.md#main-network) | Runs |
 | No premine: block 0 pays nothing, and every coin is issued by a block (`money::subsidy`) | Settled |
-| Treasury: 6.9% of the subsidy for four years, 724,498 NLZ in all (`money::treasury`) | Settled |
+| Treasury in the code: 6.9% of the subsidy for four years, 724,498 NLZ in all (`money::treasury`) | Runs |
 | No elliptic curves in the protocol | Settled |
 | Private balance by default, a public one beside it | Settled |
 | Proof: 2^256 hash queries classically, about 2^129 quantum | Runs |

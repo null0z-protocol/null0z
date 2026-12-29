@@ -12,7 +12,7 @@
 //! the height that switches transparent spends to SLH-DSA.
 
 use chain::Header;
-use coinbase::bonds::{Held, Return};
+use coinbase::bonds::{self, Held, Return};
 pub use coinbase::checks::Report;
 use coinbase::registry::{Changed, Votes, Words};
 pub use coinbase::wrong::Wrong;
@@ -1050,7 +1050,7 @@ impl State {
     }
 
     /// Whether `wrongs` may go in the next block, of `time`, if each is proved ([`Wrong::proved`]): at most
-    /// `wrong::MOST`, of different relays, each no older than `money::HOLD` blocks and with something to take, or any
+    /// `wrong::MOST`, of different relays, each no older than a [`bonds::hold`] and with something to take, or any
     /// key's would fill blocks for nothing. Two of votes are of different bonds, for one that is cut answers no more, and
     /// none is taken in a block below the height relays vote from. That height is asked of the block, not of the vote:
     /// the first decision is named by a block below it, and whoever votes twice in that one is cut like any other. Two
@@ -1065,7 +1065,7 @@ impl State {
                     // Bounded from both sides by the block's time: a pair held back cannot take pay earned long after
                     // the wrong, nor a notice dated ahead stretch the window.
                     Proof::Notices([Said { time: at, .. }, _]) => {
-                        let recent = time.saturating_sub(*at) <= money::HOLD * chain::TARGET;
+                        let recent = time.saturating_sub(*at) <= bonds::hold(self.height) * chain::TARGET;
                         let new =
                             *at <= time.saturating_add(chain::FUTURE_LIMIT) && !self.wronged.contains(&(name, *at));
                         recent && new && bonds.owed(&name, self.height) > 0
@@ -3248,8 +3248,8 @@ mod tests {
         let kept = (money::VOTES_FROM..).contains(&end);
         assert_eq!(held(&state, at), Some(if kept { (money::BOND + paid, money::BOND, true) } else { (0, 0, true) }));
         // The other's term ends in the same block, and its owner did not leave: it is returned only if it holds less than
-        // the bond in force by then.
-        let short = state.bond() > money::BOND;
+        // the bond in force by then, and not where terms are short.
+        let short = state.bond() > money::BOND && end < money::SHORT_FROM;
         assert!(held(&state, open_at).is_some_and(|(.., returning)| returning == short));
         let all = if short { vec![money::BOND, money::BOND + paid] } else { vec![money::BOND + paid] };
         let first = if kept { vec![] } else { all.clone() };
@@ -3265,7 +3265,7 @@ mod tests {
         taken(&mut state, vec![tx]);
         assert_eq!(state.tree().root(), tree.root());
         assert_eq!(state.relays.returned, []);
-        let left = end + money::HOLD - state.height();
+        let left = end + bonds::hold(end) - state.height();
         grow(&mut state, left);
         taken(&mut state, vec![]);
         assert_eq!(held(&state, at), None, "gone with its second return");

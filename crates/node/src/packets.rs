@@ -7,7 +7,7 @@ use crate::mix;
 #[cfg(feature = "privacy-tests")]
 use crate::trace;
 use crate::{
-    ASK, ASKED, BACK, BACKS, CLIENTS, COVER, EPOCH, Link, Node, PACKET, PACKETS, PROOFS, SHARE, SPOILED, TICK,
+    ASK, ASKED, BACK, BACKS, CLIENTS, COVER, EPOCH, Link, Node, PACKETS, PROOFS, QUESTIONS, SHARE, SPOILED, TICK,
     WAYS_BACK, WAYS_EVERY, counts, group, lock, now, passes, random,
 };
 use mempool::Refused::{self, Clash, Fee, Full, Invalid, Stamp, Window};
@@ -97,8 +97,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 let ways: Vec<_> = lock(&self.routes).iter().map(way).take(peer::WAYS - 1).collect();
                 self.send(|to| *to == at, &Message::Paths([vec![vec![self.hop()]], ways].concat()).encode());
             }
-            Message::Packet(packet) if self.counted(at, PACKET) => _ = self.packet(at, &packet, false),
-            Message::Ask(..) if !self.counted(at, 1) => self.full(at),
+            Message::Packet(packet) if self.counted(at, 1) => _ = self.packet(at, &packet, false),
+            Message::Ask(..) if !counts(&self.questions, at, 1, QUESTIONS) => self.full(at),
             // A packet that asks for an answer: handed on with the way back kept, or answered as the path's last.
             Message::Ask(id, packet) => match self.peel(&packet, route::Kind::Ask) {
                 Some((route::Peeled::Next(name, packet), back, _)) => {
@@ -303,7 +303,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         self.ways();
     }
 
-    /// Counts `cost` questions against the address of the peer at `at`, and says whether it is within `PACKETS` for
+    /// Counts `cost` packets against the address of the peer at `at`, and says whether it is within `PACKETS` for
     /// this minute: by address, and kept when a link ends, so a peer that links again starts no new count.
     pub(crate) fn counted(&self, at: SocketAddr, cost: u32) -> bool {
         counts(&self.packets, at, cost, PACKETS)
@@ -349,7 +349,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             // A wallet's payment, the first leg's: handed on as from a peer. One seen already is dropped and the link
             // kept, as a peer's is.
             Message::Packet(packet) => {
-                if !self.counted(at, PACKET) || !self.packet(at, &packet, true) {
+                if !self.counted(at, 1) || !self.packet(at, &packet, true) {
                     // Past its address's budget, or no room: the wallet goes by another relay, rather than wait on a
                     // payment that is not on its way.
                     self.full(at);
@@ -426,7 +426,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                     return;
                 }
                 // Who handed the packet on could not read it, so it is told like any other peer, and is not blamed. One
-                // with a false proof or signature counts as `SPOILED` questions against its address, so packets that
+                // with a false proof or signature counts as `SPOILED` packets against its address, so packets that
                 // force such checks run out the minute soon. No other does: the packets of many wallets go by that
                 // address.
                 let taken = if waited {

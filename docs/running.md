@@ -227,11 +227,13 @@ draws three relays at random from the notices whose bonds it saw on the chain it
 With fewer than three it sends by its node's peers, as before. Running many relays costs many bonds.
 
 A path needs three relays; each should be on another host and in another place, since a party that sees two
-ends of a path sees who paid. A bond is at least the period's, 1 NLZ at the start, and the chain holds it for 26
-periods of 2,016 blocks (388 on the public test network, 20 on the 5-second one), then renews it for as long again until
-its owner ends it. A relay is paid at the end of each period for the checks of it that passed and the reports it
-made; its pay is added to its bond. What a relay can lose is in the spec ("How a relay is paid"): two notices signed for one
-time take its pay of the last 13 periods.
+ends of a path sees who paid. A bond is at least the period's, 1 NLZ at the start. The chain holds it for 26 periods of
+2,016 blocks (388 on the public test network, 20 on the 5-second one), and on the public test network a bond posted or
+renewed from block 5,388 on for one period, each time to a period's end. It then renews it until its owner ends it. A
+bond of one period is renewed also if the period's bond has risen above what it was posted with. A relay is paid at the
+end of each period for the checks of it that passed and the reports it made; its pay is added to its bond. What a relay
+can lose is in the spec ("How a relay is paid"): two notices signed for one time take its pay of the last 13 periods, on
+the public test network from block 5,388 of the last two.
 
 The machine: a node with a public IPv4 address and port 18445 open. The node holds about 1.6 GB and up to
 2.2 GB, so 4 GB of memory, 2 to 4 cores and 40 GB of disk; build with `-j 2` and 4 GB of swap if it has less
@@ -288,10 +290,12 @@ node does not set the clock. Its log has one of two lines, once an hour at most,
   as above. If it is right, look at the connection: blocks that reach the others late are not taken either. A block that
   leaves out payments the others have waited with is refused too, which passes by itself once this node has them.
 
-To take the coins back, `wallet relay-end my.store <node> <relay name>` has the chain not renew the bond at its term's end. It
-then comes back to the private balance by itself in two notes: the bond and the older pay at the end, and the pay of the last 13
-periods 13 periods later, since a proved wrong may take that until then. A bond that holds less than the period's at
-its end, its pay counted, is returned the same way.
+To take the coins back, `wallet relay-end my.store <node> <relay name>` has the chain not renew the bond at its term's
+end. It then comes back to the private balance by itself with its pay: where relays vote, all of it 13 periods after the
+term ends, since a proved wrong may take from it until then, and on the public test network two periods after, for a
+term that ends from block 5,388 on. Before relays vote, the bond and the older pay come at the end of the term, and the
+pay of the last 13 periods 13 periods later. A bond that is not renewed because it holds too little is returned the same
+way.
 
 Once relays are registered, a wallet told of a node on another machine reads the chain through three of them
 from its second run on (the relays it knows are kept beside the store, in `my.store.relays`): the node that

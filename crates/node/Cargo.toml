@@ -17,6 +17,8 @@ test-network = ["chain/test-network", "money/test-network"]
 public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network"]
 # Relays make the blocks from an early height, for the tests alone: no network has a height for that.
 relay-blocks = ["test-network", "money/relay-blocks"]
+# Bonds have short terms from an early height, for the tests alone.
+short-terms = ["test-network", "money/short-terms"]
 # The privacy tests' trace of packet times (`trace`), for a test network of one's own; no release or server has it.
 privacy-tests = []
 

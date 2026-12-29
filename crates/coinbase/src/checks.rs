@@ -261,6 +261,13 @@ impl Checks {
         self.tally.get(name).copied().unwrap_or_default()
     }
 
+    /// Whether any relay passed a check this period. If none did it says nothing of a relay: the checks themselves are
+    /// at fault, by a release or by a way that carries no packet.
+    #[must_use]
+    pub fn any_passed(&self) -> bool {
+        self.tally.values().any(|count| count.passed > 0)
+    }
+
     /// Takes `registered`, each relay registered as a block comes with what it counts ([`crate::Bonds::counts`]), after
     /// [`Checks::take`] of block `height`: each one's least of the period is what it counts now if that is less, and
     /// a relay not registered now counts nothing. A relay registered after the period's first block counts nothing

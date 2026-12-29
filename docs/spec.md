@@ -1584,8 +1584,18 @@ point). Provisional. What can be traced depends on where the fault was:
           the term's end, another relay's word in the first one's place, the relay registered no longer) are
           transactions that spend a coin at the owner's address, whose signature is the owner's. A bond ends on a
           period's end, and is renewed for `money::TERM` unless its owner said otherwise, its value is under the
-          bond in force, or the relay was judged in its last period and passed no check. A relay has one bond at
-          a time.
+          bond in force, or as many reports as a quarter of its last period's stretches judged the relay and none said it
+          passed, while another relay passed a check: a period in which none passed any shows the checks at fault, not a
+          relay, and fewer reports say too little. A relay has one bond at a time.
+        - *Short terms, on the public test network alone (provisional; `money::SHORT_FROM`: 5,388).* From that height a
+          term is one period (`money::SHORT_TERM`) in place of 26, and two periods (`money::SHORT_HOLD`) stand wherever
+          `money::HOLD` does below. A block is judged by its own height, never by that of a vote it shows. A bond keeps
+          the end it has: one posted before is renewed there for the shorter term, and one returned before gets its
+          second return when it was to. As the bond in force may rise from one period to the next, a renewal then asks
+          for no more than the bond was posted or last renewed with. Two periods are less than a relay's word is good for
+          there (`money::HELD`), so short terms may stand only while the network's votes are on trial. A vote's age counts
+          from the final block it was given after: if nothing becomes final for longer than the two periods, two votes
+          given in that decision can no longer be shown.
         - *One bond (protocol 11, the owner's decision, 2026-12-12).* The bond is the only money a relay puts
           up, and its hub works from it. The bond's address (`coinbase::home`: its owner's, from the end of
           its term) holds it, and every coin that comes to that address is the bond's: the relay's pay held
@@ -1771,8 +1781,8 @@ point). Provisional. What can be traced depends on where the fault was:
     - **A node opens at most 60 packets a minute for one peer** (provisional) and drops the rest: a packet
       costs its sender nothing that a node on the way can see, so until packets are paid for this is all
       that bounds the work a peer can ask of a node. It also slows an honest busy relay; payment is the cure.
-      A question about the chain counts as a tenth of a packet: a wallet reading a long part asks about once a second,
-      and between two relays go the questions of every wallet whose path holds both.
+      Questions about the chain are counted apart, 600 a minute (provisional): between two relays go the questions of
+      every wallet whose path holds both, and a few that read the whole chain would else leave payments no room.
       A wallet past the count is told so, for a question too, and goes by another relay. A payment in a packet that
       shows no stamp is let go before any check, and one whose proof or signature is false counts as ten packets of the
       peer it came by.

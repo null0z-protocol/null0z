@@ -1,19 +1,19 @@
 //! The relays' bonds as the chain holds them (spec: "How a relay is paid"): no coin anyone can spend, but an entry
 //! from its posting to its return. A node, a wallet and the explorer keep them by these same rules.
 //!
-//! An entry's end falls on a period's end. There it is renewed for `money::TERM`, or returned in two notes whose
-//! seals its posting carried: what it holds less the pay a wrong may still take, then the rest `money::HOLD` later.
+//! An entry's end falls on a period's end. There it is renewed for a [`term`], or returned in two notes whose seals its
+//! posting carried: what it holds less the pay a wrong may still take, then the rest a [`hold`] later.
 //! Only its pay joins it meanwhile. A block's order: its postings and changes, its wrongs, the period's pay, the ends.
 //!
 //! A relay that voted twice loses part of its bond: a hundredth, or three times the part of all the bonds that did so
-//! within `money::HOLD` blocks if that is more, so that a third of them together lose everything. An entry answers for
+//! within a [`hold`] if that is more, so that a third of them together lose everything. An entry answers for
 //! the votes of each name it had, and for as long, whatever it is called now.
 //!
 //! Once relays make the blocks a height is a step of time: it may have many blocks, what falls due in it comes before
 //! them, and the relays that vote are those of a list some places old ([`Bonds::steps`]). A name a bond gives up is
 //! still its own then until no such list has it.
 
-use crate::checks::{Checks, Name};
+use crate::checks::{Checks, Name, STRETCHES};
 use crate::wrong::{Proof, Wrong};
 use hash::Digest;
 use keys::TAddr;
@@ -23,7 +23,7 @@ use tx::{Bond, Entry, Tx, take};
 /// What a return needs to be minted at any value: its `rho` and both commitments' `inner`.
 type Sealed = [Digest; 3];
 
-/// The most names an entry keeps that it had: a rename beyond it waits until one is `money::HOLD` blocks old.
+/// The most names an entry keeps that it had: a rename beyond it waits until one is a [`hold`] old.
 const NAMES: usize = 8;
 
 /// The end of a name's time while a list of voters still has it.
@@ -32,6 +32,27 @@ const LISTED: u64 = u64::MAX;
 /// The block that names the first decision: whoever is registered after it may vote. The tests begin far on, so that
 /// both rules of an end are met in them.
 const FIRST: u64 = if cfg!(test) { 1 << 40 } else { money::VOTES_FROM.saturating_sub(money::BACK) };
+
+/// The fewest reports in a period by which a relay that passed none loses its place: one a stretch is to be expected,
+/// so a quarter of a period's (provisional).
+const JUDGED: u64 = STRETCHES.div_ceil(4);
+
+/// The height from which bonds have short terms (`money::SHORT_FROM`). The tests have one past those of the rules
+/// before it.
+const SHORT: u64 = if cfg!(test) { 1 << 41 } else { money::SHORT_FROM };
+
+/// A bond's term if it is posted or renewed in block `height`.
+#[must_use]
+pub fn term(height: u64) -> u64 {
+    if height < SHORT { money::TERM } else { money::SHORT_TERM }
+}
+
+/// How many blocks a wrong is punished for in block `height`, however old it is, and how long after a return in it the
+/// second one comes.
+#[must_use]
+pub fn hold(height: u64) -> u64 {
+    if height < SHORT { money::HOLD } else { money::SHORT_HOLD }
+}
 
 /// What a bond lost for a wrong vote.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,7 +116,7 @@ impl Held {
 
     /// Its pay that a wrong of the relay `name` proved in block `height` takes.
     fn owed(&self, name: &Name, height: u64) -> u64 {
-        let pays = self.pays.iter().filter(|(at, of, _)| of == name && at.saturating_add(money::HOLD) > height);
+        let pays = self.pays.iter().filter(|(at, of, _)| of == name && at.saturating_add(hold(height)) > height);
         pays.map(|(.., amount)| amount).sum()
     }
 
@@ -139,14 +160,19 @@ impl Held {
     fn free(&self, height: u64) -> u64 {
         let named = self.names.iter().map(|(.., to)| to.saturating_sub(1)).max();
         let last = named.max(self.cut.map(|cut| cut.at)).unwrap_or(height);
-        if last == LISTED - 1 { height + 1 } else { last.saturating_add(money::HOLD + 1) }
+        if last == LISTED - 1 {
+            return height + 1;
+        }
+        // By the longer time, or by the shorter once that is in force.
+        let by = |from: u64, hold: u64| from.max(last.saturating_add(hold + 1));
+        by(0, money::HOLD).min(by(SHORT, money::SHORT_HOLD))
     }
 
     /// Takes `amount` or all it holds in block `height`, of its pay still held first. Returns what it took.
     fn lose(&mut self, amount: u64, height: u64) -> u64 {
         let taken = amount.min(self.value);
         self.value -= taken;
-        self.pays.retain(|(came, ..)| came.saturating_add(money::HOLD) > height);
+        self.pays.retain(|(came, ..)| came.saturating_add(hold(height)) > height);
         let mut left = taken;
         for (.., pay) in &mut self.pays {
             let part = left.min(*pay);
@@ -160,7 +186,7 @@ impl Held {
 /// Whether a wrong vote given when the last final block was at height `at` may still be shown in a block at `height`:
 /// the one rule of how long a bond answers for one, for what takes it and for what gives the bond back.
 fn may(at: u64, height: u64) -> bool {
-    at.saturating_add(money::HOLD) >= height
+    at.saturating_add(hold(height)) >= height
 }
 
 /// Every bond the chain holds.
@@ -343,7 +369,7 @@ impl Bonds {
     }
 
     /// The entry that answers, in block `height`, for a vote of the relay `name` given when the last final block was at
-    /// height `after`: the one that had the name then, if that is no more than `money::HOLD` blocks ago and it still
+    /// height `after`: the one that had the name then, if that is no more than a [`hold`] ago and it still
     /// holds something.
     #[must_use]
     pub fn answers(&self, name: &Name, after: u64, height: u64) -> Option<Entry> {
@@ -394,7 +420,7 @@ impl Bonds {
 
     /// Cuts the entry `at` in block `height` for a wrong vote given `after` a final block, and takes its name. It
     /// answers for its names no more, but none that a list of voters has or had in this step is another's yet. With it
-    /// every entry cut for a vote of the last `money::HOLD` blocks is cut again by as much as the part of them all
+    /// every entry cut for a vote within a [`hold`] is cut again by as much as the part of them all
     /// grew, so that the order their proofs come in changes nothing. That part is of the bonds registered at the first
     /// of those votes: one posted since would only make it smaller.
     fn cut(&mut self, at: Entry, after: u64, height: u64, step: &mut Step) {
@@ -429,7 +455,7 @@ impl Bonds {
     pub fn settle(&mut self, height: u64, pay: &[(Entry, Name, u64)], (bond, checks): (u64, &Checks), step: &mut Step) {
         for (at, name, amount) in pay {
             self.change(*at, step, |held, _| {
-                held.pays.retain(|(came, ..)| came.saturating_add(money::HOLD) > height);
+                held.pays.retain(|(came, ..)| came.saturating_add(hold(height)) > height);
                 held.pays.push((height, *name, *amount));
                 held.value = held.value.saturating_add(*amount);
             });
@@ -458,7 +484,7 @@ impl Bonds {
                 let held = Held {
                     name: claim.name(),
                     owner,
-                    end: height.saturating_add(money::TERM).div_ceil(money::WEEK).saturating_mul(money::WEEK),
+                    end: height.saturating_add(term(height)).div_ceil(money::WEEK).saturating_mul(money::WEEK),
                     posted,
                     value: posted,
                     since: height,
@@ -495,15 +521,18 @@ impl Bonds {
         }
     }
 
-    /// The end of the entry `at`, which falls at `height`: renewed, or its next return minted. A relay judged in its
-    /// last period with no check passed is not renewed; one no report judged is.
+    /// The end of the entry `at`, which falls at `height`: renewed, or its next return minted. A relay that `JUDGED`
+    /// reports of its last period or more judged, with no check passed, is not renewed; one that fewer judged is, and
+    /// so is every one after a period in which no relay passed any. Where terms are short a renewal asks for no more
+    /// than the bond was posted or last renewed with: the bond in force may rise from one period to the next.
     fn ended(&mut self, at: Entry, height: u64, bond: u64, checks: &Checks, step: &mut Step) {
         let (mut minted, steps) = (None, self.steps);
         self.change(at, step, |held, _| {
             let count = checks.tally(&held.name);
-            let dead = count.judged > 0 && count.passed == 0;
-            if !held.returning && !held.leaving && !held.revoked && !dead && held.value >= bond {
-                (held.posted, held.end) = (held.value, held.end.saturating_add(money::TERM));
+            let dead = count.judged >= JUDGED && count.passed == 0 && checks.any_passed();
+            let least = if height < SHORT { bond } else { bond.min(held.posted) };
+            if !held.returning && !held.leaving && !held.revoked && !dead && held.value >= least {
+                (held.posted, held.end) = (held.value, held.end.saturating_add(term(height)));
                 return;
             }
             // Its relay may have voted for a while after its first return, by an older list: the second waits as long.
@@ -512,7 +541,7 @@ impl Bonds {
                 return;
             }
             let index = usize::from(held.returning);
-            held.pays.retain(|(came, ..)| came.saturating_add(money::HOLD) > height);
+            held.pays.retain(|(came, ..)| came.saturating_add(hold(height)) > height);
             held.unnamed(height, steps);
             let pay = held.pays.iter().map(|(.., amount)| amount).sum();
             let kept = if held.answers(height, steps) { held.value } else { pay };
@@ -524,7 +553,7 @@ impl Bonds {
                 (note::commitment(value, none, &rho, &inner), note::commitment2(value, none, &rho, &inner2));
             let pool = money::pool_at(height + 1);
             minted = Some(Return { entry: at, index: u8::from(held.returning), pool, value, cm, cm2 });
-            (held.value, held.end) = (held.value - value, height.saturating_add(money::HOLD));
+            (held.value, held.end) = (held.value - value, height.saturating_add(hold(height)));
             held.returning = true;
         });
         if minted.as_ref().is_some_and(|ret| ret.index == 1) {
@@ -643,7 +672,7 @@ pub fn read(b: &mut &[u8]) -> Option<(Entry, Held)> {
 mod tests {
     use super::*;
     use crate::checks::tests::{chains, report};
-    use money::{HOLD, TERM, WEEK};
+    use money::{HOLD, SHORT_HOLD, TERM, WEEK};
     use note::Note;
     use std::sync::LazyLock;
     use tx::{Claim, Minted};
@@ -1239,22 +1268,107 @@ mod tests {
         assert!(!admits(&bonds, &rename(3, 200), BOND, owner) && admits(&bonds, &rename(3, 300), BOND, owner));
     }
 
+    /// How many reports judged the relay, of so many stretches, whether it passed, and whether the other one did.
     #[test]
-    fn a_relay_judged_with_no_check_passed_is_returned_and_one_not_judged_is_renewed() {
-        for (passed, reported, returned) in [(false, true, true), (true, true, false), (false, false, false)] {
+    fn a_relay_judged_with_no_check_passed_is_returned_if_another_passed_one() {
+        let (few, enough) = (JUDGED - 1, JUDGED);
+        for (reports, own, other, returned) in [
+            (enough, false, true, true),
+            (few, false, true, false),
+            (enough, false, false, false),
+            (enough, true, false, false),
+            (0, false, true, false),
+        ] {
             let (mut bonds, posting) = (Bonds::default(), post(1, 7, BOND));
             step(&mut bonds, 1, &[posting], &[], &[]);
             let end = bonds.registered()[0].1.end;
             let (relay, by) = (keys::Identity::new([7; 32]), keys::Identity::new([2; 32]));
-            let (name, mut checks) = (name(7), Checks::default());
-            checks.turn(money::STRETCH, &[0; 64], &chains(&[&relay, &by]));
-            let made = report(&checks, &by, 1, passed);
-            checks.turn(2 * money::STRETCH, &[0; 64], &[]);
-            assert!(!reported || checks.count(2 * money::STRETCH, &made));
-            checks.turn(3 * money::STRETCH, &[0; 64], &[]);
-            assert_eq!(checks.tally(&name).judged, u64::from(reported));
+            let (mut checks, field) = (Checks::default(), chains(&[&relay, &by]));
+            for stretch in 1..=JUDGED {
+                checks.turn(stretch * money::STRETCH, &[0; 64], &field);
+                let of_relay = (stretch <= reports).then(|| report(&checks, &by, stretch, own));
+                let made = [of_relay, Some(report(&checks, &relay, stretch, other))];
+                checks.turn((stretch + 1) * money::STRETCH, &[0; 64], &field);
+                assert!(made.iter().flatten().all(|made| checks.count((stretch + 1) * money::STRETCH, made)));
+            }
+            checks.turn((JUDGED + 2) * money::STRETCH, &[0; 64], &field);
+            assert_eq!(checks.tally(&name(7)).judged, reports);
             let ended = judged(&mut bonds, end, &[], &[], &[], &checks);
-            assert_eq!(!ended.minted.is_empty(), returned, "passed {passed}, reported {reported}");
+            assert_eq!(!ended.minted.is_empty(), returned, "{reports} reports, own {own}, the other's {other}");
+        }
+    }
+
+    #[test]
+    fn once_terms_are_short_a_bond_is_renewed_each_period_for_what_it_was_posted_for() {
+        let posted = |height, value| {
+            let (mut bonds, posting) = (Bonds::default(), post(1, 7, value));
+            step(&mut bonds, height, std::slice::from_ref(&posting), &[], &[]);
+            let end = bonds.get(&posting.id()).unwrap().end;
+            (bonds, posting.id(), end)
+        };
+        // Under the bond in force (`BOND`) at its end: returned as long as terms are long, and renewed after.
+        let (mut bonds, _, end) = posted(1, BOND - 1);
+        assert_eq!(step(&mut bonds, end, &[], &[], &[]).minted.len(), 1);
+        for (height, term) in [(SHORT - 1, TERM), (SHORT, WEEK)] {
+            let (mut bonds, at, end) = posted(height, BOND - 1);
+            assert!(end.is_multiple_of(WEEK) && (height + term..height + term + WEEK).contains(&end));
+            for end in [end, end + WEEK] {
+                assert_eq!(step(&mut bonds, end, &[], &[], &[]).minted.len(), 0);
+                let held = bonds.get(&at).unwrap();
+                assert_eq!((held.end, held.since, held.live()), (end + WEEK, height, true));
+            }
+            // It holds less than it was posted for.
+            let mut held = bonds.get(&at).unwrap().clone();
+            held.value -= 1;
+            bonds.put(at, Some(held));
+            step(&mut bonds, end + 2 * WEEK, &[], &[], &[]);
+            assert!(bonds.get(&at).unwrap().returning);
+        }
+    }
+
+    #[test]
+    fn once_terms_are_short_a_vote_and_a_period_s_pay_are_answered_for_two_periods() {
+        let (mut bonds, posting) = (Bonds::default(), post(1, 7, BOND));
+        let at = posting.id();
+        step(&mut bonds, SHORT + 1, &[posting], &[], &[]);
+        let end = bonds.get(&at).unwrap().end;
+        step(&mut bonds, SHORT + 2, &[change(3, Bond::Leave(at))], &[], &[]);
+        assert!(step(&mut bonds, end, &[], &[], &[(at, name(7), 40)]).minted.is_empty(), "it voted");
+        assert_eq!((bonds.owed(&name(7), end + SHORT_HOLD - 1), bonds.owed(&name(7), end + SHORT_HOLD)), (40, 0));
+        let answers = |height| bonds.answers(&name(7), end - 1, height);
+        assert_eq!((answers(end - 1 + SHORT_HOLD), answers(end + SHORT_HOLD)), (Some(at), None));
+        let last = step(&mut bonds, end + SHORT_HOLD, &[], &[], &[]).minted;
+        assert_eq!((last.len(), last[0].value, last[0].index, bonds.total()), (1, BOND + 40, 1, 0));
+    }
+
+    /// The block decides, not the vote in it: every node takes the same.
+    #[test]
+    fn at_the_height_terms_are_short_from_a_block_judges_by_its_own_and_a_bond_returned_keeps_its_end() {
+        let mut bonds = Bonds::default();
+        let at = stands(&mut bonds, 0, BOND, 1);
+        let one = bonds.get(&at).unwrap().clone();
+        let answers = |bonds: &Bonds, after, height| bonds.answers(&keys::node_name(&key(0)), after, height);
+        assert_eq!(answers(&bonds, SHORT - 1 - HOLD, SHORT - 1), Some(at), "the last block of the long time");
+        assert_eq!(
+            (answers(&bonds, SHORT - HOLD, SHORT), answers(&bonds, SHORT - SHORT_HOLD, SHORT)),
+            (None, Some(at))
+        );
+        let mut held = one.clone();
+        (held.end, held.leaving) = (SHORT - 1, true);
+        bonds.put(at, Some(held));
+        step(&mut bonds, SHORT - 1, &[], &[], &[]);
+        assert_eq!(bonds.get(&at).unwrap().end, SHORT - 1 + HOLD);
+        assert!(answers(&bonds, SHORT - 2, SHORT - 2 + SHORT_HOLD).is_some());
+        assert!(answers(&bonds, SHORT - 2, SHORT - 1 + SHORT_HOLD).is_none());
+        assert_eq!(step(&mut bonds, SHORT - 1 + HOLD, &[], &[], &[]).minted[0].value, BOND);
+        // The step from which no vote may be shown any more is the first one, on either side.
+        for last in
+            [1, SHORT - HOLD - 5, SHORT - HOLD, SHORT - SHORT_HOLD - 5, SHORT - SHORT_HOLD, SHORT - 1, SHORT + 9]
+        {
+            let mut held = one.clone();
+            held.names = vec![(held.name, 1, last + 1)];
+            let free = held.free(last);
+            assert!(may(last, free - 1) && !may(last, free), "{last}: {free}");
         }
     }
 }

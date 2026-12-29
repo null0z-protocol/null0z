@@ -1,6 +1,7 @@
 //! Relays' bonds through their whole life, a node's chain and two wallets side by side block by block (spec: "How a
 //! relay is paid"): posted, changed, paid, wronged, cut, renewed and returned, with blocks undone where a return is
-//! minted. Only on the test network, whose term is 520 blocks: 52,416 elsewhere.
+//! minted. Only on the test network, whose term is 520 blocks: 52,416 elsewhere. With the feature `short-terms` the run
+//! goes past the height from which a term is 20 blocks.
 #![cfg(feature = "test-network")]
 
 use coinbase::checks::Report;

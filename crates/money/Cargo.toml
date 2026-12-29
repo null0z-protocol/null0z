@@ -17,3 +17,5 @@ test-network = []
 public-test-network = []
 # The test network with relays making its blocks from a height on (`RELAYS_FROM`): for the tests of those rules alone.
 relay-blocks = ["test-network"]
+# The test network with short terms of the relays' bonds from a height on (`SHORT_FROM`): for the tests of them alone.
+short-terms = ["test-network"]

@@ -95,10 +95,8 @@ const LONG_HOLD: Duration = Duration::from_secs(1);
 /// The fewest seconds between two tellings of this node's ways. Never 0: two threads would tell them at
 /// once, and the older list could come last and stay.
 const WAYS_EVERY: u64 = if cfg!(test) { 1 } else { 10 };
-/// How many questions a packet that asks for no answer, a payment's, counts as (`PACKETS`), and how many one from which
-/// a transaction with a false proof or signature came.
-const PACKET: u32 = 10;
-const SPOILED: u32 = 10 * PACKET;
+/// How many packets one from which a transaction with a false proof or signature came counts as (`PACKETS`).
+const SPOILED: u32 = 10;
 /// Seconds a transaction refused after its proof was checked is not checked again.
 const REFUSED: u64 = 600;
 /// The most handshakes at once with peers that came.
@@ -166,11 +164,13 @@ const STEMMED: usize = 1_024;
 /// so that those it chose, whom an attacker cannot be at will, are still heard when the others spend theirs.
 /// Provisional.
 const PROOFS: u32 = 180;
-/// The most questions a node opens for one peer in a minute, another packet as `PACKET` of them; the rest are dropped.
-/// Provisional: a packet costs its sender nothing a node on its way can see, so this is all that bounds the work a peer
-/// can ask for. A wallet reading a long part of the chain asks about once a second, and between two relays go the
-/// questions of every wallet whose path holds both.
-const PACKETS: u32 = 600;
+/// The most packets that ask for no answer, payments' above all, a node opens for one peer in a minute; the rest are
+/// dropped. Provisional: a packet costs its sender nothing a node on its way can see, so this is all that bounds the
+/// work a peer can ask for.
+const PACKETS: u32 = 60;
+/// The most questions a node opens for one peer in a minute, counted apart: between two relays go the questions of every
+/// wallet whose path holds both, and a few that read the whole chain would else leave payments no room. Provisional.
+const QUESTIONS: u32 = 600;
 /// The most megabytes of blocks a node reads from its disk in a minute for the questions of one peer's address, past
 /// which it says it has none: ten full blocks, more than are made in that time. What it reads for one question counts
 /// in whole megabytes, so small blocks count for nothing, however many a node that begins asks for. Provisional.
@@ -281,6 +281,8 @@ pub struct Node<W, P> {
     routes: Mutex<Vec<Way>>,
     /// Each peer's packets in the minute that began at the time beside the count. Locked alone.
     packets: Mutex<Vec<(std::net::IpAddr, u64, u32)>>,
+    /// The same of its questions (`QUESTIONS`). Locked alone.
+    questions: Mutex<Vec<(std::net::IpAddr, u64, u32)>>,
     /// The same of the relays' blocks each was given of, in megabytes and questions: apart, so that packets others send
     /// by way of a relay cost it no block. Locked alone.
     given: Mutex<Vec<(std::net::IpAddr, u64, u32)>>,
@@ -476,8 +478,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// # Errors
     /// As for [`Forks::open`].
     pub fn open(dir: &Path, archive: bool, machine: Machine, work: W, proof_ok: P) -> io::Result<Self> {
-        let held = held(dir)?;
-        let (machine, identity) = (Arc::new(machine), identity(dir)?);
+        let (held, machine, identity) = (held(dir)?, Arc::new(machine), identity(dir)?);
         let mut forks = chain_in(dir, archive, &machine, &proof_ok)?;
         // The snapshots are written with the chain let go, and each node's first after a random number of blocks,
         // so relays that started together do not all write at one height.
@@ -486,7 +487,6 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if locks.unread() {
             eprintln!("the file locks cannot be read: as a relay, this node signs no payment for a day of blocks");
         }
-        let forks = Mutex::new(forks);
         // A line that names no place is passed over: the file is only a help to find peers sooner.
         let file = dir.join("peers");
         let known = std::fs::read_to_string(&file).unwrap_or_default();
@@ -497,13 +497,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let (named, notices, who, gone) = Default::default();
         let (lot, seed) = (u64::from_le_bytes(*random()?), random::<64>()?);
         let key = route::Keys::new(*seed, keys::node_name(identity.key()));
-        let onion = Mutex::new(onion::Onion::new(key, Instant::now()));
         // One onion key for packets, the one its notice names; its name is its identity's.
         Ok(Node {
             _held: held,
             identity,
             pins: Mutex::default(),
-            forks,
+            forks: Mutex::new(forks),
             machine,
             pool,
             peers,
@@ -526,9 +525,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             false_proofs: Mutex::default(),
             checked: Mutex::default(),
             seed: lot,
-            onion,
+            onion: Mutex::new(onion::Onion::new(key, Instant::now())),
             routes,
             packets,
+            questions: Mutex::default(),
             given: Mutex::default(),
             reads_of: Mutex::default(),
             answering: Mutex::default(),

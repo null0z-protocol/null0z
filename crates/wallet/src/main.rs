@@ -49,7 +49,7 @@
 //! - `wallet relay-owners <store> <node>` lists the addresses of this wallet's free to hold a relay's bond, one for each
 //!   relay; `node --word <folder> <owner address>` at the relay then prints its word that this owner may, for a file.
 //! - `wallet relay-bond <store> <node> <relay's word> <amount>` registers the relay whose word is in that file with a bond
-//!   of that much out of the private balance. The chain holds the bond for `money::TERM` blocks,
+//!   of that much out of the private balance. The chain holds the bond for a term (`coinbase::bonds::term`),
 //!   then renews it for as long again until its owner ends it, and the relay's pay is added to it. It comes back by
 //!   itself in two notes at the private address 0: the bond at the end, and the pay of its last quarter a quarter
 //!   later. The wallet that posts it is its owner, and the relay's node holds no coins.
@@ -1482,10 +1482,12 @@ fn bonded(ledger: &Ledger, waiting: &[tx::Bond], word: &str, amount: &str) -> io
     }
     let owner = free.into_iter().find(|owner| claim.holds(owner));
     let owner = owner.ok_or_else(|| Error::other("the relay named no address of wallet relay-owners"))?;
-    // A bond under the least at its end is returned in place of renewed. The least of the launch year is known ahead.
-    let end = ledger.end.height.saturating_add(money::TERM);
+    // A bond under the least at its end is returned in place of renewed, but where terms are short. The least of the
+    // launch year is known ahead.
+    let next = ledger.end.height.saturating_add(1);
+    let end = next.saturating_add(coinbase::bonds::term(next)).next_multiple_of(money::WEEK);
     let then = money::bond_paused(end);
-    if end / money::WEEK < money::LAUNCH && value < then {
+    if end < money::SHORT_FROM && end / money::WEEK < money::LAUNCH && value < then {
         say(&format!(
             "the least bond is {} now and {} when this one's term ends, at about block {end}: under that, with the \
              pay it earned, it is returned then and not renewed",

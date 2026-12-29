@@ -66,21 +66,6 @@ static CHAIN: LazyLock<Vec<Block>> = LazyLock::new(|| {
     blocks
 });
 
-/// The input that spends the first output of `tx`, `payer`'s, not signed yet.
-fn input(payer: &keys::Spend, tx: hash::Digest) -> tx::TInput {
-    tx::TInput {
-        tx,
-        index: 0,
-        key: (*payer.ml_dsa.verification_key.as_ref()).into(),
-        other: keys::t_other(payer),
-        signature: [0; keys::T_SIGNATURE].into(),
-        locked: None,
-        fallback: None,
-        multi: None,
-        unsigned: None,
-    }
-}
-
 /// The anchor's time.
 fn anchor() -> u64 {
     CHAIN[CHAIN.len() - 1].header.time
@@ -1335,9 +1320,9 @@ fn a_relay_makes_and_signs_nothing_beside_one_that_its_file_does_not_name_and_go
 /// it.
 #[test]
 fn a_relay_without_its_file_of_names_ends_the_decision_that_waited_once_the_file_is_there() {
-    let nodes = begun("silent", 2);
+    let nodes = begun("nameless", 2);
     let order = stands(&nodes[4]);
-    let (node, dir) = (&nodes[order[0]], folder("silent", order[0]));
+    let (node, dir) = (&nodes[order[0]], folder("nameless", order[0]));
     *lock(&node.ours) = Some(Ours::read(&dir));
     stands_proven(node);
     let (after, clock) = (lock(&node.votes).after(), node.clock);
@@ -1364,11 +1349,11 @@ fn a_relay_without_its_file_of_names_ends_the_decision_that_waited_once_the_file
     }
     passes_a_round(node);
     assert!(own(node).is_empty() && lock(&node.votes).after() == after);
-    let (votes, now) = (files("silent", order[0]), node.now());
+    let (votes, now) = (files("nameless", order[0]), node.now());
     drop(nodes);
 
     names(&dir, &order);
-    let node = again("silent", order[0], clock, &votes);
+    let node = again("nameless", order[0], clock, &votes);
     node.set.store(now, Relaxed);
     passes_a_round(&node);
     assert!(own(&node).contains(&(0, Said::Proposal(mined, None))), "{:?}", own(&node));

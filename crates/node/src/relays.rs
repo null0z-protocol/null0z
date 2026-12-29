@@ -87,10 +87,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if let Some(twin) = twin.filter(|twin| twin.signed() != notice.signed() && self.registered(&notice, self.now()))
         {
             let wrong = Wrong { key: notice.key.clone(), proof: Proof::Notices([twin.said(), notice.said()]) };
+            let hold = coinbase::bonds::hold(self.chain().state().height());
             let mut wrongs = lock(&self.wrongs);
             // Those too old to prove are dropped here too, or on a node that mines nothing an old one would keep a
             // name's place for good.
-            let recent = |at: u64| self.now().saturating_sub(at) <= money::HOLD * chain::TARGET;
+            let recent = |at: u64| self.now().saturating_sub(at) <= hold * chain::TARGET;
             wrongs.retain(|wrong| wrong.time().is_none_or(recent));
             if !wrongs.iter().any(|known| known.name() == name) {
                 wrongs.push(wrong);

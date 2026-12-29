@@ -11,7 +11,7 @@ What a user of Null0z has to trust, what is still classical, and what each claim
 | Release key of the main network | Not made | A build for that network refuses every release check. |
 | Treasury address (6.9% of the subsidy for four years, `money::treasury`) | A placeholder whose seed is public (`coinbase::TREASURY`) | Anyone can spend what it is paid, once it matures. The test networks' coins have no value. |
 | Node identity keys (ML-DSA-87, file `identity`) | Each node's operator | Prove that a node is the one a peer named (`release/peers` names three), and sign as the relay it is, its votes on blocks included. Whoever has one can pose as that node and, for a relay, cost it the pay still held and, by two votes against each other, part of its bond or all of it. |
-| Relay bonds (`wallet relay-bond`) | Each relay's owner, in a wallet | Register a relay on the chain. The chain holds the bond for a term of 26 periods and renews it, unless its owner ends it, it holds less than the bond then asked, or the relay passed none of the checks reported in its last period. Two votes against each other cost it at least a hundredth of the bond, and all of it if relays with a third of the bonded coins did the same. |
+| Relay bonds (`wallet relay-bond`) | Each relay's owner, in a wallet | Register a relay on the chain. The chain holds the bond for a term of 26 periods, on the public test network from block 5,388 of one period, and renews it, unless its owner ends it, it holds too little, or checks were reported for a quarter of the relay's last period or more and it passed none while another relay passed one. Too little is less than the bond then asked; with terms of one period, less than that and less than it was posted or last renewed with. Two votes against each other cost it at least a hundredth of the bond, and all of it if relays with a third of the bonded coins did the same. |
 | Spend keys, view keys, `nk` | Each wallet, from its 24 words | Everything over that wallet's coins. There is no master view key, no freeze of NLZ and no key escrow. |
 
 A token's marks are fixed when it is made: Public only, which keeps it out of the private balance, or Freezable, which
@@ -118,7 +118,7 @@ soundness error is at most 2^-256, in the Johnson-bound regime (`proof::BITS`).
   of relays with more than two thirds of the bonded coins, by its own list of them, in place of the work of the blocks
   up to the newest final one. It still reads those blocks and checks every other rule, and it does so only if its own
   last block is at most twelve of the relays' pay periods old; on the public test network, while votes are on trial,
-  twelve weeks, though a relay's bond there can be free after three and a half days.
+  twelve weeks.
 - **Keys** are held by the wallet's program. It speaks to no hardware wallet.
 - **The 24 words** are the wallet. Whoever has them has the coins, and nothing else recovers them but savings made for a
   backup wallet.

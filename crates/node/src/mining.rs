@@ -168,10 +168,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         drop(held);
         // One proved already, with nothing to take or dated ahead waits: a block with it is refused, and so would every
         // next one be.
+        let most = coinbase::bonds::hold(height);
         let mut held = lock(&self.wrongs);
         held.retain(|wrong| match &wrong.proof {
-            Proof::Notices([said, _]) => time.saturating_sub(said.time) <= money::HOLD * chain::TARGET,
-            Proof::Votes(votes) => height.saturating_sub(state.voted(votes.after.0).unwrap_or(height)) <= money::HOLD,
+            Proof::Notices([said, _]) => time.saturating_sub(said.time) <= most * chain::TARGET,
+            Proof::Votes(votes) => height.saturating_sub(state.voted(votes.after.0).unwrap_or(height)) <= most,
         });
         let mut wrongs: Vec<Wrong> = vec![];
         for wrong in held.iter() {

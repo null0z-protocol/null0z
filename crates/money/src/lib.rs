@@ -103,6 +103,31 @@ pub const TRIAL: bool = cfg!(feature = "public-test-network");
 pub const HELD: u64 = if TRIAL { 12 * 7 * 24 * 60 } else { HOLD - WEEK };
 const _: () = assert!(TRIAL || HELD + WEEK <= HOLD, "a relay's word is good for no longer than its bond is locked");
 
+/// The height from which the public test network locks a bond for `SHORT_TERM` and `SHORT_HOLD` in place of `TERM` and
+/// `HOLD` (spec: "How a relay is paid"). No other network has one. Every block is judged by its own height, never by
+/// that of a vote in it. The tests that need it have their own.
+pub const SHORT_FROM: u64 = if cfg!(feature = "short-terms") {
+    560
+} else if cfg!(feature = "public-test-network") {
+    5_388
+} else {
+    u64::MAX
+};
+
+/// A bond's term from `SHORT_FROM` on: one period.
+pub const SHORT_TERM: u64 = WEEK;
+
+/// How long a bond answers for a vote, and a relay's pay stays locked, from `SHORT_FROM` on: two periods. That is
+/// shorter than a relay's word is good for (`HELD`), so it may stand only while final blocks are being tried and no
+/// stranger's vote counts.
+pub const SHORT_HOLD: u64 = 2 * WEEK;
+const _: () = assert!(SHORT_HOLD >= BACK + WEEK, "a wrong vote can be shown after the list that has it is old");
+const _: () = assert!(
+    SHORT_FROM == u64::MAX || SHORT_FROM.saturating_sub(VOTES_FROM) >= WEEK,
+    "relays vote for a period under the long terms first"
+);
+const _: () = assert!(SHORT_FROM == u64::MAX || TRIAL || cfg!(feature = "short-terms"), "in the trial alone");
+
 /// How many blocks a relay's bond has stood when it first counts in a decision on a final block, and how far under
 /// `VOTES_FROM` the block lies that names the first: as far as a node goes back by itself (`forks::DEEPEST`). So every
 /// node has the same first decision, and who posts a bond on a chain made for one node has no vote there.

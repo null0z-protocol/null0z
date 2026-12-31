@@ -8,6 +8,7 @@ use crate::{
     MEETING, MEETING_EACH, Node, PEERS, REACHED, READS, REMEMBERED, SHARE, SILENT, TOLD, WAIT, WANT, WRITE, counts,
     group, hex, lock, now, random,
 };
+use forks::Forks;
 use hash::Digest;
 use link::{Open, Seal};
 use mempool::Refused::{Invalid, Stamp};
@@ -183,7 +184,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// the chain's lock, for a hash under another key than the last takes a machine first, a second or more. And for a
     /// batch worth a line in the log, its count and when its checking began. A peer whose headers are without work is
     /// refused here: measured, those before the first that falls short would be hashed under the lock.
-    fn measuring(
+    pub(crate) fn measuring(
         &self,
         at: SocketAddr,
         peer: &Peer,
@@ -195,13 +196,17 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             _ => return Ok(None),
         };
         let asked = peer.work_asked(message, &self.chain(), self.now());
-        let told = count >= TOLD;
+        // Few cost their maker too little to count as a chain that comes.
+        let (told, long) = (count >= TOLD, asked.len() >= TOLD);
         if told {
             eprintln!("checking the work of {count} headers from {at}");
         }
         let began = std::time::Instant::now();
         if !self.hashed_before(asked) {
             return Err(self.blame(at, BROKEN));
+        }
+        if long {
+            self.moved.store(now(), Relaxed);
         }
         Ok(told.then_some((count, began)))
     }
@@ -348,6 +353,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         lock(&self.clients).retain(|(client, _)| *client != at);
         lock(&self.routes).retain(|(peer, ..)| *peer != at);
         lock(&self.brought).retain(|(peer, _)| *peer != at);
+        lock(&self.claims).retain(|(peer, _)| *peer != at);
         lock(&self.reads).retain(|(peer, ..)| *peer != at);
         lock(&self.voting).retain(|(peer, _)| *peer != at);
         self.gone(at);
@@ -520,7 +526,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         stream.set_write_timeout(Some(WRITE))?;
         peers.push((at, Line::new(seal, stream.try_clone()?, Arc::clone(&self.dropped))));
         drop(peers);
-        self.lone.store(0, Relaxed);
+        if self.lone.swap(0, Relaxed) != 0 {
+            self.moved.store(now(), Relaxed);
+        }
         self.send(|to| *to == at, &ask.encode());
         self.ways();
         let (port, book) = (self.port.load(Relaxed), lock(&self.book));
@@ -657,10 +665,13 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
 
     /// Notes the last block the peer at `at` said it has. A height a peer claims is shown as how far behind this
     /// node is only if the peer is pinned, since any peer can claim one; any peer's keeps a node whose
-    /// last block is old from mining (`synced`).
+    /// last block is old from mining (`synced`), while the peer is linked and for a time.
     pub(crate) fn told(&self, at: SocketAddr, height: u64) {
         self.heard.store(true, Relaxed);
-        self.claimed.fetch_max(height, Relaxed);
+        let mut claims = lock(&self.claims);
+        claims.retain(|(peer, _)| *peer != at);
+        claims.push((at, height));
+        drop(claims);
         if lock(&self.pins).iter().any(|(pinned, _)| *pinned == at) {
             self.best.fetch_max(height, Relaxed);
         }
@@ -671,9 +682,6 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// no stamp, a proof that does not check or a signature that is not its owner's.
     pub(crate) fn heard(&self, at: SocketAddr, peer: &mut Peer, bytes: &[u8]) -> io::Result<()> {
         let message = Message::decode(bytes).ok_or(ErrorKind::InvalidData)?;
-        if let Message::Tip(header) = &message {
-            self.told(at, header.height);
-        }
         // Its protocol is believed once the signature over the link's name is its key's.
         let link = matches!(message, Message::Am(..))
             .then(|| lock(&self.peers).iter().find(|(peer, _)| *peer == at).map(|(_, link)| Arc::clone(link)))
@@ -692,6 +700,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if node && !self.shown(at) {
             return Err(ErrorKind::ConnectionRefused.into());
         }
+        if let Message::Tip(header) = &message {
+            self.told(at, header.height);
+        }
         match message {
             Message::Am(..) | Message::Relay(..) | Message::Relays(..) | Message::GetRelays => {
                 self.relayed(at, message);
@@ -706,6 +717,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 return self.final_said(at, peer, message);
             }
             message if Message::making(bytes) => return self.made_said(at, peer, message),
+            // A relay's block is no part of the conversation about the mined chain.
+            Message::Light(block) if block.header.difficulty == 0 => return self.light(at, *block),
             Message::GetLocks => {
                 self.reads_words(at);
                 return Ok(());
@@ -738,18 +751,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 return Ok(());
             }
             Message::GetBlock(id) | Message::GetLight(id) | Message::GetBody(id) | Message::GetProofs(id, _) => {
-                let reply = self.read_for(at, peer, id, message);
-                return self.replies(at, reply);
+                return self.replies(at, self.read_for(at, peer, id, message));
             }
             _ => {}
         }
         let checking = self.measuring(at, peer, &message)?;
         self.votes_shown(peer, &message);
         let held = |tx: &Tx| lock(&self.pool).proof(tx);
+        // Old headers are read from the disk under the chain's lock: for one peer at a time, as blocks are.
+        let one = matches!(message, Message::GetHeaders(_) | Message::GetRan(_)).then(|| lock(&self.answering));
         let mut forks = self.chain_after(peer.coming(&message, held).as_ref());
         let before = (forks.state().tip(), forks.mined_tip());
         let work = |key: &[u8; 32], bytes: &[u8]| self.remembered(key, bytes);
         let reply = peer.receive(message, &mut forks, self.now(), work, |asked| self.proven(asked), held);
+        self.unreadable(&forks);
         let tip = if forks.mined_tip() == before.1 { None } else { peer::tip(&forks) };
         if forks.state().tip() != before.0 {
             self.settled(&forks);
@@ -758,7 +773,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             lock(&self.votes).moved(tip.height, before.1 == Some(tip.prev), self.now());
         }
         let late = late(&forks, self.now());
-        drop(forks);
+        drop((forks, one));
         if let Some((count, began)) = checking {
             let how = if reply.is_ok() { "checked" } else { "refused" };
             eprintln!("{how} the work of {count} headers from {at} in {} s", began.elapsed().as_secs());
@@ -799,6 +814,19 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         drop(forks);
         counts(&self.reads_of, from, drawn, READS);
         reply
+    }
+
+    /// Says once in the log that old headers of the chain cannot be read, if one just could not, and what to do: a
+    /// record that stays spoiled ends a link each time it is needed.
+    pub(crate) fn unreadable(&self, forks: &Forks) {
+        if let Some(kind) = forks.failed()
+            && !self.unread.swap(true, Relaxed)
+        {
+            eprintln!(
+                "old headers of the chain cannot be read from the disk ({kind}): start the node again, and if this \
+                 comes back, move the chain out of its folder (docs/running.md), to have it fetched again"
+            );
+        }
     }
 
     /// Sends the peer at `at` what `reply` has for it, or says why its link ends.

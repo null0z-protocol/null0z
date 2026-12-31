@@ -1,21 +1,29 @@
 //! Relays' bonds through their whole life, a node's chain and two wallets side by side block by block (spec: "How a
 //! relay is paid"): posted, changed, paid, wronged, cut, renewed and returned, with blocks undone where a return is
 //! minted. Only on the test network, whose term is 520 blocks: 52,416 elsewhere. With the feature `short-terms` the run
-//! goes past the height from which a term is 20 blocks.
+//! goes past the height from which a term is 20 blocks. A second run (`past`) goes on past the height from which relays
+//! make the blocks.
 #![cfg(feature = "test-network")]
 
+use coinbase::Registry;
+use coinbase::bonds::{Held, Return};
 use coinbase::checks::Report;
 use coinbase::wrong::{PLACE, Proof, ROUTE, Said, Votes, Wrong, voted};
 use finality::{Message, Said::First};
 use forks::Forks;
-use hash::{Tag, hash};
+use hash::{Digest, Tag, hash};
 use keys::{Address, Identity, TAddr, node_name};
 use money::{COIN, STRETCH, TERM, WEEK};
 use state::{Block, Reject, State};
 use std::collections::{BTreeMap, HashSet};
+use std::ops::Range;
 use std::path::PathBuf;
 use tx::{Bond, Claim, Entry, TOutput, Tx};
 use wallet::{Ledger, Payment, Posting, Public, Spent, Viewer};
+
+#[cfg(feature = "relay-blocks")]
+#[path = "bonds/past.rs"]
+mod past;
 
 /// The last block a bond is posted or renamed in; after it every one is left, so the run ends with none.
 const LAST: u64 = TERM + 4 * WEEK;
@@ -24,6 +32,35 @@ const SIGNS: u64 = 1_000_000;
 /// The public bytes of a posting with the coin beside it.
 const POSTED: usize = tx::POST + 8 + keys::T_ADDR;
 const WORK: [u8; 32] = [0; 32]; // meets any difficulty
+
+/// What a block is made with beside the state it is on.
+struct When {
+    /// The number its draws go by.
+    n: u64,
+    time: u64,
+    /// Until when the word of a relay with no bond is good, and whether words carry the end of a chain of links.
+    word: (u64, bool),
+    /// No bond is posted or renamed any more, and those that end after this height are left.
+    over: Option<u64>,
+}
+
+/// The block at `height` of the run whose blocks are all mined.
+fn mined(height: u64) -> When {
+    let time = chain::GENESIS_TIME + height * chain::TARGET;
+    let word = (chain::GENESIS_TIME + Claim::LASTS / 2, false);
+    When { n: height, time, word, over: (height > LAST).then_some(0) }
+}
+
+/// The word of `relay` that `owner` may hold its bond `until` then, with the end of a chain of links if it is `linked`.
+fn word(relay: &Identity, owner: &TAddr, (until, linked): (u64, bool), lot: u8) -> Claim {
+    let end = linked.then(|| *turns::link(&node_name(relay.key()), &relay.links(until), 0));
+    Claim::linked(relay, owner, until, end, [lot; 32])
+}
+
+/// The public bytes of a posting with that word.
+fn bytes(claim: &Claim) -> usize {
+    POSTED + claim.end.as_ref().map_or(0, |end| end.len())
+}
 
 /// A wallet: its seed, its view, its changes' addresses and the entries it posted.
 struct Holder {
@@ -65,11 +102,11 @@ impl Holder {
     }
 
     /// Posts a bond of `value` for `relay`, if the wallet has the coins and an address free.
-    fn post(&self, relay: &Identity, value: u64, lot: u8) -> Option<Tx> {
+    fn post(&self, relay: &Identity, value: u64, until: (u64, bool), lot: u8) -> Option<Tx> {
         let taken = |owner: &TAddr| self.ledger.relays.bonds.iter().any(|(_, bond)| bond.owner == *owner);
         let (address, owner) = (wallet::BONDS.start..).zip(&self.owners).find(|(_, owner)| !taken(owner))?;
-        let (coins, fee) = wallet::choose(self.ledger.free(), 0, value + SIGNS, POSTED, self.ledger.scale())?;
-        let claim = Claim::new(relay, owner, chain::GENESIS_TIME + Claim::LASTS / 2, [lot; 32]);
+        let claim = word(relay, owner, until, lot);
+        let (coins, fee) = wallet::choose(self.ledger.free(), 0, value + SIGNS, bytes(&claim), self.ledger.scale())?;
         let signs = vec![TOutput { value: SIGNS, t_addr: *owner }];
         Some(self.spend(&coins, signs, Some(Posting { claim, address, value }), fee, lot))
     }
@@ -79,7 +116,7 @@ impl Holder {
     fn copies(&self, posting: &Tx, whole: bool) -> Option<Tx> {
         let value = posting.bond.as_ref()?.posts();
         let Some(Bond::Post { claim, key, other, signature, .. }) = &posting.bond else { return None };
-        let (coins, fee) = wallet::choose(self.ledger.free(), 0, value, POSTED, self.ledger.scale())?;
+        let (coins, fee) = wallet::choose(self.ledger.free(), 0, value, bytes(claim), self.ledger.scale())?;
         let bond = Posting { claim: claim.clone(), address: wallet::BONDS.start, value };
         let mut copy = self.spend(&coins, vec![], Some(bond), fee, 3);
         let Some(Bond::Post { key: of, other: beside, signature: signed, .. }) = &mut copy.bond else { return None };
@@ -120,18 +157,19 @@ impl Holder {
         Some(self.spend(&coins, vec![], None, fee, lot))
     }
 
-    /// The value of the notes it holds that are bonds' returns, by the block they came in.
-    fn returned(&self, height: u64) -> Vec<u64> {
-        let returned = self.ledger.notes.iter().filter(|(coin, _)| coin.returned && coin.height == height);
+    /// The value of the notes it holds that are bonds' returns and came at a height after `from` up to `to`.
+    fn returned(&self, (from, to): (u64, u64)) -> Vec<u64> {
+        let came = |height: u64| from < height && height <= to;
+        let returned = self.ledger.notes.iter().filter(|(coin, _)| coin.returned && came(coin.height));
         let mut values: Vec<u64> = returned.map(|(coin, _)| coin.note.value).collect();
         values.sort_unstable();
         values
     }
 }
 
-/// A number under `of` drawn for `what` at `height`.
-fn lot(height: u64, what: u8, of: u64) -> u64 {
-    let lot = hash(Tag::Lot, &[b"bonds", &height.to_le_bytes(), &[what]]);
+/// A number under `of` drawn for `what` by the number `n`: a block's height where all are mined.
+fn lot(n: u64, what: u8, of: u64) -> u64 {
+    let lot = hash(Tag::Lot, &[b"bonds", &n.to_le_bytes(), &[what]]);
     u64::from_le_bytes(*lot.first_chunk().unwrap()) % of
 }
 
@@ -152,21 +190,31 @@ fn block(state: &State, to: &Address, txs: Vec<Tx>, said: (Vec<Report>, Vec<Wron
         nonce,
     };
     let coinbase = coinbase::pay(height, &[(to.clone(), money::reward(height) + fees)], [1; 32]);
-    let mut block =
-        Block { header, coinbase, reports: said.0, wrongs: said.1, txs, merge: vec![], results: vec![], link: None };
+    let mut block = Block {
+        header,
+        coinbase,
+        reports: said.0,
+        wrongs: said.1,
+        txs,
+        merge: vec![],
+        results: vec![],
+        link: None,
+        round: 0,
+    };
     block.header.txs = block.txs_root();
     block
 }
 
-/// What the relays say of each other as a stretch ends: each reports the one it was drawn to check, most passed, and
+/// What the relays say of each other in the block of draw `n` that takes the chain of `state` from the height `ran`
+/// `to` another, if the next stretch begins on the way: each reports the one it was drawn to check, most passed, and
 /// now and then one says nothing.
-fn reports(state: &State, relays: &[Identity]) -> Vec<Report> {
-    let height = state.height();
-    if !height.is_multiple_of(STRETCH) {
+fn reports(state: &State, relays: &[Identity], (ran, to): (u64, u64), n: u64) -> Vec<Report> {
+    let stretch = ran / STRETCH;
+    if to / STRETCH != stretch + 1 {
         return vec![];
     }
     let report = |(i, relay): (u8, &Identity)| {
-        let (passed, me, stretch) = (lot(height, i, 12) > 0, node_name(relay.key()), height / STRETCH - 1);
+        let (passed, me) = (lot(n, i, 12) > 0, node_name(relay.key()));
         let chain = state.checks().chain(&me)?;
         let step = *relay.step(chain.until, chain.index(stretch)?);
         let (id, field) = state.checks().stretch();
@@ -174,14 +222,13 @@ fn reports(state: &State, relays: &[Identity]) -> Vec<Report> {
         let (key, signature) = (Box::new(*relay.key()), Box::new([0; keys::T_SIGNATURE]));
         let mut report = Report { key, stretch, step, name, passed, signature };
         report.signature = Box::new(relay.report(&report.signed(), [1; 32]));
-        (lot(height, 32 + i, 15) > 0).then_some(report)
+        (lot(n, 32 + i, 15) > 0).then_some(report)
     };
     (0..).zip(relays).filter_map(report).collect()
 }
 
-/// The proof that `relay` signed two notices for the next block's time.
-fn noticed(state: &State, relay: &Identity) -> Wrong {
-    let time = chain::GENESIS_TIME + state.height() * chain::TARGET;
+/// The proof that `relay` signed two notices for this `time`.
+fn noticed(relay: &Identity, time: u64) -> Wrong {
     let said = |route: u8| {
         let (bond, place, route) = ([1; 64], [2; PLACE], Box::new([route; ROUTE]));
         let signature = relay.notice(&coinbase::wrong::signed(&bond, &place, &route, time), [5; 32]);
@@ -190,7 +237,8 @@ fn noticed(state: &State, relay: &Identity) -> Wrong {
     Wrong { key: Box::new(*relay.key()), proof: Proof::Notices([said(1), said(2)]) }
 }
 
-/// The proof that `relay` voted for two blocks in one round when the block at height `after` was the last final one.
+/// The proof that `relay` voted for two blocks in one round when the block of the number `after` was the last final
+/// one.
 fn twice(relay: &Identity, after: u64) -> Wrong {
     let after = (after, [7; 64]);
     let said = [1, 2].map(|block| {
@@ -201,57 +249,65 @@ fn twice(relay: &Identity, after: u64) -> Wrong {
 }
 
 /// What a holder does in the next block on `state`, or nothing.
-fn act(state: &State, holder: &Holder, relays: &[Identity], which: u8) -> Option<Tx> {
-    let height = state.height();
-    let (what, pick) = (lot(height, 64 + which, 24), lot(height, 96 + which, relays.len() as u64));
-    let (mark, free) = (u8::try_from(lot(height, 128 + which, 256)).unwrap(), &relays[usize::try_from(pick).unwrap()]);
+fn act(state: &State, holder: &Holder, relays: &[Identity], which: u8, when: &When) -> Option<Tx> {
+    let n = when.n;
+    let (what, pick) = (lot(n, 64 + which, 24), lot(n, 96 + which, relays.len() as u64));
+    let (mark, free) = (u8::try_from(lot(n, 128 + which, 256)).unwrap(), &relays[usize::try_from(pick).unwrap()]);
     let taken = state.bonds().registered().iter().any(|(_, bond)| bond.name == node_name(free.key()));
     let held: Vec<(Entry, TAddr)> = holder.ledger.bonds().map(|(at, bond)| (*at, bond.owner)).collect();
-    let one = held.get(usize::try_from(lot(height, 160 + which, held.len().max(1) as u64)).unwrap());
+    let one = held.get(usize::try_from(lot(n, 160 + which, held.len().max(1) as u64)).unwrap());
     let change = |change: &dyn Fn(Entry, &TAddr) -> Bond| {
         let (at, owner) = one?;
         holder.change(change(*at, owner), owner, mark)
     };
     let tx = match what {
-        _ if height > LAST => {
-            let staying = |bond: &&(Entry, TAddr)| {
-                state.bonds().get(&bond.0).is_some_and(|held| !held.leaving && !held.returning && !held.revoked)
-            };
+        _ if let Some(over) = when.over => {
+            let stays = |held: &Held| !held.leaving && !held.returning && !held.revoked && held.end > over;
+            let staying = |bond: &&(Entry, TAddr)| state.bonds().get(&bond.0).is_some_and(stays);
             let leave = held.iter().find(staying).map(|(at, owner)| holder.change(Bond::Leave(*at), owner, mark));
             leave.unwrap_or_else(|| holder.renote(mark))
         }
-        0..8 if !taken => holder.post(free, state.bond() + lot(height, 192 + which, 3 * COIN), mark),
+        0..8 if !taken => holder.post(free, state.bond() + lot(n, 192 + which, 3 * COIN), when.word, mark),
         // To a relay with no bond, or with a later word to its own relay, which gives it a new chain of checks.
         8..12 => change(&|at, owner| {
             let own =
                 state.bonds().get(&at).and_then(|held| relays.iter().find(|relay| node_name(relay.key()) == held.name));
             let (relay, until) = match own {
-                Some(relay) if taken => (relay, chain::GENESIS_TIME + height * chain::TARGET + Claim::LASTS / 2),
-                _ => (free, chain::GENESIS_TIME + Claim::LASTS / 2),
+                Some(relay) if taken => (relay, when.time + Claim::LASTS / 2),
+                _ => (free, when.word.0),
             };
-            Bond::Rename(at, Claim::new(relay, owner, until, [mark; 32]))
+            Bond::Rename(at, word(relay, owner, (until, when.word.1), mark))
         }),
         // The second wallet's bonds stand to be renewed.
-        12 if which == 0 && height.is_multiple_of(3) => change(&|at, _| Bond::Leave(at)),
-        13 if which == 0 && height.is_multiple_of(4) => change(&|at, _| Bond::Revoke(at)),
+        12 if which == 0 && n.is_multiple_of(3) => change(&|at, _| Bond::Leave(at)),
+        13 if which == 0 && n.is_multiple_of(4) => change(&|at, _| Bond::Revoke(at)),
         _ => holder.renote(mark),
     };
     tx.filter(|tx| state.admits(tx, |_| true).is_ok())
 }
 
-/// The registry both wallets keep is the node's, and no coin is made or lost between the relays' pool and the bonds:
-/// `before` is the two together before `block`.
-fn agree(state: &State, holders: &[Holder; 2], block: &Block, before: u64) {
+/// The coins a registry has: in the relays' pool, set aside for voting, in the bonds and in returns on their way.
+fn aside(relays: &Registry) -> u64 {
+    relays.pool + relays.votes.pot + relays.bonds.total() + relays.returned.iter().map(|ret| ret.value).sum::<u64>()
+}
+
+/// The registry both wallets keep is the node's, and no coin is made or lost in it: `came` is what it has after `block`
+/// but for what that posts.
+fn agree(state: &State, holders: &[Holder; 2], block: &Block, came: u64) {
     for holder in holders {
         let relays = &holder.ledger.relays;
         assert!(relays.pool == state.relay_pool() && relays.bond == state.bond());
         assert!(relays.checks == *state.checks() && relays.bonds == *state.bonds());
     }
     let posted: u64 = block.txs.iter().filter_map(|tx| Some(tx.bond.as_ref()?.posts())).sum();
-    let returned: u64 = holders[0].ledger.relays.returned.iter().map(|ret| ret.value).sum();
-    let height = block.header.height;
-    let after = state.relay_pool() + state.bonds().total() + returned;
-    assert_eq!(after, before + money::relay_share(height) + posted, "block {height}");
+    let [one, other] = holders.each_ref().map(|holder| &holder.ledger.relays);
+    assert!(one == other, "what is set aside for voting and the returns too");
+    assert_eq!(aside(one), came + posted, "block {}", block.header.height);
+}
+
+/// The notes of a wallet.
+fn notes(holder: &Holder) -> Vec<(Digest, u64, bool)> {
+    holder.ledger.notes.iter().map(|(coin, _)| (coin.nullifier, coin.note.value, coin.returned)).collect()
 }
 
 /// The run: the node's chain in `dir`, the two wallets, the relays, and how often each thing came to pass.
@@ -264,6 +320,17 @@ struct Run {
 }
 
 impl Run {
+    /// The chain that has no block but the first, in a directory of this `name`.
+    fn new(name: &str, relays: Range<u8>) -> Run {
+        let dir = std::env::temp_dir().join(format!("null0z-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let forks = Forks::open(&dir, false, state::Machine::here().into(), |_| true).unwrap();
+        let relays = relays.map(|seed| Identity::new([seed; 32])).collect();
+        let mut run = Run { dir, forks, holders: [Holder::new(1), Holder::new(2)], relays, met: BTreeMap::new() };
+        run.read(&run.forks.block(&run.forks.state().tip()).unwrap());
+        run
+    }
+
     fn met(&mut self, what: &'static str) {
         *self.met.entry(what).or_default() += 1;
     }
@@ -286,16 +353,31 @@ impl Run {
         }
     }
 
-    /// The next block on `state`, with what the wallets do in it, the relays' reports and now and then a wrong.
-    fn next(&mut self, state: &State) -> Block {
+    /// The next mined block on `state`, with what the wallets do in it, the relays' reports and now and then a wrong.
+    fn next(&mut self, state: &State, when: &When) -> Block {
         let height = state.height();
+        let said = (reports(state, &self.relays, (height - 1, height), when.n), self.wrongs(state, when));
+        let made = block(state, &self.miner(height), self.acts(state, when), said, 0);
+        self.did(state, &made);
+        made
+    }
+
+    /// What the wallets do in the next block on `state`.
+    fn acts(&self, state: &State, when: &When) -> Vec<Tx> {
         let name = |tx: &Tx| tx.bond.as_ref().and_then(Bond::name);
         let mut txs: Vec<Tx> = vec![];
         for (which, holder) in (0..).zip(&self.holders) {
-            let tx = act(state, holder, &self.relays, which);
+            let tx = act(state, holder, &self.relays, which, when);
             txs.extend(tx.filter(|tx| name(tx).is_none() || txs.iter().all(|other| name(other) != name(tx))));
         }
-        for tx in &txs {
+        txs
+    }
+
+    /// Counts what is in `made`, the next block on `state`, before the wallets read it. A posting in it is no one
+    /// else's to copy.
+    fn did(&mut self, state: &State, made: &Block) {
+        let txs = &made.txs;
+        for tx in txs {
             self.met(match &tx.bond {
                 Some(Bond::Post { .. }) => "posted",
                 Some(Bond::Leave(_)) => "left",
@@ -306,7 +388,7 @@ impl Run {
             let Some(owner) = tx.bond.as_ref().and_then(Bond::owner) else { continue };
             let thief = self.holders.iter().find(|holder| !holder.owners.contains(&owner)).unwrap();
             if let Some(copy) = thief.copies(tx, self.met["posted"].is_multiple_of(2)) {
-                assert_eq!(state.admits(&copy, |_| true), Err(Reject::Signature), "block {height}: a copied posting");
+                assert_eq!(state.admits(&copy, |_| true), Err(Reject::Signature), "a copied posting");
                 self.met("copied");
             }
         }
@@ -322,38 +404,61 @@ impl Run {
             let own: Vec<Entry> = txs.iter().filter(own).map(Tx::id).collect();
             holder.posted.extend(own);
         }
-        let pick = usize::try_from(lot(height, 224, self.relays.len() as u64)).unwrap();
-        // Now and then a wrong or two, of votes on a decision a while ago, by whichever bond had the name then.
-        let after = height.saturating_sub(1 + lot(height, 227, money::HOLD));
+        for wrong in &made.wrongs {
+            self.met(if matches!(wrong.proof, Proof::Notices(_)) { "wronged" } else { "cut" });
+        }
+    }
+
+    /// Now and then a wrong or two, of votes on a decision a while ago, by whichever bond had the name then.
+    fn wrongs(&self, state: &State, when: &When) -> Vec<Wrong> {
+        let pick = usize::try_from(lot(when.n, 224, self.relays.len() as u64)).unwrap();
+        let after = state.blocks().saturating_sub(1 + lot(when.n, 227, money::HOLD));
         let mut wrongs = vec![];
         for (which, one) in [(225, 20), (228, 60), (229, 90)] {
-            if lot(height, which, one) > 0 {
+            if lot(when.n, which, one) > 0 {
                 continue;
             }
             let relay = &self.relays[(pick + usize::from(which)) % self.relays.len()];
-            wrongs.push(if which == 225 { noticed(state, relay) } else { twice(relay, after) });
-            if state.takes(&wrongs, chain::GENESIS_TIME + height * chain::TARGET) {
-                self.met(if which == 225 { "wronged" } else { "cut" });
-            } else {
+            wrongs.push(if which == 225 { noticed(relay, when.time) } else { twice(relay, after) });
+            if !state.takes(&wrongs, when.time) {
                 wrongs.pop();
             }
         }
-        let said = (reports(state, &self.relays), wrongs);
-        block(state, &self.miner(height), txs, said, 0)
+        wrongs
+    }
+
+    /// Makes the next block of a chain all mined, which the node and both wallets take and are held against each other
+    /// by. Gives the state and the wallets' views before it, and the block.
+    fn mined(&mut self, when: &When) -> (State, [Vec<u8>; 2], Block) {
+        let state = self.forks.state().clone();
+        let made = self.next(&state, when);
+        let (height, before) = (made.header.height, state.relay_pool() + state.bonds().total());
+        let kept = self.holders.each_ref().map(|holder| holder.ledger.encode().to_vec());
+        assert!(self.add(&made), "block {height}");
+        self.read(&made);
+        let after = self.forks.state().clone();
+        agree(&after, &self.holders, &made, before + money::relay_share(height));
+        assert!(State::decode(&after.encode()).as_ref() == Some(&after), "saved and opened");
+        self.counted((&state, &after), (height - 1, height));
+        if height.is_multiple_of(100) {
+            println!("block {height}: {:?}", self.met);
+        }
+        (state, kept, made)
     }
 
     fn miner(&self, height: u64) -> Address {
         self.holders[usize::from(height.is_multiple_of(2))].address.clone()
     }
 
-    /// Counts what `made` did to the bonds `before` held.
-    fn counted(&mut self, before: &State, made: &Block) {
+    /// Counts what a block that took the chain from the height `from` `to` another did to the bonds of the state before
+    /// it.
+    fn counted(&mut self, (before, after): (&State, &State), (from, to): (u64, u64)) {
         let was = |at: &Entry| before.bonds().get(at);
-        let after = self.forks.state().bonds();
+        let after = after.bonds();
         let paid = after.iter().any(|(at, held)| was(at).is_some_and(|was| was.value < held.value));
-        let renewed = after.iter().any(|(at, held)| was(at).is_some_and(|was| held.end > was.end));
+        let renewed = after.iter().any(|(at, held)| was(at).is_some_and(|was| held.end > was.end && !held.returning));
         if paid {
-            assert!(made.header.height.is_multiple_of(WEEK), "paid at a period's end alone");
+            assert!(to / WEEK > from / WEEK, "paid at a period's end alone");
             self.met("paid");
         }
         if renewed {
@@ -375,7 +480,9 @@ impl Run {
                 holder.ledger = Ledger::decode(holder.viewer.clone(), view).unwrap();
             }
             for nonce in [1, 2] {
-                let rival = block(&other, &self.miner(height), vec![], (reports(&other, &self.relays), vec![]), nonce);
+                let at = other.height();
+                let said = (reports(&other, &self.relays, (at - 1, at), at), vec![]);
+                let rival = block(&other, &self.miner(height), vec![], said, nonce);
                 other.apply(&rival, &WORK, u64::MAX, |_| true, &state::Machine::here()).unwrap();
                 assert_eq!(self.add(&rival), nonce == 2, "the heavier chain is taken once it is the heavier");
                 self.read(&rival);
@@ -389,70 +496,61 @@ impl Run {
         self.forks = Forks::open(&self.dir, false, state::Machine::here().into(), |_| true).unwrap();
         if !undone {
             let state = self.forks.state();
-            let next = block(state, &self.miner(height), vec![], (reports(state, &self.relays), vec![]), 0);
+            let at = state.height();
+            let said = (reports(state, &self.relays, (at - 1, at), at), vec![]);
+            let next = block(state, &self.miner(height), vec![], said, 0);
             assert!(self.add(&next));
             self.read(&next);
         }
-        // Each return is its owner's note in the block after, at the value the chain gave it, and no one else's.
+        self.landed(&returned, (height, height + 1));
+    }
+
+    /// Each of the returns that entered their pools at a height after `from` up to `to` is its owner's note, at the
+    /// value the chain gave it, and no one else's.
+    fn landed(&mut self, returned: &[Return], (from, to): (u64, u64)) {
         for which in 0..2 {
             let holder = &self.holders[which];
             let own = returned.iter().filter(|ret| holder.posted.contains(&ret.entry) && ret.value > 0);
             let mut own: Vec<u64> = own.map(|ret| ret.value).collect();
             own.sort_unstable();
-            let held = holder.returned(height + 1);
-            assert_eq!(held, own, "block {height}");
+            assert_eq!(holder.returned((from, to)), own, "after the height {from}, up to {to}");
             for _ in own {
                 self.met("returned");
             }
         }
     }
+
+    /// Every bond came back, and each wallet read again from its words holds the same notes, its blocks without the
+    /// proofs, as a node serves them: `read` gives it one.
+    fn ended(&self, read: impl Fn(&Run, &mut Ledger, Block) -> bool) {
+        assert_eq!(self.forks.state().bonds().iter().count(), 0, "every bond came back");
+        for holder in &self.holders {
+            assert!(holder.ledger.returns.is_empty() && holder.ledger.bonds().next().is_none());
+            let mut again = Holder::new(holder.seed[0]);
+            for number in 0..usize::try_from(self.forks.state().blocks()).unwrap() {
+                let block = self.forks.light(&self.forks.at(number).unwrap()).unwrap();
+                assert!(read(self, &mut again.ledger, block), "block {number}");
+            }
+            assert!(notes(&again).len() > 1 && notes(&again) == notes(holder));
+        }
+        std::fs::remove_dir_all(&self.dir).unwrap();
+    }
 }
 
+// With relays' blocks from an early height its chain is longer than the mined one: `past` has that run.
+#[cfg_attr(feature = "relay-blocks", ignore = "its blocks are all mined")]
 #[test]
 fn bonds_posted_changed_paid_wronged_renewed_and_returned_keep_node_and_wallets_as_one() {
-    let dir = std::env::temp_dir().join(format!("null0z-bonds-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&dir);
-    let forks = Forks::open(&dir, false, state::Machine::here().into(), |_| true).unwrap();
-    let relays = (10..15).map(|seed| Identity::new([seed; 32])).collect();
-    let mut run = Run { dir, forks, holders: [Holder::new(1), Holder::new(2)], relays, met: BTreeMap::new() };
-    run.read(&run.forks.block(&run.forks.state().tip()).unwrap());
-
+    let mut run = Run::new("bonds", 10..15);
     while run.forks.state().height() < LAST + TERM + money::HOLD + 2 * WEEK {
-        let state = run.forks.state().clone();
-        let made = run.next(&state);
-        let before = state.relay_pool() + state.bonds().total();
-        let kept = run.holders.each_ref().map(|holder| holder.ledger.encode().to_vec());
-        assert!(run.add(&made), "block {}", made.header.height);
-        run.read(&made);
-        agree(run.forks.state(), &run.holders, &made, before);
-        assert!(State::decode(&run.forks.state().encode()).as_ref() == Some(run.forks.state()), "saved and opened");
-        run.counted(&state, &made);
-        if made.header.height.is_multiple_of(100) {
-            println!("block {}: {:?}", made.header.height, run.met);
-        }
+        let (state, kept, made) = run.mined(&mined(run.forks.state().height()));
         if !run.holders[0].ledger.relays.returned.is_empty() {
             run.returned(&state, &made, &kept);
         }
     }
-
-    assert_eq!(run.forks.state().bonds().iter().count(), 0, "every bond came back");
     let all = ["posted", "left", "renamed", "revoked", "wronged", "cut", "paid", "renewed", "undone", "returned"];
     let all = [&all[..], &["noted again", "returned and spent", "copied"]].concat();
     assert!(all.iter().all(|what| run.met.contains_key(what)), "one never came to pass: {:?}", run.met);
-    for holder in &run.holders {
-        assert!(holder.ledger.returns.is_empty() && holder.ledger.bonds().next().is_none());
-        // The chain read again from the words holds the same notes, its blocks without the proofs, as a node serves them.
-        let mut again = Holder::new(holder.seed[0]);
-        for height in 0..usize::try_from(run.forks.state().height()).unwrap() {
-            let block = run.forks.light(&run.forks.at(height).unwrap()).unwrap();
-            assert!(again.ledger.add(block, u64::MAX, |_, _| WORK));
-        }
-        let notes = |holder: &Holder| {
-            let notes = holder.ledger.notes.iter();
-            notes.map(|(coin, _)| (coin.nullifier, coin.note.value, coin.returned)).collect::<Vec<_>>()
-        };
-        assert!(notes(&again).len() > 1 && notes(&again) == notes(holder));
-    }
-    std::fs::remove_dir_all(&run.dir).unwrap();
+    run.ended(|_, ledger, block| ledger.add(block, u64::MAX, |_, _| WORK));
     println!("{:?}", run.met);
 }

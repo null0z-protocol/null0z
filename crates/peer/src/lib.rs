@@ -78,7 +78,9 @@ const NODE: usize = coinbase::wrong::PLACE;
 /// wrongs; a new chain. 16: relays sign the public payments they see (`Message::Lock`); the same chain. 17: the
 /// proof's opening hidden and random gates in its circuit; the treasury's share in two halves, the second a year on;
 /// a new chain. 18: a relay's bond is an entry of the chain's state, posted out of the shielded pool, and comes back
-/// to it as notes the chain makes (`tx::Bond`); payment channels are gone; a new chain. 19: tokens, objects and
+/// to it as notes the chain makes (`tx::Bond`); payment channels are gone; a spend of an ordinary transparent address
+/// is under ML-DSA-87 alone, its SLH-DSA key kept for a switch (`tx::BOTH_FROM`), and one of a k-of-n address under
+/// both still; a new chain. 19: tokens, objects and
 /// contracts from the first blocks, an amount of one held in a note or in the open, and programs with a store of
 /// their own (`tx::ASSETS_FROM`, `tx::FULL_FROM`); each relay draws in secret whom it checks and opens the draw in
 /// its report; 12 MB of transparent room, and a block's root over each transaction without its keys and signatures;
@@ -87,8 +89,9 @@ const NODE: usize = coinbase::wrong::PLACE;
 /// read through relays in parts; a new chain. 20: relays vote the mined blocks final from a height
 /// (`Message::Vote`, `money::VOTES_FROM`); the same chain. 21: a wallet asks for the newest final block's proof
 /// (`Message::GetNewest`); the same chain. 22: relays' votes begin, from a block that a node of an earlier one does not
-/// know of; the same chain up to it.
-pub const PROTOCOL: u32 = 22;
+/// know of; the same chain up to it. 23: relays make the blocks from a height (`money::RELAYS_FROM`), and their words
+/// may carry links for the draw from one a period before it (`money::LINKS_FROM`); the same chain up to that.
+pub const PROTOCOL: u32 = 23;
 /// The first protocol whose nodes give a wallet the newest final block's proof.
 pub const NEWEST: u32 = 21;
 /// The first protocol whose nodes read a relay's vote and a final block's proof.
@@ -852,7 +855,8 @@ fn named(b: &[u8; NODE]) -> Option<SocketAddr> {
 pub enum Stopped {
     /// It sent what was not asked for, or a header or block that breaks a rule. Drop it.
     Bad,
-    /// Its chain has more work and branches off below the blocks this pruned node has. Not the peer's fault.
+    /// Its chain has more work and branches off below the blocks this pruned node has, or it goes past the release's
+    /// block without it. Not the peer's fault.
     Deep,
     /// Its chain starts from another block 0: another network, or a node not yet updated after the test network
     /// started again. Drop it, but not its fault: every node of a home shares one address, and one late to update
@@ -879,12 +883,44 @@ pub struct Peer(Stage, u8, u64, Option<(Box<Block>, Vec<u32>)>, Option<Digest>);
 enum Stage {
     /// Nothing asked.
     Idle,
-    /// Headers asked for. Once the first have come: the block they start after, the chain checked so far and what it
-    /// goes through, and the last ID of each full batch.
-    Measuring(Option<Box<(Digest, End, Through)>>, Vec<Digest>),
+    /// Headers asked for. Once the first have come: the chain so far, and the last ID of each full batch.
+    Measuring(Option<Box<Measured>>, Vec<Digest>),
+    /// By what its headers claim the peer's chain is worth fetching, and those whose work was not checked are asked for
+    /// again: the last of the batches that wait. Then the chain is measured on from here, or fetched if it was its end.
+    Working { measured: Box<Measured>, marks: Vec<Digest>, more: bool },
     /// The peer's chain has more work. `want` are the blocks still to fetch from the batch in hand; `marks` are
     /// the ends of the batches to ask for after it, the first of which starts after `from`.
     Fetching { from: Digest, marks: VecDeque<Digest>, want: VecDeque<Digest> },
+}
+
+/// A peer's chain as far as its headers were checked.
+struct Measured {
+    /// The block they start after.
+    from: Digest,
+    /// The chain with them.
+    end: End,
+    /// What it goes through.
+    through: Through,
+    /// The batches with headers that are new here and whose work waits until the chain is worth fetching: by then what
+    /// all of them claim is more than this node's chain has. A few hundred bytes for each batch.
+    waits: Vec<Batch>,
+}
+
+/// Headers whose rules were checked and not their work: the chain before the first, and the ID of the last, which
+/// stands for all of them.
+struct Batch {
+    start: End,
+    last: Digest,
+    /// The work they claim.
+    claims: u128,
+}
+
+impl Batch {
+    /// Those of `headers` that are this batch, or `None` if it is not there: the peer's chain changed.
+    fn of<'a>(&self, headers: &'a [Header]) -> Option<&'a [Header]> {
+        let last = headers.iter().position(|h| h.id() == self.last)?;
+        headers.get(..=last).filter(|_| headers[0].prev == self.start.id)
+    }
 }
 
 /// Whether the headers of a chain measured so far have the last final block among them, and the one shown to be final
@@ -919,15 +955,17 @@ pub struct Asked {
 }
 
 impl Peer {
-    /// Whether the peer's headers are being measured: each one's work is checked as it comes.
+    /// Whether the peer's headers are being measured, or their work checked.
     #[must_use]
     pub fn measuring(&self) -> bool {
-        matches!(self.0, Stage::Measuring(..))
+        matches!(self.0, Stage::Measuring(..) | Stage::Working { .. })
     }
 
     /// The heights of the headers `message` shows, rising, those too far ahead of this node's clock and those of a
     /// lighter chain too, each with the work hash that shows it is no made-up one: none for a header this node holds.
     /// For a relay that cannot know what it signed, which must know whether a block it takes has others on it already.
+    /// None of a chain that leaves this node's more than `forks::DEEPEST` back: from the first block on, headers
+    /// without end cost next to nothing.
     ///
     /// Its clock may be behind by up to a half-life of the difficulty. Within one, a header above the chain's end costs
     /// about half a block's work or more, whatever time it bears; any time taken, a few cheap ones would reach as high
@@ -943,25 +981,31 @@ impl Peer {
         let headers = timely(headers, latest);
         let first = headers.first().map_or([0; 64], |h| h.prev);
         let end = match measured {
-            Some((_, end, _)) => Some(end.clone()).filter(|end| end.id == first),
-            None => forks.end(&first).filter(|end| !forks.deep(end)),
+            Some(measured) => Some(measured.end.clone()).filter(|end| end.id == first && near(&measured.from, forks)),
+            None => forks.end(&first).filter(|end| !forks.deep(end) && !forks.far(end)),
         };
         let keys = end.and_then(|mut end| keyed(headers, &mut end, latest)).unwrap_or_default();
         let shown = |(h, key): (&Header, [u8; 32])| {
             let asked = || Asked { key, bytes: chain::blob(h).to_vec(), difficulty: h.difficulty };
-            (h.height, forks.end(&h.id()).is_none().then(asked))
+            (h.height, forks.header(&h.id()).is_none().then(asked))
         };
         headers.iter().zip(keys).map(shown).collect()
     }
 
     /// The work hashes measuring `message` will ask for, headers of the peer's chain or its new last block, so they can
-    /// be made beforehand, outside the chain's lock and on several threads: none where measuring asks for none, so a
-    /// chain that breaks a rule, is too deep or is lighter than this node's, and a header this node holds, cost no
-    /// RandomX here either. Asks nothing of the peer and changes nothing: what it misses is hashed as the headers are
-    /// measured.
+    /// be made beforehand, outside the chain's lock and on several threads, the hardest first: none where measuring
+    /// asks for none, so a chain that breaks a rule, is too deep or is lighter than this node's as far as it was shown,
+    /// and a header this node holds, cost no RandomX here either. Asks nothing of the peer and changes nothing: what it
+    /// misses is hashed as the headers are measured.
     #[must_use]
     pub fn work_asked(&self, message: &Message, forks: &Forks, now: u64) -> Vec<Asked> {
         let (headers, measured) = match (message, &self.0) {
+            (Message::Headers(headers), Stage::Working { measured, .. }) => {
+                let Some(batch) = measured.waits.last() else { return vec![] };
+                let Some(headers) = batch.of(headers) else { return vec![] };
+                let keys = keyed(headers, &mut batch.start.clone(), now).unwrap_or_default();
+                return hashes(&unworked(headers, &keys, forks), forks);
+            }
             (Message::Headers(headers), Stage::Measuring(measured, _)) => (&headers[..], measured.as_deref()),
             (Message::Tip(header), Stage::Idle) => (std::slice::from_ref(&**header), None),
             _ => return vec![],
@@ -969,17 +1013,19 @@ impl Peer {
         let headers = timely(headers, now);
         let first = headers.first().map_or([0; 64], |h| h.prev);
         let start = match measured {
-            Some((from, end, through)) if end.id == first => Some((*from, end.clone(), *through)),
+            // Behind others that wait it waits too.
+            Some(before) if before.end.id == first && before.waits.is_empty() => {
+                Some((before.from, before.end.clone(), before.through))
+            }
             Some(_) => None,
             None => forks.end(&first).filter(|end| !forks.deep(end)).map(|end| (first, end, Through::default())),
         };
         let Some((from, mut end, through)) = start else { return vec![] };
         let Some(keys) = keyed(headers, &mut end, now) else { return vec![] };
-        if !full(headers) && !worth(&end, &from, through.and(headers, forks), forks) {
+        if !worth(&end, &from, through.and(headers, forks), forks) {
             return vec![];
         }
-        let unknown = headers.iter().zip(keys).filter(|(h, _)| forks.end(&h.id()).is_none());
-        unknown.map(|(h, key)| Asked { key, bytes: chain::blob(h).to_vec(), difficulty: h.difficulty }).collect()
+        hashes(&unworked(headers, &keys, forks), forks)
     }
 
     /// A peer that has just connected, and the question to send it.
@@ -1003,7 +1049,13 @@ impl Peer {
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
         held: impl Fn(&Tx) -> Option<Vec<u8>>,
     ) -> Result<Option<Message>, Stopped> {
-        let answer = self.answer(message, forks, now, work, proof_ok, held)?;
+        forks.anew();
+        let answer = self.answer(message, forks, now, work, proof_ok, held);
+        // A header of this node's own that could not be read makes a peer's look wrong.
+        if let (Err(Stopped::Bad | Stopped::Deep), Some(kind)) = (&answer, forks.failed()) {
+            return self.stop(Stopped::Disk(kind));
+        }
+        let answer = answer?;
         let asks = matches!(
             answer,
             Some(Message::GetHeaders(_) | Message::GetBlock(_) | Message::GetLight(_) | Message::GetProofs(..))
@@ -1085,10 +1137,14 @@ impl Peer {
                 }
                 self.measure(&[*header], forks, now, work)
             }
-            // A tip that is known, or will show when the headers are next asked for.
-            // Or what is no part of the conversation about the chain.
+            (Message::Missing(id), Stage::Fetching { want, .. }) if want.front() == Some(&id) => {
+                Ok(self.idle()) // for another peer to serve
+            }
+            // A tip that is known, or will show when the headers are next asked for. The answer to a question asked beside
+            // this conversation. Or what is no part of the conversation about the chain.
             (
                 Message::Tip(_)
+                | Message::Missing(_)
                 | Message::Quiet
                 | Message::At(..)
                 | Message::Peers(_)
@@ -1104,6 +1160,7 @@ impl Peer {
                 _,
             ) => Ok(None),
             (Message::Headers(headers), Stage::Measuring(..)) => self.measure(&headers, forks, now, work),
+            (Message::Headers(headers), Stage::Working { .. }) => self.work(&headers, forks, now, work),
             (Message::Headers(headers), Stage::Fetching { from, marks, want }) if want.is_empty() => {
                 // Up to where this batch was measured to, which may be short of all the peer sends.
                 let mark = marks.pop_front();
@@ -1122,9 +1179,6 @@ impl Peer {
             }
             (Message::Block(block), Stage::Fetching { want, .. }) if wanted(want, &block) => {
                 self.add(&block, forks, now, work, proof_ok)
-            }
-            (Message::Missing(id), Stage::Fetching { want, .. }) if want.front() == Some(&id) => {
-                Ok(self.idle()) // for another peer to serve
             }
             _ => self.stop(Stopped::Bad),
         }
@@ -1177,12 +1231,13 @@ impl Peer {
             // headers were measured to their end, so the blocks before it are kept and the fetch goes on. Stopping
             // at the first left a node on a cheap chain one block nearer the real one at each new tip.
             Err(Refused::Deep) if self.more() => Ok(Some(self.next(forks))),
-            Err(Refused::Deep) => self.stop(Stopped::Deep),
+            Err(Refused::Deep | Refused::Astray) => self.stop(Stopped::Deep),
             Err(Refused::Last) => {
                 self.4 = Some(block.header.last);
                 Ok(self.idle())
             }
             Err(Refused::Disk(kind)) => self.stop(Stopped::Disk(kind)),
+            Err(Refused::Fault) => self.stop(Stopped::Disk(ErrorKind::Other)),
             Err(_) => self.stop(Stopped::Bad),
         }
     }
@@ -1217,34 +1272,93 @@ impl Peer {
             if forks.deep(&end) {
                 return self.stop(Stopped::Deep);
             }
-            *measured = Some(Box::new((first, end, Through::default())));
+            *measured = Some(Box::new(Measured { from: first, end, through: Through::default(), waits: vec![] }));
         }
-        let Some((from, end, through)) = measured.as_deref_mut() else { return Ok(self.idle()) };
+        let Some(Measured { from, end, through, waits }) = measured.as_deref_mut() else { return Ok(self.idle()) };
         if !headers.is_empty() && first != end.id {
             return Ok(Some(self.again(forks))); // its chain changed between two batches
         }
-        // The rules first, which cost nothing; then the work, which costs a RandomX hash a header, and none for a
-        // last batch that leaves the chain lighter than this node's.
-        let more = full(headers);
+        // The rules first, which cost nothing; then the work, which costs a RandomX hash a header, and none before the
+        // chain is worth fetching by what it claims: from the first block on, headers at the lowest difficulty are free
+        // to make without end.
+        let (more, start) = (full(headers), end.clone());
         let Some(keys) = keyed(headers, end, now) else { return self.stop(Stopped::Bad) };
         *through = through.and(headers, forks);
-        if !more && !worth(end, from, *through, forks) {
+        let worth = worth(end, from, *through, forks);
+        if !worth && (!more || left(end, from, *through, forks)) {
             return Ok(self.idle());
         }
-        // A header this node holds had its work checked when it came: a peer that sent the node's own batch again
-        // and again kept the chain's lock busy with RandomX for nothing (gate, 2026-12-14).
-        let known = |h: &Header| forks.end(&h.id()).is_some();
-        if !headers.iter().zip(&keys).all(|(h, key)| known(h) || chain::worked(h, key, &mut work)) {
-            return self.stop(Stopped::Bad);
+        let unworked = unworked(headers, &keys, forks);
+        if worth && waits.is_empty() {
+            if !unworked.iter().all(|(h, key)| chain::worked(h, key, &mut work)) {
+                return self.stop(Stopped::Bad);
+            }
+        } else if !unworked.is_empty() {
+            if waits.len() as u64 >= waiting(now) {
+                return Ok(self.idle());
+            }
+            waits.push(Batch { last: end.id, claims: end.total - start.total, start });
+        }
+        // Of several batches the last is fetched as the others are: a chain that leaves this node's deep may have twice
+        // its work only with that one's blocks, and the fetch ends at the first block refused with nothing after it.
+        if more || !marks.is_empty() && !headers.is_empty() {
+            marks.push(end.id);
+        }
+        if worth && !waits.is_empty() {
+            // The one that claims the most first: a chain that claims work it has not got falls at the first hash, and
+            // the cheap headers are hashed only once the dear ones held.
+            waits.sort_by_key(|batch| batch.claims);
+            let (Some(measured), marks) = (measured.take(), std::mem::take(marks)) else { return Ok(self.idle()) };
+            self.0 = Stage::Working { measured, marks, more };
+            return Ok(Some(self.on(forks)));
         }
         if more {
-            marks.push(end.id);
             return Ok(Some(Message::GetHeaders(vec![end.id])));
         }
         // The last batch is in hand, so with no full batch before it there is nothing to ask for again.
         let want = if marks.is_empty() { headers.iter().map(Header::id).collect() } else { VecDeque::new() };
         self.0 = Stage::Fetching { from: *from, marks: std::mem::take(marks).into(), want };
         Ok(Some(self.next(forks)))
+    }
+
+    /// Checks the work of a batch of headers that waited for it.
+    fn work(
+        &mut self,
+        headers: &[Header],
+        forks: &Forks,
+        now: u64,
+        mut work: impl FnMut(&[u8; 32], &[u8]) -> [u8; 32],
+    ) -> Result<Option<Message>, Stopped> {
+        let Stage::Working { measured, .. } = &mut self.0 else { return self.stop(Stopped::Bad) };
+        let Some(batch) = measured.waits.pop() else { return self.stop(Stopped::Bad) };
+        let Some(headers) = batch.of(headers) else {
+            return Ok(Some(self.again(forks))); // its chain changed since
+        };
+        let mut start = batch.start.clone();
+        let Some(keys) = keyed(headers, &mut start, now) else { return self.stop(Stopped::Bad) };
+        if !unworked(headers, &keys, forks).iter().all(|(h, key)| chain::worked(h, key, &mut work)) {
+            return self.stop(Stopped::Bad);
+        }
+        Ok(Some(self.on(forks)))
+    }
+
+    /// Asks for the next batch whose work waits, and after the last goes on with the chain: with its next headers, or
+    /// its blocks if they were all.
+    fn on(&mut self, forks: &Forks) -> Message {
+        let Stage::Working { measured, marks, more } = &mut self.0 else { return self.again(forks) };
+        if let Some(batch) = measured.waits.last() {
+            return Message::GetHeaders(vec![batch.start.id]);
+        }
+        let marks = std::mem::take(marks);
+        if !*more {
+            self.0 = Stage::Fetching { from: measured.from, marks: marks.into(), want: VecDeque::new() };
+            return self.next(forks);
+        }
+        let end = measured.end.clone();
+        let (from, through) = (measured.from, measured.through);
+        let ask = Message::GetHeaders(vec![end.id]);
+        self.0 = Stage::Measuring(Some(Box::new(Measured { from, end, through, waits: vec![] })), marks);
+        ask
     }
 
     /// Asks for the next block this node does not have, then for the next batch of headers, then for what the
@@ -1514,7 +1628,7 @@ pub fn served(message: &Message, forks: &Forks) -> Option<Message> {
 /// What to tell every peer when the mined chain has a new last block.
 #[must_use]
 pub fn tip(forks: &Forks) -> Option<Message> {
-    forks.header(&forks.mined_tip()?).map(|header| Message::Tip(header.clone().into()))
+    forks.header(&forks.mined_tip()?).map(|header| Message::Tip(header.into()))
 }
 
 /// Whether a `Headers` answer is as long as one may be, so the chain may go on after it.
@@ -1539,13 +1653,53 @@ fn timely(headers: &[Header], now: u64) -> &[Header] {
     &headers[..early.unwrap_or(headers.len())]
 }
 
+/// Those of `headers` whose work is to be checked, each with its key of `keys`, the hardest first: all but the ones
+/// this node holds, whose work was checked when they came. A peer that sent the node's own batch again and again kept
+/// the chain's lock busy with RandomX for nothing (gate, 2026-12-14).
+fn unworked<'a>(headers: &'a [Header], keys: &[[u8; 32]], forks: &Forks) -> Vec<(&'a Header, [u8; 32])> {
+    let unknown = headers.iter().zip(keys.iter().copied()).filter(|(h, _)| forks.header(&h.id()).is_none());
+    let mut unknown: Vec<_> = unknown.collect();
+    unknown.sort_by_key(|(h, _)| std::cmp::Reverse(h.difficulty));
+    unknown
+}
+
+/// The most batches of a peer's headers whose work waits, at the time `now`: twice as many as a chain with a mined
+/// block each `chain::TARGET` has had time for, and two more. It counts mined blocks alone, which come no closer
+/// together for long: it may be more generous than the chain is long, never tighter. By the time and not by this node's
+/// own height, which is low where it was away for long.
+fn waiting(now: u64) -> u64 {
+    2 * (now.saturating_sub(chain::GENESIS_TIME) / chain::TARGET / BATCH as u64) + 2
+}
+
+/// The work hashes of these headers, to be made beforehand.
+fn hashes(unworked: &[(&Header, [u8; 32])], forks: &Forks) -> Vec<Asked> {
+    // With a header of this node's own that could not be read the keys may be wrong: who measures them says so.
+    if forks.failed().is_some() {
+        return vec![];
+    }
+    let asked =
+        |(h, key): &(&Header, [u8; 32])| Asked { key: *key, bytes: chain::blob(h).to_vec(), difficulty: h.difficulty };
+    unworked.iter().map(asked).collect()
+}
+
+/// Whether a chain that goes on from this node's block `from` leaves it at most `forks::DEEPEST` back.
+fn near(from: &Digest, forks: &Forks) -> bool {
+    !forks.end(from).is_some_and(|start| forks.far(&start))
+}
+
 /// Whether the chain that ends in `end` and goes on from the block `from` is worth fetching: heavier than this
 /// node's, and one that leaves it more than `forks::DEEPEST` back only at twice its work. One that is not `through`
 /// the last final block never is, and one through a block shown to be final is whatever its work.
-fn worth(end: &chain::End, from: &Digest, through: Through, forks: &Forks) -> bool {
-    let near = !forks.end(from).is_some_and(|start| forks.far(&start));
+fn worth(end: &End, from: &Digest, through: Through, forks: &Forks) -> bool {
+    let near = near(from, forks);
     let heavier = end.total > forks.mined_tip().and_then(|tip| forks.end(&tip)).map_or(0, |ours| ours.total);
     (through.last || forks.holds(from)) && (through.wanted && near || heavier && (near || forks.outweighs(end.total)))
+}
+
+/// Whether that chain went past the last final block without it, so that nothing more of it can make it worth fetching.
+fn left(end: &End, from: &Digest, through: Through, forks: &Forks) -> bool {
+    let last = forks.fixed().and_then(|id| forks.header(&id));
+    !through.last && !forks.holds(from) && last.is_some_and(|last| end.height > last.height)
 }
 
 #[cfg(test)]
@@ -1750,6 +1904,11 @@ mod tests {
 
     /// Mines `blocks` on `state`, `gap` seconds apart, told apart from rival blocks by `nonce`.
     fn mine_every(gap: u64, state: &mut State, blocks: usize, nonce: u64) -> Vec<Block> {
+        mine_at(|height| chain::GENESIS_TIME + height * gap, state, blocks, nonce)
+    }
+
+    /// Mines `blocks` on `state`, each at the time its height has.
+    fn mine_at(time: impl Fn(u64) -> u64, state: &mut State, blocks: usize, nonce: u64) -> Vec<Block> {
         let mined = (0..blocks).map(|_| {
             let height = state.height();
             if height == 0 {
@@ -1761,8 +1920,8 @@ mod tests {
                 version: state::VERSION,
                 height,
                 prev: state.tip(),
-                time: chain::GENESIS_TIME + height * gap,
-                difficulty: state.difficulty(chain::GENESIS_TIME + height * gap),
+                time: time(height),
+                difficulty: state.difficulty(time(height)),
                 tree: state.tree_after(&[]).unwrap(),
                 state: state.root(),
                 last: [0; 64],
@@ -1779,6 +1938,7 @@ mod tests {
                 merge: vec![],
                 results: vec![],
                 link: None,
+                round: 0,
             };
             b.header.txs = b.txs_root();
             state.apply(&b, &[0; 32], NOW, |_| true, &state::Machine::here()).unwrap();
@@ -1817,7 +1977,11 @@ mod tests {
         assert!(*b.0.state() == chain);
         assert!(!a.2.contains(&3) && !a.2.contains(&10), "the node with the chain asked for no block");
         let asked = |kind: u8| b.2.iter().map(|sent| usize::from(*sent == kind)).sum::<usize>();
-        assert_eq!((asked(3), asked(10)), (blocks.len() - 3, 2), "each block but 0 asked for once, two without proofs");
+        assert_eq!(
+            (asked(3), asked(10)),
+            (blocks.len() - 2, 1),
+            "each block but 0 asked for once, the last without proofs"
+        );
 
         let next = mine(&mut chain, 1, 0).remove(0);
         a.0.add(&next, |_, _| [0; 32], NOW, |_| true).unwrap();
@@ -1959,6 +2123,7 @@ mod tests {
         close(vec![a, b, empty]);
     }
 
+    #[cfg_attr(feature = "relay-blocks", ignore = "longer than the mined chain: a node goes back 288 blocks")]
     #[test]
     fn a_node_first_shown_a_cheap_chain_fetches_one_of_twice_the_work_to_its_end() {
         let deepest = usize::try_from(forks::DEEPEST).unwrap();
@@ -1968,6 +2133,25 @@ mod tests {
         let (mut b, b_asks) = node("real", &long);
         assert!(*a.0.state() == cheap);
         // The blocks between the cheap chain's work and twice it are refused as deep one by one; the fetch goes on.
+        talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
+        assert!(*a.0.state() == real && *b.0.state() == real);
+        close(vec![a, b]);
+    }
+
+    #[cfg_attr(feature = "relay-blocks", ignore = "longer than the mined chain: a node goes back 288 blocks")]
+    #[test]
+    fn a_chain_with_twice_the_work_only_by_its_last_few_blocks_is_fetched_to_its_end() {
+        let deepest = usize::try_from(forks::DEEPEST).unwrap();
+        let claims = |blocks: &[Block]| blocks.iter().map(|block| u128::from(block.header.difficulty)).sum::<u128>();
+        let (mut cheap, mut real) = (State::default(), State::default());
+        let short = mine(&mut cheap, deepest + 2, 0);
+        let mut long = vec![];
+        while claims(&long) < 2 * claims(&short) {
+            long.extend(mine(&mut real, 1, 1));
+        }
+        assert_ne!((long.len() - 1) % BATCH, 0, "its last block is in a batch that is not full");
+        let (mut a, a_asks) = node("shorter", &short);
+        let (mut b, b_asks) = node("twice", &long);
         talk(&mut a, &mut b, vec![(true, a_asks), (false, b_asks)]).unwrap();
         assert!(*a.0.state() == real && *b.0.state() == real);
         close(vec![a, b]);
@@ -2021,6 +2205,77 @@ mod tests {
         close(vec![a]);
     }
 
+    /// How a conversation ended, and with the batches it took.
+    type Ended = (Result<Option<Message>, Stopped>, usize);
+
+    /// Hands `blocks`' headers to a new conversation of `node` batch by batch as it asks for them, and gives how it
+    /// ended with the batches it took, and the difficulty of each hash it asked for beforehand.
+    fn shown(node: &mut Node, blocks: &[Block], now: u64, mut work: impl FnMut() -> [u8; 32]) -> (Ended, Vec<u64>) {
+        let Node(forks, peer, ..) = node;
+        *peer = Peer::new(forks).0;
+        let (mut from, mut batches, mut asked) = (1, 0, vec![]);
+        loop {
+            let batch = blocks.iter().skip(from).take(BATCH);
+            let headers = Message::Headers(batch.map(|b| b.header.clone()).collect());
+            asked.extend(peer.work_asked(&headers, forks, now).iter().map(|asked| asked.difficulty));
+            batches += 1;
+            match peer.receive(headers, forks, now, |_, _| work(), |_| true, |_| None) {
+                Ok(Some(Message::GetHeaders(ids))) => {
+                    from = blocks.iter().position(|b| b.header.id() == ids[0]).unwrap() + 1;
+                }
+                ended => return ((ended, batches), asked),
+            }
+        }
+    }
+
+    #[cfg_attr(feature = "relay-blocks", ignore = "longer than the mined chain: a node goes back 288 blocks")]
+    #[test]
+    fn cheap_headers_from_the_first_block_on_cost_no_work() {
+        let deepest = usize::try_from(forks::DEEPEST).unwrap();
+        let ours = mine(&mut State::default(), deepest + 10, 0);
+        let theirs = mine(&mut State::default(), deepest + 5 * BATCH + 1, 1);
+        assert!(theirs.len() > ours.len() && theirs.iter().all(|block| block.header.difficulty == chain::START));
+        let (mut a, _) = node("flood", &ours);
+        // Invariant: it has more work than this node's chain and not twice as much, so nothing of it is hashed.
+        let ((ended, batches), asked) = shown(&mut a, &theirs, NOW, || unreachable!("nothing is hashed"));
+        assert!(matches!(ended, Ok(None)) && asked.is_empty() && batches > deepest / BATCH);
+        // Invariant: no more batches wait than a chain has had time for: two at the very first.
+        let early = mine_every(1, &mut State::default(), 4 * BATCH + 1, 2);
+        let ((ended, batches), asked) =
+            shown(&mut a, &early, chain::GENESIS_TIME, || unreachable!("nothing is hashed"));
+        assert!(matches!(ended, Ok(None)) && asked.is_empty() && batches == 3, "{batches}");
+        // Once a block is final here that it goes past, it is asked for no further.
+        let last = ours[2 * BATCH].header.id();
+        assert_eq!(a.0.finish(&last, &[1], 0, NOW, |_| true), Ok(forks::Finished::Final(false)));
+        let ((ended, batches), asked) = shown(&mut a, &theirs, NOW, || unreachable!("nothing is hashed"));
+        assert!(matches!(ended, Ok(None)) && asked.is_empty() && batches == 2);
+        close(vec![a]);
+    }
+
+    #[cfg_attr(feature = "relay-blocks", ignore = "longer than the mined chain: a node goes back 288 blocks")]
+    #[test]
+    fn headers_that_claim_work_they_have_not_got_fall_at_the_hardest() {
+        let ours = mine(&mut State::default(), usize::try_from(forks::DEEPEST).unwrap() + 5, 0);
+        // At the schedule's pace first and then a second apart, so the last claim many times what the first do.
+        let time = |height: u64| chain::GENESIS_TIME + height.min(200) * chain::TARGET + height.saturating_sub(200);
+        let theirs = mine_at(time, &mut State::default(), 231, 1);
+        let claims = |blocks: &[Block]| blocks.iter().map(|block| u128::from(block.header.difficulty)).sum::<u128>();
+        assert!(claims(&theirs) >= 2 * claims(&ours), "worth fetching by its claims");
+        let (mut a, _) = node("claims", &ours);
+        let mut hashes = 0;
+        let ((ended, _), asked) = shown(&mut a, &theirs, NOW, || {
+            hashes += 1;
+            [0xff; 32]
+        });
+        assert!(matches!(ended, Err(Stopped::Bad)) && hashes == 1, "{hashes}");
+        assert!(asked.len() <= BATCH && asked[0] > chain::START && asked.is_sorted_by(|a, b| a >= b), "{asked:?}");
+        // With their work done all are hashed, each once, and the blocks asked for.
+        let ((ended, _), asked) = shown(&mut a, &theirs, NOW, || [0; 32]);
+        assert!(matches!(ended, Ok(Some(Message::GetBlock(_)))));
+        assert_eq!(asked.len(), theirs.len() - 1);
+        close(vec![a]);
+    }
+
     #[test]
     fn a_peer_is_stopped_for_headers_without_work_or_a_message_nobody_asked_for() {
         let mut chain = State::default();
@@ -2059,6 +2314,42 @@ mod tests {
         *peer = Peer::new(forks).0;
         let apart = Message::Headers(vec![other, blocks[1].header.clone()]);
         assert_eq!(peer.receive(apart, forks, NOW, |_, _| [0; 32], |_| true, |_| None).err(), Some(Stopped::Apart));
+        close(vec![a]);
+    }
+
+    /// The key of the next block is in the first block's ID, which only the files have by then.
+    #[cfg_attr(feature = "relay-blocks", ignore = "longer than the mined chain alone")]
+    #[test]
+    fn a_peer_is_not_stopped_for_a_header_of_this_node_s_own_that_cannot_be_read() {
+        // Faster than its schedule, so the difficulty is above 1 and work under a wrong key falls short.
+        let blocks = mine_every(chain::TARGET * 19 / 20, &mut State::default(), forks::KEEP + 8, 0);
+        let (next, held) = blocks.split_last().unwrap();
+        assert!(next.header.difficulty > 1);
+        let (mut a, _) = node("unread", held);
+        let Node(forks, peer, _, dir) = &mut a;
+        let last = held.last().unwrap().header.id();
+        assert_eq!(forks.finish(&last, &[1], 0, NOW, |_| true), Ok(forks::Finished::Final(false)));
+        forks.save().unwrap();
+        let first: [u8; 32] = *blocks[0].header.id().first_chunk().unwrap();
+        let work = |key: &[u8; 32], _: &[u8]| if *key == first { [0; 32] } else { [0xff; 32] };
+        let news = || Message::Tip(Box::new(next.header.clone()));
+        let idle = || Peer(Stage::Idle, 0, 0, None, None);
+
+        let file = dir.join("headers/active");
+        let bytes = std::fs::read(&file).unwrap();
+        std::fs::write(&file, []).unwrap();
+        *peer = idle();
+        let blamed = peer.answer(news(), forks, NOW, work, |_| true, |_| None).err();
+        assert_eq!(blamed, Some(Stopped::Bad), "what the failed read makes of an honest header");
+        *peer = idle();
+        assert!(peer.work_asked(&news(), forks, NOW).is_empty());
+        let stopped = peer.receive(news(), forks, NOW, work, |_| true, |_| None).err();
+        assert!(matches!(stopped, Some(Stopped::Disk(_))), "{stopped:?}");
+
+        std::fs::write(&file, bytes).unwrap();
+        *peer = idle();
+        let asks = peer.receive(news(), forks, NOW, work, |_| true, |_| None).unwrap().unwrap();
+        assert_eq!(asks.encode(), Message::GetLight(next.header.id()).encode());
         close(vec![a]);
     }
 

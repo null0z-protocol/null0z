@@ -5,9 +5,10 @@
 //! comes last, then the wrongs proved, then what only some states have, each part after all those before it, so that a
 //! state without one is the bytes it was before there were any.
 
+use super::anchors::Anchors;
 use super::full::{Back, Fulls};
 use super::relayed::{Relayed, Turned};
-use super::{Inside, Maturing, Passed, Place, State, Undo, Window};
+use super::{ENTRIES, Inside, Maturing, Passed, Place, State, Undo, Window};
 use calls::wire::Wire;
 use coinbase::bonds::{Held, Return, read, written};
 use coinbase::registry::{Votes, Words};
@@ -33,7 +34,7 @@ impl State {
         tree(&mut b, &self.blocks);
         b.extend(self.genesis.to_le_bytes());
         b.extend([self.anchor.0.to_le_bytes(), self.anchor.1.to_le_bytes()].concat());
-        list(&mut b, &self.anchors, roots);
+        list(&mut b, &self.anchors.list, roots);
         list(&mut b, self.spent.places(), digest);
         list(&mut b, &self.maturing, matured);
         list(&mut b, &self.history, pair);
@@ -79,7 +80,7 @@ impl State {
             blocks: read_tree(b)?,
             genesis: number(b)?,
             anchor: (number(b)?, number(b)?),
-            anchors: listed(b, read_roots)?,
+            anchors: Some(Anchors::of(within(b, ENTRIES, read_roots)?)).filter(|roots| roots.fits(ENTRIES))?,
             spent: Set::of(Tag::SetSpent, listed::<_, Vec<_>>(b, read_digest)?.into_iter().map(|nf| (nf, []))),
             maturing: listed(b, read_matured)?,
             history: listed(b, read_pair)?,
@@ -95,6 +96,7 @@ impl State {
             entries: Set::of(Tag::SetEntries, []),
             bonds: Set::of(Tag::SetBonds, []),
             relayed: None,
+            half: false,
         };
         if !b.is_empty() {
             (state.carried, state.supply) = (listed(b, read_asset)?, listed(b, read_supply)?);
@@ -214,6 +216,7 @@ impl Turned {
             b.extend(name);
             list(b, had, pair);
         });
+        list(b, &self.gone, roots);
     }
 
     fn get(b: &mut &[u8]) -> Option<Turned> {
@@ -221,14 +224,13 @@ impl Turned {
         let (told, taken, read, pot) = (number(b)?, number(b)?, number(b)?, number(b)?);
         let (taken, read) = (usize::try_from(taken).ok()?, usize::try_from(read).ok()?);
         let place = maybe(b, |b| Some((*take(b)?, maybe(b, read_pair)?.pop())))?.pop();
-        Some(Turned { passed, course, told, taken, read, pot, place })
+        Some(Turned { passed, course, told, taken, read, pot, place, gone: listed(b, read_roots)? })
     }
 }
 
 impl Passed {
     fn put(&self, b: &mut Vec<u8>) {
         list(b, &self.trees, changed);
-        list(b, &self.anchor, roots);
         list(b, self.pools.iter().copied(), number_put);
         window(b, self.window);
         b.extend([self.relay_pool, self.bond].map(u64::to_le_bytes).as_flattened());
@@ -243,7 +245,6 @@ impl Passed {
     fn get(b: &mut &[u8]) -> Option<Passed> {
         Some(Passed {
             trees: listed(b, read_changed)?,
-            anchor: maybe(b, read_roots)?.pop(),
             pools: listed(b, number)?,
             window: read_window(b)?,
             relay_pool: number(b)?,
@@ -280,6 +281,12 @@ pub(super) fn list<T>(
 
 fn listed<T, All: FromIterator<T>>(b: &mut &[u8], read: fn(&mut &[u8]) -> Option<T>) -> Option<All> {
     (0..number(b)?).map(|_| read(b)).collect()
+}
+
+/// A list of `most` at most: one that says it is longer is refused before any of it is read.
+fn within<T, All: FromIterator<T>>(b: &mut &[u8], most: usize, read: fn(&mut &[u8]) -> Option<T>) -> Option<All> {
+    let long = u64::from_le_bytes(*b.first_chunk()?) > most as u64;
+    if long { None } else { listed(b, read) }
 }
 
 /// An `Option` is a list of none or one.

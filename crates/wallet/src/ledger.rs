@@ -135,7 +135,7 @@ pub struct Move {
     pub address: u32,
     /// Amount in smallest units.
     pub value: u64,
-    /// The block's height.
+    /// The block's height, or its step once relays make them: [`Ledger::number_of`] counts blocks.
     pub height: u64,
     /// Whether it was spent: then `tx` spent it.
     pub spent: bool,
@@ -351,7 +351,8 @@ impl Ledger {
     }
 
     /// The view `state` holds, if it is the one `checkpoint` names and `birthday` is at or above its height.
-    pub(crate) fn from_state(
+    #[must_use]
+    pub fn from_state(
         viewer: Viewer,
         birthday: Option<u64>,
         checkpoint: Option<Checkpoint>,
@@ -362,7 +363,32 @@ impl Ledger {
             return None;
         }
         let ledger = Ledger::decode(viewer, state)?;
-        (ledger.end.height == height + 1 && ledger.end.id == id).then(|| ledger.chained())
+        (ledger.last_height() == height && ledger.end.id == id).then(|| ledger.chained())
+    }
+
+    /// The height of the last block: its step, once relays make them.
+    #[must_use]
+    pub fn last_height(&self) -> u64 {
+        self.end.height.saturating_sub(self.ran.is_none().into())
+    }
+
+    /// The number of the next block, as a node counts them: its height while each height has one block.
+    #[must_use]
+    pub fn number(&self) -> u64 {
+        self.ran.as_ref().map_or(self.end.height, |ran| ran.number)
+    }
+
+    /// The number of the block that `coin` moved in.
+    #[must_use]
+    pub fn number_of(&self, coin: &Move) -> u64 {
+        let number = self.ran.as_ref().and_then(|ran| ran.numbers.get(&coin.tx));
+        number.copied().unwrap_or(coin.height)
+    }
+
+    /// How many blocks deep the `number`th block is: 1 for the last.
+    #[must_use]
+    pub fn depth(&self, number: u64) -> u64 {
+        self.number().saturating_sub(number)
     }
 
     /// This view's chain-wide parts alone, the wallet's own left empty: what every view of one chain shares.
@@ -374,7 +400,10 @@ impl Ledger {
             // A coinbase is copied by its bytes: it holds notes, which are not copied otherwise.
             maturing: self.maturing.iter().filter_map(|coinbase| Coinbase::decode(&coinbase.encode())).collect(),
             end: self.end.clone(),
-            ran: self.ran.clone(),
+            ran: self.ran.clone().map(|mut ran| {
+                ran.numbers.clear();
+                ran
+            }),
             relays: self.relays.clone(),
             busy: self.busy.clone(),
             ..Ledger::new(self.viewer.clone())
@@ -436,7 +465,7 @@ impl Ledger {
             self.moves.iter().find(own).map(|coin| coin.height)
         };
         let mined = |sent: &&Sent| {
-            let paid = self.paid.iter().any(|paid| paid.nullifier == sent.key && paid.mined.is_some());
+            let paid = self.paid.iter().any(|paid| paid.by(sent) && paid.mined.is_some());
             paid || block(sent).is_some()
         };
         // What one mined spent is gone, and with it whatever else would spend that: neither a cancel nor the payment it
@@ -450,14 +479,16 @@ impl Ledger {
         let seen = |key: &Digest| self.paid.iter().any(|paid| paid.ended && paid.nullifier == *key);
         let taken = |of: &Digest| gone.contains(of) || came(of) && !held(of);
         let ended = |sent: &Sent| seen(&sent.key) || sent.spends.iter().any(taken);
-        let listed = |key: &Digest| self.sent.iter().any(|sent| sent.key == *key);
+        // By the ID too: one made anew of a note whose first payment ran out has that one's key.
+        let listed = |of: &Sent| self.sent.iter().any(|sent| (sent.key, sent.id) == (of.key, of.id));
         let late = |sent: &&Sent| sent.at + SETTLED as u64 >= self.end.height;
-        let news = kept.sent.iter().filter(late).filter(|sent| !listed(&sent.key) && !ended(sent));
+        let news = kept.sent.iter().filter(late).filter(|sent| !listed(sent) && !ended(sent));
         let sent: Vec<_> = news.cloned().collect();
         // A payment made while this view was read may be in a block it has taken: called over and not mined, it would be
         // paid again.
-        let at = |paid: &Paid| block(kept.sent.iter().find(|sent| sent.key == paid.nullifier)?);
-        let known = |paid: &Paid| self.paid.iter().any(|of| (of.nullifier, of.owner) == (paid.nullifier, paid.owner));
+        let at = |paid: &Paid| block(kept.sent.iter().find(|sent| paid.by(sent))?);
+        let names = |paid: &Paid| (paid.nullifier, paid.id, paid.owner);
+        let known = |paid: &Paid| self.paid.iter().any(|of| names(of) == names(paid));
         let paid = kept.paid.iter().filter(|paid| paid.mined.is_none() && !known(paid));
         // One whose coin this view saw go to another payment, or the store did.
         let over = |paid: &Paid| kept.sent.iter().any(|sent| sent.key == paid.nullifier && ended(sent));
@@ -558,7 +589,15 @@ impl Ledger {
     /// Whether `paid` can still be mined: until it is, or can be no longer, it counts as waiting.
     #[must_use]
     pub fn waits(&self, paid: &Paid) -> bool {
-        paid.mined.is_none() && self.sent.iter().any(|sent| sent.key == paid.nullifier)
+        paid.mined.is_none() && !paid.outdated(&self.paid) && self.sent.iter().any(|sent| paid.by(sent))
+    }
+
+    /// Whether the list cannot tell if `paid` was mined: kept with no ID, its note spent, and another payment made of
+    /// that note too.
+    #[must_use]
+    pub fn unsure(&self, paid: &Paid) -> bool {
+        let held = || self.notes.iter().any(|(coin, _)| coin.nullifier == paid.nullifier);
+        paid.mined.is_none() && paid.outdated(&self.paid) && !held()
     }
 
     /// Whether a payment sent after the one of `key` spends something it spends, as a cancel does
@@ -661,7 +700,8 @@ impl Ledger {
             [numbers.as_flattened(), &[u8::from(r.mined)], &r.memo].concat()
         });
         put(&Zeroizing::new(received.collect::<Vec<_>>()));
-        put(&self.sent.iter().flat_map(Sent::encode).collect::<Vec<_>>());
+        let ids: Vec<Sent> = self.paid.iter().enumerate().filter_map(|(at, paid)| Sent::named(at, paid)).collect();
+        put(&self.sent.iter().chain(&ids).flat_map(Sent::encode).collect::<Vec<_>>());
         let busy = self.busy.iter().map(|held| u32::try_from(*held).unwrap_or(u32::MAX).to_le_bytes());
         put(busy.collect::<Vec<_>>().as_flattened());
         let item = |coin: &Public, asset: &Asset, offer: &str| {
@@ -704,14 +744,19 @@ impl Ledger {
     /// read one store at once each save the view they read: without this, one saved over a payment another sent, and
     /// the wallet paid from its notes a second time.
     #[must_use]
-    pub fn merged(view: &[u8], stored: &[u8], gone: Option<&Digest>) -> Option<Zeroizing<Vec<u8>>> {
+    pub fn merged(view: &[u8], stored: &[u8], gone: Option<&Sent>) -> Option<Zeroizing<Vec<u8>>> {
         let (mut view, stored) = (Self::read(view)?, Self::read(stored)?);
         view.sent_since(&stored);
         if let Some(gone) = gone {
-            view.sent.retain(|sent| sent.key != *gone);
-            view.paid.retain(|paid| paid.nullifier != *gone);
+            view.unsend(gone);
         }
         Some(view.encode())
+    }
+
+    /// Takes `gone`, which never left, out of what was sent and out of the list of payments.
+    pub fn unsend(&mut self, gone: &Sent) {
+        self.sent.retain(|sent| (sent.key, sent.id) != (gone.key, gone.id));
+        self.paid.retain(|paid| !paid.by(gone));
     }
 
     /// Whether `stored`, the store's bytes as they are now, lists a payment that `view`'s bytes do not, sent within
@@ -720,9 +765,11 @@ impl Ledger {
     #[must_use]
     pub fn spent_twice(view: &[u8], stored: &[u8], sent: &Sent) -> bool {
         let (Some(view), Some(stored)) = (Self::read(view), Self::read(stored)) else { return false };
-        let listed = |key: &Digest| view.sent.iter().any(|sent| sent.key == *key);
+        // By the ID too: two payments made at once of the same first note have one key.
+        let same = |other: &Sent, sent: &Sent| (other.key, other.id) == (sent.key, sent.id);
+        let listed = |other: &Sent| view.sent.iter().any(|sent| same(other, sent));
         let late = |other: &&Sent| other.at + SETTLED as u64 >= view.end.height;
-        let others = stored.sent.iter().filter(|other| other.key != sent.key && !listed(&other.key));
+        let others = stored.sent.iter().filter(|other| !same(other, sent) && !listed(other));
         others.filter(late).any(|other| other.spends.iter().any(|mark| sent.spends.contains(mark)))
     }
 
@@ -767,7 +814,14 @@ impl Ledger {
         let given = u32::from_le_bytes(chunked(b)?.try_into().ok()?);
         let (moves, worn) = moves(chunked(b)?)?;
         let received = received(&mut paid, chunked(b)?, chunked(b)?)?;
-        let sent = Sent::decode(chunked(b)?)?;
+        let (ids, sent): (Vec<_>, Vec<_>) =
+            Sent::decode(chunked(b)?)?.into_iter().partition(|sent| sent.ends == Some(0));
+        for id in ids {
+            // Where an older program took a payment out of the list, the next is not given its ID.
+            if let Some(paid) = paid.get_mut(id.pool? as usize).filter(|paid| Some(paid.at) == id.aged) {
+                paid.id = Some(id.key);
+            }
+        }
         let (busy, bent) = chunked(b)?.as_chunks::<4>();
         if busy.len() > SEEN || !bent.is_empty() {
             return None;
@@ -932,7 +986,7 @@ impl Ledger {
             known.paid_in.retain(|nullifier| !spent.contains(nullifier));
         }
         let lost = self.waited(txs, height, &roots);
-        self.mined((txs, height), &spent, &lost);
+        self.mined((txs, height), &lost);
         let spent = self.spending(txs, height);
         self.told(txs, came, &spent, height);
         self.public.retain(|coin| !spent.contains(&(coin.tx, coin.index)));
@@ -1063,8 +1117,9 @@ impl Ledger {
     /// Follows what was sent through `txs` at `height`, before which the pools' roots were `roots`: a transaction waits
     /// no more once it, or another that spends something of it, is mined, or once its anchor or its pool is too old, or
     /// its call's last block past. A node takes an anchor for `state::ANCHORS` blocks after the pool's root is another;
-    /// `SETTLED` more stand for a chain that goes back a little. Returns the keys of those whose first note another
-    /// transaction spent: they are not mined, and can be no longer.
+    /// `SETTLED` more stand for a chain that goes back a little. Once relays make the blocks that age is judged at
+    /// theirs (`Ledger::aged`). Returns the keys of those whose first note another transaction spent: they are not
+    /// mined, and can be no longer.
     fn waited(&mut self, txs: &[Tx], height: u64, roots: &[Digest]) -> Vec<Digest> {
         if self.sent.is_empty() {
             return vec![];
@@ -1081,28 +1136,50 @@ impl Ledger {
             let ends = height.saturating_add((state::ANCHORS + SETTLED) as u64);
             sent.ends = sent.pool.filter(|pool| other(*pool)).map(|_| ends);
         }
-        let over = |sent: &Sent| {
-            let aged = sent.aged.map(|aged| aged.saturating_add(SETTLED as u64));
-            [sent.ends, aged].into_iter().flatten().any(|end| end <= height)
-        };
         let taken = |sent: &Sent| sent.spends.iter().any(|mark| spent.contains(mark));
         let ended: HashSet<Digest> = self.sent.iter().filter(|sent| taken(sent)).map(|sent| sent.key).collect();
         // By another transaction, or by itself: then `mined` says so.
         for paid in self.paid.iter_mut().filter(|paid| paid.open && ended.contains(&paid.nullifier)) {
             paid.ended = true;
         }
-        self.sent.retain(|sent| !over(sent) && !taken(sent));
+        self.sent.retain(|sent| !taken(sent));
+        if self.ran.is_none() {
+            self.aged(height);
+        }
         lost
     }
 
-    /// Marks mined the payments `block` holds: by their first nullifier among those it `spent`, unless another
-    /// transaction spent it (`lost`), or, paid in the open, by their transaction's ID, hashed only while one waits.
-    fn mined(&mut self, (txs, height): (&[Tx], u64), spent: &HashSet<&Digest>, lost: &[Digest]) {
-        let waits = self.paid.iter().any(|paid| paid.open && paid.mined.is_none());
-        let ids: HashSet<Digest> = txs.iter().filter(|_| waits).map(Tx::id).collect();
-        let ours = |paid: &Paid| spent.contains(&paid.nullifier) && !lost.contains(&paid.nullifier);
-        let found = |paid: &Paid| ours(paid) || paid.open && ids.contains(&paid.nullifier);
-        for paid in self.paid.iter_mut().filter(|paid| paid.mined.is_none() && found(paid)) {
+    /// Lets go of what was sent and at `height` is too old for a block. After a mined block, once relays make them, one
+    /// may still come that takes it, for the roots of before are good until the relays are back (`state::State`): so
+    /// then only at a relay's block, or what is paid again could be paid twice.
+    pub(crate) fn aged(&mut self, height: u64) {
+        let over = |sent: &Sent| {
+            let aged = sent.aged.map(|aged| aged.saturating_add(SETTLED as u64));
+            [sent.ends, aged].into_iter().flatten().any(|end| end <= height)
+        };
+        self.sent.retain(|sent| !over(sent));
+    }
+
+    /// Marks mined the payments that `txs` at `height` hold, by their transaction's ID, hashed only where it may be one
+    /// of theirs. One kept with no ID goes by its first nullifier, unless another transaction spent it (`lost`) or a
+    /// later payment was made of the same note.
+    fn mined(&mut self, (txs, height): (&[Tx], u64), lost: &[Digest]) {
+        let unmined = || self.paid.iter().filter(|paid| paid.mined.is_none());
+        let open = unmined().any(|paid| paid.open);
+        let keys: HashSet<&Digest> = unmined().map(|paid| &paid.nullifier).collect();
+        let firsts: HashSet<&Digest> = txs.iter().filter_map(|tx| tx.nullifiers.first()).collect();
+        let ours = |tx: &&Tx| open || tx.nullifiers.first().is_some_and(|first| keys.contains(first));
+        let ids: HashSet<Digest> = txs.iter().filter(ours).map(Tx::id).collect();
+        let found = |paid: &Paid| match paid.id {
+            Some(id) => ids.contains(&id),
+            None if paid.open => ids.contains(&paid.nullifier),
+            None => {
+                let first = firsts.contains(&paid.nullifier) && !lost.contains(&paid.nullifier);
+                first && !paid.outdated(&self.paid)
+            }
+        };
+        let held: Vec<bool> = self.paid.iter().map(|paid| paid.mined.is_none() && found(paid)).collect();
+        for (paid, _) in self.paid.iter_mut().zip(held).filter(|(_, held)| *held) {
             (paid.mined, paid.ended) = (Some(height), false);
         }
     }

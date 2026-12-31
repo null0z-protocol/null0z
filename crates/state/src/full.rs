@@ -26,6 +26,11 @@ type Before = (TAddr, (Option<(u64, u64)>, Vec<(Vec<u8>, Option<Vec<u8>>)>));
 /// What takes a block's calls back: the contracts as they were, and the programs that were not there.
 pub(crate) type Back = (Vec<Before>, Vec<Digest>);
 
+/// The most steps that the calls of `txs` may take together.
+pub(crate) fn steps(txs: &[Tx]) -> u64 {
+    txs.iter().filter_map(|tx| tx.full.as_ref()).map(|full| full.most).fold(0, u64::saturating_add)
+}
+
 /// What a block's calls are done with: taken out of the state, so that they can be done with the chain let go.
 pub struct Asked {
     /// The block's height and the time its contracts are told, the median of the last blocks' (`State::time`).
@@ -123,8 +128,7 @@ impl State {
     /// has, or one spends no coin there is.
     #[must_use]
     pub fn asks(&self, txs: &[Tx]) -> Option<Asked> {
-        let steps = txs.iter().filter_map(|tx| tx.full.as_ref()).map(|full| full.most).fold(0, u64::saturating_add);
-        (steps <= full::BLOCK).then_some(())?;
+        (steps(txs) <= full::BLOCK).then_some(())?;
         let (mut of, mut contracts) = (vec![], Contracts::new());
         for tx in txs {
             let Some(full) = &tx.full else { continue };

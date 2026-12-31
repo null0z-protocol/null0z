@@ -7,8 +7,9 @@ use coinbase::Miner;
 use coinbase::wrong::Proof;
 use forks::Refused;
 use mempool::Room;
-use state::{Block, Crossing, Report, State, Wrong};
+use state::{Asked, Block, Came, Crossing, Report, State, Wrong};
 use std::io;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::Ordering::Relaxed;
 use tx::{Paid, Proved, Tx};
 
@@ -21,7 +22,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if !state::MERGES {
             return 0;
         }
-        let hidden = self.stemming();
+        let hidden = self.withheld();
         let (forks, pool) = (self.chain(), lock(&self.pool));
         let shielded = |tx: &&Tx| !tx.nullifiers.is_empty() && !hidden.contains(&tx.id());
         let brings = |tx: &Tx| Some((Tx::decode(&tx.encode())?, forks.state().still_admits(tx).ok()?));
@@ -103,7 +104,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// The next block of the active chain with nonce 0, paying `to` its reward and fees, and the RandomX key it is
     /// mined under; `None` if the chain changed while it was made.
     pub(crate) fn template(&self, to: &Miner) -> io::Result<Option<(Block, [u8; 32])>> {
-        let hidden = self.stemming();
+        let hidden = self.withheld();
         let told = |tx: &&Tx| !hidden.contains(&tx.id());
         let mut forks = self.chain();
         if money::relays_make(forks.mined()) {
@@ -129,7 +130,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             (pool.template(room).into_iter().filter(told).filter_map(again).collect(), vec![]);
         // A merge that waits is carried if each of its payments still waits and what they take out of the shielded
         // pools may leave: those first, in the merge's order and without their proofs, then what else fits.
-        merged.take_if(|(of, _)| !of.iter().all(|tx| pool.proof(tx).is_some()));
+        merged.take_if(|(of, _)| !of.iter().all(|tx| told(&tx) && pool.proof(tx).is_some()));
         let leaves = |of: &[Tx]| of.iter().map(|tx| pool.leaves(&tx.id())).fold(0, u64::saturating_add);
         let crossed =
             |of: &[Tx]| of.iter().try_fold(Crossing::new(), |mut all, tx| state.crossed(tx, &mut all).then_some(all));
@@ -153,7 +154,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let header =
             Header { version, height, prev, time, difficulty, tree, state: before, last, txs: [0; 64], nonce: 0 };
         let coinbase = pay(subsidy + txs.iter().map(|tx| tx.fee).sum::<u64>())?;
-        let mut block = Block { header, coinbase, reports, wrongs, txs, merge, results, link: None };
+        let mut block = Block { header, coinbase, reports, wrongs, txs, merge, results, link: None, round: 0 };
         block.header.txs = block.txs_root();
         Ok(Some((block, end.key())))
     }
@@ -187,20 +188,25 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Does the calls of a block's transactions `txs` to full contracts and gives what the block says of them. If this
     /// computer cannot, the block goes without any, and those it cannot do by themselves wait here no more: another's
     /// may.
-    fn called(&self, calls: Option<state::Asked>, mut txs: Vec<Tx>) -> (Vec<Tx>, Vec<u8>) {
-        if let Some(Ok(came)) = calls.map(|calls| calls.came(&txs, &self.machine)) {
+    fn called(&self, calls: Option<Asked>, mut txs: Vec<Tx>) -> (Vec<Tx>, Vec<u8>) {
+        if let Some(came) = calls.and_then(|calls| self.runs(calls, &txs)) {
             return (txs, came.results);
         }
         for tx in txs.iter().filter(|tx| tx.full.is_some()) {
             let one = std::slice::from_ref(tx);
             let asked = self.chain().state().asks(one);
-            if asked.is_none_or(|asked| asked.came(one, &self.machine).is_err()) {
+            if asked.is_none_or(|asked| self.runs(asked, one).is_none()) {
                 eprintln!("a waiting call to a contract could not be done here and is dropped");
                 lock(&self.pool).drops(&tx.id());
             }
         }
         txs.retain(|tx| tx.full.is_none());
         (txs, vec![])
+    }
+
+    /// What the calls of `txs` came to here: none if this computer cannot do them, or the program fails on them.
+    pub(crate) fn runs(&self, calls: Asked, txs: &[Tx]) -> Option<Came> {
+        catch_unwind(AssertUnwindSafe(|| calls.came(txs, &self.machine))).ok()?.ok()
     }
 
     /// Adds a block just mined, whose work `work` gives, and tells every peer. Returns whether it joined the chain.
@@ -219,6 +225,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 Ok(true)
             }
             Err(Refused::Disk(kind)) => Err(kind.into()),
+            Err(Refused::Fault) => {
+                self.failed_on(block);
+                Ok(false)
+            }
             _ => Ok(false), // the chain moved on while it was mined, or the work is not enough
         }
     }

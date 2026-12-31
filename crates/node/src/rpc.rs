@@ -14,7 +14,7 @@
 //! the seconds it is meant to take).
 //! Provisional.
 
-use crate::{Node, hex, lock, random};
+use crate::{Node, hex, random};
 use rpc::{Json, coins, quote, unhex};
 use std::io;
 use std::net::TcpListener;
@@ -44,7 +44,7 @@ where
 {
     let wrong = |why: &str| (-8, why.to_owned());
     let (difficulty, waiting, peers) = node.status();
-    let forks = lock(&node.forks);
+    let forks = node.chain();
     let state = forks.state();
     // Blocks are counted: the height of each, until relays make them. The state counts the next one too; block 0 is
     // there from the node's first start.

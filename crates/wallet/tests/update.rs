@@ -40,8 +40,17 @@ fn block(chain: &Forks, to: &keys::Address, txs: Vec<tx::Tx>) -> Block {
     };
     assert_eq!(header.difficulty, chain::START, "block {height}");
     let coinbase = coinbase::pay(height, &[(to.clone(), money::reward(height) + fees)], [1; 32]);
-    let mut block =
-        Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![], link: None };
+    let mut block = Block {
+        header,
+        coinbase,
+        reports: vec![],
+        wrongs: vec![],
+        txs,
+        merge: vec![],
+        results: vec![],
+        link: None,
+        round: 0,
+    };
     block.header.txs = block.txs_root();
     block
 }

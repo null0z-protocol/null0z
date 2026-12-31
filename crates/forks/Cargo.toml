@@ -10,7 +10,7 @@ workspace = true
 
 [features]
 # Relays make the blocks from an early height, for the tests alone: no network has a height for that.
-relay-blocks = ["chain/test-network", "money/relay-blocks"]
+relay-blocks = ["state/relay-blocks"]
 
 [dependencies]
 chain = { version = "0.1.0", path = "../chain" }

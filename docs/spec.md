@@ -14,7 +14,7 @@ A proof-of-work cryptocurrency with:
 - NIST category 5 post-quantum security (the level of ML-DSA-87) everywhere consensus or long-term privacy depends
   on it. The spend proof's soundness is 256 proven bits since protocol 14 (classical, 2^-256 in the Johnson-bound
   regime; O(t^2 2^-256) against a quantum query attacker, Chiesa-Manohar-Spooner 2019); 192 from 2026-12-08 to
-  protocol 14. A payment's proof at 2 in and 2 out is 568 kB.
+  protocol 14. A payment's proof at 2 in and 2 out is 644 kB.
 - No elliptic-curve cryptography in any consensus or privacy component.
 
 The chain is a store of value first: slow and as secure as can be made. Payments that feel instant are wanted
@@ -782,18 +782,31 @@ disclosure, and so is change, which `rho` shows to be an output of the wallet's 
 - A block on the wire: the header's fields in order (354 B), then the merge (empty if none), the coinbase and
   each transaction, each after its length as a `u32`. A node keeps blocks in numbered files that only grow, each block after its RandomX hash.
 - A node prunes by default. A block it has verified is needed again only to undo a reorganization or to serve a
-  peer, so a node keeps the last 2,016 blocks (about a week) and,
+  peer, so a node keeps the blocks of the last 2,016 heights (about a week) and,
   for older ones, only what they left behind: the state, and the headers of the active chain. About once a day
-  (every 288 blocks) it writes a snapshot (state, the undo data of the last 2,016 blocks, the headers it holds),
-  then deletes the block files with nothing newer than that. Restarting reads the snapshot and checks only the
-  blocks after it. Proofs are kept apart from the rest of each block and for less time: those of the blocks
-  since the snapshot before the last, 288 to 576 blocks (one to two days; 6 to 12 GB when every block is full,
+  (every 288 heights) it writes a snapshot (state, the undo data of the last 2,016 blocks, the headers of the blocks it
+  keeps), then deletes the block files with nothing newer than that. Restarting reads the snapshot and checks only the
+  blocks after it. The header of an older block goes once into files that only grow (`headers`, 527 bytes a block and
+  its ID), when the block is final, and is read from there: a node's memory has eight bytes for it, and no snapshot has
+  it again. Before relays vote no block is final and the snapshot has them all. Proofs are kept apart from the rest of each block and for less time: those of the blocks
+  since the snapshot before the last, 288 to 576 heights (one to two days; 6 to 12 GB when every block is full,
   where keeping them a week took 40 GB). The rest of a week of full blocks is about 0.1 GB. A block without its
   proofs can go back on the chain it was taken off and be read by a wallet; a node that must check it (a new
   node, or one switching to a branch it stored more than a day ago) needs it whole, from a node that still has
   the proofs. An archive node (a setting) deletes nothing; a new node needs one to verify the chain from
-  its first block, so the network depends on some existing, as Bitcoin's and Monero's do. Without pruning, full
-  blocks would add about 2.1 TB a year, nearly all of it proofs. Open: the state itself (the nullifier set
+  its first block, so the network depends on some existing, as Bitcoin's and Monero's do. Once relays make the
+  blocks (`money::RELAYS_FROM`) proofs are kept by time: an hour and ten minutes at least (`turns::KEPT` and a
+  sixth), and until no block they are of may still become final, after which their files are deleted, a new one being
+  begun every ten minutes. A node that
+  opens takes its blocks up to its last final one without their proofs, for it checked them before it wrote that one
+  down, and checks those above it. So a node that was away for more than an hour finds the proofs of what it missed at
+  archive nodes alone, and may go by the votes: it takes a relays' block without the proofs of its payments
+  (`GetLight`) if the block is final, was made while the node had no peer, and was over an hour old when it had one
+  again (the file `away` of its directory). Every other rule of the block is checked, its signatures too. A block made
+  while the node had a peer is asked for until it comes with its proofs, however long that takes: two thirds of the
+  coins could else make false ones, keep the proofs back for an hour, and have the nodes that were there take them. A
+  mined block is taken with its proofs alone, whatever its work, and an archive node takes every block so.
+  Without pruning, full blocks would add about 2.1 TB a year, nearly all of it proofs. Open: the state itself (the nullifier set
   above all) is held in memory and written whole, which needs a database before it is large.
 - Without its proof a 2-input, 2-output transaction is 4,918 B. Its zero-knowledge proof measures 1.87 MB (2.37 MB
   at 16 and 16; `benchmarks.md`, `zero-knowledge.md`), so a block holds 10 such transactions, or 8 of the largest.
@@ -1348,7 +1361,7 @@ point). Provisional. What can be traced depends on where the fault was:
   chain is how a miner with most of the work rewrites payments (`docs/difficulty.md`). Its operator, who sees the
   other chain's tip, chooses, so two parts of the network split longer than a day rejoin by hand. Below that the
   most work wins. Pruning limits only what a node can do by itself. An archive node follows any such chain, applying it again from the first block when the fork is
-  below its undo data. A pruned node has the last 2,016 blocks (about a week); for a fork below them it fetches
+  below its undo data. A pruned node can undo its last 2,016 blocks (a week of mined ones, 5.6 hours of the relays'); for a fork below them it fetches
   the heavier chain from an archive node and checks it from the first block (the fetching is peer-to-peer work,
   not built yet; until then it reports that it cannot follow). Blocks at the low difficulty of the chain's early
   days cannot be stored cheaply: a node asks for a block only once the headers of its chain have shown more work
@@ -1698,8 +1711,10 @@ point). Provisional. What can be traced depends on where the fault was:
             every relay that signed both. Two nodes that were cut apart and both made more blocks final find the two
             where they parted: shown a proof named by a block that is not its own at that height, a node asks that
             peer for the proof of that block, and so back, one at a time, 288 at most and once an hour for a machine. A
-            node keeps on the disk the proofs of its last 288 final blocks, 100 MB at most, and what it has to show of
-            a relay. Of different rounds they show no wrong by themselves, and the first votes that would are not kept
+            node keeps the proofs of its last 288 final blocks, 100 MB at most, on the disk too, those of relays'
+            blocks 60 to a file: a relay adds each to it as it comes, any other node 60 at a time and the rest as it
+            stops; and what it has to show of a relay. Of different rounds they show no wrong by themselves, and the
+            first votes that would are not kept
             once a decision is over. Nor is a vote sure to be kept in a decision of more than ten rounds: what may be
             lost there is the cut of a bond, not a final block.
           - The bond that answers is the one whose relay had that name after the block named, whatever the name
@@ -1990,12 +2005,18 @@ point). Provisional. What can be traced depends on where the fault was:
     listed then (`money::TRIAL`: off on every other network). The node then
     stays at its last final block, says so, and goes on by the one a newer release names (`chain::CHECKPOINT`), from
     which a new node starts too. A chain with another block there is not taken.
-  - A node keeps to a final block from then on, and saves it with its proof in the file `final`. If the block is on
+  - A node keeps to a final block from then on, and saves it with its proof in the file `final`: once relays make the
+    blocks, that file names the block alone, and the proof is in it only as the node stops. A relay has the proof on the
+    disk before that file names the block and before it signs in the next decision: each once, at the end of the file of
+    60, after its length and a hash and from a multiple of 4,096 bytes on, so that a power cut as one is written harms
+    none before it. After a start the later of the two holds. If the proof of the last final block cannot be read, the
+    block stays final and a relay asks its peers for the proof. If the block is on
     another chain, it changes to the heaviest one through it, fetched if need be though it has less work. Where that
     would take back more than 288 blocks it keeps its chain, says so with their number and votes no more: its operator
     decides (`docs/running.md`, "When the relays are on another chain").
-  - Kept before sent: the decision a relay signs in and the votes it rests on there, its own among them, are in the
-    file `votes` or `votes2`, synced before the vote leaves. The two are written in turn, each with a count and a hash
+  - Kept before sent: the decision a relay signs in and the votes it rests on there, its own among them, are in
+    the file `votes` or `votes2`, synced before the vote leaves; its own have no signature there, for its key signs the same
+    words again after a start. The two are written in turn, each with a count and a hash
     of what it says, and neither is renamed, for not every system puts a new name on the disk for sure before a power
     cut. The later whole one counts; with one of them gone there is none that can be read. After a start it goes on in that decision where it last signed, with
     what it had not yet signed there, bound by what bound it. The files are made with the relay's key. With none that can
@@ -2017,15 +2038,16 @@ point). Provisional. What can be traced depends on where the fault was:
   - Two votes no honest relay signs both cost its bond (above, *Two votes*). A node that hears them keeps them for
     the next block it mines.
 - Relays make the blocks (`crates/turns`, `crates/state/src/relayed.rs`, `crates/forks/src/beside.rs`,
-  `crates/node/src/made.rs`; from the height `money::RELAYS_FROM`, `S` below, not set on any network; every number
-  provisional): the relays bonded make and vote on the blocks that carry payments, and mining goes on beside them and
-  hands out coins. The *anchor* is the block at `S - 1`, the last mined one that carries payments as those before it do.
+  `crates/node/src/made.rs`; from the height `money::RELAYS_FROM`, `S` below: 8,100 on the public test network, and set
+  on no other; every number provisional): the relays bonded make and vote on the blocks that carry payments, and mining
+  goes on beside them and hands out coins. The *anchor* is the block at `S - 1`, the last mined one that carries
+  payments as those before it do.
   - Three kinds of block from `S`:
 
     | | Mined, its reward alone | Mined, with payments | A relay's |
     |---|---|---|---|
     | `difficulty` | 1 or more | 1 or more | 0 |
-    | told by | a time under an hour after that of the block `last` names | an hour or more after it | the difficulty |
+    | told by | a time before the way back opens (below) by the block `last` names | that time or later, or names none | the difficulty |
     | `prev` | the mined block before it | the same | the final block it is built on |
     | `height` | its place on the mined chain | the same | the step of time it is in |
     | `last` | the newest final block its miner knows | the same | the newest mined block it takes in |
@@ -2034,7 +2056,8 @@ point). Provisional. What can be traced depends on where the fault was:
 
   - Two chains. The mined one is chosen by its work, as before, among those that go through every mined block a final
     one took in; its difficulty and RandomX key are its own. The other is that of the blocks that run code, each final
-    before the next is built. A mined block names a final block that the node knows as final, or waits until it does.
+    before the next is built. A mined block names a final block that the node knows as final, or waits until it does,
+    and none lower than the one before it does. It names none only as long as none before it has named one.
   - Taking in. A relay's block takes in the mined blocks above the one named before it, up to the one it names, 288 at
     most. Each pays exactly its reward, `rho` fixed by its own height on the mined chain, and the reward matures by steps
     from the one it is taken in at.
@@ -2051,22 +2074,24 @@ point). Provisional. What can be traced depends on where the fault was:
     at most. A turn's holds the largest payment of the shielded pool. For what is larger, as a call of many steps or a
     spend of many coins in the open, the first turn of each step by the clock (`time` a multiple of the target) has the
     whole step's room, for one transaction alone. So a step carries twice its rate at most. A relay takes one that needs
-    it there before any that do not. A block holds 5,000 transactions at most (`state::HELD`), more than have room in
-    it, so that who reads their IDs knows how many there can be.
-  - *Places.* The chance comes from the relays, one place a minute from the anchor on. Each place is one relay's: those of
-    a week (10,080) are drawn by coins from the value and the list as they count when the week before begins, those of the
-    first two from the anchor's list and its ID. Its relay shows the next link of a chain of hashes whose end the word for
-    its bond carries (`tx::Claim`), and the value becomes `hash(value, link)`. A chain has 10,080,000 links
+    it there before any that do not. The calls of a relay's block take 100,000,000 steps together at most, as many as
+    one may, however many turns it has: every voter does them before it votes. A block holds 5,000 transactions at most
+    (`state::HELD`), more than have room in it, so that who reads their IDs knows how many there can be.
+  - *Places.* The chance comes from the relays, one place a minute from the anchor on. Each place is one relay's: those
+    of a week (10,080) are drawn by coins from the value and the list as they count when the week before begins, those
+    of the first two from the anchor's list and its ID. Its relay shows the next link of a chain of hashes whose end the
+    word for its bond carries (`tx::Claim`), and the value becomes `hash(value, link)`. A chain has 10,080,000 links
     (`turns::LINKS`, provisional), one for each place of 19 years, about as long as its chain of checks lasts: a bond
     renews itself, and only a word of its owner's brings another chain. A relay hashes its own once at each start and
-    keeps every 4,096th in memory, wiped after use as its key is (`turns::Kept`). A word may carry one from `money::LINKS_FROM` on: from when relays vote, or from a term before
-    they make the blocks if that is later. `node --word` puts it in once the last final block in the relay's folder is of
-    that height; any block takes a word without one. From `money::LINKS_FROM` on the state keeps the time of each name's
-    last word for as long as a word of that time is good, and takes none that is not later, whichever bond it is for. A
-    relay in the list without a chain has places as the others do, and they pass at once, by none. A block settles the
-    first place that is due, by its link or by none; it settles one at most. So a relay can keep a link back, which costs
-    it that place's pay, and can choose none. One choice is left: who mines the anchor may throw a block away whose ID deals the first two
-    weeks' places badly for it, at a mined block's reward a try and at one height, known ahead.
+    keeps every 4,096th in memory, wiped after use as its key is (`turns::Kept`). A word may carry one from
+    `money::LINKS_FROM` on, a period before they make the blocks: by then every node has to be on a release that knows
+    the height. `node --word` puts it in once the last final block in the relay's folder is of that height; any block
+    takes a word without one. From `money::LINKS_FROM` on the state keeps the time of each name's last word for as long
+    as a word of that time is good, and takes none that is not later, whichever bond it is for. A relay in the list
+    without a chain has places as the others do, and they pass at once, by none. A block settles the first place that is
+    due, by its link or by none; it settles one at most. So a relay can keep a link back, which costs it that place's
+    pay, and can choose none. One choice is left: who mines the anchor may throw a block away whose ID deals the first
+    two weeks' places badly for it, at a mined block's reward a try and at one height, known ahead.
   - *What a link costs who checks it.* As many hashes as places have passed since the last one its relay showed, and
     1,128,960 at most, two years of places (`turns::SILENT`, provisional): one further below that, or below the chain's
     end if it showed none, is no link of the chain, and its relay needs a new word. So long a silence comes to a relay
@@ -2079,27 +2104,50 @@ point). Provisional. What can be traced depends on where the fault was:
     for a wrong vote, is free once no week that is drawn has it, nor a list of those who vote.
   - *Who votes.* The relays of the list 60 places before, by the coins that counted then: coins moved, bonds posted or
     given up and cuts change nothing that is drawn already. Their order to propose is drawn from the value 30 places
-    before. A bond answers for its votes until the last list that has it is `money::HOLD` old, and what it holds waits as
-    long. The lists go on only as places are settled, so on the way back below, which settles none, the bonds of relays
-    that leave stay locked however long it lasts.
-  - A decision is named by the last final block, whichever kind the next is, so there is one for both. It begins when a
-    place is open, a payment waits or a vote comes. What is voted on is a relay's block, or, for a voter whose last final
-    block is an hour old by its own clock, the highest mined block with another on it. A voter refuses a relay's block that
-    - settles no place, holds no transaction and names no newer mined block;
-    - settles a place by no link while this voter has the link, or before its relay had a whole turn to show it;
+    before. A relay's block names the round of the decision it was made for (`Block::round`), so that the chain can tell
+    whose turn it was; the state takes any, since it cannot know it. A bond answers for its votes until the last list
+    that has it is `money::HOLD` old, and what it holds waits as long. The lists go on only as places are settled, so on
+    the way back below, which settles none, the bonds of relays that leave stay locked however long it lasts.
+  - A decision is named by the last final block, whichever kind the next is, so there is one for both. It begins
+    with each turn, whether a payment waits or not, or when a vote comes; while a place is open whose relay has not
+    shown its link, only once it does or a whole turn has passed (a relay that has no link holds up nothing). What
+    is voted on is a relay's block, or, for a voter by whose clock and last final block the way back is open (below), the
+    highest mined block with another on it. A voter refuses a relay's block that
+    - names another round than the one it is proposed in, unless two thirds of an earlier one stand behind it: proposed
+      again on those it keeps its ID, and so its round;
+    - settles a place by no link while this voter has the link, or before its relay had a whole turn to show it, less the 3
+      seconds that the voter's clock may be behind its maker's;
     - names a mined block with fewer than six others on it here;
     - leaves out a transaction it should have: one that all were told of two turns before, that could still go in after the
       block, and that has room in it beside those that pay as much per byte. A transaction still on its first leg never
       counts, nor one that only a whole step's room takes; a block of one such alone leaves nothing out; and each is a
       reason in one decision only. Nor does a voter refuse for it once the decisions of the last ten minutes took 30
-      seconds more than a round each, counted by the rounds their proofs name with their whole waits. A relay's block
-      whose proof the voter does not have counts as those 30 seconds.
-  - *The way back.* An hour after the last final block, mined blocks carry transactions again, as below `S`, each on the
+      seconds more than a round and a turn each, counted by the rounds their proofs name with their whole waits. A
+      relay's block whose proof the voter does not have counts as those 30 seconds. The turn is taken off because a
+      decision may begin before any block could be there: so one round lost in each, 8 seconds, is never counted, for it
+      costs no turn. Once the 30 seconds are used up, a maker may leave payments out of its own block.
+  - *The way back.* 15 minutes after the last final block, 10 on the public test network, mined blocks carry transactions
+    again (`turns::opens`): as far as a block may be dated ahead of the clocks, and five minutes for the rounds that relays
+    which are there may lose by chance. After a last final block that is a mined one, as at `S`, it is an hour, for two
+    mined blocks may lie far apart by chance. They carry them as below `S`, each on the
     one before it that does or on the final block it names, and takes in the mined blocks between. They settle no place.
     Relays that are back make the highest of them with another on it final, and go on from there. A relay's block on the
-    last final one, which a decision that began before the hour was over can still make final, gives those mined blocks
+    last final one, which a decision that began before that time can still make final, gives those mined blocks
     up. A node with more than 288 of them after that one keeps its chain, as with any final block, while one with fewer
     goes over: past a day without a final block the operators choose.
+  - *No root is let go while mined blocks carry transactions.* A wallet's view stands at the last final block then, and
+    what it pays names a root of that time. So a step that passes adds its roots to those a transaction may name and
+    takes none away, whoever names which final block. A block lets roots go, last of all, once its transactions are in
+    and its own roots are with those of its step: a relay's block of all but the last 200 steps, also where it gives the
+    mined blocks up, and a mined one of the oldest steps past either bound. The bounds are 105,120 entries, one a step
+    however many blocks are in it, and 420,480 roots in all of them (`state::ENTRIES`, `state::ROOTS`, both numbers of
+    what is in the list and not a time; provisional), but the last 200 steps stay, however many roots they hold. A
+    block's time is two targets ahead at most, so nobody adds entries faster than the clock, and a year fills the list:
+    about 30 MB where two pools are paid into at every step, which is the size to expect. The whole list is in the
+    state's hash. A sealed pool still takes its root of now and no other: where a mined block changed a pool before it
+    was sealed, a wallet at the last final block does not know that root, and moves nothing out of the pool until the
+    relays are back. And a wallet lets go of a payment for its age only after a relay's block, since a mined one may
+    still take it.
   - Fees go to the relays' pool: half for voting, by the coins that counted least over the period and the part of its
     places a relay showed a link for, and half as the pool's pay is given for passing packets on.
   - The time code reads is the later of the one told before and the median of the last eleven blocks that run code, and the
@@ -2128,6 +2176,13 @@ point). Provisional. What can be traced depends on where the fault was:
     no others among them, and then the next one in turn. So the peer that leads a node back can be slow, down to 2,000
     headers in each 30 seconds, and no slower. The way is given up for a newer proof once nothing came of it for as long
     as all of them had.
+  - The final block a release names may be one of the relays' (`chain::CHECKPOINT`: then its step, and its ID, which fixes
+    the rest). A node whose last final block is of no later step goes to it as above, with no proof and however long it
+    was away, and then on by votes; a wallet goes to it too, without the work of the mined blocks before `S`, and a new
+    one begins at the state the release carries. Whoever makes a release has read the chain with its work up to `S`; the
+    block it names is the last final one but one, whose relays signed the last, and the state there must read on to the
+    same as the whole chain. On a chain without that block a node runs none of a later step (`Forks::names`), whoever
+    signed or mined it: it says so, votes and mines no more there, and still goes to the release's block if it can.
   - A wallet's view takes these blocks as a node's state does (`crates/wallet/src/ran.rs`), and checks their tree. What it
     calls a height is a step from `S` on: what it waits for, an anchor, a lock, a reward, waits for steps. It hashes
     nothing for them: it asks for the proof of the newest final block (`Message::GetNewest`), which relays with more than
@@ -2219,7 +2274,9 @@ point). Provisional. What can be traced depends on where the fault was:
   1. The relays whose signatures hold have more than two thirds of the coins on the list the wallet's own view gives at
      its last block, by bonds that stood 288 blocks (`money::BACK`).
   2. That last block is not too old for their word: 12 of the relays' pay periods at most (`money::HELD`), by the
-     wallet's clock from the block's time and by the blocks since (`chain::outlived`), as nodes count it.
+     wallet's clock from the block's time and by the blocks since, as nodes count it. While the public test network's
+     votes are on trial nodes take it for longer than a bond there is locked; a wallet that can check the work instead
+     does not, and hashes from a period before the first of those bonds may be free (`money::word`, `chain::unlocked`).
   3. The same signatures are enough by the list of the decision the block became final in. The wallet has that list
      once it has read to the block that names the decision.
 
@@ -2447,6 +2504,7 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-14 | A fixed block 0 (the owner: "we need a genesis block"): its header is built from constants (`state::genesis`: `chain::GENESIS_TIME`, `GENESIS_PREV`, difficulty `START`, a coinbase that pays nothing) and its ID is `chain::GENESIS_ID`; a header at height 0 joins a chain only if its ID is that one, and every node's directory starts with it. On the main network `GENESIS_PREV` will hold the ID of a Monero block at the launch, in the ID because `aux` is not; until then it is zeros. Each public test network reset writes its own time and ID (the planner, provisional) | Without it anyone could mine a chain from block 0 in private before the launch, at difficulty 1 with times in the past, and bring it out with more work; and a launch or a reset waited on one node mining alone |
 | 2026-12-14 | Padding on by default: the network's padding machines ship turned on from release 11, and links at a steady rate from a later protocol; NLZ Router's and the node's defaults follow `docs/network.md` | The owner: "yes padding on by default" |
 | 2026-12-14 | A tail: from block 2,940,000 (year 28), where the halving first falls below it, the subsidy is 0.3 coins a block for ever, half to the relays' pool and half to the miner (`money::TAIL`, `TAILS`); 20,835,912.5 coins before it, 21 million at block 3,486,958. It replaces the cap of 2026-12-13 for the main network's first block; the test networks never reach it | The owner: "not having it is a bad idea": under a cap the relays' pay and the miners' subsidy both go to zero, and users never pay for privacy |
+| 2026-12-15 | A public payment carries one signature, ML-DSA-87's, from protocol 18; the address's SLH-DSA key is kept for a switch at `tx::BOTH_FROM`, a height a release names if ML-DSA is in doubt, and none is named; a k-of-n address signs with both still | The owner's decision. It replaces protocol 14's two signatures on every spend: a payment of one coin is 7,577 bytes in place of 37,556, so the 4 MB of transparent room held 537 of them and the 12 MB since protocol 19 hold about 1,611 |
 | 2026-12-16 | Relay locks, first stage (protocol 16): relays sign the first public payment they see of a coin; signed for more than two thirds of the coins bonded, it is locked and held over a rival; no block is refused | The owner: public payments confirmed by the relays in seconds, as Dash has them, in place of payment channels |
 | 2026-12-16 | From protocol 18 the chain holds a relay's bond as an entry of its state, not as an output; the relay signs which address may own its bond (context `null0z-bond`), and the owner signs the posting over the transaction's ID (context `null0z-bond-owner`); payment channels are gone with the bond's outputs (provisional) | No fee or coin joins a bond from outside and no rule needs an address of its own for it. Without the relay's word anyone could take a relay's name; without the owner's signature whoever read that word in the chain could post with it, the returns sealed to themselves |
 | 2026-12-18 | The treasury's share of block h is two coins: half its own at h + MATURITY, the rest at h + `YEAR` (`money::YEAR`, `HALVING / 4`, 105,000 blocks), all by year 5. It replaces `max(h + MATURITY, 2h)` and year 8 (protocol 15, the launch release) | The owner: "8 years just seem long, i have no issue with 1 year for half of it", and yes to the rule |
@@ -2464,3 +2522,4 @@ elliptic-curve based), Zcash (post-quantum migration in progress; turnstiles).
 | 2026-12-25 | A relay's bond is cut for two votes on blocks that no honest relay signs both: the rule of 2026-12-24, no longer provisional | The owner's decision. It changes that of 2026-12-12 in this one case: for its work as a relay the bond is still never taken, only the pay earned |
 | 2026-12-25 | The cache of the vendored randomx-rs is made `Send` and `Sync` as well (two lines), so threads that check work share one 256 MB table; a machine whose memory cannot be had is an error and no longer a null pointer | The owner's decision. A cache is written once, before any thread has it. A wallet checks the work of the headers it reads on up to four threads, a phone on one, for 256 MB and not 256 MB each |
 | 2026-12-26 | Relays with a bond make the blocks that carry payments, and mining goes on beside them for its reward alone, from a height no network has yet (`money::RELAYS_FROM`; every number provisional) | A payment waits for a turn of 10 seconds and the votes on it, not for a mined block with another on it; coins are handed out by work as before; and if relays stop, mined blocks carry payments again after an hour |
+| 2026-12-28 | Relays make a block in every turn of 10 seconds, whether a payment waits or not; a turn may pass without one: while the relay drawn for a place does not show its link, while proposers are silent, and while fewer than two thirds vote | One a minute while nothing waited was provisional and is gone: a block comes at the same time for everybody, however many pay |

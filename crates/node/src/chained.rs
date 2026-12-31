@@ -2,11 +2,12 @@
 //! proofs a block's checking asks for.
 
 use crate::locks::Coin;
-use crate::{LONG_HOLD, Node, lock, random};
+use crate::{LONG_HOLD, Node, hex, lock, now, random};
 use forks::Forks;
 use hash::Digest;
 use state::Block;
 use std::sync::MutexGuard;
+use std::sync::atomic::Ordering::Relaxed;
 use std::time::{Duration, Instant};
 use tx::{Proved, Tx};
 
@@ -14,6 +15,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// Forgets the waiting transactions and the relays' words that the new tip of `forks` leaves nothing to spend, and
     /// the refusals that held for the tip before.
     pub(crate) fn settled(&self, forks: &Forks) {
+        self.moved.store(now(), Relaxed);
         let state = forks.state();
         lock(&self.pool).settle(state);
         lock(&self.refused).retain(|(.., stands)| *stands);
@@ -56,7 +58,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         drop((pool, forks));
         self.check_aside(&asked);
         // Whether it could do them is asked again as the block is applied.
-        let _ = calls.map(|calls| calls.came(&block.txs, &self.machine));
+        let _ = calls.map(|calls| self.runs(calls, &block.txs));
         self.chain()
     }
 
@@ -89,10 +91,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         }
     }
 
-    /// The chain's lock, taken here: see [`Chain`].
+    /// The chain's lock, taken here: see [`Chain`]. If a thread died in the middle of a change to the chain the program
+    /// ends: every block after would be refused, or judged on a state of no block. Started again it opens the chain
+    /// from the disk.
     #[track_caller]
     pub(crate) fn chain(&self) -> Chain<'_> {
-        Chain(lock(&self.forks), Instant::now(), std::panic::Location::caller())
+        let forks = lock(&self.forks);
+        if let Some((height, id)) = forks.half() {
+            eprintln!(
+                "a fault over the block {} at height {height}, or one being made on it, left the chain half changed: \
+                 the node stops, and opens the chain from its files when started again",
+                hex(&id)
+            );
+            std::process::exit(1);
+        }
+        Chain(forks, Instant::now(), std::panic::Location::caller())
     }
 }
 

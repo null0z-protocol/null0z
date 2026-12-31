@@ -6,17 +6,24 @@
 //! step on as it would from its own height; the fees are the relays'. A mined block that carries payments since the
 //! relays make none is taken the same way.
 //!
+//! While the relays make none a wallet's view stands at the last final block, and what it pays names a root of then. So
+//! no step that passes lets a root go. A block does, last of all, once its payments are in and its own roots are with
+//! those of its step: a relay's block of all but the last `ANCHORS` steps, a mined one of the oldest past `ENTRIES`
+//! entries or `ROOTS` roots. The list is in the state, so every node lets go of the same.
+//!
 //! Nothing of a mined block's own header is judged here but that it stands on the one before: its work, difficulty and
 //! time are the mined chain's (`crates/forks`). Nor whether a relay's block is final: that is for its votes to say.
 
-use super::{Block, HELD, Passed, Proved, Reject, State, Undo, VERSION, check};
+use super::anchors::Roots;
+use super::full::steps;
+use super::{ANCHORS, Block, ENTRIES, HELD, Passed, Proved, Reject, State, Undo, VERSION, check};
 use calls::Machine;
 use coinbase::Registry;
 use coinbase::bonds::{Bonds, Step};
 use hash::Digest;
 use std::ops::Range;
 use turns::{Anchor, Before, Course, Settling, room};
-use tx::Bond;
+use tx::{Bond, full};
 
 /// What a state keeps once relays make the blocks.
 #[derive(Clone, PartialEq, Eq)]
@@ -41,6 +48,8 @@ pub(super) struct Turned {
     /// What was set aside for voting, and the count of the relay whose place it settled.
     pub pot: u64,
     pub place: Option<Counted>,
+    /// The roots it let go once its payments were in, the oldest step's first.
+    pub gone: Vec<Roots>,
 }
 
 /// A relay by name, and the count of its places before one more was settled (`coinbase::registry::Votes::count`).
@@ -119,6 +128,15 @@ pub fn follows(
     (read, place)
 }
 
+/// The relay that made `block`, the next after the `number`th, `course` being what follows from that one: whose turn
+/// was the round it names, as the votes have it (`finality::turn`). `None` for a mined one.
+#[must_use]
+pub fn maker(course: &Course, number: u64, block: &Block) -> Option<[u8; 32]> {
+    let relays = course.proposers(number);
+    let own = block.header.difficulty == 0 && !relays.is_empty();
+    own.then(|| relays[finality::turn(block.round, relays.len())].0)
+}
+
 impl State {
     /// What follows from the relays' blocks for the next, once they make them.
     #[must_use]
@@ -160,6 +178,14 @@ impl State {
         if turned { room(whole, before, block.header.time) } else { whole }
     }
 
+    /// Whether the calls of `block` take no more steps than it has: a relay's no more than `full::RELAYED`, however
+    /// many turns it has room for.
+    pub(super) fn has_steps_for(&self, block: &Block) -> bool {
+        let own = self.relayed.is_some() && block.header.difficulty == 0;
+        let most = if own { full::RELAYED } else { full::BLOCK };
+        steps(&block.txs) <= self.room_for(block, full::BLOCK).min(most)
+    }
+
     /// Relays make the blocks from here on: the last block is the anchor their steps are counted from, and its height
     /// the step that runs.
     pub(super) fn switch(&mut self) {
@@ -192,6 +218,18 @@ impl State {
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
         machine: &Machine,
     ) -> Result<Undo, Reject> {
+        self.judged(|state| state.runs(block, mined, now, proof_ok, machine))
+    }
+
+    /// [`State::relayed`], but for a panic.
+    fn runs(
+        &mut self,
+        block: &Block,
+        mined: &[&Block],
+        now: u64,
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
+        machine: &Machine,
+    ) -> Result<Undo, Reject> {
         let (h, own) = (&block.header, block.header.difficulty == 0);
         let course = self.course().ok_or(Reject::Difficulty)?;
         check(h.version == VERSION, Reject::Version)?;
@@ -211,12 +249,20 @@ impl State {
         let before = course.before();
         let (passed, whole) = self.passes(step);
         let pot = self.relays.votes.pot;
-        let taken = if whole { self.taken(block, mined, self.last, proof_ok, machine) } else { Err(Reject::Full) };
+        // The steps that passed are whole, and taken back whatever comes of the block.
+        self.half = false;
+        let taken = self.judged(|state| {
+            check(whole, Reject::Full)?;
+            state.taken(block, mined, state.last, proof_ok, machine)
+        });
         match taken {
             Ok(mut undo) => {
-                let turned =
-                    Turned { passed, course: before, told: self.time(), taken: mined.len(), read: 0, pot, place: None };
+                self.half = true;
+                let gone = self.anchors.cut(if own { ANCHORS } else { ENTRIES });
+                let (told, taken) = (self.time(), mined.len());
+                let turned = Turned { passed, course: before, told, taken, read: 0, pot, place: None, gone };
                 self.turn(block, last, settling, turned, &mut undo);
+                self.half = false;
                 Ok(undo)
             }
             Err(reject) => {
@@ -227,10 +273,16 @@ impl State {
     }
 
     /// Fills in what the header of `block` and its results say of the state before it and after its payments, for
-    /// whoever makes it: of a relay's block all but its time, its link and the mined block it names. Payments that the
-    /// step it is of has no more are left out. `None` if no such block can be made.
-    pub fn completes(&mut self, block: &mut Block, machine: &Machine) -> Option<()> {
-        let (step, before) = (self.course()?.step(block.header.time), self.course()?.before());
+    /// whoever makes it: of a relay's block all but its time, its link and the mined block it names. Payments, reports
+    /// and wrongs that hold no more in the step it is of are left out: they were chosen before the steps up to it
+    /// passed.
+    ///
+    /// # Errors
+    /// Why no such block can be made.
+    pub fn completes(&mut self, block: &mut Block, machine: &Machine) -> Result<(), Reject> {
+        let course = self.course().ok_or(Reject::Difficulty)?;
+        let (step, before) = (course.step(block.header.time), course.before());
+        check(self.has_steps_for(block), Reject::Steps)?;
         block.header.state = self.root();
         if block.header.difficulty == 0 {
             (block.header.version, block.header.height) = (VERSION, step);
@@ -238,18 +290,40 @@ impl State {
             block.coinbase = coinbase::pay(step, &[], [0; 32]);
         }
         let (passed, whole) = self.passes(step);
-        block.txs.retain(|tx| self.still_admits(tx).is_ok());
-        let tree = if whole { self.tree_after(&block.txs) } else { None };
-        let came = self.asks(&block.txs).and_then(|asked| asked.came(&block.txs, machine).ok());
+        self.half = false;
+        let filled = self.judged(|state| {
+            check(whole, Reject::Full)?;
+            state.fills(block, machine)
+        });
         self.back(passed, before);
-        (block.header.tree, block.results) = (tree?, came?.results);
-        block.header.txs = block.txs_root();
-        Some(())
+        filled
     }
 
-    /// Passes every step after the one that runs up to `step`, and says whether all of them passed. A stretch's lots
-    /// are drawn by the draw's value: a block's ID is its maker's to choose.
+    /// The part of [`State::completes`] once the steps up to `block` have passed: its payments, reports and wrongs, and
+    /// what follows from them.
+    fn fills(&self, block: &mut Block, machine: &Machine) -> Result<(), Reject> {
+        block.txs.retain(|tx| self.still_admits(tx).is_ok());
+        // Each beside those before it, as a block's are judged. Their signatures no step changes.
+        let mut checks = self.relays.checks.clone();
+        block.reports.retain(|report| checks.count(self.height, report));
+        for wrong in std::mem::take(&mut block.wrongs) {
+            block.wrongs.push(wrong);
+            if !self.takes(&block.wrongs, block.header.time) {
+                block.wrongs.pop();
+            }
+        }
+        block.header.tree = self.tree_after(&block.txs).ok_or(Reject::Full)?;
+        let asked = self.asks(&block.txs).ok_or(Reject::Steps)?;
+        block.results = asked.came(&block.txs, machine).map_err(|_| Reject::Machine)?.results;
+        block.header.txs = block.txs_root();
+        Ok(())
+    }
+
+    /// Passes every step after the one that runs up to `step`, and says whether all of them passed: the state is
+    /// [`State::half`] changed until the caller says otherwise. A stretch's lots are drawn by the
+    /// draw's value: a block's ID is its maker's to choose.
     fn passes(&mut self, step: u64) -> (Vec<Passed>, bool) {
+        self.half = true;
         let (mut passed, number) = (vec![], self.blocks.size());
         // A step passes by the rules of a height with one block.
         let Some(mut relayed) = self.relayed.take() else { return (passed, false) };
@@ -269,11 +343,13 @@ impl State {
     /// Takes the steps `passed` back, and with them what follows for the next block.
     fn back(&mut self, passed: Vec<Passed>, before: Before) {
         let Some(mut relayed) = self.relayed.take() else { return };
+        self.half = true;
         relayed.course.undo(before);
         self.height += 1;
         passed.into_iter().rev().for_each(|passed| self.unpass(passed));
         self.height -= 1;
         self.relayed = Some(relayed);
+        self.half = false;
     }
 
     /// What follows from `block` for the next, once its payments are in: `last` is the last mined block whose reward
@@ -303,6 +379,7 @@ impl State {
                 None => self.relays.votes.places.remove(&name),
             };
         }
+        turned.gone.into_iter().rev().for_each(|roots| self.anchors.push_front(roots));
         self.back(turned.passed, turned.course);
         if let Some(relayed) = &mut self.relayed {
             relayed.told = turned.told;

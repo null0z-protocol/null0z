@@ -15,6 +15,8 @@ use money::RELAYS_FROM;
 use peer::{Final, Message, Peer, Vote};
 use std::io;
 use std::net::SocketAddr;
+use std::path::Path;
+use std::sync::atomic::Ordering::Relaxed;
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 use tx::Proved;
@@ -33,11 +35,12 @@ const _: () = assert!(
 pub(crate) const BACK: u64 = if cfg!(test) { 10 } else { money::BACK };
 const _: () = assert!(cfg!(feature = "test-network") || money::BACK == forks::DEEPEST);
 /// The block the first decision a node knows is named by, and its ID where the release says it: the final block the
-/// release names, or before one does the block `BACK` under the height votes begin at.
+/// release names, or before one does the block `BACK` under the height votes begin at. To one since relays make the
+/// blocks a node goes from its last final block (`behind`).
 const FIRST: (u64, Option<Digest>) = match chain::CHECKPOINT {
     Some((height, ..)) if height < FROM => (FROM.saturating_sub(BACK), None),
-    None => (FROM.saturating_sub(BACK), None),
-    Some((height, id, _)) => (height, Some(id)),
+    Some((height, id, _)) if height < RELAYS_FROM => (height, Some(id)),
+    _ => (FROM.saturating_sub(BACK), None),
 };
 
 /// Between the beginnings of two walks back through one peer's final blocks. All behind one shared address have one
@@ -65,20 +68,20 @@ pub(crate) struct Here<'a> {
 
 impl Here<'_> {
     /// Whether the active chain's mined block `id` has another on it. One since relays make the blocks counts only once
-    /// this node's own last final block is `turns::ALONE` old, whichever its miner names.
+    /// this node's own last final block is old enough (`turns::opens`), whichever its miner names.
     fn grown(&self, id: &Id) -> bool {
-        let last = self.forks.last().and_then(|last| self.forks.header(&last.at.1)).map_or(0, |last| last.time);
+        let opens = turns::opens(self.forks.last().and_then(|last| self.forks.header(&last.at.1)).as_ref());
         self.forks.header(id).filter(|header| header.difficulty > 0).is_some_and(|header| {
-            header.height + 1 < self.forks.mined() && (header.height < RELAYS_FROM || turns::alone(last, self.now))
+            header.height + 1 < self.forks.mined() && (header.height < RELAYS_FROM || self.now >= opens)
         })
     }
 }
 
 impl Judge for Here<'_> {
-    fn fresh(&self, block: &Id) -> bool {
+    fn fresh(&self, block: &Id, round: u32) -> bool {
         let mined = self.forks.header(block).is_some_and(|header| header.difficulty > 0);
         if !mined {
-            return lock(self.making).fresh(block, self.forks, self.now);
+            return lock(self.making).fresh(block, self.forks, self.now, round);
         }
         let on = self.forks.number(block).is_some_and(|number| on(self.forks, block, number));
         self.forks.good(block) && on && self.grown(block)
@@ -86,16 +89,17 @@ impl Judge for Here<'_> {
 }
 
 impl votes::Chain for Here<'_> {
+    /// One this node refuses unjudged is as one that has not come: what it says of that goes by the same rules.
     fn known(&self, block: &Id) -> bool {
-        lock(self.making).known(block)
-            || self.forks.header(block).is_some_and(|header| header.difficulty > 0) && self.forks.judged(block)
+        let mined = || self.forks.header(block).is_some_and(|header| header.difficulty > 0);
+        !self.forks.refuses(block) && (lock(self.making).known(block) || mined() && self.forks.judged(block))
     }
 
-    fn proposal(&self) -> Option<Id> {
+    fn proposal(&self, round: u32) -> Option<Id> {
         let above = |number: &u64| self.forks.last().is_none_or(|last| *number > last.at.0);
         let numbers = (FROM..=top(self.forks)).rev().take_while(above);
         let mut above = numbers.filter_map(|number| self.forks.at(usize::try_from(number).ok()?));
-        above.find(|id| self.grown(id)).or_else(|| lock(self.making).proposal(self.forks, self.now))
+        above.find(|id| self.grown(id)).or_else(|| lock(self.making).proposal(self.forks, self.now, round))
     }
 
     fn sign(&self, vote: &Digest) -> Option<[u8; T_SIGNATURE]> {
@@ -107,6 +111,11 @@ impl votes::Chain for Here<'_> {
             return Some(Box::new(*self.identity.key()));
         }
         lock(self.known).iter().find(|(name, _)| name == relay).map(|(_, key)| key.clone())
+    }
+
+    fn punished(&self, after: u64) -> bool {
+        let state = self.forks.state();
+        state.voted(after).is_none_or(|step| coinbase::bonds::may(step, state.height()))
     }
 }
 
@@ -128,7 +137,8 @@ fn on(forks: &Forks, id: &Digest, number: u64) -> bool {
 
 /// What a block mined on the mined chain of `forks` names as the last final block: the newest this node knows on its
 /// chain, unless the last mined one names a higher one, for none names a lower block than the one before it. Zeros
-/// below the height relays vote from.
+/// below the height relays vote from. One final here without a proof is named only since relays make the blocks: the
+/// release's, which others have proven.
 pub(crate) fn names(forks: &Forks) -> Digest {
     let state = forks.state();
     if state.height() < money::VOTES_FROM {
@@ -136,7 +146,8 @@ pub(crate) fn names(forks: &Forks) -> Digest {
     }
     let tip = forks.mined_tip().and_then(|tip| forks.header(&tip)).map_or([0; 64], |tip| tip.last);
     let named = forks.number(&tip);
-    let last = forks.last().filter(|last| !last.proof.is_empty()).map(|last| last.at);
+    let shown = |last: &&forks::Last| !last.proof.is_empty() || money::relays_make(last.at.0);
+    let last = forks.last().filter(shown).map(|last| last.at);
     match last {
         Some((number, id)) if on(forks, &id, number) && named.is_none_or(|named| number >= named) => id,
         _ => tip,
@@ -157,9 +168,40 @@ pub(crate) fn stays(block: &Id, blocks: Option<u64>, how: &Result<Finished, Refu
     format!("the relays voted block {} final, but this node keeps its own chain and votes no more. {why}", hex(block))
 }
 
+/// What a node says once its chain goes past the `height` of the release's block, `id`, without it.
+fn strays(height: u64, id: &Id) -> String {
+    format!(
+        "this node's chain goes past height {height} without the block its release names there, {}: that chain is not \
+         the network's. The node takes no block, vote or proof further on it and mines no more. It goes over to the \
+         release's chain once a peer has that, but not from a final block of another: then stop the node, move its \
+         chain out of its folder and start it again: docs/running.md, \"When the relays are on another chain\".",
+        hex(id)
+    )
+}
+
+/// The votes of the node whose directory is `dir` and whose chain is `forks`, with the proof of its last final block.
+/// Where the chain has that block without it, the votes' folder may have it, a relay's always: it was checked as it
+/// came, and lies there after its hash, so one that a cut-off broke off is not read.
+pub(crate) fn voting(dir: &Path, forks: &mut Forks, zero: Id) -> Voting {
+    let mut votes = Voting::open(dir, zero, latest(forks));
+    let own = |last: &forks::Last| Some((last.at, votes.proof_of(&last.at.1)?.encode()));
+    if let Some(newest) = proof(forks) {
+        votes.knows(newest);
+    } else if let Some((at, own)) = forks.last().and_then(own) {
+        forks.regains(at, &own);
+    }
+    votes
+}
+
 /// The proof of the last final block as `forks` keeps it: none for the one that names the first decision.
 fn proof(forks: &Forks) -> Option<Final> {
     Final::decode(&forks.last()?.proof)
+}
+
+/// The last final block if a relay made it and its proof is not here.
+pub(crate) fn unshown(forks: &Forks, votes: &Voting) -> Option<Id> {
+    let last = forks.last().filter(|last| money::relays_make(last.at.0) && last.proof.is_empty())?;
+    votes.proof_of(&last.at.1).is_none().then_some(last.at.1)
 }
 
 /// The proof of the block that became final here after the block `after`, if it is kept.
@@ -172,7 +214,7 @@ type Sends = Vec<(Option<SocketAddr>, Vec<u8>)>;
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
     /// What the votes ask of this node, its chain being `forks`.
-    fn here<'a>(&'a self, forks: &'a Forks) -> Here<'a> {
+    pub(crate) fn here<'a>(&'a self, forks: &'a Forks) -> Here<'a> {
         Here { forks, making: &self.making, now: self.now(), identity: &self.identity, known: &self.known }
     }
 
@@ -214,6 +256,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             let newest = votes.newest().cloned().or_else(|| proof(&forks));
             let split = votes.split().into_iter().flatten().cloned();
             greeting.extend(newest.into_iter().chain(split).map(|proof| Message::Final(Box::new(proof)).encode()));
+            let lacks = unshown(&forks, &votes).filter(|_| self.relay.is_some());
+            greeting.extend(lacks.map(|block| Message::GetProof(block).encode()));
             greeting.extend(votes.rests().into_iter().map(|vote| Message::Vote(Box::new(vote)).encode()));
         }
         self.votes_came(forks, votes, None, sends, changed);
@@ -275,6 +319,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if self.outlasted(&forks) {
             return Ok(());
         }
+        if self.passes(&forks, &vote) {
+            return Ok(());
+        }
         let heard = votes.hears(&vote, &self.here(&forks), Instant::now());
         let runs = (votes.after().0, votes.decision().map_or(0, Decision::round));
         let signed = heard != Heard::Forged && self.times(&vote, heard, runs, &self.here(&forks));
@@ -315,17 +362,29 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             let list = ours.zip(forks.voters(named, BACK));
             shown = list.map_or(shown, |(header, list)| votes.skips(proof, header.time, self.now(), list, &here));
             if matches!(shown, Shown::Ahead | Shown::Dropped) {
-                asks = self.falls_behind(&forks, proof, from, &here).map(|asks| asks.encode());
+                match self.falls_behind(&forks, proof, from, &here) {
+                    Ok(message) => asks = message.map(|asks| asks.encode()),
+                    Err(forged) => shown = forged,
+                }
             }
         } else if shown == Shown::Dropped
-            && let Some(own) = has(&forks, &votes, &proof.after.1)
             && let Some(list) = forks.voters(&proof.after.1, BACK)
         {
-            shown = votes.splits(&own, proof, &list, &here);
-            if shown == Shown::Final {
-                eprintln!("two blocks are final after the one at {}: this node keeps to its own", proof.after.0);
-                sends.push((Some(from), Message::Final(Box::new(proof.clone())).encode()));
-                sends.push((None, Message::Final(Box::new(own)).encode()));
+            let own = has(&forks, &votes, &proof.after.1);
+            if own.is_none() && unshown(&forks, &votes) == Some(proof.block) {
+                shown = votes.regains(proof, &list, &here);
+                if shown == Shown::Final
+                    && let Some(number) = forks.number(&proof.block)
+                {
+                    forks.regains((number, proof.block), &proof.encode());
+                }
+            } else if let Some(own) = own {
+                shown = votes.splits(&own, proof, &list, &here);
+                if shown == Shown::Final {
+                    eprintln!("two blocks are final after the one at {}: this node keeps to its own", proof.after.0);
+                    sends.push((Some(from), Message::Final(Box::new(proof.clone())).encode()));
+                    sends.push((None, Message::Final(Box::new(own)).encode()));
+                }
             }
         }
         let further = self.parts(&forks, proof, from).map(|block| Message::GetProof(block).encode());
@@ -402,14 +461,21 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Whether this node's last final block is so old that nothing its relays sign says any more which chain is the
-    /// network's: then it takes no vote and no proof, says so in the log once, and goes on by the final block a newer
-    /// release names (`FIRST`).
+    /// network's: then it takes no vote and no proof, and goes on by the final block its release names, or says in the
+    /// log once that it takes a newer one (`FIRST`, `Node::goes_to`). It takes none either once its chain goes past the
+    /// release's block without it, whoever signs there, and says that once.
     fn outlasted(&self, forks: &Forks) -> bool {
+        if let Some((height, id)) = forks.release().filter(|_| forks.astray().is_some()) {
+            if !self.strayed.swap(true, Relaxed) {
+                eprintln!("{}", strays(height, &id));
+            }
+            return true;
+        }
         let blocks = forks.state().height();
         let at = |id| Some((forks.step(id)?, forks.header(id)?.time));
         let old = |id| at(id).is_some_and(|at| chain::outlived(at, blocks, self.now()));
         let Some(last) = forks.last().filter(|last| old(&last.at.1)) else { return false };
-        if lock(&self.unmarked).replace(last.at.1) != Some(last.at.1) {
+        if Self::goes_to(forks).is_none() && lock(&self.unmarked).replace(last.at.1) != Some(last.at.1) {
             let height = last.at.0;
             eprintln!(
                 "the last final block here, {height}, is too old to go on from by votes: a newer release names a later one"
@@ -443,7 +509,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             lock(&self.making).begins(last.at.0, slow);
         }
         let here = self.here(forks);
-        let new = kept.into_iter().filter(|vote| votes.hears(vote, &here, Instant::now()) == Heard::New);
+        let kept = kept.into_iter().filter(|vote| !self.passes(forks, vote));
+        let new = kept.filter(|vote| votes.hears(vote, &here, Instant::now()) == Heard::New);
         let new: Vec<Vote> = new.collect();
         for vote in &new {
             lock(&self.making).hears(vote, None, votes);
@@ -464,6 +531,15 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         sends: &mut Sends,
     ) -> Option<bool> {
         let mined = forks.mined_tip();
+        // A relay has the proof on the disk before the file `final` names its block, and before it signs in the next
+        // decision: where that fails, that file has it.
+        let filed = self.relay.is_none() || votes.holds(proof.clone());
+        forks.marks_alone(filed);
+        // It may lie here without its payments' proofs, from a way this node was on ([`Node::catches_up`]).
+        let made = forks.header(&proof.block).filter(|header| header.difficulty == 0).map(|header| header.time);
+        if made.is_some_and(|made| lock(&self.away).missed(made)) {
+            forks.trusts(proof.block);
+        }
         let marked = forks.finish(&proof.block, &proof.encode(), BACK, self.now(), |asked| self.proven(asked));
         match marked {
             Ok(Finished::Final(changed)) => {
@@ -486,9 +562,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Says in the log, once, that this node keeps its chain though the relays voted `block` final, `how` being why it
-    /// is not taken here.
+    /// is not taken here. Of a chain without the release's block [`Node::outlasted`] says more.
     pub(crate) fn keeps(&self, forks: &Forks, block: &Id, how: &Result<Finished, Refused>) {
-        if lock(&self.unmarked).replace(*block) != Some(*block) {
+        if *how != Err(Refused::Astray) && lock(&self.unmarked).replace(*block) != Some(*block) {
             eprintln!("{}", stays(block, forks.against(block), how));
         }
     }

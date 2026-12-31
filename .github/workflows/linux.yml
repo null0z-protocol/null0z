@@ -91,8 +91,9 @@ jobs:
         run: |
           sudo fallocate -l 12G /mnt/more && sudo chmod 600 /mnt/more && sudo mkswap /mnt/more && sudo swapon /mnt/more
           free -g
-      - run: cargo test --locked --no-run -j 2
-      - run: cargo test --locked -j 2 -- --test-threads=1
+      # All but the wallet's, which take as long as the rest together and have the job below.
+      - run: cargo test --locked --no-run -j 2 --workspace --exclude wallet
+      - run: cargo test --locked -j 2 --workspace --exclude wallet -- --test-threads=1
       - run: cargo clippy --locked --all-targets -j 2 -- -D warnings
       # The servers' build: the public test network's node, which the workspace's own runs do not build.
       - run: cargo clippy --locked -p node --all-targets -j 2 --features node/public-test-network -- -D warnings
@@ -103,6 +104,27 @@ jobs:
         run: |
           rustup target add wasm32-unknown-unknown
           cargo fetch --locked && cargo test --locked -j 2 -p tests
+      - name: What ended it
+        if: failure()
+        run: |
+          free -m
+          sudo dmesg | grep -i -E 'out of memory|oom|killed process' | tail -20
+
+  wallet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    # As the job above: no debug information, one test at a time and room to swap.
+    env:
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_INCREMENTAL: 0
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Room to swap
+        run: |
+          sudo fallocate -l 12G /mnt/more && sudo chmod 600 /mnt/more && sudo mkswap /mnt/more && sudo swapon /mnt/more
+          free -g
+      - run: cargo test --locked --no-run -j 2 -p wallet
+      - run: cargo test --locked -j 2 -p wallet -- --test-threads=1
       - name: What ended it
         if: failure()
         run: |

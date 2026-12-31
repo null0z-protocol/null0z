@@ -34,13 +34,13 @@ use crate::{BROKEN, FORGED, Node, counts, lock, random};
 use chain::Header;
 use coinbase::Miner;
 use finality::Decision;
-use forks::Forks;
+use forks::{Forks, Refused};
 use hash::Digest;
 use keys::node_name;
 use mempool::Room;
 use money::RELAYS_FROM;
 use peer::{Made, Message, Peer, Vote};
-use state::{Block, Machine, State};
+use state::{Block, Machine, Reject, Report, State, Wrong};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::io;
@@ -56,11 +56,17 @@ const VOTE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2_000 
 const MORE: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 2_000 });
 const LONGEST: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 60 });
 /// A voter refuses a block for a payment it leaves out only while the decisions of the last `WINDOW` seconds took less
-/// than `BUDGET` more than a round each, whoever caused it. Provisional.
+/// than `BUDGET` more than a round and a turn each, whoever caused it. Provisional.
 const WINDOW: u64 = 60 * TURN;
 const BUDGET: Duration = Duration::from_secs(if cfg!(test) { 3 } else { 30 });
+/// The time of a decision that is not counted as lost, a turn: until then no relay's block could be there, and a vote
+/// may have had the rounds begin at once. In tests as much shorter as the waits.
+const FREE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { TURN });
 /// How long all have known of a payment that a block should have. Provisional.
 const KNOWN: Duration = Duration::from_secs(2 * TURN);
+/// How long before its relay's turn to show a place's link is over a voter takes a block without it: the clock of who
+/// made the block may be so far ahead, 3 seconds, or as much of a turn on the test network.
+const EARLIER: Duration = Duration::from_millis(100 * AHEAD * TURN);
 /// Between two asks for a block that was named and has not come, or for its payments, each of other peers.
 const AGAIN: Duration = Duration::from_millis(if cfg!(test) { 200 } else { 1_000 });
 /// How long a peer may owe the payments it was asked for, and the points it is blamed with after that.
@@ -78,6 +84,10 @@ const SHARE: usize = 2;
 const REASONS: usize = 65_536;
 /// How many places before its own a link may come: from a node with the final block before that place.
 const EARLY: u64 = 2;
+
+/// What tells one mined block with payments from another while it is mined: the mined block before it, the final one it
+/// names and the state it is on, its step, its payments' IDs, its reports and its wrongs.
+pub(crate) type Tried = ([Digest; 3], u64, Vec<Digest>, Vec<Report>, Vec<Wrong>);
 
 /// What this node knows of the relays' blocks in the decision that runs.
 #[derive(Default)]
@@ -102,7 +112,7 @@ pub(crate) struct Making {
     early: Vec<(SocketAddr, u64, Link)>,
     /// The payments that were a reason to refuse a block, each with the number of its one decision.
     reasons: HashMap<Digest, u64>,
-    /// How much longer than a round each the last decisions took.
+    /// How much longer than a round and a turn each the last decisions took.
     lost: Duration,
     /// The way to the network's last final block, while this node is far behind it.
     pub behind: Option<Behind>,
@@ -115,6 +125,10 @@ struct Named {
     rounds: Vec<([u8; 32], u32)>,
     /// Whether a proof names it.
     proven: bool,
+    /// Whether it is asked for without its payments' proofs ([`Behind::is_old`]).
+    old: bool,
+    /// Since when it is named, until its lack is said in the log.
+    since: Option<Instant>,
     from: Option<SocketAddr>,
     /// When it or what it lacks is asked for next, and how many times that was.
     at: Instant,
@@ -145,12 +159,12 @@ struct Coming {
 
 /// What a voter goes by in a block that follows every rule.
 struct Facts {
-    /// Whether it settles no place, holds no payment and names no newer mined block.
-    bare: bool,
     /// The place it settles by no link.
     unlinked: Option<u64>,
     /// The payments it leaves out and should carry ([`mempool::Mempool::left_out`]).
     left: Vec<Digest>,
+    /// The round it was made for.
+    round: u32,
 }
 
 /// The first place of the draw that no block has settled, since it is open here.
@@ -166,9 +180,10 @@ struct Place {
 }
 
 impl Place {
-    /// Whether a block may settle it by no link: its relay has none, or has not shown it for a whole turn.
-    fn passed(&self) -> bool {
-        self.link.is_none() && (!self.linked || self.opened.elapsed() >= Duration::from_secs(TURN))
+    /// Whether a block may settle it by no link: its relay has none, or has not shown it for a whole turn, less what is
+    /// `early`.
+    fn passed(&self, early: Duration) -> bool {
+        self.link.is_none() && (!self.linked || self.opened.elapsed() + early >= Duration::from_secs(TURN))
     }
 }
 
@@ -226,7 +241,7 @@ impl Named {
             let first = self.from.filter(|_| self.asked == 0);
             let to = first.or_else(|| peers.get(self.asked % peers.len().max(1)).copied());
             self.asked += 1;
-            to.map(|to| (to, Message::GetMade(id)))
+            to.map(|to| (to, if self.old { Message::GetLight(id) } else { Message::GetMade(id) }))
         };
         (0..most.min(peers.len().max(1))).filter_map(|_| turn()).collect()
     }
@@ -303,7 +318,9 @@ impl Making {
         let way = self.behind.as_ref().map_or_else(Vec::new, Behind::oldest);
         self.named.iter_mut().for_each(|named| named.proven = false);
         for id in way.into_iter().chain(last) {
-            self.names(id, from, Duration::ZERO).proven = true;
+            let old = self.behind.as_ref().is_some_and(|behind| behind.is_old(&id));
+            let named = self.names(id, from, Duration::ZERO);
+            (named.proven, named.old) = (true, old);
         }
         self.tidies();
     }
@@ -313,7 +330,9 @@ impl Making {
         let at = self.named.iter().position(|named| named.id == id).unwrap_or(self.named.len());
         if at == self.named.len() {
             let at = Instant::now() + wait;
-            self.named.push(Named { id, rounds: vec![], proven: false, from, at, times: 0, asked: 0, got: None });
+            let (proven, old, since) = (false, false, Some(Instant::now()));
+            let (rounds, times, asked, got) = (vec![], 0, 0, None);
+            self.named.push(Named { id, rounds, proven, old, since, from, at, times, asked, got });
         }
         &mut self.named[at]
     }
@@ -353,29 +372,38 @@ impl Making {
         self.own.as_ref().is_some_and(|own| own.header.id() == *id)
     }
 
-    /// The block this relay would propose on the last final block of `forks`, by its clock `now`.
-    pub fn proposal(&self, forks: &Forks, now: u64) -> Option<Digest> {
-        let last = forks.last()?.at.1;
-        let own = self.own.as_ref().map(|own| &own.header);
-        own.filter(|own| own.prev == last && turns::timely(own.time, now)).map(Header::id)
+    /// Has the place that is open be open for so long.
+    #[cfg(all(test, feature = "relay-blocks"))]
+    pub fn waited(&mut self, time: Duration) {
+        self.place.as_mut().unwrap().opened = Instant::now().checked_sub(time).unwrap();
     }
 
-    /// Whether this voter would have the relay's block `id` (spec: "Relays make the blocks"). One that leaves out a
-    /// payment all know of is refused for it in one decision, and not at all once the last ones took too long.
-    pub fn fresh(&mut self, id: &Digest, forks: &Forks, now: u64) -> bool {
+    /// The block this relay would propose on the last final block of `forks` in this `round`, which it names from then
+    /// on, by its clock `now`.
+    pub fn proposal(&mut self, forks: &Forks, now: u64, round: u32) -> Option<Digest> {
+        let last = forks.last()?.at.1;
+        let on = |own: &&mut Block| own.header.prev == last && turns::timely(own.header.time, now);
+        let own = self.own.as_mut().filter(on)?;
+        own.names(round);
+        Some(own.header.id())
+    }
+
+    /// Whether this voter would have the relay's block `id`, proposed in this `round` (spec: "Relays make the blocks").
+    /// One that leaves out a payment all know of is refused for it in one decision, and not at all once the last ones
+    /// took too long.
+    pub fn fresh(&mut self, id: &Digest, forks: &Forks, now: u64, round: u32) -> bool {
         if self.owns(id) {
-            return self.proposal(forks, now).is_some();
+            return self.proposal(forks, now, round) == Some(*id);
         }
         let (Some(Some(facts)), Some(header)) = (self.facts.get(id), forks.header(id)) else { return false };
         let place = |of: u64| self.place.as_ref().filter(|at| at.number == of);
-        let linked = facts.unlinked.is_none_or(|of| place(of).is_some_and(Place::passed));
+        let linked = facts.unlinked.is_none_or(|of| place(of).is_some_and(|at| at.passed(EARLIER)));
         let fits = forks.good(id) && turns::timely(header.time, now) && forks.ripe(id);
-        if facts.bare || !linked || !fits {
+        if facts.round != round || !linked || !fits {
             return false;
         }
         let left = facts.left.clone();
-        let round = self.named.iter().find(|named| named.id == *id).and_then(Named::last);
-        !self.refuses(left, round.unwrap_or(0))
+        !self.refuses(left, round)
     }
 
     /// Whether this voter refuses a block proposed in this `round` for what it leaves out, which is noted then: not for
@@ -399,16 +427,22 @@ impl Making {
     }
 }
 
-/// How long the rounds before `round` took, all of their waits over.
+/// What a decision lost before its `round`, but for [`FREE`]. By the round alone, and by no clock of this node's: so
+/// all who have the same final blocks count alike.
 fn lost(round: u32) -> Duration {
+    waits(round).saturating_sub(FREE)
+}
+
+/// How long the rounds before `round` took, all of their waits over.
+fn waits(round: u32) -> Duration {
     let wait = |first: Duration, round: u32| (first + MORE * round).min(LONGEST);
     // Past the longest wait the count is over any limit.
     (0..round.min(64)).map(|round| wait(PROPOSAL, round) + 2 * wait(VOTE, round)).sum()
 }
 
-/// How much longer than a round each the decisions took whose blocks are of the last `WINDOW` seconds before the last
-/// final one, by the rounds their proofs say (`round`). One of a relay's block whose proof this node does not have, as
-/// after it caught up, took nobody knows how long: it counts as `BUDGET`.
+/// How much longer than a round and a turn each the decisions took whose blocks are of the last `WINDOW` seconds before
+/// the last final one, by the rounds their proofs say (`round`). One of a relay's block whose proof this node does not
+/// have, as after it caught up, took nobody knows how long: it counts as `BUDGET`.
 pub(crate) fn lately(forks: &Forks, round: impl Fn(&Digest) -> Option<u32>) -> Duration {
     let Some((number, id)) = forks.last().map(|last| last.at) else { return Duration::ZERO };
     let since = forks.header(&id).map_or(0, |last| last.time.saturating_sub(WINDOW));
@@ -452,10 +486,45 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         if RELAYS_FROM == u64::MAX {
             return;
         }
+        self.there();
         self.places();
         self.catches_up();
         self.asks_for();
         self.candidate();
+    }
+
+    /// Notes that this node has a peer, if it has, and lets the proofs go that are kept for long enough.
+    fn there(&self) {
+        let (now, mut forks) = (self.now(), self.chain());
+        if let Err(e) = forks.lets_go(now) {
+            eprintln!("old proofs of payments were not deleted: {e}");
+        }
+        let last = forks.last().and_then(|last| forks.header(&last.at.1)).map_or(0, |h| h.time);
+        drop(forks);
+        if !self.voters().is_empty() {
+            lock(&self.away).here(now, last);
+        }
+    }
+
+    /// Takes from the peer at `at` a relay's block without its payments' proofs, if it was asked for so.
+    ///
+    /// # Errors
+    /// If it is not what its header says: no honest node passes one on.
+    pub(crate) fn light(&self, at: SocketAddr, block: Block) -> io::Result<()> {
+        let id = block.header.id();
+        let asked = |named: &&mut Named| named.old && named.got.is_none();
+        // With a merge in the place of its proofs it is of no use here: another peer has it without.
+        if !block.merge.is_empty() || lock(&self.making).lacks(&id).is_none_or(|named| !asked(&named)) {
+            return Ok(());
+        }
+        if !block.rooted() {
+            return Err(self.blame(at, BROKEN));
+        }
+        if let Some(named) = lock(&self.making).lacks(&id).filter(asked) {
+            named.got = Some(Got::Waits(Arc::new(block), Some(at)));
+        }
+        self.asks_for();
+        Ok(())
     }
 
     /// Takes from the peer at `at` what it says of relays' blocks.
@@ -551,7 +620,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     fn places(&self) {
         let (me, forks) = (node_name(self.identity.key()), self.chain());
         self.counts(&forks);
-        let Some(course) = forks.state().course() else { return };
+        let Some(course) = forks.state().course() else {
+            // Hashed from the block on that brings its word, that of the bond the course begins with: all of it takes a
+            // slow machine longer than there is from the last mined block to the end of the first place.
+            let own = forks.state().bonds().iter().filter(|(_, held)| held.live() && held.name == me).last();
+            let word = own.and_then(|(_, held)| held.links.map(|_| held.top.1));
+            self.links.makes(&self.identity, word.as_slice());
+            return;
+        };
         self.links.makes(&self.identity, &course.words(&me));
         let Some((place, by)) = course.open(self.now()) else { return };
         let mut making = lock(&self.making);
@@ -671,6 +747,14 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                         let again = header.difficulty == 0 && Some(header.prev) == last;
                         ready.extend(forks.block(&named.id).filter(|_| again).map(|block| (Arc::new(block), None)));
                     } else if named.at <= Instant::now() {
+                        let lacks = |since: &mut Instant| since.elapsed() >= Duration::from_secs(60);
+                        if named.proven && named.since.take_if(lacks).is_some() {
+                            eprintln!(
+                                "the final block {} has not come with the proofs of its payments: this node goes on \
+                                 asking and takes it no other way",
+                                crate::hex(&named.id)
+                            );
+                        }
                         asks.extend(named.again(owed, &peers, behind.is_some()));
                     }
                 }
@@ -804,17 +888,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// proof waited for.
     fn comes(&self, block: &Arc<Block>, from: Option<SocketAddr>) {
         let id = block.header.id();
+        let whole = !block.txs.iter().any(Tx::pruned);
         let mut making = lock(&self.making);
-        making.holds(block);
+        if whole {
+            making.holds(block);
+        }
         let mut proposed = false;
         for named in making.named.iter_mut().filter(|named| named.id == id) {
             (named.got, proposed) = (Some(Got::Whole), !named.rounds.is_empty());
         }
         drop(making);
-        if let Some(copy) = again(block).filter(|_| proposed) {
+        if let Some(copy) = again(block).filter(|_| proposed && whole) {
             self.says(from, &Message::Made(Box::new(Made::of(copy))));
         }
-        let mut forks = self.chain_after(Some(block));
+        let mut forks = self.chain_after(whole.then_some(&**block));
         let wanted = forks.wanted() == Some(id);
         let judged = self.judges(&mut forks, block);
         drop(forks);
@@ -840,25 +927,23 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Checks a relay's `block` whole on the last final one and notes what a voter goes by in it. False if a block it
-    /// names is not here yet.
+    /// names is not here yet. One that came without its payments' proofs is kept for the votes' word alone.
     fn judges(&self, forks: &mut Forks, block: &Block) -> bool {
         let (h, id) = (&block.header, block.header.id());
         let before = forks.header(&h.prev).map_or(0, |before| before.time);
         let course = forks.state().course();
         let open = course.and_then(|course| course.open(h.time)).map(|(place, _)| place);
-        let newer = course.is_some_and(|course| course.mined().1 != h.last);
         let mut facts = None;
-        let took = forks.proposed(
-            block,
-            self.now(),
-            |asked| self.proven(asked),
-            |after| {
-                let known = Instant::now().checked_sub(KNOWN);
-                let left = known.map_or_default(|by| lock(&self.pool).left_out(block, before, after, by));
-                let bare = open.is_none() && block.txs.is_empty() && !newer;
-                facts = Some(Facts { bare, unlinked: open.filter(|_| block.link.is_none()), left });
-            },
-        );
+        let after = |after: &State| {
+            let known = Instant::now().checked_sub(KNOWN);
+            let left = known.map_or_default(|by| lock(&self.pool).left_out(block, before, after, by));
+            facts = Some(Facts { unlinked: open.filter(|_| block.link.is_none()), left, round: block.round });
+        };
+        let took = if block.txs.iter().any(Tx::pruned) {
+            forks.without(block)
+        } else {
+            forks.proposed(block, self.now(), |asked| self.proven(asked), after)
+        };
         match took {
             // One that is not on the last final block says nothing yet.
             Ok(()) if facts.is_none() => {}
@@ -884,10 +969,10 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         again(&own).map(|own| Message::Made(Box::new(Made::of(own))))
     }
 
-    /// Makes this relay's own block for the turn that runs, once, if one is due: a place is open, by its link or
-    /// because that did not come for a whole turn, or a payment waits. One that breaks a rule for what it carries, or
-    /// whose large payment the step has no more, is made again with less ([`Fill`]). None in a decision it signs
-    /// nothing in ([`Node::among`]).
+    /// Makes this relay's own block for the turn that runs, once, whether a payment waits or not. Where a place is
+    /// open it settles that, by its link or because that did not come for a whole turn. One that breaks a rule for what
+    /// it carries, or whose large payment the step has no more, is made again with less ([`Fill`]). None in a decision
+    /// it signs nothing in ([`Node::among`]).
     fn candidate(&self) {
         let (me, now) = (node_name(self.identity.key()), self.now());
         let time = now.saturating_sub(TURN - 1).next_multiple_of(TURN);
@@ -909,24 +994,23 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let open = course.open(time).map(|(place, _)| place);
         let link = match open.map(|open| making.place.as_ref().filter(|at| at.number == open)) {
             None => None,
-            Some(Some(at)) if at.link.is_some() || at.passed() => at.link,
+            Some(Some(at)) if at.link.is_some() || at.passed(Duration::ZERO) => at.link,
             Some(_) => return,
         };
-        if open.is_none() && lock(&self.pool).waiting() == 0 {
-            return;
-        }
         making.tried = time;
         drop(making);
         let (Some(before), Some(mined)) = (forks.header(&last).map(|last| last.time), forks.ripest()) else { return };
         let made = |what| {
-            let fill = |state: &mut State, machine: &Machine| {
-                let block = self.filled(state, machine, (before, time), (mined, link), what)?;
-                (open.is_some() || !block.txs.is_empty()).then_some(block)
-            };
-            forks.makes(now, |asked| self.proven(asked), fill).unwrap_or_else(|e| {
+            let fill =
+                |state: &mut State, machine: &Machine| self.filled(state, machine, (before, time), (mined, link), what);
+            let (block, refused) = forks.makes(now, |asked| self.proven(asked), fill).unwrap_or_else(|e| {
                 eprintln!("this relay's block cannot be made: {e:?}");
                 None
-            })
+            })?;
+            if refused == Some(Refused::Fault) {
+                self.failed_on(&block);
+            }
+            refused.is_none().then_some(block)
         };
         let own = [Fill::Lone, Fill::Best, Fill::Bare].into_iter().find_map(made);
         drop(forks);
@@ -948,7 +1032,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         block.link = link;
         if what != Fill::Bare {
             (block.reports, block.wrongs) = self.carries(state, step, time);
-            let (beside, hidden) = (block.encode().len() + mempool::RESULTS, self.stemming());
+            let (beside, hidden) = (block.encode().len() + mempool::RESULTS, self.withheld());
             let (whole, pool) = (Room::of(state, 0), lock(&self.pool));
             let (whole, turned) = (whole.beside(beside), whole.turned(before, time).beside(beside));
             let best = match what {
@@ -959,7 +1043,15 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             let told = best.into_iter().filter(|tx| !hidden.contains(&tx.id())).take(state::HELD);
             block.txs = told.filter_map(|tx| Tx::decode(&tx.encode())).collect();
         }
-        state.completes(&mut block, machine)?;
+        // Most turns have no large payment: nothing is run for a block that would not be taken.
+        if what == Fill::Lone && block.txs.is_empty() {
+            return None;
+        }
+        let done = state.completes(&mut block, machine);
+        if done == Err(Reject::Fault) {
+            self.failed_on(&block);
+        }
+        done.ok()?;
         (what != Fill::Lone || !block.txs.is_empty()).then_some(block)
     }
 
@@ -976,24 +1068,53 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         (header.version, header.height, header.prev) = (state::VERSION, end.height, prev);
         header.difficulty = end.difficulty(time);
         block.coinbase = coinbase::mined(end.height, to, money::reward(end.height), *random()?);
-        let last = forks.header(&last).map_or(0, |last| last.time);
-        if turns::kind(&block.header, last) == Kind::Back {
+        if turns::kind(&block.header, turns::opens(forks.header(&last).as_ref())) == Kind::Back {
             let state = forks.state();
             let step = state.course().map_or(end.height, |course| course.step(time));
             (block.reports, block.wrongs) = self.carries(state, step, time);
-            let (beside, hidden) = (block.encode().len() + mempool::RESULTS, self.stemming());
+            let (beside, hidden) = (block.encode().len() + mempool::RESULTS, self.withheld());
             let pool = lock(&self.pool);
             let best = pool.template(Room::of(state, 0).beside(beside));
             let told = best.into_iter().filter(|tx| !hidden.contains(&tx.id()));
             block.txs = told.filter_map(|tx| Tx::decode(&tx.encode())).collect();
             drop(pool);
-            if forks.completes(&mut block).is_none() {
-                return Ok(None);
+            if !self.holds(forks, &mut block, step) {
+                (block.reports, block.wrongs, block.txs) = Default::default();
+                if forks.completes(&mut block).is_err() {
+                    return Ok(None);
+                }
             }
         } else {
             block.header.txs = block.txs_root();
         }
         Ok(Some((block, end.key())))
+    }
+
+    /// Fills in the rest of the mined `block`, of this `step`, which carries payments on the state of `forks`, and says
+    /// whether it follows every rule there: some are of the block as a whole, and it was filled before the steps up to
+    /// it passed. A miner asks for its next block many times a second, so what was found of the last is kept.
+    fn holds(&self, forks: &mut Forks, block: &mut Block, step: u64) -> bool {
+        let (made, h) = (forks.completes(block), &block.header);
+        let ids = block.txs.iter().map(Tx::id).collect();
+        let of = ([h.prev, h.last, h.state], step, ids, block.reports.clone(), block.wrongs.clone());
+        let known = lock(&self.tried).as_ref().filter(|(tried, _)| *tried == of).map(|(_, holds)| *holds);
+        if let Some(holds) = known {
+            return holds && made.is_ok();
+        }
+        let rules = |()| forks.tries(block, self.now(), |asked| self.proven(asked));
+        let tried = made.map_err(Refused::Invalid).and_then(rules);
+        // A failed read says nothing of the block: it is tried again when the next is asked for.
+        if let Err(Refused::Disk(_)) = tried {
+            self.unreadable(forks);
+            return false;
+        }
+        match &tried {
+            Err(Refused::Fault | Refused::Invalid(Reject::Fault)) => self.failed_on(block),
+            Err(why) => eprintln!("a mined block with payments breaks a rule and is mined without them: {why:?}"),
+            Ok(()) => {}
+        }
+        *lock(&self.tried) = Some((of, tried.is_ok()));
+        tried.is_ok()
     }
 }
 
@@ -1013,7 +1134,17 @@ pub(crate) fn blank(time: u64, last: Digest) -> Block {
         nonce: 0,
     };
     let coinbase = coinbase::pay(0, &[], [0; 32]);
-    Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![], merge: vec![], results: vec![], link: None }
+    Block {
+        header,
+        coinbase,
+        reports: vec![],
+        wrongs: vec![],
+        txs: vec![],
+        merge: vec![],
+        results: vec![],
+        link: None,
+        round: 0,
+    }
 }
 
 #[cfg(test)]
@@ -1056,13 +1187,33 @@ mod tests {
                 voter.begins(n, if counted { before } else { Duration::ZERO });
             }
             let round = rounds(&mut voters, n, attack).expect("the blocks go on");
-            now += Duration::from_secs(TURN) + lost(round);
+            now += Duration::from_secs(TURN) + waits(round);
             ends.push((now, lost(round)));
             if now > 10 * window {
                 break;
             }
         }
         most
+    }
+
+    /// A place opened here `behind` tenths of a turn after its maker's clock had it open, which has made a block
+    /// without its link as soon as it may.
+    #[test]
+    fn a_voter_takes_a_block_without_a_place_s_link_though_its_clock_is_a_little_behind() {
+        let late = |behind: u64| {
+            let waited = Duration::from_millis(100 * TURN * (10 - behind));
+            let opened = Instant::now().checked_sub(waited).unwrap();
+            Place { number: 1, opened, linked: true, link: None, looked: true, hashes: false }
+        };
+        assert_eq!([0, 2, 4].map(|behind| late(behind).passed(EARLIER)), [true, true, false]);
+        assert_eq!(
+            [0, 2, 4].map(|behind| late(behind).passed(Duration::ZERO)),
+            [true, false, false],
+            "nor made earlier"
+        );
+        let shown = Place { link: Some([1; 64]), ..late(0) };
+        assert!(!shown.passed(EARLIER), "not once it was shown");
+        assert!(Place { linked: false, ..late(9) }.passed(EARLIER), "there is none to wait for");
     }
 
     #[test]
@@ -1087,6 +1238,20 @@ mod tests {
         voter.begins(3, Duration::ZERO);
         assert!(!voter.refuses(many[..REASONS].to_vec(), 0), "and none of the next");
         assert!(voter.refuses(ids(3, 1), 0));
+    }
+
+    #[test]
+    fn one_round_lost_in_every_decision_is_not_counted_and_ends_within_the_turn() {
+        assert_eq!([1, 2, 3].map(|round| lost(round).as_millis()), [0, 1_200, 3_200], "ten times as fast as a node's");
+        assert!(waits(1) < FREE, "so each block is of the turn after the last one's");
+        let mut voter = Making::default();
+        let refused = (1..200).all(|n: u8| {
+            voter.begins(n.into(), 60 * lost(1));
+            voter.refuses(vec![[n; 64]], 0)
+        });
+        assert!(refused, "however long it goes on");
+        voter.begins(200, 3 * lost(2));
+        assert!(!voter.refuses(vec![[200; 64]], 0), "two each spend it in three");
     }
 
     #[test]

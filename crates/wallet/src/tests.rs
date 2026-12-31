@@ -581,6 +581,7 @@ fn change_is_known_by_its_rho_and_left_out_of_a_report() {
     let mut ledger = Ledger::new(Viewer::new(&SEED, 1));
     let paid = Paid {
         nullifier: sent,
+        id: None,
         owner: [0; 64],
         amount: 1,
         fee: 0,
@@ -1026,6 +1027,13 @@ fn a_wallet_born_after_the_checkpoint_starts_from_the_state_any_view_makes() {
     assert!(born(Some(3), (height, id, named), &made[1..]).is_none(), "not the state named");
     assert!(born(Some(3), (height, [1; 64], named), &made).is_none(), "not the checkpoint's block");
     assert!(Ledger::born(Viewer::new(&SEED, 2), Some(3)).end.height == 0, "no checkpoint built in: block 0");
+    let altered = |alters: &dyn Fn(&mut Ledger)| {
+        let mut on = Ledger::decode(Viewer::new(&SEED, 2), &made).unwrap();
+        alters(&mut on);
+        crate::node::same(&on, &one)
+    };
+    assert!(altered(&|_| ()).is_ok(), "read on from the state alone it is what the whole chain comes to");
+    assert!(altered(&|on| on.end.total += 1).is_err() && altered(&|on| _ = on.busy.pop_back()).is_err());
     // It reads on as the view that read from the first block.
     let next = block(&mut state, &miner, vec![]);
     assert!(started.add(Block::decode(&next.encode()).unwrap(), NOW, WORK) && whole.add(next, NOW, WORK));
@@ -1053,8 +1061,17 @@ fn block(state: &mut state::State, miner: &Address, txs: Vec<Tx>) -> Block {
         nonce: 0,
     };
     let coinbase = coinbase::pay(height, &[(miner.clone(), money::reward(height) + fees)], [1; 32]);
-    let mut block =
-        Block { header, coinbase, reports: vec![], wrongs: vec![], txs, merge: vec![], results: vec![], link: None };
+    let mut block = Block {
+        header,
+        coinbase,
+        reports: vec![],
+        wrongs: vec![],
+        txs,
+        merge: vec![],
+        results: vec![],
+        link: None,
+        round: 0,
+    };
     block.header.txs = block.txs_root();
     state.apply(&block, &[0; 32], block.header.time, |_| true, &state::Machine::here()).unwrap();
     Block::decode(&block.encode()).unwrap()
@@ -1185,6 +1202,7 @@ fn a_ledger_follows_rewards_as_they_mature_and_a_payment_from_one_wallet_to_anot
     let (nullifier, owner, at) = (tx.nullifiers[0], keys::address(&THEM, 0).owner, ours.end.height);
     let paid = Paid {
         nullifier,
+        id: None,
         owner,
         amount: 7,
         fee,
@@ -1245,6 +1263,7 @@ fn a_ledger_follows_rewards_as_they_mature_and_a_payment_from_one_wallet_to_anot
 }
 
 /// Only with the test network's short term: 52,416 blocks elsewhere.
+#[cfg_attr(feature = "relay-blocks", ignore = "longer than the mined chain: a term is 520 blocks")]
 #[test]
 #[cfg(feature = "test-network")]
 fn a_bond_is_posted_from_notes_and_comes_back_as_one_the_words_alone_find() {
@@ -1318,6 +1337,7 @@ fn a_bond_is_posted_from_notes_and_comes_back_as_one_the_words_alone_find() {
     assert!(spend(&SEED, pay, anchor, again.end.height, [4; 32]).is_some());
 }
 
+#[cfg_attr(feature = "relay-blocks", ignore = "longer than the mined chain: a root is good for 200 blocks")]
 #[test]
 fn a_payment_sent_waits_for_as_long_as_a_block_can_take_it() {
     let (mut state, miner, theirs) = (state::State::default(), keys::address(&SEED, 0), keys::address(&[6; 32], 0));
@@ -1668,6 +1688,137 @@ fn a_payment_whose_note_another_transaction_spent_is_not_called_mined() {
         assert_eq!(ledger.paid[0].mined, label, "mined only if the block holds it");
         assert!(label.is_some() || !ledger.waits(&ledger.paid[0]), "the other is shown never to be mined");
     }
+}
+
+#[cfg_attr(feature = "relay-blocks", ignore = "longer than the mined chain: a root is good for 200 blocks")]
+#[test]
+fn a_payment_that_ran_out_is_not_called_mined_with_the_next_of_its_note() {
+    let (mut state, miner) = (state::State::default(), keys::address(&SEED, 0));
+    let mut ledger = Ledger::new(Viewer::new(&SEED, 1));
+    while ledger.end.height < money::MATURITY + 5 {
+        assert!(ledger.add(block(&mut state, &miner, vec![]), NOW, WORK));
+    }
+    let note = ledger.free().next().unwrap().0.nullifier;
+    let make = |ledger: &Ledger, amount: u64, lot: u8| {
+        let (coins, fee) = choose(ledger.free().filter(|(coin, _)| coin.nullifier == note), 1, amount, 0, 1).unwrap();
+        let (to, at) = ([(keys::address(&[6; 32], 0), amount, [0; MEMO])], ledger.end.height);
+        let pay = Payment { coins: &coins, to: &to, fee, ..Payment::default() };
+        let (mut tx, _) = spend(&SEED, pay, ledger.anchor(), at, [lot; 32]).unwrap();
+        tx.proof = vec![1];
+        let paid = Paid::sent(tx.nullifiers[0], [lot; 64], (amount, fee, at), [0; MEMO]);
+        (Paid { id: Some(tx.id()), ..paid }, tx)
+    };
+    let (first, old) = make(&ledger, 7, 2);
+    let (mut early, mut before) = (ledger.copied().unwrap(), state.clone());
+    (ledger.sent, ledger.paid) = (vec![Sent::of(&old, first.at)], vec![first.clone()]);
+    while !ledger.sent.is_empty() {
+        assert!(ledger.waits(&ledger.paid[0]));
+        assert!(ledger.add(block(&mut state, &miner, vec![]), NOW, WORK));
+    }
+    let (second, new) = make(&ledger, 9, 3);
+    assert_eq!((first.nullifier, first.id == second.id), (second.nullifier, false));
+    // A view that still waits for the first takes the second in beside it.
+    let mut behind = ledger.copied().unwrap();
+    behind.sent = vec![Sent::of(&old, first.at)];
+    (ledger.sent, ledger.paid) = (vec![Sent::of(&new, second.at)], vec![first.clone(), second.clone()]);
+    behind.sent_since(&ledger);
+    assert_eq!((behind.sent.len(), &behind.paid), (2, &ledger.paid));
+    // With their IDs, and as a store from before they were kept lists them.
+    for ids in [true, false] {
+        let (mut ledger, mut state) = (ledger.copied().unwrap(), state.clone());
+        assert_eq!(ledger.paid, [first.clone(), second.clone()], "their IDs are kept");
+        if !ids {
+            for paid in &mut ledger.paid {
+                paid.id = None;
+            }
+        }
+        assert_eq!([0, 1].map(|i| ledger.waits(&ledger.paid[i])), [false, true]);
+        let at = ledger.end.height;
+        assert!(ledger.add(block(&mut state, &miner, vec![Tx::decode(&new.encode()).unwrap()]), NOW, WORK));
+        assert_eq!([0, 1].map(|i| ledger.paid[i].mined), [None, Some(at)]);
+        assert!([0, 1].iter().all(|i| !ledger.waits(&ledger.paid[*i])));
+    }
+    // The second taken back, as one that never left: the first stays in the list.
+    ledger.unsend(&Sent::of(&new, second.at));
+    assert_eq!((ledger.sent.len(), &ledger.paid[..]), (0, &[first.clone()][..]));
+
+    // On a chain that mined the first after all, that one is told and not the second. With no IDs neither is, and the
+    // first is not said to be lost.
+    early.sent = vec![Sent::of(&new, second.at)];
+    let held = block(&mut before, &miner, vec![Tx::decode(&old.encode()).unwrap()]).encode();
+    for ids in [true, false] {
+        let mut early = early.copied().unwrap();
+        early.paid = [&first, &second].map(|paid| Paid { id: paid.id.filter(|_| ids), ..paid.clone() }).to_vec();
+        assert!(!early.unsure(&early.paid[0]), "its note is not spent");
+        assert!(early.add(Block::decode(&held).unwrap(), NOW, WORK));
+        assert_eq!([0, 1].map(|i| early.paid[i].mined), [ids.then_some(first.at), None]);
+        assert_eq!([0, 1].map(|i| early.unsure(&early.paid[i])), [!ids, false]);
+    }
+    // One that waits in a store from before IDs were kept is one entry, before and after a block takes it.
+    let mut waits = early.copied().unwrap();
+    (waits.sent, waits.paid) = (vec![Sent::of(&old, first.at)], vec![Paid { id: None, ..first.clone() }]);
+    let store = waits.copied().unwrap();
+    waits.sent_since(&store);
+    assert!(waits.paid.len() == 1 && waits.sent.len() == 1 && waits.waits(&waits.paid[0]));
+    assert!(waits.add(Block::decode(&held).unwrap(), NOW, WORK));
+    waits.sent_since(&store);
+    assert_eq!((waits.sent.len(), waits.paid.len(), waits.paid[0].mined), (0, 1, Some(first.at)));
+    // Nor does a merge change its ID, made with the block or after it: the proof's hash stands where the proof was, and
+    // a wallet reads the merge as its hash too.
+    let mut late = Block::decode(&held).unwrap();
+    late.txs[0].proof = old.proof_hash().to_vec();
+    late.merge = vec![7; 100];
+    let mut with = Block::decode(&late.encode()).unwrap();
+    with.header.txs = with.txs_root();
+    assert_ne!(with.header.txs, late.header.txs);
+    for merged in [late, with] {
+        let read = Block::decode_unsigned(&merged.unsigned()).unwrap();
+        assert!(read.merge.len() == 64 && read.txs[0].pruned());
+        let mut view = store.copied().unwrap();
+        view.paid = vec![first.clone()];
+        assert!(view.add(read, NOW, WORK));
+        assert_eq!((view.sent.len(), view.paid[0].mined), (0, Some(first.at)));
+    }
+}
+
+#[test]
+fn a_note_of_a_payment_that_ran_out_is_not_gone_with_the_next_of_its_first_note() {
+    let (mut view, mut kept) = (Ledger::new(Viewer::new(&SEED, 1)), Ledger::new(Viewer::new(&SEED, 1)));
+    (view.end.height, kept.end.height) = (100, 100);
+    // The old of notes 1 and 2 ran out, the new of 1 and 3 is mined, and a third of note 2 waits.
+    let of = |key: u8, id: u8, notes: &[u8]| {
+        let spends = notes.iter().map(|note| [*note; 64]).collect();
+        Sent { id: Some([id; 64]), spends, ..sending(key, &kept, Some(0), [0; 64]) }
+    };
+    let (old, new, third) = (of(1, 11, &[1, 2]), of(1, 12, &[1, 3]), of(2, 13, &[2]));
+    let paid = Paid::sent([1; 64], [5; 64], (10, 1, 90), [0; MEMO]);
+    view.paid = vec![Paid { id: new.id, mined: Some(95), ..paid }];
+    kept.sent = vec![old, new, third.clone()];
+    view.sent_since(&kept);
+    assert_eq!(view.sent, [third], "or its note would pay for another");
+    assert!(!view.unsent(&[2; 64]) && view.unsent(&[3; 64]));
+}
+
+#[test]
+fn a_program_from_before_ids_were_kept_reads_a_store_that_has_them() {
+    let mut ledger = Ledger::new(Viewer::new(&SEED, 1));
+    let paid = |n: u8, id| Paid { id, ..Paid::sent([n; 64], [n; 64], (10, 1, u64::from(n)), [0; MEMO]) };
+    ledger.paid = vec![paid(1, None), paid(2, Some([8; 64])), paid(3, Some([9; 64]))];
+    ledger.sent = vec![sending(3, &ledger, Some(0), [7; 64])];
+    let read = Ledger::decode(ledger.viewer.clone(), &ledger.encode()).unwrap();
+    assert_eq!((read.paid, read.sent), (ledger.paid.clone(), ledger.sent.clone()));
+    // To such a program an ID is one more thing sent, which spends nothing, is no payment's and is let go of at once.
+    let ids = ledger.paid.iter().enumerate().filter_map(|(at, paid)| Sent::named(at, paid));
+    let ids = Sent::decode(&ids.flat_map(|sent| sent.encode()).collect::<Vec<_>>()).unwrap();
+    assert_eq!(ids.len(), 2);
+    let idle = |sent: &Sent| sent.spends.is_empty() && sent.ends == Some(0) && sent.id.is_none();
+    assert!(ids.iter().all(|sent| idle(sent) && !ledger.paid.iter().any(|paid| paid.nullifier == sent.key)));
+    // Where it took a payment out of the list, the next, whose own ID it did not keep, is not given that one's.
+    let gone = ledger.paid.remove(1);
+    ledger.paid[1].id = None;
+    ledger.sent.extend(Sent::named(1, &gone));
+    let read = Ledger::decode(ledger.viewer.clone(), &ledger.encode()).unwrap();
+    assert_eq!((read.paid, read.sent.len()), (ledger.paid.clone(), 1));
 }
 
 #[test]
@@ -2117,10 +2268,17 @@ fn an_item_is_sold_in_private_to_whoever_has_the_offer() {
     let t_addr = keys::t_address(&keys::transparent(&SELLER, 0));
     let mut ledgers = [&SEED, &SELLER].map(|seed| Ledger::new(Viewer::new(seed, 1)));
     ledgers[1].t_addrs = vec![t_addr];
+    let mut filled = false;
     let mut mine = |txs, ledgers: &mut [Ledger; 2]| {
         let next = block(&mut state, &miner, txs);
+        // The first of the blocks that only fill the tree goes through the crowds, so that sixteen notes of one payment
+        // have been through them. The others are like it and go in as they are: each would take thirty-four crowds.
+        let alone = next.txs.iter().any(|tx| tx.outputs.len() == 16) && std::mem::replace(&mut filled, true);
         for ledger in ledgers.iter_mut() {
-            adds_in_any_crowd(ledger, &next);
+            assert!(!alone || ledger.add(Block::decode(&next.encode()).unwrap(), NOW, WORK));
+            if !alone {
+                adds_in_any_crowd(ledger, &next);
+            }
         }
     };
     (0..=money::MATURITY + 1).for_each(|_| mine(vec![], &mut ledgers));
@@ -2161,8 +2319,12 @@ fn an_item_is_sold_in_private_to_whoever_has_the_offer() {
     assert!(lacks > 0 && ledgers[1].offer_of(place + 1).is_none());
     crosses_as_text(&early);
     assert!(ledgers[0].offered(&early).is_some());
+    // By payments of sixteen notes, for a chain that stays short.
     while ledgers[1].offer_of(place).unwrap().1 > 0 {
-        mine(vec![], &mut ledgers);
+        let to = vec![(miner.clone(), 1, [0; MEMO]); 15];
+        let (coins, fee) = choose(&ledgers[0].notes, 15, 15, 0, 1).unwrap();
+        let fills = Payment { coins: &coins, to: &to, fee, ..Payment::default() };
+        mine(vec![unproven(&SEED, &ledgers[0], fills)], &mut ledgers);
     }
     let (offer, _) = ledgers[1].offer_of(place).unwrap();
     assert!(ledgers[0].offered(&early).is_none() && offer != early);

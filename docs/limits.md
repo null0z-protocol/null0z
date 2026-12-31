@@ -1,7 +1,7 @@
 # Limits, trust and claims
 
-What a user of Null0z has to trust, what is still classical, and what each claim rests on, as of release 29 (protocol
-22). Planned work is on the [roadmap](https://null0z.org/technology#roadmap).
+What a user of Null0z has to trust, what is still classical, and what each claim rests on, as of release 31 (protocol
+23). Planned work is on the [roadmap](https://null0z.org/technology#roadmap).
 
 ## Who holds which keys
 
@@ -10,7 +10,7 @@ What a user of Null0z has to trust, what is still classical, and what each claim
 | Release key of the public test network (`release/testnet-1.key`, ML-DSA-87 and SLH-DSA, both needed) | The project; its words lie on the computer that makes the releases | Sign programs that `wallet release-check` accepts, from release 26b on; the key before it signed those up to 26. It cannot touch coins or the chain. |
 | Release key of the main network | Not made | A build for that network refuses every release check. |
 | Treasury address (6.9% of the subsidy for four years, `money::treasury`) | A placeholder whose seed is public (`coinbase::TREASURY`) | Anyone can spend what it is paid, once it matures. The test networks' coins have no value. |
-| Node identity keys (ML-DSA-87, file `identity`) | Each node's operator | Prove that a node is the one a peer named (`release/peers` names three), and sign as the relay it is, its votes on blocks included. Whoever has one can pose as that node and, for a relay, cost it the pay still held and, by two votes against each other, part of its bond or all of it. |
+| Node identity keys (ML-DSA-87, file `identity`) | Each node's operator | Prove that a node is the one a peer named (`release/peers` names three), and sign as the relay it is, its votes on blocks and the blocks it makes included. Whoever has one can pose as that node and, for a relay, cost it the pay still held and, by two votes against each other, part of its bond or all of it. |
 | Relay bonds (`wallet relay-bond`) | Each relay's owner, in a wallet | Register a relay on the chain. The chain holds the bond for a term of 26 periods, on the public test network from block 5,388 of one period, and renews it, unless its owner ends it, it holds too little, or checks were reported for a quarter of the relay's last period or more and it passed none while another relay passed one. Too little is less than the bond then asked; with terms of one period, less than that and less than it was posted or last renewed with. Two votes against each other cost it at least a hundredth of the bond, and all of it if relays with a third of the bonded coins did the same. |
 | Spend keys, view keys, `nk` | Each wallet, from its 24 words | Everything over that wallet's coins. There is no master view key, no freeze of NLZ and no key escrow. |
 
@@ -29,20 +29,27 @@ is public only as well. No rule of this release lets an issuer freeze or take ba
 
 Also `null0z.org` (the site) and `explorer.null0z.org` (the explorer, fed by a reader that follows one node as a peer;
 it is no part of the protocol). A node or wallet needs none of these: any node can be named instead, and the chain is
-checked by work and rules, not by who served it. A path takes three relays. A party with a share f of the relays holds
-both ends of about f² of all paths. A wallet keeps three first relays for 60 days, so for one whose first relay in use
-is that party's it is about f. On the public test network one operator runs every relay.
+checked by work, the relays' votes and the rules, not by who served it. A path takes three relays. A party with a share
+f of the relays holds both ends of about f² of all paths. A wallet keeps three first relays for 60 days, so for one
+whose first relay in use is that party's it is about f. On the public test network one operator runs every relay.
 
-## Who makes a block final
+## Who makes a block, and who makes it final
+
+On the public test network the relays make the blocks that carry payments from block 8,100, one every 10 seconds. Each
+is built on the final block before it. Miners' blocks run beside them, chosen by their work, and pay the miners' rewards
+once a relay's block takes them in. Before that block, and in the other two builds, miners make every block.
 
 More than two thirds of the bonded coins that count make a block final. So relays with a third of them or more can keep
-blocks from becoming final, by staying silent: blocks go on by work, as before the votes. Two blocks can be final after
-the same one only if relays with more than a third signed votes against each other. Whoever holds two such votes of a
-relay can have its bond cut.
+blocks from becoming final, by staying silent. Where miners make every block, blocks then go on by work. Where relays
+make them, none of theirs comes until enough are back. Mined blocks carry payments again after 15 minutes without a
+final block, 10 on the public test network, or after an hour if the last final block was a mined one. Two blocks can be
+final after the same one only if relays with more than a third signed votes against each other. Whoever holds two such
+votes of a relay can have its bond cut.
 
-On the public test network votes are on trial. A relay there votes only where every relay of the decision is one its
-operator has named (the file `ours`). With any other relay among them it gives no vote, no block becomes final, and
-blocks go on by work. One operator runs every relay: its votes decide what is final.
+On the public test network votes are on trial. A relay there votes beside relays its operator has not named (the file
+`ours`) only while their coins change no count of votes. It takes no block that one of those proposes: that relay's turn
+passes. With more than that among them it gives no vote. One operator runs every relay: it makes the blocks, and its
+votes decide what is final.
 
 ## What is still classical, and what is not
 
@@ -101,7 +108,8 @@ soundness error is at most 2^-256, in the Johnson-bound regime (`proof::BITS`).
 | Relays registered by bond, checked by each other and paid by those checks | Runs; numbers provisional |
 | Tokens, NFTs and contracts, public and private | Runs |
 | Atomic swaps with Bitcoin, Litecoin and EVM chains, and escrow | In the `wallet` program |
-| Consensus: miners make the blocks, and the valid chain with the most work holds, but none that leaves a final block; a node goes back more than 288 blocks only for twice the work | Runs |
+| Relays make the blocks, one every 10 seconds, each final before the next is built (`money::RELAYS_FROM`) | On from block 8,100 of the public test network, on trial; off in the other two builds; numbers provisional |
+| Mined blocks: the valid chain with the most work holds, but none that leaves a final block; a node goes back more than 288 blocks only for twice the work | Runs |
 | Final blocks by the votes of bonded relays (`money::VOTES_FROM`) | On from block 4,300 of the public test network, on trial, and from block 60 in the 5-second build; off in the standard one |
 | Savings a backup wallet can recover after a lock: a year, a day on the public test network | In the command-line wallet; numbers provisional |
 | Desktop app for Windows, an app for Android, and the wallet and node for Windows and Linux | Released, signed |

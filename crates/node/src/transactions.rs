@@ -6,7 +6,7 @@ use crate::{EMBARGO, FLUFF, KNOWN, Node, REFUSED, STEMMED, lock, now, random};
 use forks::Forks;
 use mempool::Refused::{Clash, Fee, Invalid, Stamp};
 use peer::{Lock, Message};
-use state::Reject;
+use state::{Block, Reject};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::thread;
@@ -223,6 +223,24 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// told (Dandelion++'s embargo).
     pub(crate) fn stemming(&self) -> Vec<[u8; 64]> {
         lock(&self.stem).iter().map(|(id, _)| *id).collect()
+    }
+
+    /// The waiting transactions that a block of this node's own goes without: those on their first leg, and those it
+    /// [`Node::failed_on`].
+    pub(crate) fn withheld(&self) -> Vec<[u8; 64]> {
+        let mut withheld = self.stemming();
+        withheld.extend(lock(&self.faulty).iter());
+        withheld
+    }
+
+    /// Has this node's next blocks go without the payments of `block`, one of its own that the program failed on, for
+    /// it is not known which of them it was. They wait here all the same: another computer's program may not fail.
+    pub(crate) fn failed_on(&self, block: &Block) {
+        eprintln!("the program failed on a block of this node's: the next go without its {} payments", block.txs.len());
+        let mut faulty = lock(&self.faulty);
+        faulty.extend(block.txs.iter().map(Tx::id));
+        let over = faulty.len().saturating_sub(state::HELD);
+        faulty.drain(..over);
     }
 
     /// Whether the transaction that goes by one of `names`, its ID or its `whole`, was refused within `REFUSED`

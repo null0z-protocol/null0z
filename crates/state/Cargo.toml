@@ -8,6 +8,14 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# The numbers of the two test networks, for the tests: without one of these some are ignored, which with the main
+# network's take too many blocks.
+test-network = ["chain/test-network"]
+public-test-network = ["tx/public-test-network"]
+# Relays make the blocks from an early height, for the tests alone: no network has a height for that.
+relay-blocks = ["test-network", "money/relay-blocks"]
+
 [dependencies]
 # What a block's calls to full contracts do, and the machine that runs the programs.
 calls = { version = "0.1.0", path = "../calls" }
@@ -15,6 +23,8 @@ chain = { version = "0.1.0", path = "../chain" }
 # A contract's code, run where a transaction changes the contract's tokens or objects.
 contract = { version = "0.1.0", path = "../contract" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
+# Whose turn a round is.
+finality = { version = "0.1.0", path = "../finality" }
 hash = { version = "0.1.0", path = "../hash" }
 keys = { version = "0.1.0", path = "../keys" }
 machine = { version = "0.1.0", path = "../machine" }
@@ -25,5 +35,4 @@ turns = { version = "0.1.0", path = "../turns" }
 tx = { version = "0.1.0", path = "../tx" }
 
 [dev-dependencies]
-finality = { path = "../finality" }
 note = { path = "../note" }

@@ -444,13 +444,20 @@ dependencies = [
  "calls",
  "chain",
  "coinbase",
+ "finality",
+ "forks",
  "getrandom",
  "hash",
+ "keys",
  "link",
  "money",
+ "note",
  "peer",
+ "rpc",
  "state",
+ "turns",
  "tx",
+ "wallet",
 ]
 
 [[package]]

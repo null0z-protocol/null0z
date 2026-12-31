@@ -4,11 +4,11 @@ The coin is Null0z and its unit is NLZ. This is the test network: 5-second block
 worth nothing. The real rules (5-minute blocks, 200 blocks before a reward can be spent) are the build without
 `--features test-network`.
 
-The public test network is a third build, `--features public-test-network`: 60-second blocks, 20 blocks before
-a reward can be spent, and a network name of its own, so its nodes and the 5-second network's refuse each
-other. Build it into a directory of its own (`--target-dir target/public-test`). `tools\start-public.cmd` is its one
-click: it keeps everything in `data-public` and listens on port 18445, so it runs beside the other
-(`start <directory> <port>` is what it calls).
+The public test network is a third build, `--features public-test-network`: a block every 10 seconds from block 8,100
+(one every 60 seconds until then), about 20 minutes before a reward can be spent, and a network name of its own, so its
+nodes and the 5-second network's refuse each other. Build it into a directory of its own (`--target-dir
+target/public-test`). `tools\start-public.cmd` is its one click: it keeps everything in `data-public` and listens on
+port 18445, so it runs beside the other (`start <directory> <port>` is what it calls).
 
 ## Checking a download
 
@@ -42,6 +42,9 @@ then (keeping the node's `identity` and `peers` and the wallet's words). The two
 Windows scheduled task (`NULL0Z_ROOT`); each follows the tag `deployed`, which moves once the relays have passed a
 release, rebuilds, and sets the chain aside when `release/chain` changes. Clone its source at that tag:
 `git clone --branch deployed https://github.com/null0z-protocol/null0z.git src`.
+
+A node's program from before a chain's folder had `headers` in it cannot read what a newer one saved. Whoever goes back to
+such a program has the chain set aside and fetched again from the first block; `identity`, `peers` and `votes` stay.
 
 ## One click
 
@@ -279,23 +282,12 @@ Once the bond's block is mined the relay says so to the network by itself, withi
 <node>` lists every relay registered: what its bond holds, the block its term ends at, whether it is this wallet's and
 where it takes connections.
 
-Where relays make the blocks, a relay's clock has to be right within three seconds: keep the computer's time service on. The
-node does not set the clock. Its log has one of two lines, once an hour at most, if something is wrong:
-
-- `this computer's clock is about 40 seconds behind the other relays' clocks` (or `ahead of` them): set the time by a
-  time server and turn the time service on. On Linux, `timedatectl set-ntp true`, and `timedatectl` shows whether the clock
-  is synchronized; on Windows, Settings, "Time & language", "Date & time", "Sync now". The node need not be started again;
-  it says once that the clock is right again.
-- `the other relays did not take this relay's last 3 blocks: this computer's clock may be off`: look at the clock first,
-  as above. If it is right, look at the connection: blocks that reach the others late are not taken either. A block that
-  leaves out payments the others have waited with is refused too, which passes by itself once this node has them.
-
 To take the coins back, `wallet relay-end my.store <node> <relay name>` has the chain not renew the bond at its term's
 end. It then comes back to the private balance by itself with its pay: where relays vote, all of it 13 periods after the
 term ends, since a proved wrong may take from it until then, and on the public test network two periods after, for a
-term that ends from block 5,388 on. Before relays vote, the bond and the older pay come at the end of the term, and the
-pay of the last 13 periods 13 periods later. A bond that is not renewed because it holds too little is returned the same
-way.
+term that ends from block 5,388 on, and up to about an hour more once relays make the blocks. Before relays vote, the
+bond and the older pay come at the end of the term, and the pay of the last 13 periods 13 periods later. A bond that is
+not renewed because it holds too little is returned the same way.
 
 Once relays are registered, a wallet told of a node on another machine reads the chain through three of them
 from its second run on (the relays it knows are kept beside the store, in `my.store.relays`): the node that
@@ -310,6 +302,64 @@ and sent again by the wallet the next time it runs: two blocks or more later in 
 payment once its relays can hold it no longer, six blocks. A first relay that is full or out of reach is passed
 over at once for the next of the three the wallet keeps (the file `<store>.firsts`, sealed; `docs/network.md`,
 section 4).
+
+### Where relays make the blocks
+
+On the public test network relays make the blocks from block 8,100, one every 10 seconds. While votes are on trial
+there, the relays take blocks only from those their operators have named (the file `ours`). The turn of any other relay
+passes. A relay needs three things for it.
+
+1. **The release, before block 7,712.** Stop the node, put the new programs in place of the old and start it on the same
+   folder with the same command. `node --version` says protocol 23. A machine that follows the tag `deployed` does it by
+   itself.
+2. **A right clock.** A relay's clock has to be right within three seconds: keep the computer's time service
+   on. The node does not set the clock. Its log has one of two lines, once an hour at most, if something is wrong:
+
+   - `this computer's clock is about 40 seconds behind the other relays' clocks` (or `ahead of` them): set the time by a
+     time server and turn the time service on. On Linux, `timedatectl set-ntp true`, and `timedatectl` shows whether the
+     clock is synchronized; on Windows, Settings, "Time & language", "Date & time", "Sync now". The node need not be
+     started again; it says once that the clock is right again.
+   - `the other relays did not take this relay's last 3 blocks: this computer's clock may be off`: look at the clock
+     first, as above. If it is right, look at the connection: blocks that reach the others late are not taken either. A
+     block that leaves out payments the others have waited with is refused too, which passes by itself once this node
+     has them.
+3. **A new word for its bond, from block 7,712 on and best before block 8,100.** It carries the relay's links for the
+   draw. A relay without them votes and makes blocks, but has no part of the fees that are set aside for voting. A word
+   brought later counts from the next period that is not drawn yet. On the relay, while the node runs:
+
+   ```
+   node --word /home/null0z/chain <owner address> > relay.word
+   ```
+
+   The owner address is the one the bond is held at (`wallet relays`). Making the word takes a while: the relay hashes
+   ten million links. If it says that the word carries no links, the last final block is still below 7,712. The file is
+   written all the same: do not use that one, and make the word again later. Then, from the wallet that owns the bond:
+
+   ```
+   wallet relay-rekey my.store <node> <relay name> relay.word < my.words
+   ```
+
+   The relay keeps its bond, its name and its vote.
+
+**A relay that is off.** Terms and pay periods count steps of 60 seconds, not blocks: a period is 388 steps, about six
+and a half hours, as before. A restart costs nothing but the turns it misses. A bond is not renewed at its term's end if
+the relay passed no check in the whole of the last period, while at least six reports judged it and another relay passed
+one. Its coins come back to the wallet that posted it about 14 hours after the term's end, and the relay needs a new
+bond to vote and make blocks again. A relay that is back in time to pass one check in the period keeps its place. End a
+relay that is to stay off with `wallet relay-end`.
+
+**Its folder.**
+
+- Never start a relay from an older copy of its folder.
+- Never run one relay's key in two places.
+
+Either can make it sign two votes against each other, which costs its bond. A relay that finds its files older than its
+own last vote puts them aside and stays silent until a later decision, and then votes again by itself.
+
+**If blocks stop.** Relays that were off come back by themselves: start them on their own folders. Ten minutes after the
+last final block, or an hour if that one was mined, mined blocks carry payments until the relays are back. If relays
+with more than a third of the coins that vote are silent because their files were put aside or lost, no block becomes
+final by itself: a release then names a final block, and the network goes on from there.
 
 ### When the relays are on another chain
 
@@ -332,11 +382,26 @@ and choose:
   ```
   sudo systemctl stop null0z
   cd /home/null0z/chain
-  sudo mkdir left && sudo mv snapshot final proofs merges *.blocks left/
+  sudo mkdir left && sudo mv snapshot headers final proofs merges *.blocks left/
   sudo systemctl start null0z
   ```
 
   Once the node is at the network's last block, `left` can be deleted.
+
+A release may name a final block by its height and ID. A node on a chain that goes past that height without the block
+stops there, says so once and mines no more; its status line then ends in `stopped: not the release's chain`:
+
+```
+this node's chain goes past height 5210 without the block its release names there, 1c9f...: that chain is not the network's. ...
+```
+
+It goes over to the release's chain by itself once a peer has that, unless a final block of its own is on another. Then
+the chain is moved out of its folder as above. Below that height such a node says this, once, if it has peers and none
+of them leads it to the block:
+
+```
+no peer leads this node's chain to the block its release names at height 5210, 1c9f...: until one does, this chain may not be the network's. ...
+```
 
 ### Keeping a relay's machine (the least an operator does)
 

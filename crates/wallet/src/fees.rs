@@ -26,13 +26,32 @@ pub fn fee_at(coins: usize, pays: usize, open: usize, scale: u64) -> Option<u64>
 /// The fee of a payment to no one of `coins` notes worth `sum` with the transparent coins it shields, at `scale`: the
 /// floor of the shape with room for a note for each digit of what is left. The coins' values are the
 /// chain's to see, rewards' or public coins', so no note of the change may hold a rest that, with the fee, gives
-/// their sum back. The change depends on the fee and the fee on the shape, so each shape is tried in turn.
+/// their sum back. The change depends on the fee and the fee on the shape, so each shape is tried in turn: the first
+/// whose fee pays for the shape its change takes, which is a smaller one where the larger fee leaves fewer digits.
 #[must_use]
 pub fn spread(coins: usize, sum: u64, open: usize, scale: u64) -> Option<u64> {
     (0..tx::SHAPES[tx::SHAPES.len() - 1].1).find_map(|pays| {
         let fee = fee_at(coins, pays, open, scale)?;
-        (shape(coins, digits(sum.checked_sub(fee)?).saturating_sub(1)) == shape(coins, pays)).then_some(fee)
+        let takes = shape(coins, digits(sum.checked_sub(fee)?).saturating_sub(1))?;
+        (takes <= shape(coins, pays)?).then_some(fee)
     })
+}
+
+/// Whether a payment to `wanted` notes, `open` if it does something in the open too, takes the room of [`spread`] for its
+/// change: one to no one, of notes of the newest pool.
+pub(crate) fn spreads(wanted: usize, open: bool, pool: u32, newest: u32) -> bool {
+    wanted == 0 && !open && pool == newest
+}
+
+/// The fee of a payment to `pays` notes, with `open` public bytes, that spends `coin` alone while `newest` is the newest
+/// pool, at `scale`: that of the shape [`spend`](crate::spend) takes for it.
+#[must_use]
+pub fn fee_alone(coin: &Owned, pays: usize, open: usize, newest: u32, scale: u64) -> Option<u64> {
+    if spreads(pays, open > 0, coin.pool, newest) {
+        spread(1, coin.note.value, open, scale)
+    } else {
+        fee_at(1, pays, open, scale)
+    }
 }
 
 /// The fee of shielding `amount` from coins of `open` public bytes at `scale`, paid beside it, so the notes hold the

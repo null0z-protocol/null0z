@@ -1,7 +1,7 @@
 //! Spending (spec: "Transaction and spend circuit"): the coins a wallet is handed paying the outputs, change in
 //! notes of standard sizes, notes that hold nothing filling the shape, and the proof.
 
-use crate::fees::{digits, shape};
+use crate::fees::{digits, shape, spreads};
 use crate::savings::{pointer, saving};
 use crate::{Owned, Passing, Payment, Posting, Public, Spent, Swap, escrow, sale, secret, trade};
 use hash::{Digest, Tag, hash};
@@ -167,7 +167,7 @@ pub fn spend(seed: &Seed, pay: Payment, anchor: Digest, height: u64, randomness:
     let wanted = to.len() + 2 * usize::from(save.is_some()) + usize::from(locks) + usize::from(buys.is_some());
     let (paying, thing, carried) = passed(held, passing.as_ref(), (wanted, t_to.len()))?;
     // A payment to no one in the newest pool, a shielding, takes room for every digit (`spread`).
-    let spread = wanted == 0 && t_to.is_empty() && bond.is_none() && pool == newest;
+    let spread = spreads(wanted, !t_to.is_empty() || bond.is_some(), pool, newest);
     let (ins, outs) = shape(coins.len(), if spread { digits(change).saturating_sub(1) } else { wanted })?;
     let addresses = keys::addresses(seed, once(0).chain(coins.iter().map(|(coin, _)| coin.address)));
     let own = &addresses[0];

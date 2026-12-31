@@ -58,7 +58,7 @@ impl State {
         list(&mut b, self.pools.iter().copied(), number_put);
         window(&mut b, self.window);
         tree(&mut b, &self.blocks);
-        list(&mut b, &self.anchors, roots);
+        list(&mut b, &self.anchors.list, roots);
         list(&mut b, &self.maturing, matured);
         b.extend([self.relays.pool, self.relays.bond].map(u64::to_le_bytes).as_flattened());
         b.extend(self.relays.checks.encode());

@@ -151,6 +151,21 @@ pub fn listed(ledger: &Ledger) {
     println!("read to block {}", ledger.end.height);
 }
 
+/// Why a claim of too small a fee is not sent.
+pub(super) const CHEAP: &str = "a node would refuse this claim: its fee is less than its size asks; nothing was sent";
+
+/// Refuses the claim `tx`, made for the block at `height`, where the wallet knows that a node would: its fee is less than
+/// `scale` times its floor, or no block at that height takes a private payment.
+pub(super) fn admitted(tx: &tx::Tx, height: u64, scale: u64) -> io::Result<()> {
+    if tx.fee < tx.floor().saturating_mul(scale) {
+        return Err(Error::other(CHEAP));
+    }
+    if money::stopped(height) {
+        return Err(Error::other("no block takes a private payment now: this claim was not sent"));
+    }
+    Ok(())
+}
+
 /// A lock as text, as a lock file holds it.
 fn shown(with: LockHash, hash: &[u8; 32]) -> String {
     wallet::lock_text(kind(with), hash)
@@ -291,8 +306,188 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
+    use keys::Seed;
+    use mempool::{Mempool, stamp};
+    use state::{Block, Machine, State};
+    use std::slice;
+    use tx::Tx;
+    use wallet::{Coin, Payment};
+
+    /// The next block with `txs`, its reward `miner`'s, taken into `state` and `views`.
+    pub fn grows(state: &mut State, views: &mut [Ledger], miner: &keys::Address, txs: Vec<Tx>) {
+        let height = state.height();
+        let time = chain::GENESIS_TIME + height * chain::TARGET;
+        let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
+        let block = if height == 0 {
+            state::genesis()
+        } else {
+            let header = chain::Header {
+                version: state::VERSION,
+                height,
+                prev: state.tip(),
+                time,
+                difficulty: state.difficulty(time),
+                tree: state.tree_after(&txs).unwrap(),
+                state: state.root(),
+                last: [0; 64],
+                txs: [0; 64],
+                nonce: 0,
+            };
+            let coinbase = coinbase::pay(height, &[(miner.clone(), money::reward(height) + fees)], [1; 32]);
+            let (reports, wrongs, merge, results) = (vec![], vec![], vec![], vec![]);
+            let mut block = Block { header, coinbase, reports, wrongs, txs, merge, results, link: None, round: 0 };
+            block.header.txs = block.txs_root();
+            block
+        };
+        state.apply(&block, &[0; 32], block.header.time, |_| true, &Machine::here()).unwrap();
+        for view in views {
+            assert!(view.add(Block::decode(&block.encode()).unwrap(), u64::MAX, |_, _| [0; 32]));
+        }
+    }
+
+    /// What `seed`'s wallet of `ledger` makes of `pay`, with a proof in name alone.
+    pub fn unproven(seed: &Seed, ledger: &Ledger, pay: Payment, lot: u8) -> Tx {
+        let (mut tx, _) = wallet::spend(seed, pay, ledger.anchor(), ledger.end.height, [lot; 32]).unwrap();
+        tx.proof = vec![1];
+        tx
+    }
+
+    /// The same with `coin` alone.
+    pub fn spent(seed: &Seed, ledger: &Ledger, coin: &Spent, pay: Payment, lot: u8) -> Tx {
+        unproven(seed, ledger, Payment { coins: slice::from_ref(coin), ..pay }, lot)
+    }
+
+    /// Whether a node at `state` lets `tx` wait, which `what` made.
+    pub fn waits(tx: &Tx, state: &State, what: &str) {
+        let sent = Tx::decode(&tx.encode()).unwrap();
+        assert_eq!(Mempool::default().add(sent, stamp(tx), state, |_| true), Ok(()), "{what}, its fee {}", tx.fee);
+    }
+
+    /// A chain with a reward of `seed`'s wallet for each of `coins`, and its view with that of `other`'s.
+    pub fn begun(seed: &Seed, other: &Seed, coins: usize) -> (State, [Ledger; 2]) {
+        let mut views = [seed, other].map(|seed| Ledger::new(Viewer::new(seed, 1)));
+        let (mut state, miner) = (State::default(), keys::address(seed, 0));
+        while views[0].notes.len() < coins {
+            grows(&mut state, &mut views, &miner, vec![]);
+        }
+        (state, views)
+    }
+
+    /// A view of `seed`'s wallet with a note of three digits after its fee locked to it under `secret`, and its place.
+    pub fn claimable(seed: &Seed, secret: [u8; 32]) -> (Ledger, String) {
+        let (ours, to) = ([5; 32], [(keys::address(seed, 0), 569_000, [0; note::MEMO])]);
+        let (mut state, mut views) = begun(&ours, seed, 1);
+        let (hash, height) = (note::locked_by(LockHash::Sha256, &secret), state.height() + 100);
+        let swap = Some(Swap::Lock { hash, with: LockHash::Sha256, height });
+        let pay = Payment { to: &to, fee: 2 * tx::STEP, swap, ..Payment::default() };
+        let (coin, path) = &views[0].notes[0];
+        let lock = spent(&ours, &views[0], &(coin, *path), pay, 1);
+        grows(&mut state, &mut views, &keys::address(&ours, 0), vec![lock]);
+        let [_, view] = views;
+        let place = view.notes[0].0.position.to_string();
+        (view, place)
+    }
+
+    /// What `command` with `rest` makes of a note of `ledger`, its fee as the program sets it, or as it does while blocks are
+    /// so full that it is `scale` times the floor.
+    fn makes(command: &str, rest: &[&str], (seed, ledger): (&Seed, &Ledger), scale: u64, lot: u8) -> io::Result<Tx> {
+        let (to, coin, swap) = made(command, rest, ledger)?;
+        let coin = coin.unwrap();
+        assert!(to.is_empty());
+        let part = crate::chosen(ledger, Some(&coin), (0, 0), &[0], false)?.remove(0);
+        let fee = if scale == 1 { part.1 } else { wallet::fee_alone(coin.0, 0, 0, ledger.newest(), scale).unwrap() };
+        let tx = spent(seed, ledger, &coin, Payment { fee, swap, ..Payment::default() }, lot);
+        assert!(admitted(&tx, ledger.end.height, scale).is_ok(), "{command}");
+        assert_eq!(admitted(&tx, 510, scale).is_err(), money::stopped(510), "in a stop none is sent");
+        Ok(tx)
+    }
+
+    /// What the notes below hold: the fee and what is left of it 1, 2, 3, 5, 7 and 8 digits that are not 0; two that the
+    /// fee of each shape leaves with the digits of another; the fee alone; and one that does not hold it.
+    const WORTH: [u64; 10] =
+        [51_000, 58_000, 569_000, 12_353_000, 1_242_567, 12_353_678, 1_002_100, 1_118_100, tx::STEP, tx::STEP - 1];
+
+    /// A note of each worth, claimed, taken back or taken from the savings by the command for it, makes a transaction that
+    /// a node lets wait and a block takes.
+    #[test]
+    fn a_locked_note_s_spend_pays_the_fee_of_its_shape() {
+        let (ours, theirs, folder) = ([5; 32], [8; 32], crate::tests::folder("coin-wallet-fees"));
+        let (file, secret) = (folder.join("secret"), [9; 32]);
+        std::fs::write(&file, wallet::lock_text('s', &secret)).unwrap();
+        let (miner, seller, backup) = (keys::address(&ours, 0), keys::address(&theirs, 0), keys::address(&[7; 32], 0));
+        let (mut state, mut views) = begun(&ours, &theirs, 3 * WORTH.len() + 1);
+        let height = state.height() + MARGIN + 5;
+        let hash = note::locked_by(LockHash::Sha256, &secret);
+        let swaps = [Swap::Lock { hash, with: LockHash::Sha256, height }, Swap::Escrow { height }];
+        let lock = |(i, (coin, path)): (usize, &Coin)| {
+            let (value, fee) = (WORTH[i / 3], 2 * tx::STEP);
+            let to =
+                [(seller.clone(), value), (backup.clone(), escrow::LEAST)].map(|(to, sum)| (to, sum, [0; note::MEMO]));
+            let pay = match swaps.get(i % 3).copied() {
+                Some(swap) => Payment { to: &to[..=i % 3], fee, swap: Some(swap), ..Payment::default() },
+                None => Payment { fee, save: Some((&backup, value)), ..Payment::default() },
+            };
+            spent(&ours, &views[0], &(coin, *path), pay, u8::try_from(i).unwrap())
+        };
+        let locks = views[0].notes[..3 * WORTH.len()].iter().enumerate().map(lock).collect();
+        grows(&mut state, &mut views, &miner, locks);
+        // The buyer releases every escrow in one payment.
+        let secrets = views[0].escrows().into_iter().filter_map(|held| views[0].escrow_secret(held.place));
+        let to: Vec<_> = secrets.map(|(of, _)| (seller.clone(), escrow::LEAST, escrow::memo(&of))).collect();
+        assert_eq!(to.len(), WORTH.len());
+        let (coin, path) = views[0].notes.iter().find(|(coin, _)| coin.note.lock.is_none()).unwrap();
+        let pay = Payment { to: &to, fee: 8 * tx::STEP, ..Payment::default() };
+        let release = spent(&ours, &views[0], &(coin, *path), pay, 99);
+        grows(&mut state, &mut views, &miner, vec![release]);
+
+        // What `asked` make of the locked notes of `seed`'s view: each waits at a node, or is refused by the wallet itself.
+        let takes = |seed: &Seed, ledger: &Ledger, state: &State, asked: &[&str]| -> Vec<Tx> {
+            let (mut txs, mut lot) = (vec![], 100);
+            for (coin, _) in ledger.notes.iter().filter(|(coin, _)| coin.note.swap().is_some()) {
+                let swapped = coin.note.swap().is_some_and(|lock| lock.hash == hash);
+                let command = match (ledger.own(coin), *seed == ours, swapped) {
+                    (true, true, _) => "take",
+                    (true, false, true) => "swap-claim",
+                    (true, false, false) => "escrow-claim",
+                    (false, _, true) => "swap-refund",
+                    (false, _, false) => "escrow-refund",
+                };
+                if !asked.contains(&command) {
+                    continue;
+                }
+                let (place, worth) = (coin.position.to_string(), coin.note.value);
+                let rest = [&place[..], file.to_str().unwrap()];
+                let rest = &rest[..if command == "swap-claim" { 2 } else { 1 }];
+                for scale in [1, 16].into_iter().filter(|scale| *scale == 1 || worth > 128 * tx::STEP) {
+                    lot += 1;
+                    let tx = match makes(command, rest, (seed, ledger), scale, lot) {
+                        Ok(tx) => tx,
+                        Err(e) => {
+                            assert_eq!((worth, e.to_string()), (tx::STEP - 1, "too little".into()), "{command}");
+                            continue;
+                        }
+                    };
+                    waits(&tx, state, &format!("{command} of {worth}, {scale} times the floor"));
+                    if scale == 1 {
+                        txs.push(tx);
+                    }
+                }
+            }
+            assert_eq!(txs.len(), asked.len() * (WORTH.len() - 1), "every note that holds its fee");
+            txs
+        };
+        let mut txs = takes(&theirs, &views[1], &state, &["swap-claim", "escrow-claim"]);
+        txs.extend(takes(&ours, &views[0], &state, &["take"]));
+        grows(&mut state.clone(), &mut [], &miner, txs);
+        while views[0].end.height < height {
+            grows(&mut state, &mut views, &miner, vec![]);
+        }
+        let txs = takes(&ours, &views[0], &state, &["swap-refund", "escrow-refund"]);
+        grows(&mut state, &mut [], &miner, txs);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
 
     #[test]
     fn a_witness_program_is_written_as_bip_173_has_it() {

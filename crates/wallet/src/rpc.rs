@@ -7,7 +7,8 @@
 //! `getreceivedbyaddress <address> [minconf]`, `sendtoaddress <address> <amount>` (transparent coins, the
 //! fewest of an address it needs, to a transparent or unified address; the change to an address never used),
 //! `gettransaction <txid>` and `listtransactions [* [count [skip]]]`. Amounts are in NLZ; a block's hash is the
-//! node's `getblockhash` of its `blockheight`. Provisional.
+//! node's `getblockhash` of its `blockheight`, which counts blocks, as confirmations do, though relays make several in
+//! one step of time or none. Provisional.
 
 use crate::{Reader, chain};
 use hash::Digest;
@@ -103,15 +104,12 @@ impl<'a> Wallet<'a> {
         let reader = Reader::new(seed, store);
         let (view, ..) = crate::whole(seed, &reader, store, node, false)?;
         let mut addrs = view.t_addrs.clone();
-        let given = std::fs::read_to_string(beside(store, "issued")).map_or(Ok(0), |text| text.trim().parse());
-        let given: usize = given.map_err(|_| Error::other("the file of addresses given out is not a count"))?;
+        let given = kept(store, "issued", given, "the count of addresses given out", COUNT)?.unwrap_or(0);
         for index in addrs.len()..given {
             addrs.push(keys::t_address(&keys::transparent(seed, u32::try_from(index).map_err(Error::other)?)));
         }
-        let sent = std::fs::read(beside(store, "withdrawals"))
-            .ok()
-            .and_then(|sealed| wallet::stored(&reader.key, wallet::Kept::Withdrawals, &sealed));
-        let sent = sent.map_or_else(Vec::new, |bytes| read_sent(&bytes));
+        let unsealed = |sealed: &[u8]| read_sent(&wallet::stored(&reader.key, wallet::Kept::Withdrawals, sealed)?);
+        let sent = kept(store, "withdrawals", unsealed, "the list of payments made", LIST)?.unwrap_or_default();
         let wallet = Wallet {
             seed,
             reader,
@@ -179,7 +177,7 @@ impl<'a> Wallet<'a> {
                 let received = view
                     .moves
                     .iter()
-                    .filter(|m| !m.spent && m.address as usize == index && depth(&view, m.height) >= least);
+                    .filter(|m| !m.spent && m.address as usize == index && view.depth(view.number_of(m)) >= least);
                 Ok(coins(received.map(|m| m.value).sum()))
             }
             _ => Err(wrong(-32601, "Method not found")),
@@ -192,7 +190,7 @@ impl<'a> Wallet<'a> {
         // After every address the store watches too: another program on the same store takes them from there.
         let index = u32::try_from(addrs.len().max(lock(&self.view).t_addrs.len())).map_err(Error::other)?;
         let t_addr = keys::t_address(&keys::transparent(self.seed, index));
-        std::fs::write(beside(self.store, "issued"), (index + 1).to_string())?;
+        crate::replaced(self.store, "issued", (index + 1).to_string().as_bytes())?;
         addrs.push(t_addr);
         Ok(quote(&tx::address::t_text(&t_addr)))
     }
@@ -203,10 +201,10 @@ impl<'a> Wallet<'a> {
         // A payment holds its coins until they are spent, by it or another: it can be mined for as long as that.
         let waiting: Vec<(Digest, u32)> = sent.iter().flat_map(|sent| sent.coins.clone()).collect();
         let deep: HashMap<(Digest, u32), u64> =
-            view.moves.iter().filter(|m| !m.spent).map(|m| ((m.tx, m.index), m.height)).collect();
+            view.moves.iter().filter(|m| !m.spent).map(|m| ((m.tx, m.index), view.number_of(m))).collect();
         let mut coins: Vec<Public> = (view.loose())
             .filter(|coin| !waiting.contains(&(coin.tx, coin.index)))
-            .filter(|coin| deep.get(&(coin.tx, coin.index)).is_none_or(|at| depth(&view, *at) >= least))
+            .filter(|coin| deep.get(&(coin.tx, coin.index)).is_none_or(|at| view.depth(*at) >= least))
             .cloned()
             .collect();
         coins.sort_by_key(|coin| std::cmp::Reverse(coin.value));
@@ -272,7 +270,7 @@ impl<'a> Wallet<'a> {
             &write_sent(&lock(&self.sent)),
             *crate::random::<12>()?,
         );
-        std::fs::write(beside(self.store, "withdrawals"), sealed)
+        crate::replaced(self.store, "withdrawals", &sealed)
     }
 
     /// `gettransaction`'s answer for the transaction `id`, if it paid or spent the wallet's coins.
@@ -283,7 +281,7 @@ impl<'a> Wallet<'a> {
         if moves.is_empty() && ours.is_none() {
             return None;
         }
-        let height = moves.first().map(|m| m.height);
+        let number = moves.first().map(|m| view.number_of(m));
         let net: i128 = moves.iter().map(|m| if m.spent { -i128::from(m.value) } else { i128::from(m.value) }).sum();
         // The view's own list: another program on the same store may have added addresses after this server's.
         let mut details: Vec<String> = (moves.iter())
@@ -303,8 +301,8 @@ impl<'a> Wallet<'a> {
             r#"{{"txid":"{}","amount":{}{fee},"confirmations":{},{}"details":[{}]}}"#,
             rpc::hex(id),
             signed(amount),
-            height.map_or(0, |at| depth(&view, at)),
-            height.map_or_else(String::new, |at| format!(r#""blockheight":{at},"#)),
+            number.map_or(0, |at| view.depth(at)),
+            number.map_or_else(String::new, |at| format!(r#""blockheight":{at},"#)),
             details.join(",")
         ))
     }
@@ -318,20 +316,21 @@ impl<'a> Wallet<'a> {
         for m in view.moves.iter().filter(|m| !m.spent && !change(&m.tx)) {
             let Some(at) = view.t_addrs.get(m.address as usize) else { continue };
             let text = entry("receive", at, i128::from(m.value), Some(m.index));
-            listed.push((m.height, mined(&text, &view, m.height, &m.tx)));
+            let number = view.number_of(m);
+            listed.push((number, mined(&text, &view, number, &m.tx)));
         }
         let unspent: Vec<(Digest, u32)> = view.public.iter().map(|coin| (coin.tx, coin.index)).collect();
         for sent in kept.iter() {
-            let height = view.moves.iter().find(|m| m.spent && m.tx == sent.tx).map(|m| m.height);
+            let number = view.moves.iter().find(|m| m.spent && m.tx == sent.tx).map(|m| view.number_of(m));
             let text = entry("send", &sent.to, -i128::from(sent.amount), Some(0));
             let text = format!(r#"{},"fee":{}}}"#, &text[..text.len() - 1], signed(-i128::from(sent.fee)));
-            listed.push(match height {
-                Some(height) => (height, mined(&text, &view, height, &sent.tx)),
+            listed.push(match number {
+                Some(number) => (number, mined(&text, &view, number, &sent.tx)),
                 None if sent.coins.iter().all(|coin| unspent.contains(coin)) => (u64::MAX, waiting(&text, &sent.tx)),
                 None => continue,
             });
         }
-        listed.sort_by_key(|(height, _)| *height);
+        listed.sort_by_key(|(number, _)| *number);
         listed.into_iter().map(|(_, text)| text).collect()
     }
 }
@@ -343,20 +342,15 @@ fn entry(category: &str, t_addr: &TAddr, amount: i128, vout: Option<u32>) -> Str
     format!(r#"{{"address":{address},"category":"{category}","amount":{}{vout}}}"#, signed(amount))
 }
 
-/// `text`, an entry, with its transaction mined in the block at `height`.
-fn mined(text: &str, view: &Ledger, height: u64, tx: &Digest) -> String {
-    let (confirmations, id) = (depth(view, height), rpc::hex(tx));
-    format!(r#"{},"confirmations":{confirmations},"blockheight":{height},"txid":"{id}"}}"#, &text[..text.len() - 1])
+/// `text`, an entry, with its transaction in the block that is the `number`th.
+fn mined(text: &str, view: &Ledger, number: u64, tx: &Digest) -> String {
+    let (confirmations, id) = (view.depth(number), rpc::hex(tx));
+    format!(r#"{},"confirmations":{confirmations},"blockheight":{number},"txid":"{id}"}}"#, &text[..text.len() - 1])
 }
 
 /// `text`, an entry, with its transaction waiting to be mined.
 fn waiting(text: &str, tx: &Digest) -> String {
     format!(r#"{},"confirmations":0,"txid":"{}"}}"#, &text[..text.len() - 1], rpc::hex(tx))
-}
-
-/// How many blocks deep the block at `height` is: 1 for the last.
-fn depth(view: &Ledger, height: u64) -> u64 {
-    view.end.height.saturating_sub(height)
 }
 
 /// `units`, which may be less than nothing, in NLZ.
@@ -372,19 +366,54 @@ pub(crate) fn beside(store: &Path, what: &str) -> PathBuf {
     name.into()
 }
 
-/// The payments in the bytes `write_sent` wrote; those that do not read are left out.
-fn read_sent(mut b: &[u8]) -> Vec<Sent> {
+/// How to go on without the count of addresses given out.
+const COUNT: &str = "write into it the number of addresses given out, or a greater one";
+/// How to go on without the list of payments made.
+const LIST: &str = "once every payment made is mined, or if the chain was started again, move the file away and start \
+                    again: a new list is begun, and payments of the old one are shown without their fee and their \
+                    change as received";
+
+/// What `read` makes of the file beside `store` with `name` after its name, `None` if there is none: then nothing was
+/// kept yet.
+///
+/// # Errors
+/// If it is there and does not read. It holds `what`, and the wallet never goes on as if there were none: `otherwise`
+/// says how to without a copy of it.
+fn kept<T>(
+    store: &Path,
+    name: &str,
+    read: impl Fn(&[u8]) -> Option<T>,
+    what: &str,
+    otherwise: &str,
+) -> io::Result<Option<T>> {
+    let file = beside(store, name);
+    let failed = |why: &str| {
+        let file = file.display();
+        Error::other(format!("{file}, {what}, {why}. Put back a copy of it and start again. Without one: {otherwise}"))
+    };
+    match std::fs::read(&file) {
+        Ok(bytes) => read(&bytes).map(Some).ok_or_else(|| failed("does not read as this wallet's")),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(failed(&format!("cannot be read ({e})"))),
+    }
+}
+
+/// The count of addresses in the bytes of its file.
+fn given(bytes: &[u8]) -> Option<usize> {
+    std::str::from_utf8(bytes).ok()?.trim().parse().ok()
+}
+
+/// The payments in the bytes `write_sent` wrote, or `None` if they are not just those.
+fn read_sent(mut b: &[u8]) -> Option<Vec<Sent>> {
     let mut kept = vec![];
     let number = |b: &mut &[u8]| Some(u64::from_le_bytes(*take(b)?));
-    while let Some(sent) = (|| {
+    while !b.is_empty() {
         let (tx, to) = (*take(&mut b)?, *take(&mut b)?);
         let (amount, fee, at, count) = (number(&mut b)?, number(&mut b)?, number(&mut b)?, number(&mut b)?);
         let coins = (0..count).map(|_| Some((*take(&mut b)?, u32::from_le_bytes(*take(&mut b)?))));
-        Some(Sent { tx, to, amount, fee, at, coins: coins.collect::<Option<_>>()? })
-    })() {
-        kept.push(sent);
+        kept.push(Sent { tx, to, amount, fee, at, coins: coins.collect::<Option<_>>()? });
     }
-    kept
+    Some(kept)
 }
 
 /// The payments as bytes, for the file beside the store.
@@ -413,22 +442,189 @@ pub(crate) fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "relay-blocks")]
+    use {
+        ::chain::{GENESIS_TIME, Header, TARGET},
+        state::{Block, Machine, State},
+        tx::Tx,
+        zeroize::Zeroizing,
+    };
 
     #[test]
     fn payments_kept_read_back_and_amounts_carry_their_sign() {
         let one = Sent { tx: [1; 64], to: [2; keys::T_ADDR], amount: 5, fee: 1, at: 9, coins: vec![([3; 64], 4)] };
         let two = Sent { tx: [5; 64], to: [6; keys::T_ADDR], amount: 7, fee: 2, at: 10, coins: vec![] };
         let bytes = write_sent(&[one, two]);
-        let back = read_sent(&bytes);
+        let back = read_sent(&bytes).unwrap();
         assert_eq!(back.len(), 2);
         assert_eq!((back[0].tx, back[0].to, back[0].amount, back[0].fee, back[0].at), ([1; 64], [2; 48], 5, 1, 9));
         assert_eq!(back[0].coins, [([3; 64], 4)]);
         assert_eq!((back[1].amount, back[1].coins.len()), (7, 0));
-        assert_eq!(read_sent(&bytes[..bytes.len() - 1]).len(), 1, "a torn last one is left out");
+        let whole = bytes.len() - (64 + keys::T_ADDR + 32);
+        for torn in whole + 1..bytes.len() {
+            assert!(read_sent(&bytes[..torn]).is_none(), "a torn last one, {torn} bytes");
+        }
         assert_eq!(signed(-1_000), "-0.00001000");
         assert_eq!(signed(250 * i128::from(money::COIN)), "250.00000000");
         let line = entry("send", &[7; keys::T_ADDR], -5, Some(0));
         assert!(rpc::parse(&line).is_some() && rpc::parse(&waiting(&line, &[1; 64])).is_some());
         assert_eq!(rpc::parse(&line).unwrap().get("amount"), &Json::Number("-0.00000005".into()));
+    }
+
+    #[test]
+    fn a_file_beside_the_store_that_does_not_read_is_an_error_and_none_a_first_start() {
+        let dir = std::env::temp_dir().join(format!("null0z-kept-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (store, key) = (dir.join("store"), [9; 64]);
+        let count = || kept(&store, "issued", given, "the count", COUNT);
+        let unsealed = |sealed: &[u8]| read_sent(&wallet::stored(&key, wallet::Kept::Withdrawals, sealed)?);
+        let list = || kept(&store, "withdrawals", unsealed, "the list", LIST);
+        assert!(count().unwrap().is_none() && list().unwrap().is_none());
+
+        let sent = Sent { tx: [1; 64], to: [2; keys::T_ADDR], amount: 5, fee: 1, at: 9, coins: vec![([3; 64], 4)] };
+        let sealed = wallet::store(&key, wallet::Kept::Withdrawals, &write_sent(&[sent]), [4; 12]);
+        crate::replaced(&store, "issued", b"12").unwrap();
+        crate::replaced(&store, "withdrawals", &sealed).unwrap();
+        assert_eq!((count().unwrap(), list().unwrap().map(|list| list.len())), (Some(12), Some(1)));
+
+        for torn in [&sealed[..0], &sealed[..sealed.len() - 1]] {
+            std::fs::write(beside(&store, "withdrawals"), torn).unwrap();
+            assert!(list().err().unwrap().to_string().contains(LIST));
+        }
+        std::fs::write(beside(&store, "issued"), []).unwrap();
+        assert!(count().err().unwrap().to_string().contains(COUNT));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The block of `time` after `state` with `txs`: a mined one, whose reward is `miner`'s, or a relay's once they
+    /// make them.
+    #[cfg(feature = "relay-blocks")]
+    fn block(state: &mut State, miner: &keys::Address, time: u64, txs: Vec<Tx>) -> Block {
+        let (own, height) = (state.course().map(|course| course.mined().1), state.height());
+        if own.is_none() && height == 0 {
+            return state::genesis();
+        }
+        let fees: u64 = txs.iter().map(|tx| tx.fee).sum();
+        let header = Header {
+            version: state::VERSION,
+            height,
+            prev: state.tip(),
+            time,
+            difficulty: if own.is_some() { 0 } else { state.difficulty(time) },
+            tree: state.tree_after(&txs).unwrap(),
+            state: state.root(),
+            last: own.unwrap_or([0; 64]),
+            txs: [0; 64],
+            nonce: 0,
+        };
+        let coinbase = coinbase::pay(height, &[(miner.clone(), money::reward(height) + fees)], [1; 32]);
+        let (reports, wrongs, merge, results) = (vec![], vec![], vec![], vec![]);
+        let mut b = Block { header, coinbase, reports, wrongs, txs, merge, results, link: None, round: 0 };
+        b.header.txs = b.txs_root();
+        if own.is_some() {
+            state.completes(&mut b, &Machine::here()).unwrap();
+        }
+        b
+    }
+
+    /// Takes that block into `state` and `views`.
+    #[cfg(feature = "relay-blocks")]
+    fn grows(state: &mut State, views: &mut [Ledger], miner: &keys::Address, time: u64, txs: Vec<Tx>) {
+        let (own, b, here) = (state.course().is_some(), block(state, miner, time, txs), Machine::here());
+        let taken = if own {
+            state.relayed(&b, &[], time, |_| true, &here)
+        } else {
+            state.apply(&b, &[0; 32], time, |_| true, &here)
+        };
+        assert!(taken.is_ok(), "at {time}");
+        for view in views {
+            let b = Block::decode(&b.encode()).unwrap();
+            assert!(if own { view.runs(b, vec![]).is_some() } else { view.add(b, time, |_, _| [0; 32]) });
+        }
+    }
+
+    /// A transaction that pays `coins` to `to` in the open.
+    #[cfg(feature = "relay-blocks")]
+    fn pays(state: &State, miner: &keys::Address, to: TAddr, coins: u8) -> Tx {
+        let outputs = coinbase::pay(0, &[(miner.clone(), 1), (miner.clone(), 2)], [1; 32]).rewards;
+        Tx {
+            version: tx::VERSION,
+            anchor: state.tree().root(),
+            not_before: 0,
+            reveal: [0; 32],
+            pool: 0,
+            moves: vec![],
+            nullifiers: vec![[coins; 64], [coins + 100; 64]],
+            outputs: outputs.into_iter().map(|reward| reward.output).collect(),
+            t_inputs: vec![],
+            t_outputs: vec![TOutput { value: u64::from(coins) * money::COIN, t_addr: to }],
+            fee: tx::STEP,
+            proof: vec![1],
+            bond: None,
+            carried: vec![],
+            calls: vec![],
+            full: None,
+            seals: vec![],
+        }
+    }
+
+    /// The wallet of `seed` as the calls see it, with no node, its chain being `view`.
+    #[cfg(feature = "relay-blocks")]
+    fn shows(seed: &Seed, view: Ledger) -> Wallet<'_> {
+        let (key, viewer) = (Zeroizing::new([0; 64]), wallet::Viewer::new(seed, 1));
+        let (change, sites) = (Mutex::new((vec![], 0)), wallet::Sites::default());
+        Wallet {
+            seed,
+            reader: Reader { key, viewer, t_addrs: vec![], change, sites },
+            store: Path::new(""),
+            node: "",
+            cookie: PathBuf::new(),
+            addrs: Mutex::new(vec![]),
+            view: Mutex::new(view),
+            following: Mutex::new(()),
+            sent: Mutex::new(vec![]),
+        }
+    }
+
+    /// What the calls say of a payment is of its block by its number, though relays make several blocks in one step and
+    /// none in another: it is one deep in the last. The numbers are no part of what every view of the chain shares.
+    #[test]
+    #[cfg(feature = "relay-blocks")]
+    fn a_payment_in_a_relay_s_block_is_told_by_its_block_s_number_and_is_one_deep_in_the_last() {
+        let (seed, miner, from) = ([6; 32], keys::address(&[9; 32], 0), money::RELAYS_FROM);
+        let (to, viewer) = (keys::t_address(&keys::transparent(&seed, 0)), wallet::Viewer::new(&seed, 1));
+        let mut views = [Ledger::new(viewer.clone()), Ledger::new(viewer.clone())];
+        views[0].t_addrs = vec![to];
+        let (mut state, at) = (State::default(), |height: u64| GENESIS_TIME + height * TARGET);
+        for height in 0..from {
+            let paid = (height == from - 2).then(|| pays(&state, &miner, to, 1));
+            grows(&mut state, &mut views, &miner, at(height), paid.into_iter().collect());
+        }
+        for (coins, time) in [(2, at(from)), (3, at(from) + turns::TURN), (4, at(from + 2))] {
+            let paid = pays(&state, &miner, to, coins);
+            grows(&mut state, &mut views, &miner, time, vec![paid]);
+        }
+        let [view, stranger] = views;
+        assert_eq!(view.moves.iter().map(|m| m.height).collect::<Vec<_>>(), [from - 2, from, from, from + 2]);
+        assert_eq!(state.blocks(), from + 3);
+        assert!(view.chained().encode() == stranger.chained().encode());
+
+        let wallet = shows(&seed, Ledger::decode(viewer, &view.encode()).unwrap());
+        let asks = |method, params: &str| wallet.called(Some(method), &rpc::parse(params).unwrap()).unwrap();
+        let told = |one: &Json| ["blockheight", "confirmations"].map(|field| one.get(field).number().unwrap());
+        let Json::List(listed) = rpc::parse(&asks("listtransactions", "[]")).unwrap() else { panic!("a list") };
+        let blocks = [[from - 2, 5], [from, 3], [from + 1, 2], [from + 2, 1]];
+        assert_eq!(listed.iter().map(told).collect::<Vec<_>>(), blocks);
+        for (one, block) in listed.iter().zip(blocks) {
+            let id = one.get("txid").text().unwrap();
+            assert_eq!(told(&rpc::parse(&asks("gettransaction", &format!(r#"["{id}"]"#))).unwrap()), block);
+        }
+        // The least depth each is asked with, and what is as deep: the payment in the last block is one deep.
+        let address = tx::address::t_text(&to);
+        for (least, held) in [(1, 10), (2, 6), (3, 3), (4, 1)] {
+            let held = coins(held * money::COIN);
+            assert_eq!(asks("getbalance", &format!(r#"["*",{least}]"#)), held);
+            assert_eq!(asks("getreceivedbyaddress", &format!(r#"["{address}",{least}]"#)), held);
+        }
     }
 }

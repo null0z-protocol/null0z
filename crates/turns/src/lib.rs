@@ -27,9 +27,21 @@ pub use kept::Kept;
 pub const TURN: u64 = if TARGET < 60 { 1 } else { 10 };
 /// Seconds a relay's clock may be behind a block's turn and still take it. Provisional.
 pub const AHEAD: u64 = 3;
-/// Seconds after the last final block from which mined blocks carry payments again: an hour, far above
-/// `chain::FUTURE_LIMIT`; a minute on the test network. Provisional.
-pub const ALONE: u64 = if TARGET < 60 { 60 } else { 3_600 };
+/// Seconds after the last final block, one of the relays', from which mined blocks carry payments again: 15 minutes, 10
+/// on the public test network and one on the test network. That is as far as a block may be dated ahead of the clocks
+/// (`chain::FUTURE_LIMIT`) and five minutes for the rounds that relays which are there may lose by chance over one
+/// block while a third are away. Provisional.
+pub const ALONE: u64 = match TARGET {
+    ..60 => 60,
+    60 => 600,
+    _ => 900,
+};
+/// The same after a mined one, as the last is when relays begin to make the blocks: an hour, two minutes on the test
+/// network, for the time between two mined blocks is often long by chance. Provisional.
+pub const MINED: u64 = if TARGET < 60 { 120 } else { 3_600 };
+/// Seconds for which a node that is no archive keeps the proofs of a block's payments, at least, and longer while the
+/// block is not final. A node that was away then and hears of the block later takes it by the votes. Provisional.
+pub const KEPT: u64 = if TARGET < 60 { 60 } else { 3_600 };
 /// Seconds between two places of the draw. Provisional.
 pub const PLACE: u64 = if TARGET < 60 { TARGET } else { 60 };
 /// Places whose relays are drawn together: as many as a pay period has.
@@ -63,17 +75,26 @@ pub enum Kind {
     Relayed,
     /// A mined block with its reward and no payments.
     Ticket,
-    /// A mined block with payments, since no block has become final for [`ALONE`].
+    /// A mined block with payments, since no block has become final for so long ([`opens`]).
     Back,
 }
 
-/// What the block of header `h` is, `last` being the time of the final block it names. By the header alone and not by
-/// what a node has heard, so every node answers alike. No mined block has difficulty 0 (`chain::meets`).
+/// The time from which mined blocks carry payments, `last` being the final block that counts: the one a block's header
+/// names, or for a relay's vote the last it knows itself, since whoever mines a block may name an older one in it. Any
+/// time if there is none.
 #[must_use]
-pub fn kind(h: &Header, last: u64) -> Kind {
+pub fn opens(last: Option<&Header>) -> u64 {
+    last.map_or(0, |last| last.time.saturating_add(if last.difficulty == 0 { ALONE } else { MINED }))
+}
+
+/// What the block of header `h` is, mined ones carrying payments from the time `opens` ([`opens`]) by the final block it
+/// names. By the headers alone and not by what a node has heard, so every node answers alike. No mined block has
+/// difficulty 0 (`chain::meets`).
+#[must_use]
+pub fn kind(h: &Header, opens: u64) -> Kind {
     match h.difficulty {
         0 => Kind::Relayed,
-        _ if h.time >= last.saturating_add(ALONE) => Kind::Back,
+        _ if h.time >= opens => Kind::Back,
         _ => Kind::Ticket,
     }
 }
@@ -82,13 +103,6 @@ pub fn kind(h: &Header, last: u64) -> Kind {
 #[must_use]
 pub fn before(h: &Header) -> Digest {
     if h.difficulty == 0 { h.prev } else { h.last }
-}
-
-/// Whether a relay whose clock says `now` votes for a mined block that carries payments, `last` being the time of the
-/// last final block it knows itself: whoever mines a block may name an older one in it.
-#[must_use]
-pub fn alone(last: u64, now: u64) -> bool {
-    now >= last.saturating_add(ALONE)
 }
 
 /// Whether a relay's block may have this `time`, `turn` being that of the relays' last one: a turn's start, and later.

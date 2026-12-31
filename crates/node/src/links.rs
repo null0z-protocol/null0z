@@ -42,6 +42,18 @@ impl Chains {
         });
     }
 
+    /// Has the chain of that `word` be hashed still for as long as it is held `back`, and begun after that.
+    #[cfg(all(test, feature = "relay-blocks"))]
+    pub fn holds(&self, word: u64, back: bool) {
+        *lock(&self.kept) = back.then_some((word, None)).into_iter().collect();
+    }
+
+    /// The words whose chains are here, each with whether its chain is hashed.
+    #[cfg(all(test, feature = "relay-blocks"))]
+    pub fn words(&self) -> Vec<(u64, bool)> {
+        lock(&self.kept).iter().map(|(word, links)| (*word, links.is_some())).collect()
+    }
+
     /// The link `down` below the end of the chain of that `word` of the relay `name`, once it is hashed.
     pub fn link(&self, name: &[u8; 32], word: u64, down: u64) -> Option<Zeroizing<Link>> {
         let kept = lock(&self.kept);

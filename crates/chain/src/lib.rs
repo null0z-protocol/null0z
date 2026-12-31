@@ -106,18 +106,18 @@ const MAIN_ID: Digest = [
     0x57, 0x70, 0x79, 0xf2, 0xba, 0x80, 0x9a, 0x3f, 0x54, 0xd4, 0xc2, 0xc0, 0x7d, 0x35, 0x77, 0x5f,
 ];
 
-/// The checkpoint built into each release: a block's height, its ID and the hash (`Tag::Checkpoint`) of the state a wallet
-/// with no notes has after it, which the release carries beside. A wallet takes the headers up to it without
-/// their work, and checks only that they chain to this ID; a wallet made after it starts from the state.
-/// The program it runs is trusted already. At least 288 blocks under the tip when the release is made, as deep as a
-/// node reorganizes by itself (a day on the main network; `wallet checkpoint` makes it); none for a chain no release
-/// has seen that far. Provisional.
+/// The checkpoint built into each release: a block's height, or its step once relays make them, its ID and the hash
+/// (`Tag::Checkpoint`) of the state a wallet with no notes has after it, which the release carries beside. A wallet
+/// takes the headers up to it without their work, and checks only that they chain to this ID; a wallet made after it
+/// starts from the state. The program it runs is trusted already. At least 288 blocks under the tip when the release is
+/// made, as deep as a node reorganizes by itself (a day on the main network; `wallet checkpoint` makes it); none for a
+/// chain no release has seen that far. Provisional.
 pub const CHECKPOINT: Option<(u64, Digest, Digest)> = None;
 
 /// The chain's total work at its last block when the release is made (`End::total`; `wallet checkpoint` prints it),
 /// below which a wallet believes no chain: not the work at `CHECKPOINT`, which a forged chain branching after it
 /// shares for nothing. 0 for a chain no release has seen, and again after a reset. Provisional.
-pub const WORK: u128 = if cfg!(feature = "public-test-network") { 273_448_896 } else { 0 };
+pub const WORK: u128 = if cfg!(feature = "public-test-network") { 603_472_247 } else { 0 };
 
 /// Bytes of a header on the wire.
 pub const HEADER: usize = 2 + 8 + 64 + 8 + 8 + 4 * 64 + 8;
@@ -421,8 +421,19 @@ fn pow2(d: u64, seconds: i128, half_life: u64) -> u64 {
 /// Whether a block at `height`, of the time `time`, is too old at `now` on a chain of `blocks` to go on from by relays'
 /// votes (`money::HELD`): by the clock, or by the blocks since, which may come faster than their target.
 #[must_use]
-pub fn outlived((height, time): (u64, u64), blocks: u64, now: u64) -> bool {
-    now > time.saturating_add(money::HELD * TARGET) || blocks > height.saturating_add(money::HELD + 1)
+pub fn outlived(block: (u64, u64), blocks: u64, now: u64) -> bool {
+    older(block, money::HELD, blocks, now)
+}
+
+/// As [`outlived`], for a wallet whose last block is that mined one and which can check the work of what follows
+/// instead: once a bond of its relays may no longer be locked (`money::word`).
+#[must_use]
+pub fn unlocked(block: (u64, u64), blocks: u64, now: u64) -> bool {
+    older(block, money::word(block.0), blocks, now)
+}
+
+fn older((height, time): (u64, u64), held: u64, blocks: u64, now: u64) -> bool {
+    now > time.saturating_add(held * TARGET) || blocks > height.saturating_add(held + 1)
 }
 
 /// Whether `time` may follow blocks with these times (latest last): later than the median of the last eleven, and no

@@ -14,6 +14,11 @@ use std::ops::Range;
 /// Provisional.
 pub const TAKEN: usize = 288;
 
+/// How many steps, the one that runs among them, a course knows the first block's number of at the least. The step of a
+/// block before those is asked for to learn that a vote given after it is punished no more, and for nothing else.
+const STEPS: u64 = money::HOLD + 1;
+const _: () = assert!(money::SHORT_HOLD <= money::HOLD, "no height punishes for longer");
+
 type Name = [u8; 32];
 
 /// The places of an epoch: the draw's value and the relays, both as they stood when it was drawn.
@@ -29,8 +34,9 @@ pub struct Course {
     turn: u64,
     /// The last mined block whose reward came in: its height on the mined chain and its ID.
     mined: (u64, Digest),
-    /// Of each step after the anchor's, the number of the first block that came in it or later.
-    pub(crate) begun: Vec<u64>,
+    /// Of each step after the anchor's, but for those let go ([`STEPS`]), the number of the first block that came in it
+    /// or later.
+    pub(crate) begun: VecDeque<u64>,
     draw: Draw,
     voters: Voters,
     /// The epoch of the first place not settled and the one after it.
@@ -71,7 +77,8 @@ pub struct Before {
     step: u64,
     turn: u64,
     mined: (u64, Digest),
-    begun: usize,
+    /// The numbers of the steps it let go, the oldest first.
+    gone: Vec<u64>,
     settled: Option<(Draw, Voters)>,
     drawn: Option<Drawn>,
     /// The chains relays had, none if there were none.
@@ -94,7 +101,7 @@ impl Course {
             step: anchor.height,
             turn: 0,
             mined: (anchor.height, id),
-            begun: vec![],
+            begun: VecDeque::new(),
             draw: Draw::new(&anchor, value),
             voters: Voters::new(voters),
             drawn,
@@ -166,11 +173,12 @@ impl Course {
         begins(time, self.turn)
     }
 
-    /// The step of the block that is `number`th: below the anchor each height has one.
+    /// The step of the block that is `number`th: below the anchor each height has one. Of a block in a step let go it
+    /// is the last of those, so long ago that no vote after it is punished either.
     #[must_use]
     pub fn of(&self, number: u64) -> u64 {
-        let begun = self.begun.partition_point(|first| *first <= number) as u64;
-        if number <= self.anchor.height { number } else { self.anchor.height + begun }
+        let since = self.begun.len() - self.begun.partition_point(|first| *first <= number);
+        if number <= self.anchor.height { number } else { self.step.saturating_sub(since as u64) }
     }
 
     /// The last of `mined`, blocks of the mined chain in their order, if they stand on the last one whose reward came
@@ -244,14 +252,14 @@ impl Course {
     /// The course as it is, for the next block to write into what it changes.
     #[must_use]
     pub fn before(&self) -> Before {
-        let begun = self.begun.len();
-        Before { step: self.step, turn: self.turn, mined: self.mined, begun, settled: None, drawn: None, links: vec![] }
+        let (step, turn, mined) = (self.step, self.turn, self.mined);
+        Before { step, turn, mined, gone: vec![], settled: None, drawn: None, links: vec![] }
     }
 
     /// Passes to the next step, `number` being the number of the next block.
     pub fn pass(&mut self, number: u64) {
         self.step += 1;
-        self.begun.push(number);
+        self.begun.push_back(number);
     }
 
     /// The relay `name` has another chain of links that ends in `end`, by a word good until that time. Its first is for
@@ -284,6 +292,10 @@ impl Course {
         before: &mut Before,
     ) -> Range<u64> {
         (self.turn, self.mined) = (turn.unwrap_or(self.turn), mined);
+        // A mined block lets none go: the step of the last final one is asked for however many pass with those alone.
+        while turn.is_some() && self.begun.len() as u64 > STEPS {
+            before.gone.extend(self.begun.pop_front());
+        }
         if !settling.open {
             return 0..0;
         }
@@ -311,8 +323,11 @@ impl Course {
 
     /// Takes the last block off again, given what it changed. Only the latest [`Before`] fits.
     pub fn undo(&mut self, before: Before) {
+        before.gone.into_iter().rev().for_each(|first| self.begun.push_front(first));
+        for _ in before.step..self.step {
+            self.begun.pop_back();
+        }
         (self.step, self.turn, self.mined) = (before.step, before.turn, before.mined);
-        self.begun.truncate(before.begun);
         if let Some(drawn) = before.drawn {
             self.drawn.pop_back();
             self.drawn.push_front(drawn);
@@ -369,7 +384,7 @@ impl Before {
         let mut b = Vec::new();
         numbers(&mut b, &[self.step, self.turn, self.mined.0]);
         b.extend(self.mined.1);
-        numbers(&mut b, &[self.begun as u64]);
+        list(&mut b, &self.gone, |b, first| numbers(b, &[*first]));
         list(&mut b, &self.settled, |b, (draw, voters)| {
             draw.put(b);
             voters.put(b);
@@ -383,10 +398,10 @@ impl Before {
     #[must_use]
     pub fn decode(b: &mut &[u8]) -> Option<Before> {
         let (step, turn, mined) = (number(b)?, number(b)?, (number(b)?, take(b)?));
-        let begun = usize::try_from(number(b)?).ok()?;
+        let gone = listed(b, number)?;
         let settled = maybe(b, |b| Some((Draw::get(b)?, Voters::get(b)?)))?.pop();
         let drawn = maybe(b, read_drawn)?.pop();
-        Some(Before { step, turn, mined, begun, settled, drawn, links: listed(b, read_chains)? })
+        Some(Before { step, turn, mined, gone, settled, drawn, links: listed(b, read_chains)? })
     }
 }
 

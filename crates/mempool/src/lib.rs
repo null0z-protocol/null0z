@@ -89,7 +89,7 @@ impl Room<'_> {
             proofs: bytes(self.proofs),
             transparent: bytes(self.transparent),
             unmoved: self.unmoved.map(|(block, proofs)| (bytes(block), bytes(proofs))),
-            steps: part(self.steps),
+            steps: part(self.steps).min(tx::full::RELAYED),
             ..self
         }
     }
@@ -637,6 +637,7 @@ mod tests {
             merge: vec![],
             results: vec![],
             link: None,
+            round: 0,
         };
         b.header.txs = b.txs_root();
         state.apply(&b, &[0; 32], b.header.time, |_| true, &state::Machine::here()).unwrap();
@@ -1058,7 +1059,7 @@ mod tests {
         }
         let keys = keys::transparent(&[5; 32], 0);
         let mut coins = spend(&state, 9, STEP);
-        coins.t_outputs = (0..11).map(|_| tx::TOutput { value: 1_000_000, t_addr: keys::t_address(&keys) }).collect();
+        coins.t_outputs = (0..13).map(|_| tx::TOutput { value: 1_000_000, t_addr: keys::t_address(&keys) }).collect();
         let made = coins.id();
         apply(&mut state, vec![coins]);
         // Each puts a contract on the chain; no program is run while it waits.
@@ -1088,6 +1089,8 @@ mod tests {
         };
         let now = state.height();
         let light = calls(0, 1_000_000, now);
+        let left = tx::full::RELAYED - 1_000_000;
+        let later = [(0, 1_000_000), (11, left + 1), (12, left)].map(|(n, most)| calls(n, most, now + 5));
         assert_eq!(light.fee, 3 * STEP, "one step of the fee for each 400,000 of the call");
         let mut cheap = copy(&light);
         cheap.fee = 2 * STEP;
@@ -1107,6 +1110,13 @@ mod tests {
         let one = pool.template(ALL)[0].id();
         pool.drops(&one);
         assert_eq!(pool.waiting(), 9);
+        // A relay's block has the steps of one call, however late it is. The first of these leaves so many of them.
+        let turned = Room::of(&state, 0).turned(0, 2 * chain::TARGET);
+        let mut takes = |tx: Option<&Tx>| {
+            assert!(tx.is_none_or(|tx| add(&mut pool, &state, tx) == Ok(())));
+            pool.template(turned).len()
+        };
+        assert_eq!((takes(None), later.each_ref().map(|tx| takes(Some(tx)))), (1, [1, 1, 2]));
     }
 
     #[test]

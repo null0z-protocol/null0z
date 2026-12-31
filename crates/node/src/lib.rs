@@ -198,6 +198,9 @@ const BANNED: u64 = if cfg!(feature = "public-test-network") { 3_600 } else { 86
 const FORGIVEN: u64 = 10;
 /// How long a peer that brought a new block or transaction is kept from being made room for. Provisional.
 const KEPT: u64 = 1_800;
+/// Seconds a node whose last block is old waits for a longer chain that its peers say they have, while nothing of it
+/// comes: as long as a peer may leave a question about its chain unanswered. Provisional.
+const HOLDS: u64 = 600;
 /// How often a node tells its peers it is still there.
 const QUIET: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 300 });
 /// How often a padded link may be covered: each second, with odds of one in `COVER`, about 50 bytes a second for
@@ -260,6 +263,9 @@ pub struct Node<W, P> {
     /// Transactions handed on to one peer and not yet heard of from another, and when each is told to all
     /// regardless. Locked alone.
     stem: Mutex<Vec<([u8; 64], u64)>>,
+    /// The payments of its own blocks that the program failed on since it started, the newest last, at most as many as
+    /// one block holds: they wait here, and its next blocks go without them ([`Node::failed_on`]). Locked last.
+    faulty: Mutex<VecDeque<[u8; 64]>>,
     /// Transactions refused, and when: sent again, each would cost a check again. One the chain refuses goes by the
     /// hash of all its bytes (`whole`), any other by its ID. The last says whether the refusal stands whatever the
     /// tip: one that does not is forgotten with the next (`settled`). Locked alone.
@@ -344,6 +350,12 @@ pub struct Node<W, P> {
     parted: Mutex<Vec<(std::net::IpAddr, finals::Walk)>>,
     /// The last block the relays voted final that this node could not mark so: said in its log once. Locked alone.
     unmarked: Mutex<Option<hash::Digest>>,
+    /// When this node had no peer. Locked last.
+    away: Mutex<behind::Away>,
+    /// Whether it said in its log that its chain goes past the release's block without it (`Forks::astray`).
+    strayed: AtomicBool,
+    /// Whether it said there that no peer leads its chain to that block (`Node::lacks`).
+    lacked: AtomicBool,
     /// The lasting keys of the relays whose notices came, which their words are checked by: kept when a notice is
     /// forgotten, while the relay is registered. Locked alone.
     known: Mutex<Vec<Known>>,
@@ -361,6 +373,9 @@ pub struct Node<W, P> {
     reports: Mutex<Vec<Report>>,
     /// Relays' wrongs seen here (`coinbase::wrong`) that may go in the next block. Locked alone.
     wrongs: Mutex<Vec<Wrong>>,
+    /// The last block with payments this node was to mine once relays make the blocks, and whether it could be mined so
+    /// ([`Node::holds`]). Locked alone.
+    tried: Mutex<Option<(made::Tried, bool)>>,
     /// The file that keeps the time of this relay's last notice, and that time: a notice is signed only for a later
     /// one, so a clock set back or a restart within the second never makes two (a wrong, `coinbase::wrong`).
     /// Locked alone.
@@ -377,6 +392,8 @@ pub struct Node<W, P> {
     /// taken only from a later notice, so a relay that is down is not offered to wallets. Kept until that later
     /// one comes. Locked last.
     gone: Mutex<VecDeque<([u8; 32], Notice)>>,
+    /// Whether the log says that old headers of the chain cannot be read ([`Node::unreadable`]).
+    unread: AtomicBool,
     /// Whether a notice named a bond this chain does not hold, as every relay's may while the chain is still
     /// behind: the peers are asked for their notices again once its last block is a late one.
     unknown: AtomicBool,
@@ -386,9 +403,12 @@ pub struct Node<W, P> {
     newest: AtomicU32,
     /// The highest block a pinned peer has said is its last.
     best: AtomicU64,
-    /// The highest block any peer has said is its last: believed only to keep a node whose last block is old from
-    /// mining, which is all a peer that lies about it can do.
-    claimed: AtomicU64,
+    /// The height each peer last said its chain has, for as long as it is linked: believed only to keep a node whose
+    /// last block is old from mining, for `HOLDS` at most. Locked alone.
+    claims: Mutex<Vec<(SocketAddr, u64)>>,
+    /// When this node's chain last changed or was shown to be behind by a long batch of headers with their work, or a
+    /// peer came where there was none, however short a time: a computer that slept drops its links only once it wakes.
+    moved: AtomicU64,
     /// Whether any peer has said its last block yet: until one has, the node cannot know it is not behind.
     heard: AtomicBool,
     /// When the node started.
@@ -471,6 +491,17 @@ struct Book {
     file: PathBuf,
 }
 
+impl Book {
+    /// Reads the file `peers` in `dir`. A line that names no place is passed over: the file is only a help to find peers
+    /// sooner.
+    fn read(dir: &Path) -> Self {
+        let file = dir.join("peers");
+        let known = std::fs::read_to_string(&file).unwrap_or_default();
+        let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
+        Book { known, file, ..Book::default() }
+    }
+}
+
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
     /// A node keeping its chain in `dir`, with no peers yet; every block of it for good if `archive`. `machine` runs the
     /// programs of full contracts: one apart from this process, since a node has keys.
@@ -483,34 +514,28 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         // The snapshots are written with the chain let go, and each node's first after a random number of blocks,
         // so relays that started together do not all write at one height.
         forks.save_aside(u64::from_le_bytes(*random()?));
-        let (locks, votes) = (Locks::open(dir), Voting::open(dir, zero(), finals::latest(&forks)));
+        forks.marks_alone(true);
+        let (locks, votes) = (Locks::open(dir), finals::voting(dir, &mut forks, zero()));
         if locks.unread() {
             eprintln!("the file locks cannot be read: as a relay, this node signs no payment for a day of blocks");
         }
-        // A line that names no place is passed over: the file is only a help to find peers sooner.
-        let file = dir.join("peers");
-        let known = std::fs::read_to_string(&file).unwrap_or_default();
-        let known = known.lines().filter_map(|line| line.parse().ok()).take(KNOWN).collect();
-        let book = Mutex::new(Book { known, file, ..Book::default() });
-        let (port, id) = (AtomicU16::new(0), u64::from_le_bytes(*random()?));
-        let (pool, peers, asked, merged, old, stem, routes, packets, proofs) = Default::default();
-        let (named, notices, who, gone) = Default::default();
-        let (lot, seed) = (u64::from_le_bytes(*random()?), random::<64>()?);
-        let key = route::Keys::new(*seed, keys::node_name(identity.key()));
+        let (pool, peers, asked, merged, old, stem, routes, packets, proofs, named, notices, gone) = Default::default();
+        let key = route::Keys::new(*random::<64>()?, keys::node_name(identity.key()));
         // One onion key for packets, the one its notice names; its name is its identity's.
         Ok(Node {
             _held: held,
             identity,
             pins: Mutex::default(),
+            away: Mutex::new(behind::Away::open(dir, forks.last().is_none())),
             forks: Mutex::new(forks),
             machine,
             pool,
             peers,
-            book,
+            book: Mutex::new(Book::read(dir)),
             asked,
             later: Mutex::default(),
-            port,
-            id,
+            port: AtomicU16::new(0),
+            id: u64::from_le_bytes(*random()?),
             work,
             worked: Mutex::default(),
             hashing: Mutex::default(),
@@ -521,10 +546,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             tor: None,
             unlisted: AtomicBool::new(false),
             stem,
+            faulty: Mutex::default(),
             refused: Mutex::default(),
             false_proofs: Mutex::default(),
             checked: Mutex::default(),
-            seed: lot,
+            seed: u64::from_le_bytes(*random()?),
             onion: Mutex::new(onion::Onion::new(key, Instant::now())),
             routes,
             packets,
@@ -551,6 +577,8 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             ours: Mutex::new(ours::Ours::of(dir)),
             parted: Mutex::default(),
             unmarked: Mutex::default(),
+            strayed: AtomicBool::new(false),
+            lacked: AtomicBool::new(false),
             known: Mutex::default(),
             reads: Mutex::default(),
             missed: AtomicBool::new(false),
@@ -558,17 +586,20 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             guards: (dir.join("guards"), Mutex::new(guards(dir))),
             reports: Mutex::default(),
             wrongs: Mutex::default(),
+            tried: Mutex::default(),
             signed: (dir.join("notice-time"), Mutex::new(noticed_at(dir))),
             made: Mutex::default(),
             ended: Mutex::default(),
             dropped: Arc::default(),
-            who,
+            who: Mutex::default(),
             gone,
+            unread: AtomicBool::new(false),
             unknown: AtomicBool::new(false),
             lone: AtomicU64::new(now()),
             newest: AtomicU32::new(peer::PROTOCOL),
             best: AtomicU64::new(0),
-            claimed: AtomicU64::new(0),
+            claims: Mutex::default(),
+            moved: AtomicU64::new(now()),
             heard: AtomicBool::new(false),
             started: now(),
             clock: 0,
@@ -591,7 +622,12 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         self.relay = place;
         let me = keys::node_name(self.identity.key());
         let votes = self.votes.get_mut().unwrap_or_else(PoisonError::into_inner);
-        if place.is_some() && !votes.relays(me) {
+        lock(&self.forks).marks_alone(place.is_none());
+        if let Some(block) = finals::unshown(&lock(&self.forks), votes).filter(|_| place.is_some()) {
+            eprintln!("the proof of the last final block, {}, is not here: other nodes are asked for it", hex(&block));
+        }
+        let sign = |vote: &[u8; 64]| Some(self.identity.vote(vote, *random().ok()?));
+        if place.is_some() && !votes.relays(me, sign) {
             eprintln!(
                 "there is no file of this relay's votes: it votes again once a block made after this start is final"
             );
@@ -663,8 +699,18 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     /// built in: a wallet of this release reads no other chain, so a node that holds another says so at start.
     #[must_use]
     pub fn holds_checkpoint(&self) -> bool {
-        let at = |height: u64| self.chain().at(usize::try_from(height).ok()?);
-        chain::CHECKPOINT.is_none_or(|(height, id, ..)| at(height).is_none_or(|held| held == id))
+        let Some((height, id, _)) = chain::CHECKPOINT.filter(|at| !money::relays_make(at.0)) else {
+            return !self.strays();
+        };
+        let held = usize::try_from(height).ok().and_then(|height| self.chain().at(height));
+        held.is_none_or(|held| held == id)
+    }
+
+    /// Whether this node's chain goes past the release's block, one since relays make them, without it: it then goes no
+    /// further on that chain, and is not to mine on it.
+    #[must_use]
+    pub fn strays(&self) -> bool {
+        self.chain().astray().is_some()
     }
 
     /// Saves the chain whole, as before stopping: the number of blocks it holds. A block taken after it is in the
@@ -688,6 +734,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 }
             }
         };
+        lock(&self.votes).writes();
         forks.save()?;
         Ok(forks.state().height())
     }
@@ -723,10 +770,11 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
     }
 
     /// Whether the node has caught up: a peer has said its last block and no pinned peer's is above this node's,
-    /// nor any peer's while this node's last block is older than `chain::WAIT`; or it has had peers for `UNTOLD`
-    /// and none has said one, as on a chain started again, where no node has a block to tell of. A node that mines
-    /// before then mines on a chain the network's replaces, and every block of it is lost: a node a day behind
-    /// mines its next block at the least difficulty, after so long a wait, and finds dozens in seconds.
+    /// nor any linked peer's while this node's last block is older than `chain::WAIT` and its chain still comes in
+    /// (`HOLDS`); or it has had peers for `UNTOLD` and none has said one, as on a chain started again, where no node
+    /// has a block to tell of. A node that mines before then mines on a chain the network's replaces, and every block
+    /// of it is lost: a node a day behind mines its next block at the least difficulty, after so long a wait, and finds
+    /// dozens in seconds.
     #[must_use]
     pub fn synced(&self) -> bool {
         if self.heard.load(Relaxed) {
@@ -735,7 +783,9 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
                 (forks.mined(), relays::last(&forks))
             };
             let fresh = self.now().saturating_sub(time) <= chain::WAIT;
-            return self.best() < height && (fresh || self.claimed.load(Relaxed) < height);
+            let comes = now().saturating_sub(self.moved.load(Relaxed)) < HOLDS;
+            let ahead = || lock(&self.claims).iter().any(|(_, claimed)| *claimed >= height);
+            return self.best() < height && (fresh || !comes || !ahead());
         }
         !lock(&self.peers).is_empty() && now().saturating_sub(self.started) >= UNTOLD
     }
@@ -938,7 +988,14 @@ pub fn votes_new(dir: &Path) -> io::Result<()> {
         return Err(io::Error::other(format!("there is no relay's key in {}", dir.display())));
     }
     let (_held, me) = (held(dir)?, keys::node_name(identity(dir)?.key()));
-    let proof = forks::last(dir)?.and_then(|last| peer::Final::decode(&last.proof));
+    let last = forks::last(dir)?;
+    let proof = last.as_ref().and_then(|last| peer::Final::decode(&last.proof));
+    if proof.is_none() && last.is_some_and(|last| money::relays_make(last.at.0)) {
+        return Err(io::Error::other(
+            "the last final block is here without its proof, which may have this relay's vote: start the node, stop it \
+             once a new block is final, and try again",
+        ));
+    }
     if proof.is_some_and(|proof| proof.votes.iter().any(|(relay, _)| *relay == me)) {
         return Err(io::Error::other("this relay has voted: it votes again by itself once a new block is final"));
     }
@@ -1091,7 +1148,8 @@ fn group(at: &SocketAddr) -> u64 {
     }
 }
 
-/// A lock, whether or not a thread died holding it: what it guards is changed only by calls that leave it whole.
+/// A lock, whether or not a thread died holding it: what it guards is changed only by calls that leave it whole. The
+/// chain's may not, and is taken by `Node::chain`, which ends the program then.
 fn lock<T>(of: &Mutex<T>) -> MutexGuard<'_, T> {
     of.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -1108,7 +1166,7 @@ fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |since| since.as_secs())
 }
 
-/// The chain in `dir`, as [`Forks::open`] has it.
+/// The chain in `dir`, as [`Forks::open`] has it, kept to the release's block.
 fn chain_in(
     dir: &Path,
     archive: bool,
@@ -1116,14 +1174,27 @@ fn chain_in(
     proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync),
 ) -> io::Result<Forks> {
     // A chain this build cannot read is set aside and fetched anew, so an update never leaves a node stopped.
-    match Forks::open(dir, archive, machine.clone(), proof_ok) {
+    let forks = match Forks::open(dir, archive, machine.clone(), proof_ok) {
         Err(e) if e.kind() == io::ErrorKind::InvalidData => {
             let aside = forks::set_aside(dir)?;
             eprintln!("the chain could not be read ({e}); it is set aside in {} and fetched again", aside.display());
             Forks::open(dir, archive, machine.clone(), proof_ok)
         }
         forks => forks,
+    };
+    let mut forks = forks?;
+    for (id, again) in forks.refused() {
+        let then = if again {
+            "it was judged once more as the relays' votes made it final, and failed again. This node stays on the chain \
+             before it and votes no more: look for a newer release. To have it judged anew, stop the node and delete the \
+             file `refused` in its folder"
+        } else {
+            "it is refused unjudged, and judged once more if the relays' votes make it final"
+        };
+        eprintln!("the program failed on the block {}: {then}", hex(id));
     }
+    forks.names(chain::CHECKPOINT.map(|(height, id, _)| (height, id)));
+    Ok(forks)
 }
 
 #[cfg(test)]

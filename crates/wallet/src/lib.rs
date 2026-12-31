@@ -30,18 +30,18 @@ pub mod trade;
 pub use backup::{Unlocked, lock, seed, unlock, words};
 pub use disclosure::{Disclosure, report};
 pub use fees::{
-    at_most, choose, crumbs, fee, fee_at, fullest, gather, gather_beside, holding, parts, public_parts, shield_fee,
-    shieldings, spread,
+    at_most, choose, crumbs, fee, fee_alone, fee_at, fullest, gather, gather_beside, holding, parts, public_parts,
+    shield_fee, shieldings, spread,
 };
 pub use ledger::{AHEAD, BONDS, CHANGE, Kept, Ledger, Move, SITES, Sites, forms, store, store_key, stored};
 #[cfg(feature = "ask-times")]
 pub use node::unix;
 pub use node::{
-    ASKED, Checkpoint, Keep, Level, Node, Reads, SPOILT, UNDER, arrives, birthday, birthday_file, born_now, checkers,
-    checkpoint, clock, hand, outdated,
+    ASKED, AWAY, Checkpoint, Keep, Level, Node, Reads, SPOILT, UNDER, arrives, birthday, birthday_file, born_now,
+    checkers, checkpoint, clock, hand, outdated,
 };
 pub use public::{Came, Public, carry, give, held, pay, transparent};
-pub use ran::Ran;
+pub use ran::{Ran, Stand};
 pub use relays::{
     FIRSTS, KEPT, KNOWN, REFUSED, TERM, TOO_LARGE, UNTAKEN, UNWRAPPED, another, apart, backed, cover, draw, first,
     kept_firsts, known, left_out,
@@ -389,8 +389,11 @@ pub type Spent<'a> = (&'a Owned, [Digest; DEPTH]);
 /// included: the list is in the wallet's store alone, and the 24 words do not bring it back.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Paid {
-    /// The transaction's first nullifier: the payment is mined once a block holds it.
+    /// The transaction's first nullifier. Another made of the same note, once this one's time ran out, has it too.
     pub nullifier: Digest,
+    /// The transaction's ID: the payment is mined once a block holds it. `None` in a store from before it was kept,
+    /// and of one paid in the open, whose `nullifier` it is.
+    pub id: Option<Digest>,
     /// The owner tag of the address paid.
     pub owner: Digest,
     /// The amount paid.
@@ -472,6 +475,13 @@ impl Sent {
         [&self.key[..], numbers.as_flattened(), &pool, self.spends.as_flattened(), id].concat()
     }
 
+    /// The ID of `paid`, at `place` in the list, as the store keeps it: among what was sent, as one that ended at block 0,
+    /// which none has. A program from before IDs were kept reads it, and lets go of it at the next block.
+    fn named(place: usize, paid: &Paid) -> Option<Sent> {
+        let (key, pool) = (paid.id?, Some(u32::try_from(place).ok()?));
+        Some(Sent { key, at: 0, pool, ends: Some(0), aged: Some(paid.at), spends: vec![], id: None })
+    }
+
     /// Those [`Sent::encode`] wrote one after another in `b`.
     fn decode(mut b: &[u8]) -> Option<Vec<Sent>> {
         let (b, mut sent) = (&mut b, vec![]);
@@ -493,7 +503,18 @@ impl Paid {
     #[must_use]
     pub fn sent(nullifier: Digest, owner: Digest, (amount, fee, at): (u64, u64, u64), memo: [u8; MEMO]) -> Paid {
         let (public, open, ended) = (false, false, false);
-        Paid { nullifier, owner, amount, fee, at, mined: None, memo, public, open, ended, deed: None }
+        Paid { nullifier, owner, amount, fee, at, id: None, mined: None, memo, public, open, ended, deed: None }
+    }
+
+    /// Whether `sent` is its transaction.
+    fn by(&self, sent: &Sent) -> bool {
+        sent.key == self.nullifier && (self.id.is_none() || self.id == sent.id)
+    }
+
+    /// Whether one of `paid` was made later of the same note, so this one's time had run out: what a store from before
+    /// IDs were kept tells the two by.
+    fn outdated(&self, paid: &[Paid]) -> bool {
+        self.id.is_none() && paid.iter().any(|later| later.nullifier == self.nullifier && later.at > self.at)
     }
 
     /// A payment as [`Ledger::encode`] wrote it, before its kind (`public`, `open`) and its deed are read from their own chunk.

@@ -114,6 +114,8 @@ pub struct Node<S> {
     /// `money::BACK` and as far below `money::VOTES_FROM`, but in tests. None where relays do not vote, and then no final
     /// block is asked for.
     pub finals: Option<(u64, u64)>,
+    /// How many headers of relays' blocks are held at once: a longer way is read in parts, [`APART`] but in tests.
+    pub apart: usize,
     /// The last height `follow` takes, if not the node's last: for `wallet checkpoint`.
     pub until: Option<u64>,
     /// Handed the view to save every `PART` blocks of a reading, while the answer it is read from goes `SETTLED`
@@ -264,7 +266,8 @@ pub const UNDER: u64 = 288;
 /// view of the chain shares. The
 /// chain is read from the first block with every header's work, whatever checkpoint the program carries: a state
 /// made over blocks taken without it would rest on the work of the last. Then it is read again to the checkpoint, and
-/// from the state there alone on to the same last block, which must come to the same chain-wide state.
+/// from the state there alone on to the same last block, which must come to the same chain-wide state. Once relays make
+/// the blocks the checkpoint is the last final one but one, and what is read on to is the last.
 ///
 /// # Errors
 ///
@@ -281,7 +284,11 @@ pub fn checkpoint<S: Read + Write>(
         node.follow(ledger, now, &work).map(|_| ())
     };
     let mut whole = Ledger::new(viewer.clone());
-    read(&mut whole, None)?;
+    // The relays' own blocks have no work: with it the chain is read as far as miners make it.
+    read(&mut whole, Some(money::RELAYS_FROM - 1))?;
+    if whole.ran.is_some() {
+        return link()?.past(whole, now());
+    }
     let last = whole.end.height.saturating_sub(1);
     let height = last.checked_sub(UNDER).ok_or_else(|| Error::other("the chain is shorter than 288 blocks"))?;
     let mut there = Ledger::new(viewer.clone());
@@ -289,10 +296,18 @@ pub fn checkpoint<S: Read + Write>(
     let state = there.chained().encode();
     let mut on = Ledger::decode(viewer.clone(), &state).ok_or(ErrorKind::InvalidData)?;
     read(&mut on, Some(last))?;
-    if on.chained().encode() != whole.chained().encode() {
-        return Err(Error::other("the state does not read on to the chain's: nothing written"));
-    }
+    same(&on, &whole)?;
     Ok((there, whole.end.total, state))
+}
+
+/// Refuses a release's state unless `on`, read on from it alone, came to the chain-wide state of `whole` at its last
+/// block.
+pub(crate) fn same(on: &Ledger, whole: &Ledger) -> io::Result<()> {
+    if on.chained().encode() == whole.chained().encode() {
+        Ok(())
+    } else {
+        Err(Error::other("the state does not read on to the chain's: nothing written"))
+    }
 }
 
 /// The birthday a wallet made now has: the release's checkpoint height, as no wallet this program makes was paid
@@ -379,6 +394,7 @@ impl<S: Read + Write> Node<S> {
             end: None,
             checkpoint: chain::CHECKPOINT,
             finals: (money::VOTES_FROM != u64::MAX).then_some((money::BACK, money::VOTES_FROM - money::BACK)),
+            apart: APART,
             until: None,
             part: None,
             checkers: checkers(),
@@ -438,11 +454,12 @@ impl<S: Read + Write> Node<S> {
         now: impl Fn() -> u64,
         work: impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync,
     ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
-        if let Some(view) = ledger.relayed() {
-            return self.goes_on(view, now());
+        let mut named = None;
+        if let Some(checkpoint) = self.checkpoint.filter(|at| ledger.end().1 <= at.0 && ledger.end().0 != at.1) {
+            named = self.unworked(ledger, now(), checkpoint)?;
         }
-        if let Some(checkpoint) = self.checkpoint.filter(|(height, ..)| ledger.end().1 <= *height) {
-            self.unworked(ledger, now(), checkpoint)?;
+        if let Some(view) = ledger.relayed() {
+            return Ok(self.goes_on(view, now())?.or(named));
         }
         if ledger.end().1 > 0 && self.behind_it(ledger)? {
             return Err(io::Error::new(ErrorKind::WouldBlock, BEHIND));
@@ -508,7 +525,8 @@ impl<S: Read + Write> Node<S> {
             if ask == ledger.end().0 && headers[0].prev == ledger.end().0 {
                 return Ok(false);
             }
-            if last.height + 1 >= ledger.end().1 {
+            // Any height: nothing of these headers was checked.
+            if last.height.saturating_add(1) >= ledger.end().1 {
                 return Ok(false);
             }
             if !peer::full(&headers) {
@@ -520,8 +538,18 @@ impl<S: Read + Write> Node<S> {
 
     /// Takes the blocks up to the built-in checkpoint without their work: first every header to it, which
     /// must chain to its ID before any body is asked for, then the bodies. A node whose chain does not reach it is
-    /// one to leave; there is no reading without it.
-    fn unworked(&mut self, ledger: &mut impl Reads, now: u64, (height, id, _): Checkpoint) -> io::Result<()> {
+    /// one to leave; there is no reading without it. Returns the view to save where the checkpoint is a block since
+    /// relays make them, whose headers are read back from it ([`Node::reaches`]).
+    pub(crate) fn unworked(
+        &mut self,
+        ledger: &mut impl Reads,
+        now: u64,
+        (height, id, _): Checkpoint,
+    ) -> io::Result<Option<Zeroizing<Vec<u8>>>> {
+        if money::relays_make(height) {
+            let read = self.reaches(ledger, now, id)?;
+            return if ledger.end().1 < height { Err(other_chain()) } else { Ok(read) };
+        }
         let want = usize::try_from(height + 1 - ledger.end().1).map_err(|_| ErrorKind::InvalidData)?;
         let (mut headers, mut prev) = (Vec::<chain::Header>::new(), ledger.end().0);
         while headers.len() < want {
@@ -542,9 +570,9 @@ impl<S: Read + Write> Node<S> {
             }
         }
         if prev != id {
-            return Err(io::Error::new(ErrorKind::InvalidData, "the node's chain is not the one this program knows"));
+            return Err(other_chain());
         }
-        self.bodies(ledger, &headers, now, None::<&fn(&[u8; 32], &[u8]) -> [u8; 32]>).map(drop)
+        self.bodies(ledger, &headers, now, None::<&fn(&[u8; 32], &[u8]) -> [u8; 32]>).map(|_| None)
     }
 
     /// Takes the blocks up to the newest final one without their headers' work, if four things hold, and none if not
@@ -586,7 +614,7 @@ impl<S: Read + Write> Node<S> {
                 }
             }
             let blocks = height + headers.len() as u64;
-            if chain::outlived((height - 1, start.time()), blocks, now) {
+            if chain::unlocked((height - 1, start.time()), blocks, now) {
                 return Ok(None);
             }
             if prev != proof.block && blocks == money::RELAYS_FROM {
@@ -771,7 +799,7 @@ impl<S: Read + Write> Node<S> {
         let kept = headers.last().and_then(|last| saved_at(last.height));
         // Under the checkpoint the headers end at it, not at the node's last.
         if let (Some(end), Some(last), true) = (self.end, headers.last(), work.is_some()) {
-            let known = if headers.len() < peer::BATCH { last.height + 1 } else { 0 };
+            let known = if headers.len() < peer::BATCH { last.height.saturating_add(1) } else { 0 };
             end.store(known, std::sync::atomic::Ordering::Relaxed);
         }
         let (mut ahead, mut next) = (Ahead::default(), 0);
@@ -888,6 +916,12 @@ impl<S: Read + Write> Node<S> {
         }
     }
 
+    /// The protocol the node said it runs, 0 until it has.
+    #[must_use]
+    pub fn protocol(&self) -> u32 {
+        self.protocol
+    }
+
     /// The answer to one question about the chain ([`Message::read`]), asked as the chain is read.
     ///
     /// # Errors
@@ -976,6 +1010,7 @@ impl<S: Read + Write> Node<S> {
         let answer = |answer| match answer {
             Message::Headers(_)
             | Message::Body(_)
+            | Message::Light(_)
             | Message::Missing(_)
             | Message::Relays(_)
             | Message::Final(_)
@@ -1376,6 +1411,14 @@ const ANSWER: Duration = Duration::from_secs(60);
 const LACKS: &str = "a block this wallet needs is no longer kept there";
 /// What [`Node::follow`] says of a node whose chain ends before the ledger's.
 pub(crate) const BEHIND: &str = "the node is behind this wallet's view of the chain";
+/// What [`Node::follow`] says, once relays make the blocks, of a ledger whose last block is too old by the clock to go
+/// on from by votes (`chain::outlived`), to a node that has a later one.
+pub const AWAY: &str = "this wallet's last block is too old to go on from by the relays' votes";
+
+/// The failure of a chain that does not go through the release's block.
+fn other_chain() -> Error {
+    Error::new(ErrorKind::InvalidData, "the node's chain is not the one this program knows")
+}
 
 /// What a reading says when a relay on the path changed an answer: whoever gave it is not at fault.
 pub const SPOILT: &str = "an answer was changed on its way";
@@ -1455,6 +1498,9 @@ pub(crate) fn body(answer: Message) -> io::Result<state::Block> {
         _ => Err(ErrorKind::InvalidData.into()),
     }
 }
+
+/// The headers of a day of relays' blocks, one each ten seconds: some 3 MB. Provisional.
+const APART: usize = 8_640;
 
 /// A header to hash: RandomX's key, the bytes hashed, the header, and where the hash is told.
 type Job<'a> = ([u8; 32], [u8; chain::BLOB], &'a chain::Header, mpsc::Sender<[u8; 32]>);
@@ -1727,6 +1773,30 @@ mod tests {
             (node, hops)
         };
         (listener, nodes, link)
+    }
+
+    #[test]
+    fn a_header_of_the_greatest_height_is_read_as_any_other() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let place = listener.local_addr().unwrap();
+        let last = chain::Header { height: u64::MAX, prev: [7; 64], ..state::genesis().header };
+        let said = Message::Headers(vec![last.clone()]).encode();
+        let other = std::thread::spawn(move || {
+            let mut stream = listener.accept().unwrap().0;
+            let (mut seal, mut open) = link::accept(&mut stream, [1; 32]).unwrap();
+            while !matches!(Message::decode(&open.receive(&mut stream).unwrap()), Some(Message::GetHeaders(_))) {}
+            seal.send(&mut stream, &said).unwrap();
+        });
+        let mut node = Node::connect(TcpStream::connect(place).unwrap(), [5; 64]).unwrap();
+        let mut ledger = Ledger::new(crate::Viewer::new(&[1; 32], 1));
+        ledger.end.height = 1;
+        assert!(!node.behind_it(&ledger).unwrap());
+        other.join().unwrap();
+        // Its block is asked for, and the node is gone.
+        let end: &std::sync::atomic::AtomicU64 = Box::leak(Box::default());
+        node.end = Some(end);
+        assert!(node.bodies(&mut ledger, &[last], 0, Some(&|_: &[u8; 32], _: &[u8]| [0; 32])).is_err());
+        assert_eq!(end.load(Relaxed), u64::MAX);
     }
 
     #[test]

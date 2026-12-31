@@ -26,7 +26,9 @@ read.
 The wallet reads its 24 words, or a passphrase and the words sealed under it (`wallet lock`), on standard input,
 once at start. Keep with the store the two files the wallet writes beside it: `.issued`, the count of addresses
 given out, and `.withdrawals`, the payments it made, sealed under the words. With the words alone a new store finds
-every coin again; the count tells it which addresses to watch.
+every coin again; the count tells it which addresses to watch. If one of the two is there and does not read, the
+wallet does not start, and says what to do. When a test network's chain is started again from nothing, move the
+`withdrawals` file away before the wallet's first start on the new chain: it belongs to the old one.
 
 ## Calls
 
@@ -45,7 +47,8 @@ The wallet (`wallet rpc`):
 | `gettransaction` | ID | amount, fee, confirmations, blockheight, details |
 | `listtransactions` | `"*"`, count (10), skip (0) | receipts and payments, oldest first, the newest `count` after `skip` |
 
-IDs are 64 bytes, 128 hex digits. A block's hash is the node's `getblockhash` of an entry's `blockheight`. Errors
+IDs are 64 bytes, 128 hex digits. A block's hash is the node's `getblockhash` of an entry's `blockheight`, which counts
+blocks, as `confirmations` does with 1 for the last, also where relays make several blocks in one step of time. Errors
 carry Bitcoin's codes: -3 an amount, -5 an address or transaction, -6 too little, -4 the wallet's own failure,
 -32601 a call it does not know.
 

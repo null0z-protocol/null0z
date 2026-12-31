@@ -1,9 +1,12 @@
 //! Whom a relay votes with on the public test network while final blocks are tried there (spec: "Network", final
-//! blocks): it signs nothing in a decision whose list has a relay that is not in the file `ours` of its directory. This
-//! is a setting of the relay's own and no rule of the chain: no block is judged by it.
+//! blocks): those in the file `ours` of its directory. In a decision whose list has others it signs only while their
+//! coins change no count of votes, and their turns to propose pass by. This is a setting of the relay's own and no rule
+//! of the chain: no block is judged by it.
 
 use crate::{Node, hex, lock, unhex};
+use finality::Said;
 use forks::{Forks, Last};
+use peer::Vote;
 use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::{ErrorKind, Read};
@@ -19,12 +22,15 @@ type Weight = (Name, u64);
 /// How often the log says again that this relay signs nothing.
 const AGAIN: Duration = Duration::from_secs(3_600);
 
+/// The most relays of the file on a list for which every set of them is counted ([`Ours::beside`]).
+const COUNTED: usize = 12;
+
 /// The relays that this one votes with, and what the log was told of others.
 pub(crate) struct Ours {
     /// Those in the file, or what is wrong with it.
     names: Result<BTreeSet<Name>, String>,
-    /// The others on the list when the log last told of it, and when that was.
-    told: Option<(BTreeSet<Name>, Instant)>,
+    /// The others on the list when the log last told of it, whether this relay signs beside them, and when that was.
+    told: Option<(BTreeSet<Name>, bool, Instant)>,
     /// The others that have a bond, once it was looked.
     posted: Option<BTreeSet<Name>>,
     /// Those in the file that had a bond and no links for the draw when the log last told of it.
@@ -52,7 +58,10 @@ impl Ours {
         let after = "It is read at the start alone: after a change this relay is to be started again";
         match &self.names {
             Ok(names) => {
-                format!("the file `ours` names {} relays, and this one votes with no other. {after}", names.len())
+                let count = names.len();
+                format!(
+                    "the file `ours` names {count} relays: beside others it votes only if they change no count. {after}"
+                )
             }
             Err(why) => format!("this relay signs no votes: the file `ours` {why}. {after}"),
         }
@@ -60,6 +69,27 @@ impl Ours {
 
     fn has(&self, name: &Name) -> bool {
         self.names.as_ref().is_ok_and(|names| names.contains(name))
+    }
+
+    /// Whether this relay may sign in a decision of these `voters`: all of them are in the file, or the coins of the
+    /// others change no count of votes. A set of voters counts for something when it has more than a third of all coins
+    /// or more than two; whatever set of those in the file it is, both must come out the same with all the others in it
+    /// as with none.
+    fn beside(&self, voters: &[Weight]) -> bool {
+        let (ours, others): (Vec<&Weight>, Vec<&Weight>) = voters.iter().partition(|(name, _)| self.has(name));
+        if others.is_empty() {
+            return true;
+        }
+        if ours.len() > COUNTED {
+            return false;
+        }
+        let sum = |of: &[&Weight]| of.iter().map(|(_, coins)| u128::from(*coins)).sum::<u128>();
+        let (theirs, all) = (sum(&others), sum(&ours) + sum(&others));
+        let sets = ours.iter().fold(BTreeSet::from([0]), |sets: BTreeSet<u128>, (_, coins)| {
+            sets.iter().flat_map(|set| [*set, set + u128::from(*coins)]).collect()
+        });
+        sets.iter()
+            .all(|set| [1, 2].iter().all(|thirds| (3 * set > thirds * all) == (3 * (set + theirs) > thirds * all)))
     }
 
     /// What the log is to say at the time `at`, if anything: of those who vote after the final block `last`, when they
@@ -83,8 +113,9 @@ impl Ours {
         let Some(Last { at: (number, _), voters, .. }) = last else { return says };
         let others: BTreeSet<Name> =
             voters.iter().map(|(name, _)| *name).filter(|name| !names.contains(name)).collect();
+        let signs = self.beside(voters);
         let again = |when: &Instant| !others.is_empty() && at.duration_since(*when) >= AGAIN;
-        if self.told.as_ref().is_some_and(|(told, when)| *told == others && !again(when)) {
+        if self.told.as_ref().is_some_and(|(told, did, when)| *told == others && *did == signs && !again(when)) {
             return says;
         }
         if self.told.is_none() {
@@ -94,6 +125,12 @@ impl Ours {
         }
         says.push(if others.is_empty() {
             format!("every relay that votes after block {number} is in `ours`: this relay votes")
+        } else if signs {
+            let (who, share) = (listed(&others), share(voters, names));
+            format!(
+                "this relay votes, beside others with too little to change a count: not in `ours`, and voting after \
+                block {number}, is {who}. Those in it have {share}"
+            )
         } else {
             let (who, share, left) = (listed(&others), share(voters, names), hours(left));
             format!(
@@ -101,7 +138,7 @@ impl Ours {
                 {share}. Votes can go on from that block for {left} yet"
             )
         });
-        self.told = Some((others, at));
+        self.told = Some((others, signs, at));
         says
     }
 
@@ -136,11 +173,19 @@ fn listed(names: &BTreeSet<Name>) -> String {
 }
 
 impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Sync> Node<W, P> {
-    /// Whether this relay may sign in the decision after the last final block of `forks`: whoever votes in it is named,
-    /// or nobody asks.
+    /// Whether this relay may sign in the decision after the last final block of `forks` ([`Ours::beside`]), or nobody
+    /// asks.
     pub(crate) fn among(&self, forks: &Forks) -> bool {
-        let named = |ours: &Ours| forks.last().is_some_and(|last| last.voters.iter().all(|(name, _)| ours.has(name)));
-        lock(&self.ours).as_ref().is_none_or(named)
+        let beside = |ours: &Ours| forks.last().is_some_and(|last| ours.beside(&last.voters));
+        lock(&self.ours).as_ref().is_none_or(beside)
+    }
+
+    /// Whether `vote` proposes a block for a relay that this one signs beside and does not name: it is not taken, and
+    /// that relay's turn passes by as one in which nothing was proposed. It is let go unjudged, its signature too, so
+    /// whoever sent it is not blamed for that.
+    pub(crate) fn passes(&self, forks: &Forks, vote: &Vote) -> bool {
+        let other = || lock(&self.ours).as_ref().is_some_and(|ours| !ours.has(&vote.relay));
+        self.relay.is_some() && matches!(vote.message.said, Said::Proposal(..)) && other() && self.among(forks)
     }
 
     /// Has the log say who else has a bond or votes, as [`Ours::says`] has it.
@@ -232,6 +277,62 @@ mod tests {
         fs::create_dir(dir.join("ours")).unwrap();
         assert!(Ours::read(&dir).names.is_err());
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Red if the others may have one coin more or one less than those that change no count.
+    #[test]
+    fn a_relay_votes_beside_others_up_to_the_last_coin_that_changes_no_count() {
+        let name = |n: usize| [u8::try_from(n).unwrap(); 32];
+        let beside = |ours: &[u64], others: &[u64]| {
+            let list: Vec<Weight> = ours.iter().chain(others).enumerate().map(|(n, coins)| (name(n), *coins)).collect();
+            Ours::naming((0..ours.len()).map(name)).beside(&list)
+        };
+        // The most that others may have, and with none of them named it is nothing.
+        for (ours, most) in [
+            (&[20, 20, 20, 20, 1][..], 8),
+            (&[20, 20, 20, 20], 9),
+            (&[20, 20, 20, 1], 0),
+            (&[20, 20, 20], 0),
+            (&[20, 20, 1], 18),
+            (&[25, 20, 20, 20, 1], 3),
+            (&[], 0),
+        ] {
+            assert!(beside(ours, &[]) && beside(ours, &[most]), "{ours:?}");
+            assert!((most + 1..200).all(|more| !beside(ours, &[more])), "{ours:?}");
+            assert!(!beside(ours, &[most, 1]) && beside(ours, &[most / 2, most - most / 2]), "all of them together");
+        }
+        // As it says: whoever votes, in the file or not, the count is the one of those in it.
+        let (four, two, all) = ([7, 7, 2, 1], [1, 1], 19);
+        assert!(beside(&four, &two));
+        for set in 0..64u32 {
+            let coins = |from: usize, of: &[u64]| {
+                of.iter().enumerate().filter(|(n, _)| set >> (from + n) & 1 == 1).map(|(_, coins)| coins).sum::<u64>()
+            };
+            let (ours, theirs) = (coins(0, &four), coins(4, &two));
+            assert!([1, 2].iter().all(|n| (3 * ours > n * all) == (3 * (ours + theirs) > n * all)), "{set}");
+        }
+        // Coins that a sum of 64 bits could not hold, and more names than are counted.
+        assert!(!beside(&[u64::MAX, u64::MAX], &[u64::MAX]) && beside(&[u64::MAX, u64::MAX], &[1]));
+        assert!(beside(&[1_000; COUNTED - 1], &[1]) && !beside(&[1_000; COUNTED + 1], &[1]));
+        assert!(beside(&[1_000; COUNTED + 1], &[]));
+        let unread = Ours { names: Err(String::new()), told: None, posted: None, bare: None };
+        assert!(!unread.beside(&[(name(1), 1)]));
+    }
+
+    /// The log says which it is, and at once when it turns from one to the other.
+    #[test]
+    fn the_log_tells_votes_beside_others_from_none() {
+        let [one, two, other] = [1, 2, 3].map(|n| [n; 32]);
+        let mut ours = Ours::naming([one, two]);
+        let at = Instant::now();
+        let mut says = |coins: u64| {
+            let list = [(one, 20), (two, 20), (other, coins)];
+            ours.says(Some(&after(&list)), &list, (36_000, 5_400), at)
+        };
+        assert!(says(19).pop().unwrap().starts_with("this relay votes, beside others"));
+        assert_eq!(says(18), Vec::<String>::new());
+        assert!(says(20).pop().unwrap().starts_with("this relay signs nothing"));
+        assert!(says(19).pop().unwrap().contains(&hex(&other)));
     }
 
     #[test]

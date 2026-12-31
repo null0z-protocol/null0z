@@ -12,6 +12,8 @@ workspace = true
 # The networks' constants, as in `node`: a reader of one network's node is built for that network.
 test-network = ["chain/test-network", "money/test-network"]
 public-test-network = ["chain/public-test-network", "money/public-test-network", "tx/public-test-network"]
+# Relays make the blocks from an early height, for the tests alone: no network has a height for that.
+relay-blocks = ["test-network", "money/relay-blocks"]
 
 [dependencies]
 getrandom = "=0.4.3" # the operating system's randomness, for the link's key exchange
@@ -19,8 +21,18 @@ calls = { version = "0.1.0", path = "../calls" }
 chain = { version = "0.1.0", path = "../chain" }
 coinbase = { version = "0.1.0", path = "../coinbase" }
 hash = { version = "0.1.0", path = "../hash" }
-link = { version = "0.1.0", path = "../link" }
 money = { version = "0.1.0", path = "../money" }
 peer = { version = "0.1.0", path = "../peer" }
 state = { version = "0.1.0", path = "../state" }
+turns = { version = "0.1.0", path = "../turns" }
 tx = { version = "0.1.0", path = "../tx" }
+wallet = { version = "0.1.0", path = "../wallet" } # the link to a node, and the way along the relays' blocks
+
+[dev-dependencies]
+# The node that the tests read from.
+finality = { version = "0.1.0", path = "../finality" }
+forks = { version = "0.1.0", path = "../forks" }
+keys = { version = "0.1.0", path = "../keys" }
+link = { version = "0.1.0", path = "../link" }
+note = { version = "0.1.0", path = "../note" }
+rpc = { version = "0.1.0", path = "../rpc" }

@@ -19,8 +19,9 @@ pub type Id = [u8; 64];
 /// What a voter knows of a block.
 pub trait Judge {
     /// Whether this voter would have it now: it has checked that the block follows the rules and stands on the last final
-    /// block, and it is what its best chain and its clock say.
-    fn fresh(&self, block: &Id) -> bool;
+    /// block, it is what its best chain and its clock say, and it was made for this `round`, if it names one. It is
+    /// asked only of a block proposed on no earlier round's two thirds.
+    fn fresh(&self, block: &Id, round: u32) -> bool;
 }
 
 /// Where a voter is in a round: what it has yet to do.
@@ -376,12 +377,14 @@ impl Decision {
     }
 
     /// Whether the first vote is for `block`, proposed as resting on an earlier round's two thirds or on none; no
-    /// answer while those two thirds are not here.
+    /// answer while those two thirds are not here. It is for none where that vote is [against](Message::against) one this
+    /// voter gave: whoever is bound to the block itself may have given another its second vote since the round named.
     fn takes(&self, block: Id, rests: Option<u32>, judge: &impl Judge) -> Option<bool> {
-        let free = |since: Option<u32>| self.bound.is_none_or(|(round, bound)| bound == block || Some(round) <= since);
+        let vote = Message { round: self.round, said: Said::First(Some(block), rests) };
+        let free = || !self.votes().any(|(from, given)| from == self.me && given.against(vote));
         match rests {
-            None => Some(judge.fresh(&block) && free(None)),
-            Some(round) => (round < self.round && self.backed_in(round, block)).then(|| free(rests)),
+            None => Some(judge.fresh(&block, self.round) && free()),
+            Some(round) => (round < self.round && self.backed_in(round, block)).then(free),
         }
     }
 

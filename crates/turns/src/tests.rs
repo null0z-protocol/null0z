@@ -26,10 +26,15 @@ fn header(difficulty: u64, time: u64) -> Header {
 #[test]
 fn a_block_s_kind_is_in_its_header() {
     assert_eq!(kind(&header(0, 50_000), 0), Kind::Relayed, "whatever its time");
-    assert_eq!(kind(&header(1, 10_000 + ALONE - 1), 10_000), Kind::Ticket);
-    assert_eq!(kind(&header(1, 10_000 + ALONE), 10_000), Kind::Back);
-    assert_eq!(kind(&header(1, 9_000), 10_000), Kind::Ticket, "a mined block's time may lie before");
-    assert_eq!(kind(&header(1, u64::MAX - 1), u64::MAX - 1), Kind::Ticket);
+    // After a relay's block, and after a mined one, as the last is when relays begin.
+    for (difficulty, wait) in [(0, ALONE), (1, MINED)] {
+        let after = |last: u64, time: u64| kind(&header(1, time), opens(Some(&header(difficulty, last))));
+        assert_eq!(after(10_000, 10_000 + wait - 1), Kind::Ticket);
+        assert_eq!(after(10_000, 10_000 + wait), Kind::Back);
+        assert_eq!(after(10_000, 9_000), Kind::Ticket, "a mined block's time may lie before");
+        assert_eq!(after(u64::MAX - 1, u64::MAX - 1), Kind::Ticket);
+    }
+    assert_eq!(kind(&header(1, 1), opens(None)), Kind::Back, "one that names none");
     assert!(!chain::meets(&[0; 32], 0), "no work makes a mined block of difficulty 0");
 }
 
@@ -70,14 +75,20 @@ fn a_mined_block_dated_ahead_takes_no_relays_block_ahead_and_holds_none_up() {
     }
 }
 
+/// Five minutes are nine rounds of the longest waits whose relay is silent, one after another.
+#[test]
+fn a_miner_that_dates_a_block_as_far_ahead_as_it_may_leaves_the_relays_five_minutes() {
+    const { assert!(TARGET < 60 || ALONE >= chain::FUTURE_LIMIT + 300) };
+    const { assert!(MINED > ALONE) };
+}
+
+/// One that names an older block than the last is of that kind by its header, and no relay that knows the last votes.
 #[test]
 fn a_mined_block_with_payments_is_voted_by_the_voter_s_own_last_final_block() {
-    let last = 10_000;
-    assert!(!alone(last, last + ALONE - 1) && alone(last, last + ALONE));
-    // One that names a block an hour older is of that kind by its header, and no relay that knows a later one votes.
-    let old = header(1, last + 1);
-    assert_eq!(kind(&old, last + 1 - ALONE), Kind::Back);
-    assert!(!alone(last, old.time));
+    let [older, last] = [10_000, 10_000 + ALONE].map(|time| header(0, time));
+    let block = header(1, last.time + 1);
+    assert_eq!(kind(&block, opens(Some(&older))), Kind::Back);
+    assert!(block.time < opens(Some(&last)));
 }
 
 #[test]
@@ -314,7 +325,7 @@ fn chain_of(name: &[u8; 32], seed: Link) -> Vec<Link> {
 /// A block that settles the next place, or that comes before it is due, on `course`: the course is then checked to open
 /// as it was saved and to go back as it was.
 fn settles(course: &mut Course, time: u64, link: Option<&Link>, now: &[Voter]) -> Range<u64> {
-    let (old, number) = (course.clone(), course.begun.len() as u64 + course.anchor().height + 1);
+    let (old, number) = (course.clone(), course.step + 1);
     let (settling, mut before) = (course.settling(time, link).unwrap(), course.before());
     while course.step < course.step(time) {
         course.pass(number);
@@ -376,6 +387,65 @@ fn a_block_s_number_says_its_step() {
     }
     assert_eq!(steps[steps.len() - 1], ANCHOR.height + 16);
     assert!((0..).zip(&steps).all(|(number, step)| course.of(number) == *step));
+}
+
+/// Takes the block that is `number`th after so many `steps`, a relay's `own` or a mined one, which settles no place.
+/// Returns what it changed.
+fn passes(course: &mut Course, steps: u64, number: u64, own: bool) -> Before {
+    let (mut before, turn) = (course.before(), own.then_some(course.turn() + TURN));
+    (0..steps).for_each(|_| course.pass(number));
+    course.take((turn, course.mined()), Settling::closed(), vec![], &mut before);
+    before
+}
+
+/// Whether `course` knows the `step` of the block that is `number`th, or says a later one that is itself so long ago
+/// that a vote is punished no more.
+fn known(course: &Course, number: u64, step: u64) -> bool {
+    let said = course.of(number);
+    said == step || said > step && said + money::HOLD < course.step
+}
+
+/// With two blocks in each.
+#[test]
+fn a_year_of_steps_leaves_a_course_as_long_as_those_a_vote_is_punished_for() {
+    let mut course = Course::new(ANCHOR, [9; 64], [8; 64], vec![], vec![]);
+    let (full, year, mut long) = (money::HOLD + 1, 365 * 24 * 3_600 / TARGET, vec![]);
+    for step in 1..=year {
+        for passed in [1, 0] {
+            passes(&mut course, passed, ANCHOR.height + 2 * step - passed, true);
+        }
+        if step == full || step == year {
+            long.push(course.encode().len());
+        }
+    }
+    assert!(long.len() == 2 && long[0] == long[1], "{long:?}");
+    assert!((1..=2 * year).all(|at| known(&course, ANCHOR.height + at, ANCHOR.height + at.div_ceil(2))));
+}
+
+/// Among them gaps longer than a vote is punished for, before a relay's block and before mined ones.
+#[test]
+fn a_relay_s_block_lets_steps_go_and_gives_them_back_and_a_mined_one_lets_none_go() {
+    let (mut course, hold) = (Course::new(ANCHOR, [9; 64], [8; 64], vec![], vec![]), money::HOLD);
+    let (relays, more) =
+        ([0, 1, 1, hold - 2, 1, 1, 0, 1].map(|after| (after, true)), [(1, true), (2 * hold, true), (1, true)]);
+    let mined = [0, 3, hold + 5, 1].map(|after| (after, false));
+    let (mut steps, mut last) = (vec![ANCHOR.height], (ANCHOR.height, ANCHOR.height));
+    for (after, own) in relays.into_iter().chain(mined).chain(more) {
+        let (was, number) = (course.clone(), ANCHOR.height + steps.len() as u64);
+        let before = passes(&mut course, after, number, own);
+        steps.push(course.step);
+        if own {
+            last = (number, course.step);
+        }
+        assert!((ANCHOR.height..).zip(&steps).all(|(number, step)| known(&course, number, *step)), "{number}");
+        assert_eq!(course.of(last.0), last.1, "the relays' last, which is final, at {number}");
+        let kept = (was.begun.len() as u64 + after).min(if own { hold + 1 } else { u64::MAX });
+        assert_eq!(course.begun.len() as u64, kept, "at {number}");
+        assert_eq!(Course::decode(&mut &course.encode()[..]).as_ref(), Some(&course));
+        let mut undone = course.clone();
+        undone.undo(Before::decode(&mut &before.encode()[..]).unwrap());
+        assert!(undone == was, "without {number}");
+    }
 }
 
 #[test]

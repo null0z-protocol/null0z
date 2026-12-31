@@ -178,7 +178,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
         let guard = path[0].clone();
         if kind == check::Kind::Question {
             // The relay checked is the second or the last, as the lot has it.
-            let (mut hops, forks) = (hops, lock(&self.forks));
+            let (mut hops, forks) = (hops, self.chain());
             if lot(2) == 0 {
                 hops[1..].reverse();
             }
@@ -186,7 +186,7 @@ impl<W: Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, P: Fn(Proved<'_>) -> bool + Syn
             let (start, paying) = check::start(end.saturating_sub(1));
             let from = forks.mined_at(start).zip(forks.mined_tip());
             let Some((from, tip)) = from else { return lock(&begun).ended = Some(check::Outcome::NotRun) };
-            let tip = forks.header(&tip).cloned().zip(forks.end(&tip));
+            let tip = forks.header(&tip).zip(forks.end(&tip));
             let end = end.saturating_sub(check::DEEP as u64);
             let deep: Vec<[u8; 64]> = (start + 1..end).filter_map(|height| forks.mined_at(height)).collect();
             drop(forks);

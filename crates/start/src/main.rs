@@ -781,4 +781,22 @@ mod tests {
         assert_eq!(read(), held("s2", Some("s1")));
         fs::remove_dir_all(&data).unwrap();
     }
+
+    /// The folder and what is written in it are their owner's alone, a file that stood open to others before too.
+    #[cfg(unix)]
+    #[test]
+    fn the_folder_and_its_private_files_are_read_by_their_owner_alone() {
+        let data = std::env::temp_dir().join(format!("start-private-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&data);
+        let mode =
+            |path: &Path| std::os::unix::fs::PermissionsExt::mode(&fs::metadata(path).unwrap().permissions()) & 0o777;
+        made_private(&data).unwrap();
+        assert_eq!(mode(&data), 0o700);
+        let words = data.join("words");
+        fs::write(&words, "old").unwrap();
+        fs::set_permissions(&words, std::os::unix::fs::PermissionsExt::from_mode(0o644)).unwrap();
+        write_private(&words, "new").unwrap();
+        assert_eq!((mode(&words), fs::read_to_string(&words).unwrap()), (0o600, "new".to_owned()));
+        fs::remove_dir_all(data).unwrap();
+    }
 }

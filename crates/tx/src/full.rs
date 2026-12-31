@@ -28,6 +28,9 @@ pub const KEYS: usize = 64;
 pub const KEY: usize = 128;
 /// The most steps of a call.
 pub const STEPS: u64 = 100_000_000;
+/// The most steps of the calls of a relay's block together: those of one call. Every voter does them before it votes,
+/// and a turn is short.
+pub const RELAYED: u64 = STEPS;
 /// The steps that one step of the fee pays for: a block full of them costs what a block full of bytes does.
 pub const FEE_STEPS: u64 = 400_000;
 /// The steps each byte of a program takes that is put on the chain: every node reads it.

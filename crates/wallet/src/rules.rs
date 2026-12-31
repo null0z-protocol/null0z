@@ -132,7 +132,8 @@ pub fn made(
     };
     say(&format!("paying {} and a fee of {}; proving", coins(value), coins(calling.fee)));
     let deed = Some(Deed::called(&ledger, &calling));
-    let paid = Paid { deed, ..Paid::sent(tx.nullifiers[0], owner, (value, calling.fee, height), memo) };
+    let paid =
+        Paid { id: Some(tx.id()), deed, ..Paid::sent(tx.nullifiers[0], owner, (value, calling.fee, height), memo) };
     let lot = random()?;
     let tx = proven(&mut node, &lot, tx, 0, &witness)?;
     let nonce = stamp(&tx);

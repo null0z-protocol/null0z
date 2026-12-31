@@ -128,6 +128,14 @@ const _: () = assert!(
 );
 const _: () = assert!(SHORT_FROM == u64::MAX || TRIAL || cfg!(feature = "short-terms"), "in the trial alone");
 
+/// Blocks after the mined one at `height` for which a wallet that ends there takes its relays' word in place of work:
+/// a period less than the bond of one that left right after it stays locked, by the longer time or by the shorter once
+/// that is in force. `HELD` wherever final blocks are not being tried.
+#[must_use]
+pub fn word(height: u64) -> u64 {
+    HOLD.min(SHORT_FROM.saturating_sub(height).max(SHORT_HOLD)) - WEEK
+}
+
 /// How many blocks a relay's bond has stood when it first counts in a decision on a final block, and how far under
 /// `VOTES_FROM` the block lies that names the first: as far as a node goes back by itself (`forks::DEEPEST`). So every
 /// node has the same first decision, and who posts a bond on a chain made for one node has no vote there.
@@ -145,9 +153,17 @@ pub const VOTES_FROM: u64 = if cfg!(feature = "test-network") {
 };
 
 /// The height from which relays make the blocks: the one below it is the last mined block that carries payments as
-/// those before it do. Not set on any network, so no block is judged by those rules; a release names one, once relays
-/// vote. The tests that need them to begin have their own.
-pub const RELAYS_FROM: u64 = if cfg!(feature = "relay-blocks") { 80 } else { u64::MAX };
+/// those before it do. Set on the public test network, and not on the main one, so no block there is judged by those
+/// rules. A release names one, once relays vote. The tests that need them to begin have their own.
+pub const RELAYS_FROM: u64 = if cfg!(feature = "relay-blocks-late") {
+    5_000
+} else if cfg!(feature = "relay-blocks") {
+    80
+} else if cfg!(feature = "public-test-network") {
+    8_100
+} else {
+    u64::MAX
+};
 const _: () =
     assert!(RELAYS_FROM == u64::MAX || RELAYS_FROM.saturating_sub(VOTES_FROM) > 0, "relays make blocks once they vote");
 
@@ -157,18 +173,14 @@ pub fn relays_make(height: u64) -> bool {
     (RELAYS_FROM..).contains(&height)
 }
 
-/// The height from which a relay's word to hold a bond may carry the end of its chain of links for the draw: a term
-/// before relays make the blocks, so that each has one by then, and not before relays vote, from when on every node is
-/// one that can read it.
-pub const LINKS_FROM: u64 = if RELAYS_FROM == u64::MAX {
-    u64::MAX
-} else if RELAYS_FROM.saturating_sub(TERM).saturating_sub(VOTES_FROM) > 0 {
-    RELAYS_FROM - TERM
-} else {
-    VOTES_FROM
-};
-const _: () =
-    assert!(RELAYS_FROM == u64::MAX || matches!(RELAYS_FROM - LINKS_FROM, WEEK..), "a period to give the links in");
+/// The height from which a relay's word to hold a bond may carry the end of its chain of links for the draw: a period
+/// before relays make the blocks, so that each has one by then, and known from the same release as that height is. A
+/// node that does not know it takes no block with such a word, so by it every node has to be on that release.
+pub const LINKS_FROM: u64 = if RELAYS_FROM == u64::MAX { u64::MAX } else { RELAYS_FROM - WEEK };
+const _: () = assert!(
+    RELAYS_FROM == u64::MAX || RELAYS_FROM.saturating_sub(VOTES_FROM) >= WEEK,
+    "links are given once relays vote"
+);
 
 /// Blocks in a relay's pay period: a week, 2,016; 388 on the public test network, six and a half hours, so that a
 /// term, 26 of them, is a week there; 20 blocks on the test network, so a payout is seen soon.

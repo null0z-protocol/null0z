@@ -75,7 +75,8 @@
 //!   number with no colon, by which an app tells the two. A payment in the open has `cancel`, `true` from when it can
 //!   be cancelled, two blocks after it was sent, and `false` while its cancel waits. One `dropped` can be mined no
 //!   longer; it has `cancelled`, `true`, if a block took its cancel or another payment of its coin, and not if its own
-//!   block was on another chain.
+//!   block was on another chain. It has `unsure`, `true`, if the list cannot tell whether a block took it: another
+//!   payment used its note too, and it was made before payments were kept with their IDs.
 //!   What became of a token or an object is of kind `item`, one for each: `did` is `came`, `made` (this wallet its issuer),
 //!   `bought`, `given`, `offered`, `sold`, `back` (from an offer), `changed` (it says something else now) or `gone`; `with` who
 //!   has it now or was paid for it, an address or `null`; `price`, what is asked for one `offered` or was for one `sold`, else 0;
@@ -197,13 +198,15 @@
 //! - `item-give {"passphrase","item","to"}`, `to` a public address; `offer-make {"passphrase","item","price"[,"buyer"]}`;
 //!   `offer-buy {"passphrase","offer"}`, the text; `offer-cancel {"passphrase","item"}` → what `send` gives. `fee` takes the same
 //!   with `"for"` the call's name.
-//! - Events: `{"event":"node","state":"catching_up"|"up_to_date"|"behind"|"unreachable","height","end","peers":null}`
-//!   (`end`: catching up, the node's last block once it gave its last headers, else `null`), once each
-//!   time it changes (a node tells a wallet nothing of its peers), and `{"event":"locked"}`. `behind`: the node's
-//!   chain ends below where this wallet last read, as a node still catching up does; the store's view is kept and
-//!   the node asked again. `{"event":"update","needed"}`, once each time it changes: whether relays with a bond run a
-//!   newer protocol than this wallet, which then needs an update: one that serve was started with by its name, or any
-//!   two.
+//! - Events:
+//!   `{"event":"node","state":"catching_up"|"up_to_date"|"behind"|"too_old"|"unreachable","height","end","peers":null}`
+//!   (`end`: catching up, the node's last block once it gave its last headers, else `null`), once each time it changes
+//!   (a node tells a wallet nothing of its peers), and `{"event":"locked"}`. `behind`: the node's chain ends below
+//!   where this wallet last read, as a node still catching up does; the store's view is kept and the node asked again.
+//!   `too_old`: a node answered and has later blocks, and by this computer's clock the last block this wallet read is
+//!   too old to go on from by the relays' votes: what it shows is of then, and the node is asked again.
+//!   `{"event":"update","needed"}`, once each time it changes: whether relays with a bond run a newer protocol than
+//!   this wallet, which then needs an update: one that serve was started with by its name, or any two.
 //!   `{"event":"arriving","arriving":[...]}`, the list `balance` gives, each time it changes.
 //! - `balance`'s `arriving`: public payments no block holds yet that a relay signed, each `{"txid","amount","sent",
 //!   "signed","relays","confirmed"}`: to the wallet, or `sent` by it, and then its line in `activity` has the last three
@@ -259,6 +262,8 @@ const IDLE: Duration = Duration::from_secs(600);
 /// Asked as the block came, the question would tell the relay that answers in which block somebody was paid.
 /// Provisional.
 const ASKS: u64 = 20;
+/// How often the view an unlock shows first is written while the wallet stays open; a lock writes it too. Provisional.
+const SHOWN: Duration = Duration::from_mins(10);
 /// How often it follows the node.
 const EVERY: Duration = Duration::from_secs(10);
 /// How long the view and link a following leaves pay in the open as they are: a block's time on the public test
@@ -419,6 +424,8 @@ struct Open {
     /// The release's state, for a wallet with a birthday whose store holds no view yet: it answers the balance,
     /// the activity and what arrives until there is a view, and nothing that needs the chain as it is now.
     early: Option<Ledger>,
+    /// When the file `last` was last written since the unlock, and the block its view ends at.
+    written: Option<(Instant, Digest)>,
     /// Whether a payment was asked for since the unlock: only the first may go from the store's view.
     went: bool,
     /// Whether the mover's step moved anything since the unlock: with no `now` it does once, however often asked.
@@ -877,18 +884,43 @@ impl Service<'_> {
         HALT.store(false, Ordering::Relaxed);
         // A lock that came while a call was tried may have left it kept: an opening keeps none.
         held(&self.call).take();
-        *held(&self.open) =
-            Some(Open { reader, view, early, last, read: false, went: false, moved: false, ready: None });
+        *held(&self.open) = Some(Open {
+            reader,
+            view,
+            early,
+            last,
+            written: None,
+            read: false,
+            went: false,
+            moved: false,
+            ready: None,
+        });
         held(&self.told).clear();
     }
 
     /// Wipes what reading takes, and stops a following under way, which holds a copy of it:
-    /// whether the wallet was open.
+    /// whether the wallet was open. What it showed last is kept for the next unlock.
     fn shut(&self) -> bool {
         HALT.store(true, Ordering::Relaxed);
         held(&self.leave).take();
         held(&self.call).take();
-        held(&self.open).take().is_some()
+        let open = held(&self.open).take();
+        if let Some(Open { reader, view: Some(view), read: true, written, .. }) = &open
+            && written.is_none_or(|(_, id)| id != view.end.id)
+        {
+            self.keeps_shown(reader, view);
+        }
+        open.is_some()
+    }
+
+    /// Writes what the next unlock shows until it has read the chain again. One that cannot be written leaves the
+    /// store's view to show.
+    fn keeps_shown(&self, reader: &Reader, view: &Ledger) {
+        let last = random::<12>().map(|nonce| wallet::store(&reader.key, wallet::Kept::Shown, &view.encode(), *nonce));
+        let at = self.store.with_extension("last");
+        if let Err(e) = last.and_then(|last| crate::alone(self.store, || crate::replace(self.store, &at, &last))) {
+            log("the last view is not written", &e);
+        }
     }
 
     /// `then` of the chain as last followed, and of what reads it.
@@ -1315,9 +1347,8 @@ impl Service<'_> {
             Ok(followed) => followed,
             // Stopped by a lock: the node is as it was, and the app was told `locked`.
             Err(e) if e.kind() == ErrorKind::Interrupted => return,
-            // The node is still catching up to where this wallet read: it is asked again, the store's view kept.
-            Err(e) if e.kind() == ErrorKind::WouldBlock => return self.event("behind", None),
-            Err(_) => return self.event("unreachable", None),
+            // It is asked again, the store's view kept.
+            Err(e) => return self.event(stopped(&e), None),
         };
         // From here the store is written.
         let _write = held(&self.writing);
@@ -1332,22 +1363,16 @@ impl Service<'_> {
             words.settle(height, |coin| gone.contains(coin));
         }
         let after = self.arriving(&view);
-        // What the next unlock shows until it has read the chain again, written only when a block came: a following
-        // every few seconds would wear the disk and stamp the file with each of them. One that cannot be written
-        // leaves the store's view to show.
-        let shown = held(&self.open).as_ref().and_then(|open| open.view.as_ref().map(|shown| shown.end.id));
-        if shown != Some(view.end.id) {
-            let last =
-                random::<12>().map(|nonce| wallet::store(&reader.key, wallet::Kept::Shown, &view.encode(), *nonce));
-            let at = self.store.with_extension("last");
-            if let Err(e) = last.and_then(|last| crate::alone(self.store, || crate::replace(self.store, &at, &last))) {
-                log("the last view is not written", &e);
-            }
+        // Not with each block: one every few seconds would wear the disk and stamp the file with each of them.
+        let mut written = held(&self.open).as_ref().and_then(|open| open.written);
+        if written.is_none_or(|(at, id)| id != view.end.id && at.elapsed() >= SHOWN) {
+            self.keeps_shown(&reader, &view);
+            written = Some((Instant::now(), view.end.id));
         }
         // The first following's link is listened on; each after it is left for a payment in the open.
         let (listening, mut node) = (self.listening.swap(true, Ordering::Relaxed), Some(node));
         if let Some(open) = held(&self.open).as_mut().filter(|open| Arc::ptr_eq(&open.reader, &reader)) {
-            (open.view, open.read, open.last) = (Some(view), true, None);
+            (open.view, open.read, open.last, open.written) = (Some(view), true, None, written);
             if listening {
                 open.ready = node.take().map(|node| (Instant::now(), node));
             }
@@ -1586,6 +1611,7 @@ fn activity(
             () if paid.ended => r#","cancelled":true"#,
             () => "",
         };
+        let unsure = if view.unsure(paid) { r#","unsure":true"# } else { "" };
         // One in the open is named by its transaction's ID.
         let things = did.remove(&paid.nullifier).or_else(|| on_way.get(&paid.nullifier).cloned());
         if let Some(things) = things.filter(|things| !things.is_empty() && state != "dropped") {
@@ -1595,12 +1621,12 @@ fn activity(
         }
         if let Some(deed) = &paid.deed {
             let to = if Some(paid.owner) == home || deed.act == Act::Bought { String::new() } else { to };
-            items.push((at, done(view, paid, deed, &format!(r#""height":{mined},"state":"{state}"{to}"#))));
+            items.push((at, done(view, paid, deed, &format!(r#""height":{mined},"state":"{state}"{unsure}{to}"#))));
             continue;
         }
         let (id, amount, fee, memo) = (rpc::hex(&paid.nullifier), paid.amount, paid.fee, quote(&written(&paid.memo)));
         let item = format!(
-            r#""kind":"{kind}","id":"{id}","amount":{amount},"fee":{fee},"height":{mined},"memo":{memo},"state":"{state}"{to}{by}{cancel}"#
+            r#""kind":"{kind}","id":"{id}","amount":{amount},"fee":{fee},"height":{mined},"memo":{memo},"state":"{state}"{unsure}{to}{by}{cancel}"#
         );
         items.push((at, item));
     }
@@ -2557,6 +2583,16 @@ fn own(stream: &impl std::os::fd::AsFd) -> io::Result<std::fs::File> {
     Ok(stream.as_fd().try_clone_to_owned()?.into())
 }
 
+/// The state the app is told where a reading ended with `e`: the node is still catching up to where this wallet read,
+/// the wallet was away for too long, or no node gave a chain.
+fn stopped(e: &io::Error) -> &'static str {
+    match e.kind() {
+        ErrorKind::WouldBlock => "behind",
+        _ if e.to_string() == wallet::AWAY => "too_old",
+        _ => "unreachable",
+    }
+}
+
 /// Standard input or output as a file of its own, read and written with no buffer.
 #[cfg(windows)]
 fn own(stream: &impl std::os::windows::io::AsHandle) -> io::Result<std::fs::File> {
@@ -2580,6 +2616,19 @@ mod tests {
         let node = Node::connect(TcpStream::connect(at).unwrap(), [5; 64]).unwrap();
         other.join().unwrap();
         node
+    }
+
+    /// A stream's own file writes to it at once, and the stream is still open once that file is closed.
+    #[test]
+    fn a_stream_as_a_file_of_its_own_writes_to_the_same_and_leaves_it_open() {
+        let path = std::env::temp_dir().join(format!("coin-serve-own-{}", std::process::id()));
+        let mut stream = std::fs::File::create(&path).unwrap();
+        own(&stream).unwrap().write_all(b"a line, ").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a line, ");
+        stream.write_all(b"and one more").unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), b"a line, and one more");
+        drop(stream);
+        std::fs::remove_file(path).unwrap();
     }
 
     /// A service over a store in a folder of its own, with no node.
@@ -2608,6 +2657,18 @@ mod tests {
     /// The view keys of a wallet whose store is nowhere.
     fn reader() -> Reader {
         Reader::new(&[7; 32], &std::env::temp_dir().join("coin-serve-no-store"))
+    }
+
+    /// Whatever a node says, a wallet that reached none was not away for too long.
+    #[test]
+    fn a_reading_that_failed_is_told_the_app_as_what_it_was() {
+        let of = |e| stopped(&e);
+        assert_eq!(of(io::Error::other(wallet::AWAY)), "too_old");
+        assert_eq!(of(io::Error::new(ErrorKind::WouldBlock, "every node is behind this wallet")), "behind");
+        assert_eq!(of(io::Error::other("no node gave a chain")), "unreachable");
+        let store = std::env::temp_dir().join("coin-serve-nowhere");
+        let failed = chain(&reader(), &store, "127.0.0.1:1", &[], false).err().unwrap();
+        assert_eq!(stopped(&failed), "unreachable");
     }
 
     fn asked(service: &Service, text: &str) -> Result<String, &'static str> {
@@ -2687,6 +2748,7 @@ mod tests {
             view: Ledger::decode(reader.viewer.clone(), &view.encode()),
             early: None,
             last: None,
+            written: None,
             read,
             went: true,
             moved: false,
@@ -2778,6 +2840,16 @@ mod tests {
         assert!(service.viewed(|view, _| Ok(view.end.height == 60)).unwrap(), "a payment goes from the store's");
         held(&service.open).as_mut().unwrap().read = true;
         assert_eq!(shown(), 60, "once read, the view the reading left");
+        // A lock writes that one, and one that read nothing writes none.
+        let kept = || {
+            let sealed = std::fs::read(store.with_extension("last")).unwrap();
+            let bytes = wallet::stored(&reader.key, wallet::Kept::Shown, &sealed).unwrap();
+            Ledger::decode(reader.viewer.clone(), &bytes).unwrap().end.height
+        };
+        assert!(kept() == 97 && service.shut() && kept() == 60);
+        std::fs::write(store.with_extension("last"), at(97, wallet::Kept::Shown)).unwrap();
+        service.opened(&[4; 32]);
+        assert!(service.shut() && kept() == 97 && !service.shut());
         // One older than the store, as after the command-line wallet read on, is not shown.
         std::fs::write(store.with_extension("last"), at(40, wallet::Kept::Shown)).unwrap();
         service.opened(&[4; 32]);
@@ -2829,6 +2901,7 @@ mod tests {
             view: shown,
             early: None,
             last: None,
+            written: None,
             read: false,
             went: true,
             moved: false,
@@ -3552,6 +3625,11 @@ mod tests {
         view.paid = vec![Paid::sent([61; 64], [3; 64], (1_000, 7, 61), [0; note::MEMO])];
         let ready = rpc::parse(&balance(&view, &reader, false, false, &[])).unwrap();
         assert_eq!(["private", "private_ready"].map(|key| ready.get(key).number()), [Some(5_593), Some(2_500)]);
+        // Two kept with no ID, of one note since spent: which a block took is not known of the earlier.
+        let of = |at| Paid::sent([62; 64], [3; 64], (1_000, 7, at), [0; note::MEMO]);
+        (view.sent, view.paid) = (vec![], vec![of(40), of(50)]);
+        let listed = activity(&view, None, (0, 9), &[], &[]);
+        assert_eq!([r#""state":"dropped""#, r#""unsure":true"#].map(|of| listed.matches(of).count()), [2, 1]);
     }
 
     /// A rule read, a contract made of it and followed, paid into and called: what the app is told, and that the command

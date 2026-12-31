@@ -32,11 +32,12 @@ Website: [null0z.org](https://null0z.org). Explorer: [explorer.null0z.org](https
   and its state, or that it was called. What a note of it holds is seen by them and by the person that note goes back
   to.
 - **Swaps:** a note locked to a secret, for atomic swaps with Bitcoin, Litecoin and EVM chains, and for escrow.
-- **Consensus:** miners make the blocks, and relays bonded on the chain vote them final. A block is final once relays
+- **Consensus:** relays bonded on the chain make the blocks, one every 10 seconds, and vote them final. Miners' blocks
+  run beside them and pay the miners' rewards. A block is final once relays
   with more than two thirds of the bonded coins that count have voted for it, and it is never left, whatever work
   another chain has. A relay that signs two votes against each other loses part of its bond or all of it. Votes begin at
   a height a release sets: block 4,300 on the public test network, block 60 in the 5-second build, none set in the
-  standard one.
+  standard one. Relays make the blocks from block 8,100 on the public test network.
 - **Block size:** 20 MB without proofs and 40 MB of proofs, about 62 private payments of two notes. Public payments have
   up to 12 MB of the 20, about 1,611 of one coin each. Nodes relay from a fee of 0.00001 NLZ, more for larger
   transactions.
@@ -64,7 +65,7 @@ it, and the test network has rewards of its own.
 - **Mining:** no premine; every coin is issued by a block. Once it has risen over the first weeks, 3,000 new coins a day
   are for miners and relays: 30% go to the miner and 70% to the relay the miner names. What no relay is named for is
   kept for relays later. Mining runs on ordinary processors, under RandomX with settings of its own. It is planned for
-  two years, and until relays make the blocks; then the miners' part ends.
+  a year at most; then the miners' part ends.
 - **First relays:** the foundation runs most of them, with bonds from the treasury that are locked for four years.
 - **Blocks:** one every 10 seconds, with payments or without.
 - **Treasury:** 6.9% of all new coins, for four years.
@@ -74,8 +75,8 @@ it, and the test network has rewards of its own.
 
 A public test network runs; its coins have no value.
 
-It runs protocol 22, with 60-second blocks, and its relays vote blocks final from block 4,300. Miners make its blocks,
-with rewards of its own: see [docs/spec.md](docs/spec.md). Signed releases have the desktop app for Windows, the
+It runs protocol 23. Its relays make a block every 10 seconds from block 8,100 and vote it final; mining goes on beside
+them, with rewards of its own: see [docs/spec.md](docs/spec.md). Signed releases have the desktop app for Windows, the
 command-line programs for Windows and Linux, and the wallet for Android. Planned work is on the
 [roadmap](https://null0z.org/technology#roadmap).
 
@@ -105,8 +106,8 @@ cargo build --release --features test-network -p node -p wallet --target-dir tar
 ```
 
 This gives `node` and `wallet` in `target/test-network/release`. Replace `test-network` with `public-test-network` for
-the 60-second build, or leave the feature out for the standard parameters. The three builds use different consensus
-parameters and cannot share a chain.
+the public test network's build, or leave the feature out for the standard parameters. The three builds use different
+consensus parameters and cannot share a chain.
 
 On Windows, once that build has fetched the crates, `tools\start.cmd` builds the test programs and opens a wallet, from
 which a node can be started, mining or not.

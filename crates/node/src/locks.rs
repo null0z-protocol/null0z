@@ -381,6 +381,23 @@ mod tests {
         assert!(locks.deep(&[([3; 64], 0)]) && locks.held.is_empty(), "its block is deep now");
     }
 
+    /// Red if the folder is not synced once the file has its name: one that may be written and not read cannot be.
+    /// Root reads all, and is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_relay_signs_only_once_the_folder_of_its_file_is_synced() {
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let (mut locks, dir) = locks("synced");
+        mode(&dir, 0o300);
+        assert!(File::open(&dir).is_err(), "as root this shows nothing: run it as another user");
+        assert!(locks.sign(&[payment(1, &[7])], 5).is_err());
+        mode(&dir, 0o700);
+        locks.sign(&[payment(1, &[7])], 5).unwrap();
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn a_relay_signs_no_second_payment_of_a_coin_until_its_word_ends_whatever_restarts() {
         let (mut locks, dir) = locks("mine");

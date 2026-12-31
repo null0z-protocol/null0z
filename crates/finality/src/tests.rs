@@ -17,7 +17,7 @@ struct World<'a> {
 struct Eyes<'a>(&'a World<'a>, usize);
 
 impl Judge for Eyes<'_> {
-    fn fresh(&self, block: &Id) -> bool {
+    fn fresh(&self, block: &Id, _: u32) -> bool {
         (self.0.fresh)(self.1, block)
     }
 }
@@ -201,11 +201,37 @@ fn the_first_relay_block_upon_a_mined_one_waits_for_no_clock() {
     }
 }
 
+/// A block made for this round alone is fresh: proposed in another it has no vote, and proposed again on the two thirds
+/// of its own round it is not asked after.
+#[test]
+fn a_block_is_judged_by_the_round_it_is_proposed_in_unless_two_thirds_stand_behind_it() {
+    struct Made(u32);
+    impl Judge for Made {
+        fn fresh(&self, _: &Id, round: u32) -> bool {
+            round == self.0
+        }
+    }
+    let (id, firsts) = (block(1, 0), |round| [0, 1, 2].map(|from| (from, message(round, Said::First(None, None)))));
+    for made in 0..3 {
+        let mut voter = fourth();
+        voter.handed(&firsts(1), &Made(made));
+        let acts = voter.heard(1, message(1, Said::Proposal(id, None)), &Made(made));
+        let says = Said::First((made == 1).then_some(id), None);
+        assert!(acts.contains(&Act::Say(message(1, says))), "made for {made}: {acts:?}");
+    }
+    let backed = [0, 1, 2].map(|from| (from, message(0, Said::First(Some(id), None))));
+    let mut voter = fourth();
+    voter.handed(&backed, &Made(0));
+    voter.handed(&firsts(1), &Made(0));
+    let acts = voter.heard(1, message(1, Said::Proposal(id, Some(0))), &Made(0));
+    assert!(acts.contains(&Act::Say(message(1, Said::First(Some(id), Some(0))))), "{acts:?}");
+}
+
 /// Any block is fresh.
 struct Any;
 
 impl Judge for Any {
-    fn fresh(&self, _: &Id) -> bool {
+    fn fresh(&self, _: &Id, _: u32) -> bool {
         true
     }
 }
@@ -243,7 +269,7 @@ fn nobody_speaks_out_of_place() {
 fn a_block_unknown_here_has_a_vote_with_two_thirds_behind_it_alone() {
     struct Nothing;
     impl Judge for Nothing {
-        fn fresh(&self, _: &Id) -> bool {
+        fn fresh(&self, _: &Id, _: u32) -> bool {
             false
         }
     }
@@ -337,6 +363,81 @@ fn a_bound_voter_is_freed_by_later_two_thirds_alone() {
     let backed = [0, 1, 2].map(|from| (from, message(1, Said::First(Some(new), None))));
     let freed = message(2, Said::First(Some(new), Some(1)));
     assert_eq!(voter.handed(&backed, &Any), [Act::Say(freed)]);
+}
+
+/// The last of five alike, which signs none of its words against another of them.
+struct Last(Decision, Vec<Message>);
+
+impl Last {
+    fn acts(&mut self, acts: Vec<Act>) {
+        let said = acts.into_iter().filter_map(|act| if let Act::Say(message) = act { Some(message) } else { None });
+        self.1.extend(said);
+        let against = |one: &Message| self.1.iter().any(|other| one.against(*other));
+        assert!(!self.1.iter().any(against), "an honest voter is shown by its own votes: {:?}", self.1);
+    }
+
+    /// What it says to the proposal of its round.
+    fn proposed(&mut self, block: Id, rests: Option<u32>) -> Option<Said> {
+        let round = self.0.round;
+        let acts = self.0.heard(turn(round, 5), message(round, Said::Proposal(block, rests)), &Any);
+        self.acts(acts);
+        self.1.last().map(|message| message.said)
+    }
+
+    /// The first votes of all others in `round` come.
+    fn firsts(&mut self, round: u32, block: Id, rests: Option<u32>) {
+        let firsts = [0, 1, 2, 3].map(|from| (from, message(round, Said::First(Some(block), rests))));
+        let acts = self.0.handed(&firsts, &Any);
+        self.acts(acts);
+    }
+
+    /// The waits of its round end.
+    fn wait(&mut self) {
+        let round = self.0.round;
+        for step in [Step::First, Step::Second, Step::Done] {
+            let acts = self.0.waited(round, step, &Any);
+            self.acts(acts);
+        }
+    }
+}
+
+/// A voter bound to one block and then, by later two thirds, to another gives that one no first vote that names no round:
+/// its second vote for the first block would be against it.
+#[test]
+fn a_voter_bound_anew_gives_no_vote_that_names_no_round() {
+    let (old, new) = (block(1, 0), block(2, 0));
+    let mut voter = Last(Decision::new(vec![1; 5], 4, &[]).0, vec![]);
+    assert_eq!(voter.proposed(old, None), Some(Said::First(Some(old), None)));
+    voter.firsts(0, old, None);
+    voter.wait();
+    assert_eq!(voter.proposed(new, None), Some(Said::First(None, None)));
+    voter.firsts(1, new, None);
+    assert_eq!((voter.0.bound, voter.1.last()), (Some((1, new)), Some(&message(1, Said::Second(Some(new))))));
+    voter.wait();
+    let mut named = Last(voter.0.clone(), voter.1.clone());
+    assert_eq!(voter.proposed(new, None), Some(Said::First(None, None)));
+    assert_eq!(named.proposed(new, Some(1)), Some(Said::First(Some(new), Some(1))), "with its cause it does");
+}
+
+/// Nor one that names a round before its second vote for the first block, with every voter honest and votes late alone.
+#[test]
+fn a_voter_bound_anew_gives_no_vote_that_names_too_early_a_round() {
+    let (old, new) = (block(1, 0), block(2, 0));
+    let mut voter = Last(Decision::new(vec![1; 5], 4, &[]).0, vec![]);
+    assert_eq!(voter.proposed(new, None), Some(Said::First(Some(new), None)));
+    voter.wait();
+    assert_eq!(voter.proposed(old, None), Some(Said::First(Some(old), None)));
+    voter.firsts(1, old, None);
+    voter.wait();
+    // The first votes of the first round come now.
+    voter.firsts(0, new, None);
+    assert_eq!(voter.proposed(new, Some(0)), Some(Said::First(None, None)));
+    voter.firsts(2, new, Some(0));
+    assert_eq!(voter.0.bound, Some((2, new)));
+    voter.wait();
+    let mut named = Last(voter.0.clone(), voter.1.clone());
+    assert_eq!(voter.proposed(new, Some(0)), Some(Said::First(None, None)));
+    assert_eq!(named.proposed(new, Some(2)), Some(Said::First(Some(new), Some(2))), "with its cause it does");
 }
 
 /// One voter signs for a thousand blocks, in a thousand rounds: two votes of a kind are kept of this round and the
@@ -513,7 +614,7 @@ fn a_first_vote_names_the_round_it_rests_on() {
 fn a_handed_proposal_is_not_taken() {
     struct Known(Cell<bool>);
     impl Judge for Known {
-        fn fresh(&self, _: &Id) -> bool {
+        fn fresh(&self, _: &Id, _: u32) -> bool {
             self.0.get()
         }
     }
@@ -532,7 +633,7 @@ fn a_handed_proposal_is_not_taken() {
 fn handing_proposals_on_early_does_not_stop_the_votes() {
     struct Have(Cell<Option<Id>>);
     impl Judge for Have {
-        fn fresh(&self, block: &Id) -> bool {
+        fn fresh(&self, block: &Id, _: u32) -> bool {
             self.0.get() == Some(*block)
         }
     }

@@ -4,17 +4,19 @@
 //! Below `money::RELAYS_FROM` they are one chain. From there on a mined block carries its reward alone and stands on
 //! the mined one before it, and a relay's block stands on the last final one and takes in mined blocks by naming the
 //! newest: so the mined chain is chosen by its work, as before, among those with every mined block that a final one
-//! took in, and the active chain by the votes. Once no block has become final for `turns::ALONE`, mined blocks carry
+//! took in, and the active chain by the votes. Once no block has become final for long (`turns::opens`), mined blocks carry
 //! payments again. They go on the active chain above the last final block, those of the mined chain with the most work.
 //!
 //! A relay's block has no work, so it is taken only from a caller that knows a voter's signature for it
 //! ([`Forks::proposed`]). It is checked whole and taken off again: until its votes are there it is one of several.
 
-use super::{DEEPEST, Forks, Known, Refused, check};
+use super::settled::Line;
+use super::{DEEPEST, Forks, Known, NOWHERE, Refused, check};
 use chain::Header;
 use hash::Digest;
 use money::RELAYS_FROM;
 use state::{Block, Machine, Reject, State};
+use std::borrow::Cow;
 use turns::{Kind, TAKEN, before};
 use tx::Proved;
 
@@ -33,6 +35,9 @@ pub(super) struct Run {
 }
 
 impl Run {
+    /// How many bytes [`Run::encode`] makes.
+    pub const BYTES: usize = 8 + 64 + 8 + 64;
+
     /// Its bytes, for whoever keeps it.
     pub fn encode(&self) -> Vec<u8> {
         [&self.number.to_le_bytes()[..], &self.prev, &self.mined.0.to_le_bytes(), &self.mined.1].concat()
@@ -53,12 +58,7 @@ pub(super) fn relayed(h: &Header) -> bool {
 impl Forks {
     /// The place of the block `id` among those that run code, if it is known here and one of them.
     pub(super) fn run(&self, id: &Digest) -> Option<Run> {
-        let Known { header: h, run, .. } = self.blocks.get(id)?;
-        if relayed(h) {
-            run.as_deref().copied()
-        } else {
-            Some(Run { number: h.height, prev: h.prev, mined: (h.height, *id) })
-        }
+        self.known(id)?.run(id)
     }
 
     /// The place of the block `id` among those that run code: its height, below `money::RELAYS_FROM`. None for one that
@@ -125,8 +125,15 @@ impl Forks {
     /// This node's mined chain's block at `height`.
     #[must_use]
     pub fn mined_at(&self, height: u64) -> Option<Digest> {
+        let (line, at) = self.line(height)?;
+        line.get(at)
+    }
+
+    /// Where this node's mined chain has its block at `height`, if it is that long.
+    pub(super) fn line(&self, height: u64) -> Option<(&Line, usize)> {
         let above = height.checked_sub(RELAYS_FROM);
-        above.map_or_else(|| self.nth(height), |at| self.tickets.get(usize::try_from(at).ok()?).copied())
+        let line = if above.is_some() { &self.tickets } else { &self.active };
+        Some((line, usize::try_from(above.unwrap_or(height)).ok()?))
     }
 
     /// How many blocks this node's mined chain has: the height the next takes.
@@ -144,18 +151,18 @@ impl Forks {
 
     /// The work of this node's mined chain.
     pub(super) fn total(&self) -> u128 {
-        self.mined_tip().map_or(0, |id| self.blocks[&id].total)
+        self.mined_tip().and_then(|id| self.known(&id)).map_or(0, |known| known.total)
     }
 
-    /// Whether a mined chain is to be this node's as far as is known: no block that carries payments broke a rule on it
-    /// since the last final one.
-    fn fair(&self, tip: &Digest) -> bool {
+    /// Whether a mined chain is to be this node's as far as is known: since the last final block, and above the height
+    /// `from`, no block that carries payments broke a rule on it, nor did the program fail on one.
+    fn fair(&self, tip: &Digest, from: u64) -> bool {
         let last = self.last.as_ref().and_then(|last| self.run(&last.at.1)).map_or(0, |last| last.mined.0);
         let mut at = tip;
-        while !self.bad.is_empty()
-            && let Some(Known { header, .. }) = self.blocks.get(at).filter(|known| known.header.height > last)
+        while !(self.bad.is_empty() && self.faults.is_empty())
+            && let Some(Known { header, .. }) = self.blocks.get(at).filter(|known| known.header.height > last.max(from))
         {
-            if self.bad.contains(at) {
+            if self.bad.contains(at) || self.refuses(at) {
                 return false;
             }
             at = &header.prev;
@@ -167,7 +174,7 @@ impl Forks {
     /// more, or this node's does not go through the last final block.
     pub(super) fn leads(&self, id: &Digest, total: u128) -> bool {
         let astray = self.mined_tip().is_some_and(|tip| !self.holds(&tip));
-        self.holds(id) && (total > self.total() || astray) && self.fair(id)
+        self.holds(id) && (total > self.total() || astray) && self.fair(id, 0)
     }
 
     /// Of the mined chains through the last final block, and through `id` if one is named, the one with the most work.
@@ -176,7 +183,8 @@ impl Forks {
         let through = |tip: &Digest| id.is_none_or(|id| self.ancestor(tip, height) == *id);
         let chains =
             self.blocks.iter().filter(|(_, known)| known.header.difficulty > 0 && known.header.height >= height);
-        let chains = chains.filter(|(tip, _)| through(tip) && (id.is_some() || self.holds(tip) && self.fair(tip)));
+        let chains =
+            chains.filter(|(tip, _)| through(tip) && (id.is_some() || self.holds(tip)) && self.fair(tip, height));
         chains.max_by_key(|(tip, known)| (known.total, **tip)).map(|(tip, _)| *tip)
     }
 
@@ -189,20 +197,23 @@ impl Forks {
         proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync),
     ) -> Result<(), Refused> {
         let (mut new, mut at, mut keep) = (vec![], tip, 0);
-        while let Some(above) = self.blocks.get(&at).and_then(|known| known.header.height.checked_sub(RELAYS_FROM)) {
+        while let Some(header) = self.header(&at)
+            && let Some(above) = header.height.checked_sub(RELAYS_FROM)
+        {
             if self.mined_at(RELAYS_FROM + above) == Some(at) {
                 keep = usize::try_from(above).map_or(0, |above| above + 1);
                 break;
             }
             new.push(at);
-            at = self.blocks[&at].header.prev;
+            at = header.prev;
         }
+        check(keep >= self.tickets.settled(), Refused::Deep)?;
         let end = self.runs_to(tip);
-        let old = self.tickets.split_off(keep.min(self.tickets.len()));
-        self.tickets.extend(new.iter().rev());
+        let old = self.tickets.split_off(keep);
+        self.tickets.extend(new.into_iter().rev());
         let switched = self.switch(end, now, proof_ok);
         if switched.is_err() {
-            self.tickets.truncate(keep);
+            self.tickets.split_off(keep);
             self.tickets.extend(old);
         }
         switched
@@ -213,8 +224,8 @@ impl Forks {
         let last = self.last.as_ref().map(|last| last.at);
         let taken = last.and_then(|(_, id)| self.run(&id)).map(|run| run.mined.0);
         let mut at = tip;
-        while let Some(known) = self.blocks.get(&at) {
-            if self.run(&at).is_some() && last.is_none_or(|last| self.passes(&at, last)) {
+        while let Some(known) = self.known(&at) {
+            if known.run(&at).is_some() && last.is_none_or(|last| self.passes(&at, last)) {
                 return at;
             }
             if taken >= Some(known.header.height) {
@@ -246,8 +257,7 @@ impl Forks {
             run.mined.0 <= before.height && self.ancestor(&h.prev, run.mined.0) == run.mined.1
         };
         check(!lower && last.as_ref().is_none_or(through), Refused::Header)?;
-        let time = last.and_then(|(id, _)| self.header(&id)).map_or(0, |last| last.time);
-        if turns::kind(h, time) == Kind::Ticket {
+        if turns::kind(h, turns::opens(last.and_then(|(id, _)| self.header(&id)).as_ref())) == Kind::Ticket {
             return state::ticket(block).map(|()| None).map_err(Refused::Invalid);
         }
         state::rewarded(block).map_err(Refused::Invalid)?;
@@ -270,7 +280,7 @@ impl Forks {
     /// Where a relay's block of header `h` stands, and the work of the mined chain up to the block it names.
     fn stands_on(&self, h: &Header) -> Result<(u128, Run), Refused> {
         let on = self.run(&h.prev).ok_or(Refused::Orphan)?;
-        let named = self.blocks.get(&h.last).ok_or(Refused::Last)?;
+        let named = self.known(&h.last).ok_or(Refused::Last)?;
         let (number, mined) = (on.number + 1, (named.header.height, h.last));
         let taken = mined.0.checked_sub(on.mined.0).is_some_and(|taken| taken <= TAKEN as u64);
         let fits = h.difficulty == 0 && h.nonce == number && named.header.difficulty > 0;
@@ -295,23 +305,54 @@ impl Forks {
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
         after: impl FnOnce(&State),
     ) -> Result<(), Refused> {
+        self.whole(|forks| forks.propose(block, now, &proof_ok, after))
+    }
+
+    fn propose(
+        &mut self,
+        block: &Block,
+        now: u64,
+        proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync),
+        after: impl FnOnce(&State),
+    ) -> Result<(), Refused> {
         let (id, h) = (block.header.id(), &block.header);
-        if !self.blocks.contains_key(&id) {
+        if self.known(&id).is_none() {
             state::unmerged(block).map_err(Refused::Invalid)?;
             let (total, run) = self.stands_on(h)?;
-            let at = self.keeps(block, &[0; 32], &proof_ok)?;
+            let at = self.keeps(block, &[0; 32], proof_ok)?;
             self.blocks.insert(id, Known { header: h.clone(), total, at, run: Some(Box::new(run)) });
         }
         let next = self.last.as_ref().is_some_and(|last| last.at.1 == h.prev);
-        let Some(tip) = self.active.last().copied().filter(|_| next) else { return Ok(()) };
+        let Some(tip) = self.active.last().filter(|_| next) else { return Ok(()) };
         check(!self.bad.contains(&id), Refused::Header)?;
-        self.switch(id, now, &proof_ok)?;
+        self.switch(id, now, proof_ok)?;
         after(&self.state);
         self.switch(tip, now, &|_| true)
     }
 
-    /// The relay's block on the last final one that `make` makes of the state there, if it follows every rule. Nothing
-    /// here is changed by it, and it is not kept: that is for [`Forks::proposed`], once it is proposed.
+    /// Keeps a relay's `block` that has come without its payments' proofs, whole but for them, for a
+    /// [`Forks::finish`] that [`Forks::trusts`] it: without that it never runs.
+    ///
+    /// # Errors
+    /// Why it was refused, or if this is an archive node.
+    pub fn without(&mut self, block: &Block) -> Result<(), Refused> {
+        self.whole(|forks| {
+            let (id, h) = (block.header.id(), &block.header);
+            if forks.known(&id).is_some() {
+                return Ok(());
+            }
+            state::unmerged(block).map_err(Refused::Invalid)?;
+            let (total, run) = forks.stands_on(h)?;
+            let fits = block.encode().len() <= tx::BLOCK && block.rooted();
+            check(fits && !forks.archive, Refused::Header)?;
+            let at = forks.records(block, &[0; 32], NOWHERE)?;
+            forks.blocks.insert(id, Known { header: h.clone(), total, at, run: Some(Box::new(run)) });
+            Ok(())
+        })
+    }
+
+    /// The relay's block on the last final one that `make` makes of the state there, and why it would be refused, if it
+    /// would. Nothing here is changed by it, and it is not kept: that is for [`Forks::proposed`], once it is proposed.
     ///
     /// # Errors
     /// If the disk fails.
@@ -320,28 +361,63 @@ impl Forks {
         now: u64,
         proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
         make: impl FnOnce(&mut State, &Machine) -> Option<Block>,
-    ) -> Result<Option<Block>, Refused> {
+    ) -> Result<Option<(Block, Option<Refused>)>, Refused> {
         let last = self.last.as_ref().map(|last| last.at.1);
-        let Some((last, tip)) = last.zip(self.active.last().copied()) else { return Ok(None) };
+        let Some((last, tip)) = last.zip(self.active.last()) else { return Ok(None) };
         self.switch(last, now, &|_| true)?;
-        let own = make(&mut self.state, &self.machine).filter(|block| self.follows(block, now, &proof_ok));
+        let block = make(&mut self.state, &self.machine);
+        let own = block.map(|block| {
+            let run = self.stands_on(&block.header).map(|(_, run)| run);
+            let refused = run.and_then(|run| self.follows(&block, run, now, &proof_ok)).err();
+            (block, refused)
+        });
         self.switch(tip, now, &|_| true)?;
         Ok(own)
     }
 
-    /// Whether the relay's `block` follows every rule on the active chain's last block.
-    fn follows(&mut self, block: &Block, now: u64, proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync)) -> bool {
-        let taken = self.stands_on(&block.header).and_then(|(_, run)| self.taken_in(&run));
-        let Ok(mined) = taken else { return false };
-        let mined: Vec<&Block> = mined.iter().collect();
-        let undo = self.state.relayed(block, &mined, now, proof_ok, &self.machine);
-        undo.map(|undo| self.state.undo(undo)).is_ok()
+    /// Tries `block`, which stands at `run`, by every rule on the active chain's last block. Nothing is changed by it.
+    fn follows(
+        &mut self,
+        block: &Block,
+        run: Run,
+        now: u64,
+        proof_ok: &(impl Fn(Proved<'_>) -> bool + Sync),
+    ) -> Result<(), Refused> {
+        // A mined one whose own reward comes in with it is not among the blocks known here.
+        let own = run.mined.1 == block.header.id();
+        let before = if own { (run.mined.0 - 1, block.header.prev) } else { run.mined };
+        let mined = self.taken_in(&Run { mined: before, ..run })?;
+        let mined: Vec<&Block> = mined.iter().chain(own.then_some(block)).collect();
+        let undo = self.judges(block, |state, machine| state.relayed(block, &mined, now, proof_ok, machine))?;
+        self.state.undo(undo);
+        Ok(())
     }
 
     /// Fills in what a mined block that carries payments again says of the state it stands on
-    /// ([`State::completes`]). `None` if no such block can be made.
-    pub fn completes(&mut self, block: &mut Block) -> Option<()> {
+    /// ([`State::completes`]).
+    ///
+    /// # Errors
+    /// Why no such block can be made.
+    pub fn completes(&mut self, block: &mut Block) -> Result<(), Reject> {
+        self.judges_tip();
         self.state.completes(block, &self.machine)
+    }
+
+    /// Tries a mined block that carries payments again, before it has any work, by every rule of what it carries. It is
+    /// not kept, and nothing here is changed by it.
+    ///
+    /// # Errors
+    /// Why it would be refused.
+    pub fn tries(
+        &mut self,
+        block: &Block,
+        now: u64,
+        proof_ok: impl Fn(Proved<'_>) -> bool + Sync,
+    ) -> Result<(), Refused> {
+        self.whole(|forks| {
+            let run = forks.stands(block, true)?.ok_or(Refused::Header)?;
+            forks.follows(block, run, now, &proof_ok)
+        })
     }
 
     /// The headers of the blocks that run code, at most `most`, from the block `id` back to where relays begin to make
@@ -349,8 +425,35 @@ impl Forks {
     /// one: so each header names the next ([`before`]), and who knows the first to be final knows it of all.
     #[must_use]
     pub fn ran(&self, id: &Digest, most: usize) -> Vec<Header> {
-        let known = |id: &Digest| self.header(id).filter(|h| relayed(h) && self.is_final(id)).cloned();
-        std::iter::successors(known(id), |h| known(&before(h))).take(most).collect()
+        let (mut headers, mut at, mut next) = (vec![], *id, *id);
+        let number = self.number(id).filter(|_| self.is_final(id)).and_then(|number| usize::try_from(number).ok());
+        let mut end = number.map_or(0, |number| number + 1);
+        loop {
+            let run = self.back_from(end, most - headers.len());
+            if run.is_empty() {
+                return headers;
+            }
+            end -= run.len();
+            for known in run.into_iter().rev() {
+                let Some(run) = known.run.filter(|_| relayed(&known.header)) else { return headers };
+                if at == next {
+                    next = before(&known.header);
+                    headers.push(known.header);
+                }
+                at = run.prev;
+            }
+        }
+    }
+
+    /// What is known of the last of the active chain's blocks below the number `end`, in their order: the last alone if
+    /// it is in memory, or as many as `most` with one read.
+    fn back_from(&self, end: usize, most: usize) -> Vec<Known> {
+        let from = end.saturating_sub(most);
+        if from == end || end <= self.active.settled() {
+            return self.active.run(from, end - from);
+        }
+        let last = self.active.get(end - 1).and_then(|id| self.known(&id));
+        last.map(Cow::into_owned).into_iter().collect()
     }
 
     /// Takes in a relay's block read back from the block files, without checking it: if it is final, the chain it is on
@@ -371,7 +474,7 @@ impl Forks {
         let from = self.run(&run.prev).ok_or(Refused::Orphan)?.mined;
         let (mut taken, mut at) = (vec![], run.mined.1);
         while at != from.1 {
-            let known = self.blocks.get(&at).filter(|known| known.header.height > from.0);
+            let known = self.known(&at).filter(|known| known.header.height > from.0);
             let known = known.ok_or(Refused::Invalid(Reject::Mined))?;
             taken.push(self.read(known.at, false)?.0);
             at = known.header.prev;
@@ -402,8 +505,9 @@ impl Forks {
         while let Some(tip) = self.heaviest(None) {
             match self.follow(tip, now, proof_ok) {
                 Err(Refused::Disk(e)) => return Err(Refused::Disk(e)),
-                // One of its blocks breaks a rule, which is known for that now: the next heaviest has its turn.
-                Err(Refused::Invalid(_)) if self.heaviest(None) != Some(tip) => {}
+                // One of its blocks breaks a rule, or the program fails on it, which is known now: the next heaviest has
+                // its turn.
+                Err(Refused::Invalid(_) | Refused::Fault) if self.heaviest(None) != Some(tip) => {}
                 _ => break,
             }
         }

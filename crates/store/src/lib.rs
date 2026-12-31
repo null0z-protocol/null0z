@@ -48,6 +48,7 @@ impl Store {
         }
         let file = File::options().write(true).create(true).truncate(false).open(path(dir, newest))?;
         file.set_len(end)?;
+        named(dir)?;
         Ok((Store { dir: dir.to_path_buf(), number: newest, file, end }, records))
     }
 
@@ -91,8 +92,19 @@ impl Store {
     pub fn turn(&mut self) -> io::Result<u32> {
         let number = self.number.checked_add(1).ok_or(ErrorKind::InvalidInput)?;
         self.file = File::options().write(true).create(true).truncate(true).open(path(&self.dir, number))?;
+        named(&self.dir)?;
         (self.number, self.end) = (number, 0);
         Ok(number)
+    }
+
+    /// The numbers of the files that take no more records.
+    ///
+    /// # Errors
+    /// If the directory cannot be read.
+    pub fn older(&self) -> io::Result<Vec<u32>> {
+        let numbers =
+            fs::read_dir(&self.dir)?.map(|entry| Ok(number(&entry?.path()))).collect::<io::Result<Vec<_>>>()?;
+        Ok(numbers.into_iter().flatten().filter(|n| *n != self.number).collect())
     }
 
     /// Deletes every file but the newest and those numbered in `keep`.
@@ -108,6 +120,14 @@ impl Store {
         }
         Ok(())
     }
+}
+
+/// Has the names of the files in `dir` on the disk: on Unix a new file's is there only once its folder is.
+#[cfg_attr(not(unix), allow(clippy::unnecessary_wraps, unused_variables))]
+fn named(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    File::open(dir)?.sync_all()?;
+    Ok(())
 }
 
 fn path(dir: &Path, number: u32) -> PathBuf {
@@ -139,6 +159,15 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    /// Red if a new file's folder is not synced: one that is not there cannot be.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_is_synced_and_one_that_cannot_be_is_an_error() {
+        let dir = dir("named");
+        assert!(named(&dir).is_ok() && named(&dir.join("none")).is_err());
+        fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

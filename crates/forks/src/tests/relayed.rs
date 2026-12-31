@@ -33,7 +33,17 @@ fn blank(time: u64, last: Digest) -> Block {
         nonce: 0,
     };
     let coinbase = coinbase::pay(0, &[], [0; 32]);
-    Block { header, coinbase, reports: vec![], wrongs: vec![], txs: vec![], merge: vec![], results: vec![], link: None }
+    Block {
+        header,
+        coinbase,
+        reports: vec![],
+        wrongs: vec![],
+        txs: vec![],
+        merge: vec![],
+        results: vec![],
+        link: None,
+        round: 0,
+    }
 }
 
 /// A relay's block on the last block of `state` that names the mined block `last`.
@@ -86,6 +96,56 @@ fn tickets(forks: &mut Forks, count: u64, last: Digest, time: u64) -> Vec<Digest
     (0..count).map(one).collect()
 }
 
+/// A node no decision waits for writes a final block of the relays' down without its proof, and still has that to show;
+/// a stop writes it too. A relay writes it with each.
+#[test]
+fn a_final_blocks_proof_is_written_by_a_relay_and_at_a_stop() {
+    let (dir, mut forks) = begun("alone");
+    let anchor = forks.state().tip();
+    let mined = tickets(&mut forks, 8, anchor, at(1));
+    let kept = || last(&dir).unwrap().unwrap().proof;
+    for (time, alone) in [(3, true), (4, false), (5, true)] {
+        forks.marks_alone(alone);
+        let block = vote(&relay(forks.state(), at(time), mined[1]), &mut forks);
+        let last = forks.last().unwrap();
+        assert!(last.at.1 == block && !last.proof.is_empty(), "to show");
+        assert_eq!(kept() == last.proof, !alone);
+    }
+    assert_eq!(last(&dir).unwrap().unwrap().at, forks.last().unwrap().at, "final all the same");
+    forks.save().unwrap();
+    assert_eq!(kept(), forks.last().unwrap().proof);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A node that was cut off has the last final block without its proof. It takes one for that block alone, by its height
+/// and its ID, and none in the place of one that is here; a stop writes it.
+#[test]
+fn a_proof_is_taken_for_the_last_final_block_alone_and_where_none_is_here() {
+    let (dir, mut forks) = begun("regains");
+    let anchor = forks.state().tip();
+    let mined = tickets(&mut forks, 8, anchor, at(1));
+    forks.marks_alone(true);
+    let [first, second] = [3, 4].map(|time| vote(&relay(forks.state(), at(time), mined[1]), &mut forks));
+    drop(forks);
+    let mut forks = open(&dir);
+    let bare = forks.last().unwrap().clone();
+    let number = bare.at.0;
+    assert!(bare.at.1 == second && bare.proof.is_empty());
+    for other in [(number - 1, first), (number, first), (number + 1, second)] {
+        forks.regains(other, b"another block's");
+        assert_eq!(forks.last(), Some(&bare));
+    }
+    let shown = Last { proof: b"its own".to_vec(), ..bare.clone() };
+    for proof in [&shown.proof[..], b"a later one"] {
+        forks.regains(bare.at, proof);
+        assert_eq!(forks.last(), Some(&shown));
+    }
+    assert_eq!(last(&dir).unwrap(), Some(bare), "nothing is written for it");
+    forks.save().unwrap();
+    assert_eq!(last(&dir).unwrap(), Some(shown));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
 #[test]
 fn relays_blocks_go_on_beside_the_mined_chain_and_take_its_rewards_in() {
     let (dir, mut forks) = begun("beside");
@@ -124,6 +184,61 @@ fn relays_blocks_go_on_beside_the_mined_chain_and_take_its_rewards_in() {
     assert_eq!((forks.mined_tip(), forks.mined()), (Some(more[1]), RELAYS_FROM + 10));
     vote(&relay(forks.state(), at(34), mined[3]), &mut forks);
     assert_eq!(forks.after(&[mined[7]], 9).len(), 2, "a peer is given the mined chain's headers");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn headers_of_final_blocks_on_both_chains_go_to_the_files_and_are_read_back() {
+    let (dir, mut forks) = begun("settled");
+    let (mut last, mut time, mut ran) = (forks.state().tip(), 0, vec![]);
+    for round in 1..=40 {
+        time += chain::TARGET;
+        if round == 10 {
+            // One that carries payments again is on both chains.
+            time += turns::ALONE;
+            let b = back(&forks, forks.mined_tip().unwrap(), last, at(time), 0);
+            last = b.header.id();
+            assert_eq!((add(&mut forks, &b), finish(&mut forks, &last)), (Ok(true), Ok(Finished::Final(false))));
+        } else {
+            tickets(&mut forks, 1, last, at(time));
+            last = vote(&relay(forks.state(), at(time + 1), forks.ripest().unwrap()), &mut forks);
+        }
+        ran.insert(0, last);
+    }
+    forks.save().unwrap();
+    let of = |forks: &Forks| {
+        let ids = |headers: Vec<Header>| headers.iter().map(Header::id).collect::<Vec<_>>();
+        (ids(forks.ran(&forks.last().unwrap().at.1, 100)), ids(forks.after(&[], 1_000)), forks.mined_tip())
+    };
+    let ours = (forks.state().clone(), of(&forks));
+    assert_eq!((&ours.1.0, ours.1.1.len() as u64), (&ran, RELAYS_FROM + 40));
+    let settled = |forks: &Forks| (forks.active.settled(), forks.tickets.settled());
+    let before = settled(&forks);
+    assert!(before.0 as u64 > RELAYS_FROM + 10 && before.1 > 10, "with the one on both: {before:?}");
+    let twice = |id: &Digest| forks.active.find(id).is_some() || forks.tickets.find(id).is_some();
+    assert!(!forks.blocks.keys().any(twice), "in the files or in memory");
+
+    drop(forks);
+    let mut forks = open(&dir);
+    assert!(*forks.state() == ours.0 && of(&forks) == ours.1 && settled(&forks) == before);
+    tickets(&mut forks, 1, last, at(time + 2));
+    vote(&relay(forks.state(), at(time + 3), forks.ripest().unwrap()), &mut forks);
+    assert_eq!(forks.ran(&ran[30], 5), forks.ran(&ran[25], 10)[5..]);
+
+    // The mined chain's headers have to end where the snapshot's begin.
+    forks.save().unwrap();
+    let settled = forks.tickets.settled();
+    drop(forks);
+    let file = dir.join("headers/mined.ids");
+    let mut ids = fs::read(&file).unwrap();
+    assert_eq!(ids.len(), settled * 64);
+    let mut records = fs::read(dir.join("headers/mined")).unwrap();
+    ids.copy_within((settled - 2) * 64..(settled - 1) * 64, (settled - 1) * 64);
+    records.copy_within((settled - 2) * RECORD..(settled - 1) * RECORD, (settled - 1) * RECORD);
+    fs::write(&file, ids).unwrap();
+    fs::write(dir.join("headers/mined"), records).unwrap();
+    let refused = Forks::open(&dir, false, Machine::here().into(), |_| true).err().map(|e| e.kind());
+    assert_eq!(refused, Some(ErrorKind::InvalidData));
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -243,6 +358,24 @@ fn mined_blocks_carry_payments_again_after_an_hour_without_a_final_one_and_no_mo
 }
 
 #[test]
+fn the_last_final_block_s_step_is_known_however_long_mined_blocks_go_on_by_themselves() {
+    let (dir, mut forks) = begun("back-long");
+    let (anchor, late) = (forks.state().tip(), (money::HOLD + 9) * chain::TARGET);
+    let last = vote(&relay(forks.state(), at(chain::TARGET), anchor), &mut forks);
+    let quiet = forks.state().clone();
+    for n in 0..2 {
+        let b = back(&forks, forks.mined_tip().unwrap(), last, at(late + n * chain::TARGET), 0);
+        assert_eq!(add(&mut forks, &b), Ok(true));
+        assert_eq!((forks.state().tip(), forks.step(&last)), (b.header.id(), Some(RELAYS_FROM)));
+    }
+    // A relay's block on the last final one takes them off, and that one's step goes with it.
+    let next = vote(&relay(&quiet, at(late), anchor), &mut forks);
+    assert_eq!(forks.step(&next), Some(RELAYS_FROM + money::HOLD + 8));
+    assert!(forks.step(&last).is_some_and(|step| step > RELAYS_FROM && step + money::HOLD < forks.state().height()));
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_relay_s_block_that_leaves_this_node_s_chain_too_far_back_is_not_made_final_by_itself() {
     let (dir, mut forks) = begun("back-deep");
     forks.archive = true; // the others keep fewer blocks here than a change over may give up
@@ -265,26 +398,85 @@ fn a_relay_s_block_that_leaves_this_node_s_chain_too_far_back_is_not_made_final_
 }
 
 #[test]
+fn no_block_of_a_later_step_than_the_release_s_runs_on_a_chain_without_that_one() {
+    let (dir, mut forks) = begun("astray");
+    let (anchor, start) = (forks.state().tip(), forks.state().clone());
+    let (soon, late) = (chain::TARGET + 1, turns::MINED);
+    let there = relay(&start, at(soon), anchor);
+    let (id, step) = (there.header.id(), start.course().unwrap().step(at(soon)));
+    forks.names(Some((step, id)));
+    // Not a mined one, after an hour without a final block.
+    let mined = back(&forks, anchor, anchor, at(late), 0);
+    assert_eq!(add(&mut forks, &mined), Err(Refused::Astray));
+    assert!(*forks.state() == start && forks.mined_tip() == Some(anchor));
+    assert_eq!(forks.astray(), Some(mined.header.id()));
+    // Once it is on the release's chain it goes on.
+    assert_eq!((propose(&there, &mut forks), finish(&mut forks, &id)), (Ok(()), Ok(Finished::Final(true))));
+    assert_eq!((forks.step(&id), forks.astray()), (Some(step), None));
+    vote(&relay(forks.state(), at(late), anchor), &mut forks);
+    fs::remove_dir_all(&dir).unwrap();
+
+    // Nor a relay's, on another final block of that step.
+    let (dir, mut forks) = begun("astray-beside");
+    forks.names(Some((step, id)));
+    let last = vote(&relay(&start, at(soon + 1), anchor), &mut forks);
+    assert_eq!((forks.step(&last), forks.astray()), (Some(step), None), "it is of no later step");
+    let next = relay(forks.state(), at(late), anchor);
+    let past = next.header.id();
+    assert_eq!(propose(&next, &mut forks), Err(Refused::Astray));
+    assert_eq!(finish(&mut forks, &past), Err(Refused::Astray));
+    assert!(!forks.good(&past), "no relay votes for it");
+    assert_eq!((forks.state().tip(), forks.last().unwrap().at.1, forks.astray()), (last, last, Some(past)));
+
+    // What ran before the release named its block stays, and nothing new runs on it.
+    forks.names(None);
+    assert_eq!((forks.astray(), finish(&mut forks, &past)), (None, Ok(Finished::Final(true))));
+    forks.names(Some((step, id)));
+    assert_eq!((forks.astray(), forks.state().tip()), (Some(past), past));
+    assert_eq!(propose(&relay(forks.state(), at(late + 1), anchor), &mut forks), Err(Refused::Astray));
+    assert_eq!(forks.state().tip(), past);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_mined_block_whose_payments_break_a_rule_is_left_until_a_final_one_settles_that_they_never_run() {
     let (dir, mut forks) = begun("back-bad");
     let (anchor, quiet) = (forks.state().tip(), forks.state().clone());
-    let mut bad = back(&forks, anchor, anchor, at(turns::ALONE), 0);
+    let mut bad = back(&forks, anchor, anchor, at(turns::MINED), 0);
     bad.header.state = [1; 64];
     assert_eq!(add(&mut forks, &bad), Err(Refused::Invalid(Reject::State)));
     assert_eq!((forks.state().tip(), forks.mined_tip()), (anchor, Some(anchor)));
-    let more = ticket(&forks, bad.header.id(), anchor, at(turns::ALONE + 1));
+    let more = ticket(&forks, bad.header.id(), anchor, at(turns::MINED + 1));
     let mut more = Block { header: Header { tree: [2; 64], ..more.header }, ..more };
     more.header.txs = more.txs_root();
     assert_eq!(add(&mut forks, &more), Ok(false), "nor one on it");
-    let honest = back(&forks, anchor, anchor, at(turns::ALONE), 1);
+    let honest = back(&forks, anchor, anchor, at(turns::MINED), 1);
     assert_eq!(add(&mut forks, &honest), Ok(true));
     // A node that starts again finds that out again, and goes to the honest one though it has less work.
     drop(forks);
     let mut forks = open(&dir);
     assert_eq!((forks.state().tip(), forks.mined_tip()), (honest.header.id(), Some(honest.header.id())));
-    let next = relay(&quiet, at(turns::ALONE + 2), anchor);
+    let next = relay(&quiet, at(turns::MINED + 2), anchor);
     vote(&next, &mut forks);
     assert_eq!(forks.mined_tip(), Some(more.header.id()), "the most work, and its rewards are right");
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+/// Red if a mined block that breaks a rule with its payments keeps the one below it from being final here.
+#[test]
+fn a_mined_block_is_final_though_the_one_above_it_breaks_a_rule_with_its_payments() {
+    let (dir, mut forks) = begun("above-bad");
+    let anchor = forks.state().tip();
+    let [ours, theirs] = [0, 1].map(|nonce| back(&forks, anchor, anchor, at(turns::MINED), nonce));
+    assert_eq!((add(&mut forks, &ours), add(&mut forks, &theirs)), (Ok(true), Ok(false)));
+    let more = back(&forks, ours.header.id(), anchor, at(turns::MINED + 1), 0);
+    let mut bad = ticket(&forks, theirs.header.id(), anchor, at(turns::MINED + 1));
+    bad.header.state = [1; 64];
+    assert_eq!((add(&mut forks, &more), add(&mut forks, &bad)), (Ok(true), Ok(false)));
+    let id = theirs.header.id();
+    assert_eq!(finish(&mut forks, &id), Ok(Finished::Final(true)));
+    assert_eq!((forks.state().tip(), forks.mined_tip()), (id, Some(id)));
+    assert!(forks.judged(&bad.header.id()) && !forks.checked(&bad.header.id()));
     fs::remove_dir_all(&dir).unwrap();
 }
 
@@ -324,6 +516,37 @@ fn the_most_work_decides_which_block_is_the_anchor_until_the_votes_have() {
 }
 
 #[test]
+fn a_final_block_that_none_names_for_long_keeps_its_roots_and_so_does_a_node_that_opens_again() {
+    let (dir, mut forks) = begun("roots");
+    let anchor = forks.state().tip();
+    let mine = |forks: &mut Forks, last: Digest, steps: u64, txs: Vec<Tx>| {
+        let (count, time) = (txs.len(), at(turns::MINED + steps * chain::TARGET));
+        let mut b = ticket(forks, forks.mined_tip().unwrap(), last, time);
+        b.txs = txs;
+        forks.state().clone().completes(&mut b, &Machine::here()).unwrap();
+        assert_eq!((add(forks, &b), b.txs.len()), (Ok(true), count));
+        b.header.id()
+    };
+    let paid = spend(forks.state(), 1);
+    let first = [spend(forks.state(), 2), spend(forks.state(), 3)];
+    let middle = mine(&mut forks, anchor, 0, vec![paid]);
+    let second = [spend(forks.state(), 4), spend(forks.state(), 5)];
+    assert_ne!(first[0].anchor, second[0].anchor);
+    // It is final, and those who mine have not heard of it.
+    mine(&mut forks, anchor, 1, vec![]);
+    assert_eq!(finish(&mut forks, &middle), Ok(Finished::Final(false)));
+    forks.save().unwrap();
+    let (ours, [one, two], [three, four]) = (forks.state().clone(), first, second);
+    drop(forks);
+    let mut forks = open(&dir);
+    assert!(*forks.state() == ours);
+    let late = state::ANCHORS as u64 + 4;
+    mine(&mut forks, anchor, late, vec![one, three]);
+    mine(&mut forks, middle, late + 1, vec![two, four]);
+    fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
 fn a_node_that_knows_no_final_block_goes_on_as_before_relays_made_them() {
     let dir = dir("none-final");
     let (mut forks, _) = start(&dir, usize::try_from(RELAYS_FROM).unwrap());
@@ -336,4 +559,43 @@ fn a_node_that_knows_no_final_block_goes_on_as_before_relays_made_them() {
     drop(forks);
     assert!(*open(&dir).state() == ours);
     fs::remove_dir_all(&dir).unwrap();
+}
+
+/// One that names no final block counts from no time at all: it carries payments within the hour too, for who knows a
+/// final block as for who knows none. Once one has named a final block none after it may name none.
+#[test]
+fn a_mined_block_that_names_no_final_one_carries_payments_at_once_and_follows_none_that_names_one() {
+    let ((dir, mut forks), away) = (begun("unnamed"), dir("unnamed-other"));
+    let (mut other, _) = start(&away, usize::try_from(RELAYS_FROM).unwrap());
+    let (anchor, none) = (forks.state().tip(), [0; 64]);
+    assert!(other.state().tip() == anchor && other.last().is_none());
+    let pays = |forks: &Forks, last: Digest, seconds: u64, n: u8| {
+        let mut b = ticket(forks, forks.mined_tip().unwrap(), last, at(seconds));
+        b.txs = vec![spend(forks.state(), n)];
+        forks.state().clone().completes(&mut b, &Machine::here()).unwrap();
+        assert_eq!(b.txs.len(), 1);
+        b
+    };
+    let paid = pays(&forks, none, 1, 1);
+    for node in [&mut forks, &mut other] {
+        assert_eq!(add(node, &paid), Ok(true));
+        assert_eq!(node.state().tip(), paid.header.id(), "it runs");
+    }
+    assert!(forks.state() == other.state());
+
+    assert_eq!(takes(&pays(&forks, anchor, 2, 2), &mut forks), Err(Refused::Invalid(Reject::State)), "within the hour");
+    let named = ticket(&forks, paid.header.id(), anchor, at(2));
+    assert_eq!(add(&mut forks, &named), Ok(true));
+    let hour = turns::MINED + 3;
+    for seconds in [3, hour] {
+        assert_eq!(
+            takes(&pays(&forks, none, seconds, 2), &mut forks),
+            Err(Refused::Header),
+            "{seconds} seconds after it"
+        );
+    }
+    assert_eq!(takes(&pays(&forks, anchor, hour, 2), &mut forks), Ok(true));
+    drop((forks, other));
+    fs::remove_dir_all(&dir).unwrap();
+    fs::remove_dir_all(&away).unwrap();
 }

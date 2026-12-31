@@ -421,6 +421,15 @@ mod tests {
         let line = fs::read_to_string(dir.join(".cookie")).unwrap();
         assert_eq!(line, format!("__cookie__:{}", "07".repeat(32)));
         assert_eq!(*header, format!("Basic {}", base64(line.as_bytes())));
+        #[cfg(unix)]
+        {
+            let file = fs::metadata(dir.join(".cookie")).unwrap();
+            assert_eq!(
+                std::os::unix::fs::PermissionsExt::mode(&file.permissions()) & 0o777,
+                0o600,
+                "its owner's alone"
+            );
+        }
         assert_ne!(*cookie(&dir.join(".cookie"), &[8; 32]).unwrap(), *header, "a new secret, a new cookie");
         fs::remove_dir_all(dir).unwrap();
     }

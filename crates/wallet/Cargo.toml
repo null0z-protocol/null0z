@@ -12,6 +12,8 @@ workspace = true
 # A test network: blocks every 5 seconds and rewards spendable after 2, so a payment can be tried in a minute.
 # Its blocks are not the real network's, whose nodes refuse them.
 test-network = ["chain/test-network", "money/test-network"]
+# Relays make the blocks from an early height, for the tests alone: no network has a height for that.
+relay-blocks = ["test-network", "money/relay-blocks"]
 # One line on standard error for each question by relays and each asking of it again, its first word ASKTIMES:
 # the relays and the times, for measuring where a wait goes. It names a wallet's relays, so no release turns it on,
 # and the release refuses a program with that word in it.

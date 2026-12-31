@@ -100,9 +100,9 @@ from the next block on.
 
 ## Steps
 
-A block's calls take at most 1,000,000,000 steps together, counted before any is done: the most steps of each call. A call
-that asks for more steps than it needs takes room from others. One whose most does not cover the keys and programs it names is
-in no block.
+A block's calls take at most 1,000,000,000 steps together, counted before any is done: the most steps of each call.
+Those of a block that a relay makes take 100,000,000 at most (spec, "Relays make the blocks"). A call that asks for more
+steps than it needs takes room from others. One whose most does not cover the keys and programs it names is in no block.
 
 | | Steps |
 |---|---|

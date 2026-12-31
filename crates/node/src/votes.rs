@@ -14,7 +14,7 @@ use peer::{Final, Signed, Vote};
 use std::cmp::Reverse;
 use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::fs::File;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -31,10 +31,17 @@ const AHEAD: usize = 16;
 /// Seconds after a clock's time that a block known by then may be dated at most: as far as a block's time may run ahead
 /// of a clock, and a block's time more, in which a node that starts is shown the chains of its peers.
 const LATER: u64 = chain::FUTURE_LIMIT + chain::TARGET;
+/// Once relays make the blocks, so many final blocks' proofs go into one file. A relay writes each as it comes, any
+/// other node so many together: a power cut loses it those since the last. Provisional.
+const APART: usize = 60;
+/// Where a proof begins in its file: at a multiple of so many bytes, so that writing one touches no page of another's.
+const PAGE: usize = 4_096;
 /// Final blocks whose proofs are kept for a node that asks: as far back as a node goes by itself.
 pub const PROOFS: usize = 288;
 /// Bytes of them at most, though the newest always is.
 const PROVEN: usize = 100_000_000;
+/// The longest file of them that is read: all that are kept, or the one that a message carries, with what each says.
+const LONG: u64 = (if PROVEN > link::MOST { PROVEN } else { link::MOST }) as u64 + (1 << 20);
 /// The most signatures of a proof that one message between nodes carries, beside what the proof says: 12,878.
 const SIGNED: usize = (link::MOST - 1 - 148) / size_of::<[u8; 32 + T_SIGNATURE]>();
 /// Bytes of the proofs kept two by two, though the first two always are: who has two thirds could sign a second proof
@@ -45,13 +52,17 @@ const PAIRS: usize = 10_000_000;
 pub trait Chain: Judge {
     /// Whether the block is here and checked, so that `fresh` has its answer.
     fn known(&self, block: &Id) -> bool;
-    /// The block a relay proposes: the highest of the active chain with a block on it, at the height votes begin at
-    /// or above, and above the last final block. None while there is none.
-    fn proposal(&self) -> Option<Id>;
+    /// The block a relay proposes in this `round`: the highest of the active chain with a block on it, at the height
+    /// votes begin at or above, and above the last final block, or one of its own, which names the round. None while
+    /// there is none.
+    fn proposal(&self, round: u32) -> Option<Id>;
     /// This relay's signature over the hash of a vote, or none if there is no randomness to sign with.
     fn sign(&self, vote: &Digest) -> Option<[u8; T_SIGNATURE]>;
     /// The lasting key of the relay with this name, if its notice came.
     fn key(&self, relay: &[u8; 32]) -> Option<Box<[u8; T_KEY]>>;
+    /// Whether the next block may still take a wrong vote given after the final block of the number `after`: by its
+    /// step, for once relays make the blocks a step has many.
+    fn punished(&self, after: u64) -> bool;
 }
 
 /// What became of a vote that came.
@@ -128,6 +139,12 @@ pub struct Voting {
     ahead: Vec<Vote>,
     /// The proofs of the last final blocks, the newest last.
     proofs: VecDeque<Final>,
+    /// The newest of them that is in a file: the height of its decision and its block.
+    filed: (u64, Id),
+    /// The file the next goes into, unless that is a new one.
+    page: Option<Page>,
+    /// Whether the last write of them failed: that is said once, until one succeeds.
+    unwritten: bool,
     /// Two proofs each that different blocks are final after the same one: this node's, and one that came.
     splits: Vec<[Final; 2]>,
     /// Of the relays that signed both of two such, what shows it, until its key is known here.
@@ -195,6 +212,9 @@ impl Voting {
             wrong: Vec::new(),
             done: None,
             ahead: Vec::new(),
+            filed: proofs.back().map_or((0, [0; 64]), filed),
+            page: None,
+            unwritten: false,
             proofs,
             signed: last(&file).and_then(|(_, bytes)| read(&bytes, &zero)),
             lost: Instant::now(),
@@ -222,9 +242,19 @@ impl Voting {
         self.since
     }
 
-    /// Makes the node the relay with the name `me`. Returns whether it knows what it signed.
-    pub fn relays(&mut self, me: [u8; 32]) -> bool {
+    /// Makes the node the relay with the name `me`, whose key signs the hash of a vote by `sign`. Returns whether it
+    /// knows what it signed: its file has its own votes without their signatures, and each is signed again here, in the
+    /// same words. If one cannot be, it is as with a file that cannot be read.
+    pub fn relays(&mut self, me: [u8; 32], sign: impl Fn(&Digest) -> Option<[u8; T_SIGNATURE]>) -> bool {
         self.me = Some(me);
+        let again = |mut vote: Vote| {
+            if bare(&vote) {
+                *vote.signature = sign(&vote.signed()).filter(|_| vote.relay == me)?;
+            }
+            Some(vote)
+        };
+        self.signed = (self.signed.take())
+            .and_then(|(after, votes)| Some((after, votes.into_iter().map(again).collect::<Option<_>>()?)));
         self.signed.is_some()
     }
 
@@ -268,22 +298,74 @@ impl Voting {
         self.voter = false;
     }
 
-    /// Keeps the proof of a final block, in a file of its own too, and drops the oldest beyond what is kept: a node that
-    /// was cut off and stopped still has its side of what follows.
-    fn holds(&mut self, proof: Final) {
-        let dir = self.file.with_file_name(FINALS);
-        let file = |of: &Final| dir.join(of.after.0.to_string());
-        let written = std::fs::create_dir_all(&dir)
-            .and_then(|()| whole(&file(&proof), &self.zero, std::iter::once(proof.encode())));
-        if let Err(e) = written {
-            eprintln!("a final block's proof cannot be written down: {e}");
+    /// Keeps the proof of a final block, and drops the oldest beyond what is kept. They are on the disk too, for a node
+    /// that was cut off and stopped still to have its side of what follows: each at once, but of relays' blocks, one
+    /// each few seconds, a node that is no relay writes [`APART`] at a time and the rest as it stops
+    /// ([`Voting::writes`]). One of the same decision as the last, for another block, takes that one's place: the node
+    /// goes by this block, and the two are kept as [`Voting::splits`] does. Returns whether this one is on the disk
+    /// now.
+    pub fn holds(&mut self, proof: Final) -> bool {
+        if let Some(other) = self.proofs.pop_back_if(|last| last.after == proof.after && last.block != proof.block) {
+            self.pairs(&proof, &other);
         }
-        self.proofs.push_back(proof);
+        let apart = if self.me.is_none() { full(proof.after.0) } else { 1 };
+        let own = filed(&proof);
+        if self.proofs.back().is_none_or(|last| filed(last) != own) {
+            self.proofs.push_back(proof);
+        }
         while self.proofs.len() > PROOFS
             || self.proofs.len() > 1 && self.proofs.iter().map(weight).sum::<usize>() > PROVEN
         {
-            let old = self.proofs.pop_front().map(|old| file(&old));
-            old.map(std::fs::remove_file);
+            self.proofs.pop_front();
+        }
+        if self.loose().count() >= apart {
+            self.writes();
+        }
+        self.filed == own
+    }
+
+    /// The proofs that are in no file yet.
+    fn loose(&self) -> impl Iterator<Item = &Final> {
+        self.proofs.iter().filter(|proof| proof.after.0 >= self.filed.0 && filed(proof) != self.filed)
+    }
+
+    /// Writes the proofs that are in no file yet, each once, after those of the last file or into a new one, which the
+    /// height of its first names. Deletes the files whose proofs are all beyond what is kept.
+    pub fn writes(&mut self) {
+        let loose: Vec<_> = self.loose().collect();
+        let (Some(first), Some(last)) = (self.proofs.front(), loose.last()) else { return };
+        let (dir, last) = (self.file.with_file_name(FINALS), filed(last));
+        match adds(&dir, &self.zero, self.page, &loose) {
+            Ok(page) => (self.page, self.filed, self.unwritten) = (Some(page), last, false),
+            Err(e) => {
+                if !std::mem::replace(&mut self.unwritten, true) {
+                    eprintln!("the proofs of final blocks cannot be written down: {e}");
+                }
+                self.page = None;
+                return;
+            }
+        }
+        let mut files = numbered(&dir);
+        files.sort_unstable();
+        for two in files.windows(2).filter(|two| two[1].0 <= first.after.0) {
+            let _ = std::fs::remove_file(dir.join(two[0].0.to_string()));
+        }
+    }
+
+    /// Takes the proof of this node's last final block, by the relays `list` of its decision, where it had none.
+    pub fn regains(&mut self, proof: &Final, list: &Voters, chain: &impl Chain) -> Proved {
+        let held = holds(proof, list, chain);
+        if held == Proved::Final {
+            self.holds(proof.clone());
+        }
+        held
+    }
+
+    /// Takes in the proof kept with the chain's last final block, if it is later than those read from the folder: what
+    /// was final after their last file is shown to a peer by that one alone.
+    pub fn knows(&mut self, proof: Final) {
+        if self.proofs.back().is_none_or(|last| last.after.0 < proof.after.0) {
+            self.holds(proof);
         }
     }
 
@@ -479,13 +561,13 @@ impl Voting {
     fn may_begin(&self, chain: &impl Chain) -> bool {
         let good = |vote: &Vote| match vote.message {
             Message { round: round @ 0..=1, said: Said::Proposal(block, None) } => {
-                self.turn(round) == Some(vote.relay) && chain.known(&block) && chain.fresh(&block)
+                self.turn(round) == Some(vote.relay) && chain.known(&block) && chain.fresh(&block, round)
             }
             _ => false,
         };
         let goes_on = self.voter && self.signed.as_ref().is_some_and(|(last, _)| *last == self.after);
         goes_on
-            || chain.proposal().is_some()
+            || chain.proposal(0).is_some()
             || self.taken.iter().any(good)
             || self.over(1, &self.taken.iter().map(|vote| vote.relay).collect())
     }
@@ -507,26 +589,35 @@ impl Voting {
     /// the first that holds. The node keeps to its own block.
     pub fn splits(&mut self, own: &Final, other: &Final, list: &Voters, chain: &impl Chain) -> Proved {
         // Older ones prove nothing in a block any more.
-        self.splits.retain(|[old, _]| old.after.0.saturating_add(money::HOLD) > self.after.0);
-        let full = self.splits.iter().flatten().map(weight).sum::<usize>() >= PAIRS;
-        if full
-            || self.splits.iter().any(|[own, _]| own.after == other.after)
-            || own.after != other.after
-            || own.block == other.block
-        {
+        self.splits.retain(|[old, _]| chain.punished(old.after.0));
+        if !self.lacks(other) || own.after != other.after || own.block == other.block {
             return Proved::Dropped;
         }
         let held = holds(other, list, chain);
         if held == Proved::Final {
-            let two = [own.clone(), other.clone()];
-            self.owed.extend(both(&two));
-            self.splits.push(two);
-            let proofs = self.splits.iter().flatten().map(Final::encode);
-            if let Err(e) = whole(&self.file.with_file_name(SPLITS), &self.zero, proofs) {
-                eprintln!("two blocks final after one, and their proofs cannot be written down: {e}");
-            }
+            self.pairs(own, other);
         }
         held
+    }
+
+    /// Whether there is room for two proofs, and none are here of the decision that `proof` is of.
+    fn lacks(&self, proof: &Final) -> bool {
+        self.splits.iter().flatten().map(weight).sum::<usize>() < PAIRS
+            && self.splits.iter().all(|[own, _]| own.after != proof.after)
+    }
+
+    /// Keeps two proofs that hold, for different blocks after the same one: that of the block the node goes by first.
+    fn pairs(&mut self, own: &Final, other: &Final) {
+        if !self.lacks(own) {
+            return;
+        }
+        let two = [own.clone(), other.clone()];
+        self.owed.extend(both(&two));
+        self.splits.push(two);
+        let proofs = self.splits.iter().flatten().map(Final::encode);
+        if let Err(e) = whole(&self.file.with_file_name(SPLITS), &self.zero, proofs) {
+            eprintln!("two blocks final after one, and their proofs cannot be written down: {e}");
+        }
     }
 
     /// The last two proofs that different blocks are final after the same one, for a peer that arrives.
@@ -567,7 +658,7 @@ impl Voting {
     pub fn tick(&mut self, chain: &impl Chain, now: Instant) {
         for (relay, votes) in std::mem::take(&mut self.owed) {
             match chain.key(&relay) {
-                Some(key) => self.shows_wrong(Wrong { key, proof: Proof::Votes(votes) }),
+                Some(key) => self.shows_wrong(Wrong { key, proof: Proof::Votes(votes) }, chain),
                 None => self.owed.push((relay, votes)),
             }
         }
@@ -689,7 +780,8 @@ impl Voting {
         if !(self.proposing && self.voter) {
             return Vec::new();
         }
-        let (Some(block), Some(decision)) = (chain.proposal(), self.decision.as_mut()) else { return Vec::new() };
+        let Some(decision) = self.decision.as_mut() else { return Vec::new() };
+        let Some(block) = chain.proposal(decision.round()) else { return Vec::new() };
         self.proposing = false;
         decision.propose(block, chain)
     }
@@ -702,7 +794,7 @@ impl Voting {
         let Some(signature) = chain.sign(&coinbase::wrong::voted(&self.after, message)) else { return };
         let vote = Vote { relay: me, after: self.after, message, signature: Box::new(signature) };
         let signed = (self.after, [self.rests(), vec![vote.clone()]].concat());
-        if let Err(e) = write(&self.file, &self.zero, &signed) {
+        if let Err(e) = write(&self.file, &self.zero, &signed, Some(me)) {
             eprintln!(
                 "this relay's vote cannot be written down: {e}; it votes no more until the next block is final or it is \
                  started again"
@@ -765,13 +857,12 @@ impl Voting {
         };
         let said = [(other.message, other.signature.clone()), (vote.message, vote.signature.clone())];
         self.wrong.push(vote.relay);
-        self.shows_wrong(Wrong { key, proof: Proof::Votes(Votes { after: self.after, said }) });
+        self.shows_wrong(Wrong { key, proof: Proof::Votes(Votes { after: self.after, said }) }, chain);
     }
 
     /// Hands out what shows a relay's wrong, written down first: the last of each relay, while a block may take it.
-    fn shows_wrong(&mut self, wrong: Wrong) {
-        let recent = |old: &Wrong| after(old).saturating_add(money::HOLD) > self.after.0;
-        self.wrongs.retain(|old| old.name() != wrong.name() && recent(old));
+    fn shows_wrong(&mut self, wrong: Wrong, chain: &impl Chain) {
+        self.wrongs.retain(|old| old.name() != wrong.name() && chain.punished(after(old)));
         self.wrongs.push(wrong.clone());
         let file = self.file.with_file_name(WRONGS);
         if let Err(e) = whole(&file, &self.zero, self.wrongs.iter().map(Wrong::encode)) {
@@ -821,7 +912,7 @@ impl Voting {
 /// # Errors
 /// If it cannot be written.
 pub fn never(dir: &Path, zero: &Id) -> io::Result<()> {
-    write(&dir.join("votes"), zero, &NEVER)
+    write(&dir.join("votes"), zero, &NEVER, None)
 }
 
 /// Writes in `dir` the two files of a relay whose key was made when there was one, without a hash, if that one says that it
@@ -842,7 +933,16 @@ type Signings = ((u64, Id), Vec<Vote>);
 /// That of one that never signed: no decision is named by such a block.
 const NEVER: Signings = ((0, [0; 64]), Vec::new());
 
-/// What a relay's file says after the first block of its chain, each vote after its length.
+/// Where a vote's signature lies in its bytes, after its relay's name.
+const SIGNATURE: std::ops::Range<usize> = 32..32 + T_SIGNATURE;
+
+/// Whether a vote is as a relay's file has its own: without the signature.
+fn bare(vote: &Vote) -> bool {
+    *vote.signature == [0; T_SIGNATURE]
+}
+
+/// What a relay's file says after the first block of its chain, each vote after its length, its own without their
+/// signatures ([`Voting::relays`]); a file from before that has those too.
 fn read(mut b: &[u8], zero: &Id) -> Option<Signings> {
     let b = &mut b;
     if tx::take::<64>(b)? != zero {
@@ -851,36 +951,123 @@ fn read(mut b: &[u8], zero: &Id) -> Option<Signings> {
     let after = (u64::from_le_bytes(*tx::take(b)?), *tx::take(b)?);
     let mut votes = Vec::new();
     while !b.is_empty() {
-        votes.push(Vote::decode(part(b)?).filter(|vote| vote.after == after)?);
+        let mut vote = part(b)?.to_vec();
+        if vote.len() < SIGNATURE.end {
+            let at = SIGNATURE.start.min(vote.len());
+            vote.splice(at..at, [0; T_SIGNATURE]);
+        }
+        votes.push(Vote::decode(&vote).filter(|vote| vote.after == after)?);
     }
     Some((after, votes))
 }
 
 /// Beside the votes' file: the file of two proofs each that different blocks are final after the same one, that of the
-/// relays shown by two votes, and the folder of the last final blocks' proofs, a file each.
+/// relays shown by two votes, and the folder of the last final blocks' proofs, one or more a file.
 const SPLITS: &str = "splits";
 const WRONGS: &str = "wrongs";
 const FINALS: &str = "finals";
 
 /// The newest proofs in the folder `dir`, oldest first: as many as are kept, whatever else lies there. One file is read
-/// at a time, and none longer than a proof that one message carries.
+/// at a time, and none longer than those kept can be.
 fn finals(dir: &Path, zero: &Id) -> VecDeque<Final> {
-    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
-    let short = |file: &std::fs::DirEntry| file.metadata().is_ok_and(|of| of.len() <= link::MOST as u64);
-    let mut heights: Vec<u64> =
-        files.filter(short).filter_map(|file| file.file_name().to_str()?.parse().ok()).collect();
-    heights.sort_unstable();
+    let mut files = numbered(dir);
+    files.retain(|(_, len)| *len <= LONG);
+    files.sort_unstable();
     let (mut kept, mut held) = (VecDeque::new(), 0);
-    for height in heights.iter().rev() {
-        let bytes = parts(&dir.join(height.to_string()), zero);
-        let Some(proof) = bytes.first().and_then(|bytes| Final::decode(bytes)) else { continue };
-        held += weight(&proof);
-        if kept.len() == PROOFS || held > PROVEN && !kept.is_empty() {
-            break;
+    for (first, _) in files.iter().rev() {
+        for proof in records(&dir.join(first.to_string()), zero).into_iter().rev() {
+            // One written again after a write that failed is in two files.
+            if kept.front().is_some_and(|next: &Final| next.after.0 <= proof.after.0) {
+                continue;
+            }
+            held += weight(&proof);
+            if kept.len() == PROOFS || held > PROVEN && !kept.is_empty() {
+                return kept;
+            }
+            kept.push_front(proof);
         }
-        kept.push_front(proof);
     }
     kept
+}
+
+/// A file of proofs: the height of its first, which names it, how many it has, and where the next begins.
+#[derive(Clone, Copy)]
+struct Page {
+    first: u64,
+    count: usize,
+    end: usize,
+}
+
+/// How many proofs a file has at most, the first being of the decision at `height`.
+fn full(height: u64) -> usize {
+    if money::relays_make(height) { APART } else { 1 }
+}
+
+/// What tells a proof from another: the height of its decision and its block.
+fn filed(proof: &Final) -> (u64, Id) {
+    (proof.after.0, proof.block)
+}
+
+/// Writes `proofs` into files of the folder `dir`, on from `page` where that has room, and returns where the next goes.
+/// Each is on the disk before this returns, after a hash of it with the first block of its chain, `zero`, and its length:
+/// one that a power cut broke off is told by that, and those before it are as they were.
+fn adds(dir: &Path, zero: &Id, page: Option<Page>, proofs: &[&Final]) -> io::Result<Page> {
+    std::fs::create_dir_all(dir)?;
+    let mut page = page.unwrap_or(Page { first: 0, count: usize::MAX, end: 0 });
+    let mut proofs = proofs.iter().map(|proof| (proof.after.0, proof.encode())).peekable();
+    while let Some((height, said)) = proofs.peek() {
+        let fits = |page: &Page, said: &[u8]| {
+            page.count < full(page.first) && (page.end + said.len() + PAGE) as u64 <= LONG || page.count == 0
+        };
+        if !fits(&page, said) {
+            page = Page { first: *height, count: 0, end: 0 };
+        }
+        let (start, mut bytes) = (page.end, Vec::new());
+        while let Some((_, said)) = proofs.next_if(|(_, said)| fits(&page, said)) {
+            bytes.extend(hash::hash(Tag::Kept, &[zero, &said]));
+            bytes.extend(u32::try_from(said.len()).map_err(io::Error::other)?.to_le_bytes());
+            bytes.extend(said);
+            bytes.resize(bytes.len().next_multiple_of(PAGE), 0);
+            (page.count, page.end) = (page.count + 1, start + bytes.len());
+        }
+        let file = dir.join(page.first.to_string());
+        let mut file = File::options().write(true).create(true).truncate(start == 0).open(file)?;
+        file.seek(SeekFrom::Start(start as u64))?;
+        file.write_all(&bytes)?;
+        file.sync_all()?;
+        // Here a new file's name is on the disk only once its folder is, and the folder's once that it lies in is.
+        #[cfg(unix)]
+        if start == 0 {
+            for dir in [Some(dir), dir.parent()].into_iter().flatten() {
+                File::open(dir)?.sync_all()?;
+            }
+        }
+    }
+    Ok(page)
+}
+
+/// The proofs of a file [`adds`] wrote for the chain that starts with the block `zero`, up to the first that is not whole.
+/// One from before begins with that block, and has one proof.
+fn records(file: &Path, zero: &Id) -> Vec<Final> {
+    let bytes = std::fs::read(file).unwrap_or_default();
+    if bytes.starts_with(zero) {
+        return parts(file, zero).iter().filter_map(|bytes| Final::decode(bytes)).collect();
+    }
+    let mut at = 0;
+    let next = || {
+        let mut b = bytes.get(at..)?;
+        let sum = tx::take::<64>(&mut b)?;
+        let said = part(&mut b)?;
+        at = (at + 68 + said.len()).next_multiple_of(PAGE);
+        Final::decode(said).filter(|_| hash::hash(Tag::Kept, &[zero, said]) == *sum)
+    };
+    std::iter::from_fn(next).collect()
+}
+
+/// The files of proofs in the folder `dir`: the height each is named by, and its length.
+fn numbered(dir: &Path) -> Vec<(u64, u64)> {
+    let files = std::fs::read_dir(dir).into_iter().flatten().flatten();
+    files.filter_map(|file| Some((file.file_name().to_str()?.parse().ok()?, file.metadata().ok()?.len()))).collect()
 }
 
 /// About the bytes of a proof.
@@ -950,10 +1137,15 @@ fn last(file: &Path) -> Option<(u64, Vec<u8>)> {
 }
 
 /// Writes the votes' file, over the earlier of the two: a vote leaves only after. Where one is not there both are
-/// written. One that is there and cannot be read may be the later: then neither is touched.
-fn write(file: &Path, zero: &Id, (after, votes): &Signings) -> io::Result<()> {
+/// written. One that is there and cannot be read may be the later: then neither is touched. Those of the relay `me` go
+/// in without their signatures, which its key makes again.
+fn write(file: &Path, zero: &Id, (after, votes): &Signings, me: Option<[u8; 32]>) -> io::Result<()> {
     let mut said = [&zero[..], &after.0.to_le_bytes(), &after.1].concat();
-    for vote in votes.iter().map(Vote::encode) {
+    for of in votes {
+        let mut vote = of.encode();
+        if Some(of.relay) == me {
+            vote.drain(SIGNATURE);
+        }
         said.extend(u32::try_from(vote.len()).map_err(io::Error::other)?.to_le_bytes());
         said.extend(vote);
     }
@@ -1030,6 +1222,12 @@ mod tests {
         relays
     }
 
+    /// What signs as the relay `me` of [`relays`], in the same way each time.
+    fn by(me: [u8; 32]) -> impl Fn(&Digest) -> Option<[u8; T_SIGNATURE]> {
+        let relay = relays().into_iter().find(|relay| keys::node_name(relay.key()) == me);
+        move |vote| Some(relay.as_ref()?.vote(vote, [7; 32]))
+    }
+
     fn listed(relays: &[keys::Identity]) -> Vec<([u8; 32], u64)> {
         relays.iter().map(|relay| (keys::node_name(relay.key()), 10)).collect()
     }
@@ -1040,10 +1238,12 @@ mod tests {
         me: Option<usize>,
         blocks: Vec<Id>,
         proposal: Option<Id>,
+        /// The lowest final block a wrong vote after which is punished yet.
+        punished: u64,
     }
 
     impl Judge for Here<'_> {
-        fn fresh(&self, block: &Id) -> bool {
+        fn fresh(&self, block: &Id, _: u32) -> bool {
             self.blocks.contains(block)
         }
     }
@@ -1053,7 +1253,7 @@ mod tests {
             self.blocks.contains(block)
         }
 
-        fn proposal(&self) -> Option<Id> {
+        fn proposal(&self, _: u32) -> Option<Id> {
             self.proposal
         }
 
@@ -1064,6 +1264,10 @@ mod tests {
         fn key(&self, relay: &[u8; 32]) -> Option<Box<[u8; T_KEY]>> {
             let named = self.relays.iter().find(|identity| keys::node_name(identity.key()) == *relay);
             named.map(|identity| Box::new(*identity.key()))
+        }
+
+        fn punished(&self, after: u64) -> bool {
+            after >= self.punished
         }
     }
 
@@ -1084,7 +1288,7 @@ mod tests {
             never(dir, &ZERO).unwrap();
         }
         let mut node = Voting::open(dir, ZERO, latest);
-        assert!(me.is_none_or(|me| node.relays(me)));
+        assert!(me.is_none_or(|me| node.relays(me, by(me))));
         node
     }
 
@@ -1096,7 +1300,7 @@ mod tests {
             // As if it had run for some time: its file is no old copy.
             node.old = false;
             assert_eq!(node.decide(AFTER, 1, 1, listed(relays)), []);
-            let here = Here { relays, me: me.map(|_| at), blocks: vec![BLOCK], proposal: Some(BLOCK) };
+            let here = Here { relays, me: me.map(|_| at), blocks: vec![BLOCK], proposal: Some(BLOCK), punished: 0 };
             (node, here)
         };
         names.enumerate().map(node).unzip()
@@ -1446,7 +1650,8 @@ mod tests {
     #[test]
     fn a_proof_of_two_thirds_of_200_relays_is_made_read_and_checked() {
         let relays: Vec<keys::Identity> = (1..=200).map(|seed| keys::Identity::new([seed; 32])).collect();
-        let (list, here) = (listed(&relays), Here { relays: &relays, me: None, blocks: vec![BLOCK], proposal: None });
+        let (list, here) =
+            (listed(&relays), Here { relays: &relays, me: None, blocks: vec![BLOCK], proposal: None, punished: 0 });
         let mut node = opened(&dir("many"), None, false, 0);
         node.decide(AFTER, 1, 1, list.clone());
         let message = Message { round: 0, said: Said::Second(Some(BLOCK)) };
@@ -1465,7 +1670,8 @@ mod tests {
     #[test]
     fn two_proofs_of_one_decision_are_kept_and_show_every_relay_that_signed_both() {
         let relays = relays();
-        let (list, here) = (listed(&relays), Here { relays: &relays, me: None, blocks: vec![], proposal: None });
+        let (list, here) =
+            (listed(&relays), Here { relays: &relays, me: None, blocks: vec![], proposal: None, punished: 0 });
         let proof = |block: Id, round: u32, signers: [usize; 3]| {
             let mut proof = Final { after: AFTER, block, round, votes: vec![] };
             let signed = proof.signed();
@@ -1504,8 +1710,8 @@ mod tests {
         }
         let later = [&own, &proof([6; 64], 0, [1, 2, 3])].map(|proof| Final { after: (99, [2; 64]), ..proof.clone() });
         assert_eq!(again.splits(&later[0], &later[1], &list, &here), Proved::Dropped, "full");
-        again.after.0 = 500 + money::HOLD;
-        assert_eq!(again.splits(&later[0], &later[1], &list, &here), Proved::Forged, "looked at again");
+        let late = Here { relays: &relays, me: None, blocks: vec![], proposal: None, punished: 1 << 20 };
+        assert_eq!(again.splits(&later[0], &later[1], &list, &late), Proved::Forged, "looked at again");
         assert_eq!(again.split(), None);
         // The proofs of its final blocks are here again too, for a peer that comes once a cut is over.
         node.decide((8, BLOCK), 2, 2, list.clone());
@@ -1522,10 +1728,112 @@ mod tests {
         std::fs::write(dir.join(FINALS).join("note"), "none").unwrap();
         let read = opened(&dir, None, false, 0).proofs;
         assert_eq!((read.len(), read[0].after.0, read[PROOFS - 1].after.0), (PROOFS, 1_001, 1_000 + PROOFS as u64));
+        // The one kept with the chain counts if it is later, and only then.
+        let mut later = opened(&dir, None, false, 0);
+        for (height, newest) in [(1_200, 1_000 + PROOFS as u64), (1_400, 1_400)] {
+            later.knows(Final { after: (height, AFTER.1), ..own.clone() });
+            assert_eq!(later.newest().map(|proof| proof.after.0), Some(newest));
+        }
         // Second votes of two rounds are no wrong by themselves: an honest relay may give both.
         let mut node = opened(&self::dir("splits-rounds"), None, false, 0);
         assert_eq!(node.splits(&own, &proof([6; 64], 1, [1, 2, 3]), &list, &here), Proved::Final);
         assert_eq!(shown(&mut node), [[0; 32]; 0]);
+    }
+
+    /// Of relays' blocks a node writes the proofs many at a time, and as it stops the rest; a start after a power cut
+    /// has all but those since the last file. The files whose proofs are no longer kept go, and only those.
+    #[cfg(feature = "relay-blocks")]
+    #[test]
+    fn the_proofs_of_relays_blocks_are_written_many_at_a_time_and_as_a_node_stops() {
+        let dir = dir("many");
+        let proof = |height: u64| {
+            let mut block = [0; 64];
+            block[..8].copy_from_slice(&height.to_le_bytes());
+            Final { after: (height, [1; 64]), block, round: 0, votes: vec![([2; 32], Box::new([3; T_SIGNATURE]))] }
+        };
+        let from = money::RELAYS_FROM;
+        let read = || {
+            let read = opened(&dir, None, false, 0).proofs;
+            assert!(read.iter().zip(read.iter().skip(1)).all(|(one, next)| one.after.0 + 1 == next.after.0));
+            (read[0].after.0, read[read.len() - 1].after.0)
+        };
+        let mut node = opened(&dir, None, true, 0);
+        // The last before relays make them has a file of its own, as all before it.
+        for height in from - 1..from + 130 {
+            node.holds(proof(height));
+        }
+        assert_eq!(read(), (from - 1, from + 119), "a power cut");
+        node.writes();
+        node.writes();
+        assert_eq!(read(), (from - 1, from + 129), "a stop");
+        assert_eq!(numbered(&dir.join(FINALS)).len(), 4);
+        let mut node = opened(&dir, None, false, 0);
+        for height in from + 130..from + 610 {
+            node.holds(proof(height));
+        }
+        assert_eq!(read(), (from + 610 - PROOFS as u64, from + 609));
+        let mut files: Vec<u64> = numbered(&dir.join(FINALS)).into_iter().map(|(last, _)| last).collect();
+        files.sort_unstable();
+        assert_eq!(files, [310, 370, 430, 490, 550].map(|first| from + first));
+    }
+
+    /// A relay's proofs of its own blocks are each on the disk as they come, once: those of a file stay as they are
+    /// while the next is written. A cut in the middle of one, the first of its file too, loses that one alone.
+    #[cfg(feature = "relay-blocks")]
+    #[test]
+    fn a_relay_writes_each_proof_once_and_a_power_cut_in_one_leaves_those_before_it() {
+        let dir = dir("each");
+        let proof = |height: u64| {
+            let mut block = [0; 64];
+            block[..8].copy_from_slice(&height.to_le_bytes());
+            Final { after: (height, [1; 64]), block, round: 0, votes: vec![([2; 32], Box::new([3; T_SIGNATURE]))] }
+        };
+        let (from, me) = (money::RELAYS_FROM, Some([2; 32]));
+        let read = || opened(&dir, None, false, 0).proofs.iter().map(|proof| proof.after.0).collect::<Vec<_>>();
+        let file = |first: u64| dir.join(FINALS).join(first.to_string());
+        let mut node = opened(&dir, me, true, 0);
+        for height in from..from + 3 {
+            let before = std::fs::read(file(from)).unwrap_or_default();
+            assert!(node.holds(proof(height)) && node.holds(proof(height)), "on the disk before this is over");
+            let after = std::fs::read(file(from)).unwrap();
+            assert!(after.starts_with(&before) && after.len() == before.len() + 2 * PAGE);
+            assert_eq!(read(), (from..=height).collect::<Vec<_>>());
+        }
+        assert_eq!(numbered(&dir.join(FINALS)), [(from, 6 * PAGE as u64)]);
+        let whole = std::fs::read(file(from)).unwrap();
+        // However much of the third got there, and whatever stands in the place of the rest.
+        for cut in [4 * PAGE + 1, 4 * PAGE + 64, 5 * PAGE, 5 * PAGE + 600] {
+            std::fs::write(file(from), &whole[..cut]).unwrap();
+            assert_eq!(read(), [from, from + 1]);
+            std::fs::write(file(from), [&whole[..cut], &vec![0; whole.len() - cut]].concat()).unwrap();
+            assert_eq!(read(), [from, from + 1]);
+        }
+        // It comes again after the start, and goes into a file of its own; there a cut takes the whole file.
+        let mut node = opened(&dir, me, false, 0);
+        assert!(node.holds(proof(from + 2)));
+        assert_eq!(read(), [from, from + 1, from + 2]);
+        std::fs::write(file(from + 2), &whole[..70]).unwrap();
+        assert_eq!(read(), [from, from + 1]);
+        let mut node = opened(&dir, me, false, 0);
+        assert!(node.holds(proof(from + 2)) && node.holds(proof(from + 3)));
+        assert_eq!(read(), [from, from + 1, from + 2, from + 3]);
+        // Another block final after the same one takes its place, also after a start, and the two are kept.
+        let other = Final { block: [9; 64], ..proof(from + 3) };
+        assert!(node.holds(other.clone()) && node.split() == Some(&[other.clone(), proof(from + 3)]));
+        let node = opened(&dir, me, false, 0);
+        assert!(node.proof_of(&other.block) == Some(&other) && node.proof_of(&proof(from + 3).block).is_none());
+        assert!(node.split().is_some());
+        // Where nothing can be written it hears that too. What was missed goes down with the next, in a file of its
+        // own: a write that failed may have left part of itself at the end of the one before.
+        let mut node = opened(&dir, me, false, 0);
+        assert!(node.holds(proof(from + 4)) && file(from + 4).exists());
+        std::fs::rename(dir.join(FINALS), dir.join("aside")).unwrap();
+        std::fs::write(dir.join(FINALS), "no folder").unwrap();
+        assert!(!node.holds(proof(from + 5)));
+        std::fs::remove_file(dir.join(FINALS)).unwrap();
+        std::fs::rename(dir.join("aside"), dir.join(FINALS)).unwrap();
+        assert!(node.holds(proof(from + 6)) && file(from + 5).exists() && !file(from + 6).exists());
+        assert_eq!(read(), (from..from + 7).collect::<Vec<_>>());
     }
 
     /// A relay that signs nothing in the decision that runs is handed a proof of a later one, which that begins here
@@ -1642,7 +1950,7 @@ mod tests {
     fn a_relay_whose_chain_is_behind_its_file_keeps_it_when_a_peer_sends_its_own_vote() {
         let relays = relays();
         let (list, dir, now) = (listed(&relays), dir("behind"), Instant::now());
-        let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK) };
+        let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK), punished: 0 };
         let mut node = opened(&dir, Some(list[0].0), true, 0);
         node.old = false;
         node.decide(AFTER, 1, 1, list.clone());
@@ -1826,7 +2134,7 @@ mod tests {
     fn of_a_relays_two_files_the_later_whole_one_counts() {
         let (relays, now) = (relays(), Instant::now());
         let (dir, me) = (dir("two"), listed(&relays)[0].0);
-        let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK) };
+        let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK), punished: 0 };
         let mut node = opened(&dir, Some(me), true, 0);
         node.old = false;
         node.decide(AFTER, 1, 1, listed(&relays));
@@ -1841,7 +2149,7 @@ mod tests {
             std::fs::write(&files[1], torn).unwrap();
             assert_eq!(signed(), Some((AFTER, 1)));
         }
-        write(&files[0], &ZERO, &(AFTER, vec![])).unwrap();
+        write(&files[0], &ZERO, &(AFTER, vec![]), None).unwrap();
         assert_eq!(
             (files.each_ref().map(count), signed()),
             ([Some(3), Some(4)], Some((AFTER, 0))),
@@ -1857,6 +2165,36 @@ mod tests {
         assert_eq!(signed(), None);
     }
 
+    /// Its own votes are in a relay's file without their signatures and are signed again in the same words; another's
+    /// has its own, for nobody else may have it to show. A file from before has all. With no signature to be had, or as
+    /// another relay, it is as one that cannot know what it signed.
+    #[test]
+    fn a_relays_own_votes_are_kept_as_words_and_signed_again() {
+        let (relays, dir) = (relays(), dir("words"));
+        let names = listed(&relays);
+        let vote = |at: usize| {
+            let message = Message { round: 0, said: Said::First(Some(BLOCK), None) };
+            let signature = Box::new(relays[at].vote(&coinbase::wrong::voted(&AFTER, message), [7; 32]));
+            Vote { relay: names[at].0, after: AFTER, message, signature }
+        };
+        let (me, signed) = (names[0].0, (AFTER, vec![vote(1), vote(0)]));
+        never(&dir, &ZERO).unwrap();
+        for own in [None, Some(me)] {
+            write(&dir.join("votes"), &ZERO, &signed, own).unwrap();
+            let mut node = Voting::open(&dir, ZERO, 0);
+            let kept: Vec<bool> = node.signed.iter().flat_map(|(_, votes)| votes.iter().map(bare)).collect();
+            assert_eq!(kept, [false, own.is_some()]);
+            assert!(node.relays(me, by(me)) && node.signed.as_ref() == Some(&signed));
+        }
+        for (name, sign) in [(me, false), (names[1].0, true)] {
+            let mut node = Voting::open(&dir, ZERO, 0);
+            assert!(!node.relays(name, |vote| by(name)(vote).filter(|_| sign)) && node.unsure());
+        }
+        let len = |file: &PathBuf| std::fs::metadata(file).unwrap().len();
+        let [one, other] = both_files(&dir.join("votes")).each_ref().map(len);
+        assert_eq!(one.abs_diff(other), T_SIGNATURE as u64);
+    }
+
     /// Files that are there and cannot be read for a moment, both or the later alone, are not taken for none: the count
     /// would begin again, or the later be written over, and with one of the two written the earlier could count. Not as
     /// root on Unix, who reads whatever the mode says.
@@ -1865,7 +2203,7 @@ mod tests {
         let dir = dir("unread");
         let file = dir.join("votes");
         never(&dir, &ZERO).unwrap();
-        write(&file, &ZERO, &(AFTER, vec![])).unwrap();
+        write(&file, &ZERO, &(AFTER, vec![]), None).unwrap();
         let files = both_files(&file);
         let read = || files.each_ref().map(|file| std::fs::read(file).unwrap());
         let before = read();
@@ -1888,13 +2226,40 @@ mod tests {
             };
             #[cfg(unix)]
             mode(0o200);
-            assert!(write(&file, &ZERO, &((8, [8; 64]), vec![])).is_err());
+            assert!(write(&file, &ZERO, &((8, [8; 64]), vec![]), None).is_err());
             #[cfg(windows)]
             drop(held);
             #[cfg(unix)]
             mode(0o600);
             assert_eq!(read(), before);
         }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Red if a file of proofs, or one written anew, counts as kept with its folder not synced: one that may be written
+    /// and not read cannot be. Root reads all, and is refused.
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_kept_only_once_its_folder_is_synced() {
+        let mode = |dir: &Path, mode| {
+            std::fs::set_permissions(dir, std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        };
+        let dir = dir("synced");
+        let (file, finals) = (dir.join("file"), dir.join(FINALS));
+        let proof = Final { after: AFTER, block: [6; 64], round: 0, votes: vec![] };
+        std::fs::create_dir(&finals).unwrap();
+        // The folder of the proofs, and then the one that lies in.
+        for shut in [&finals, &dir] {
+            mode(shut, 0o300);
+            assert!(File::open(shut).is_err(), "as root this shows nothing: run it as another user");
+            assert!(adds(&finals, &ZERO, None, &[&proof]).is_err());
+            if *shut == dir {
+                assert!(whole(&file, &ZERO, std::iter::empty()).is_err());
+            }
+            mode(shut, 0o700);
+        }
+        whole(&file, &ZERO, std::iter::empty()).unwrap();
+        adds(&finals, &ZERO, None, &[&proof]).unwrap();
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -1958,7 +2323,7 @@ mod tests {
     fn a_relay_signs_in_no_decision_it_may_have_signed_in_before() {
         let relays = relays();
         let (list, dir, now) = (listed(&relays), dir("file"), Instant::now());
-        let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK) };
+        let here = Here { relays: &relays, me: Some(0), blocks: vec![BLOCK], proposal: Some(BLOCK), punished: 0 };
         // What it says in a decision's first moment, or once it has listened for a round: with the first turn, its
         // proposal and its first vote.
         let says = |node: &mut Voting, after: (u64, Id), time: u64, clock: u64| {
@@ -1981,7 +2346,7 @@ mod tests {
         // A file of another chain says that it signed nothing on this one.
         std::fs::copy(dir.join("votes"), dir.join("kept")).unwrap();
         let mut node = Voting::open(&dir, [1; 64], 1_000);
-        assert!(node.relays(list[0].0));
+        assert!(node.relays(list[0].0, by(list[0].0)));
         assert_eq!(says(&mut node, AFTER, 1, 1_000).len(), 2);
         // With no file, or one that cannot be read, it may have signed in any decision named by a block made before its
         // start. A block's time runs ahead of no clock by more than the limit.
@@ -1993,21 +2358,21 @@ mod tests {
                 Some(bytes) => files.iter().try_for_each(|file| std::fs::write(file, bytes)).unwrap(),
             }
             let mut node = Voting::open(&dir, ZERO, 1_000);
-            assert!(!node.relays(list[0].0) && node.unsure());
+            assert!(!node.relays(list[0].0, by(list[0].0)) && node.unsure());
             assert_eq!(says(&mut node, (9, [3; 64]), made + 1, 1_000), [], "its chain has not caught up");
             node.caught_up(0);
             let passed = LATER + 9;
             node.lost = now.checked_sub(Duration::from_secs(passed)).unwrap();
             assert_eq!(says(&mut node, (10, [4; 64]), made, 1_000 + passed), []);
             let mut set = Voting::open(&dir, ZERO, 1_000);
-            set.relays(list[0].0);
+            set.relays(list[0].0, by(list[0].0));
             set.caught_up(0);
             assert_eq!(says(&mut set, (11, [5; 64]), made + 1, 90_000), [], "the clock was behind at the start");
             // A clock that is behind, and block 11 coming alone after some peer showed one on it: it is not new. The
             // same if both came at once; with nothing shown on it, it is.
             let slow = |shown: u64, alone: bool| {
                 let mut slow = Voting::open(&dir, ZERO, 0);
-                slow.relays(list[0].0);
+                slow.relays(list[0].0, by(list[0].0));
                 slow.caught_up(0);
                 (slow.lost, slow.since) = (now, made);
                 slow.shows(shown);
@@ -2017,7 +2382,7 @@ mod tests {
             assert_eq!([slow(12, true), slow(11, false), slow(11, true)], [made + 60, made + 60, made]);
             // The store lost too, and blocks dated by a clock that ran ahead before.
             let mut ahead = Voting::open(&dir, ZERO, 0);
-            ahead.relays(list[0].0);
+            ahead.relays(list[0].0, by(list[0].0));
             ahead.caught_up(5_000);
             ahead.caught_up(9_000);
             assert_eq!(says(&mut ahead, (11, [5; 64]), 5_000 + LATER, 1_000), []);

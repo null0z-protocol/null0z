@@ -759,6 +759,7 @@ fn watch(
         say(
             "miner",
             match (*paused, node.alone() >= ALONE) {
+                (true, _) if node.strays() => "stopped: this chain is not the one of the block the release names",
                 (true, true) => {
                     "paused: no peer for a while, and a chain mined alone is one the network would not take"
                 }
@@ -772,18 +773,24 @@ fn watch(
         more += " | \x1b[1;31mout of date: update\x1b[0m";
     }
     if *paused {
-        more += if node.alone() >= ALONE { " | paused: no peer" } else { " | waiting: fetching the chain" };
+        more += if node.strays() {
+            " | stopped: not the release's chain"
+        } else if node.alone() >= ALONE {
+            " | paused: no peer"
+        } else {
+            " | waiting: fetching the chain"
+        };
     }
     more
 }
 
 /// Whether mining waits: the node was told of peers and has had none for `ALONE` seconds, or has not caught up
-/// with them. The first node of a network, told of none, mines alone.
+/// with them, or its chain is not the release's. The first node of a network, told of none, mines alone.
 fn waits(
     node: &Node<impl Fn(&[u8; 32], &[u8]) -> [u8; 32] + Sync, impl Fn(Proved<'_>) -> bool + Sync>,
     named: bool,
 ) -> bool {
-    named && (node.alone() >= ALONE || !node.synced())
+    node.strays() || named && (node.alone() >= ALONE || !node.synced())
 }
 
 /// Seconds without a peer after which a node told of peers stops mining until one is back (provisional).
@@ -864,6 +871,29 @@ mod tests {
         assert_eq!([set("-180"), set("600"), set("-600")], [Some(-180), Some(600), Some(-600)]);
         assert_eq!([set("601"), set("-601"), set("3m")], [None; 3]);
         assert_eq!(clock(&mut vec!["--archive".into()]).unwrap(), 0);
+    }
+
+    /// The machine behind a socket does a block's calls, and where nobody answers the node says so as it starts.
+    #[cfg(unix)]
+    #[test]
+    fn a_machine_is_reached_by_its_socket_and_nobody_there_is_an_error_at_once() {
+        let socket = std::env::temp_dir().join(format!("coin-node-{}.socket", std::process::id()));
+        let _ = fs::remove_file(&socket);
+        let at = || Some(socket.to_str().unwrap().to_owned());
+        assert!(machine(at()).err().unwrap().to_string().contains("nobody answers there"));
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        // The first is the look whether anybody is there.
+        let serves = thread::spawn(move || {
+            for stream in listener.incoming().take(2) {
+                let stream = stream.unwrap();
+                calls::apart::serves(&stream, &stream).unwrap();
+            }
+        });
+        let machine = machine(at()).unwrap();
+        assert_eq!(machine.does((1, 90), &mut calls::apart::Contracts::new(), &[], &[]).unwrap().0.len(), 0);
+        drop(machine);
+        serves.join().unwrap();
+        fs::remove_file(socket).unwrap();
     }
 
     #[test]

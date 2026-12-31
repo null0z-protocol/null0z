@@ -185,7 +185,8 @@ impl Held {
 
 /// Whether a wrong vote given when the last final block was at height `at` may still be shown in a block at `height`:
 /// the one rule of how long a bond answers for one, for what takes it and for what gives the bond back.
-fn may(at: u64, height: u64) -> bool {
+#[must_use]
+pub fn may(at: u64, height: u64) -> bool {
     at.saturating_add(hold(height)) >= height
 }
 

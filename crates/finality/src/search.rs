@@ -37,7 +37,7 @@ fn proposer(round: u32) -> usize {
 struct Sees(bool);
 
 impl Judge for Sees {
-    fn fresh(&self, block: &Id) -> bool {
+    fn fresh(&self, block: &Id, _: u32) -> bool {
         self.0 && *block != BAD
     }
 }
@@ -58,7 +58,7 @@ struct World {
 
 /// After the rounds searched: only what was made since is fresh.
 impl Judge for World {
-    fn fresh(&self, block: &Id) -> bool {
+    fn fresh(&self, block: &Id, _: u32) -> bool {
         (self.rounds..).take(4 * VOTERS).any(|round| *block == made(round))
     }
 }
@@ -67,8 +67,8 @@ impl Judge for World {
 struct Lacks(World, Id);
 
 impl Judge for Lacks {
-    fn fresh(&self, block: &Id) -> bool {
-        *block != self.1 && self.0.fresh(block)
+    fn fresh(&self, block: &Id, round: u32) -> bool {
+        *block != self.1 && self.0.fresh(block, round)
     }
 }
 
@@ -413,7 +413,7 @@ impl World {
                     let unasked = after.said[one.said.len()..].iter().find(|message| match message.said {
                         Said::First(Some(BAD), _) => true,
                         Said::First(Some(block), None) => {
-                            proposer(message.round) != one.part.me && !judge.fresh(&block)
+                            proposer(message.round) != one.part.me && !judge.fresh(&block, message.round)
                         }
                         _ => false,
                     });

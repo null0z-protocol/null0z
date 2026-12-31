@@ -8,6 +8,10 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+# Relays make the blocks from an early height, for the tests alone: no network has a height for that.
+relay-blocks = ["forks/relay-blocks"]
+
 [dependencies]
 calls = { version = "0.1.0", path = "../calls" }
 chain = { version = "0.1.0", path = "../chain" }

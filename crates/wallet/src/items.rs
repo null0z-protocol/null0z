@@ -383,3 +383,142 @@ pub fn open(tx: Tx, to: &keys::TAddr, value: u64) -> (Tx, u64, Paid) {
     let paid = Paid { open: true, ..Paid::sent(key, listed(to), (value, fee, at), [0; note::MEMO]) };
     (tx, nonce, paid)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::swap::tests::{begun, grows, spent, unproven, waits};
+    use state::State;
+    use wallet::Payment;
+
+    /// A sum of which the fee of each shape, with `open` public bytes, leaves the digits of another shape.
+    fn edge(open: usize) -> u64 {
+        let digits = |sum: u64| sum.to_string().bytes().filter(|digit| *digit != b'0').count();
+        let takes = |left: u64| tx::SHAPES.iter().map(|(_, outs)| *outs).find(|outs| digits(left) <= *outs);
+        let fits = |sum: u64| tx::SHAPES.iter().any(|(_, outs)| takes(sum - tx::fee_floor(*outs, open)) == Some(*outs));
+        (10_000..1_000_000).map(|hundreds| 100 * hundreds).find(|sum| !fits(*sum)).unwrap()
+    }
+
+    /// The transaction in the open that `made` made.
+    fn opened(made: Traded) -> Tx {
+        let Traded::Open(mut txs) = made else { panic!("it is in the open") };
+        txs.remove(0).0
+    }
+
+    /// The payment with a locked note alone that `made` made for `seed`'s wallet of `ledger`: a node at `state` lets it
+    /// wait.
+    fn alone(made: Traded, (seed, ledger): (&Seed, &Ledger), state: &State, what: &str) -> Tx {
+        let Traded::Note(made) = made else { panic!("it spends a note") };
+        let (_, coin, swap) = *made;
+        let coin = coin.unwrap();
+        let fee = crate::chosen(ledger, Some(&coin), (0, 0), &[0], false).unwrap().remove(0).1;
+        let tx = spent(seed, ledger, &coin, Payment { fee, swap, ..Payment::default() }, 9);
+        waits(&tx, state, what);
+        tx
+    }
+
+    /// Public coins shielded whole, a token taken into the private balance and paid on, and the payment of a trade taken
+    /// and taken back, each a sum that no shape's fee leaves with the digits of that shape: a node lets each wait and a
+    /// block takes it.
+    #[test]
+    fn a_sum_between_two_shapes_is_shielded_paid_on_and_taken_at_the_fee_a_node_asks() {
+        let (ours, theirs, folder) = ([5; 32], [8; 32], crate::tests::folder("coin-wallet-edges"));
+        let addresses = [&ours, &theirs].map(|seed| keys::t_address(&keys::transparent(seed, 0)));
+        let readers = [&ours, &theirs].map(|seed| Reader {
+            key: wallet::store_key(seed),
+            viewer: wallet::Viewer::new(seed, 1),
+            t_addrs: vec![],
+            change: std::sync::Mutex::new((vec![], 0)),
+            sites: wallet::Sites::default(),
+        });
+        let store = folder.join("store");
+        let (miner, seller) = (keys::address(&ours, 0), keys::address(&theirs, 0));
+        let (mut state, mut views) = begun(&ours, &theirs, 4);
+        views.iter_mut().zip(addresses).for_each(|(view, address)| view.t_addrs = vec![address]);
+
+        // The seller's only public coin, shielded whole.
+        let value = edge(tx::open_bytes(1, 1, 0, state.height()));
+        let coin = &views[0].notes[0];
+        let pay =
+            Payment { t_to: vec![TOutput { value, t_addr: addresses[1] }], fee: 2 * tx::STEP, ..Payment::default() };
+        let paid = spent(&ours, &views[0], &(&coin.0, coin.1), pay, 1);
+        grows(&mut state, &mut views, &miner, vec![paid]);
+        let part = crate::shielding(&theirs, &readers[1], &views[1], &["0", "all"], &[]).unwrap().remove(0);
+        assert_eq!((part.public.len(), part.t_to.len(), part.amount), (1, 0, value - part.fee));
+        let pay = Payment { public: &part.public, fee: part.fee, ..Payment::default() };
+        let shielded = unproven(&theirs, &views[1], pay, 2);
+        waits(&shielded, &state, "shield");
+        grows(&mut state, &mut views, &miner, vec![shielded]);
+
+        // A token in a coin of such a sum, into the private balance.
+        let token =
+            |amount| Asset::Token(tx::Token { issuer: addresses[1], name: [b'a'; 16], marks: 0, places: 0 }, amount);
+        let coin = views[0].notes.iter().find(|(coin, _)| coin.note.value > money::COIN).unwrap();
+        let t_to = vec![TOutput { value: money::COIN, t_addr: addresses[1] }];
+        let paid =
+            spent(&ours, &views[0], &(&coin.0, coin.1), Payment { t_to, fee: 2 * tx::STEP, ..Payment::default() }, 3);
+        grows(&mut state, &mut views, &miner, vec![paid]);
+        let value = edge(tx::open_bytes(1, 1, 0, state.height()) + bytes(&token(5)));
+        let mints = |view: &Ledger, asset: Asset, to: TOutput| {
+            let height = view.end.height;
+            wallet::carry(&theirs, &view.public, asset, (to, addresses[1]), (50_000, height), [4; 32]).unwrap()
+        };
+        let minted = mints(&views[1], token(5), TOutput { value, t_addr: addresses[1] });
+        grows(&mut state, &mut views, &miner, vec![minted]);
+        let item = code(&views[1].items[0].0);
+        let Traded::Thing(enters) = passing("item-shield", &[&item], &views[1]).unwrap() else { panic!("it enters") };
+        let (part, (_, passes), _) = *enters;
+        let pay = Payment { public: &part.public, fee: part.fee, passing: Some(passes), ..Payment::default() };
+        let entered = unproven(&theirs, &views[1], pay, 5);
+        waits(&entered, &state, "item-shield");
+        grows(&mut state, &mut views, &miner, vec![entered]);
+
+        // The buyer pays for two trades; the token goes to the buyer in private.
+        views[1].forms = vec![token(1)];
+        let place = views[1].things().next().unwrap().0.position.to_string();
+        let file = folder.join("address");
+        std::fs::write(&file, wallet::text(&miner)).unwrap();
+        let words = [place.as_str(), file.to_str().unwrap()];
+        let Traded::Thing(goes) = passing("item-pay", &words, &views[1]).unwrap() else { panic!("it passes") };
+        let (part, (_, passes), _) = *goes;
+        let pay =
+            Payment { coins: &part.coins, to: &part.to, fee: part.fee, passing: Some(passes), ..Payment::default() };
+        let on = unproven(&theirs, &views[1], pay, 6);
+        waits(&on, &state, "item-pay");
+        let (value, height) = (edge(0), state.height() + GAP + MARGIN + 10);
+        let to = [(seller, value, memo(&addresses[0], &addresses[1]))];
+        let notes = views[0].notes.iter().filter(|(coin, _)| coin.note.value > money::COIN).take(2);
+        let pay = |(lot, (coin, path)): (u8, &wallet::Coin)| {
+            let swap = Some(Swap::Trade { height });
+            spent(
+                &ours,
+                &views[0],
+                &(coin, *path),
+                Payment { to: &to, fee: 2 * tx::STEP, swap, ..Payment::default() },
+                lot,
+            )
+        };
+        let paid = (7..).zip(notes).map(pay).chain([on]).collect();
+        grows(&mut state, &mut views, &miner, paid);
+
+        // The seller locks a token for the first; its claim shows the secret, and the payment is taken with it.
+        let trades = views[1].trades();
+        assert_eq!((trades.len(), views[0].trades().len()), (2, 2));
+        let [first, second] = [0, 1].map(|at| trades[at].place.to_string());
+        let more = claim_fee(Some(&token(7)), state.height(), 1).unwrap();
+        let locks = mints(&views[1], token(7), TOutput { value: token(7).deposit() + more, t_addr: trades[0].at() });
+        grows(&mut state, &mut views, &miner, vec![locks]);
+        let claimed = opened(made("item-claim", &[&first], &ours, (&readers[0], &store), &views[0]).unwrap());
+        grows(&mut state, &mut views, &miner, vec![claimed]);
+        let takes = made("item-take", &[&first], &theirs, (&readers[1], &store), &views[1]).unwrap();
+        let takes = alone(takes, (&theirs, &views[1]), &state, "item-take");
+        grows(&mut state, &mut views, &miner, vec![takes]);
+        while views[0].end.height < height {
+            grows(&mut state, &mut views, &miner, vec![]);
+        }
+        let back = made("item-refund", &[&second], &ours, (&readers[0], &store), &views[0]).unwrap();
+        let back = alone(back, (&ours, &views[0]), &state, "item-refund");
+        grows(&mut state, &mut views, &miner, vec![back]);
+        std::fs::remove_dir_all(&folder).unwrap();
+    }
+}
